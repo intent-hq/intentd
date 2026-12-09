@@ -58,16 +58,37 @@ async fn startup_resume_leaves_signed_out_provider_pending() {
         ..Default::default()
     });
 
-    let candidates = svc.prepare_startup_resume().await.unwrap();
-    let err = svc
-        .resume_startup_candidate(&candidates, &id)
+    assert_eq!(svc.seed_startup_agent_resume_jobs().await.unwrap(), 1);
+    let hold_reason = svc
+        .unattended_resume_hold(&id)
         .await
-        .expect_err("a signed-out provider must not be resumed unattended");
-    let message = err.to_string();
+        .expect("a signed-out provider must be held");
     assert!(
-        message.contains("left pending for manual resume")
-            && message.contains(&intent_providers::login_command("auggie")),
-        "names the hold and the login remedy: {message}"
+        hold_reason.contains(&intent_providers::login_command("auggie")),
+        "names the login remedy: {hold_reason}"
+    );
+    let runner = svc
+        .spawn_agent_resume_job_runner_for_test()
+        .expect("owner runner");
+    // The reservation hid the row from `agent.listInterrupted`; this update is
+    // what makes a window that listed during the sweep show it again.
+    let batch = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        sub.recv(),
+    )
+    .await
+    .expect("the held agent must publish a recovery-failed update")
+    .expect("subscription closed");
+    assert_eq!(batch[0].workspace_id, ws);
+    assert_eq!(batch[0].data["agentId"].as_str(), Some(id.0.as_str()));
+    assert_eq!(batch[0].data["startupRecoveryFailed"], json!(true));
+    assert!(
+        svc.store
+            .job_rows_exist(crate::agent_resume_job::AGENT_RESUME_JOB, &[id.0.as_str()])
+            .await
+            .unwrap()
+            .is_empty(),
+        "the agent.resume row is cleared before startupRecoveryFailed"
     );
     assert!(
         svc.store
@@ -82,18 +103,8 @@ async fn startup_resume_leaves_signed_out_provider_pending() {
         0,
         "no continuation is delivered to the held agent"
     );
-    // The reservation hid the row from `agent.listInterrupted`; this update is
-    // what makes a window that listed during the sweep show it again.
-    let batch = timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        sub.recv(),
-    )
-    .await
-    .expect("the held agent must publish a recovery-failed update")
-    .expect("subscription closed");
-    assert_eq!(batch[0].workspace_id, ws);
-    assert_eq!(batch[0].data["agentId"].as_str(), Some(id.0.as_str()));
-    assert_eq!(batch[0].data["startupRecoveryFailed"], json!(true));
+    runner.abort();
+    let _ = runner.await;
 }
 
 #[intent_test_macros::daemon_test]
@@ -108,21 +119,46 @@ async fn startup_resume_leaves_disabled_provider_pending() {
         .apply(&[("providers.enabled".into(), json!({ "auggie": false }))])
         .expect("disable auggie");
 
-    let candidates = svc.prepare_startup_resume().await.unwrap();
-    let err = svc
-        .resume_startup_candidate(&candidates, &id)
+    assert_eq!(svc.seed_startup_agent_resume_jobs().await.unwrap(), 1);
+    let hold_reason = svc
+        .unattended_resume_hold(&id)
         .await
-        .expect_err("a disabled provider must not be resumed unattended");
+        .expect("a disabled provider must not be resumed unattended");
     assert!(
-        err.to_string().contains("is not enabled"),
-        "names the disabled provider: {err}"
+        hold_reason.contains("is not enabled"),
+        "names the disabled provider: {hold_reason}"
     );
+    let runner = svc
+        .spawn_agent_resume_job_runner_for_test()
+        .expect("owner runner");
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if svc
+                    .store
+                    .job_rows_exist(crate::agent_resume_job::AGENT_RESUME_JOB, &[id.0.as_str()])
+                    .await
+                    .unwrap()
+                    .is_empty()
+                {
+                    break;
+                }
+                // timing-guard: poll until the `agent.resume` job finishes
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("agent.resume job finishes");
     assert!(svc
         .store
         .get_interrupted_agent(&id)
         .await
         .unwrap()
         .is_some());
+    runner.abort();
+    let _ = runner.await;
 }
 
 /// Only an explicit signed-out verdict holds: signed in and unknown (an

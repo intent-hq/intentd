@@ -25180,8 +25180,15 @@ mod harness_wake_tests {
             AgentStatus::Active,
             "crash recovery must also see an active session"
         );
-        let candidates = mgr.services.prepare_startup_resume().await.unwrap();
-        assert_eq!(candidates.ids(), &[id]);
+        let seeded = mgr.services.seed_startup_agent_resume_jobs().await.unwrap();
+        assert_eq!(seeded, 1);
+        let keys = mgr
+            .services
+            .store
+            .job_rows_exist(crate::agent_resume_job::AGENT_RESUME_JOB, &[id.0.as_str()])
+            .await
+            .unwrap();
+        assert!(keys.contains(&id.0));
     }
 
     #[tokio::test]
@@ -25626,13 +25633,10 @@ mod harness_wake_tests {
         assert_eq!(durable.len(), 1);
         assert_eq!(durable[0].id, queued.id);
         assert_eq!(durable[0].payload["content"], "queued recovery input");
-        assert!(mgr
-            .services
-            .prepare_startup_resume()
-            .await
-            .unwrap()
-            .ids()
-            .is_empty());
+        assert_eq!(
+            mgr.services.seed_startup_agent_resume_jobs().await.unwrap(),
+            0
+        );
         mgr.services
             .agent_queues
             .lock()
@@ -29878,8 +29882,23 @@ async fn checkpoint_shutdown_enrolls_agents_with_running_workers() {
         );
         assert_eq!(row.prev_status, prev, "heal keeps the status of {id}");
     }
-    let candidates = mgr.services.prepare_startup_resume().await.unwrap();
-    let mut ids = candidates.ids().to_vec();
+    let seeded = mgr.services.seed_startup_agent_resume_jobs().await.unwrap();
+    assert_eq!(seeded, 4);
+    let keys = mgr
+        .services
+        .store
+        .job_rows_exist(
+            crate::agent_resume_job::AGENT_RESUME_JOB,
+            &[
+                busy_plain.0.as_str(),
+                busy_worker.0.as_str(),
+                idle_worker.0.as_str(),
+                stale_worker.0.as_str(),
+            ],
+        )
+        .await
+        .unwrap();
+    let mut ids: Vec<_> = keys.into_iter().map(AgentId::from).collect();
     ids.sort();
     assert_eq!(
         ids,

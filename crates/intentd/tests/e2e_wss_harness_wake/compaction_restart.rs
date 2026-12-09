@@ -478,23 +478,34 @@ async fn run_restart_case(
                 );
             }
         }
-        // Wait for the actual sweep completion, including the empty second
-        // restart, before asserting that no further prompt was admitted.
+        // Wait for all seeded `agent.resume` jobs to finish (including the
+        // empty second restart) before asserting that no further prompt was
+        // admitted.
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(fixture.root.path().join("intentd.db"))
+            .read_only(true);
         timeout(common::rpc_read_timeout(), async {
             loop {
-                let log = std::fs::read_to_string(
-                    fixture.root.path().join(format!("daemon-{generation}.log")),
+                let mut conn = sqlx::SqliteConnection::connect_with(&options)
+                    .await
+                    .unwrap();
+                let remaining: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM job WHERE kind = ?1 AND state = 'scheduled'",
                 )
+                .bind(intent_store::AGENT_RESUME_JOB_KIND)
+                .fetch_one(&mut conn)
+                .await
                 .unwrap();
-                if log.contains("resume-on-start: auto-resume sweep complete") {
+                conn.close().await.unwrap();
+                if remaining == 0 {
                     break;
                 }
-                // timing-guard: poll the observable startup-sweep completion
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                // timing-guard: poll until all seeded `agent.resume` jobs finish
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("startup sweep completes");
+        .expect("startup agent.resume jobs complete");
         let queue = wss_rpc(&mut rpc, 11, "agent.getQueue", json!({"agentId": agent})).await;
         assert_eq!(queue["queue"], json!([]));
         assert_eq!(

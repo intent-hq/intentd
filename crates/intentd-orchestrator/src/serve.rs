@@ -13,9 +13,7 @@ use intent_services::host_exec_stream::HostExecStreamRegistry;
 use intent_services::replica::ReplicaState;
 use intent_services::retention::TenantSweepTiming;
 use intent_services::settings_store_follower::{StoreSettingsFollower, DEFAULT_POLL_INTERVAL};
-use intent_services::{
-    AgentManager, EventBus, Services, SettingsRegistry, StartupResumeCandidates,
-};
+use intent_services::{AgentManager, EventBus, Services, SettingsRegistry};
 use intent_store::postgres::{
     LeaseHeld, OpenClaim, PgPool, PostgresOptions, SecretKeyring, TenantId, TenantLeaseKeeper,
     LEASE_FENCE_MARGIN, LEASE_TTL,
@@ -400,7 +398,6 @@ async fn try_serve_tenant_with(
             )));
         }
     };
-    let resume = prepare_resume(&services, &fence).await;
     if !fence.is_fenced() {
         crate::tenant_watch::restore_repository_binding(&services).await;
     }
@@ -423,9 +420,6 @@ async fn try_serve_tenant_with(
     // Owned, so released once every fence step ran: the stops run
     // concurrently and may still settle machine runs through the hooks.
     runner.own(ReleaseMachineRuns(services.clone()));
-    if let Some(candidates) = resume {
-        runtime.resume_interrupted(&services, candidates);
-    }
     tracing::info!(tenant, instance, epoch, "serving the tenant");
     Ok(Claimed::Served(Box::new(ServedTenant {
         tenant: tenant.to_owned(),
@@ -563,40 +557,6 @@ async fn recover_tenant(
         let _ = services.prepare_startup_completion_recovery().await;
     }
     Ok(Recovered { agents })
-}
-
-/// The interrupted agents this claim resumes once the tenant serves,
-/// captured before any client is served (so none offers them for a manual
-/// resume): none when `agents.resumeInterruptedOnStart` is `off` or the
-/// fence fired. Each resume claims its agent's row under the lease, so an
-/// instance that lost the tenant resumes nothing the new owner resumes.
-async fn prepare_resume(
-    services: &Services,
-    fence: &TenantFence,
-) -> Option<StartupResumeCandidates> {
-    if services.refuse_owner_start("prepare_resume") {
-        return None;
-    }
-    let setting = services
-        .effective_settings()
-        .agents
-        .resume_interrupted_on_start;
-    let resume = intent_app::resume::resume_on_claim(setting);
-    tracing::info!(
-        setting = setting.as_str(),
-        resume,
-        "interrupted-agent resume decision"
-    );
-    if !resume || fence.is_fenced() {
-        return None;
-    }
-    match services.prepare_startup_resume().await {
-        Ok(candidates) => Some(candidates),
-        Err(error) => {
-            tracing::error!(%error, "resume on claim: failed to list interrupted agents");
-            None
-        }
-    }
 }
 
 /// The tenant's idle agent reap loop (`agents.idleReapMinutes` of its
@@ -1459,7 +1419,6 @@ impl ServedTenant {
         let services = self.services.clone();
         let agents = self.agents.clone();
         let connections = self.runtime.connections().clone();
-        let reconcile = self.runtime.drain_reconcile();
         let jobs = self.runtime.stop_job_runner(&self.services);
         let loops = self.runtime.stop_loops();
         let settings_follower = self.settings_follower.clone();
@@ -1476,8 +1435,6 @@ impl ServedTenant {
             // leases, before anything aborts it (`loops` below): the next
             // owner takes those jobs at once.
             jobs.await;
-            // Before the checkpoint: no startup sweep starts work after it.
-            reconcile.await;
             services.shutdown_pty_sessions().await;
             intent_app::shutdown::stop_host_commands(&services, streams).await;
             intent_app::shutdown::checkpoint_agents(&services, &agents, |_| {}).await;
@@ -1942,7 +1899,7 @@ mod tests {
 
         let recovered = recover_tenant(&services, &bus, &dir, &fence).await;
         assert!(recovered.is_err_and(|failed| failed.agents.is_none()));
-        assert!(prepare_resume(&services, &fence).await.is_none());
+        assert_eq!(services.seed_startup_agent_resume_jobs().await.unwrap(), 0);
         crate::tenant_watch::restore_repository_binding(&services).await;
         crate::tenant_watch::start(&services, &bus, &admission, &mut runner);
         crate::mcp::start_tenant_mcp(&services, &mut runner);

@@ -1921,18 +1921,26 @@ async fn node_shutting_down_keeps_queued_messages_parked_and_excluded_from_start
         "follow-up must remain queued"
     );
 
-    // `prepare_startup_resume` must exclude `node_restart` rows while keeping
-    // ordinary local `daemon_shutdown` rows.
-    let startup = mgr.services.prepare_startup_resume().await.unwrap();
+    // `seed_startup_agent_resume_jobs` must exclude `node_restart` rows while
+    // keeping ordinary local `daemon_shutdown` rows.
+    let seeded = mgr.services.seed_startup_agent_resume_jobs().await.unwrap();
+    assert_eq!(seeded, 1, "only the local interrupted row is seeded");
+    let job_keys = mgr
+        .services
+        .store
+        .job_rows_exist(
+            crate::agent_resume_job::AGENT_RESUME_JOB,
+            &[id.0.as_str(), local_id.0.as_str()],
+        )
+        .await
+        .unwrap();
     assert!(
-        !startup.ids().contains(&id),
-        "prepare_startup_resume must exclude node_restart rows: {:?}",
-        startup.ids()
+        !job_keys.contains(&id.0),
+        "seed_startup_agent_resume_jobs must exclude node_restart rows: {job_keys:?}"
     );
     assert!(
-        startup.ids().contains(&local_id),
-        "prepare_startup_resume must keep ordinary interrupted rows: {:?}",
-        startup.ids()
+        job_keys.contains(&local_id.0),
+        "seed_startup_agent_resume_jobs must keep ordinary interrupted rows: {job_keys:?}"
     );
 
     // Once the node reconnects, auto-resume delivers the continuation first and

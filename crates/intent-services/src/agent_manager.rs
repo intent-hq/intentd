@@ -10095,7 +10095,7 @@ impl AgentManager {
             }
             return Ok(result);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if options.reject_on_shutdown {
             if let Some(park) = &self.services.interrupted_resume_park {
                 park.pause().await;

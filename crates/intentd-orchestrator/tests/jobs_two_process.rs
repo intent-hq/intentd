@@ -1038,3 +1038,144 @@ async fn a_group_fires_once_across_a_takeover() {
     drop_database(&server, &database).await;
     server.close().await;
 }
+
+const AGENT_RESUME_PARK_ENV: &str = "INTENTD_TEST_AGENT_RESUME_JOB_PARK";
+
+/// Slice 4e: kill the owner while its seeded `agent.resume` jobs are parked;
+/// a replica runs none and leaves the rows intact; the new owner takes over
+/// and processes every seeded `agent.resume` job to completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_interrupted_agent_resumes_once_on_takeover() {
+    let Some(base) = url() else { return };
+    let (database, url) = fresh_database(&base).await;
+    let pool = postgres::connect(&url, 4).await.expect("connect");
+    postgres::migrate(&pool).await.expect("migrate");
+    let dir = tempfile::tempdir().unwrap();
+    intentd_test_support::record_test_tempdir(dir.path());
+
+    let store = open_seed_store(&pool).await;
+    let ws = intent_core::WorkspaceId::from("ws-resume-e2e");
+    let now = intent_core::now_iso();
+    store
+        .insert_workspace(&intent_core::Workspace {
+            id: ws.clone(),
+            title: "Resume Takeover E2E".into(),
+            repository_name: Some("repo".into()),
+            branch: "main".into(),
+            worktree_path: Some("/tmp/ws-resume-e2e".into()),
+            status: intent_core::WorkspaceStatus::Active,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("insert workspace");
+
+    let agents = [
+        intent_core::AgentId::from("resume-agent-1"),
+        intent_core::AgentId::from("resume-agent-2"),
+    ];
+    for id in &agents {
+        store
+            .insert_agent_session(&intent_core::AgentSession {
+                id: id.clone(),
+                workspace_id: ws.clone(),
+                name: id.0.clone(),
+                provider: Some("claude-code".into()),
+                status: intent_core::AgentStatus::RuntimeIdle,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                ..Default::default()
+            })
+            .await
+            .expect("insert agent session");
+        store
+            .insert_interrupted_agent(id, &ws, "active", &now)
+            .await
+            .expect("insert interrupted agent");
+    }
+
+    // Owner A claims the tenant, seeds `agent.resume` rows, and parks mid-job.
+    let mut a = Orch::start(&url, dir.path(), "orch-a", &[(AGENT_RESUME_PARK_ENV, "1")]);
+    let mut logs = LogOnPanic(vec![a.log.clone()]);
+    a.logged("agent.resume job parked for test").await;
+
+    // Both `agent.resume` rows are seeded in Postgres.
+    let seeded = store
+        .job_rows_exist(
+            intent_store::AGENT_RESUME_JOB_KIND,
+            &[agents[0].0.as_str(), agents[1].0.as_str()],
+        )
+        .await
+        .expect("check seeded agent.resume rows");
+    assert_eq!(seeded.len(), 2, "both interrupted agents have job rows");
+
+    // Replica starts, runs NO `agent.resume` job, and leaves the seeded rows
+    // intact in the `job` table.
+    let mut replica = Orch::start(&url, dir.path(), "orch-r", &[(REPLICA_ENV, "1")]);
+    logs.0.push(replica.log.clone());
+    replica.logged("serving as a replica").await;
+    // timing-guard: observation window proving the replica runs no agent.resume job
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let replica_log = std::fs::read_to_string(&replica.log).unwrap_or_default();
+    assert!(
+        !replica_log.contains("resume-on-start:"),
+        "replica must never run agent.resume jobs:\n{replica_log}"
+    );
+    let still_seeded = store
+        .job_rows_exist(
+            intent_store::AGENT_RESUME_JOB_KIND,
+            &[agents[0].0.as_str(), agents[1].0.as_str()],
+        )
+        .await
+        .expect("check seeded rows while replica is up");
+    assert_eq!(
+        still_seeded.len(),
+        2,
+        "replica leaves agent.resume rows intact"
+    );
+
+    replica.signal("-TERM");
+    assert_eq!(replica.exit_code().await, Some(0));
+
+    // Kill A abruptly while parked; lapse its tenant and job leases.
+    a.signal("-KILL");
+    let _ = a.exit_code().await;
+    lapse_leases(&pool, &["tenant", "job.agent.resume"]).await;
+
+    // Owner B claims the tenant and takes over the `agent.resume` jobs.
+    let mut b = Orch::start(&url, dir.path(), "orch-b", &[(CLAIM_WAIT_ENV, "0")]);
+    logs.0.push(b.log.clone());
+    b.logged("serving the tenant").await;
+
+    // Both `agent.resume` rows are processed to completion by B (removed from
+    // `job` table).
+    tokio::time::timeout(wait(), async {
+        loop {
+            let remaining = store
+                .job_rows_exist(
+                    intent_store::AGENT_RESUME_JOB_KIND,
+                    &[agents[0].0.as_str(), agents[1].0.as_str()],
+                )
+                .await
+                .unwrap();
+            if remaining.is_empty() {
+                return;
+            }
+            // timing-guard: poll Postgres until B finishes both `agent.resume` jobs
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("B finishes all seeded agent.resume jobs on takeover");
+
+    b.signal("-TERM");
+    assert_eq!(b.exit_code().await, Some(0));
+
+    pool.close().await;
+    let server = postgres::connect(&base, 1)
+        .await
+        .expect("connect to server");
+    drop_database(&server, &database).await;
+    server.close().await;
+}

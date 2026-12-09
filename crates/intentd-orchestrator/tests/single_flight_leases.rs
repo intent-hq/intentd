@@ -1185,3 +1185,175 @@ async fn auto_commit_remove_members_is_fenced_on_lease_loss() {
     store.release_lease(taken).await.unwrap();
     drop(keeper);
 }
+
+/// Slice 4e: graceful shutdown after `set_interrupted_resolution("resumed")`
+/// commits and before continuation delivery must not strand the Postgres
+/// `interrupted_agent` row in `resolution = 'resumed'`. Even though the job
+/// runner cancels its wait on `settings_tasks.closed()` and releases the job
+/// lease immediately, the `spawn_draining` task finishes under the tenant
+/// lease, resets the row to `pending`, leaves the `agent.resume` job row
+/// scheduled, and the next owner resumes the agent exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_resume_shutdown_after_claim_restores_pending_for_takeover() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use intent_core::{AgentId, AgentSession, AgentStatus};
+    use intent_services::agent_resume_job::AGENT_RESUME_JOB;
+    use intent_services::{CompletionClassifyPark, EventBus, Services};
+
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("agent-resume-shutdown");
+    let store_a = open(&pool, &tenant, "owner-a").await;
+    let ws = seed_workspace(&store_a).await;
+
+    let agent_id = AgentId::new();
+    let now = intent_core::now_iso();
+    store_a
+        .insert_agent_session(&AgentSession {
+            id: agent_id.clone(),
+            workspace_id: ws.clone(),
+            name: "Shutdown mid-claim".into(),
+            provider: Some("mock".into()),
+            status: AgentStatus::RuntimeIdle,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store_a
+        .insert_interrupted_agent(&agent_id, &ws, "active", &now)
+        .await
+        .unwrap();
+
+    // Attach an AgentManager so `send_message` honors `reject_on_shutdown: true`
+    // once `manager.begin_shutdown()` is called during graceful shutdown.
+    let bus_a = EventBus::new(store_a.clone());
+    let park = CompletionClassifyPark::new("pg agent.resume post-claim park");
+    let svc_a = Services::new_isolated(store_a.clone())
+        .with_event_bus(bus_a.clone())
+        .with_interrupted_resume_park_for_test(Arc::clone(&park));
+    let dir_a = tempfile::tempdir().unwrap();
+    let mgr_a = intent_app::agents::start_agent_manager(
+        &svc_a,
+        &bus_a,
+        intent_app::agents::AgentManagerSetup {
+            data_dir: dir_a.path(),
+            chief_cwd_root: dir_a.path().join("chief"),
+            process_cap: 4,
+            policy_override: None,
+        },
+    );
+
+    assert_eq!(svc_a.seed_startup_agent_resume_jobs().await.unwrap(), 1);
+    let runner_a = svc_a
+        .spawn_agent_resume_job_runner_for_test()
+        .expect("owner A runner");
+
+    // Wait until `set_interrupted_resolution("resumed")` has committed on
+    // Postgres and the resume is parked before `send_message`.
+    park.wait_reached().await;
+    assert!(
+        store_a
+            .get_interrupted_agent(&agent_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "interrupted_agent row is claimed (`resumed`) before shutdown"
+    );
+
+    // Begin graceful shutdown: `begin_settings_shutdown()` closes
+    // `settings_tasks`, causing `runner_a` to cancel `run_agent_resume_job`
+    // and release its job lease immediately while the `spawn_draining` task
+    // is still parked. `mgr_a.begin_shutdown()` makes `send_message` reject
+    // with `reject_on_shutdown: true`.
+    svc_a.begin_settings_shutdown();
+    mgr_a.begin_shutdown();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        runner_a,
+    )
+    .await
+    .expect("runner A exits promptly on shutdown")
+    .unwrap();
+
+    // Release the park and drain `settings_tasks` (before releasing the tenant
+    // lease, as `ServedTenant::drain` does).
+    park.release();
+    svc_a.shutdown_settings().await;
+    mgr_a.shutdown().await;
+
+    // On Postgres, `reset_interrupted_resolution` must have succeeded (not
+    // failed with `LeaseLost`), restoring the row to `pending`, and the
+    // `agent.resume` job row must remain scheduled for the next owner.
+    assert!(
+        store_a
+            .get_interrupted_agent(&agent_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "interrupted_agent must be restored to pending, never stranded as resumed"
+    );
+    assert!(
+        store_a
+            .job_rows_exist(AGENT_RESUME_JOB, &[agent_id.0.as_str()])
+            .await
+            .unwrap()
+            .contains(&agent_id.0),
+        "agent.resume job row must remain scheduled for takeover"
+    );
+
+    // Owner B takes over on Postgres and resumes the agent exactly once.
+    let store_b = open(&pool, &tenant, "owner-b").await;
+    store_b
+        .age_job(AGENT_RESUME_JOB, &agent_id.0, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let svc_b = Services::new_isolated(store_b.clone());
+    let runner_b = svc_b
+        .spawn_agent_resume_job_runner_for_test()
+        .expect("owner B runner");
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            loop {
+                if store_b
+                    .job_rows_exist(AGENT_RESUME_JOB, &[agent_id.0.as_str()])
+                    .await
+                    .unwrap()
+                    .is_empty()
+                {
+                    return;
+                }
+                // timing-guard: poll Postgres until owner B finishes the takeover resume
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("owner B completes the takeover resume");
+    runner_b.abort();
+    let _ = runner_b.await;
+
+    assert!(store_b
+        .get_interrupted_agent(&agent_id)
+        .await
+        .unwrap()
+        .is_none());
+    let msgs = store_b
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap()
+        .messages;
+    assert_eq!(
+        msgs.iter()
+            .filter(|m| m
+                .metadata
+                .as_ref()
+                .is_some_and(|v| v["type"] == "resume_continuation"))
+            .count(),
+        1,
+        "takeover resumes the agent exactly once after mid-claim shutdown"
+    );
+}

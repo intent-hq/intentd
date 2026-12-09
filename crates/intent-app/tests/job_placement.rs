@@ -38,10 +38,12 @@ const EXPECTED_PLACEMENTS: &[(&str, JobPlacement)] = &[
     ("event-subscription.catch-up", JobPlacement::RuntimeHost),
     ("completion.child", JobPlacement::RuntimeHost),
     ("completion.group", JobPlacement::RuntimeHost),
+    ("agent.resume", JobPlacement::RuntimeHost),
 ];
 
 /// Every production `JobHandler` struct name across all crates' `src/`.
 const EXPECTED_HANDLER_TYPES: &[&str] = &[
+    "AgentResumeJob",
     "AttachmentIdempotencySweepJob",
     "AutoArchiveJob",
     "AutoCommitJob",

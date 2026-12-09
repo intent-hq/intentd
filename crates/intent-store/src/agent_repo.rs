@@ -17,7 +17,29 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::event_repo::{SqliteEventTx, TxEvents};
+use crate::keyed_job_repo::{KeyedKind, KeyedKindSql};
 use crate::{enum_from_db, enum_to_db, AgentSessionSummary, FullAgentSessionRow, Store};
+
+/// The job kind for interrupted-agent startup resumes (`agent.resume`, key:
+/// agent id).
+pub const AGENT_RESUME_JOB_KIND: &str = "agent.resume";
+
+/// Reconcile for `agent.resume`: startup seeding creates rows when
+/// resume-on-start is enabled (`insert_missing` is empty); orphan rows whose
+/// `interrupted_agent` row is gone or no longer pending are deleted.
+pub const AGENT_RESUME_KEYED_KIND: KeyedKind = KeyedKind {
+    kind: AGENT_RESUME_JOB_KIND,
+    sqlite: KeyedKindSql {
+        insert_missing: "",
+        delete_orphans: "DELETE FROM job WHERE kind = 'agent.resume' \
+            AND NOT EXISTS (SELECT 1 FROM interrupted_agent WHERE agent_id = job.job_key AND resolution = 'pending')",
+    },
+    postgres: KeyedKindSql {
+        insert_missing: "",
+        delete_orphans: "DELETE FROM job WHERE tenant_id = $1 AND kind = 'agent.resume' \
+            AND NOT EXISTS (SELECT 1 FROM interrupted_agent WHERE tenant_id = $1 AND agent_id = job.job_key AND resolution = 'pending')",
+    },
+};
 
 /// Where an attention request raised at a given time stands
 /// ([`Store::surface_attention_request`]).

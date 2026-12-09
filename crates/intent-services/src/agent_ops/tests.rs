@@ -50870,7 +50870,7 @@ async fn startup_resume_reservations_hide_only_candidates_and_release_on_drop() 
         .insert_interrupted_agent(&first, &ws, "active", &now_iso())
         .await
         .unwrap();
-    let reservations = svc.prepare_startup_resume().await.unwrap();
+    assert_eq!(svc.seed_startup_agent_resume_jobs().await.unwrap(), 1);
     assert_eq!(
         svc.clone().agent_list_interrupted().await.unwrap()["agents"],
         json!([])
@@ -50891,7 +50891,7 @@ async fn startup_resume_reservations_hide_only_candidates_and_release_on_drop() 
     let listed = svc.agent_list_interrupted().await.unwrap();
     assert_eq!(listed["agents"].as_array().unwrap().len(), 1);
     assert_eq!(listed["agents"][0]["agentId"], json!(later));
-    drop(reservations);
+    svc.clear_startup_agent_resume_jobs().await.unwrap();
     assert_eq!(
         svc.agent_list_interrupted().await.unwrap()["agents"]
             .as_array()
@@ -50915,9 +50915,12 @@ async fn startup_resume_failure_is_visible_and_retryable_while_other_candidates_
     svc.agent_retire_op(failed.clone(), Some(ws.clone()), None)
         .await
         .unwrap();
-    let reservations = svc.prepare_startup_resume().await.unwrap();
+    assert_eq!(svc.seed_startup_agent_resume_jobs().await.unwrap(), 2);
     assert!(svc.resume_interrupted_agent(&failed).await.is_err());
-    reservations.finished(&failed);
+    svc.store
+        .delete_keyed_job(crate::agent_resume_job::AGENT_RESUME_JOB, &failed.0)
+        .await
+        .unwrap();
     let listed = svc.agent_list_interrupted().await.unwrap();
     assert_eq!(listed["agents"].as_array().unwrap().len(), 1);
     assert_eq!(listed["agents"][0]["agentId"], json!(failed));
@@ -50929,7 +50932,7 @@ async fn startup_resume_failure_is_visible_and_retryable_while_other_candidates_
         svc.agent_list_interrupted().await.unwrap()["agents"],
         json!([])
     );
-    drop(reservations);
+    svc.clear_startup_agent_resume_jobs().await.unwrap();
     assert_eq!(
         svc.agent_list_interrupted().await.unwrap()["agents"][0]["agentId"],
         json!(waiting)
@@ -50944,7 +50947,7 @@ async fn startup_resume_and_manual_resolution_have_one_winner() {
         .insert_interrupted_agent(&id, &ws, "active", &now_iso())
         .await
         .unwrap();
-    let _reservations = svc.prepare_startup_resume().await.unwrap();
+    assert_eq!(svc.seed_startup_agent_resume_jobs().await.unwrap(), 1);
     let (automatic, manual) = tokio::join!(
         svc.resume_interrupted_agent(&id),
         svc.agent_resolve_interrupted(Some(vec![id.0.clone()]), None)
@@ -50976,8 +50979,7 @@ async fn startup_resume_and_manual_resolution_have_one_winner() {
 async fn startup_resume_enumeration_failure_installs_no_reservations() {
     let (_t, svc, _ws) = setup().await;
     svc.store.close().await;
-    assert!(svc.prepare_startup_resume().await.is_err());
-    assert!(svc.startup_resume_candidates.lock().unwrap().is_empty());
+    assert!(svc.seed_startup_agent_resume_jobs().await.is_err());
 }
 
 #[intent_test_macros::daemon_test]
@@ -50988,7 +50990,7 @@ async fn startup_resume_and_manual_abandon_have_no_losing_side_effects() {
         .insert_interrupted_agent(&id, &ws, "active", &now_iso())
         .await
         .unwrap();
-    let _reservations = svc.prepare_startup_resume().await.unwrap();
+    assert_eq!(svc.seed_startup_agent_resume_jobs().await.unwrap(), 1);
     let (automatic, abandon) = tokio::join!(
         svc.resume_interrupted_agent(&id),
         svc.abandon_interrupted_agent(&id)
@@ -51075,15 +51077,37 @@ async fn startup_resume_listing_never_exposes_a_stale_successful_candidate() {
         .insert_interrupted_agent(&id, &ws, "active", &now_iso())
         .await
         .unwrap();
-    let reservations = svc.prepare_startup_resume().await.unwrap();
+    assert_eq!(svc.seed_startup_agent_resume_jobs().await.unwrap(), 1);
     let park = crate::runtime_config::SupervisePark::new("interrupted list");
     let mut listing = svc.clone();
     listing.interrupted_list_park = Some(park.clone());
     let (result, ()) = tokio::join!(listing.agent_list_interrupted(), async {
         park.wait_reached().await;
-        svc.resume_startup_candidate(&reservations, &id)
-            .await
-            .unwrap();
+        let runner = svc
+            .spawn_agent_resume_job_runner_for_test()
+            .expect("owner runner");
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            async {
+                loop {
+                    if svc
+                        .store
+                        .job_rows_exist(crate::agent_resume_job::AGENT_RESUME_JOB, &[id.0.as_str()])
+                        .await
+                        .unwrap()
+                        .is_empty()
+                    {
+                        break;
+                    }
+                    // timing-guard: poll until the `agent.resume` job finishes
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            },
+        )
+        .await
+        .expect("agent.resume job completes");
+        runner.abort();
+        let _ = runner.await;
         park.release();
     });
     let result = result.unwrap();
@@ -51952,12 +51976,10 @@ async fn shutdown_claimed_resume_at_barrier(inside_send: bool) {
             .status,
         AgentStatus::RuntimeIdle
     );
-    let candidates = svc.prepare_startup_resume().await.unwrap();
-    let resuming = svc.clone();
-    let id = agent.clone();
-    let resume = intent_core::spawn_daemon(async move {
-        resuming.resume_startup_candidate(&candidates, &id).await
-    });
+    assert_eq!(svc.seed_startup_agent_resume_jobs().await.unwrap(), 1);
+    let runner = svc
+        .spawn_agent_resume_job_runner_for_test()
+        .expect("owner runner");
     park.wait_reached().await;
     assert!(
         svc.store
@@ -51975,18 +51997,31 @@ async fn shutdown_claimed_resume_at_barrier(inside_send: bool) {
     manager.checkpoint_shutdown().await;
     svc.shutdown_agent_deliveries().await;
     park.release();
-    let outcome = timeout(
+    timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
-        resume,
+        async {
+            loop {
+                if svc
+                    .store
+                    .job_rows_exist(
+                        crate::agent_resume_job::AGENT_RESUME_JOB,
+                        &[agent.0.as_str()],
+                    )
+                    .await
+                    .unwrap()
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
     )
     .await
-    .unwrap()
-    .unwrap();
+    .expect("agent.resume job finishes after shutdown unblocks park");
+    runner.abort();
+    let _ = runner.await;
     manager.shutdown().await;
-    assert!(
-        outcome.is_err(),
-        "a shutdown-parked continuation must not resolve recovery as resumed"
-    );
     assert!(
         svc.store
             .get_interrupted_agent(&agent)
@@ -52001,12 +52036,34 @@ async fn shutdown_claimed_resume_at_barrier(inside_send: bool) {
         restarted.queue_snapshot(&agent).is_empty(),
         "no duplicate continuation may be stranded in an ordinary queue"
     );
-    let candidates = restarted.prepare_startup_resume().await.unwrap();
-    assert_eq!(candidates.ids(), std::slice::from_ref(&agent));
-    restarted
-        .resume_startup_candidate(&candidates, &agent)
-        .await
-        .unwrap();
+    assert_eq!(restarted.seed_startup_agent_resume_jobs().await.unwrap(), 1);
+    let runner2 = restarted
+        .spawn_agent_resume_job_runner_for_test()
+        .expect("restarted owner runner");
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if restarted
+                    .store
+                    .job_rows_exist(
+                        crate::agent_resume_job::AGENT_RESUME_JOB,
+                        &[agent.0.as_str()],
+                    )
+                    .await
+                    .unwrap()
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("restarted agent.resume job finishes");
+    runner2.abort();
+    let _ = runner2.await;
     assert!(restarted
         .store
         .get_interrupted_agent(&agent)

@@ -464,12 +464,48 @@ impl PgStore {
             .collect())
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub async fn delete_keyed_job(&self, kind: &str, key: &str) -> Result<bool> {
         let mut tx: WriteTx = self.begin_owner_write().await?;
         let deleted = delete_keyed_job_tx(&mut tx, self.tenant(), kind, key).await?;
         tx.commit().await.map_err(db)?;
         Ok(deleted)
+    }
+
+    pub async fn delete_keyed_jobs_by_kind(&self, kind: &str) -> Result<u64> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        let deleted = sqlx::query("DELETE FROM job WHERE tenant_id = $1 AND kind = $2")
+            .bind(self.tenant())
+            .bind(kind)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal("delete keyed jobs by kind"))?
+            .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(deleted)
+    }
+
+    pub async fn has_pending_completion_recovery_jobs(&self) -> Result<bool> {
+        let mut tx = self.begin().await?;
+        let found: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+               SELECT 1 FROM job \
+               WHERE tenant_id = $1 AND state = 'scheduled' \
+                 AND kind IN ($2, $3) \
+                 AND CASE \
+                   WHEN payload IS NOT NULL AND pg_input_is_valid(payload, 'jsonb') \
+                     THEN payload::jsonb->>'origin' = 'recovery' \
+                   ELSE false \
+                 END \
+             )",
+        )
+        .bind(self.tenant())
+        .bind(crate::completion_watch_repo::COMPLETION_CHILD_JOB_KIND)
+        .bind(crate::completion_watch_repo::COMPLETION_GROUP_JOB_KIND)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal("has pending completion recovery jobs"))?;
+        tx.commit().await.map_err(db)?;
+        Ok(found)
     }
 
     #[cfg(any(test, feature = "test-support"))]

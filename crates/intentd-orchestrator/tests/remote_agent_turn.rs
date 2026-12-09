@@ -979,9 +979,23 @@ async fn a_claimed_tenant_resumes_an_interrupted_agent_exactly_once() {
         },
     )
     .await;
-    tokio::time::timeout(wait(), second.runtime().recovered())
-        .await
-        .expect("the second claim's recovery finishes");
+    tokio::time::timeout(wait(), async {
+        loop {
+            let pending = second
+                .services()
+                .store()
+                .job_rows_exist(intent_store::AGENT_RESUME_JOB_KIND, &[agent_id.0.as_str()])
+                .await
+                .unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            // timing-guard: poll until the seeded `agent.resume` job completes
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the second claim's agent.resume job finishes");
     assert_eq!(continuations(second.services(), &agent_id).await, 1);
     assert!(
         second
@@ -1025,9 +1039,16 @@ async fn a_claimed_tenant_resumes_an_interrupted_agent_exactly_once() {
         "3.sock",
     )
     .await;
-    tokio::time::timeout(wait(), third.runtime().recovered())
-        .await
-        .expect("the third claim's recovery finishes");
+    assert!(
+        third
+            .services()
+            .store()
+            .job_rows_exist(intent_store::AGENT_RESUME_JOB_KIND, &[agent_id.0.as_str()],)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the third claim seeds no agent.resume job for an already-resumed agent"
+    );
     assert_eq!(
         continuations(third.services(), &agent_id).await,
         1,
