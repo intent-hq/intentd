@@ -181,45 +181,52 @@ impl Services {
             let status = launch_status(&resolve_provider_launch(provider.id, &settings));
             launchable.push((provider, status));
         }
-        // Probes run in parallel and abort with this future.
-        // request-scope: allow — joined in place; provider sign-in probes, no store access
+        // Sign-in probes and model listings run in parallel across providers
+        // and abort with this future, so slow or npx-fallback providers do not
+        // stack sequentially inside a single report refresh.
+        // request-scope: allow — joined in place; per-provider sign-in and model discovery probes
         let mut probes = tokio::task::JoinSet::new();
         for (index, (provider, status)) in launchable.iter().enumerate() {
             if *status == ProviderStatus::Unknown {
                 let id = provider.id;
                 let override_path = settings.providers.paths.get(id).cloned();
+                let svc = self.clone();
                 probes.spawn(async move {
-                    (
-                        index,
-                        crate::provider_auth::default_sign_in(id, override_path).await,
-                    )
+                    let sign_in = crate::provider_auth::default_sign_in(id, override_path).await;
+                    let models = match svc.models_list_op(Some(id.to_owned()), false).await {
+                        Ok(response) => reported_models(&response),
+                        Err(_) => (Vec::new(), std::collections::BTreeMap::new(), true),
+                    };
+                    (index, sign_in, models)
                 });
             }
         }
         let mut sign_ins = vec![DefaultSignIn::default(); launchable.len()];
+        let mut discovered: Vec<_> = launchable
+            .iter()
+            .map(|(_, launch)| {
+                (
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                    *launch == ProviderStatus::Unknown,
+                )
+            })
+            .collect();
         while let Some(joined) = probes.join_next().await {
-            if let Ok((index, sign_in)) = joined {
+            if let Ok((index, sign_in, models)) = joined {
                 sign_ins[index] = sign_in;
+                discovered[index] = models;
             }
         }
         let mut providers = Vec::new();
-        for ((provider, launch), sign_in) in launchable.into_iter().zip(sign_ins) {
+        for (((provider, launch), sign_in), (models, model_labels, models_stale)) in
+            launchable.into_iter().zip(sign_ins).zip(discovered)
+        {
             let visible = intent_providers::gated_reason_with_env(provider, &|var| {
                 std::env::var_os(var).is_some()
             })
             .is_none();
             let status = provider_status(launch, sign_in, auth_failures.get(provider.id).copied());
-            let (models, model_labels, models_stale) = if launch == ProviderStatus::Unknown {
-                match self
-                    .models_list_op(Some(provider.id.to_owned()), false)
-                    .await
-                {
-                    Ok(response) => reported_models(&response),
-                    Err(_) => (Vec::new(), std::collections::BTreeMap::new(), true),
-                }
-            } else {
-                (Vec::new(), std::collections::BTreeMap::new(), false)
-            };
             providers.push(ProviderCapability {
                 id: provider.id.to_owned(),
                 visible,
