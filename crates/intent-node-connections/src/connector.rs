@@ -1585,19 +1585,20 @@ impl Shared {
         loop {
             let (tx, rx) = oneshot::channel();
             lock(&self.steer_waiters).insert(request.request_id, tx);
-            let answer = async {
+            // The deadline covers the send too: a full outbound queue waits
+            // for capacity with no bound of its own.
+            let answer = tokio::time::timeout_at(answer_by, async {
                 link.send(&LinkFrame::Steer(request.clone())).await?;
-                tokio::time::timeout_at(answer_by, rx)
-                    .await
-                    .map_err(|_| {
-                        Error::Internal(format!(
-                            "{}: the machine did not answer the steer",
-                            link::codes::TIMEOUT
-                        ))
-                    })?
+                rx.await
                     .map_err(|_| Error::Internal(link::codes::CLOSED.into()))
-            }
-            .await;
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Internal(format!(
+                    "{}: the machine did not answer the steer",
+                    link::codes::TIMEOUT
+                )))
+            });
             lock(&self.steer_waiters).remove(&request.request_id);
             let error = match answer {
                 Ok(reply) => return Ok(reply),
@@ -1613,6 +1614,7 @@ impl Shared {
                 .await
                 .filter(|next| next.binding().generation != ended)
                 .filter(|next| next.protocol() >= intent_core::node_link::STEER_RESEND_PROTOCOL)
+                .filter(|_| tokio::time::Instant::now() < give_up_by)
             else {
                 return Err(error);
             };
