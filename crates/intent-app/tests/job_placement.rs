@@ -32,6 +32,7 @@ const EXPECTED_PLACEMENTS: &[(&str, JobPlacement)] = &[
     ("hook", JobPlacement::Any),
     ("hook.wake-outbox", JobPlacement::Any),
     ("git.root-maintenance", JobPlacement::RuntimeHost),
+    ("git.tracked-changes-sweep", JobPlacement::RuntimeHost),
     ("pr.monitor", JobPlacement::RuntimeHost),
 ];
 
@@ -50,6 +51,7 @@ const EXPECTED_HANDLER_TYPES: &[&str] = &[
     "PrimaryIdentityRefreshJob",
     "ReconcileKeyedJobsJob",
     "TokenUsageScanJob",
+    "TrackedChangesSweepJob",
 ];
 
 #[test]

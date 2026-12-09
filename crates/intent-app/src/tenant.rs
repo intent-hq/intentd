@@ -24,6 +24,7 @@ use intent_services::pr_refresh_job::PrRefreshJob;
 use intent_services::primary_identity_refresh::PrimaryIdentityRefreshJob;
 use intent_services::retention::{EventRetentionJob, IdempotencyReapJob, TenantSweepTiming};
 use intent_services::token_usage_scan::TokenUsageScanJob;
+use intent_services::tracked_changes_sweep::TrackedChangesSweepJob;
 use intent_services::Services;
 use tokio::task::{AbortHandle, JoinHandle};
 
@@ -123,15 +124,8 @@ const BACKGROUND_LOOPS: &[BackgroundLoop] = &[
         gate: LoopGate::Orchestration,
         start: Services::spawn_agent_locks_loop,
     },
-    // Stale tracked-change sweep (intent-hq/intent#7266): shortly after
-    // startup and then periodically, delete working-stage attribution rows
-    // whose path git reports clean (ignored, deleted, reverted, committed
-    // outside the daemon). Aborted on clean shutdown.
-    BackgroundLoop {
-        name: "tracked_changes_sweep",
-        gate: LoopGate::Orchestration,
-        start: Services::spawn_tracked_changes_sweep_loop,
-    },
+    // Stale tracked-change sweep (intent-hq/intent#7266) runs as the periodic
+    // RuntimeHost job `git.tracked-changes-sweep`: see `shared_jobs`.
     // Script output cleanup: at startup delete the on-disk output of
     // workspaces that no longer exist, then hourly delete run logs older than
     // `scripts.outputRetentionHours` (read live; `0` disables), keeping the
@@ -391,8 +385,10 @@ pub fn start_background(
 ///   as their loops were, so none when `orchestration` refuses (node mode).
 /// - The git-root maintenance ([`GitRootMaintenanceJob`], every three
 ///   minutes: submodule auto-detect, prune and commit-SHA backfill, active
-///   workspaces each run and all of them every tenth): orchestration work,
-///   as the PR refresh it moved out of is, so none in node mode.
+///   workspaces each run and all of them every tenth) and the stale
+///   tracked-changes sweep ([`TrackedChangesSweepJob`], every 30 minutes,
+///   first after 120 s, two-pass confirmation in process memory):
+///   orchestration work on the runtime host, so none in node mode.
 /// - The background PR refresh ([`PrRefreshJob`]): the keyed `pr.refresh`
 ///   kind (class forge, one row per workspace the refresh serves, due at the
 ///   workspace's check interval): orchestration work, as the loop it
@@ -433,6 +429,10 @@ pub fn shared_jobs(
             timing.git_root_maintenance_interval,
             timing.git_root_maintenance_start_delay,
         )));
+        jobs.push(Arc::new(TrackedChangesSweepJob::new(
+            timing.tracked_changes_sweep_interval,
+            timing.tracked_changes_sweep_start_delay,
+        )));
         jobs.push(Arc::new(
             intent_services::jobs::reconcile::ReconcileKeyedJobsJob::new(
                 intent_services::jobs::reconcile::RECONCILE_KEYED_PERIOD,
@@ -456,14 +456,15 @@ pub fn shared_jobs(
 /// (nothing is counted), and on a replica, which runs no jobs
 /// ([`Services::spawn_job_runner`] refuses there and counts the refusal).
 ///
-/// Nine periodic jobs, all of the upkeep class, share its cap
+/// Ten periodic jobs, all of the upkeep class, share its cap
 /// ([`JobCaps::upkeep`](intent_services::jobs::JobCaps), 2): each job is
 /// single-flight under its own lease, so no job can hold both places, and
 /// the earliest due job takes the next free place: a long run delays the
 /// others, it cannot starve them. The long ones are the scan,
 /// the auto-archive sweep (a git check per idle workspace), the
-/// auto-retire sweep (a work scan and a folder removal per due workspace)
-/// and the git-root maintenance (disk and git reads per due workspace);
+/// auto-retire sweep (a work scan and a folder removal per due workspace),
+/// the git-root maintenance (disk and git reads per due workspace)
+/// and the tracked-changes sweep (git status per workspace with working rows);
 /// while two of them run, the others wait for the first to end.
 #[must_use]
 pub fn start_job_runner(
