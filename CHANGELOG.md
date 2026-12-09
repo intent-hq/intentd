@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.394] - 2026-12-09
+
+### 🧪 Testing
+
+- *(pr-monitor)* Wait for first GitHub job lease release in qualified_isolation ([#4272](https://github.com/intent-hq/intentd/pull/4272))
+
+
 ## [0.11.393] - 2026-12-09
 
 ### 🐛 Bug Fixes
