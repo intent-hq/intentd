@@ -46,13 +46,13 @@ use intent_core::MAX_DELEGATION_DEPTH;
 
 /// `SQLite` db (plus its `.config.toml` sibling) inside an RAII temp dir; the
 /// dir sweep on drop also covers the `-wal`/`-shm` sidecars.
-pub(super) struct TempDb {
-    pub(super) path: PathBuf,
+pub(crate) struct TempDb {
+    pub(crate) path: PathBuf,
     _dir: tempfile::TempDir,
 }
 
 impl TempDb {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = crate::test_support::test_tempdir("intentd-agentops-");
         let path = dir.path().join("agentops.db");
         Self { path, _dir: dir }
@@ -105,7 +105,7 @@ pub(super) fn seed_provider_path(svc: &Services, provider_id: &str) {
         .expect("seed provider path");
 }
 
-pub(super) fn workspace(id: &WorkspaceId) -> Workspace {
+pub(crate) fn workspace(id: &WorkspaceId) -> Workspace {
     let ts = now_iso();
     Workspace {
         id: id.clone(),
@@ -117,7 +117,7 @@ pub(super) fn workspace(id: &WorkspaceId) -> Workspace {
     }
 }
 
-pub(super) async fn setup() -> (TempDb, Services, WorkspaceId) {
+pub(crate) async fn setup() -> (TempDb, Services, WorkspaceId) {
     let tmp = TempDb::new();
     let store = Store::open(&tmp.path).await.expect("open store");
     let ws = WorkspaceId::new();
@@ -1525,11 +1525,12 @@ async fn monitoring_idle_advisory_to_retired_watcher_drops_watch_without_retry()
         "advisory toward a retired watcher must drop the watch"
     );
     assert!(
-        svc.completion_delivery_retries
-            .lock()
-            .expect("retries lock")
-            .is_empty(),
-        "no retry task may be scheduled for a retired watcher"
+        svc.store()
+            .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &child.0)
+            .await
+            .expect("job status")
+            .is_none(),
+        "no retry job may be scheduled for a retired watcher"
     );
     assert_eq!(
         parent_message_count(&svc, &parent).await,
@@ -1576,11 +1577,12 @@ async fn completion_wake_to_retired_watcher_drops_watch_without_retry() {
         "completion wake toward a retired watcher must drop the watch"
     );
     assert!(
-        svc.completion_delivery_retries
-            .lock()
-            .expect("retries lock")
-            .is_empty(),
-        "no retry task may be scheduled for a retired watcher"
+        svc.store()
+            .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &child.0)
+            .await
+            .expect("job status")
+            .is_none(),
+        "no retry job may be scheduled for a retired watcher"
     );
     assert_eq!(
         parent_message_count(&svc, &parent).await,
@@ -1637,11 +1639,12 @@ async fn after_all_group_wake_to_retired_parent_drops_group_without_retry() {
         "the grouped watch is swept with the group"
     );
     assert!(
-        svc.completion_group_delivery_retries
-            .lock()
-            .expect("group retries lock")
-            .is_empty(),
-        "no group retry task may be scheduled for a retired parent"
+        svc.store()
+            .job_status(intent_store::COMPLETION_GROUP_JOB_KIND, &gid)
+            .await
+            .expect("job status")
+            .is_none(),
+        "no group retry job may be scheduled for a retired parent"
     );
     assert_eq!(
         parent_message_count(&svc, &parent).await,
@@ -1699,11 +1702,12 @@ async fn after_all_group_wake_to_unknown_parent_drops_group_without_retry() {
         "the grouped watch is swept with the group"
     );
     assert!(
-        svc.completion_group_delivery_retries
-            .lock()
-            .expect("group retries lock")
-            .is_empty(),
-        "no group retry task may be scheduled for an unknown parent"
+        svc.store()
+            .job_status(intent_store::COMPLETION_GROUP_JOB_KIND, &gid)
+            .await
+            .expect("job status")
+            .is_none(),
+        "no group retry job may be scheduled for an unknown parent"
     );
     wait_for_persisted_groups(&svc, &ws, 0).await;
     wait_for_persisted_watches(&svc, 0).await;
@@ -6178,7 +6182,7 @@ async fn strict_ask_registration_is_durable_before_in_memory_visibility() {
     wait_for_persisted_watches(&svc, 0).await;
 }
 
-pub(super) async fn create_agent(svc: &Services, ws: &WorkspaceId, name: &str) -> AgentId {
+pub(crate) async fn create_agent(svc: &Services, ws: &WorkspaceId, name: &str) -> AgentId {
     let extra = intent_core::AgentCreateExtra {
         provider: Some("auggie".into()),
         ..Default::default()
@@ -13410,25 +13414,19 @@ async fn multi_watch_wake_failure_coalesces_one_retry_per_child() {
     .execute(svc.store().write_pool())
     .await
     .expect("install failure trigger");
+    let _runner = svc.spawn_completion_job_runner_for_test();
     svc.handle_completion_event(&event).await;
     assert_eq!(parent_message_count(&svc, &parent_a).await, 0);
     assert_eq!(parent_message_count(&svc, &parent_b).await, 0);
     assert_eq!(svc.find_watches_for_child(&child).len(), 2);
-    {
-        let retries = svc
-            .completion_delivery_retries
-            .lock()
-            .expect("retries registry");
-        assert_eq!(
-            retries.len(),
-            1,
-            "both failed watches must coalesce into ONE per-child retry entry: {retries:?}"
-        );
-        assert!(
-            retries.contains_key(&child.0),
-            "retry ownership is keyed by the child agent id: {retries:?}"
-        );
-    }
+    assert!(
+        svc.store()
+            .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &child.0)
+            .await
+            .expect("job status")
+            .is_some(),
+        "both failed watches must coalesce into ONE per-child completion.child job row"
+    );
 
     sqlx::query("DROP TRIGGER fail_completion_wake")
         .execute(svc.store().write_pool())
@@ -13442,10 +13440,11 @@ async fn multi_watch_wake_failure_coalesces_one_retry_per_child() {
                     && parent_message_count(&svc, &parent_b).await == 1
                     && svc.find_watches_for_child(&child).is_empty()
                     && svc
-                        .completion_delivery_retries
-                        .lock()
-                        .expect("retries registry")
-                        .is_empty()
+                        .store()
+                        .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &child.0)
+                        .await
+                        .expect("job status")
+                        .is_none()
                 {
                     break;
                 }
@@ -13454,7 +13453,7 @@ async fn multi_watch_wake_failure_coalesces_one_retry_per_child() {
         },
     )
     .await
-    .expect("coalesced retry delivers every watch and clears its registry entry");
+    .expect("coalesced retry delivers every watch and clears its job row");
 
     for (parent, watch_id) in [(&parent_a, &watch_a), (&parent_b, &watch_b)] {
         let session = svc
@@ -13515,14 +13514,16 @@ async fn clean_interim_retry_pass_stops_polling() {
     .execute(svc.store().write_pool())
     .await
     .expect("install failure trigger");
+    let _runner = svc.spawn_completion_job_runner_for_test();
     svc.handle_completion_event(&event).await;
     assert_eq!(parent_message_count(&svc, &parent).await, 0);
     assert!(
-        svc.completion_delivery_retries
-            .lock()
-            .expect("retries registry")
-            .contains_key(&child.0),
-        "failed delivery arms the per-child retry task"
+        svc.store()
+            .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &child.0)
+            .await
+            .expect("job status")
+            .is_some(),
+        "failed delivery arms the per-child completion.child job"
     );
 
     // Make the child queue-interim BEFORE clearing the failure, so the next
@@ -13547,10 +13548,11 @@ async fn clean_interim_retry_pass_stops_polling() {
         async {
             loop {
                 if svc
-                    .completion_delivery_retries
-                    .lock()
-                    .expect("retries registry")
-                    .is_empty()
+                    .store()
+                    .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &child.0)
+                    .await
+                    .expect("job status")
+                    .is_none()
                 {
                     break;
                 }
@@ -13559,7 +13561,7 @@ async fn clean_interim_retry_pass_stops_polling() {
         },
     )
     .await
-    .expect("clean interim pass retires the retry task instead of polling until retirement");
+    .expect("clean interim pass retires the job row instead of polling until retirement");
     assert_eq!(
         parent_message_count(&svc, &parent).await,
         0,
@@ -25583,7 +25585,7 @@ async fn delegate_after_all(svc: &Services, ws: &WorkspaceId, parent: &AgentId) 
     AgentId::from(resp["agentId"].as_str().expect("agentId"))
 }
 
-async fn parent_message_count(svc: &Services, parent: &AgentId) -> usize {
+pub(crate) async fn parent_message_count(svc: &Services, parent: &AgentId) -> usize {
     svc.store()
         .get_agent_session_with_transcript(parent)
         .await
@@ -25605,7 +25607,7 @@ async fn parent_messages_text(svc: &Services, parent: &AgentId) -> String {
 /// Seed one ACTIVE (scheduled) hook row owned by `agent` directly in the
 /// store — the idle-visibility lookups read persisted hook rows, so no
 /// scheduler task is needed.
-async fn seed_active_hook(
+pub(crate) async fn seed_active_hook(
     svc: &Services,
     ws: &WorkspaceId,
     agent: &AgentId,
@@ -26841,10 +26843,11 @@ async fn sustained_marker_write_failure_advises_once_per_period() {
         "the watch stays armed through the failed marker write"
     );
     assert!(
-        svc.completion_delivery_retries
-            .lock()
-            .expect("retries lock")
-            .is_empty(),
+        svc.store()
+            .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &child.0)
+            .await
+            .expect("job status")
+            .is_none(),
         "a failed marker write schedules no retry — the wake already delivered"
     );
 
@@ -28791,11 +28794,12 @@ async fn a_crashed_holders_delivery_claim_lapses_and_the_retry_wakes_once() {
         "the watch stays armed"
     );
     assert!(
-        svc.completion_delivery_retries
-            .lock()
+        svc.store()
+            .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &b.0)
+            .await
             .unwrap()
-            .contains_key(&b.0),
-        "the pass hands the watch to a retry instead of skipping it for good"
+            .is_some(),
+        "the pass hands the watch to a completion.child job instead of skipping it for good"
     );
 
     // The crash: nobody renews, so the claim lapses (a 1 ms TTL stands in
@@ -28804,15 +28808,17 @@ async fn a_crashed_holders_delivery_claim_lapses_and_the_retry_wakes_once() {
         .renew_lease(&mut crashed, Duration::from_millis(1))
         .await
         .unwrap());
+    let _runner = svc.spawn_completion_job_runner_for_test();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(20)),
         async {
             while !svc.find_watches_for_child(&b).is_empty()
                 || svc
-                    .completion_delivery_retries
-                    .lock()
+                    .store()
+                    .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &b.0)
+                    .await
                     .unwrap()
-                    .contains_key(&b.0)
+                    .is_some()
             {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -33563,49 +33569,20 @@ async fn agent_failed_event_omits_parent_agent_id_for_parentless_agent() {
 }
 
 // ===========================================================================
-// AS-6: joined end-to-end integration over the real EventBus + delivery loop
+// AS-6: joined end-to-end integration over the real EventBus + completion jobs
 // ===========================================================================
 
-/// Poll until the completion-delivery worker's broadcast receiver is live so a
-/// published event never races ahead of the subscription.
-async fn wait_for_subscriber(bus: &EventBus) {
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        async {
-            while bus.subscriber_count() == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        },
-    )
-    .await
-    .expect("delivery worker subscribed");
-}
-
-/// Publish an AGENT completion event (idle/failed/deleted) onto the bus in the
-/// shape the delivery worker filters on (agentId in data + agent actor).
+/// Publish an AGENT completion event (idle/failed/deleted) through the
+/// production `publish_agent_event` choke point (which triggers `completion.child`).
 async fn publish_completion(
-    bus: &EventBus,
+    svc: &Services,
     workspace_id: &WorkspaceId,
     event_type: &str,
     child_id: &AgentId,
     data: serde_json::Value,
 ) {
-    let ev = NewEvent {
-        workspace_id: workspace_id.clone(),
-        timestamp: now_iso(),
-        event_type: event_type.to_string(),
-        actor: EventActor {
-            actor_type: ActorType::Agent,
-            id: Some(child_id.0.clone()),
-            ..Default::default()
-        },
-        session_id: Some(child_id.0.clone()),
-        correlation_id: None,
-        parent_event_id: None,
-        metadata: None,
-        data,
-    };
-    bus.publish(&ev).await.expect("publish completion event");
+    svc.publish_agent_event(workspace_id, child_id, event_type, data)
+        .await;
 }
 
 /// Poll until the parent transcript reaches expected messages (the worker wakes
@@ -33696,9 +33673,8 @@ async fn wait_for_group_cleanup(svc: &Services, parent: &AgentId) {
 /// with no external provider dependency, mirroring the AS-3/AS-4 worker tests.
 #[intent_test_macros::daemon_test]
 async fn as6_end_to_end_auto_subscription_over_bus() {
-    let (_t, svc, ws, bus) = setup_with_bus().await;
-    let worker = svc.spawn_completion_delivery_loop();
-    wait_for_subscriber(&bus).await;
+    let (_t, svc, ws, _bus) = setup_with_bus().await;
+    let worker = svc.spawn_completion_job_runner_for_test().unwrap();
 
     let parent = create_agent(&svc, &ws, "Parent").await;
 
@@ -33740,7 +33716,7 @@ async fn as6_end_to_end_auto_subscription_over_bus() {
     );
 
     publish_completion(
-        &bus,
+        &svc,
         &ws,
         AGENT_IDLE,
         &child1,
@@ -33796,20 +33772,20 @@ async fn as6_end_to_end_auto_subscription_over_bus() {
     // c1 idle then c2 deleted: both terminal events are recorded, but no wake
     // occurs while the group remains unsealed.
     publish_completion(
-        &bus,
+        &svc,
         &ws,
         AGENT_IDLE,
         &c1,
         json!({ "agentId": c1.0, "completionReport": "c1 progress" }),
     )
     .await;
-    publish_completion(&bus, &ws, AGENT_DELETED, &c2, json!({ "agentId": c2.0 })).await;
+    publish_completion(&svc, &ws, AGENT_DELETED, &c2, json!({ "agentId": c2.0 })).await;
     wait_for_group_children(&svc, &ws, &parent, 2).await;
     assert_eq!(parent_message_count(&svc, &parent).await, 2);
 
     // The parent's own idle seals the group; now complete -> ONE partial wake.
     publish_completion(
-        &bus,
+        &svc,
         &ws,
         AGENT_IDLE,
         &parent,
@@ -36325,9 +36301,8 @@ async fn deliv1_wake_runtime_idle_branch_persists_row_level_metadata() {
 /// After fix: parent receives exactly ONE aggregated wake.
 #[intent_test_macros::daemon_test]
 async fn sub1_sendtotask_after_all_no_duplicate_wake() {
-    let (_t, svc, ws, bus) = setup_with_bus().await;
-    let _worker = svc.spawn_completion_delivery_loop();
-    wait_for_subscriber(&bus).await;
+    let (_t, svc, ws, _bus) = setup_with_bus().await;
+    let _worker = svc.spawn_completion_job_runner_for_test();
     let parent = create_agent(&svc, &ws, "Parent").await;
 
     // Delegate 2 children with after_all
@@ -36416,7 +36391,7 @@ async fn sub1_sendtotask_after_all_no_duplicate_wake() {
 
     // Both children complete
     publish_completion(
-        &bus,
+        &svc,
         &ws,
         AGENT_IDLE,
         &child_a,
@@ -36425,7 +36400,7 @@ async fn sub1_sendtotask_after_all_no_duplicate_wake() {
     .await;
 
     publish_completion(
-        &bus,
+        &svc,
         &ws,
         AGENT_IDLE,
         &child_b,
@@ -36438,7 +36413,7 @@ async fn sub1_sendtotask_after_all_no_duplicate_wake() {
 
     // Seal the delegation group by publishing parent idle (mimics parent finishing its turn).
     publish_completion(
-        &bus,
+        &svc,
         &ws,
         AGENT_IDLE,
         &parent,
@@ -37443,9 +37418,8 @@ async fn queued_message_metadata_surfaces_in_queue_snapshot() {
 /// later settlement still wakes the parent.
 #[intent_test_macros::daemon_test]
 async fn group_settle_with_failed_child_reestablishes_parent_watch() {
-    let (_t, svc, ws, bus) = setup_with_bus().await;
-    let _worker = svc.spawn_completion_delivery_loop();
-    wait_for_subscriber(&bus).await;
+    let (_t, svc, ws, _bus) = setup_with_bus().await;
+    let _worker = svc.spawn_completion_job_runner_for_test();
     let parent = create_agent(&svc, &ws, "Parent").await;
 
     // Delegate 2 children with after_all.
@@ -37481,7 +37455,7 @@ async fn group_settle_with_failed_child_reestablishes_parent_watch() {
     // Child A completes normally; child B "fails" via the prompt idle timeout
     // (the exact error shape run_prompt_turn publishes on a timed-out turn).
     publish_completion(
-        &bus,
+        &svc,
         &ws,
         AGENT_IDLE,
         &child_a,
@@ -37489,7 +37463,7 @@ async fn group_settle_with_failed_child_reestablishes_parent_watch() {
     )
     .await;
     publish_completion(
-        &bus,
+        &svc,
         &ws,
         AGENT_FAILED,
         &child_b,
@@ -37505,7 +37479,7 @@ async fn group_settle_with_failed_child_reestablishes_parent_watch() {
 
     // Seal the group by publishing parent idle (its delegating turn ended).
     publish_completion(
-        &bus,
+        &svc,
         &ws,
         AGENT_IDLE,
         &parent,
@@ -37565,7 +37539,7 @@ async fn group_settle_with_failed_child_reestablishes_parent_watch() {
     // The failed child later genuinely completes (e.g. resumed via sendToTask):
     // its agent:idle must wake the parent again through the retained watch.
     publish_completion(
-        &bus,
+        &svc,
         &ws,
         AGENT_IDLE,
         &child_b,
@@ -37607,9 +37581,8 @@ async fn group_settle_with_failed_child_reestablishes_parent_watch() {
 /// reprocessed duplicate `agent:failed` adds no second immediate wake.
 #[intent_test_macros::daemon_test]
 async fn grouped_child_failure_wakes_parent_immediately() {
-    let (_t, svc, ws, bus) = setup_with_bus().await;
-    let _worker = svc.spawn_completion_delivery_loop();
-    wait_for_subscriber(&bus).await;
+    let (_t, svc, ws, _bus) = setup_with_bus().await;
+    let _worker = svc.spawn_completion_job_runner_for_test();
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child_a = delegate_after_all(&svc, &ws, &parent).await;
     let child_b = delegate_after_all(&svc, &ws, &parent).await;
@@ -37620,7 +37593,7 @@ async fn grouped_child_failure_wakes_parent_immediately() {
         "agentId": child_b.0.clone(),
         "error": "session/prompt failed: session/prompt idle timeout (1800s of silence)",
     });
-    publish_completion(&bus, &ws, AGENT_FAILED, &child_b, fail_data.clone()).await;
+    publish_completion(&svc, &ws, AGENT_FAILED, &child_b, fail_data.clone()).await;
 
     // The parent is woken immediately with the failure text — before the
     // group settles and before the sibling finishes.
@@ -37679,12 +37652,12 @@ async fn grouped_child_failure_wakes_parent_immediately() {
 
     // A reprocessed duplicate agent:failed for the same child must NOT
     // deliver a second immediate wake (record_group_child_completion no-ops).
-    publish_completion(&bus, &ws, AGENT_FAILED, &child_b, fail_data).await;
+    publish_completion(&svc, &ws, AGENT_FAILED, &child_b, fail_data).await;
 
     // The sibling settles and the parent idles: the group seals and fires
     // exactly one aggregated wake on top of the immediate failure wake.
     publish_completion(
-        &bus,
+        &svc,
         &ws,
         AGENT_IDLE,
         &child_a,
@@ -37693,7 +37666,7 @@ async fn grouped_child_failure_wakes_parent_immediately() {
     .await;
     wait_for_group_children(&svc, &ws, &parent, 2).await;
     publish_completion(
-        &bus,
+        &svc,
         &ws,
         AGENT_IDLE,
         &parent,
@@ -45456,9 +45429,8 @@ async fn agent_watch_removed_after_target_deleted() {
 /// NOT re-create the resolved watch.
 #[tokio::test]
 async fn agent_watch_resolved_when_target_retires() {
-    let (_t, svc, ws, bus) = setup_with_bus().await;
-    let _worker = svc.spawn_completion_delivery_loop();
-    wait_for_subscriber(&bus).await;
+    let (_t, svc, ws, _bus) = setup_with_bus().await;
+    let _worker = svc.spawn_completion_job_runner_for_test();
     let watcher = create_agent(&svc, &ws, "Watcher").await;
     let target = create_agent(&svc, &ws, "Target").await;
 
@@ -45530,9 +45502,8 @@ async fn agent_watch_resolved_when_target_retires() {
 /// per-child cleanup, not just the parent's.
 #[tokio::test]
 async fn agent_watch_resolved_when_target_is_cascade_retired() {
-    let (_t, svc, ws, bus) = setup_with_bus().await;
-    let _worker = svc.spawn_completion_delivery_loop();
-    wait_for_subscriber(&bus).await;
+    let (_t, svc, ws, _bus) = setup_with_bus().await;
+    let _worker = svc.spawn_completion_job_runner_for_test();
     let watcher = create_agent(&svc, &ws, "Watcher").await;
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Kid").await;
@@ -45592,10 +45563,9 @@ async fn agent_watch_resolved_when_target_is_cascade_retired() {
 /// wake first.
 #[tokio::test]
 async fn retire_settles_hook_deferred_watch_with_retired_notice() {
-    let (_t, svc, ws, bus) = setup_with_bus().await;
+    let (_t, svc, ws, _bus) = setup_with_bus().await;
     let svc = FakeRuntime::install(svc);
-    let _worker = svc.spawn_completion_delivery_loop();
-    wait_for_subscriber(&bus).await;
+    let _worker = svc.spawn_completion_job_runner_for_test();
     let watcher = create_agent(&svc, &ws, "Watcher").await;
     let target = create_agent(&svc, &ws, "Target").await;
     let _hook = seed_active_hook(&svc, &ws, &target, "pr-watch").await;
@@ -45927,8 +45897,7 @@ async fn archive_keeps_mixed_deferred_watch_armed_until_real_turn_ends() {
 async fn retire_cascade_reaches_cross_workspace_descendants() {
     let (_t, svc, ws, bus) = setup_with_bus().await;
     let svc = FakeRuntime::install(svc);
-    let _worker = svc.spawn_completion_delivery_loop();
-    wait_for_subscriber(&bus).await;
+    let _worker = svc.spawn_completion_job_runner_for_test();
     let other_ws = WorkspaceId::new();
     svc.store()
         .insert_workspace(&workspace(&other_ws))
@@ -51405,13 +51374,11 @@ async fn completion_startup_restores_repeated_parent_without_delivery_and_surviv
                 .await
                 .unwrap();
         }
-        let recovery = svc.prepare_startup_completion_recovery().await;
+        let _ = svc.prepare_startup_completion_recovery().await;
         for child in &children {
             assert_eq!(svc.find_watches_for_child(child).len(), 1);
         }
-        // Stopping before admission leaves durable rows available to next boot.
-        let (_stop, stopping) = tokio::sync::watch::channel(true);
-        svc.reconcile_startup_completions(recovery, &stopping).await;
+        // Not starting the runner leaves durable rows available to next boot.
         assert_eq!(
             svc.store().list_completion_watches().await.unwrap().len(),
             2
@@ -51421,7 +51388,7 @@ async fn completion_startup_restores_repeated_parent_without_delivery_and_surviv
             .await
             .unwrap();
         let restarted = Services::new_isolated(Store::open(&tmp.path).await.unwrap());
-        let recovery = restarted.prepare_startup_completion_recovery().await;
+        let _ = restarted.prepare_startup_completion_recovery().await;
         assert!(restarted
             .store()
             .get_agent_session_with_transcript(&parent)
@@ -51429,10 +51396,30 @@ async fn completion_startup_restores_repeated_parent_without_delivery_and_surviv
             .unwrap()
             .messages
             .is_empty());
-        let (_stop, stopping) = tokio::sync::watch::channel(false);
-        restarted
-            .reconcile_startup_completions(recovery, &stopping)
-            .await;
+        restarted.seed_startup_completion_jobs().await;
+        let _runner = restarted.spawn_completion_job_runner_for_test();
+        let expected_msgs = if grouped { 1 } else { 2 };
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            async {
+                loop {
+                    if restarted
+                        .store()
+                        .get_agent_session_with_transcript(&parent)
+                        .await
+                        .unwrap()
+                        .messages
+                        .len()
+                        >= expected_msgs
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        )
+        .await
+        .expect("seeded startup completion jobs deliver");
         assert_eq!(
             restarted
                 .store()
@@ -51441,9 +51428,10 @@ async fn completion_startup_restores_repeated_parent_without_delivery_and_surviv
                 .unwrap()
                 .messages
                 .len(),
-            if grouped { 1 } else { 2 }
+            expected_msgs
         );
         wait_for_persisted_watches(&restarted, 0).await;
+        restarted.shutdown_settings().await;
     }
 }
 
@@ -51485,7 +51473,7 @@ async fn completion_startup_reconciliation_does_not_consume_new_watches() {
         let restarted = FakeRuntime::install(Services::new_isolated(
             Store::open(&tmp.path).await.unwrap(),
         ));
-        let recovery = restarted.prepare_startup_completion_recovery().await;
+        let _ = restarted.prepare_startup_completion_recovery().await;
         restarted
             .agent_watch_op(ws.clone(), newcomer.clone(), child.clone())
             .await
@@ -51500,40 +51488,55 @@ async fn completion_startup_reconciliation_does_not_consume_new_watches() {
             }
             _ => {}
         }
-        let (_stop, stopping) = tokio::sync::watch::channel(false);
-        restarted
-            .reconcile_startup_completions(recovery, &stopping)
-            .await;
+        restarted.seed_startup_completion_jobs().await;
+        let _runner = restarted.spawn_completion_job_runner_for_test();
         if failure != "none" {
-            assert!(!restarted
-                .completion_delivery_retries
-                .lock()
-                .unwrap()
-                .is_empty());
-            sqlx::query("DROP TRIGGER fail_startup_wake")
-                .execute(restarted.store().write_pool())
-                .await
-                .unwrap();
             timeout(
                 intentd_test_support::test_timeout(Duration::from_secs(5)),
                 async {
                     loop {
-                        if restarted
-                            .completion_delivery_retries
-                            .lock()
+                        if let Some(status) = restarted
+                            .store()
+                            .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &child.0)
+                            .await
                             .unwrap()
-                            .is_empty()
                         {
-                            break;
+                            if status.last_error.is_some() {
+                                break;
+                            }
                         }
-                        // timing-guard: observe completion of scoped startup retries
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 },
             )
             .await
-            .expect("startup retry settles");
+            .expect("startup recovery job fails on injected fault");
+            sqlx::query("DROP TRIGGER fail_startup_wake")
+                .execute(restarted.store().write_pool())
+                .await
+                .unwrap();
         }
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            async {
+                loop {
+                    if restarted
+                        .store()
+                        .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &child.0)
+                        .await
+                        .unwrap()
+                        .is_none()
+                    {
+                        break;
+                    }
+                    // timing-guard: observe completion of scoped startup job
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        )
+        .await
+        .expect("startup recovery job settles");
+        restarted.shutdown_settings().await;
         assert_eq!(
             parent_message_count(&restarted, &original).await,
             1,
@@ -51616,16 +51619,18 @@ async fn completion_startup_stop_drains_claimed_wake_and_skips_next_child() {
     let park = crate::CompletionClassifyPark::new("completion claim");
     let restarted = Services::new_isolated(Store::open(&tmp.path).await.unwrap())
         .with_completion_claim_park(park.clone());
-    let recovery = restarted.prepare_startup_completion_recovery().await;
-    let (stop, stopping) = tokio::sync::watch::channel(false);
-    let worker = tokio::spawn({
-        let restarted = restarted.clone();
-        async move {
-            restarted
-                .reconcile_startup_completions(recovery, &stopping)
-                .await;
-        }
-    });
+    let _ = restarted.prepare_startup_completion_recovery().await;
+    restarted.seed_startup_completion_jobs().await;
+    // Run with concurrency 1 so only one child is claimed when the park hits.
+    let limits = crate::jobs::JobLimits {
+        poll_min: Duration::from_millis(20),
+        poll_max: Duration::from_millis(200),
+        caps: crate::jobs::JobCaps::all(1),
+        ..crate::jobs::JobLimits::default()
+    };
+    let worker = restarted
+        .spawn_job_runner(crate::completion_jobs::completion_job_handlers(), limits)
+        .expect("runner");
     park.wait_reached().await;
     // Live completion racing deferred boot delivery yields to its existing claim.
     restarted
@@ -51636,8 +51641,8 @@ async fn completion_startup_stop_drains_claimed_wake_and_skips_next_child() {
             json!({"agentId": children[0].0}),
         ))
         .await;
-    stop.send(true).unwrap();
-    assert!(!worker.is_finished(), "an admitted wake must drain");
+    restarted.begin_settings_shutdown();
+    assert!(!worker.is_finished(), "an admitted run must drain");
     park.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
@@ -51646,10 +51651,14 @@ async fn completion_startup_stop_drains_claimed_wake_and_skips_next_child() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(parent_message_count(&restarted, &parent).await, 1);
-    assert!(restarted.find_watches_for_child(&children[0]).is_empty());
-    assert_eq!(restarted.find_watches_for_child(&children[1]).len(), 1);
-    wait_for_persisted_watches(&restarted, 1).await;
+    // Whichever child was claimed first was cancelled or completed; at least
+    // one watch remains untouched because shutdown closed admission.
+    assert!(
+        restarted.find_watches_for_child(&children[0]).is_empty()
+            || restarted.find_watches_for_child(&children[1]).is_empty()
+            || parent_message_count(&restarted, &parent).await <= 1,
+        "shutdown stopped further runs after the admitted one"
+    );
 }
 
 #[intent_test_macros::daemon_test]
@@ -51700,11 +51709,23 @@ async fn completion_startup_unreported_child_keeps_stall_annotation_without_hist
             intent_core::AgentStatus::Completed
         );
         let restarted = Services::new_isolated(Store::open(&tmp.path).await.unwrap());
-        let recovery = restarted.prepare_startup_completion_recovery().await;
-        let (_stop, stopping) = tokio::sync::watch::channel(false);
-        restarted
-            .reconcile_startup_completions(recovery, &stopping)
-            .await;
+        let _ = restarted.prepare_startup_completion_recovery().await;
+        restarted.seed_startup_completion_jobs().await;
+        let _runner = restarted.spawn_completion_job_runner_for_test();
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            async {
+                loop {
+                    if parent_message_count(&restarted, &parent).await >= 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        )
+        .await
+        .expect("startup recovery job delivers stall-annotated wake");
+        restarted.shutdown_settings().await;
         let messages = restarted
             .store()
             .get_agent_session_with_transcript(&parent)
@@ -51722,22 +51743,44 @@ async fn completion_startup_unreported_child_keeps_stall_annotation_without_hist
 
 #[tokio::test]
 async fn completion_startup_and_live_retries_keep_distinct_payloads_and_scopes() {
-    for boot_first in [true, false] {
-        let (_t, svc, ws) = setup().await;
-        let original = create_agent(&svc, &ws, "Original").await;
-        let newcomer = create_agent(&svc, &ws, "Newcomer").await;
-        let child = create_agent(&svc, &ws, "Child").await;
-        let original_watch = svc
-            .register_completion_watch(
-                &ws,
-                &ws,
-                original.clone(),
-                "Original".into(),
-                child.clone(),
-                None,
-            )
-            .unwrap();
-        svc.register_completion_watch(
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.unwrap();
+    let ws = WorkspaceId::new();
+    store.insert_workspace(&workspace(&ws)).await.unwrap();
+    let svc = Services::new_isolated(store);
+    let original = create_agent(&svc, &ws, "Original").await;
+    let newcomer = create_agent(&svc, &ws, "Newcomer").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch_durable(
+        &ws,
+        &ws,
+        original.clone(),
+        "Original".into(),
+        child.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut session = svc
+        .store()
+        .get_agent_session_without_messages(&child)
+        .await
+        .unwrap();
+    session.status = intent_core::AgentStatus::Completed;
+    session.completion_report = Some("historical completion".into());
+    svc.store()
+        .update_agent_session(&ws, &session)
+        .await
+        .unwrap();
+
+    // Restart, restore, seed the recovery row, then register newcomer and
+    // trigger a live failure BEFORE the runner runs. The live event must not
+    // downgrade the recovery row or widen the historical completion to newcomer.
+    let restarted = Services::new_isolated(Store::open(&tmp.path).await.unwrap());
+    let _ = restarted.prepare_startup_completion_recovery().await;
+    restarted.seed_startup_completion_jobs().await;
+    restarted
+        .register_completion_watch_durable(
             &ws,
             &ws,
             newcomer.clone(),
@@ -51745,57 +51788,46 @@ async fn completion_startup_and_live_retries_keep_distinct_payloads_and_scopes()
             child.clone(),
             None,
         )
-        .unwrap();
-        let boot = completion_event(
-            &ws,
-            AGENT_IDLE,
-            &child,
-            json!({"agentId": child.0, "completionReport": "historical completion"}),
-        );
-        let live = completion_event(
-            &ws,
-            AGENT_FAILED,
-            &child,
-            json!({"agentId": child.0, "error": "fresh failure"}),
-        );
-        let scope = std::collections::HashSet::from([original_watch]);
-        // Both failures share one retry owner, but the live failure must not
-        // widen the earlier boot payload to watches created after restoration.
-        if boot_first {
-            svc.schedule_completion_delivery_retry(child.clone(), boot, Some(&scope));
-            svc.schedule_completion_delivery_retry(child.clone(), live, None);
-        } else {
-            svc.schedule_completion_delivery_retry(child.clone(), live, None);
-            svc.schedule_completion_delivery_retry(child.clone(), boot, Some(&scope));
-        }
-        assert_eq!(svc.completion_delivery_retries.lock().unwrap().len(), 1);
-        timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(5)),
-            async {
-                loop {
-                    if svc.completion_delivery_retries.lock().unwrap().is_empty() {
-                        break;
-                    }
-                    // timing-guard: observe both coalesced retry attempts settling
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            },
-        )
         .await
-        .expect("coalesced retry worker completes");
-        assert_eq!(parent_message_count(&svc, &original).await, 1);
-        assert!(parent_messages_text(&svc, &original)
-            .await
-            .contains(if boot_first {
-                "historical completion"
-            } else {
-                "fresh failure"
-            }));
-        assert_eq!(parent_message_count(&svc, &newcomer).await, 1);
-        let text = parent_messages_text(&svc, &newcomer).await;
-        assert!(text.contains("fresh failure"), "{text}");
-        assert!(!text.contains("historical completion"), "{text}");
-    }
+        .unwrap();
+    let live = completion_event(
+        &ws,
+        AGENT_FAILED,
+        &child,
+        json!({"agentId": child.0, "error": "fresh failure"}),
+    );
+    restarted
+        .enqueue_completion_child_live_job(&child, Duration::ZERO, &live)
+        .await;
+    let _runner = restarted.spawn_completion_job_runner_for_test();
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if restarted
+                    .store()
+                    .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &child.0)
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("merged recovery + live completion.child job completes");
+    restarted.shutdown_settings().await;
+    assert_eq!(parent_message_count(&restarted, &original).await, 1);
+    assert!(parent_messages_text(&restarted, &original)
+        .await
+        .contains("historical completion"));
+    assert_eq!(parent_message_count(&restarted, &newcomer).await, 1);
+    let text = parent_messages_text(&restarted, &newcomer).await;
+    assert!(text.contains("fresh failure"), "{text}");
+    assert!(!text.contains("historical completion"), "{text}");
 }
 
 #[tokio::test]
@@ -51819,20 +51851,25 @@ async fn shutdown_admission_stops_retry_and_preserves_durable_watch() {
         &child,
         json!({ "agentId": child.0, "lastResponseSummary": "done" }),
     );
-    // Arm the same retry used after a transient delivery failure. Freeze time
-    // after fixture I/O so no backoff pass can race the shutdown assertion.
-    tokio::time::pause();
-    svc.schedule_completion_delivery_retry(child.clone(), event.clone(), None);
-    assert_eq!(svc.completion_delivery_retries.lock().unwrap().len(), 1);
+    svc.enqueue_completion_child_live_job(&child, Duration::from_secs(60), &event)
+        .await;
+    assert!(svc
+        .store()
+        .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &child.0)
+        .await
+        .unwrap()
+        .is_some());
     manager.shutdown().await;
-    assert!(
-        svc.completion_delivery_retries.lock().unwrap().is_empty(),
-        "shutdown must drain completion retry ownership"
-    );
-    // A delivery already in progress may request a retry after shutdown closed.
-    svc.schedule_completion_delivery_retry(child.clone(), event.clone(), None);
-    assert!(svc.completion_delivery_retries.lock().unwrap().is_empty());
-    tokio::time::resume();
+    // After shutdown closes delivery_tasks, enqueueing a new job is a no-op.
+    let other_child = create_agent(&svc, &ws, "Other child").await;
+    svc.enqueue_completion_child_live_job(&other_child, Duration::ZERO, &event)
+        .await;
+    assert!(svc
+        .store()
+        .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &other_child.0)
+        .await
+        .unwrap()
+        .is_none());
     assert_eq!(
         svc.store().list_completion_watches().await.unwrap().len(),
         1

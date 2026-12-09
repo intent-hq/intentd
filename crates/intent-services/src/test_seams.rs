@@ -31,6 +31,18 @@ impl Services {
         self.handle_completion_event(event).await;
     }
 
+    /// Test seam: `publish_agent_event`.
+    pub async fn publish_agent_event_for_test(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        event_type: &str,
+        data: Value,
+    ) {
+        self.publish_agent_event(workspace_id, agent_id, event_type, data)
+            .await;
+    }
+
     /// Test seam: `agent_retire_op`.
     pub async fn agent_retire_op_for_test(
         &self,

@@ -1,0 +1,396 @@
+//! Unit tests and source lints for slice 4a (`completion.child` and
+//! `completion.group` jobs, direct publish triggers, boot vs live rules,
+//! retry pace, and gone guards).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use intent_core::events::AGENT_IDLE;
+use intent_core::{now_iso, AgentStatus, WorkspaceId};
+use intent_store::{Store, COMPLETION_CHILD_JOB_KIND, COMPLETION_GROUP_JOB_KIND};
+use serde_json::json;
+use tokio::time::timeout;
+
+use super::{completion_job_handlers, COMPLETION_RETRY_BASE};
+use crate::agent_ops::tests::{
+    create_agent, parent_message_count, seed_active_hook, setup, workspace, TempDb,
+};
+use crate::jobs::{JobLimits, JobPlacement};
+use crate::test_support::fake_runtime::FakeRuntime;
+use crate::Services;
+
+#[tokio::test]
+async fn specs_declare_agent_class_runtime_host_and_1s_retry_base() {
+    for handler in completion_job_handlers() {
+        let spec = handler.spec();
+        assert!(spec.keyed);
+        assert_eq!(spec.class, crate::jobs::JobClass::Agent);
+        assert_eq!(spec.placement, JobPlacement::RuntimeHost);
+        assert_eq!(spec.retry_base, COMPLETION_RETRY_BASE);
+    }
+}
+
+/// Design §10: a seeded recovery row with an external wait (active hook)
+/// delivers under the boot rule; a live row with an external wait (no
+/// completionReport) defers under the live rule.
+#[intent_test_macros::daemon_test]
+async fn the_boot_rule_applies_only_to_recovery_rows() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.unwrap();
+    let ws = WorkspaceId::new();
+    store.insert_workspace(&workspace(&ws)).await.unwrap();
+    let svc = FakeRuntime::install(Services::new_isolated(store));
+
+    let parent_rec = create_agent(&svc, &ws, "ParentRec").await;
+    let child_rec = create_agent(&svc, &ws, "ChildRec").await;
+    svc.register_completion_watch_durable(
+        &ws,
+        &ws,
+        parent_rec.clone(),
+        "ParentRec".into(),
+        child_rec.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    let _hook_rec = seed_active_hook(&svc, &ws, &child_rec, "recovery hook").await;
+    let mut sess = svc
+        .store()
+        .get_agent_session_without_messages(&child_rec)
+        .await
+        .unwrap();
+    sess.status = AgentStatus::RuntimeIdle;
+    sess.completion_report = Some("finished before restart".into());
+    sess.completion_report_timestamp = Some(now_iso());
+    svc.store().update_agent_session(&ws, &sess).await.unwrap();
+
+    // Live child with an active hook and an unreported live idle defers.
+    let parent_live = create_agent(&svc, &ws, "ParentLive").await;
+    let child_live = create_agent(&svc, &ws, "ChildLive").await;
+    svc.register_completion_watch_durable(
+        &ws,
+        &ws,
+        parent_live.clone(),
+        "ParentLive".into(),
+        child_live.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    let _hook_live = seed_active_hook(&svc, &ws, &child_live, "live hook").await;
+
+    // Restart: restore watches, seed recovery rows, and also trigger live idle.
+    let restarted = FakeRuntime::install(Services::new_isolated(
+        Store::open(&tmp.path).await.unwrap(),
+    ));
+    let _ = restarted.prepare_startup_completion_recovery().await;
+    restarted.seed_startup_completion_jobs().await;
+    restarted
+        .publish_agent_event(
+            &ws,
+            &child_live,
+            AGENT_IDLE,
+            json!({ "agentId": child_live.0 }),
+        )
+        .await;
+
+    let _runner = restarted.spawn_completion_job_runner_for_test();
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                let rec_done = restarted
+                    .store()
+                    .job_status(COMPLETION_CHILD_JOB_KIND, &child_rec.0)
+                    .await
+                    .unwrap()
+                    .is_none();
+                let live_done = restarted
+                    .store()
+                    .job_status(COMPLETION_CHILD_JOB_KIND, &child_live.0)
+                    .await
+                    .unwrap()
+                    .is_none();
+                if rec_done && live_done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("both completion.child jobs run");
+    restarted.shutdown_settings().await;
+
+    assert_eq!(
+        parent_message_count(&restarted, &parent_rec).await,
+        1,
+        "boot rule delivers recovery row despite active hook"
+    );
+    assert!(
+        restarted.find_watches_for_child(&child_rec).is_empty(),
+        "recovery watch retired"
+    );
+    assert_eq!(
+        parent_message_count(&restarted, &parent_live).await,
+        0,
+        "live rule defers when child has active hook and no completionReport"
+    );
+    assert_eq!(
+        restarted.find_watches_for_child(&child_live).len(),
+        1,
+        "live watch stays armed while hook is active"
+    );
+}
+
+/// Design §10: a failed completion wake is retried after about 1 s (not 30 s)
+/// and delivers once the fault clears.
+#[intent_test_macros::daemon_test]
+async fn a_delivery_retry_keeps_its_pace() {
+    let (_tmp, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch_durable(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "CREATE TRIGGER fail_completion_wake BEFORE INSERT ON agent_message BEGIN \
+         SELECT RAISE(FAIL, 'injected completion wake failure'); END",
+    )
+    .execute(svc.store().write_pool())
+    .await
+    .unwrap();
+
+    let _runner = svc.spawn_completion_job_runner_for_test();
+    svc.publish_agent_event(
+        &ws,
+        &child,
+        AGENT_IDLE,
+        json!({ "agentId": child.0, "lastResponseSummary": "done" }),
+    )
+    .await;
+
+    let failed = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if let Some(status) = svc
+                    .store()
+                    .job_status(COMPLETION_CHILD_JOB_KIND, &child.0)
+                    .await
+                    .unwrap()
+                {
+                    if status.attempt >= 1 && status.last_error.is_some() {
+                        return status;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("first attempt fails and records retry");
+
+    assert!(
+        failed.due_in <= Duration::from_secs(3),
+        "failed completion wake must retry around 1 s, not 30 s: due_in={:?}",
+        failed.due_in
+    );
+
+    sqlx::query("DROP TRIGGER fail_completion_wake")
+        .execute(svc.store().write_pool())
+        .await
+        .unwrap();
+
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if parent_message_count(&svc, &parent).await == 1
+                    && svc.find_watches_for_child(&child).is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("retry delivers within ~1 s after fault clears");
+    svc.shutdown_settings().await;
+}
+
+/// Design §8: a runner that does not host runtimes refuses `RuntimeHost`
+/// completion kinds and leaves their rows untouched.
+#[intent_test_macros::daemon_test]
+async fn non_host_runner_takes_no_completion_jobs() {
+    let (_tmp, svc, _ws) = setup().await;
+    svc.store()
+        .ensure_keyed_job(
+            COMPLETION_CHILD_JOB_KIND,
+            "child-1",
+            Duration::ZERO,
+            None,
+            Some(r#"{"origin":"live"}"#),
+        )
+        .await
+        .unwrap();
+    svc.store()
+        .ensure_completion_group_job("group-1", Duration::ZERO, false)
+        .await
+        .unwrap();
+
+    let non_host = svc.clone().with_runtime_host(false);
+    let limits = JobLimits {
+        poll_min: Duration::from_millis(20),
+        poll_max: Duration::from_millis(50),
+        ..JobLimits::default()
+    };
+    if let Some(runner) = non_host.spawn_job_runner(completion_job_handlers(), limits) {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        non_host.shutdown_settings().await;
+        let _ = runner.await;
+    }
+    let child_row = svc
+        .store()
+        .job_status(COMPLETION_CHILD_JOB_KIND, "child-1")
+        .await
+        .unwrap()
+        .expect("completion.child row left untouched by non-host runner");
+    assert_eq!(child_row.attempt, 0);
+    let group_row = svc
+        .store()
+        .job_status(COMPLETION_GROUP_JOB_KIND, "group-1")
+        .await
+        .unwrap()
+        .expect("completion.group row left untouched by non-host runner");
+    assert_eq!(group_row.attempt, 0);
+}
+
+fn collect_non_test_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir() {
+            if name == "tests" || name == "target" {
+                continue;
+            }
+            collect_non_test_rs_files(&path, out);
+        } else if name.ends_with(".rs")
+            && !name.ends_with("_tests.rs")
+            && !name.starts_with("tests_")
+            && name != "tests.rs"
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn production_code_before_cfg_test(src: &str) -> &str {
+    // Strip inline `#[cfg(test)] mod tests` tails so unit tests in the same
+    // file don't trigger production-code lints.
+    src.split("\n#[cfg(test)]").next().unwrap_or(src)
+}
+
+/// Design §10 gone guards: deleted completion delivery loop, retry maps,
+/// reconcile task, and direct publishes of the four completion event types
+/// outside the two choke points (`publish_agent_event`,
+/// `publish_agent_mutation_event`).
+#[test]
+fn gone_guards_and_publish_choke_points() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("workspace root");
+    let crates_dir = workspace_root.join("crates");
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&crates_dir)
+        .expect("read crates")
+        .flatten()
+    {
+        let src_dir = entry.path().join("src");
+        if src_dir.is_dir() {
+            collect_non_test_rs_files(&src_dir, &mut files);
+        }
+    }
+
+    let forbidden = [
+        "spawn_completion_delivery_loop",
+        "completion_delivery_retries",
+        "pending_completion_retries",
+        "completion_group_delivery_retries",
+        "reconcile_startup_completions",
+        "fn reconcile_completions",
+    ];
+
+    let mut violations = Vec::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(workspace_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let content = std::fs::read_to_string(path).expect("read source");
+        let prod = production_code_before_cfg_test(&content);
+
+        for sym in forbidden {
+            if prod.contains(sym) {
+                violations.push(format!("{rel}: forbidden deleted symbol `{sym}`"));
+            }
+        }
+
+        // Publish choke-point check: outside `agent_session.rs`
+        // (`publish_agent_event`) and `agent_ops.rs`
+        // (`publish_agent_mutation_event`), no production code may pass any of
+        // the four completion event types directly to `publish_event(` or
+        // `.publish(`.
+        let allowed_choke_file = rel == "crates/intent-services/src/agent_session.rs"
+            || rel == "crates/intent-services/src/agent_ops.rs";
+        if !allowed_choke_file {
+            let lines: Vec<&str> = prod.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                if !(line.contains("publish_event(") || line.contains(".publish(")) {
+                    continue;
+                }
+                let end = (idx + 12).min(lines.len());
+                let window = lines[idx..end].join("\n");
+                for ev in [
+                    "AGENT_IDLE",
+                    "AGENT_FAILED",
+                    "AGENT_DELETED",
+                    "AGENT_RETIRED",
+                    "\"agent:idle\"",
+                    "\"agent:failed\"",
+                    "\"agent:deleted\"",
+                    "\"agent:retired\"",
+                ] {
+                    if window.contains(ev) {
+                        violations.push(format!(
+                            "{rel}:{}: direct publish of {ev} outside publish_agent_event / publish_agent_mutation_event",
+                            idx + 1
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "slice 4a gone-guard / publish-choke-point violations:\n{}",
+        violations.join("\n")
+    );
+}

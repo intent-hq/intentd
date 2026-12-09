@@ -17,10 +17,10 @@ use std::time::Duration;
 
 use intent_core::events::AGENT_IDLE;
 use intent_core::{
-    now_iso, with_caller, ActorType, AgentCreateExtra, AgentId, Caller, EventActor,
-    ScriptCreateParams, ScriptMode, WorkspaceApi, WorkspaceId,
+    with_caller, AgentCreateExtra, AgentId, Caller, ScriptCreateParams, ScriptMode, WorkspaceApi,
+    WorkspaceId,
 };
-use intent_store::{NewEvent, Store};
+use intent_store::Store;
 use serde_json::{json, Value};
 use tokio::time::timeout;
 
@@ -29,7 +29,7 @@ use crate::script_monitor::ScriptMonitorExt;
 use intent_services::feature_api::test_support::fixtures::{
     test_registry_with_default_provider, workspace, TempDb,
 };
-use intent_services::feature_api::{publish_event, CompletionClassifyPark, EventBus, Services};
+use intent_services::feature_api::{CompletionClassifyPark, EventBus, Services};
 
 fn wait() -> Duration {
     intentd_test_support::test_timeout(Duration::from_secs(5))
@@ -37,7 +37,7 @@ fn wait() -> Duration {
 
 struct Harness {
     svc: Services,
-    bus: EventBus,
+    _bus: EventBus,
     ws: WorkspaceId,
     observer: AgentId,
     sentinel: AgentId,
@@ -77,25 +77,9 @@ impl Harness {
     }
 
     async fn idle(&self, agent: &AgentId, data: Value) {
-        publish_event(
-            Some(&self.bus),
-            NewEvent {
-                workspace_id: self.ws.clone(),
-                timestamp: now_iso(),
-                event_type: AGENT_IDLE.into(),
-                actor: EventActor {
-                    actor_type: ActorType::Agent,
-                    id: Some(agent.0.clone()),
-                    ..Default::default()
-                },
-                session_id: Some(agent.0.clone()),
-                correlation_id: None,
-                parent_event_id: None,
-                metadata: None,
-                data,
-            },
-        )
-        .await;
+        self.svc
+            .publish_agent_event_for_test(&self.ws, agent, AGENT_IDLE, data)
+            .await;
     }
 
     /// Fence the delivery loop: every idle published before this returns has
@@ -207,10 +191,10 @@ async fn script_monitor_cancel_redelivers_a_watched_childs_completion_once() {
         let child = Harness::agent(&svc, &ws, "Child").await;
         let observer = Harness::agent(&svc, &ws, "Observer").await;
         let sentinel = Harness::agent(&svc, &ws, "Sentinel").await;
-        let delivery = svc.spawn_completion_delivery_loop();
+        let delivery = svc.spawn_completion_job_runner_for_test().unwrap();
         let h = Harness {
             svc: svc.clone(),
-            bus,
+            _bus: bus,
             ws: ws.clone(),
             observer,
             sentinel,

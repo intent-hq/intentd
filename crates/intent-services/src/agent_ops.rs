@@ -867,7 +867,7 @@ impl Drop for PendingGuardedEntry<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod queue_merge_tests;
@@ -6237,11 +6237,14 @@ impl Services {
         event_type: &str,
         data: Value,
     ) {
-        crate::publish_event(
+        let published = crate::publish_event_returning(
             self.event_bus.as_ref(),
             agent_mutation_event(workspace_id, agent_id, event_type, data),
         )
         .await;
+        if crate::completion_jobs::is_completion_event_type(event_type) {
+            self.agent_completion_triggers(&published).await;
+        }
     }
 
     /// The plan for appending `agent_id`'s mutation events in their write's
@@ -8986,19 +8989,11 @@ impl Services {
             if let Some(parent) = parent_agent_id {
                 data["parentAgentId"] = json!(parent.0);
             }
-            crate::publish_event(
-                self.event_bus.as_ref(),
-                intent_store::NewEvent {
-                    workspace_id: workspace_id.clone(),
-                    timestamp: now_iso(),
-                    event_type: intent_core::events::AGENT_DELETED.to_string(),
-                    actor: crate::system_actor(),
-                    session_id: Some(agent_id.0.clone()),
-                    correlation_id: None,
-                    parent_event_id: None,
-                    metadata: None,
-                    data,
-                },
+            self.publish_agent_mutation_event(
+                &workspace_id,
+                &agent_id,
+                intent_core::events::AGENT_DELETED,
+                data,
             )
             .await;
             // Deleting a session can retire a needs_attention hold (a pending
@@ -9509,19 +9504,11 @@ impl Services {
         if let Some(r) = reason {
             data["reason"] = json!(r);
         }
-        crate::publish_event(
-            self.event_bus.as_ref(),
-            intent_store::NewEvent {
-                workspace_id: session.workspace_id.clone(),
-                timestamp: now.clone(),
-                event_type: intent_core::events::AGENT_RETIRED.to_string(),
-                actor: crate::system_actor(),
-                session_id: Some(session.id.0.clone()),
-                correlation_id: None,
-                parent_event_id: None,
-                metadata: None,
-                data,
-            },
+        self.publish_agent_mutation_event(
+            &session.workspace_id,
+            &session.id,
+            intent_core::events::AGENT_RETIRED,
+            data,
         )
         .await;
         // Retiring a session can retire a needs_attention hold too (a

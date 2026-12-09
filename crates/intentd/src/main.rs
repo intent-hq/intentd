@@ -2880,12 +2880,12 @@ async fn cmd_serve_owned(
     };
 
     // Restore groups before watches, without reconciling or waking agents.
-    // Live requests must see the complete registries as soon as listeners open.
-    let startup_completions = if orchestration.allowed() {
-        Some(services.prepare_startup_completion_recovery().await)
-    } else {
-        None
-    };
+    // Live requests must see the complete registries as soon as listeners open;
+    // `seed_startup_jobs` seeds the `completion.group` and `completion.child`
+    // recovery jobs below.
+    if orchestration.allowed() {
+        let _ = services.prepare_startup_completion_recovery().await;
+    }
     intent_app::tenant::restore_registries(&services, &orchestration).await;
     intent_app::tenant::seed_startup_jobs(&services, &orchestration).await;
     let mut tenant_background = intent_app::tenant::start_background(
@@ -3466,11 +3466,7 @@ async fn cmd_serve_owned(
                         let _ = gate.read_u8().await;
                     } => {},
                 }
-            }
-            if let Some(completions) = startup_completions {
-                services
-                    .reconcile_startup_completions(completions, &stopping)
-                    .await;
+                services.seed_startup_completion_jobs().await;
             }
             if let Some(candidates) = startup_candidates {
                 intent_app::resume::run_startup_resume_sweep(&services, candidates, stopping).await;

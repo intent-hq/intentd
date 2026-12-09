@@ -270,11 +270,10 @@ async fn make_services(
     if let Some(cache_dir) = models_cache_dir {
         services = services.with_models_cache_dir(&cache_dir);
     }
-    // Mirror the production composition root (main.rs): the AS-3
-    // completion-delivery worker turns agent completion events
-    // (idle/failed/deleted/retired) into watcher wakes. Detached — the task
-    // ends when the bus is dropped with the harness.
-    let _completion_worker = services.spawn_completion_delivery_loop();
+    // Mirror the production composition root (main.rs): the completion job
+    // runner turns agent completion triggers (idle/failed/deleted/retired) into
+    // watcher wakes.
+    let _completion_worker = services.spawn_completion_job_runner_for_test();
     let api: Arc<dyn WorkspaceApi> = Arc::new(services);
     (api, bus, store, registry, dir)
 }

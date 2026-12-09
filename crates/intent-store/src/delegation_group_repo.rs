@@ -143,12 +143,28 @@ impl crate::SqliteStore {
     }
 
     pub async fn delete_delegation_group(&self, group_id: &str) -> Result<()> {
-        sqlx::query("DELETE FROM delegation_group WHERE group_id = ?")
-            .bind(group_id)
-            .execute(self.write_pool())
-            .await
-            .map_err(|e| Error::Internal(format!("delete delegation_group failed: {e}")))?;
-        Ok(())
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let mut tx = pool.begin().await.map_err(|e| {
+                Error::Internal(format!("delete delegation_group begin failed: {e}"))
+            })?;
+            sqlx::query("DELETE FROM delegation_group WHERE group_id = ?")
+                .bind(group_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Internal(format!("delete delegation_group failed: {e}")))?;
+            crate::keyed_job_repo::delete_keyed_job_tx(
+                &mut tx,
+                crate::completion_watch_repo::COMPLETION_GROUP_JOB_KIND,
+                group_id,
+            )
+            .await?;
+            tx.commit().await.map_err(|e| {
+                Error::Internal(format!("delete delegation_group commit failed: {e}"))
+            })?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn list_workspaces_with_undelivered_groups(&self) -> Result<Vec<WorkspaceId>> {

@@ -8728,7 +8728,10 @@ impl Services {
         if event_type == CHAT_STREAM_DELTA || event_type == AGENT_STREAM_ACTIVITY {
             crate::publish_event_transient(self.event_bus.as_ref(), &event);
         } else {
-            crate::publish_event(self.event_bus.as_ref(), event).await;
+            let published = crate::publish_event_returning(self.event_bus.as_ref(), event).await;
+            if crate::completion_jobs::is_completion_event_type(event_type) {
+                self.agent_completion_triggers(&published).await;
+            }
         }
     }
 

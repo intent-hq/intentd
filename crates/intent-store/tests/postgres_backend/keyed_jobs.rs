@@ -887,3 +887,134 @@ parity_test!(agent_class_cap_holds_across_handles, |store, tenant, db| {
         h.release_lease(l).await.unwrap();
     }
 });
+
+parity_test!(
+    ensure_completion_child_live_job_preserves_recovery_origin,
+    |store| {
+        let child = "child-rec";
+        let seed_payload =
+            r#"{"origin":"recovery","watchIds":["w-1","w-2"],"fallbackWorkspaceId":"ws-1"}"#;
+        store
+            .ensure_keyed_job(
+                intent_store::COMPLETION_CHILD_JOB_KIND,
+                child,
+                Duration::ZERO,
+                None,
+                Some(seed_payload),
+            )
+            .await
+            .unwrap();
+        let event_json = r#"{"id":"ev-1","eventType":"agent:idle","data":{"agentId":"child-rec"}}"#;
+        store
+            .ensure_completion_child_live_job(child, Duration::ZERO, event_json)
+            .await
+            .unwrap();
+
+        let lease = store
+            .acquire_job_lease(intent_store::COMPLETION_CHILD_JOB_KIND, child, TTL, 4)
+            .await
+            .unwrap()
+            .unwrap();
+        let run = store.start_job(&lease, HOUR).await.unwrap().unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(run.payload.as_deref().expect("payload")).unwrap();
+        assert_eq!(
+            parsed["origin"], "recovery",
+            "live event must not downgrade recovery"
+        );
+        assert_eq!(parsed["watchIds"], serde_json::json!(["w-1", "w-2"]));
+        assert_eq!(parsed["event"]["id"], "ev-1");
+
+        // Updating payload while unwoken succeeds; after a wake arrives, it no-ops.
+        let updated = r#"{"origin":"pending_redelivery","deferAttempt":1}"#;
+        assert!(
+            store
+                .set_job_payload_if_unwoken(intent_store::COMPLETION_CHILD_JOB_KIND, child, updated)
+                .await
+                .unwrap(),
+            "unwoken running row accepts payload update"
+        );
+        let newer_event =
+            r#"{"id":"ev-2","eventType":"agent:failed","data":{"agentId":"child-rec"}}"#;
+        store
+            .ensure_completion_child_live_job(child, Duration::ZERO, newer_event)
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .set_job_payload_if_unwoken(
+                    intent_store::COMPLETION_CHILD_JOB_KIND,
+                    child,
+                    r#"{"origin":"stale"}"#
+                )
+                .await
+                .unwrap(),
+            "woken row must not be overwritten by stale defer update"
+        );
+        store
+            .finish_job(&lease, JobResult::Done { next: None })
+            .await
+            .unwrap();
+        store.release_lease(lease).await.unwrap();
+
+        // The wake kept the row due with the newer live event.
+        let lease2 = store
+            .acquire_job_lease(intent_store::COMPLETION_CHILD_JOB_KIND, child, TTL, 4)
+            .await
+            .unwrap()
+            .unwrap();
+        let run2 = store.start_job(&lease2, HOUR).await.unwrap().unwrap();
+        let parsed2: serde_json::Value =
+            serde_json::from_str(run2.payload.as_deref().expect("payload2")).unwrap();
+        assert_eq!(parsed2["origin"], "live");
+        assert_eq!(parsed2["event"]["id"], "ev-2");
+        store
+            .finish_job(&lease2, JobResult::Done { next: None })
+            .await
+            .unwrap();
+        store.release_lease(lease2).await.unwrap();
+    }
+);
+
+parity_test!(completion_keyed_kinds_reconcile_deletes_orphans, |store| {
+    // Orphan completion.child and completion.group rows with no watch/group
+    // are deleted by reconcile; insert_missing is empty (inserts 0).
+    store
+        .ensure_keyed_job(
+            intent_store::COMPLETION_CHILD_JOB_KIND,
+            "orphan-child",
+            Duration::ZERO,
+            None,
+            Some(r#"{"origin":"live"}"#),
+        )
+        .await
+        .unwrap();
+    store
+        .ensure_completion_group_job("orphan-group", Duration::ZERO, true)
+        .await
+        .unwrap();
+
+    let child_rec = store
+        .reconcile_keyed_jobs(&intent_store::COMPLETION_CHILD_KEYED_KIND)
+        .await
+        .unwrap();
+    assert_eq!(child_rec.inserted, 0);
+    assert_eq!(child_rec.deleted, 1);
+    assert!(store
+        .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, "orphan-child")
+        .await
+        .unwrap()
+        .is_none());
+
+    let group_rec = store
+        .reconcile_keyed_jobs(&intent_store::COMPLETION_GROUP_KEYED_KIND)
+        .await
+        .unwrap();
+    assert_eq!(group_rec.inserted, 0);
+    assert_eq!(group_rec.deleted, 1);
+    assert!(store
+        .job_status(intent_store::COMPLETION_GROUP_JOB_KIND, "orphan-group")
+        .await
+        .unwrap()
+        .is_none());
+});

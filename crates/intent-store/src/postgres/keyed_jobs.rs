@@ -74,6 +74,58 @@ const ENSURE_KEYED_ADD_MEMBER_SQL: &str = "INSERT INTO job \
        ELSE (job.payload::jsonb || jsonb_build_array($4::text))::text \
      END";
 
+/// Ensures one-shot `completion.child` row ($2 kind, $3 key) of tenant $1 due
+/// $4 ms from now with live event $5, preserving an existing scheduled
+/// `origin: "recovery"` row while attaching `event`.
+const ENSURE_COMPLETION_CHILD_LIVE_SQL: &str = "INSERT INTO job \
+     (tenant_id, kind, job_key, period_ms, due_at, payload, created_at) \
+     VALUES ($1, $2, $3, NULL, clock_timestamp() + $4::bigint * interval '1 millisecond', \
+     jsonb_build_object('origin', 'live', 'event', $5::jsonb)::text, clock_timestamp()) \
+     ON CONFLICT (tenant_id, kind, job_key) DO UPDATE SET \
+     state = 'scheduled', \
+     attempt = CASE WHEN job.state = 'dead' THEN 0 ELSE job.attempt END, \
+     last_error = CASE WHEN job.state = 'dead' THEN NULL ELSE job.last_error END, \
+     due_at = CASE WHEN job.state = 'dead' THEN excluded.due_at ELSE LEAST(job.due_at, excluded.due_at) END, \
+     wake_due_at = LEAST(job.wake_due_at, excluded.due_at), \
+     period_ms = NULL, \
+     payload = CASE \
+       WHEN job.state <> 'dead' \
+         AND job.payload IS NOT NULL \
+         AND pg_input_is_valid(job.payload, 'jsonb') \
+         AND job.payload::jsonb ->> 'origin' = 'recovery' \
+       THEN (job.payload::jsonb || jsonb_build_object('event', $5::jsonb, 'deferAttempt', 0))::text \
+       ELSE excluded.payload \
+     END";
+
+/// Ensures one-shot `completion.group` row ($2 kind, $3 key) of tenant $1 due
+/// $4 ms from now with optional payload $5, preserving an existing scheduled
+/// `origin: "recovery"` payload.
+const ENSURE_COMPLETION_GROUP_SQL: &str = "INSERT INTO job \
+     (tenant_id, kind, job_key, period_ms, due_at, payload, created_at) \
+     VALUES ($1, $2, $3, NULL, clock_timestamp() + $4::bigint * interval '1 millisecond', \
+     $5, clock_timestamp()) \
+     ON CONFLICT (tenant_id, kind, job_key) DO UPDATE SET \
+     state = 'scheduled', \
+     attempt = CASE WHEN job.state = 'dead' THEN 0 ELSE job.attempt END, \
+     last_error = CASE WHEN job.state = 'dead' THEN NULL ELSE job.last_error END, \
+     due_at = CASE WHEN job.state = 'dead' THEN excluded.due_at ELSE LEAST(job.due_at, excluded.due_at) END, \
+     wake_due_at = LEAST(job.wake_due_at, excluded.due_at), \
+     period_ms = NULL, \
+     payload = CASE \
+       WHEN job.state <> 'dead' \
+         AND job.payload IS NOT NULL \
+         AND pg_input_is_valid(job.payload, 'jsonb') \
+         AND job.payload::jsonb ->> 'origin' = 'recovery' \
+       THEN job.payload \
+       ELSE excluded.payload \
+     END";
+
+/// Updates payload $4 of running scheduled job ($2 kind, $3 key) of tenant $1
+/// only when no wake/ensure arrived during the run (`wake_due_at IS NULL`).
+const SET_PAYLOAD_IF_UNWOKEN_SQL: &str = "UPDATE job SET payload = $4 \
+     WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND state = 'scheduled' \
+     AND last_finished_at IS NULL AND wake_due_at IS NULL";
+
 /// Keys in $3 that have a `scheduled` job row of kind $2 for tenant $1.
 const JOB_ROWS_EXIST_SQL: &str = "SELECT job_key FROM job \
      WHERE tenant_id = $1 AND kind = $2 AND state = 'scheduled' AND job_key = ANY($3)";
@@ -181,12 +233,16 @@ impl PgStore {
 
     pub async fn reconcile_keyed_jobs(&self, kind: &KeyedKind) -> Result<KeyedReconcile> {
         let mut tx: WriteTx = self.begin_owner_write().await?;
-        let inserted = sqlx::query(kind.postgres.insert_missing)
-            .bind(self.tenant())
-            .execute(&mut *tx)
-            .await
-            .map_err(internal("reconcile: insert missing keyed jobs"))?
-            .rows_affected();
+        let inserted = if kind.postgres.insert_missing.is_empty() {
+            0
+        } else {
+            sqlx::query(kind.postgres.insert_missing)
+                .bind(self.tenant())
+                .execute(&mut *tx)
+                .await
+                .map_err(internal("reconcile: insert missing keyed jobs"))?
+                .rows_affected()
+        };
         let deleted = sqlx::query(kind.postgres.delete_orphans)
             .bind(self.tenant())
             .execute(&mut *tx)
@@ -226,6 +282,65 @@ impl PgStore {
             .await
             .map_err(internal("ensure keyed job add member"))?;
         tx.commit().await.map_err(db)
+    }
+
+    pub async fn ensure_completion_child_live_job(
+        &self,
+        child_id: &str,
+        due_in: Duration,
+        event_json: &str,
+    ) -> Result<()> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        sqlx::query(ENSURE_COMPLETION_CHILD_LIVE_SQL)
+            .bind(self.tenant())
+            .bind(crate::completion_watch_repo::COMPLETION_CHILD_JOB_KIND)
+            .bind(child_id)
+            .bind(millis(due_in))
+            .bind(event_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal("ensure completion.child live job"))?;
+        tx.commit().await.map_err(db)
+    }
+
+    pub async fn ensure_completion_group_job(
+        &self,
+        group_id: &str,
+        due_in: Duration,
+        recovery: bool,
+    ) -> Result<()> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        let payload = recovery.then_some(r#"{"origin":"recovery"}"#);
+        sqlx::query(ENSURE_COMPLETION_GROUP_SQL)
+            .bind(self.tenant())
+            .bind(crate::completion_watch_repo::COMPLETION_GROUP_JOB_KIND)
+            .bind(group_id)
+            .bind(millis(due_in))
+            .bind(payload)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal("ensure completion.group job"))?;
+        tx.commit().await.map_err(db)
+    }
+
+    pub async fn set_job_payload_if_unwoken(
+        &self,
+        kind: &str,
+        key: &str,
+        payload: &str,
+    ) -> Result<bool> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        let updated = sqlx::query(SET_PAYLOAD_IF_UNWOKEN_SQL)
+            .bind(self.tenant())
+            .bind(kind)
+            .bind(key)
+            .bind(payload)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal("set job payload if unwoken"))?
+            .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(updated > 0)
     }
 
     pub async fn job_rows_exist(&self, kind: &str, keys: &[&str]) -> Result<HashSet<String>> {

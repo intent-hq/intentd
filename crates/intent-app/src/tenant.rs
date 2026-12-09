@@ -80,16 +80,9 @@ struct BackgroundLoop {
 /// [`TENANT_LOOPS`] are derived from this list so adding or removing a loop
 /// updates the counts automatically.
 const BACKGROUND_LOOPS: &[BackgroundLoop] = &[
-    // Background PR refresh (§7.6) and PR monitors (`ws.pr.monitor`) run as
-    // keyed jobs (`pr.refresh`, `pr.monitor`): see `shared_jobs`.
-    // Completion-delivery worker (AS-3): wake parents holding a
-    // completion watch when their delegated child finishes. No-op-safe without
-    // an event bus. Held for the process lifetime and aborted on clean shutdown.
-    BackgroundLoop {
-        name: "completion_delivery",
-        gate: LoopGate::Orchestration,
-        start: Services::spawn_completion_delivery_loop,
-    },
+    // Background PR refresh (§7.6), PR monitors (`ws.pr.monitor`), and
+    // completion delivery (`completion.child`, `completion.group`) run as
+    // keyed jobs: see `shared_jobs`.
     // Auto-commit-on-idle worker (LNI-1, §5.6): subscribe to `agent:idle` and
     // commit each task-linked agent's changes with `Agent-Id:` and
     // `Linked-Note-Id:` trailers via `git_agent_commit`. No-op-safe without an
@@ -283,6 +276,13 @@ pub async fn seed_startup_jobs(services: &Services, orchestration: &impl Admissi
                 "seeding event-subscription catch-up jobs failed"
             ),
         }
+        // Test seam: `e2e_wss_serve_resume_all` holds startup completion
+        // recovery until the test opens `INTENTD_TEST_STARTUP_COMPLETION_GATE`.
+        // When unset (always in production), seed immediately here.
+        let held = std::env::var_os("INTENTD_TEST_STARTUP_COMPLETION_GATE").is_some();
+        if !held {
+            services.seed_startup_completion_jobs().await;
+        }
     }
 }
 
@@ -445,6 +445,7 @@ pub fn shared_jobs(
         jobs.push(Arc::new(PrRefreshJob));
         jobs.push(Arc::new(PrMonitorPollJob));
         jobs.push(Arc::new(EventSubscriptionCatchUpJob));
+        jobs.extend(intent_services::completion_jobs::completion_job_handlers());
         jobs.extend(intent_svc_runtime::hook_job_handlers());
     }
     jobs
@@ -1047,30 +1048,10 @@ impl TenantRuntime {
         self.running.job_runner.stop(services)
     }
 
-    /// Reconcile the completion bookkeeping restored at start
-    /// (`Services::prepare_startup_completion_recovery`) on a task of its
-    /// own: deliver what finished while no one served the backend. The
-    /// tenant's self-fence drains it before the agent manager stops, as
-    /// `intentd` joins it.
-    pub fn reconcile_completions(
-        &self,
-        services: &Services,
-        completions: intent_services::StartupCompletionRecovery,
-    ) {
-        let services = services.clone();
-        let stopping = self.recovery.stopping();
-        self.recovery.then(async move {
-            services
-                .reconcile_startup_completions(completions, &stopping)
-                .await;
-        });
-    }
-
     /// Resume the agents a stop interrupted (`candidates`, from
-    /// `Services::prepare_startup_resume`) on a task of its own, after the
-    /// completion reconcile, as `intentd` does at start. The tenant's
-    /// self-fence stops it between agents and joins it before the agent
-    /// manager stops.
+    /// `Services::prepare_startup_resume`) on a task of its own, as `intentd`
+    /// does at start. The tenant's self-fence stops it between agents and joins
+    /// it before the agent manager stops.
     pub fn resume_interrupted(
         &self,
         services: &Services,

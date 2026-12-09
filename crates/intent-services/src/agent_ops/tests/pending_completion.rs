@@ -169,7 +169,12 @@ async fn wait_for_completion(svc: &Services, parent: &AgentId, child: &AgentId) 
             loop {
                 if parent_message_count(svc, parent).await == 1
                     && svc.find_watches_for_child(child).is_empty()
-                    && svc.pending_completion_retries.lock().unwrap().is_empty()
+                    && svc
+                        .store
+                        .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &child.0)
+                        .await
+                        .unwrap()
+                        .is_none()
                 {
                     break;
                 }
@@ -198,6 +203,7 @@ async fn pending_query_error_preserves_advisory_provenance_before_delivery() {
 #[intent_test_macros::daemon_test]
 async fn pending_query_error_recovers_without_pending_row_or_another_event() {
     let (_tmp, svc, ws) = setup().await;
+    let _runner = svc.spawn_completion_job_runner_for_test();
     let child = create_agent(&svc, &ws, "Child").await;
     let parent = watch_child(&svc, &ws, &child).await;
     break_pending_query(&svc).await;
@@ -213,31 +219,41 @@ async fn pending_query_error_recovers_without_pending_row_or_another_event() {
     for _ in 0..8 {
         svc.redeliver_completion_after_queue_mutation(&child).await;
     }
-    assert_eq!(
-        svc.pending_completion_retries.lock().unwrap().len(),
-        1,
-        "repeated deferrals share one worker"
+    assert!(
+        svc.store
+            .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &child.0)
+            .await
+            .unwrap()
+            .is_some(),
+        "repeated deferrals share one completion.child job row"
     );
-    // Let the worker itself encounter the fault before fixing it, so the
-    // generation and backoff loop, not just its initial timer, are covered.
-    let generation = svc.pending_completion_retries.lock().unwrap()[&child];
+    // Let the job runner itself encounter the fault before fixing it, so the
+    // `After` deferral loop, not just its initial timer, is covered.
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         async {
             loop {
-                if svc.pending_completion_retries.lock().unwrap()[&child] > generation {
-                    break;
+                if let Some(status) = svc
+                    .store
+                    .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &child.0)
+                    .await
+                    .unwrap()
+                {
+                    if status.finished {
+                        break;
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         },
     )
     .await
-    .expect("worker retries the unreadable outbox");
+    .expect("job runner retries the unreadable outbox");
     restore_pending_query(&svc).await;
     wait_for_completion(&svc, &parent, &child).await;
     svc.handle_completion_event(&event).await;
     assert_eq!(parent_message_count(&svc, &parent).await, 1);
+    svc.shutdown_settings().await;
     svc.shutdown_agent_deliveries().await;
 }
 
@@ -245,6 +261,7 @@ async fn pending_query_error_recovers_without_pending_row_or_another_event() {
 async fn pending_notifications_allow_other_dispatches_and_settle_exactly_once() {
     let (_tmp, svc, ws) = setup().await;
     let svc = FakeRuntime::install(svc);
+    let _runner = svc.spawn_completion_job_runner_for_test();
     let child = create_agent(&svc, &ws, "Child").await;
     let parent = watch_child(&svc, &ws, &child).await;
     let other = create_agent(&svc, &ws, "Other").await;
@@ -299,6 +316,7 @@ async fn pending_notifications_allow_other_dispatches_and_settle_exactly_once() 
         2,
         "each script wake is durable once"
     );
+    svc.shutdown_settings().await;
     svc.shutdown_agent_deliveries().await;
 }
 
@@ -311,8 +329,12 @@ async fn pending_notification_settling_before_marker_is_retried() {
     let row = pending_monitor(&svc, &ws, &child).await;
     let park = crate::CompletionClassifyPark::new("completion classify");
     let parked = svc.clone().with_completion_classify_park(park.clone());
+    let _runner = parked.spawn_completion_job_runner_for_test();
     let event = completion_event(&ws, AGENT_IDLE, &child, json!({"agentId":child.0}));
-    let delivery = tokio::spawn(async move { parked.handle_completion_event(&event).await });
+    let delivery = tokio::spawn({
+        let parked = parked.clone();
+        async move { parked.handle_completion_event(&event).await }
+    });
     park.wait_reached().await;
     assert!(!svc.has_interim_skipped_idle(&child));
     deliver_pending_notification(&svc, &row).await;
@@ -329,6 +351,7 @@ async fn pending_notification_settling_before_marker_is_retried() {
     park.wait_reached().await;
     park.release();
     wait_for_completion(&svc, &parent, &child).await;
+    parked.shutdown_settings().await;
     svc.shutdown_agent_deliveries().await;
 }
 
@@ -336,6 +359,7 @@ async fn pending_notification_settling_before_marker_is_retried() {
 async fn pending_synthetic_reclassification_keeps_stale_report_provenance() {
     let (_tmp, svc, ws) = setup().await;
     let svc = FakeRuntime::install(svc);
+    let _runner = svc.spawn_completion_job_runner_for_test();
     let child = create_agent(&svc, &ws, "Child").await;
     let parent = watch_child(&svc, &ws, &child).await;
     let row = pending_monitor(&svc, &ws, &child).await;
@@ -350,6 +374,7 @@ async fn pending_synthetic_reclassification_keeps_stale_report_provenance() {
             true,
             None,
             Some(crate::InterimIdleProvenance::StaleReport),
+            false,
         )
         .await;
     assert!(classification.queue_interim);
@@ -364,6 +389,7 @@ async fn pending_synthetic_reclassification_keeps_stale_report_provenance() {
     assert!(!parent_messages_text(&svc, &parent)
         .await
         .contains("old report"));
+    svc.shutdown_settings().await;
     svc.shutdown_agent_deliveries().await;
 }
 
@@ -480,6 +506,7 @@ async fn removing_queued_monitor_wake_suppresses_durable_restart_delivery() {
 async fn completion_marker_retry_redelivers_deferred_completion_watch() {
     let (_tmp, svc, ws) = setup().await;
     let svc = FakeRuntime::install(svc);
+    let _runner = svc.spawn_completion_job_runner_for_test();
     let child = create_agent(&svc, &ws, "Child").await;
     let parent = watch_child(&svc, &ws, &child).await;
     let monitor = pending_monitor(&svc, &ws, &child).await;

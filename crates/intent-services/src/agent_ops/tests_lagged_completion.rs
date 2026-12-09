@@ -110,40 +110,29 @@ async fn a_lagged_bus_does_not_drop_a_completion() {
     let sentinel = delegate(&svc, &ws, &parent).await;
     assert_eq!(svc.find_watches_for_child(&target).len(), 1);
 
-    let _worker = svc.spawn_completion_delivery_loop();
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        async {
-            while bus.subscriber_count() == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        },
-    )
-    .await
-    .expect("delivery loop subscribed");
+    let _worker = svc.spawn_completion_job_runner_for_test();
 
-    // Park the loop inside the blocker's delivery.
-    bus.publish(&completion(
+    // Park the runner inside the blocker's delivery.
+    svc.publish_agent_event(
         &ws,
+        &blocker,
         AGENT_IDLE,
-        &blocker.0,
         json!({ "agentId": blocker.0, "completionReport": "blocker report" }),
-    ))
-    .await
-    .expect("publish blocker idle");
+    )
+    .await;
     park.wait_reached().await;
 
     // While parked: fill the subscriber queue, publish the target's real
-    // (logged) completion, then overflow the ring so it is dropped.
+    // (logged) completion, then overflow the ring so a bus subscriber would
+    // drop it. The direct trigger writes the completion.child job row anyway.
     fill(&bus, &ws, FILL_BEFORE);
-    bus.publish(&completion(
+    svc.publish_agent_event(
         &ws,
+        &target,
         AGENT_IDLE,
-        &target.0,
         json!({ "agentId": target.0, "completionReport": "target report" }),
-    ))
-    .await
-    .expect("publish target idle");
+    )
+    .await;
     fill(&bus, &ws, FILL_AFTER);
     park.open();
 
@@ -154,17 +143,15 @@ async fn a_lagged_bus_does_not_drop_a_completion() {
         "the target's watch is retired:\n{text}"
     );
 
-    // Exactly once: the loop handles deliveries in order, so once a later
-    // completion's wake lands, every event queued before it (including any
-    // replayed duplicate of the target) has been handled.
-    bus.publish(&completion(
+    // Exactly once: publish a sentinel completion and confirm both earlier
+    // wakes landed once each.
+    svc.publish_agent_event(
         &ws,
+        &sentinel,
         AGENT_IDLE,
-        &sentinel.0,
         json!({ "agentId": sentinel.0, "completionReport": "sentinel report" }),
-    ))
-    .await
-    .expect("publish sentinel idle");
+    )
+    .await;
     let text = wait_for_wake(&svc, &parent, "sentinel report").await;
     assert_eq!(
         text.matches("target report").count(),

@@ -74,6 +74,8 @@ pub const KEYED_KINDS: &[KeyedKind] = &[
     crate::hook_job_repo::HOOK_KEYED_KIND,
     crate::pr_monitor_job_repo::PR_MONITOR_KEYED_KIND,
     crate::pr_refresh_job_repo::PR_REFRESH_KEYED_KIND,
+    crate::completion_watch_repo::COMPLETION_CHILD_KEYED_KIND,
+    crate::completion_watch_repo::COMPLETION_GROUP_KEYED_KIND,
 ];
 
 /// What a reconcile changed.
@@ -250,6 +252,78 @@ impl Store {
     ) -> Result<()> {
         validate_key(kind)?;
         dispatch!(self, backend => backend.ensure_keyed_job_add_member(kind, key, member).await)
+    }
+
+    /// Ensures one-shot `completion.child` row for `child_id` due in `due_in`
+    /// with live event `event_json`. If an existing scheduled row has
+    /// `origin: "recovery"`, keeps its recovery origin and `watchIds` while
+    /// attaching `event` (a live event never downgrades a recovery row).
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidParams` if `due_in` exceeds [`JOB_DELAY_MAX`]; as
+    /// [`Store::wake_job`] otherwise.
+    pub async fn ensure_completion_child_live_job(
+        &self,
+        child_id: &str,
+        due_in: Duration,
+        event_json: &str,
+    ) -> Result<()> {
+        validate_keyed(
+            crate::completion_watch_repo::COMPLETION_CHILD_JOB_KIND,
+            due_in,
+            None,
+        )?;
+        dispatch!(
+            self,
+            backend => backend.ensure_completion_child_live_job(child_id, due_in, event_json).await
+        )
+    }
+
+    /// Ensures one-shot `completion.group` row for `group_id` due in `due_in`.
+    /// When `recovery` is `true`, stamps `{"origin":"recovery"}`; a live ensure
+    /// (`recovery = false`) never downgrades an existing scheduled recovery row.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidParams` if `due_in` exceeds [`JOB_DELAY_MAX`]; as
+    /// [`Store::wake_job`] otherwise.
+    pub async fn ensure_completion_group_job(
+        &self,
+        group_id: &str,
+        due_in: Duration,
+        recovery: bool,
+    ) -> Result<()> {
+        validate_keyed(
+            crate::completion_watch_repo::COMPLETION_GROUP_JOB_KIND,
+            due_in,
+            None,
+        )?;
+        dispatch!(
+            self,
+            backend => backend.ensure_completion_group_job(group_id, due_in, recovery).await
+        )
+    }
+
+    /// Replaces the payload of a currently running (`last_finished_at IS NULL`)
+    /// scheduled job row only when no newer wake/ensure arrived during the run
+    /// (`wake_due_at IS NULL`). Returns `true` when the row was updated.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidParams` for an empty kind; as [`Store::wake_job`]
+    /// otherwise.
+    pub async fn set_job_payload_if_unwoken(
+        &self,
+        kind: &str,
+        key: &str,
+        payload: &str,
+    ) -> Result<bool> {
+        validate_key(kind)?;
+        dispatch!(
+            self,
+            backend => backend.set_job_payload_if_unwoken(kind, key, payload).await
+        )
     }
 
     /// The subset of `keys` that currently have a `scheduled` job row of
@@ -443,12 +517,16 @@ impl crate::SqliteStore {
         crate::with_write_txn_retry(|| async {
             let mut tx = pool.begin().await.map_err(internal("reconcile begin"))?;
             let now = crate::job_repo::now_ms();
-            let inserted = sqlx::query(kind.sqlite.insert_missing)
-                .bind(now)
-                .execute(&mut *tx)
-                .await
-                .map_err(internal("reconcile: insert missing keyed jobs"))?
-                .rows_affected();
+            let inserted = if kind.sqlite.insert_missing.is_empty() {
+                0
+            } else {
+                sqlx::query(kind.sqlite.insert_missing)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(internal("reconcile: insert missing keyed jobs"))?
+                    .rows_affected()
+            };
             let deleted = sqlx::query(kind.sqlite.delete_orphans)
                 .execute(&mut *tx)
                 .await
@@ -514,6 +592,116 @@ impl crate::SqliteStore {
             .await
             .map_err(internal("ensure keyed job add member"))?;
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn ensure_completion_child_live_job(
+        &self,
+        child_id: &str,
+        due_in: Duration,
+        event_json: &str,
+    ) -> Result<()> {
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let now = crate::job_repo::now_ms();
+            let due_at = now.saturating_add(millis(due_in));
+            sqlx::query(
+                "INSERT INTO job (kind, job_key, period_ms, due_at, payload, created_at) \
+                 VALUES (?1, ?2, NULL, ?3, json_object('origin', 'live', 'event', json(?4)), ?5) \
+                 ON CONFLICT (kind, job_key) DO UPDATE SET \
+                 state = 'scheduled', \
+                 attempt = CASE WHEN job.state = 'dead' THEN 0 ELSE job.attempt END, \
+                 last_error = CASE WHEN job.state = 'dead' THEN NULL ELSE job.last_error END, \
+                 due_at = CASE WHEN job.state = 'dead' THEN excluded.due_at ELSE MIN(job.due_at, excluded.due_at) END, \
+                 wake_due_at = MIN(COALESCE(job.wake_due_at, excluded.due_at), excluded.due_at), \
+                 period_ms = NULL, \
+                 payload = CASE \
+                   WHEN job.state != 'dead' \
+                     AND job.payload IS NOT NULL \
+                     AND json_valid(job.payload) \
+                     AND json_extract(job.payload, '$.origin') = 'recovery' \
+                   THEN json_set(job.payload, '$.event', json(?4), '$.deferAttempt', 0) \
+                   ELSE excluded.payload \
+                 END",
+            )
+            .bind(crate::completion_watch_repo::COMPLETION_CHILD_JOB_KIND)
+            .bind(child_id)
+            .bind(due_at)
+            .bind(event_json)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .map_err(internal("ensure completion.child live job"))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn ensure_completion_group_job(
+        &self,
+        group_id: &str,
+        due_in: Duration,
+        recovery: bool,
+    ) -> Result<()> {
+        let pool = self.write_pool().clone();
+        let payload = recovery.then_some(r#"{"origin":"recovery"}"#);
+        crate::with_write_txn_retry(|| async {
+            let now = crate::job_repo::now_ms();
+            let due_at = now.saturating_add(millis(due_in));
+            sqlx::query(
+                "INSERT INTO job (kind, job_key, period_ms, due_at, payload, created_at) \
+                 VALUES (?1, ?2, NULL, ?3, ?4, ?5) \
+                 ON CONFLICT (kind, job_key) DO UPDATE SET \
+                 state = 'scheduled', \
+                 attempt = CASE WHEN job.state = 'dead' THEN 0 ELSE job.attempt END, \
+                 last_error = CASE WHEN job.state = 'dead' THEN NULL ELSE job.last_error END, \
+                 due_at = CASE WHEN job.state = 'dead' THEN excluded.due_at ELSE MIN(job.due_at, excluded.due_at) END, \
+                 wake_due_at = MIN(COALESCE(job.wake_due_at, excluded.due_at), excluded.due_at), \
+                 period_ms = NULL, \
+                 payload = CASE \
+                   WHEN job.state != 'dead' \
+                     AND job.payload IS NOT NULL \
+                     AND json_valid(job.payload) \
+                     AND json_extract(job.payload, '$.origin') = 'recovery' \
+                   THEN job.payload \
+                   ELSE excluded.payload \
+                 END",
+            )
+            .bind(crate::completion_watch_repo::COMPLETION_GROUP_JOB_KIND)
+            .bind(group_id)
+            .bind(due_at)
+            .bind(payload)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .map_err(internal("ensure completion.group job"))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_job_payload_if_unwoken(
+        &self,
+        kind: &str,
+        key: &str,
+        payload: &str,
+    ) -> Result<bool> {
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let updated = sqlx::query(
+                "UPDATE job SET payload = ?1 \
+                 WHERE kind = ?2 AND job_key = ?3 AND state = 'scheduled' \
+                 AND last_finished_at IS NULL AND wake_due_at IS NULL",
+            )
+            .bind(payload)
+            .bind(kind)
+            .bind(key)
+            .execute(&pool)
+            .await
+            .map_err(internal("set job payload if unwoken"))?
+            .rows_affected();
+            Ok(updated > 0)
         })
         .await
     }
@@ -586,15 +774,24 @@ mod tests {
     #[test]
     fn every_keyed_kind_is_tenant_scoped() {
         for kind in KEYED_KINDS {
-            for sql in [kind.postgres.insert_missing, kind.postgres.delete_orphans] {
+            if !kind.postgres.insert_missing.is_empty() {
                 assert!(
-                    sql.contains("tenant_id = $1"),
-                    "{}: {sql} is not scoped to the tenant",
-                    kind.kind
+                    kind.postgres.insert_missing.contains("tenant_id = $1"),
+                    "{}: {} is not scoped to the tenant",
+                    kind.kind,
+                    kind.postgres.insert_missing
                 );
+                assert!(kind.postgres.insert_missing.contains("ON CONFLICT"));
             }
-            assert!(kind.postgres.insert_missing.contains("ON CONFLICT"));
-            assert!(kind.sqlite.insert_missing.contains("ON CONFLICT"));
+            if !kind.sqlite.insert_missing.is_empty() {
+                assert!(kind.sqlite.insert_missing.contains("ON CONFLICT"));
+            }
+            assert!(
+                kind.postgres.delete_orphans.contains("tenant_id = $1"),
+                "{}: {} is not scoped to the tenant",
+                kind.kind,
+                kind.postgres.delete_orphans
+            );
         }
     }
 }

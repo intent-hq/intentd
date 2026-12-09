@@ -15,8 +15,8 @@ use intent_core::node_link::SCRIPT_PROTOCOL;
 use intent_core::placement::{AgentPlacement, PlatformAvailability};
 use intent_core::remote_launch::{RemoteLaunchNeeds, RemoteLaunchRequest, RemotePlacementView};
 use intent_core::{
-    now_iso, with_caller, ActorType, AgentCreateExtra, AgentId, AgentStatus, BoxFuture, Caller,
-    EventActor, Result, ScriptCreateParams, ScriptMode, WorkspaceApi, WorkspaceId,
+    with_caller, AgentCreateExtra, AgentId, AgentStatus, BoxFuture, Caller, Result,
+    ScriptCreateParams, ScriptMode, WorkspaceApi, WorkspaceId,
 };
 use intent_services::feature_api::feature_ports::{
     MachineScriptLink, RemoteLaunchPort, RemoteRuntime, UnavailableRemoteLaunch,
@@ -24,8 +24,8 @@ use intent_services::feature_api::feature_ports::{
 use intent_services::feature_api::test_support::fixtures::{
     test_registry_with_default_provider, workspace, TempDb,
 };
-use intent_services::feature_api::{publish_event, EventBus, Services};
-use intent_store::{NewEvent, Store};
+use intent_services::feature_api::{EventBus, Services};
+use intent_store::Store;
 use serde_json::{json, Value};
 use tokio::time::timeout;
 
@@ -95,7 +95,7 @@ impl RemoteLaunchPort for FakeMachine {
 struct Harness {
     tmp: TempDb,
     svc: Services,
-    bus: EventBus,
+    _bus: EventBus,
     ws: WorkspaceId,
     parent: AgentId,
     remote: AgentId,
@@ -163,7 +163,7 @@ impl Harness {
         let remote = agent(&svc, &ws, "Mac test runner").await;
         let observer = agent(&svc, &ws, "Observer").await;
         let sentinel = agent(&svc, &ws, "Sentinel").await;
-        let delivery = svc.spawn_completion_delivery_loop();
+        let delivery = svc.spawn_completion_job_runner_for_test().unwrap();
 
         let script = svc
             .script_create(
@@ -221,7 +221,7 @@ impl Harness {
         Self {
             tmp,
             svc,
-            bus,
+            _bus: bus,
             ws,
             parent,
             remote,
@@ -242,25 +242,9 @@ impl Harness {
     }
 
     async fn idle(&self, agent: &AgentId, data: Value) {
-        publish_event(
-            Some(&self.bus),
-            NewEvent {
-                workspace_id: self.ws.clone(),
-                timestamp: now_iso(),
-                event_type: AGENT_IDLE.into(),
-                actor: EventActor {
-                    actor_type: ActorType::Agent,
-                    id: Some(agent.0.clone()),
-                    ..Default::default()
-                },
-                session_id: Some(agent.0.clone()),
-                correlation_id: None,
-                parent_event_id: None,
-                metadata: None,
-                data,
-            },
-        )
-        .await;
+        self.svc
+            .publish_agent_event_for_test(&self.ws, agent, AGENT_IDLE, data)
+            .await;
     }
 
     /// The remote agent's turn-end idle, annotated as the emit sites do.

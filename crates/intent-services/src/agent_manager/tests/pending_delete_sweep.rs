@@ -323,12 +323,10 @@ async fn a_surviving_parents_watch_on_a_deleted_child_settles_after_startup() {
             .unwrap(),
         counts(1, 0, 0)
     );
-    // The daemon's restore, then its owned reconciliation.
-    let recovery = h.services.prepare_startup_completion_recovery().await;
-    let (_stop, stopping) = tokio::sync::watch::channel(false);
-    h.services
-        .reconcile_startup_completions(recovery, &stopping)
-        .await;
+    // The daemon's restore, then its seeded startup completion jobs.
+    let _ = h.services.prepare_startup_completion_recovery().await;
+    h.services.seed_startup_completion_jobs().await;
+    let _runner = h.services.spawn_completion_job_runner_for_test();
     let settled = timeout(
         intentd_test_support::test_timeout(Duration::from_secs(10)),
         async {
