@@ -17,14 +17,38 @@
 //! door callers) are in-memory only — there is no wake target to survive a
 //! restart for.
 
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use intent_core::{now_iso, AgentId, Error, Event, Result, WorkspaceId};
-use intent_store::PersistedEventSubscription;
+use intent_store::{EventSeq, PersistedEventSubscription};
 use uuid::Uuid;
 
 use crate::events::{self, SubscriptionFilter};
+use crate::jobs::{JobClass, JobContext, JobFuture, JobHandler, JobNext, JobPlacement, JobSpec};
 use crate::Services;
+
+/// Job kind for startup catch-up of persisted event subscriptions (Jobs slice 4s).
+pub const EVENT_SUBSCRIPTION_CATCH_UP_JOB: &str = "event-subscription.catch-up";
+
+/// Maximum number of matched events included in a single catch-up wake; any
+/// beyond this cap are summarized in a trailing `and N more` line.
+const CATCH_UP_EVENT_CAP: usize = 200;
+
+/// Page size for `Store::events_after` scans during catch-up.
+const CATCH_UP_PAGE_SIZE: i64 = 500;
+
+/// First retry delay for failed catch-up wakes (matches the Agent class pace).
+const CATCH_UP_RETRY_BASE: Duration = Duration::from_secs(1);
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatchUpPayload {
+    #[serde(default)]
+    from_seq: Option<EventSeq>,
+    to_seq: EventSeq,
+}
 
 /// Subscribe-time guard for AGENT callers (monorepo#1229): every explicit
 /// `agent:`-prefixed entry (exact types, the `agent:*` wildcard, and the
@@ -74,6 +98,7 @@ pub(crate) struct EventSubscriptionRecord {
     pub exclude_self: bool,
     pub batch_window_ms: i64,
     pub created_at: String,
+    pub delivered_seq: EventSeq,
 }
 
 /// Registry slot: the record plus the running bus delivery task (absent when
@@ -160,6 +185,11 @@ impl Services {
         } else {
             events::resolve_event_types(event_types)
         };
+        let initial_delivered_seq = if subscriber_agent_id.is_some() {
+            self.store.max_event_seq().await.unwrap_or(0)
+        } else {
+            0
+        };
         let record = EventSubscriptionRecord {
             id: Uuid::new_v4().to_string(),
             workspace_id: workspace_id.clone(),
@@ -169,13 +199,14 @@ impl Services {
             exclude_self: exclude_self.unwrap_or(true),
             batch_window_ms: normalize_batch_window_ms(batch_window),
             created_at: now_iso(),
+            delivered_seq: initial_delivered_seq,
         };
-        self.insert_event_subscription(record.clone());
         if let Some(persisted) = record_to_persisted(&record) {
             if let Err(e) = self.store.upsert_event_subscription(&persisted).await {
                 tracing::warn!("event_subscription upsert failed {}: {e}", record.id);
             }
         }
+        self.insert_event_subscription(record.clone());
         (record.id, record.event_types)
     }
 
@@ -392,29 +423,21 @@ impl Services {
     ) -> Option<tokio::task::JoinHandle<()>> {
         let bus = self.event_bus.clone()?;
         let subscriber = record.subscriber_agent_id.clone()?;
-        let filter = SubscriptionFilter {
-            event_types: record.event_types.clone(),
-            exclude_actor_ids: if record.exclude_self {
-                vec![subscriber.0.clone()]
-            } else {
-                Vec::new()
-            },
-            workspace_id: Some(record.workspace_id.0.clone()),
-            batch_window: Some(Duration::from_millis(
+        let filter = build_subscription_filter(
+            &record.workspace_id,
+            &subscriber,
+            &record.event_types,
+            record.exclude_self,
+            Some(Duration::from_millis(
                 record.batch_window_ms.cast_unsigned(),
             )),
-            // Match-time guard (monorepo#1229): agent-owned subscriptions —
-            // including rehydrated rows persisted before the subscribe-time
-            // guard existed — never match restricted streams or human discussions.
-            exclude_agent_events: true,
-            ..Default::default()
-        };
+        );
         let services = self.clone();
         let workspace_id = record.workspace_id.clone();
         let subscription_id = record.id.clone();
         self.delivery_tasks.spawn(async move {
             let mut sub = bus.subscribe(filter);
-            while let Some(batch) = sub.recv().await {
+            while let Some((batch, max_seq)) = sub.recv_batch_with_seq().await {
                 if batch.is_empty() {
                     continue;
                 }
@@ -427,16 +450,34 @@ impl Services {
                 }
                 let wake = format_event_subscription_wake(&refs);
                 let metadata = crate::build_event_notification_metadata(&refs);
-                if let Err(e) = services
+                match services
                     .deliver_parent_wake(&workspace_id, subscriber.clone(), wake, Some(metadata))
                     .await
                 {
-                    tracing::warn!(
-                        error = %e,
-                        subscriber = %subscriber.0,
-                        subscription = %subscription_id,
-                        "failed to deliver event-subscription wake"
-                    );
+                    Ok(_) => {
+                        if let Some(seq) = max_seq {
+                            if let Err(e) = services
+                                .store
+                                .advance_event_subscription_delivered_seq(&subscription_id, seq)
+                                .await
+                            {
+                                tracing::warn!(
+                                    error = %e,
+                                    subscription = %subscription_id,
+                                    delivered_seq = seq,
+                                    "failed to advance event_subscription delivered_seq"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            subscriber = %subscriber.0,
+                            subscription = %subscription_id,
+                            "failed to deliver event-subscription wake"
+                        );
+                    }
                 }
             }
         })
@@ -516,6 +557,61 @@ impl Services {
         Ok(loaded)
     }
 
+    /// Seed one-shot `event-subscription.catch-up` job rows for every
+    /// restored persisted event subscription whose `delivered_seq` lags the
+    /// current event log head. Called from `seed_startup_jobs` after
+    /// [`Self::heal_event_subscriptions_on_startup`] and before the job runner
+    /// starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the event log head, listing persisted
+    /// subscriptions, or writing a job row fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal event-subscription registry mutex is poisoned.
+    pub async fn seed_event_subscription_catch_up_jobs(&self) -> Result<usize> {
+        let restored_ids: HashSet<String> = self
+            .event_subscriptions
+            .lock()
+            .expect("event subscription registry poisoned")
+            .iter()
+            .filter(|(_, entry)| entry.record.subscriber_agent_id.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        if restored_ids.is_empty() {
+            return Ok(0);
+        }
+        let to_seq = self.store.max_event_seq().await?;
+        let persisted = self.store.list_event_subscriptions().await?;
+        let mut seeded = 0usize;
+        for sub in persisted {
+            if !restored_ids.contains(&sub.id) {
+                continue;
+            }
+            if sub.delivered_seq >= to_seq {
+                continue;
+            }
+            let payload = serde_json::to_string(&CatchUpPayload {
+                from_seq: Some(sub.delivered_seq),
+                to_seq,
+            })
+            .map_err(|e| Error::Internal(format!("encode catch-up payload: {e}")))?;
+            self.store
+                .ensure_keyed_job(
+                    EVENT_SUBSCRIPTION_CATCH_UP_JOB,
+                    &sub.id,
+                    Duration::ZERO,
+                    None,
+                    Some(&payload),
+                )
+                .await?;
+            seeded += 1;
+        }
+        Ok(seeded)
+    }
+
     /// Whether a persisted subscription's workspace still exists. The
     /// `__chief__` anchor has no workspace row and is always kept; transient
     /// store errors are treated as existing — never prune a row on a flaky
@@ -535,6 +631,162 @@ impl Services {
                 true
             }
         }
+    }
+}
+
+/// One-shot startup catch-up job for a persisted event subscription
+/// (`event-subscription.catch-up`, `JobClass::Agent`,
+/// `JobPlacement::RuntimeHost`).
+///
+/// Reads durable events in `(from_seq, to_seq]`, filters them with the
+/// subscription's filter, delivers at most one wake under deterministic id
+/// `event-sub-wake:<subscription>:<to_seq>` (capped at 200 events plus an
+/// `and N more` line), and advances `delivered_seq` under the job lease.
+pub struct EventSubscriptionCatchUpJob;
+
+impl JobHandler for EventSubscriptionCatchUpJob {
+    fn spec(&self) -> JobSpec {
+        JobSpec::keyed(EVENT_SUBSCRIPTION_CATCH_UP_JOB, JobClass::Agent)
+            .with_placement(JobPlacement::RuntimeHost)
+            .with_retry_base(CATCH_UP_RETRY_BASE)
+    }
+
+    fn run(&self, ctx: JobContext) -> JobFuture {
+        Box::pin(async move {
+            let services = ctx.services();
+            let subscription_id = ctx.run().key.clone();
+            let Some(raw_payload) = ctx.run().payload.as_deref() else {
+                tracing::warn!(
+                    subscription = %subscription_id,
+                    "event-subscription.catch-up job missing payload; removing"
+                );
+                return Ok(JobNext::Remove);
+            };
+            let payload: CatchUpPayload = match serde_json::from_str(raw_payload) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(
+                        subscription = %subscription_id,
+                        error = %e,
+                        "event-subscription.catch-up job malformed payload; removing"
+                    );
+                    return Ok(JobNext::Remove);
+                }
+            };
+            let Some(sub) = services
+                .store
+                .get_event_subscription(&subscription_id)
+                .await?
+            else {
+                return Ok(JobNext::Remove);
+            };
+            if !services.agent_is_live(&sub.subscriber_agent_id).await {
+                return Ok(JobNext::Remove);
+            }
+            if let Ok(Some(_)) = services
+                .store
+                .get_agent_session_retired_at(&sub.subscriber_agent_id)
+                .await
+            {
+                return Ok(JobNext::Remove);
+            }
+            if !services
+                .workspace_exists_for_subscription(&sub.workspace_id)
+                .await
+            {
+                return Ok(JobNext::Remove);
+            }
+            let start_seq = payload.from_seq.unwrap_or(sub.delivered_seq);
+            if start_seq >= payload.to_seq {
+                return Ok(JobNext::Period);
+            }
+            let filter = build_subscription_filter(
+                &sub.workspace_id,
+                &sub.subscriber_agent_id,
+                &sub.event_types,
+                sub.exclude_self,
+                None,
+            );
+            let mut cursor = start_seq;
+            let mut matched: Vec<Event> = Vec::new();
+            let mut overflow: usize = 0;
+            while cursor < payload.to_seq {
+                let page = services
+                    .store
+                    .events_after(cursor, CATCH_UP_PAGE_SIZE)
+                    .await?;
+                if page.is_empty() {
+                    break;
+                }
+                let mut reached_end = false;
+                for (ev, seq) in page {
+                    if seq > payload.to_seq {
+                        reached_end = true;
+                        break;
+                    }
+                    cursor = seq;
+                    if events::filter::event_matches(&filter, &ev)
+                        && !ev.event_type.starts_with("desktop:")
+                    {
+                        if matched.len() < CATCH_UP_EVENT_CAP {
+                            matched.push(ev);
+                        } else {
+                            overflow += 1;
+                        }
+                    }
+                }
+                if reached_end {
+                    break;
+                }
+            }
+            if !matched.is_empty() {
+                let refs: Vec<&Event> = matched.iter().collect();
+                let mut wake = format_event_subscription_wake(&refs);
+                if overflow > 0 {
+                    let _ = write!(wake, "\nand {overflow} more");
+                }
+                let metadata = crate::build_event_notification_metadata(&refs);
+                let message_id = format!("event-sub-wake:{}:{}", sub.id, payload.to_seq);
+                services
+                    .deliver_parent_wake_durable(
+                        &sub.workspace_id,
+                        sub.subscriber_agent_id.clone(),
+                        wake,
+                        Some(metadata),
+                        message_id,
+                    )
+                    .await?;
+            }
+            services
+                .store
+                .advance_event_subscription_delivered_seq(&sub.id, payload.to_seq)
+                .await?;
+            Ok(JobNext::Period)
+        })
+    }
+}
+
+fn build_subscription_filter(
+    workspace_id: &WorkspaceId,
+    subscriber: &AgentId,
+    event_types: &[String],
+    exclude_self: bool,
+    batch_window: Option<Duration>,
+) -> SubscriptionFilter {
+    SubscriptionFilter {
+        event_types: event_types.to_vec(),
+        exclude_actor_ids: if exclude_self {
+            vec![subscriber.0.clone()]
+        } else {
+            Vec::new()
+        },
+        workspace_id: Some(workspace_id.0.clone()),
+        batch_window,
+        // Match-time guard (monorepo#1229): agent-owned subscriptions —
+        // including rehydrated rows persisted before the subscribe-time
+        // guard existed — never match restricted streams or human discussions.
+        exclude_agent_events: true,
+        ..Default::default()
     }
 }
 
@@ -573,6 +825,7 @@ fn record_to_persisted(record: &EventSubscriptionRecord) -> Option<PersistedEven
         exclude_self: record.exclude_self,
         batch_window_ms: record.batch_window_ms,
         created_at: record.created_at.clone(),
+        delivered_seq: record.delivered_seq,
     })
 }
 
@@ -588,6 +841,7 @@ fn persisted_to_record(p: &PersistedEventSubscription) -> EventSubscriptionRecor
         // `as u64` cast into an astronomically large batch window.
         batch_window_ms: normalize_batch_window_ms(Some(p.batch_window_ms)),
         created_at: p.created_at.clone(),
+        delivered_seq: p.delivered_seq,
     }
 }
 
@@ -608,5 +862,506 @@ mod merge_queue_hint_tests {
         .is_err());
         // The reportable monitor events stay subscribable.
         assert!(validate_agent_event_types(&["prMonitor:changed".to_string()]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod catch_up_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use intent_core::{
+        now_iso, ActorType, AgentId, AgentSession, AgentStatus, EventActor, WorkspaceId,
+    };
+    use intent_store::{NewEvent, PersistedEventSubscription, Store};
+
+    use super::{EventSubscriptionCatchUpJob, EVENT_SUBSCRIPTION_CATCH_UP_JOB};
+    use crate::events::EventBus;
+    use crate::jobs::{JobCaps, JobHandler, JobLimits, JobPlacement};
+    use crate::Services;
+
+    fn fast_limits() -> JobLimits {
+        JobLimits {
+            caps: JobCaps::all(4),
+            poll_min: Duration::from_millis(10),
+            poll_max: Duration::from_millis(50),
+            stop_grace: Duration::from_secs(5),
+        }
+    }
+
+    async fn seed_ws_and_agent(
+        store: &Store,
+        ws_id: &str,
+        agent_id: &str,
+    ) -> (WorkspaceId, AgentId) {
+        let ws = WorkspaceId::from(ws_id);
+        let agent = AgentId::from(agent_id);
+        let now = now_iso();
+        store
+            .insert_workspace(&crate::test_support::fixtures::workspace(&ws))
+            .await
+            .expect("insert workspace");
+        store
+            .insert_agent_session(&AgentSession {
+                id: agent.clone(),
+                workspace_id: ws.clone(),
+                name: agent_id.into(),
+                name_explicitly_set: true,
+                status: AgentStatus::Idle,
+                created_at: now.clone(),
+                updated_at: now,
+                ..AgentSession::default()
+            })
+            .await
+            .expect("insert subscriber agent");
+        (ws, agent)
+    }
+
+    fn durable_event(ws: &WorkspaceId, event_type: &str, actor_id: Option<&str>) -> NewEvent {
+        NewEvent {
+            workspace_id: ws.clone(),
+            event_type: event_type.into(),
+            actor: EventActor {
+                actor_type: if actor_id.is_some() {
+                    ActorType::Agent
+                } else {
+                    ActorType::System
+                },
+                id: actor_id.map(str::to_owned),
+                ..EventActor::default()
+            },
+            timestamp: now_iso(),
+            session_id: None,
+            correlation_id: None,
+            parent_event_id: None,
+            metadata: None,
+            data: serde_json::json!({ "ok": true }),
+        }
+    }
+
+    async fn wait_job_gone(store: &Store, kind: &str, key: &str) {
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            async {
+                loop {
+                    if store.job_status(kind, key).await.unwrap().is_none() {
+                        break;
+                    }
+                    // timing-guard: poll interval while waiting for the runner
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        )
+        .await
+        .expect("catch-up job finishes and is removed");
+    }
+
+    /// Durable events inside the batch window when the owner crashes are
+    /// delivered once at start under `event-sub-wake:<sub_id>:<to_seq>` and
+    /// `delivered_seq` advances so a subsequent start delivers nothing more.
+    #[tokio::test]
+    async fn a_subscription_catches_up_after_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("store.db");
+        let store1 = Store::open(&db_path).await.unwrap();
+        let (ws, subscriber) = seed_ws_and_agent(&store1, "ws-crash", "agent-sub").await;
+
+        let bus1 = EventBus::new(store1.clone());
+        let svc1 = Services::new_isolated(store1.clone()).with_event_bus(bus1.clone());
+        // Long batch window so the events stay buffered in memory when svc1 "crashes".
+        let (sub_id, _) = svc1
+            .register_event_subscription(
+                &ws,
+                Some(subscriber.clone()),
+                &["note:*".into()],
+                Some(true),
+                Some(60_000),
+            )
+            .await;
+        let initial_seq = store1
+            .get_event_subscription(&sub_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .delivered_seq;
+
+        bus1.publish(&durable_event(&ws, "note:created", Some("other-agent")))
+            .await
+            .unwrap();
+        bus1.publish(&durable_event(&ws, "note:updated", Some("other-agent")))
+            .await
+            .unwrap();
+        let to_seq = store1.max_event_seq().await.unwrap();
+        assert!(to_seq > initial_seq);
+        // Simulate crash before the 60s batch window flushes.
+        drop(svc1);
+        drop(bus1);
+        drop(store1);
+
+        // Restart on the same database.
+        let store2 = Store::open(&db_path).await.unwrap();
+        let bus2 = EventBus::new(store2.clone());
+        let svc2 = Services::new_isolated(store2.clone()).with_event_bus(bus2);
+        assert_eq!(svc2.heal_event_subscriptions_on_startup().await.unwrap(), 1);
+        assert_eq!(
+            svc2.seed_event_subscription_catch_up_jobs().await.unwrap(),
+            1
+        );
+
+        let runner = svc2
+            .spawn_job_runner(vec![Arc::new(EventSubscriptionCatchUpJob)], fast_limits())
+            .expect("runner starts");
+        wait_job_gone(&store2, EVENT_SUBSCRIPTION_CATCH_UP_JOB, &sub_id).await;
+        runner.abort();
+
+        let msgs = store2.get_agent_messages(&subscriber, None).await.unwrap();
+        assert_eq!(msgs.len(), 1, "expected exactly one catch-up wake");
+        assert_eq!(msgs[0].id, format!("event-sub-wake:{sub_id}:{to_seq}"));
+        let text = msgs[0].content[0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("2 event(s) matched your subscription: note:created, note:updated"),
+            "unexpected wake text: {text}"
+        );
+        let meta = msgs[0].metadata.as_ref().expect("event metadata");
+        assert_eq!(meta["eventCount"], 2);
+
+        let updated = store2
+            .get_event_subscription(&sub_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.delivered_seq, to_seq);
+
+        // Second startup seed sees delivered_seq == to_seq and seeds nothing.
+        assert_eq!(
+            svc2.seed_event_subscription_catch_up_jobs().await.unwrap(),
+            0
+        );
+    }
+
+    /// More than 200 matching events in catch-up are capped at 200 in the wake
+    /// payload plus a trailing `and N more` line.
+    #[tokio::test]
+    async fn catch_up_caps_at_200_events_with_overflow_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).await.unwrap();
+        let (ws, subscriber) = seed_ws_and_agent(&store, "ws-cap", "agent-cap").await;
+
+        store
+            .upsert_event_subscription(&PersistedEventSubscription {
+                id: "sub-cap".into(),
+                workspace_id: ws.clone(),
+                subscriber_agent_id: subscriber.clone(),
+                event_types: vec!["note:*".into()],
+                exclude_self: true,
+                batch_window_ms: 500,
+                created_at: now_iso(),
+                delivered_seq: 0,
+            })
+            .await
+            .unwrap();
+
+        let events: Vec<NewEvent> = (0..205)
+            .map(|_| durable_event(&ws, "note:updated", Some("other")))
+            .collect();
+        store.insert_events(&events).await.unwrap();
+        let to_seq = store.max_event_seq().await.unwrap();
+
+        let bus = EventBus::new(store.clone());
+        let svc = Services::new_isolated(store.clone()).with_event_bus(bus);
+        assert_eq!(svc.heal_event_subscriptions_on_startup().await.unwrap(), 1);
+        assert_eq!(
+            svc.seed_event_subscription_catch_up_jobs().await.unwrap(),
+            1
+        );
+
+        let runner = svc
+            .spawn_job_runner(vec![Arc::new(EventSubscriptionCatchUpJob)], fast_limits())
+            .expect("runner starts");
+        wait_job_gone(&store, EVENT_SUBSCRIPTION_CATCH_UP_JOB, "sub-cap").await;
+        runner.abort();
+
+        let msgs = store.get_agent_messages(&subscriber, None).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].id, format!("event-sub-wake:sub-cap:{to_seq}"));
+        let text = msgs[0].content[0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("200 event(s) matched your subscription"),
+            "unexpected wake text: {text}"
+        );
+        assert!(
+            text.ends_with("\nand 5 more"),
+            "expected overflow line, got: {text}"
+        );
+        let meta = msgs[0].metadata.as_ref().unwrap();
+        assert_eq!(meta["events"].as_array().unwrap().len(), 200);
+        assert_eq!(
+            store
+                .get_event_subscription("sub-cap")
+                .await
+                .unwrap()
+                .unwrap()
+                .delivered_seq,
+            to_seq
+        );
+    }
+
+    /// Live delivery advances `delivered_seq` for stored events and leaves it
+    /// unchanged for transient (broadcast-only) events.
+    #[tokio::test]
+    async fn live_delivery_advances_delivered_seq_for_stored_events_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).await.unwrap();
+        let (ws, subscriber) = seed_ws_and_agent(&store, "ws-live", "agent-live").await;
+        let bus = EventBus::new(store.clone());
+        let svc = Services::new_isolated(store.clone()).with_event_bus(bus.clone());
+
+        let (sub_id, _) = svc
+            .register_event_subscription(
+                &ws,
+                Some(subscriber.clone()),
+                &["file:changed".into(), "note:created".into()],
+                Some(true),
+                Some(10),
+            )
+            .await;
+        let initial_seq = store
+            .get_event_subscription(&sub_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .delivered_seq;
+
+        // Publish a transient event (`file:changed` by System is broadcast-only).
+        let _ = bus.publish_transient(&durable_event(&ws, "file:changed", None));
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            async {
+                loop {
+                    if !store
+                        .get_agent_messages(&subscriber, None)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                    {
+                        break;
+                    }
+                    // timing-guard: poll interval while waiting for live batch window
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        )
+        .await
+        .expect("transient event delivered");
+        assert_eq!(
+            store
+                .get_event_subscription(&sub_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .delivered_seq,
+            initial_seq,
+            "transient event must not advance delivered_seq"
+        );
+
+        // Publish a durable event (`note:created`).
+        bus.publish(&durable_event(&ws, "note:created", Some("other")))
+            .await
+            .unwrap();
+        let expected_seq = store.max_event_seq().await.unwrap();
+        assert!(expected_seq > initial_seq);
+
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            async {
+                loop {
+                    let cur = store
+                        .get_event_subscription(&sub_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .delivered_seq;
+                    if cur == expected_seq {
+                        break;
+                    }
+                    // timing-guard: poll interval while waiting for live batch window
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        )
+        .await
+        .expect("durable event advances delivered_seq");
+    }
+
+    /// Catch-up applies the same filter rules as live delivery: workspace scope,
+    /// `exclude_self`, and exclusion of agent/discussion/desktop events.
+    #[tokio::test]
+    async fn catch_up_respects_subscription_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).await.unwrap();
+        let (ws1, subscriber) = seed_ws_and_agent(&store, "ws-f1", "agent-f1").await;
+        let (ws2, _) = seed_ws_and_agent(&store, "ws-f2", "agent-f2").await;
+
+        store
+            .upsert_event_subscription(&PersistedEventSubscription {
+                id: "sub-filter".into(),
+                workspace_id: ws1.clone(),
+                subscriber_agent_id: subscriber.clone(),
+                event_types: vec![
+                    "note:*".into(),
+                    "agent:*".into(),
+                    "discussion:*".into(),
+                    "desktop:*".into(),
+                ],
+                exclude_self: true,
+                batch_window_ms: 500,
+                created_at: now_iso(),
+                delivered_seq: 0,
+            })
+            .await
+            .unwrap();
+
+        store
+            .insert_events(&[
+                durable_event(&ws1, "note:created", Some("other")),
+                durable_event(&ws1, "note:updated", Some(&subscriber.0)),
+                durable_event(&ws2, "note:created", Some("other")),
+                durable_event(&ws1, "agent:idle", Some("other")),
+                durable_event(&ws1, "discussion:message", Some("other")),
+                durable_event(&ws1, "desktop:focus", Some("other")),
+            ])
+            .await
+            .unwrap();
+        let to_seq = store.max_event_seq().await.unwrap();
+
+        let bus = EventBus::new(store.clone());
+        let svc = Services::new_isolated(store.clone()).with_event_bus(bus);
+        assert_eq!(svc.heal_event_subscriptions_on_startup().await.unwrap(), 1);
+        assert_eq!(
+            svc.seed_event_subscription_catch_up_jobs().await.unwrap(),
+            1
+        );
+
+        let runner = svc
+            .spawn_job_runner(vec![Arc::new(EventSubscriptionCatchUpJob)], fast_limits())
+            .expect("runner starts");
+        wait_job_gone(&store, EVENT_SUBSCRIPTION_CATCH_UP_JOB, "sub-filter").await;
+        runner.abort();
+
+        let msgs = store.get_agent_messages(&subscriber, None).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        let meta = msgs[0].metadata.as_ref().unwrap();
+        assert_eq!(meta["eventCount"], 1);
+        assert_eq!(meta["eventTypes"], serde_json::json!(["note:created"]));
+        assert_eq!(
+            store
+                .get_event_subscription("sub-filter")
+                .await
+                .unwrap()
+                .unwrap()
+                .delivered_seq,
+            to_seq
+        );
+    }
+
+    /// Re-running catch-up for the same `(sub_id, to_seq)` delivers no second
+    /// wake because `event-sub-wake:<sub_id>:<to_seq>` is idempotent.
+    #[tokio::test]
+    async fn catch_up_is_idempotent_across_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).await.unwrap();
+        let (ws, subscriber) = seed_ws_and_agent(&store, "ws-idem", "agent-idem").await;
+
+        store
+            .upsert_event_subscription(&PersistedEventSubscription {
+                id: "sub-idem".into(),
+                workspace_id: ws.clone(),
+                subscriber_agent_id: subscriber.clone(),
+                event_types: vec!["note:*".into()],
+                exclude_self: true,
+                batch_window_ms: 500,
+                created_at: now_iso(),
+                delivered_seq: 0,
+            })
+            .await
+            .unwrap();
+        store
+            .insert_events(&[durable_event(&ws, "note:created", Some("other"))])
+            .await
+            .unwrap();
+        let to_seq = store.max_event_seq().await.unwrap();
+
+        let payload = serde_json::json!({ "fromSeq": 0, "toSeq": to_seq }).to_string();
+        let svc = Services::new_isolated(store.clone());
+
+        for _ in 0..2 {
+            store
+                .ensure_keyed_job(
+                    EVENT_SUBSCRIPTION_CATCH_UP_JOB,
+                    "sub-idem",
+                    Duration::ZERO,
+                    None,
+                    Some(&payload),
+                )
+                .await
+                .unwrap();
+            let runner = svc
+                .spawn_job_runner(vec![Arc::new(EventSubscriptionCatchUpJob)], fast_limits())
+                .expect("runner starts");
+            wait_job_gone(&store, EVENT_SUBSCRIPTION_CATCH_UP_JOB, "sub-idem").await;
+            runner.abort();
+        }
+
+        let msgs = store.get_agent_messages(&subscriber, None).await.unwrap();
+        assert_eq!(msgs.len(), 1, "retry must not duplicate the catch-up wake");
+        assert_eq!(msgs[0].id, format!("event-sub-wake:sub-idem:{to_seq}"));
+    }
+
+    /// Deleting the subscription before catch-up runs causes the job to remove
+    /// its own row without delivering a wake.
+    #[tokio::test]
+    async fn catch_up_removes_row_when_subscription_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).await.unwrap();
+        let (ws, subscriber) = seed_ws_and_agent(&store, "ws-del", "agent-del").await;
+        store
+            .insert_events(&[durable_event(&ws, "note:created", Some("other"))])
+            .await
+            .unwrap();
+        let to_seq = store.max_event_seq().await.unwrap();
+        let payload = serde_json::json!({ "fromSeq": 0, "toSeq": to_seq }).to_string();
+        store
+            .ensure_keyed_job(
+                EVENT_SUBSCRIPTION_CATCH_UP_JOB,
+                "sub-gone",
+                Duration::ZERO,
+                None,
+                Some(&payload),
+            )
+            .await
+            .unwrap();
+
+        let svc = Services::new_isolated(store.clone());
+        let runner = svc
+            .spawn_job_runner(vec![Arc::new(EventSubscriptionCatchUpJob)], fast_limits())
+            .expect("runner starts");
+        wait_job_gone(&store, EVENT_SUBSCRIPTION_CATCH_UP_JOB, "sub-gone").await;
+        runner.abort();
+
+        assert!(store
+            .get_agent_messages(&subscriber, None)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn catch_up_spec_is_agent_class_runtime_host_with_1s_retry() {
+        let spec = EventSubscriptionCatchUpJob.spec();
+        assert_eq!(spec.kind, EVENT_SUBSCRIPTION_CATCH_UP_JOB);
+        assert!(spec.keyed);
+        assert_eq!(spec.placement, JobPlacement::RuntimeHost);
+        assert_eq!(spec.class, crate::jobs::JobClass::Agent);
+        assert_eq!(spec.retry_base, Duration::from_secs(1));
     }
 }

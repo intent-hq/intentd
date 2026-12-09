@@ -208,6 +208,18 @@ async fn owner_starters_do_nothing_on_a_replica() {
     assert_eq!(state.refused_starts(), 1);
     intent_app::tenant::seed_startup_jobs(services, &Open).await;
     assert_eq!(state.refused_starts(), 2);
+    assert!(
+        services
+            .store()
+            .job_rows_exist(
+                intent_services::event_subscriptions::EVENT_SUBSCRIPTION_CATCH_UP_JOB,
+                &["sub-any"],
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "a replica never seeds event-subscription.catch-up rows"
+    );
     let background = intent_app::tenant::start_background(services, dir.path(), &Open, &Open);
     assert_eq!(background.loops_running(), 0);
     assert_eq!(state.refused_starts(), 3);

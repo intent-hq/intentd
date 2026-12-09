@@ -157,7 +157,7 @@ mod drafts;
 mod enhance_ops;
 mod event_lag;
 mod event_ops;
-mod event_subscriptions;
+pub mod event_subscriptions;
 pub mod events;
 mod execution_call;
 mod executor_link;

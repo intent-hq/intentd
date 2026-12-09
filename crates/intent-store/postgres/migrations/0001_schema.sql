@@ -957,6 +957,8 @@ CREATE TABLE IF NOT EXISTS event_subscription (
     exclude_self bigint NOT NULL DEFAULT 1,
     batch_window_ms bigint NOT NULL DEFAULT 500,
     created_at text NOT NULL,
+    -- sqlite: 0221_event_subscription_delivered_seq.sql
+    delivered_seq bigint NOT NULL DEFAULT 0,
     row_seq bigint NOT NULL,
     PRIMARY KEY (tenant_id, id)
 );

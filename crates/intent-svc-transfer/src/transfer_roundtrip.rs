@@ -710,6 +710,7 @@ async fn seed_source(
             exclude_self: true,
             batch_window_ms: 500,
             created_at: t.clone(),
+            delivered_seq: 0,
         })
         .await
         .expect("subscription");

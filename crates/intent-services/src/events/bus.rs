@@ -496,7 +496,7 @@ impl EventBus {
         // Broadcast on the same channel so transient/persisted events interleave
         // correctly for subscribers (ordering preserved from a single publisher).
         self.tx
-            .publish(Arc::new(BroadcastEvent::Public(event.clone())));
+            .publish(Arc::new(BroadcastEvent::Public(event.clone(), None)));
         event
     }
 
@@ -674,9 +674,9 @@ fn publish_routes_specially(ev: &NewEvent) -> bool {
 /// envelopes on the ring and never waits.
 impl intent_store::CommittedEvents for EventBus {
     fn committed(&self, events: &[(Event, intent_store::EventSeq)]) {
-        for (event, _) in events {
+        for (event, seq) in events {
             self.tx
-                .publish(Arc::new(BroadcastEvent::Public(event.clone())));
+                .publish(Arc::new(BroadcastEvent::Public(event.clone(), Some(*seq))));
         }
     }
 }
@@ -713,10 +713,29 @@ pub enum Delivery {
     HistoryChanged,
 }
 
+/// Internal envelope carried on a [`Subscription`]'s bounded queue: the
+/// public [`Delivery`] plus, for `Delivery::Batch`, the highest stored
+/// [`intent_store::EventSeq`] among the events in that batch (`None` when all
+/// events in the batch were transient).
+#[derive(Debug)]
+pub(super) struct QueuedDelivery {
+    pub(super) delivery: Delivery,
+    pub(super) max_seq: Option<intent_store::EventSeq>,
+}
+
+impl QueuedDelivery {
+    pub(super) const fn other(delivery: Delivery) -> Self {
+        Self {
+            delivery,
+            max_seq: None,
+        }
+    }
+}
+
 /// A live subscription. Yields filtered (and optionally batched) events via
 /// [`Subscription::recv`]; dropping it aborts the backing delivery task.
 pub struct Subscription {
-    rx: mpsc::Receiver<Delivery>,
+    rx: mpsc::Receiver<QueuedDelivery>,
     fence: FenceHandle,
     handle: JoinHandle<()>,
     monitor_recipient:
@@ -735,9 +754,19 @@ impl Subscription {
     /// skipped transparently — consumers that must react to upstream loss
     /// (the chat forwarder) use [`Subscription::recv_delivery`] instead.
     pub async fn recv(&mut self) -> Option<Vec<Event>> {
+        self.recv_batch_with_seq().await.map(|(batch, _)| batch)
+    }
+
+    /// Await the next batch of matched events together with the highest stored
+    /// [`intent_store::EventSeq`] in that batch (`None` when all events in the
+    /// batch were transient).
+    pub(crate) async fn recv_batch_with_seq(
+        &mut self,
+    ) -> Option<(Vec<Event>, Option<intent_store::EventSeq>)> {
         loop {
-            match self.rx.recv().await? {
-                Delivery::Batch(batch) => return Some(batch),
+            let item = self.rx.recv().await?;
+            match item.delivery {
+                Delivery::Batch(batch) => return Some((batch, item.max_seq)),
                 Delivery::Lagged(_)
                 | Delivery::Fence(_)
                 | Delivery::Monitor(_)
@@ -749,13 +778,13 @@ impl Subscription {
     /// Await the next [`Delivery`] — a batch OR an in-band lag marker.
     /// Returns `None` once the bus is dropped and the queue is drained.
     pub async fn recv_delivery(&mut self) -> Option<Delivery> {
-        self.rx.recv().await
+        self.rx.recv().await.map(|item| item.delivery)
     }
 
     /// Non-blocking [`Subscription::recv_delivery`]: the next queued delivery,
     /// or `None` when the queue is currently empty (or closed and drained).
     pub fn try_recv_delivery(&mut self) -> Option<Delivery> {
-        self.rx.try_recv().ok()
+        self.rx.try_recv().ok().map(|item| item.delivery)
     }
 }
 
@@ -796,7 +825,7 @@ async fn writer_task(
     writer_loop(
         move |events: Arc<[NewEvent]>| {
             let store = store.clone();
-            async move { store.insert_events(&events).await }
+            async move { store.insert_events_seq(&events).await }
         },
         rx,
         broadcast_tx,
@@ -818,7 +847,7 @@ pub(crate) async fn writer_loop<F, Fut, B>(
 ) where
     B: EventFabric,
     F: Fn(Arc<[NewEvent]>) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<Event>>>,
+    Fut: std::future::Future<Output = Result<Vec<(Event, intent_store::EventSeq)>>>,
 {
     let mut pending: Vec<WriterRequest> = Vec::with_capacity(WRITER_BATCH_SIZE);
 
@@ -856,7 +885,7 @@ async fn flush_batch<F, Fut, B>(
 ) where
     B: EventFabric + ?Sized,
     F: Fn(Arc<[NewEvent]>) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<Event>>>,
+    Fut: std::future::Future<Output = Result<Vec<(Event, intent_store::EventSeq)>>>,
 {
     let events: Arc<[NewEvent]> = pending
         .iter()
@@ -915,7 +944,7 @@ pub(crate) async fn flush_prepared<F, Fut, B>(
 ) where
     B: EventFabric + ?Sized,
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<Event>>>,
+    Fut: std::future::Future<Output = Result<Vec<(Event, intent_store::EventSeq)>>>,
 {
     let started = tokio::time::Instant::now();
     let mut attempt = 1u32;
@@ -945,7 +974,7 @@ pub(crate) async fn flush_prepared<F, Fut, B>(
     match result {
         Ok(stored) => {
             for (i, (orig, tx)) in pending.drain(..).enumerate() {
-                let mut evt = stored[i].clone();
+                let (mut evt, seq) = stored[i].clone();
                 // Restore the original payload (identical when not truncated).
                 evt.data = orig.data;
                 // Broadcast in insertion order (append-then-broadcast
@@ -957,7 +986,7 @@ pub(crate) async fn flush_prepared<F, Fut, B>(
                 // ordering `publish_transient` documents (an agent's closing
                 // text overtook a parallel `tool_result`,
                 // intent-hq/intent#7296).
-                broadcast_tx.publish(Arc::new(BroadcastEvent::Public(evt.clone())));
+                broadcast_tx.publish(Arc::new(BroadcastEvent::Public(evt.clone(), Some(seq))));
                 let _ = tx.send(Ok(evt));
             }
         }
@@ -1059,7 +1088,7 @@ impl LagWarnThrottle {
 async fn delivery_task(
     mut rx: broadcast::Receiver<Arc<BroadcastEvent>>,
     filter: SubscriptionFilter,
-    out: mpsc::Sender<Delivery>,
+    out: mpsc::Sender<QueuedDelivery>,
     mut observed: u128,
     mut controls: mpsc::Receiver<FenceRequest>,
     recipient: Option<Recipient>,
@@ -1072,12 +1101,19 @@ async fn delivery_task(
     let mut controls_open = true;
     let batch_window = filter.batch_window;
     let mut buffer: Vec<Event> = Vec::new();
+    let mut buffer_max_seq: Option<intent_store::EventSeq> = None;
     let mut lag_warn = LagWarnThrottle::default();
     // A pending flush deadline, armed on the first matched event of a batch.
     let mut deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     loop {
         if pending.as_ref().is_some_and(|f| f.boundary <= observed) {
-            if !fence::flush_fence(pending.take().expect("pending fence"), &mut buffer, &out).await
+            if !fence::flush_fence(
+                pending.take().expect("pending fence"),
+                &mut buffer,
+                &mut buffer_max_seq,
+                &out,
+            )
+            .await
             {
                 return;
             }
@@ -1097,16 +1133,19 @@ async fn delivery_task(
             recv = rx.recv() => match recv {
                 Ok(ev) => {
                     observed += 1;
-                    let ev = match ev.as_ref() {
-                        BroadcastEvent::Public(ev) => ev,
+                    let (ev, seq) = match ev.as_ref() {
+                        BroadcastEvent::Public(ev, seq) => (ev, *seq),
                         BroadcastEvent::HistoryChanged(agent_id) => {
                             let Some((original_agent, _owner)) = &history else { continue };
                             if agent_id != original_agent { continue; }
                             if !buffer.is_empty() {
                                 deadline = None;
-                                if out.send(Delivery::Batch(std::mem::take(&mut buffer))).await.is_err() { return; }
+                                if out.send(QueuedDelivery {
+                                    delivery: Delivery::Batch(std::mem::take(&mut buffer)),
+                                    max_seq: buffer_max_seq.take(),
+                                }).await.is_err() { return; }
                             }
-                            if out.send(Delivery::HistoryChanged).await.is_err() { return; }
+                            if out.send(QueuedDelivery::other(Delivery::HistoryChanged)).await.is_err() { return; }
                             continue;
                         }
                         BroadcastEvent::Monitor(ev) => {
@@ -1116,10 +1155,13 @@ async fn delivery_task(
                             // second queue or a plain-event private fallback.
                             if !buffer.is_empty() {
                                 deadline = None;
-                                if out.send(Delivery::Batch(std::mem::take(&mut buffer))).await.is_err() { return; }
+                                if out.send(QueuedDelivery {
+                                    delivery: Delivery::Batch(std::mem::take(&mut buffer)),
+                                    max_seq: buffer_max_seq.take(),
+                                }).await.is_err() { return; }
                             }
                             if let Ok(output) = recipient.project(ev).await {
-                                if out.send(Delivery::Monitor(output)).await.is_err() { return; }
+                                if out.send(QueuedDelivery::other(Delivery::Monitor(output))).await.is_err() { return; }
                             }
                             continue;
                         }
@@ -1129,12 +1171,18 @@ async fn delivery_task(
                     }
                     match batch_window {
                         None => {
-                            if out.send(Delivery::Batch(vec![(*ev).clone()])).await.is_err() {
+                            if out.send(QueuedDelivery {
+                                delivery: Delivery::Batch(vec![(*ev).clone()]),
+                                max_seq: seq,
+                            }).await.is_err() {
                                 return;
                             }
                         }
                         Some(window) => {
                             buffer.push((*ev).clone());
+                            if let Some(s) = seq {
+                                buffer_max_seq = Some(buffer_max_seq.map_or(s, |cur| cur.max(s)));
+                            }
                             if deadline.is_none() {
                                 deadline = Some(Box::pin(tokio::time::sleep(window)));
                             }
@@ -1168,21 +1216,27 @@ async fn delivery_task(
                     if !buffer.is_empty() {
                         deadline = None;
                         if out
-                            .send(Delivery::Batch(std::mem::take(&mut buffer)))
+                            .send(QueuedDelivery {
+                                delivery: Delivery::Batch(std::mem::take(&mut buffer)),
+                                max_seq: buffer_max_seq.take(),
+                            })
                             .await
                             .is_err()
                         {
                             return;
                         }
                     }
-                    if out.send(Delivery::Lagged(n)).await.is_err() {
+                    if out.send(QueuedDelivery::other(Delivery::Lagged(n))).await.is_err() {
                         return;
                     }
                 }
                 // Bus dropped: flush any buffered batch, then stop.
                 Err(broadcast::error::RecvError::Closed) => {
                     if !buffer.is_empty() {
-                        let _ = out.send(Delivery::Batch(std::mem::take(&mut buffer))).await;
+                        let _ = out.send(QueuedDelivery {
+                            delivery: Delivery::Batch(std::mem::take(&mut buffer)),
+                            max_seq: buffer_max_seq.take(),
+                        }).await;
                     }
                     return;
                 }
@@ -1192,7 +1246,10 @@ async fn delivery_task(
                 deadline = None;
                 if !buffer.is_empty()
                     && out
-                        .send(Delivery::Batch(std::mem::take(&mut buffer)))
+                        .send(QueuedDelivery {
+                            delivery: Delivery::Batch(std::mem::take(&mut buffer)),
+                            max_seq: buffer_max_seq.take(),
+                        })
                         .await
                         .is_err()
                 {

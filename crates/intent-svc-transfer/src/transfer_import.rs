@@ -1438,6 +1438,16 @@ fn transform_rows(
                     }
                 }
             }
+            "event_subscription" => {
+                // `delivered_seq` is a source-DB event rowid/row_seq and has
+                // no meaning in the destination DB's event log; reset to 0.
+                for object in &mut objects {
+                    let map = expect_object(&table, object)?;
+                    if map.contains_key("delivered_seq") {
+                        map.insert("delivered_seq".into(), serde_json::json!(0));
+                    }
+                }
+            }
             "workspace" => {
                 for object in &mut objects {
                     let map = expect_object(&table, object)?;

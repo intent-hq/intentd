@@ -1015,6 +1015,7 @@ pub async fn build_large_state(scale: &LargeStateScale) -> LargeState {
                 exclude_self: true,
                 batch_window_ms: 2_000,
                 created_at: ts(i),
+                delivered_seq: 0,
             })
             .await
             .expect("event subscription");

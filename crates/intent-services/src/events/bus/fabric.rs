@@ -176,18 +176,21 @@ mod tests {
     use intent_core::Event;
 
     fn event(id: &str) -> Arc<BroadcastEvent> {
-        Arc::new(BroadcastEvent::Public(Event {
-            id: id.into(),
-            workspace_id: intent_core::WorkspaceId::from("ws-a"),
-            timestamp: "now".into(),
-            event_type: "file:changed".into(),
-            actor: intent_core::EventActor::default(),
-            session_id: None,
-            correlation_id: None,
-            parent_event_id: None,
-            metadata: None,
-            data: serde_json::json!({}),
-        }))
+        Arc::new(BroadcastEvent::Public(
+            Event {
+                id: id.into(),
+                workspace_id: intent_core::WorkspaceId::from("ws-a"),
+                timestamp: "now".into(),
+                event_type: "file:changed".into(),
+                actor: intent_core::EventActor::default(),
+                session_id: None,
+                correlation_id: None,
+                parent_event_id: None,
+                metadata: None,
+                data: serde_json::json!({}),
+            },
+            None,
+        ))
     }
 
     /// Through the trait object the bus holds, a receiver starts at the raw
