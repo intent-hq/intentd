@@ -20101,6 +20101,16 @@ impl Services {
                         None => guard,
                     });
                 known_completion &= plain_guard.is_ok();
+                // Capture the repository path before filtering out plain-folder
+                // rows so `refs/intent/ws/<id>/*` are pruned for any git repo
+                // whose workspace was deleted (linked worktree, retired, or
+                // plain folder), never touching user branches or files.
+                let repo_for_ref_cleanup = ws_for_cleanup
+                    .as_ref()
+                    .filter(|w| !w.is_remote)
+                    .and_then(|w| w.repository_path.as_deref())
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from);
                 // A plain-folder row (§5.1) never reaches the checkout
                 // cleanup: its folder is `repositoryPath` and is the user's.
                 let ws_for_cleanup = ws_for_cleanup.filter(|w| !w.plain_folder);
@@ -20281,6 +20291,37 @@ impl Services {
                             }
                         }
                     }
+                }
+                if let Some(repo_dir) = repo_for_ref_cleanup.filter(|p| p.exists()) {
+                    let ws_id = id_bg.clone();
+                    let repo = repo_dir.clone();
+                    let store_for_refs = store_bg.clone();
+                    worktree_locks_bg
+                        .with_lock(&repo_dir, move || async move {
+                            // Re-check under the repo lock right before pruning:
+                            // fail closed on DB errors and never wipe refs if a
+                            // same-slug workspace was recreated during trash removal.
+                            if !matches!(
+                                store_for_refs.get_workspace(&ws_id).await,
+                                Err(Error::NotFound(_))
+                            ) {
+                                return;
+                            }
+                            let ws_id_str = ws_id.0.clone();
+                            let ws_id_for_log = ws_id.0;
+                            let res = tokio::task::spawn_blocking(move || {
+                                intent_git::node_git::delete_workspace_refs(&repo, &ws_id_str)
+                            })
+                            .await;
+                            if let Ok(Err(error)) = res {
+                                tracing::debug!(
+                                    workspace = %ws_id_for_log,
+                                    error = %error,
+                                    "workspace.delete: could not prune workspace remote refs"
+                                );
+                            }
+                        })
+                        .await;
                 }
                 // Final sweep of the daemon-owned workspace directory
                 // (`<parent>/<id>/`). The worktree cleanup's best-effort

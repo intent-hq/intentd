@@ -52,11 +52,15 @@ pub(crate) fn machine_json(row: &ExposedMachine, live: Option<&dyn LinkView>) ->
     // so older desktop builds do not drop standby rows; `remoteMachines.models`
     // emits `"standby"` directly.
     machine.insert("state".into(), json!(state.legacy_wire_str()));
-    machine.insert(
-        "runningAgents".into(),
-        json!(live.map_or(0, LinkView::live_agents)),
-    );
+    let attached = live.map_or(0, LinkView::live_agents);
+    machine.insert("runningAgents".into(), json!(attached));
     if let Some(capabilities) = &row.capabilities {
+        let mut capabilities = capabilities.clone();
+        if connected {
+            let attached = u32::try_from(attached).unwrap_or(u32::MAX);
+            capabilities.capacity.running_agents =
+                capabilities.capacity.running_agents.max(attached);
+        }
         machine.insert("capabilities".into(), json!(capabilities));
     }
     if let Some(observed_at) = &row.observed_at {
@@ -438,10 +442,8 @@ fn machine_models_json(
     if let Some(observed_at) = &row.observed_at {
         machine.insert("observedAt".into(), json!(observed_at));
     }
-    machine.insert(
-        "runningAgents".into(),
-        json!(live.map_or(0, LinkView::live_agents)),
-    );
+    let attached = live.map_or(0, LinkView::live_agents);
+    machine.insert("runningAgents".into(), json!(attached));
     // Only a machine that pushes its load keeps `capacity` current; it is
     // the one that sends `resources`. An older one's count can be an hour
     // old, so it gets no `load`.
@@ -450,10 +452,11 @@ fn machine_models_json(
         .as_ref()
         .filter(|caps| connected && caps.resources.is_some())
     {
+        let attached = u32::try_from(attached).unwrap_or(u32::MAX);
         machine.insert(
             "load".into(),
             load_json(
-                caps.capacity.running_agents,
+                caps.capacity.running_agents.max(attached),
                 caps.capacity.agent_cap,
                 caps.resources,
             ),
@@ -1126,4 +1129,157 @@ async fn refresh(feature: &RemoteFeature, svc: &Services, params: &Value) -> Res
         .await?
         .ok_or_else(|| not_found(&machine_id))?;
     Ok(json!({ "machine": machine_json(&row, Some(node.view())) }))
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    use intent_core::ids::ExecutorCredentialId;
+    use intent_core::node_link::{
+        HomeStopRecord, HostResources, LeaseBinding, MachineCapabilities, MachineCapacity,
+        ProviderCapability, ProviderStatus, WorkerStop, WorkerStopReply,
+    };
+    use intent_core::placement::AgentPlatform;
+    use intent_core::{BoxFuture, HomeId};
+
+    struct StubLink {
+        connected: bool,
+        live_agents: usize,
+    }
+
+    impl LinkView for StubLink {
+        fn machine_id(&self) -> String {
+            "node-1".into()
+        }
+
+        fn is_connected(&self) -> bool {
+            self.connected
+        }
+
+        fn live_agents(&self) -> usize {
+            self.live_agents
+        }
+
+        fn protocol(&self) -> u32 {
+            15
+        }
+
+        fn current_binding(&self) -> Option<LeaseBinding> {
+            None
+        }
+
+        fn lease_id(&self) -> String {
+            "lease-1".into()
+        }
+
+        fn set_holds_homes(&self, _holds: bool) {}
+
+        fn home_backed_up(&self, _home_id: &HomeId) {}
+
+        fn send_home_stop<'a>(&'a self, _stop: &'a HomeStopRecord) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn resend_home_stops(&self) {}
+
+        fn watch_backup_warning(&self, _home_id: &HomeId, _wait: BoxFuture<'static, ()>) {}
+
+        fn worker_stop(
+            &self,
+            _stop: WorkerStop,
+            _wait: std::time::Duration,
+        ) -> BoxFuture<'_, intent_core::Result<WorkerStopReply>> {
+            Box::pin(async { Err(intent_core::Error::Internal("unused".into())) })
+        }
+    }
+
+    fn exposed_row(reported_running: u32) -> ExposedMachine {
+        let platform = AgentPlatform::of("linux", "x86_64").unwrap();
+        ExposedMachine {
+            id: "node-1".into(),
+            name: "Mac Studio".into(),
+            platform: Some(platform),
+            hosts: vec!["127.0.0.1".into()],
+            port: 9999,
+            tc_address: None,
+            fingerprint: "AA:BB".into(),
+            credential_id: ExecutorCredentialId::from("cred-1"),
+            state: RemoteMachineState::Standby,
+            capabilities: Some(MachineCapabilities {
+                platform,
+                intentd_version: "0.11.372".into(),
+                homes: None,
+                providers: vec![ProviderCapability {
+                    id: "claude-code".into(),
+                    visible: true,
+                    status: ProviderStatus::SignedIn,
+                    models: vec!["claude-sonnet-4-6".into()],
+                    model_labels: std::collections::BTreeMap::new(),
+                    models_stale: false,
+                }],
+                disabled_providers: vec![],
+                capacity: MachineCapacity {
+                    running_agents: reported_running,
+                    reclaimable_agents: 0,
+                    agent_cap: 8,
+                    charged_memory_bytes: 0,
+                    memory_budget_bytes: None,
+                    host_memory_short: None,
+                },
+                resources: Some(HostResources {
+                    cpu_percent: Some(10),
+                    memory_used_bytes: 1024,
+                    memory_total_bytes: 4096,
+                    load_average_percent: Some(20),
+                }),
+                observed_at: "2026-12-08T00:00:00Z".into(),
+            }),
+            observed_at: Some("2026-12-08T00:00:00Z".into()),
+            added_at: "2026-12-08T00:00:00Z".into(),
+            last_connected_at: Some("2026-12-08T00:00:00Z".into()),
+            node_protocol: Some(15),
+            cloud: None,
+        }
+    }
+
+    #[test]
+    fn machine_json_and_models_overlay_attached_running_agents_when_connected() {
+        let row = exposed_row(0);
+        let live = StubLink {
+            connected: true,
+            live_agents: 3,
+        };
+        let listed = machine_json(&row, Some(&live));
+        assert_eq!(listed["runningAgents"], json!(3));
+        assert_eq!(
+            listed["capabilities"]["capacity"]["runningAgents"],
+            json!(3)
+        );
+
+        let models = machine_models_json(&row, Some(&live), None, None).unwrap();
+        assert_eq!(models["runningAgents"], json!(3));
+        assert_eq!(models["load"]["runningAgents"], json!(3));
+
+        // When reported running agents exceed this backend's attached count (e.g.
+        // other backends running agents on the machine), keep the higher count.
+        let busier = exposed_row(5);
+        let listed_busier = machine_json(&busier, Some(&live));
+        assert_eq!(
+            listed_busier["capabilities"]["capacity"]["runningAgents"],
+            json!(5)
+        );
+        let models_busier = machine_models_json(&busier, Some(&live), None, None).unwrap();
+        assert_eq!(models_busier["load"]["runningAgents"], json!(5));
+
+        // When disconnected, do not mutate reported capacity.
+        let offline = StubLink {
+            connected: false,
+            live_agents: 3,
+        };
+        let listed_offline = machine_json(&row, Some(&offline));
+        assert_eq!(
+            listed_offline["capabilities"]["capacity"]["runningAgents"],
+            json!(0)
+        );
+    }
 }

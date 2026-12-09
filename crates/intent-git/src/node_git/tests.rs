@@ -1649,3 +1649,151 @@ async fn a_warm_copy_checks_more_ignored_directories_than_a_pipe_holds() {
     .unwrap();
     assert_eq!(copied, Some(WarmCopied { dirs: names.len() }));
 }
+
+#[test]
+fn delete_workspace_refs_prunes_superproject_and_submodules_only_for_that_workspace() {
+    let repo_dir = init_repo("del-ws-refs");
+    commit_file(repo_dir.path(), "a.txt", "one\n");
+    let head = git(repo_dir.path(), &["rev-parse", "HEAD"]);
+
+    // Seed real bare-style submodule git dirs under .git/modules/sub and nested
+    // .git/modules/sub/modules/deep (matching git's actual module layout).
+    let sub_git = repo_dir.path().join(".git/modules/sub");
+    std::fs::create_dir_all(&sub_git).unwrap();
+    git(&sub_git, &["init", "--bare", "-b", "main"]);
+    let sub_src = init_repo("del-ws-sub-src");
+    commit_file(sub_src.path(), "s.txt", "sub\n");
+    let sub_head = git(sub_src.path(), &["rev-parse", "HEAD"]);
+    git(
+        sub_src.path(),
+        &["push", sub_git.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+
+    let deep_git = sub_git.join("modules/deep");
+    std::fs::create_dir_all(&deep_git).unwrap();
+    git(&deep_git, &["init", "--bare", "-b", "main"]);
+    git(
+        sub_src.path(),
+        &["push", deep_git.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+
+    // An external bare repo linked via a symlink under .git/modules must NEVER
+    // be traversed or modified.
+    let outside = tempfile::tempdir().unwrap();
+    let outside_git = outside.path().join("outside.git");
+    std::fs::create_dir_all(&outside_git).unwrap();
+    git(&outside_git, &["init", "--bare", "-b", "main"]);
+    git(
+        sub_src.path(),
+        &[
+            "push",
+            outside_git.to_str().unwrap(),
+            "HEAD:refs/heads/main",
+        ],
+    );
+    git(
+        &outside_git,
+        &[
+            "update-ref",
+            "refs/intent/ws/ws-del/agents/a1/head",
+            &sub_head,
+        ],
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_git, repo_dir.path().join(".git/modules/escaped")).unwrap();
+
+    for r in [
+        "refs/intent/ws/ws-del/agents/a1/base",
+        "refs/intent/ws/ws-del/agents/a1/head",
+        "refs/intent/ws/ws-del/agents/a1/wip",
+        "refs/intent/ws/ws-del/agents/a1/unapplied/deadbeef",
+        "refs/intent/ws/ws-del/home/head",
+        "refs/intent/ws/ws-keep/agents/a1/head",
+    ] {
+        git(repo_dir.path(), &["update-ref", r, &head]);
+    }
+    for r in [
+        "refs/intent/ws/ws-del/agents/a1/base",
+        "refs/intent/ws/ws-del/agents/a1/head",
+        "refs/intent/ws/ws-keep/agents/a1/head",
+    ] {
+        git(&sub_git, &["update-ref", r, &sub_head]);
+        git(&deep_git, &["update-ref", r, &sub_head]);
+    }
+
+    let deleted = delete_workspace_refs(repo_dir.path(), "ws-del").unwrap();
+    assert_eq!(deleted, 9);
+    for r in [
+        "refs/intent/ws/ws-del/agents/a1/base",
+        "refs/intent/ws/ws-del/agents/a1/head",
+        "refs/intent/ws/ws-del/agents/a1/wip",
+        "refs/intent/ws/ws-del/agents/a1/unapplied/deadbeef",
+        "refs/intent/ws/ws-del/home/head",
+    ] {
+        assert_eq!(try_ref(repo_dir.path(), r), None, "expected {r} deleted");
+    }
+    assert_eq!(
+        try_ref(repo_dir.path(), "refs/intent/ws/ws-keep/agents/a1/head"),
+        Some(head.clone()),
+        "other workspace refs stay"
+    );
+    for module_git in [&sub_git, &deep_git] {
+        assert_eq!(
+            try_ref(module_git, "refs/intent/ws/ws-del/agents/a1/base"),
+            None
+        );
+        assert_eq!(
+            try_ref(module_git, "refs/intent/ws/ws-del/agents/a1/head"),
+            None
+        );
+        assert_eq!(
+            try_ref(module_git, "refs/intent/ws/ws-keep/agents/a1/head"),
+            Some(sub_head.clone())
+        );
+    }
+    assert_eq!(
+        try_ref(&outside_git, "refs/intent/ws/ws-del/agents/a1/head"),
+        Some(sub_head),
+        "symlinked modules/ entry outside repo must never be traversed"
+    );
+    assert!(delete_workspace_refs(repo_dir.path(), "../bad").is_err());
+}
+
+#[test]
+fn delete_agent_work_refs_drops_head_wip_unapplied_and_keeps_base() {
+    let repo_dir = init_repo("del-agent-refs");
+    commit_file(repo_dir.path(), "a.txt", "one\n");
+    let head = git(repo_dir.path(), &["rev-parse", "HEAD"]);
+
+    let target = AgentRemote::new("ws-1", "agent-1").unwrap();
+    let other = AgentRemote::new("ws-1", "agent-2").unwrap();
+    for r in [
+        target.ref_name(AgentRef::Base),
+        target.ref_name(AgentRef::Head),
+        target.ref_name(AgentRef::Wip),
+        target.unapplied_ref(&head),
+        other.ref_name(AgentRef::Head),
+    ] {
+        git(repo_dir.path(), &["update-ref", &r, &head]);
+    }
+
+    let deleted = delete_agent_work_refs(repo_dir.path(), &target).unwrap();
+    assert_eq!(deleted, 3);
+    assert_eq!(
+        try_ref(repo_dir.path(), &target.ref_name(AgentRef::Base)),
+        Some(head.clone())
+    );
+    assert_eq!(
+        try_ref(repo_dir.path(), &target.ref_name(AgentRef::Head)),
+        None
+    );
+    assert_eq!(
+        try_ref(repo_dir.path(), &target.ref_name(AgentRef::Wip)),
+        None
+    );
+    assert_eq!(try_ref(repo_dir.path(), &target.unapplied_ref(&head)), None);
+    assert_eq!(
+        try_ref(repo_dir.path(), &other.ref_name(AgentRef::Head)),
+        Some(head)
+    );
+}

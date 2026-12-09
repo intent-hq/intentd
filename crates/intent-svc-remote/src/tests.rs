@@ -539,28 +539,38 @@ impl Backend {
         Self::with_tuning(tuning()).await
     }
 
+    async fn with_workspaces_root(root: std::path::PathBuf) -> Self {
+        Self::build(tuning(), false, Some(root)).await
+    }
+
     async fn with_tuning(tuning: Tuning) -> Self {
-        Self::build(tuning, false).await
+        Self::build(tuning, false, None).await
     }
 
     /// A backend in orchestrator mode: it runs no agent itself.
     async fn orchestrator() -> Self {
-        Self::build(tuning(), true).await
+        Self::build(tuning(), true, None).await
     }
 
-    async fn build(tuning: Tuning, orchestrator: bool) -> Self {
+    async fn build(
+        tuning: Tuning,
+        orchestrator: bool,
+        workspaces_root: Option<std::path::PathBuf>,
+    ) -> Self {
         let tmp = TempDb::new();
         let store = Store::open(&tmp.path).await.unwrap();
         let config = tempfile::TempDir::new().unwrap();
         let registry = Arc::new(SettingsRegistry::load(config.path().join("config.toml")).unwrap());
         let bus = EventBus::new(store.clone());
-        let services = crate::register(
-            Services::new(store)
-                .with_settings_registry(registry)
-                .with_secret_store(Arc::new(InMemorySecretStore::default()))
-                .with_event_bus(bus.clone())
-                .with_orchestrator_mode(orchestrator),
-        );
+        let mut services = Services::new(store)
+            .with_settings_registry(registry)
+            .with_secret_store(Arc::new(InMemorySecretStore::default()))
+            .with_event_bus(bus.clone())
+            .with_orchestrator_mode(orchestrator);
+        if let Some(root) = workspaces_root {
+            services = services.with_workspaces_root(root);
+        }
+        let services = crate::register(services);
         *crate::lock(&services.remote_feature().unwrap().tuning) = Some(tuning);
         Self {
             services,

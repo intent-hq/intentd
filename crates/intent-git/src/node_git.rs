@@ -725,6 +725,130 @@ pub fn read_agent_ref(
         .map_err(crate::map_git_err)
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
+/// Collect `repository`'s common git directory plus every submodule git
+/// directory stored under its `modules/` tree (recursively for nested
+/// submodules), deduplicated by canonical path and without following symlinks.
+fn repo_and_submodule_git_dirs(repository: &Path) -> Result<Vec<PathBuf>> {
+    let repo = git2::Repository::open(repository).map_err(crate::map_git_err)?;
+    let common = repo.commondir().to_path_buf();
+    let repo_dir = repo.path().to_path_buf();
+    let mut dirs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_unique = |path: PathBuf| {
+        let key = intent_core::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if seen.insert(key) {
+            dirs.push(path);
+        }
+    };
+    push_unique(common.clone());
+    let mut stack = Vec::new();
+    let common_modules = common.join("modules");
+    if is_real_dir(&common_modules) {
+        stack.push(common_modules);
+    }
+    if repo_dir != common {
+        let local_modules = repo_dir.join("modules");
+        if is_real_dir(&local_modules) {
+            stack.push(local_modules);
+        }
+    }
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !is_real_dir(&path) {
+                continue;
+            }
+            if path.join("HEAD").is_file() {
+                if let Ok(opened) = git2::Repository::open_ext(
+                    &path,
+                    git2::RepositoryOpenFlags::NO_SEARCH,
+                    std::iter::empty::<&Path>(),
+                ) {
+                    push_unique(opened.commondir().to_path_buf());
+                    let nested = path.join("modules");
+                    if is_real_dir(&nested) {
+                        stack.push(nested);
+                    }
+                    continue;
+                }
+            }
+            stack.push(path);
+        }
+    }
+    Ok(dirs)
+}
+
+/// Delete every ref in `repository` (and its submodule git directories) whose
+/// full name starts with `prefix`, skipping `keep` when provided.
+fn delete_refs_under(repository: &Path, prefix: &str, keep: Option<&str>) -> Result<usize> {
+    let mut deleted = 0usize;
+    for git_dir in repo_and_submodule_git_dirs(repository)? {
+        let Ok(repo) = git2::Repository::open(&git_dir) else {
+            continue;
+        };
+        let names: Vec<String> = {
+            let Ok(mut refs) = repo.references() else {
+                continue;
+            };
+            refs.names()
+                .flatten()
+                .filter(|name| name.starts_with(prefix) && keep != Some(*name))
+                .map(str::to_owned)
+                .collect()
+        };
+        for name in names {
+            match repo.find_reference(&name) {
+                Ok(mut reference) => {
+                    if let Err(error) = reference.delete() {
+                        if error.code() != git2::ErrorCode::NotFound {
+                            return Err(crate::map_git_err(error));
+                        }
+                    } else {
+                        deleted += 1;
+                    }
+                }
+                Err(error) if error.code() == git2::ErrorCode::NotFound => {}
+                Err(error) => return Err(crate::map_git_err(error)),
+            }
+        }
+    }
+    Ok(deleted)
+}
+
+/// Delete every `refs/intent/ws/<workspace_id>/*` ref in `repository` and its
+/// submodule git directories when a workspace is deleted.
+///
+/// # Errors
+///
+/// `node-git-invalid-remote` when `workspace_id` is not a safe ref component,
+/// or when `repository` cannot be opened or a ref deletion fails.
+pub fn delete_workspace_refs(repository: &Path, workspace_id: &str) -> Result<usize> {
+    hub::component(workspace_id).map_err(|_| invalid_remote())?;
+    let prefix = format!("refs/intent/ws/{workspace_id}/");
+    delete_refs_under(repository, &prefix, None)
+}
+
+/// Delete every non-`base` ref for `remote` (`head`, `wip`, `unapplied/*`) in
+/// `repository` and its submodule git directories, e.g. when a retired
+/// workspace is revived to a fresh checkout so relaunched agents start clean.
+///
+/// # Errors
+///
+/// When `repository` cannot be opened or a ref deletion fails.
+pub fn delete_agent_work_refs(repository: &Path, remote: &AgentRemote) -> Result<usize> {
+    let prefix = remote.ref_prefix();
+    let base = remote.ref_name(AgentRef::Base);
+    delete_refs_under(repository, &prefix, Some(&base))
+}
+
 const GITLINK_MODE: u32 = 0o160_000;
 
 /// The `/`-separated components of a submodule path relative to its

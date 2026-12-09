@@ -2511,3 +2511,52 @@ async fn a_standalone_checkout_with_a_pending_final_stop_is_kept() {
     let report = purge_sweep(&f).await;
     assert_eq!(report.retired, 1, "{report:?}");
 }
+
+/// Deleting a workspace in a shared repo removes its `refs/intent/ws/<id>/*`
+/// refs from the canonical repository while leaving other workspaces' refs
+/// untouched (intent#8430).
+#[intent_test_macros::daemon_test]
+async fn delete_workspace_prunes_remote_agent_refs_in_canonical_repo() {
+    let f = fixture().await;
+    let ws = create_workspace(&f).await;
+    let head = git(&f.repo, &["rev-parse", "HEAD"]);
+    let deleted_refs = [
+        format!("refs/intent/ws/{}/agents/a1/base", ws.id.as_str()),
+        format!("refs/intent/ws/{}/agents/a1/head", ws.id.as_str()),
+        format!("refs/intent/ws/{}/agents/a1/wip", ws.id.as_str()),
+    ];
+    let other_ref = "refs/intent/ws/other-ws/agents/a1/head";
+    for r in &deleted_refs {
+        git(&f.repo, &["update-ref", r, head.as_str()]);
+    }
+    git(&f.repo, &["update-ref", other_ref, head.as_str()]);
+
+    f.svc.delete_workspace(ws.id.clone()).await.expect("delete");
+
+    let deadline = tokio::time::Instant::now()
+        + intentd_test_support::test_timeout(std::time::Duration::from_secs(5));
+    loop {
+        let repo = git2::Repository::open(&f.repo).unwrap();
+        let all_gone = deleted_refs.iter().all(|r| repo.find_reference(r).is_err());
+        if all_gone {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for workspace.delete to prune remote agent refs"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let repo = git2::Repository::open(&f.repo).unwrap();
+    for r in &deleted_refs {
+        assert!(
+            repo.find_reference(r).is_err(),
+            "expected {r} pruned after workspace.delete"
+        );
+    }
+    assert!(
+        repo.find_reference(other_ref).is_ok(),
+        "other workspace's refs must stay"
+    );
+}
