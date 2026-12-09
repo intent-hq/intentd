@@ -2529,7 +2529,7 @@ async fn structured_notices_do_not_count_as_output_or_block_silent_redrive() {
                 .await
         );
     }
-    assert!(transcript.blocks.is_empty());
+    assert_eq!(transcript.block_count(), 0);
     assert!(transcript.text_block_strings().is_empty());
     assert!(
         timeout(
@@ -2645,8 +2645,8 @@ async fn status_only_workspace_api_attaches_registered_batch() {
                 assert_eq!(items.len(), 2);
                 for (i, item) in items.iter().enumerate() {
                     assert_eq!(
-                        transcript.blocks[i + 1],
-                        crate::tool_block::build_proposal_resource_block(
+                        transcript.block_at(i + 1).expect("proposal block"),
+                        &crate::tool_block::build_proposal_resource_block(
                             &format!("m1:{}", i + 1),
                             item
                         )
@@ -3040,6 +3040,183 @@ async fn harness_wake_turn_with_only_whitespace_and_turn_end_question_is_not_emp
         outcome.message_id.as_deref(),
         "question-only wake turn must still set pendingQuestionsMessageId"
     );
+}
+
+#[tokio::test]
+async fn finalize_turn_transcript_flushes_held_text_drains_attachments_and_scans_markers() {
+    let (_tmp, services, bus, agent_id, workspace_id) = setup().await;
+    let mut sub = bus.subscribe(SubscriptionFilter::default());
+    let mut transcript = super::Transcript::new("m-final".to_string());
+    // Push a proposal block first, then stream a held leading-directive prefix
+    // so `publish_held_text` must release it during finalization.
+    transcript.push_block(json!({
+        "type": "resource",
+        "resource": {
+            "uri": "intent-proposal://workspace-create/prop-fin-1",
+            "name": "Follow-up",
+            "mimeType": crate::tool_block::PROPOSAL_RESOURCE_MIME,
+            "text": json!({
+                "kind": "workspace-create",
+                "applyToolCallId": "prop-fin-1",
+                "preview": { "title": "Follow-up" },
+                "payload": {}
+            })
+            .to_string()
+        }
+    }));
+    let (_idx, visible) = transcript.push_chunk("::b", false);
+    assert!(visible.is_none(), "leading-directive prefix must be held");
+
+    let registry = services.turn_attachments();
+    registry.register(
+        &agent_id,
+        intent_core::TurnAttachment {
+            id: "tar-fin-q1".to_string(),
+            policy: intent_core::AttachmentPolicy::AtTurnEnd,
+            mime_type: intent_acp::mcp_server::QUESTION_RESOURCE_MIME_TYPE.to_string(),
+            uri: "intent-question://tar-fin-q1".to_string(),
+            name: "Confirm".to_string(),
+            text: json!({
+                "attachmentId": "tar-fin-q1",
+                "header": "Confirm",
+                "question": "Proceed?",
+                "options": [{ "label": "Yes" }, { "label": "No" }],
+                "multiSelect": false
+            })
+            .to_string(),
+        },
+    );
+    registry.register(
+        &agent_id,
+        intent_core::TurnAttachment {
+            id: "tar-fin-s1".to_string(),
+            policy: intent_core::AttachmentPolicy::AtTurnEnd,
+            mime_type: intent_acp::mcp_server::SECRET_REQUEST_RESOURCE_MIME_TYPE.to_string(),
+            uri: "intent-secret-request://sr-fin-1".to_string(),
+            name: "API key".to_string(),
+            text: json!({
+                "requestId": "sr-fin-1",
+                "name": "API_KEY"
+            })
+            .to_string(),
+        },
+    );
+    registry.register(
+        &agent_id,
+        test_attachment(
+            "tar-fin-orphan",
+            intent_core::AttachmentPolicy::AtToolResult,
+        ),
+    );
+
+    let finalized = services
+        .finalize_turn_transcript(&workspace_id, &agent_id, transcript)
+        .await;
+
+    assert_eq!(finalized.message_id, "m-final");
+    assert_eq!(finalized.block_count, finalized.blocks.len());
+    assert_eq!(finalized.blocks.len(), 4);
+    assert_eq!(finalized.blocks[1]["type"], "text");
+    assert_eq!(finalized.blocks[1]["text"], "::b");
+    assert_eq!(finalized.preview_text_blocks, vec!["::b".to_string()]);
+    assert_eq!(finalized.trailing_blocks.len(), 2);
+    assert_eq!(
+        finalized.trailing_blocks,
+        finalized.blocks[2..].to_vec(),
+        "trailing_blocks must match persisted trailing slice with stamped IDs"
+    );
+    assert_eq!(finalized.trailing_blocks[0]["id"], "m-final:2");
+    assert_eq!(finalized.trailing_blocks[1]["id"], "m-final:3");
+    assert!(
+        !finalized.blocks.iter().any(|b| b["resource"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("tar-fin-orphan"))),
+        "unclaimed AtToolResult leftover must be dropped"
+    );
+    assert!(
+        registry.finish_turn(&agent_id).is_empty(),
+        "registry must be empty after finalize_turn_transcript"
+    );
+    assert!(finalized.markers.questions_persisted);
+    assert_eq!(
+        finalized.markers.secret_request_ids,
+        vec!["sr-fin-1".to_string()]
+    );
+    assert_eq!(
+        finalized.markers.proposal_ids,
+        vec!["prop-fin-1".to_string()]
+    );
+
+    // Held text must have streamed as a live delta before finalization returned.
+    let mut saw_held_delta = false;
+    while !saw_held_delta {
+        let batch = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(2)),
+            sub.recv(),
+        )
+        .await
+        .expect("recv timed out")
+        .expect("subscription open");
+        saw_held_delta = batch
+            .iter()
+            .any(|e| e.event_type == "chat:stream:delta" && e.data["content"] == json!("::b"));
+    }
+}
+
+#[test]
+fn stream_end_payload_keeps_message_id_trailing_blocks_and_preview_in_lockstep() {
+    let agent_id = AgentId::from("agent-end-test");
+    let trailing = vec![json!({ "id": "m-1:1", "type": "resource" })];
+    let finish_reason = json!("max_tokens");
+    let full_text = vec!["First line\nDone.\n<agent_digest>Short</agent_digest>".to_string()];
+
+    let prompt_end = super::stream_end_payload(super::StreamEndPayloadInput {
+        agent_id: &agent_id,
+        message_id: Some("m-1"),
+        trailing_blocks: trailing.clone(),
+        turn_id: Some("turn-1"),
+        finish_reason: Some(&finish_reason),
+        preview_text_blocks: &full_text,
+    });
+    assert_eq!(prompt_end["agentId"], json!("agent-end-test"));
+    assert_eq!(prompt_end["messageId"], json!("m-1"));
+    assert_eq!(prompt_end["trailingBlocks"], Value::Array(trailing.clone()));
+    assert_eq!(prompt_end["turnId"], json!("turn-1"));
+    assert_eq!(prompt_end["finishReason"], json!("max_tokens"));
+    assert_eq!(prompt_end["lastAgentResponse"], json!("Done."));
+    assert_eq!(prompt_end["digest"], json!("Short"));
+
+    let wake_text = vec!["Wake reply.".to_string()];
+    let wake_end = super::stream_end_payload(super::StreamEndPayloadInput {
+        agent_id: &agent_id,
+        message_id: Some("m-2"),
+        trailing_blocks: Vec::new(),
+        turn_id: None,
+        finish_reason: None,
+        preview_text_blocks: &wake_text,
+    });
+    assert_eq!(wake_end["agentId"], json!("agent-end-test"));
+    assert_eq!(wake_end["messageId"], json!("m-2"));
+    assert!(wake_end.get("trailingBlocks").is_none());
+    assert!(wake_end.get("turnId").is_none());
+    assert!(wake_end.get("finishReason").is_none());
+    assert_eq!(wake_end["lastAgentResponse"], json!("Wake reply."));
+    assert!(wake_end.get("digest").is_none());
+
+    // PROTOCOL §7: `trailingBlocks` presence implies `messageId` is present;
+    // when no row was persisted, both are omitted.
+    let unpersisted = super::stream_end_payload(super::StreamEndPayloadInput {
+        agent_id: &agent_id,
+        message_id: None,
+        trailing_blocks: trailing,
+        turn_id: None,
+        finish_reason: None,
+        preview_text_blocks: &[],
+    });
+    assert_eq!(unpersisted["agentId"], json!("agent-end-test"));
+    assert!(unpersisted.get("messageId").is_none());
+    assert!(unpersisted.get("trailingBlocks").is_none());
+    assert!(unpersisted.get("lastAgentResponse").is_none());
 }
 
 /// §6.5 step-0 turn-end trigger: a turn whose persisted assistant tail
@@ -12967,7 +13144,7 @@ async fn steer_split_moves_only_running_tool_calls_to_the_new_row() {
         "{kept:?}"
     );
     assert_eq!(kept[3]["text"], "Still running.");
-    assert_eq!(transcript.message_id, "after");
+    assert_eq!(transcript.message_id(), "after");
     route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
         json!({ "sessionUpdate": "tool_call_update", "toolCallId": "running", "status": "completed", "rawOutput": "passed" }),
         json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Done." } }),
@@ -13033,12 +13210,10 @@ fn steer_split_refuses_to_move_a_staged_block() {
     transcript.push_block(
         json!({ "type": "tool_use", "name": "Bash", "metadata": { "status": "in_progress" } }),
     );
-    transcript.tool_use_index.insert("running".into(), 0);
-    transcript.open_tool_calls.insert("running".into());
-    transcript.prestaged.insert(0);
+    transcript.seed_open_tool_call_for_test("running", 0, true);
     assert!(transcript.split_off("after".into()).is_none());
-    assert_eq!(transcript.message_id, "before");
-    assert_eq!(transcript.blocks.len(), 1);
+    assert_eq!(transcript.message_id(), "before");
+    assert_eq!(transcript.block_count(), 1);
 }
 
 /// Regression: a heavy finished block after a running call keeps its stored
@@ -13057,10 +13232,10 @@ async fn steer_split_keeps_a_staged_body_that_shifts_in_the_closed_row() {
     ])
     .await;
     assert_eq!(
-        transcript.blocks[2]["outputTruncated"],
+        transcript.block_at(2).expect("tool_result block")["outputTruncated"],
         json!(true),
         "the heavy output is staged mid-turn: {:?}",
-        transcript.blocks
+        transcript.snapshot_blocks()
     );
     let mut segment_started_at = now_iso();
     assert!(
@@ -13086,7 +13261,7 @@ async fn steer_split_keeps_a_staged_body_that_shifts_in_the_closed_row() {
     assert_eq!(blocks[1]["type"], "tool_result");
     assert_eq!(blocks[1]["output"], json!(big_out), "full body hydrates");
     assert!(blocks[1].get("outputTruncated").is_none());
-    assert_eq!(transcript.blocks.len(), 1, "only the running call moved");
+    assert_eq!(transcript.block_count(), 1, "only the running call moved");
 }
 
 /// The interrupt path stores a pending steer prefix with the same staged
@@ -13144,7 +13319,7 @@ fn steer_split_point_keeps_the_turn_whole_until_applied() {
         transcript.split_point().map(|plan| plan.moved),
         Some(Vec::new())
     );
-    assert_eq!(transcript.message_id, "before");
+    assert_eq!(transcript.message_id(), "before");
     let blocks = transcript.into_blocks();
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0]["id"], "before:0");
@@ -13221,18 +13396,17 @@ fn steer_split_restore_puts_the_turn_back() {
     transcript.push_block(
         json!({ "type": "tool_use", "name": "Bash", "metadata": { "status": "in_progress" } }),
     );
-    transcript.tool_use_index.insert("running".into(), 0);
-    transcript.open_tool_calls.insert("running".into());
+    transcript.seed_open_tool_call_for_test("running", 0, false);
     transcript.push_chunk("Looking.", false);
     let mut plan = transcript.split_point().expect("split point");
     let saved = transcript.split_state();
     let (old_id, prefix) = transcript.split_off_at(&mut plan, "after".into());
     assert_eq!(old_id, "before");
     assert_eq!(prefix.len(), 1);
-    assert_eq!(transcript.tool_use_index["running"], 0);
+    assert_eq!(transcript.tool_use_index_for_test("running"), Some(0));
     transcript.restore_split(saved);
-    assert_eq!(transcript.message_id, "before");
-    assert_eq!(transcript.tool_use_index["running"], 0);
+    assert_eq!(transcript.message_id(), "before");
+    assert_eq!(transcript.tool_use_index_for_test("running"), Some(0));
     let blocks = transcript.into_blocks();
     let ids: Vec<&str> = blocks.iter().map(|b| b["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["before:0", "before:1"]);
