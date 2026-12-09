@@ -16,8 +16,8 @@ use super::state::{
     IdleAgent, NoticeKind, Pending, Settled, DEBOUNCE, DESKTOP_GRACE,
 };
 use super::{proof::DaemonKey, subject_for, Publisher};
-use crate::test_support::capability_fixtures::host_role::fixture;
 use crate::presence::Desk;
+use crate::test_support::capability_fixtures::host_role::fixture;
 use crate::test_support::fixtures::{session, TempDb};
 use crate::Services;
 

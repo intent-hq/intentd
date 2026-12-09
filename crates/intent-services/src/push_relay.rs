@@ -665,7 +665,7 @@ impl Services {
             if let Some((at, _)) = revocation_retry {
                 wake = wake.min(at);
             }
-            if let Some(at) = publisher.desktop.expires_at() {
+            if let Some(at) = publisher.desktop.expires_at().filter(|_| active) {
                 wake = wake.min(at);
             }
             tokio::select! {
@@ -750,6 +750,7 @@ impl Services {
                     }
                 }
                 publisher.go_offline(Duration::ZERO);
+                publisher.desktop = DesktopActivity::default();
                 self.push_relay.publishing.store(false, Ordering::Relaxed);
                 continue;
             }
