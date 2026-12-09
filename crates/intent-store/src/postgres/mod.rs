@@ -1814,7 +1814,9 @@ impl PgStore {
             else {
                 return Err(writer_busy(self.tenant(), started.elapsed()));
             };
-            tokio::time::sleep(pause).await;
+            if !pause.is_zero() {
+                tokio::time::sleep(pause).await;
+            }
             let left = limits.wait_budget.saturating_sub(started.elapsed());
             let mut tx = tokio::time::timeout(left, self.begin())
                 .await

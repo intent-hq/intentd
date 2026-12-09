@@ -514,6 +514,7 @@ impl PgStore {
         let by_ms = i64::try_from(by.as_millis()).unwrap_or(i64::MAX);
         let aged = sqlx::query(
             "UPDATE job SET due_at = due_at - $4 * interval '1 millisecond', \
+             wake_due_at = wake_due_at - $4 * interval '1 millisecond', \
              last_started_at = last_started_at - $4 * interval '1 millisecond', \
              last_finished_at = last_finished_at - $4 * interval '1 millisecond' \
              WHERE tenant_id = $1 AND kind = $2 AND job_key = $3",
@@ -528,5 +529,90 @@ impl PgStore {
         .rows_affected();
         tx.commit().await.map_err(db)?;
         Ok(aged > 0)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn age_all_jobs(&self, by: Duration) -> Result<u64> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        let by_ms = i64::try_from(by.as_millis()).unwrap_or(i64::MAX);
+        let aged = sqlx::query(
+            "UPDATE job SET due_at = due_at - $2 * interval '1 millisecond', \
+             wake_due_at = wake_due_at - $2 * interval '1 millisecond', \
+             last_started_at = last_started_at - $2 * interval '1 millisecond', \
+             last_finished_at = last_finished_at - $2 * interval '1 millisecond' \
+             WHERE tenant_id = $1",
+        )
+        .bind(self.tenant())
+        .bind(by_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal("age all jobs"))?
+        .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(aged)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn make_job_due_before(
+        &self,
+        earlier: (&str, &str),
+        later: (&str, &str),
+    ) -> Result<()> {
+        const ORDER_GAP_US: i64 = 1_000_000;
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        let earlier_us: Option<i64> = sqlx::query_scalar(
+            "SELECT (EXTRACT(EPOCH FROM due_at) * 1000000)::bigint \
+             FROM job WHERE tenant_id = $1 AND kind = $2 AND job_key = $3",
+        )
+        .bind(self.tenant())
+        .bind(earlier.0)
+        .bind(earlier.1)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal("read earlier job due_at"))?;
+        let Some(earlier_us) = earlier_us else {
+            let _ = tx.rollback().await;
+            return Err(intent_core::Error::NotFound(format!(
+                "job ({}, {}) not found",
+                earlier.0, earlier.1
+            )));
+        };
+        let later_us: Option<i64> = sqlx::query_scalar(
+            "SELECT (EXTRACT(EPOCH FROM due_at) * 1000000)::bigint \
+             FROM job WHERE tenant_id = $1 AND kind = $2 AND job_key = $3",
+        )
+        .bind(self.tenant())
+        .bind(later.0)
+        .bind(later.1)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal("read later job due_at"))?;
+        let Some(later_us) = later_us else {
+            let _ = tx.rollback().await;
+            return Err(intent_core::Error::NotFound(format!(
+                "job ({}, {}) not found",
+                later.0, later.1
+            )));
+        };
+        let target = later_us.saturating_sub(ORDER_GAP_US);
+        if earlier_us > target {
+            let delta_us = earlier_us.saturating_sub(target);
+            sqlx::query(
+                "UPDATE job SET due_at = due_at - $4 * interval '1 microsecond', \
+                 wake_due_at = wake_due_at - $4 * interval '1 microsecond', \
+                 last_started_at = last_started_at - $4 * interval '1 microsecond', \
+                 last_finished_at = last_finished_at - $4 * interval '1 microsecond' \
+                 WHERE tenant_id = $1 AND kind = $2 AND job_key = $3",
+            )
+            .bind(self.tenant())
+            .bind(earlier.0)
+            .bind(earlier.1)
+            .bind(delta_us)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal("order job due before"))?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(())
     }
 }

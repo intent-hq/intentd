@@ -38,6 +38,7 @@ async fn automatic_commands_obey_all_tiers_and_keep_cached_linkage() {
     for (idle_secs, interval) in [(0, 60), (900, 120), (3600, 300), (21600, 600), (86400, 900)] {
         let forge = Arc::new(StubForge::default());
         let (_db, svc, ws) = setup(forge.clone(), idle_secs).await;
+        let clock = intent_store::JobTestClock::start(svc.store().clone());
         let first = intent_core::with_caller(
             owner_caller(&svc).await,
             svc.pr_refresh_automatic(ws.clone()),
@@ -57,7 +58,10 @@ async fn automatic_commands_obey_all_tiers_and_keep_cached_linkage() {
             assert_eq!(cached["pullRequests"], first["pullRequests"]);
             assert_eq!(cached["prNumber"], first["prNumber"]);
         }
-        svc.age_pr_refresh_job(&ws, interval - 1).await;
+        clock
+            .advance(std::time::Duration::from_secs(interval - 15))
+            .await
+            .unwrap();
         intent_core::with_caller(
             owner_caller(&svc).await,
             svc.pr_refresh_automatic(ws.clone()),
@@ -69,7 +73,10 @@ async fn automatic_commands_obey_all_tiers_and_keep_cached_linkage() {
             1,
             "before {interval}s"
         );
-        svc.age_pr_refresh_job(&ws, 1).await;
+        clock
+            .advance(std::time::Duration::from_secs(15))
+            .await
+            .unwrap();
         intent_core::with_caller(owner_caller(&svc).await, svc.pr_refresh_automatic(ws))
             .await
             .unwrap();
@@ -83,6 +90,7 @@ async fn automatic_failures_do_not_retry_early_but_manual_refresh_bypasses() {
         ScError::Api("unavailable".into())
     }));
     let (_db, svc, ws) = setup(forge.clone(), 86400).await;
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
     assert!(intent_core::with_caller(
         owner_caller(&svc).await,
         svc.pr_refresh_automatic(ws.clone())
@@ -105,7 +113,10 @@ async fn automatic_failures_do_not_retry_early_but_manual_refresh_bypasses() {
             .is_err()
     );
     assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 2);
-    svc.age_pr_refresh_job(&ws, 900).await;
+    clock
+        .advance(std::time::Duration::from_secs(900))
+        .await
+        .unwrap();
     assert!(
         intent_core::with_caller(owner_caller(&svc).await, svc.pr_refresh_automatic(ws))
             .await
@@ -118,6 +129,7 @@ async fn automatic_failures_do_not_retry_early_but_manual_refresh_bypasses() {
 async fn the_job_and_automatic_commands_share_the_cadence_in_both_directions() {
     let forge = Arc::new(StubForge::default());
     let (_db, svc, ws) = setup(forge.clone(), 86400).await;
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
     intent_core::with_caller(
         owner_caller(&svc).await,
         svc.pr_refresh_automatic(ws.clone()),
@@ -126,7 +138,10 @@ async fn the_job_and_automatic_commands_share_the_cadence_in_both_directions() {
     .unwrap();
     svc.run_due_pr_refresh_jobs().await;
     assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 1);
-    svc.age_pr_refresh_job(&ws, 900).await;
+    clock
+        .advance(std::time::Duration::from_secs(900))
+        .await
+        .unwrap();
     svc.run_due_pr_refresh_jobs().await;
     intent_core::with_caller(owner_caller(&svc).await, svc.pr_refresh_automatic(ws))
         .await
@@ -138,6 +153,7 @@ async fn the_job_and_automatic_commands_share_the_cadence_in_both_directions() {
 async fn automatic_activity_resumes_and_idle_workspaces_do_not_slow_active_ones() {
     let forge = Arc::new(StubForge::default());
     let (_db, svc, ws) = setup(forge.clone(), 86400).await;
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
     intent_core::with_caller(
         owner_caller(&svc).await,
         svc.pr_refresh_automatic(ws.clone()),
@@ -156,7 +172,10 @@ async fn automatic_activity_resumes_and_idle_workspaces_do_not_slow_active_ones(
     )
     .await
     .unwrap();
-    svc.age_pr_refresh_job(&id2, 60).await;
+    clock
+        .advance(std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
     intent_core::with_caller(owner_caller(&svc).await, svc.pr_refresh_automatic(id2))
         .await
         .unwrap();
@@ -167,7 +186,6 @@ async fn automatic_activity_resumes_and_idle_workspaces_do_not_slow_active_ones(
     .await
     .unwrap();
     assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 3);
-    svc.age_pr_refresh_job(&ws, 60).await;
     sqlx::query("UPDATE workspace SET last_content_activity = ? WHERE id = ?")
         .bind(now_iso())
         .bind(&ws.0)
@@ -196,8 +214,12 @@ async fn automatic_concurrent_windows_and_reconnect_share_running_attempt() {
         })
     };
     park.pause.wait_reached().await;
-    // Even after the interval passes, a run in flight owns the job.
-    svc.age_pr_refresh_job(&ws, 900).await;
+    // Even after the interval passes, a run in flight owns the job (only age
+    // the job rows, keeping the parked run's lease live).
+    svc.store()
+        .age_all_jobs(std::time::Duration::from_secs(900))
+        .await
+        .unwrap();
     assert_eq!(
         intent_core::with_caller(
             owner_caller(&svc).await,
@@ -248,6 +270,7 @@ async fn automatic_calls_honor_global_pause_and_the_cadence_survives_a_restart()
     .unwrap();
     assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 1);
     let restarted = Services::new_isolated(svc.store().clone()).with_source_control(forge.clone());
+    let clock = intent_store::JobTestClock::start(restarted.store().clone());
     assert_eq!(
         intent_core::with_caller(
             owner_caller(&svc).await,
@@ -259,7 +282,10 @@ async fn automatic_calls_honor_global_pause_and_the_cadence_survives_a_restart()
     );
     assert_eq!(restarted.run_due_pr_refresh_jobs().await, 0);
     assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 1);
-    restarted.age_pr_refresh_job(&ws, 900).await;
+    clock
+        .advance(std::time::Duration::from_secs(900))
+        .await
+        .unwrap();
     intent_core::with_caller(owner_caller(&svc).await, restarted.pr_refresh_automatic(ws))
         .await
         .unwrap();
@@ -337,7 +363,11 @@ async fn roots_refresh_on_the_workspace_cadence_and_local_maintenance_stays_inde
         .unwrap();
     assert_eq!(svc.run_due_pr_refresh_jobs().await, 0);
     assert_eq!(root_reads(), 1);
-    svc.age_pr_refresh_job(&ws.id, 3600).await;
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
+    clock
+        .advance(std::time::Duration::from_secs(3600))
+        .await
+        .unwrap();
     assert_eq!(svc.run_due_pr_refresh_jobs().await, 1);
     assert_eq!(root_reads(), 3, "both roots in the next due run");
 }

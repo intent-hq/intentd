@@ -232,11 +232,7 @@ mod tests {
         assert_eq!(attachment_rows(&store).await, 2, "attachment rows stay");
 
         // A repeat (at-least-once delivery) deletes nothing more.
-        sqlx::query("UPDATE job SET due_at = 0 WHERE kind = ?")
-            .bind(ATTACHMENT_IDEMPOTENCY_SWEEP_JOB)
-            .execute(store.write_pool())
-            .await
-            .unwrap();
+        store.age_all_jobs(HOUR).await.unwrap();
         let runner = svc
             .spawn_job_runner(
                 vec![Arc::new(AttachmentIdempotencySweepJob::new(

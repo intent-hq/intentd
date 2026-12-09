@@ -454,9 +454,10 @@ impl Store {
         dispatch!(self, backend => backend.has_pending_completion_recovery_jobs().await)
     }
 
-    /// Moves job (`kind`, `key`) `by` into the past: its due time and its
-    /// last run's start and finish, as if the run had ended that much
-    /// earlier. `false` when there is no row. For tests of cadences.
+    /// Moves job (`kind`, `key`) `by` into the past: its due time, any
+    /// pending wake time, and its last run's start and finish, as if the run
+    /// had ended that much earlier. `false` when there is no row. For tests of
+    /// cadences.
     ///
     /// # Errors
     ///
@@ -464,6 +465,73 @@ impl Store {
     #[cfg(any(test, feature = "test-support"))]
     pub async fn age_job(&self, kind: &str, key: &str, by: Duration) -> Result<bool> {
         dispatch!(self, backend => backend.age_job(kind, key, by).await)
+    }
+
+    /// Moves every job row in this store (for this tenant on Postgres) `by`
+    /// into the past: `due_at`, `wake_due_at`, `last_started_at`, and
+    /// `last_finished_at`. Returns the number of rows shifted. Prefer
+    /// [`crate::JobTestClock::advance`] when Tokio's test clock is also in
+    /// play so the two clocks cannot drift apart.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::wake_job`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn age_all_jobs(&self, by: Duration) -> Result<u64> {
+        if by.is_zero() {
+            return Ok(0);
+        }
+        dispatch!(self, backend => backend.age_all_jobs(by).await)
+    }
+
+    /// Ensures job `earlier` (`(kind, key)`) has a strictly earlier `due_at`
+    /// than `later` (at least 1 s earlier), shifting `earlier`'s `due_at`,
+    /// `wake_due_at`, `last_started_at`, and `last_finished_at` backward by
+    /// the needed delta if it is not already earlier. Due-job selection
+    /// (`ORDER BY due_at, ...`) then runs `earlier` first regardless of
+    /// insertion timing or `job_key` sort order.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidParams` when `earlier == later`; `Error::NotFound` when
+    /// either job row does not exist; as [`Store::wake_job`] otherwise.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn make_job_due_before(
+        &self,
+        earlier: (&str, &str),
+        later: (&str, &str),
+    ) -> Result<()> {
+        if earlier == later {
+            return Err(Error::InvalidParams(
+                "cannot order a job before itself".into(),
+            ));
+        }
+        dispatch!(self, backend => backend.make_job_due_before(earlier, later).await)
+    }
+
+    /// Orders `jobs` so each entry is strictly due before the next one
+    /// (`jobs[0]` runs first, then `jobs[1]`, and so on).
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidParams` when `jobs` contains a duplicate `(kind, key)`;
+    /// `Error::NotFound` when any job row does not exist; as
+    /// [`Store::wake_job`] otherwise.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn make_jobs_due_in_order(&self, jobs: &[(&str, &str)]) -> Result<()> {
+        let mut seen = HashSet::with_capacity(jobs.len());
+        for &job in jobs {
+            if !seen.insert(job) {
+                return Err(Error::InvalidParams(format!(
+                    "duplicate job ({}, {}) in due order",
+                    job.0, job.1
+                )));
+            }
+        }
+        for pair in jobs.windows(2).rev() {
+            self.make_job_due_before(pair[0], pair[1]).await?;
+        }
+        Ok(())
     }
 }
 
@@ -930,6 +998,7 @@ impl crate::SqliteStore {
             let by = millis(by);
             let aged = sqlx::query(
                 "UPDATE job SET due_at = due_at - ?1, \
+                 wake_due_at = wake_due_at - ?1, \
                  last_started_at = last_started_at - ?1, \
                  last_finished_at = last_finished_at - ?1 \
                  WHERE kind = ?2 AND job_key = ?3",
@@ -942,6 +1011,91 @@ impl crate::SqliteStore {
             .map_err(internal("age job"))?
             .rows_affected();
             Ok(aged > 0)
+        })
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn age_all_jobs(&self, by: Duration) -> Result<u64> {
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let by = millis(by);
+            let aged = sqlx::query(
+                "UPDATE job SET due_at = due_at - ?1, \
+                 wake_due_at = wake_due_at - ?1, \
+                 last_started_at = last_started_at - ?1, \
+                 last_finished_at = last_finished_at - ?1",
+            )
+            .bind(by)
+            .execute(&pool)
+            .await
+            .map_err(internal("age all jobs"))?
+            .rows_affected();
+            Ok(aged)
+        })
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn make_job_due_before(
+        &self,
+        earlier: (&str, &str),
+        later: (&str, &str),
+    ) -> Result<()> {
+        const ORDER_GAP_MS: i64 = 1_000;
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(internal("order job due before begin"))?;
+            let earlier_due: Option<i64> =
+                sqlx::query_scalar("SELECT due_at FROM job WHERE kind = ?1 AND job_key = ?2")
+                    .bind(earlier.0)
+                    .bind(earlier.1)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(internal("read earlier job due_at"))?;
+            let Some(earlier_due) = earlier_due else {
+                return Err(Error::NotFound(format!(
+                    "job ({}, {}) not found",
+                    earlier.0, earlier.1
+                )));
+            };
+            let later_due: Option<i64> =
+                sqlx::query_scalar("SELECT due_at FROM job WHERE kind = ?1 AND job_key = ?2")
+                    .bind(later.0)
+                    .bind(later.1)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(internal("read later job due_at"))?;
+            let Some(later_due) = later_due else {
+                return Err(Error::NotFound(format!(
+                    "job ({}, {}) not found",
+                    later.0, later.1
+                )));
+            };
+            let target = later_due.saturating_sub(ORDER_GAP_MS);
+            if earlier_due > target {
+                let delta = earlier_due.saturating_sub(target);
+                sqlx::query(
+                    "UPDATE job SET due_at = due_at - ?1, \
+                     wake_due_at = wake_due_at - ?1, \
+                     last_started_at = last_started_at - ?1, \
+                     last_finished_at = last_finished_at - ?1 \
+                     WHERE kind = ?2 AND job_key = ?3",
+                )
+                .bind(delta)
+                .bind(earlier.0)
+                .bind(earlier.1)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal("order job due before"))?;
+            }
+            tx.commit()
+                .await
+                .map_err(internal("order job due before commit"))?;
+            Ok(())
         })
         .await
     }

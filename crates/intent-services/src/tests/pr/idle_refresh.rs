@@ -5,10 +5,6 @@
 //! stands in for the runner's pass).
 use super::*;
 
-async fn age(svc: &Services, ws: &WorkspaceId, secs: u64) {
-    svc.age_pr_refresh_job(ws, secs).await;
-}
-
 /// The idle nudge, then one runner pass over the due `pr.refresh` rows.
 async fn idle(svc: &Services, ws: &WorkspaceId) {
     svc.refresh_prs_on_agent_idle(ws).await;
@@ -54,15 +50,22 @@ async fn idle_refresh_inside_the_shared_gate_makes_no_forge_call() {
     let forge = Arc::new(StubForge::default());
     let (_t, svc, ws) = refresh_setup_shared(forge.clone(), "feature", Some(42)).await;
     let svc = svc.with_pr_monitor_poll_seconds(60);
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
     // The job (or any automatic command) just checked this workspace.
     assert_eq!(svc.run_due_pr_refresh_jobs().await, 1);
     assert_eq!(get_pr_calls(&forge), 1);
     idle(&svc, &ws).await;
     assert_eq!(get_pr_calls(&forge), 1, "fresh: no forge call");
-    age(&svc, &ws, 59).await;
+    clock
+        .advance(std::time::Duration::from_secs(45))
+        .await
+        .unwrap();
     idle(&svc, &ws).await;
-    assert_eq!(get_pr_calls(&forge), 1, "59 s old: still fresh");
-    age(&svc, &ws, 1).await;
+    assert_eq!(get_pr_calls(&forge), 1, "45 s old: still fresh");
+    clock
+        .advance(std::time::Duration::from_secs(15))
+        .await
+        .unwrap();
     idle(&svc, &ws).await;
     assert_eq!(get_pr_calls(&forge), 2, "60 s old: one refresh");
     // The idle run moved the row's due time too.
@@ -84,12 +87,19 @@ async fn idle_gate_uses_the_configured_active_interval_not_the_idle_tier() {
         .await
         .unwrap();
     let svc = svc.with_pr_monitor_poll_seconds(120);
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
     idle(&svc, &ws).await;
     assert_eq!(get_pr_calls(&forge), 1);
-    age(&svc, &ws, 119).await;
+    clock
+        .advance(std::time::Duration::from_secs(105))
+        .await
+        .unwrap();
     idle(&svc, &ws).await;
     assert_eq!(get_pr_calls(&forge), 1, "inside the 120 s active interval");
-    age(&svc, &ws, 1).await;
+    clock
+        .advance(std::time::Duration::from_secs(15))
+        .await
+        .unwrap();
     idle(&svc, &ws).await;
     assert_eq!(get_pr_calls(&forge), 2, "not held to the 900 s idle tier");
 }
@@ -118,7 +128,11 @@ async fn idle_refresh_makes_no_forge_call_during_a_rate_limit_pause() {
         deferred.due_in
     );
     svc.expire_forge_pause().await;
-    age(&svc, &ws, 60).await;
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
+    clock
+        .advance(std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
     idle(&svc, &ws).await;
     assert_eq!(get_pr_calls(&forge), 1);
 }
@@ -237,14 +251,21 @@ async fn idle_refresh_covers_git_roots_with_the_same_gate() {
     let svc = svc
         .with_source_control(forge.clone())
         .with_pr_monitor_poll_seconds(60);
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
     idle(&svc, &ws.id).await;
     assert_eq!(get_pr_calls(&forge), 1, "the root's PR is refreshed");
     idle(&svc, &ws.id).await;
     assert_eq!(get_pr_calls(&forge), 1, "fresh root: no forge call");
-    age(&svc, &ws.id, 60).await;
+    clock
+        .advance(std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
     idle(&svc, &ws.id).await;
     assert_eq!(get_pr_calls(&forge), 2, "stale root refreshed again");
-    age(&svc, &ws.id, 60).await;
+    clock
+        .advance(std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
     svc.pause_forge_budget_for(std::time::Duration::from_secs(3600), false)
         .await;
     idle(&svc, &ws.id).await;

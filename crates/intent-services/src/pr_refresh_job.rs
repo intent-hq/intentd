@@ -351,21 +351,4 @@ impl Services {
         }
         ran
     }
-
-    /// Moves `workspace_id`'s `pr.refresh` row `seconds` into the past: its
-    /// due time and its last run's start and finish. For tests.
-    #[cfg(test)]
-    pub(crate) async fn age_pr_refresh_job(&self, workspace_id: &WorkspaceId, seconds: u64) {
-        assert!(
-            self.store
-                .age_job(
-                    PR_REFRESH_JOB,
-                    workspace_id.as_str(),
-                    Duration::from_secs(seconds)
-                )
-                .await
-                .unwrap(),
-            "a pr.refresh row"
-        );
-    }
 }
