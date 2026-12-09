@@ -582,6 +582,14 @@ async fn antigravity_runs_agy_acp_and_applies_the_stored_model_over_wss() {
                 .contains("<system>"),
             "no first-turn <system> copy"
         );
+        if load {
+            assert!(
+                !prompts[1]["params"]["prompt"]
+                    .to_string()
+                    .contains(intent_acp::WORKSPACE_API_SYSTEM_PROMPT_HEADING),
+                "post-upgrade resumed session already received the reference on session/new"
+            );
+        }
         let load_session = calls.iter().find(|call| call["method"] == "session/load");
         assert_eq!(load_session.is_some(), load);
         if let Some(load_session) = load_session {
@@ -605,6 +613,207 @@ async fn antigravity_runs_agy_acp_and_applies_the_stored_model_over_wss() {
         assert_eq!(agent["agent"]["provider"], "antigravity");
         assert_eq!(agent["agent"]["model"], "gemini-4-carbon");
     }
+}
+
+/// Regression: an Antigravity session created before `truncates_tool_descriptions`
+/// was enabled has an existing `acp_session_id` whose original `session/new`
+/// `systemPrompt.append` lacked `# Workspace API Reference`. When resumed via
+/// `session/load` on this build, the compact tool description points at that
+/// section, so the first resumed turn delivers the reference once as a
+/// `<system>` block, and subsequent turns do not repeat it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_resumed_pre_upgrade_session_receives_workspace_api_reference_once_over_wss() {
+    use std::os::unix::fs::PermissionsExt;
+    async fn wait_idle(
+        events: &mut WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>,
+        agent: &str,
+    ) {
+        timeout(common::test_timeout(Duration::from_secs(40)), async {
+            loop {
+                if let Some(Ok(Message::Text(text))) = events.next().await {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    let event = &frame["params"]["event"];
+                    if event["data"]["agentId"] == agent {
+                        assert_ne!(event["type"], "agent:failed", "session error: {event}");
+                        if event["type"] == "agent:idle" {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("Antigravity turn must finish");
+    }
+    let Some(script) = gate() else { return };
+    let node = intent_providers::resolve_on_path("node").unwrap();
+    let data_dir_guard = temp_data_dir();
+    let data_dir = data_dir_guard.path().to_path_buf();
+    let wrapper = data_dir.join("agy");
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nexec '{}' '{}' \"$@\"\n", node.display(), script),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        data_dir.join("config.toml"),
+        format!(
+            "[providers.paths]\nantigravity = \"{}\"\n",
+            wrapper.display()
+        ),
+    )
+    .unwrap();
+    let log = data_dir.join("acp-rpc.jsonl");
+    let behavior =
+        json!({"advertiseLoadSession":true,"response":"antigravity resume ok"}).to_string();
+    let catalog = json!({"models":{"currentModelId":"gemini-3.8-flash-medium","availableModels":[
+        {"modelId":"gemini-3.8-flash-medium","name":"Gemini 3.8 Flash (Medium)"},
+        {"modelId":"gemini-4-carbon-medium","name":"Gemini 4 Carbon (Medium)"}
+    ]},"configOptions":[{"id":"model","category":"model","name":"Model","type":"select","currentValue":"gemini-3.8-flash","options":[
+        {"value":"gemini-3.8-flash","name":"Gemini 3.8 Flash"},
+        {"value":"gemini-4-carbon","name":"Gemini 4 Carbon"}
+    ]},{"id":"thought_level","category":"thought_level","name":"Thinking Level","type":"select","currentValue":"medium","options":[
+        {"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}
+    ]}]})
+    .to_string();
+    let env = [
+        ("INTENTD_AUTH_TOKEN", TOKEN),
+        ("MOCK_AGENT_BEHAVIOR", behavior.as_str()),
+        ("MOCK_AGENT_SESSION_RESULT", catalog.as_str()),
+        ("MOCK_AGENT_RPC_LOG", log.to_str().unwrap()),
+    ];
+    let socket = data_dir.join("intentd.sock");
+
+    // Turn 0 establishes a persisted `acp_session_id`, then the first daemon
+    // stops so we can rewrite `system_prompt` offline (modelling an upgrade
+    // restart) without racing a live SQLite writer.
+    let (workspace_id, agent) = {
+        let _daemon = Daemon {
+            child: spawn_serve(&data_dir, "both", &env),
+        };
+        assert!(await_uds(&socket).await, "daemon did not start");
+        let status = common::await_wss_status(&socket).await;
+        let port = u16::try_from(status["result"]["port"].as_u64().unwrap()).unwrap();
+        let cfg = client_config(status["result"]["fingerprint"].as_str().unwrap());
+        let mut rpc = connect_ws(port, cfg.clone()).await;
+        let _ = antigravity_catalog(&mut rpc, 4).await;
+        let workspace = wss_rpc(
+            &mut rpc,
+            10,
+            "workspace.create",
+            json!({"title":"Antigravity pre-upgrade resume","noPrompt":true}),
+        )
+        .await;
+        let workspace_id = workspace["workspace"]["id"].as_str().unwrap().to_owned();
+        let mut events = connect_ws(port, cfg).await;
+        wss_rpc(
+            &mut events,
+            1,
+            "events.subscribe",
+            json!({"workspaceId":workspace_id,"eventTypes":["agent:*"]}),
+        )
+        .await;
+        let created = wss_rpc(
+            &mut rpc,
+            11,
+            "agent.create",
+            json!({"workspaceId":workspace_id,"name":"Pre-upgrade Antigravity","provider":"antigravity","model":"gemini-3.8-flash"}),
+        )
+        .await;
+        let agent = created["agent"]["id"].as_str().unwrap().to_owned();
+
+        wss_rpc(
+            &mut rpc,
+            20,
+            "agent.sendMessage",
+            json!({"workspaceId":workspace_id,"agentId":agent,"content":"turn 0"}),
+        )
+        .await;
+        wait_idle(&mut events, &agent).await;
+        (workspace_id, agent)
+    };
+    let _ = std::fs::remove_file(&socket);
+
+    // Simulate a pre-upgrade session: rewrite the persisted `system_prompt` to
+    // omit `# Workspace API Reference` while keeping `acp_session_id` intact,
+    // then restart the daemon so Turn 1 resumes via `session/load`.
+    let _daemon = common::seed_then_start(
+        &data_dir,
+        async |store, _| {
+            store
+                .set_agent_session_system_prompt(
+                    &intent_core::WorkspaceId::from(workspace_id.as_str()),
+                    &intent_core::AgentId::from(agent.as_str()),
+                    "Pre-upgrade instructions without workspace API reference.",
+                )
+                .await
+                .expect("seed pre-upgrade system_prompt");
+        },
+        async |()| Daemon {
+            child: spawn_serve(&data_dir, "both", &env),
+        },
+    )
+    .await;
+    assert!(await_uds(&socket).await, "restarted daemon did not start");
+    let status = common::await_wss_status(&socket).await;
+    let port = u16::try_from(status["result"]["port"].as_u64().unwrap()).unwrap();
+    let cfg = client_config(status["result"]["fingerprint"].as_str().unwrap());
+    let mut rpc = connect_ws(port, cfg.clone()).await;
+    let mut events = connect_ws(port, cfg).await;
+    wss_rpc(
+        &mut events,
+        1,
+        "events.subscribe",
+        json!({"workspaceId":workspace_id,"eventTypes":["agent:*"]}),
+    )
+    .await;
+
+    // Turn 1 resumes via `session/load` and must deliver `# Workspace API Reference` once.
+    wss_rpc(
+        &mut rpc,
+        22,
+        "agent.sendMessage",
+        json!({"workspaceId":workspace_id,"agentId":agent,"content":"turn 1 after upgrade"}),
+    )
+    .await;
+    wait_idle(&mut events, &agent).await;
+
+    // Turn 2 runs on the resumed session and must not repeat the reference.
+    wss_rpc(
+        &mut rpc,
+        23,
+        "agent.sendMessage",
+        json!({"workspaceId":workspace_id,"agentId":agent,"content":"turn 2 steady state"}),
+    )
+    .await;
+    wait_idle(&mut events, &agent).await;
+
+    let calls: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        calls.iter().any(|call| call["method"] == "session/load"),
+        "turn 1 must resume through session/load: {calls:?}"
+    );
+    let prompts: Vec<_> = calls
+        .iter()
+        .filter(|call| call["method"] == "session/prompt")
+        .collect();
+    assert_eq!(prompts.len(), 3, "three turns expected: {calls:?}");
+    let turn1_prompt = prompts[1]["params"]["prompt"].to_string();
+    assert!(
+        turn1_prompt.contains("<system>")
+            && turn1_prompt.contains(intent_acp::WORKSPACE_API_SYSTEM_PROMPT_HEADING),
+        "first resumed turn must deliver the missing Workspace API reference once: {turn1_prompt}"
+    );
+    let turn2_prompt = prompts[2]["params"]["prompt"].to_string();
+    assert!(
+        !turn2_prompt.contains(intent_acp::WORKSPACE_API_SYSTEM_PROMPT_HEADING),
+        "subsequent turns must not repeat the Workspace API reference: {turn2_prompt}"
+    );
 }
 
 /// End-to-end Antigravity API key profile & Default key lifecycle over WSS:

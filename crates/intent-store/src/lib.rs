@@ -256,8 +256,9 @@ pub use agent_repo::{
     ReplaceMessage, ReviewContextEnrollment, ReviewContextEnrollmentIntent, ReviewContextOwnerKey,
     SessionMessageProjection, UsageMessageOrigin, UserMessageIndexItem, UserMessageIndexPage,
     UserMessageIndexPageRequest, AGENT_RESUME_JOB_KIND, AGENT_RESUME_KEYED_KIND,
-    CREATED_BY_PRINCIPAL_METADATA_KEY, DAEMON_OWNED_METADATA_KEYS, MANUAL_CHOICE_METADATA_KEY,
-    PROJECTION_TEXT_BLOCK_CAP, PROVIDER_RETURN_METADATA_KEY,
+    ANTIGRAVITY_WORKSPACE_API_REF_PENDING_METADATA_KEY, CREATED_BY_PRINCIPAL_METADATA_KEY,
+    DAEMON_OWNED_METADATA_KEYS, MANUAL_CHOICE_METADATA_KEY, PROJECTION_TEXT_BLOCK_CAP,
+    PROVIDER_RETURN_METADATA_KEY,
 };
 pub use attachment_repo::{AttachmentIdempotencyBinding, AttachmentRecord};
 pub use completion_watch_repo::{
