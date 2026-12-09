@@ -2093,7 +2093,9 @@ parity_test!(
             .unwrap()
             .is_none());
 
-        // `is_agent_queue_entry_done`: false before completion, true after.
+        // `is_agent_queue_entry_done` returns false for an unknown/pending id
+        // (completed entries are covered in `queued_wake_coalescing.rs` on
+        // SQLite and `single_flight_leases.rs` on Postgres `agent_queue_done`).
         assert!(!store.is_agent_queue_entry_done("q-done-1").await.unwrap());
     }
 );

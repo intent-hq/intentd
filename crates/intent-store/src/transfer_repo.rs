@@ -1631,6 +1631,16 @@ mod tests {
         sqlx::query("UPDATE repository_authority_revision SET revision=100 WHERE kind='workspace' AND subject_id='monitor-import'")
             .execute(source.write_pool()).await.unwrap();
         let ws = WorkspaceId("monitor-import".into());
+        let id = intent_core::PrMonitorId("transferred".into());
+        assert!(source
+            .set_pr_monitor_queued_wake(
+                &id,
+                "updated",
+                "source-queued-msg",
+                Some(r#"{"head":"a"}"#)
+            )
+            .await
+            .unwrap());
         let exported = source.transfer_export_rows(&ws).await.unwrap();
         assert!(!exported
             .iter()
