@@ -8200,6 +8200,24 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `skill.read` → `{ name, location, scope, content }` for one skill that
+    /// [`Self::skill_list`] lists for `workspace_id` (agent-aux.md §5.34).
+    /// The name resolves through discovery, never a caller path. Unknown
+    /// workspace or skill → `NotFound`; an oversized or non-UTF-8 file →
+    /// `InvalidParams`.
+    fn skill_read(
+        &self,
+        workspace_id: WorkspaceId,
+        name: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, name);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::skill_read not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `skill.list` with `agentId` → `{ skills, stale?, unavailable? }`,
     /// name-sorted, before paging: a remote agent's machine skills
     /// (agent-aux.md § Skills of a remote agent), else the workspace's.

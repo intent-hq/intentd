@@ -486,6 +486,43 @@ fn record_scan(cache_key: &str) {
 
 /// Test-only: how many cached-discovery scans have run for a workspace.
 #[cfg(test)]
+/// Largest SKILL.md `skill.read` returns, under the reply payload budget.
+pub(crate) const MAX_READ_BYTES: u64 = 256 * 1024;
+
+/// `skill.read`: the text of the listed skill named `name`. Only a
+/// discovered skill's own `location` is opened, so a caller cannot name
+/// any other file.
+pub(crate) fn read_listed_skill(
+    skills: &[SkillMetadata],
+    name: &str,
+) -> intent_core::Result<serde_json::Value> {
+    use intent_core::Error;
+    let skill = skills
+        .iter()
+        .find(|skill| skill.name == name)
+        .ok_or_else(|| Error::NotFound(format!("Skill not found: {name}")))?;
+    let file = std::fs::File::open(&skill.location)
+        .map_err(|_| Error::NotFound(format!("Skill file not found: {name}")))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_READ_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::NotFound(format!("Skill file not readable: {name}")))?;
+    if bytes.len() as u64 > MAX_READ_BYTES {
+        return Err(Error::InvalidParams(format!(
+            "Skill {name} is larger than {} KiB",
+            MAX_READ_BYTES / 1024
+        )));
+    }
+    let content = String::from_utf8(bytes)
+        .map_err(|_| Error::InvalidParams(format!("Skill {name} is not UTF-8 text")))?;
+    Ok(serde_json::json!({
+        "name": skill.name,
+        "location": skill.location,
+        "scope": skill.scope,
+        "content": content,
+    }))
+}
+
 pub(crate) fn scan_count(workspace_path: &Path) -> usize {
     let key = normalize_workspace_path(&workspace_path.to_string_lossy());
     SCAN_COUNTS

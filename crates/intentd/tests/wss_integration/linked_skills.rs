@@ -720,3 +720,60 @@ async fn shared_user_update_evidence(
     }
     json!(evidence)
 }
+
+async fn read(srv: &Server, id: &WorkspaceId, name: &str) -> Value {
+    wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        &json!({
+            "jsonrpc":"2.0", "id":73, "method":"skill.read",
+            "params":{"workspaceId":id, "name":name}
+        })
+        .to_string(),
+    )
+    .await
+}
+
+#[intent_test_macros::daemon_test]
+async fn wss_skill_read_returns_only_listed_skills() {
+    let srv = start(WsOptions::default()).await;
+    let project = srv.dir.path().join("read-project");
+    let skill = project.join(".claude/skills/reader/SKILL.md");
+    write_skill(&skill, "reader", "Readable skill");
+    std::fs::write(project.join("secret.txt"), "not a skill").unwrap();
+    let big = project.join(".agents/skills/big/SKILL.md");
+    write_skill(&big, "big", "Too large");
+    let mut text = std::fs::read_to_string(&big).unwrap();
+    text.push_str(&"x".repeat(300 * 1024));
+    std::fs::write(&big, text).unwrap();
+    let id = WorkspaceId::new();
+    let mut row = fixture_workspace(&id);
+    row.worktree_path = Some(project.to_string_lossy().into_owned());
+    srv.store.insert_workspace(&row).await.unwrap();
+
+    let listed = list(&srv, &id).await;
+    let location = named(&listed, "reader")["location"].clone();
+
+    let reply = read(&srv, &id, "reader").await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(reply["result"]["name"], "reader");
+    assert_eq!(reply["result"]["location"], location);
+    assert_eq!(reply["result"]["scope"], "project");
+    assert_eq!(
+        reply["result"]["content"],
+        std::fs::read_to_string(&skill).unwrap()
+    );
+
+    for name in ["missing", "../../secret.txt", skill.to_str().unwrap()] {
+        let reply = read(&srv, &id, name).await;
+        assert_eq!(reply["error"]["code"], -32602, "{name}: {reply}");
+        assert_eq!(
+            reply["error"]["data"]["code"], "not-found",
+            "{name}: {reply}"
+        );
+    }
+
+    let reply = read(&srv, &id, "big").await;
+    assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    assert!(reply["error"]["data"].is_null(), "{reply}");
+}
