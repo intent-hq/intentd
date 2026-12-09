@@ -663,6 +663,10 @@ pub struct TenantRuntime {
 #[derive(Clone, Default)]
 struct Loops {
     running: Arc<Mutex<Vec<NamedLoop>>>,
+    /// Abort handles kept outside `joining` so the self-fence (`Self::stop`)
+    /// cancels a cooperative loop immediately even while `stop_graceful` is
+    /// waiting on it.
+    aborts: Arc<Mutex<Vec<AbortHandle>>>,
     /// The job runner ([`start_job_runner`]), kept apart from the other
     /// loops so a graceful stop can let it end on its own
     /// ([`JobRunnerSlot::stop`]) before anything aborts it.
@@ -676,8 +680,11 @@ struct Loops {
 
 impl Loops {
     async fn stop(&self) {
-        let _joining = self.joining.lock().await;
         self.job_runner.abort().await;
+        for abort in std::mem::take(&mut *lock(&self.aborts)) {
+            abort.abort();
+        }
+        let _joining = self.joining.lock().await;
         let loops = std::mem::take(&mut *lock(&self.running));
         for (_, handle) in loops {
             handle.abort();
@@ -705,6 +712,7 @@ impl Loops {
             handle.abort();
             let _ = handle.await;
         }
+        lock(&self.aborts).clear();
     }
 }
 
@@ -968,8 +976,14 @@ impl TenantRuntime {
             .collect();
         // The loops stay with the runtime, so a graceful stop can end them
         // before it drains the store writers (`Self::stop_loops`).
+        let aborts: Vec<AbortHandle> = background
+            .loops
+            .iter()
+            .map(|(_, handle)| handle.abort_handle())
+            .collect();
         let running = Loops {
             running: Arc::new(Mutex::new(std::mem::take(&mut background.loops))),
+            aborts: Arc::new(Mutex::new(aborts)),
             job_runner,
             joining: Arc::default(),
             services: Some(services.clone()),
@@ -1141,6 +1155,46 @@ mod tests {
             .await
             .expect("the graceful stop returns once aborted");
         assert!(probe.is_finished(), "the fence aborted the runner");
+    }
+
+    /// The self-fence's abort also cancels a cooperative `push_publisher` loop
+    /// immediately while `stop_graceful` is waiting on its grace budget.
+    #[tokio::test]
+    async fn the_fences_abort_cancels_a_waiting_cooperative_loop_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("svc.db"))
+            .await
+            .unwrap();
+        let services = Services::new_isolated(store);
+        services.begin_settings_shutdown();
+
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        let probe = stuck.abort_handle();
+        let loops = Loops {
+            running: Arc::new(Mutex::new(vec![("push_publisher", stuck)])),
+            aborts: Arc::new(Mutex::new(vec![probe.clone()])),
+            services: Some(services),
+            ..Loops::default()
+        };
+        let graceful = tokio::spawn({
+            let loops = loops.clone();
+            async move { loops.stop_graceful().await }
+        });
+        while !lock(&loops.running).is_empty() {
+            tokio::task::yield_now().await;
+        }
+        // Must complete far below the 2 s COOPERATIVE_LOOP_STOP_BUDGET.
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(500)),
+            loops.stop(),
+        )
+        .await
+        .expect("the fence aborts the cooperative loop without waiting for its grace budget");
+        graceful.await.expect("graceful stop returns once aborted");
+        assert!(
+            probe.is_finished(),
+            "the fence aborted the cooperative loop"
+        );
     }
 
     /// Past its budget the runner is aborted (its job leases lapse), so a

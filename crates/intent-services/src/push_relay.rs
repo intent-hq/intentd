@@ -220,15 +220,13 @@ impl Services {
             );
         }
         let current = slot.get_or_insert_with(Persisted::default);
-        let before = current.clone();
-        let out = f(current);
-        if *current != before {
-            let text = serde_json::to_string(current)
+        let mut next = current.clone();
+        let out = f(&mut next);
+        if next != *current {
+            let text = serde_json::to_string(&next)
                 .map_err(|e| Error::Internal(format!("push relay state: {e}")))?;
-            if let Err(e) = self.secrets.store(STATE_ACCOUNT, &text).await {
-                *current = before;
-                return Err(e);
-            }
+            self.secrets.store(STATE_ACCOUNT, &text).await?;
+            *current = next;
         }
         Ok(out)
     }
@@ -512,7 +510,13 @@ impl Services {
             }
 
             let fence = keeper.fence();
-            let stop = self.run_push_publisher_under_lease(bus, &fence).await;
+            // Clear any cached link bookkeeping before starting a fresh lease
+            // session so updates made by a previous holder are read from the
+            // secret store.
+            *self.push_relay.persisted.lock().await = None;
+            let stop = keeper
+                .guard_writes(self.run_push_publisher_under_lease(bus, &fence))
+                .await;
 
             self.push_relay.publishing.store(false, Ordering::Relaxed);
             #[cfg(any(test, feature = "test-hooks"))]
@@ -531,6 +535,7 @@ impl Services {
                         reason = fence.reason().as_deref().unwrap_or("unknown"),
                         "push publisher lost its lease; stepping down"
                     );
+                    *self.push_relay.persisted.lock().await = None;
                     drop(keeper);
                     tokio::select! {
                         biased;

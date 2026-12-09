@@ -633,11 +633,11 @@ async fn one_push_publisher_per_tenant() {
         .with_event_bus(bus_b);
     svc_b.set_push_relay_url_for_test(url_b);
     svc_a.set_push_publisher_lease_timing_for_test(
-        Duration::from_secs(2),
+        super::PUSH_PUBLISHER_LEASE_TTL,
         Duration::from_millis(50),
     );
     svc_b.set_push_publisher_lease_timing_for_test(
-        Duration::from_secs(2),
+        super::PUSH_PUBLISHER_LEASE_TTL,
         Duration::from_millis(50),
     );
 
@@ -719,7 +719,10 @@ async fn a_push_publisher_that_loses_its_lease_stops_publishing() {
         .await
         .unwrap();
     relay.take();
-    svc.set_push_publisher_lease_timing_for_test(Duration::from_secs(2), Duration::from_millis(50));
+    svc.set_push_publisher_lease_timing_for_test(
+        super::PUSH_PUBLISHER_LEASE_TTL,
+        Duration::from_millis(50),
+    );
 
     let task = svc.spawn_push_publisher();
     tokio::time::timeout(

@@ -39,6 +39,7 @@ use intent_core::{
 use intent_node_connections::LINK_LEASE_SCOPE;
 use intent_services::{
     EventBus, Services, SettingsRegistry, PUSH_PUBLISHER_LEASE_KEY, PUSH_PUBLISHER_LEASE_SCOPE,
+    PUSH_PUBLISHER_LEASE_TTL,
 };
 use intent_store::postgres::{self, PgPool, PostgresOptions, TenantId};
 use intent_store::{OrchestratorOnly, Store};
@@ -476,7 +477,7 @@ async fn one_push_publisher_per_tenant_across_two_processes() {
         .with_secret_store(secrets_a);
     svc_a.set_push_relay_url_for_test(url_a);
     svc_a.set_push_publisher_lease_timing_for_test(
-        Duration::from_secs(2),
+        PUSH_PUBLISHER_LEASE_TTL,
         Duration::from_millis(50),
     );
 
@@ -486,7 +487,7 @@ async fn one_push_publisher_per_tenant_across_two_processes() {
         .with_secret_store(secrets_b);
     svc_b.set_push_relay_url_for_test(url_b);
     svc_b.set_push_publisher_lease_timing_for_test(
-        Duration::from_secs(2),
+        PUSH_PUBLISHER_LEASE_TTL,
         Duration::from_millis(50),
     );
 
@@ -544,11 +545,11 @@ async fn one_push_publisher_per_tenant_across_two_processes() {
     })
     .await
     .expect("process A steps down");
-    store_a.release_lease(taken).await.unwrap();
-
-    // Stop A before releasing or let B take over while A is on its retry timer.
+    // Stop A before releasing the test holder's lease so A cannot reacquire
+    // on its retry timer while B takes over.
     svc_a.begin_settings_shutdown();
     task_a.await.unwrap();
+    store_a.release_lease(taken).await.unwrap();
 
     tokio::time::timeout(wait(), async {
         while !svc_b.is_push_publishing_for_test() {
@@ -633,7 +634,7 @@ async fn takeover_redials_each_exposed_machine_once_and_starts_one_publisher() {
         svc.use_leased_link_ownership();
         svc.set_push_relay_url_for_test(relay_url);
         svc.set_push_publisher_lease_timing_for_test(
-            Duration::from_secs(2),
+            PUSH_PUBLISHER_LEASE_TTL,
             Duration::from_millis(50),
         );
         svc
