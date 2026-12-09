@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.399] - 2026-12-09
+
+### 🚀 Features
+
+- *(jobs)* Move interrupted-agent startup resumes onto keyed RuntimeHost job ([#4283](https://github.com/intent-hq/intentd/pull/4283))
+
+### 🧪 Testing
+
+- *(store)* Make forge_budget refill-rate test deterministic ([#4284](https://github.com/intent-hq/intentd/pull/4284))
+
+
 ## [0.11.398] - 2026-12-09
 
 ### 🐛 Bug Fixes
