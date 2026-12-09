@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.398] - 2026-12-09
+
+### 🐛 Bug Fixes
+
+- *(agents)* The cloud Default refusal names no single cloud provider ([#4279](https://github.com/intent-hq/intentd/pull/4279))
+
+
 ## [0.11.397] - 2026-12-09
 
 ### 🐛 Bug Fixes
