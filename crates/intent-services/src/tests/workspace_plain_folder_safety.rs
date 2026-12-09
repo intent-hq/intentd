@@ -1000,7 +1000,7 @@ async fn plain_folder_created_through_an_alias_stays_protected_when_the_alias_is
         .await
         .expect("create through the alias")
         .workspace;
-    let canonical = std::fs::canonicalize(&folder).expect("canonical");
+    let canonical = intent_core::canonicalize(&folder).expect("canonical");
     assert_eq!(
         plain.repository_path.as_deref(),
         canonical.to_str(),

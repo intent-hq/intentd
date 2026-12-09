@@ -4433,9 +4433,7 @@ mod tests {
                 .await
                 .expect("startup resolves endpoint");
 
-            let studio = home
-                .join(".unsloth/studio")
-                .canonicalize()
+            let studio = intent_core::canonicalize(home.join(".unsloth/studio"))
                 .expect("studio directory created");
             let studio = studio.display();
             let cwd_log = std::fs::read_to_string(dir.path().join("cwd.log")).unwrap_or_default();

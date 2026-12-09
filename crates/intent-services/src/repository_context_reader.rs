@@ -502,19 +502,13 @@ fn read_root_with<T>(
     environment: &GitConfigEnvironment,
     enrich: impl FnOnce(&[RepositoryRemote]) -> Result<T>,
 ) -> Result<(RepositoryObservedRoot, T)> {
-    let path = path
-        .canonicalize()
-        .map_err(|_| invalid("root is unavailable"))?;
+    let path = intent_core::canonicalize(path).map_err(|_| invalid("root is unavailable"))?;
     let git = GitRead {
         path: &path,
         environment,
     };
     let top = PathBuf::from(git.required(&["rev-parse", "--show-toplevel"])?);
-    if top
-        .canonicalize()
-        .map_err(|_| invalid("root is unavailable"))?
-        != path
-    {
+    if intent_core::canonicalize(top).map_err(|_| invalid("root is unavailable"))? != path {
         return Err(invalid("admitted path is no longer the repository root"));
     }
     let git_dir_args = ["rev-parse", "--path-format=absolute", "--git-dir"];

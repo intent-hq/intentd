@@ -58,7 +58,7 @@ async fn uds_file_tree_returns_root_entries() {
     std::fs::create_dir_all(&repo).unwrap();
     // Canonicalize so the within-workspace prefix check matches (macOS /tmp is a
     // symlink into /private/var).
-    let repo = std::fs::canonicalize(&repo).unwrap();
+    let repo = intent_core::canonicalize(&repo).unwrap();
     std::fs::write(repo.join("a.txt"), "hi\n").unwrap();
     std::fs::create_dir_all(repo.join("src")).unwrap();
 
@@ -147,7 +147,7 @@ async fn boot(
     std::fs::create_dir_all(&data_dir).unwrap();
     let repo = base.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    let repo = std::fs::canonicalize(&repo).unwrap();
+    let repo = intent_core::canonicalize(&repo).unwrap();
 
     let config = {
         let _g = ENV_LOCK.lock().unwrap();

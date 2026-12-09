@@ -28,7 +28,7 @@ fn fixture(name: &str) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("plugins").join(name);
     write(&root.join(MANIFEST_FILE), &manifest(name));
-    let root = root.canonicalize().unwrap();
+    let root = intent_core::canonicalize(root).unwrap();
     let data = tmp.path().join("plugin-data").join(name);
     Fixture {
         _tmp: tmp,

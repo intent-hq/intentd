@@ -1,2 +1,10 @@
 # Brand names clippy::doc_markdown would otherwise ask to backtick; ".." keeps the defaults.
 doc-valid-idents = ["DeepSeek", "OTel", ".."]
+
+# Raw canonicalize returns Windows verbatim `\\?\` paths that break Node.js
+# (`fs.realpathSync`) and SQLite WAL locking (intentd#4190, intentd#4221).
+disallowed-methods = [
+    { path = "std::fs::canonicalize", reason = "returns Windows verbatim `\\\\?\\` paths that break Node.js and SQLite; use `intent_core::canonicalize` (or `dunce::canonicalize` in crates without `intent-core`)" },
+    { path = "std::path::Path::canonicalize", reason = "returns Windows verbatim `\\\\?\\` paths that break Node.js and SQLite; use `intent_core::canonicalize` (or `dunce::canonicalize` in crates without `intent-core`)" },
+    { path = "tokio::fs::canonicalize", reason = "returns Windows verbatim `\\\\?\\` paths that break Node.js and SQLite; use `intent_core::canonicalize_async`" },
+]

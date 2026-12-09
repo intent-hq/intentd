@@ -165,7 +165,7 @@ pub(crate) fn lifecycle_error(message: &str) -> Error {
 pub(crate) fn domain_for(path: &Path) -> Result<Arc<LifecycleDomain>> {
     let database_file = std::fs::File::open(path)
         .map_err(|e| lifecycle_error(&format!("database handle unavailable: {e}")))?;
-    let canonical = std::fs::canonicalize(path)
+    let canonical = intent_core::canonicalize(path)
         .map_err(|e| lifecycle_error(&format!("database path unavailable: {e}")))?;
     #[cfg(unix)]
     let identity = {

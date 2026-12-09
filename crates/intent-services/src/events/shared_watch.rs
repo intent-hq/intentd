@@ -1005,7 +1005,7 @@ impl SharedWatchHub {
         kind: RootKind,
     ) -> (SubHandle, mpsc::UnboundedReceiver<notify::Event>, PathBuf) {
         let recursive = matches!(mode, RecursiveMode::Recursive);
-        let root = match std::fs::canonicalize(root) {
+        let root = match intent_core::canonicalize(root) {
             Ok(canonical) => canonical,
             Err(e) => {
                 // The raw form will not prefix-match the canonical paths the OS
@@ -1141,7 +1141,7 @@ impl SharedWatchHub {
     /// [`Self::subscribe`] keys roots by.
     #[cfg(test)]
     pub(super) fn stream_for_root(&self, root: &Path) -> Option<PathBuf> {
-        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let root = intent_core::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let state = match self.state.lock() {
             Ok(state) => state,
             Err(e) => e.into_inner(),
@@ -1160,7 +1160,7 @@ impl SharedWatchHub {
     /// match the form [`Self::subscribe`] keys roots by.
     #[cfg(test)]
     pub(super) fn root_established(&self, root: &Path) -> Option<bool> {
-        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let root = intent_core::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let state = match self.state.lock() {
             Ok(state) => state,
             Err(e) => e.into_inner(),
@@ -1176,7 +1176,7 @@ impl SharedWatchHub {
     /// `pending` / `live` / `failed`, or `unwatched` when nothing watches it.
     #[cfg(test)]
     pub(super) fn root_registration_state(&self, root: &Path) -> &'static str {
-        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let root = intent_core::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let state = match self.state.lock() {
             Ok(state) => state,
             Err(e) => e.into_inner(),
@@ -1780,10 +1780,10 @@ fn link_walkable(
     if path_rule(root, kind, link) == PathRule::Keep {
         return true;
     }
-    let Ok(target) = std::fs::canonicalize(link) else {
+    let Ok(target) = intent_core::canonicalize(link) else {
         return false;
     };
-    !target.starts_with(root)
+    !intent_core::canonical_path_starts_with(&target, root)
         && seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3745,7 +3745,7 @@ mod tests {
         symlink(outside.join("ext"), ws.join("links/out1")).expect("link out1");
         symlink(outside.join("ext"), ws.join("links/out2")).expect("link out2");
         symlink(ws.join(".agents/skills"), ws.join(".claude/skills")).expect("link tier");
-        let ws = std::fs::canonicalize(&ws).expect("canonical ws");
+        let ws = intent_core::canonicalize(&ws).expect("canonical ws");
 
         let mut watcher =
             notify::recommended_watcher(|_: notify::Result<notify::Event>| {}).expect("watcher");
@@ -4132,11 +4132,11 @@ mod tests {
         let link = parent.path.join("link");
         std::fs::create_dir_all(&real).expect("mk real");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
-        let canonical_real = std::fs::canonicalize(&real).expect("canonicalize real");
+        let canonical_real = intent_core::canonicalize(&real).expect("canonicalize real");
 
         let plain = parent.path.join("plain");
         std::fs::create_dir_all(&plain).expect("mk plain");
-        let canonical_plain = std::fs::canonicalize(&plain).expect("canonicalize plain");
+        let canonical_plain = intent_core::canonicalize(&plain).expect("canonicalize plain");
 
         let (tx_plain, mut rx_plain) = mpsc::unbounded_channel();
         let (tx_linked, mut rx_linked) = mpsc::unbounded_channel();

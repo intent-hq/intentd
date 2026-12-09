@@ -469,6 +469,10 @@ pub(super) fn checkout_path(checkout: &Path, rel: &str) -> Option<PathBuf> {
             _ => return None,
         }
     }
+    // Internal-only containment gate: both operands stay verbatim on Windows so
+    // `strip_prefix` matches even when a nested path exceeds MAX_PATH, and
+    // neither canonical path escapes this function.
+    #[expect(clippy::disallowed_methods)]
     let root = std::fs::canonicalize(checkout).ok()?;
     // The deepest part that exists decides where the path leads; what does
     // not exist yet (a file a write makes) follows it.
@@ -476,6 +480,7 @@ pub(super) fn checkout_path(checkout: &Path, rel: &str) -> Option<PathBuf> {
     while std::fs::symlink_metadata(existing).is_err() {
         existing = existing.parent()?;
     }
+    #[expect(clippy::disallowed_methods)]
     let canonical = std::fs::canonicalize(existing).ok()?;
     let inside = canonical
         .strip_prefix(&root)
@@ -788,7 +793,7 @@ pub(super) fn shown_roots(checkout: &Path) -> Vec<Root> {
     let mut roots = Vec::new();
     let mut add = |path: &Path, make: fn(String) -> Root| {
         roots.push(make(path.to_string_lossy().into_owned()));
-        if let Ok(canonical) = std::fs::canonicalize(path) {
+        if let Ok(canonical) = intent_core::canonicalize(path) {
             roots.push(make(canonical.to_string_lossy().into_owned()));
         }
     };
@@ -1066,7 +1071,7 @@ mod tests {
     #[test]
     fn a_linked_worktree_hides_its_git_dirs_too() {
         let dir = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let base = intent_core::canonicalize(dir.path()).unwrap();
         let work = base.join("homes/h1/work");
         let git_dir = base.join("cache/r.git/worktrees/w1");
         std::fs::create_dir_all(&work).unwrap();

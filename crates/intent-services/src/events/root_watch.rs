@@ -328,9 +328,8 @@ pub(super) fn find_existing_ancestor(path: &Path) -> PathBuf {
 /// `ancestor`, so it can be compared against the canonical paths OS watchers
 /// report.
 pub(super) fn canonical_root(root: &Path, ancestor: &Path) -> PathBuf {
-    let canonical_ancestor = ancestor
-        .canonicalize()
-        .unwrap_or_else(|_| ancestor.to_path_buf());
+    let canonical_ancestor =
+        intent_core::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
     match root.strip_prefix(ancestor) {
         Ok(rest) => canonical_ancestor.join(rest),
         Err(_) => root.to_path_buf(),
@@ -398,7 +397,7 @@ mod tests {
     #[test]
     fn path_within_root_matches_canonical_and_foreign_paths() {
         let dir = TempDir::new("pwr");
-        let root = dir.path.canonicalize().expect("canonicalize temp dir");
+        let root = intent_core::canonicalize(&dir.path).expect("canonicalize temp dir");
         std::fs::write(root.join("a.md"), "x").expect("write file");
 
         assert!(path_within_root(&root.join("a.md"), &root));
@@ -414,7 +413,7 @@ mod tests {
         let dir = TempDir::new("pwr-sym");
         let real = dir.path.join("real");
         std::fs::create_dir_all(&real).expect("mk real dir");
-        let root = real.canonicalize().expect("canonicalize real dir");
+        let root = intent_core::canonicalize(&real).expect("canonicalize real dir");
         std::fs::write(root.join("a.md"), "x").expect("write file");
         let link = dir.path.join("link");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");

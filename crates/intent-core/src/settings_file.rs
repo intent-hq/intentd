@@ -1551,7 +1551,7 @@ fn normalize_for_overlap(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::{Component, PathBuf};
 
     if path.exists() {
-        if let Ok(canon) = std::fs::canonicalize(path) {
+        if let Ok(canon) = crate::canonicalize(path) {
             return canon;
         }
     }
@@ -1565,7 +1565,7 @@ fn normalize_for_overlap(path: &std::path::Path) -> std::path::PathBuf {
             other => {
                 resolved.push(other.as_os_str());
                 if resolved.exists() {
-                    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    if let Ok(canon) = crate::canonicalize(&resolved) {
                         resolved = canon;
                     }
                 }
@@ -1580,7 +1580,7 @@ fn normalize_for_overlap(path: &std::path::Path) -> std::path::PathBuf {
 pub fn path_contains(parent: &std::path::Path, child: &std::path::Path) -> bool {
     let np = normalize_for_overlap(parent);
     let nc = normalize_for_overlap(child);
-    nc.starts_with(&np)
+    crate::canonical_path_starts_with(&nc, &np)
 }
 
 /// Whether `a` and `b` are the same directory or one lies inside the other.
@@ -1588,7 +1588,7 @@ pub fn path_contains(parent: &std::path::Path, child: &std::path::Path) -> bool 
 pub fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
     let na = normalize_for_overlap(a);
     let nb = normalize_for_overlap(b);
-    na.starts_with(&nb) || nb.starts_with(&na)
+    crate::canonical_path_starts_with(&na, &nb) || crate::canonical_path_starts_with(&nb, &na)
 }
 
 /// `remoteAgents.permission` values.
@@ -4674,6 +4674,33 @@ mod tests {
             );
             assert!(paths_overlap(&link, &real_sub));
         }
+    }
+
+    #[test]
+    fn paths_overlap_detects_short_root_and_long_nested_runner_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let short_root = dir.path().join("intent");
+        std::fs::create_dir_all(&short_root).unwrap();
+        let segments = [
+            "r".repeat(60),
+            "u".repeat(60),
+            "n".repeat(60),
+            "s".repeat(60),
+        ];
+        // Setup through verbatim canonicalization so creating the >260-char
+        // directory succeeds on Windows even without LongPathsEnabled.
+        #[expect(clippy::disallowed_methods)]
+        let setup_root = std::fs::canonicalize(&short_root).unwrap();
+        let long_runner = segments.iter().fold(setup_root, |path, seg| path.join(seg));
+        std::fs::create_dir_all(&long_runner).unwrap();
+        assert!(
+            long_runner.to_string_lossy().len() > 260,
+            "fixture path must exceed Windows MAX_PATH"
+        );
+        assert!(paths_overlap(&short_root, &long_runner));
+        assert!(paths_overlap(&long_runner, &short_root));
+        assert!(path_contains(&short_root, &long_runner));
+        assert!(!path_contains(&long_runner, &short_root));
     }
 
     #[test]

@@ -67,7 +67,7 @@ fn npx_fingerprint(npx: &Path) -> Option<NpxFingerprint> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(npx).ok()?;
     Some(NpxFingerprint {
-        target: std::fs::canonicalize(npx).unwrap_or_else(|_| npx.to_path_buf()),
+        target: intent_core::canonicalize(npx).unwrap_or_else(|_| npx.to_path_buf()),
         len: meta.len(),
         modified: meta.modified().ok(),
         #[cfg(unix)]

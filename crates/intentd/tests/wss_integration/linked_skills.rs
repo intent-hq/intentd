@@ -333,7 +333,10 @@ async fn wss_linked_skills_companion_base_and_shallower_alias() {
     assert_eq!(linked["location"], alias.to_string_lossy().as_ref());
     assert_eq!(
         linked["resourceDirectory"],
-        kit.canonicalize().unwrap().to_string_lossy().as_ref()
+        intent_core::canonicalize(&kit)
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
     );
     assert!(named(&skills, "plain-fixture")
         .get("resourceDirectory")

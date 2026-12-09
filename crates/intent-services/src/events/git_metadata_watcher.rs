@@ -271,7 +271,8 @@ impl GitCommonDirWatches {
         // common dir may then key separately — a graceful degradation, not a
         // correctness issue (each entry still watches and triggers on its
         // own, and every guard deregisters under the key it registered with).
-        let key = std::fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf());
+        let key =
+            intent_core::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf());
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let mut state = lock(&self.state);
         let entry = state.entry(key.clone()).or_insert_with(|| {
@@ -947,9 +948,9 @@ mod tests {
             checkout.join(".git").is_file(),
             "the checkout must carry a gitfile pointing at the separate git dir"
         );
-        let metadata = std::fs::canonicalize(&metadata).unwrap();
+        let metadata = intent_core::canonicalize(&metadata).unwrap();
         let resolved =
-            std::fs::canonicalize(git2::Repository::open(&checkout).unwrap().path()).unwrap();
+            intent_core::canonicalize(git2::Repository::open(&checkout).unwrap().path()).unwrap();
         assert_eq!(
             resolved, metadata,
             "the gitfile must resolve to the separate git dir itself"

@@ -272,8 +272,8 @@ async fn module_git_sessions_are_confined_to_the_agents_pins() {
             .await
             .unwrap();
         assert_eq!(
-            opened.canonicalize().unwrap(),
-            repo.join(path).canonicalize().unwrap()
+            intent_core::canonicalize(&opened).unwrap(),
+            intent_core::canonicalize(repo.join(path)).unwrap()
         );
     }
     assert!(is_denied(
@@ -421,9 +421,8 @@ async fn a_final_stop_admits_the_module_pushes() {
         .await
         .unwrap();
     assert_eq!(
-        pushed.canonicalize().unwrap(),
-        PathBuf::from(git(&repo.join("a/b"), &["rev-parse", "--absolute-git-dir"]))
-            .canonicalize()
+        intent_core::canonicalize(&pushed).unwrap(),
+        intent_core::canonicalize(git(&repo.join("a/b"), &["rev-parse", "--absolute-git-dir"]))
             .unwrap()
     );
     assert!(is_denied(
@@ -554,8 +553,8 @@ async fn the_prepared_checkout_carries_the_pins_and_the_setup_script() {
         .await
         .unwrap();
     assert_eq!(
-        served.canonicalize().unwrap(),
-        f.repo.path().join("a").canonicalize().unwrap()
+        intent_core::canonicalize(&served).unwrap(),
+        intent_core::canonicalize(f.repo.path().join("a")).unwrap()
     );
 
     let session = f
@@ -681,7 +680,7 @@ async fn a_remote_agents_git_roots_are_its_carried_submodules_relative_to_the_ch
     let _modules = add_submodules(f.repo.path());
     let outside = tempfile::tempdir().unwrap();
     repo_with_commit(outside.path(), "outside.txt");
-    let repo = std::fs::canonicalize(f.repo.path()).unwrap();
+    let repo = intent_core::canonicalize(f.repo.path()).unwrap();
     let now = intent_core::now_iso();
     for path in [
         repo.join("a"),
@@ -689,7 +688,7 @@ async fn a_remote_agents_git_roots_are_its_carried_submodules_relative_to_the_ch
         repo.join("c"),
         repo.join("d"),
         repo.join("nested"),
-        std::fs::canonicalize(outside.path()).unwrap(),
+        intent_core::canonicalize(outside.path()).unwrap(),
     ] {
         f.services
             .store()

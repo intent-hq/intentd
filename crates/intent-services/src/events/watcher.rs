@@ -280,7 +280,7 @@ fn resolve_exclude_file(git_dir: &Path) -> PathBuf {
 /// (`.git/info` is under the root) and a missing `info/` directory.
 fn external_exclude_dir(root: &Path) -> Option<PathBuf> {
     let exclude = resolve_exclude_file(&resolve_git_dir(root)?);
-    let dir = std::fs::canonicalize(exclude.parent()?).ok()?;
+    let dir = intent_core::canonicalize(exclude.parent()?).ok()?;
     (!dir.starts_with(root)).then_some(dir)
 }
 
@@ -358,7 +358,7 @@ impl GitignoreMatcher {
     /// since `notify` and `resolve_exclude_file` may disagree on symlinks.
     fn note_raw_change(&mut self, abs: &Path, rel: Option<&str>) {
         if !self.exclude_paths.is_empty() && abs.file_name().is_some_and(|n| n == "exclude") {
-            let canon = std::fs::canonicalize(abs).ok();
+            let canon = intent_core::canonicalize(abs).ok();
             if self
                 .exclude_paths
                 .iter()
@@ -526,9 +526,9 @@ impl GitignoreMatcher {
             // `info/` directory the out-of-root watch reports under does.
             let via_parent = exclude_path
                 .parent()
-                .and_then(|dir| std::fs::canonicalize(dir).ok())
+                .and_then(|dir| intent_core::canonicalize(dir).ok())
                 .map(|dir| dir.join("exclude"));
-            for canon in std::fs::canonicalize(&exclude_path)
+            for canon in intent_core::canonicalize(&exclude_path)
                 .ok()
                 .into_iter()
                 .chain(via_parent)
@@ -1199,7 +1199,7 @@ mod tests {
     #[test]
     fn external_exclude_dir_only_for_out_of_root_info() {
         let guard = crate::test_support::test_tempdir("intentd-ext-excl-");
-        let tmp = std::fs::canonicalize(guard.path()).unwrap();
+        let tmp = intent_core::canonicalize(guard.path()).unwrap();
 
         // Primary checkout: `.git/info` is under the root.
         std::fs::create_dir_all(tmp.join("main/.git/info")).unwrap();

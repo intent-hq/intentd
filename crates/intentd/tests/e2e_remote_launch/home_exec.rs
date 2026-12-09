@@ -130,7 +130,7 @@ async fn host_exec_and_exec_stream_of_a_workspace_with_a_home_run_on_the_home() 
     let base = git(&mirror, &["rev-parse", "HEAD"]);
     let work = opened_home(&mut rpc_ws, &mut id, &ws_id, &node_dir, &home_id).await;
     assert_eq!(try_rev(&work, "HEAD").as_deref(), Some(base.as_str()));
-    let real_work = std::fs::canonicalize(&work).unwrap();
+    let real_work = intent_core::canonicalize(&work).unwrap();
 
     // host.exec runs in the home checkout: its pwd is the home's.
     id += 1;

@@ -310,7 +310,7 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 
 /// Canonical form when the path exists, else its lexical normal form.
 pub(crate) fn comparable(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| normalize_lexically(path))
+    intent_core::canonicalize(path).unwrap_or_else(|_| normalize_lexically(path))
 }
 
 /// `path` resolved with the kernel's own semantics: the longest existing
@@ -326,7 +326,7 @@ pub(crate) fn resolved(path: &Path) -> Option<PathBuf> {
     let mut existing = path.to_path_buf();
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
     loop {
-        match std::fs::canonicalize(&existing) {
+        match intent_core::canonicalize(&existing) {
             Ok(mut out) => {
                 for name in missing.into_iter().rev() {
                     out.push(name);
@@ -612,7 +612,7 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
         std::fs::create_dir_all(repo.join("docs")).expect("mkdir docs");
-        let canonical_repo = std::fs::canonicalize(&repo).expect("canonical");
+        let canonical_repo = intent_core::canonicalize(&repo).expect("canonical");
         for path in [repo.clone(), repo.join("docs"), repo.join("new-folder")] {
             match resolve_target(&path, &[]) {
                 Err(Error::PlainFolderPathRejected(r)) => {
@@ -801,7 +801,7 @@ mod tests {
         std::fs::create_dir_all(&locked).expect("locked");
         std::os::unix::fs::symlink(accessible.join("victim"), locked.join("link")).expect("link");
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        let unreadable = std::fs::canonicalize(locked.join("link")).is_err();
+        let unreadable = intent_core::canonicalize(locked.join("link")).is_err();
         let guard = PlainFolderGuard::from_paths([locked.join("link")]);
         let protected = guard.protects(&accessible.join("victim"));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))

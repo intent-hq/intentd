@@ -800,10 +800,8 @@ async fn a_home_agents_isolated_sub_agent_starts_from_the_homes_work() {
     .await;
     let made = wsapi_value(&reply);
     assert_eq!(
-        Path::new(made["path"].as_str().unwrap())
-            .canonicalize()
-            .unwrap(),
-        home_work.canonicalize().unwrap(),
+        intent_core::canonicalize(Path::new(made["path"].as_str().unwrap())).unwrap(),
+        intent_core::canonicalize(&home_work).unwrap(),
         "the parent works in the home checkout: {made}"
     );
     let child_id = agent_named(&mut rpc_ws, &ws_id, "Child", 300).await;
@@ -818,12 +816,10 @@ async fn a_home_agents_isolated_sub_agent_starts_from_the_homes_work() {
         seen["p"].to_string().contains("from home parent"),
         "the child starts with the home's uncommitted edit: {seen}"
     );
-    let child_path = Path::new(seen["path"].as_str().unwrap())
-        .canonicalize()
-        .unwrap();
+    let child_path = intent_core::canonicalize(Path::new(seen["path"].as_str().unwrap())).unwrap();
     assert_ne!(
         child_path,
-        home_work.canonicalize().unwrap(),
+        intent_core::canonicalize(&home_work).unwrap(),
         "the child works in its own checkout"
     );
     let child = ok(

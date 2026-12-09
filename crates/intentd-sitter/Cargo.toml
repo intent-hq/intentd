@@ -18,6 +18,7 @@ dist = false
 serde = { workspace = true }
 serde_json = { workspace = true }
 directories = { workspace = true }
+dunce = { workspace = true }
 time = { workspace = true, features = ["serde-well-known", "macros"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }

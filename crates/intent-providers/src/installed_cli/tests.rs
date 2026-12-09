@@ -140,8 +140,8 @@ fn relative_path_entries_become_absolute_without_changing_process_cwd() {
         .unwrap();
     assert!(runtime.path().is_absolute());
     assert_eq!(
-        std::fs::canonicalize(runtime.path()).unwrap(),
-        std::fs::canonicalize(dir.path().join("codex")).unwrap()
+        intent_core::canonicalize(runtime.path()).unwrap(),
+        intent_core::canonicalize(dir.path().join("codex")).unwrap()
     );
 }
 

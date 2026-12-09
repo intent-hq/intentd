@@ -100,7 +100,7 @@ fn canonicalize_lossy(path: &Path) -> PathBuf {
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect();
-    if let Ok(canonical) = std::fs::canonicalize(&cleaned) {
+    if let Ok(canonical) = intent_core::canonicalize(&cleaned) {
         return canonical;
     }
     let mut tail = Vec::new();
@@ -109,7 +109,7 @@ fn canonicalize_lossy(path: &Path) -> PathBuf {
         if let Some(name) = cur.file_name() {
             tail.push(name.to_os_string());
         }
-        if let Ok(mut base) = std::fs::canonicalize(parent) {
+        if let Ok(mut base) = intent_core::canonicalize(parent) {
             for part in tail.into_iter().rev() {
                 base.push(part);
             }

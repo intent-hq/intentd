@@ -883,7 +883,7 @@ async fn a_homes_file_and_git_events_reach_the_backend_until_it_closes() {
     let shown = serde_json::to_string(&read.seen).unwrap();
     for hidden in [
         dir.path().to_string_lossy().into_owned(),
-        std::fs::canonicalize(dir.path())
+        intent_core::canonicalize(dir.path())
             .unwrap()
             .to_string_lossy()
             .into_owned(),

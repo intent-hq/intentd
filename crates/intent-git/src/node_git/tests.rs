@@ -981,7 +981,10 @@ fn forge_modules_follow_the_pins_and_github_origins() {
         }]
     );
     let (worktree, url) = forge::module(&work, &pins, &key("gh")).unwrap();
-    assert_eq!(worktree, work.canonicalize().unwrap().join("gh"));
+    assert_eq!(
+        worktree,
+        intent_core::canonicalize(&work).unwrap().join("gh")
+    );
     assert_eq!(url, "https://github.com/acme/gh.git");
     // Not on GitHub, not pinned, or no such key: denied.
     for denied in [key("local"), key("unpinned"), "nope".to_owned()] {

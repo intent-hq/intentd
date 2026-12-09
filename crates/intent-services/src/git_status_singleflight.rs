@@ -198,7 +198,7 @@ impl Drop for FlightGuard {
 /// path as given (so two spellings of the same worktree still coalesce, and an
 /// unresolvable path degrades to no coalescing rather than a wrong share).
 pub(crate) fn status_key(worktree: &std::path::Path) -> StatusKey {
-    std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf())
+    intent_core::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf())
 }
 
 #[cfg(test)]

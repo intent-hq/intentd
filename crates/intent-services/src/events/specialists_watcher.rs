@@ -509,7 +509,7 @@ async fn refresh_claude_watches(
 ) {
     let workspace = workspace_path.to_path_buf();
     let Ok(directories) = tokio::task::spawn_blocking(move || {
-        let workspace = workspace.canonicalize().unwrap_or(workspace);
+        let workspace = intent_core::canonicalize(&workspace).unwrap_or(workspace);
         let root = workspace.join(".claude/agents");
         let covered: Vec<_> = PROJECT_TIERS
             .iter()

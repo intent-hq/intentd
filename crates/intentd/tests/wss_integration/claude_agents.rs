@@ -734,7 +734,7 @@ async fn claude_agents_custom_config_root_discovers_and_watches_agents_and_skill
     // Keep readiness plus the actual edit/event within the original 20s bound.
     let deadline =
         tokio::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(20));
-    let watched_root = target.join("agents").canonicalize().unwrap();
+    let watched_root = intent_core::canonicalize(target.join("agents")).unwrap();
     let watched_root = watched_root.to_str().unwrap();
     tokio::time::timeout_at(deadline, async {
         let mut poll = tokio::time::interval(Duration::from_millis(25));

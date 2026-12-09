@@ -793,7 +793,7 @@ enum FixtureIdentity {
 #[cfg(target_os = "linux")]
 fn fixture_sleep_exe() -> &'static Path {
     static EXE: std::sync::LazyLock<PathBuf> =
-        std::sync::LazyLock::new(|| std::fs::canonicalize("/bin/sleep").unwrap());
+        std::sync::LazyLock::new(|| intent_core::canonicalize("/bin/sleep").unwrap());
     &EXE
 }
 

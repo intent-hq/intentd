@@ -190,28 +190,11 @@ pub fn test_tempdir_in(base: &str, prefix: &str) -> tempfile::TempDir {
 }
 
 /// `root` with symlinks resolved, so tests see the same paths the daemon
-/// canonicalizes (macOS temp roots sit under the `/var` and `/tmp` symlinks).
-/// On Windows, strips the extended-length `\\?\` drive-letter prefix that
-/// `std::fs::canonicalize` adds, because child tools such as Node.js
-/// `fs.realpathSync` fail with `EISDIR: lstat 'C:'` on verbatim drive paths.
+/// canonicalizes (macOS temp roots sit under the `/var` and `/tmp` symlinks),
+/// without introducing a Windows `\\?\` verbatim prefix that breaks Node.js
+/// `fs.realpathSync`.
 fn canonical_root(root: &std::path::Path) -> std::path::PathBuf {
-    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    strip_windows_verbatim_drive(canonical)
-}
-
-pub fn strip_windows_verbatim_drive(path: std::path::PathBuf) -> std::path::PathBuf {
-    let Some(s) = path.to_str() else {
-        return path;
-    };
-    let Some(rest) = s.strip_prefix(r"\\?\") else {
-        return path;
-    };
-    let bytes = rest.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
-        std::path::PathBuf::from(rest)
-    } else {
-        path
-    }
+    intent_core::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
 fn keep_tmp_requested() -> bool {
@@ -858,9 +841,9 @@ fn host_gh_would_run(cmd: &std::process::Command) -> bool {
         .map(|dir| dir.join("gh"))
         .find(|gh| gh.is_file());
     let temp_roots = [std::env::temp_dir(), PathBuf::from("/tmp")]
-        .map(|root| std::fs::canonicalize(&root).unwrap_or(root));
+        .map(|root| intent_core::canonicalize(&root).unwrap_or(root));
     first.is_none_or(|gh| {
-        let gh = std::fs::canonicalize(&gh).unwrap_or(gh);
+        let gh = intent_core::canonicalize(&gh).unwrap_or(gh);
         !temp_roots.iter().any(|root| gh.starts_with(root))
     })
 }

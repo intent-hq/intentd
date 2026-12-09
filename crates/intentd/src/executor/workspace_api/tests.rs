@@ -155,8 +155,8 @@ async fn host_exec_runs_in_the_agents_worktree() {
         .await,
     );
     assert_eq!(ran["exitCode"], json!(0), "{ran}");
-    let printed = std::fs::canonicalize(ran["stdout"].as_str().unwrap().trim()).unwrap();
-    assert_eq!(printed, std::fs::canonicalize(dir.path()).unwrap());
+    let printed = intent_core::canonicalize(ran["stdout"].as_str().unwrap().trim()).unwrap();
+    assert_eq!(printed, intent_core::canonicalize(dir.path()).unwrap());
     let outside = call(
         &server,
         r#"return await ws.host.exec({ command: "pwd", cwd: "/" });"#,

@@ -518,7 +518,7 @@ fn callback_adapter_fixture() -> std::path::PathBuf {
         .unwrap_or_else(|| {
             panic!("INTENT_ACP_CALLBACK_ADAPTER_FIXTURE (the frozen da577fff adapter fixture) is unset: {HINT}")
         });
-    std::fs::canonicalize(&value).unwrap_or_else(|error| {
+    intent_core::canonicalize(&value).unwrap_or_else(|error| {
         panic!(
             "INTENT_ACP_CALLBACK_ADAPTER_FIXTURE={} is not a usable fixture ({error}): {HINT}",
             std::path::Path::new(&value).display()
@@ -536,7 +536,7 @@ struct NodePeer {
 impl NodePeer {
     fn start() -> Self {
         let adapter = callback_adapter_fixture();
-        let dependencies = std::fs::canonicalize(adapter.join("node_modules")).unwrap();
+        let dependencies = intent_core::canonicalize(adapter.join("node_modules")).unwrap();
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/claude_callback_peer.mjs");
         let scratch = tempfile::Builder::new()

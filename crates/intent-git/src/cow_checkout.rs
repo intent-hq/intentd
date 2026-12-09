@@ -147,7 +147,7 @@ pub(crate) fn provision_cow_checkout_timed(
     // `checkout_path` resolving THROUGH the link into the original repo —
     // so the registration strip and hard reset below would operate on the
     // user's source checkout.
-    let repo_path = repo_path.canonicalize().map_err(|e| {
+    let repo_path = intent_core::canonicalize(repo_path).map_err(|e| {
         Error::InvalidInput(format!(
             "cannot canonicalize repository path {}: {e}",
             repo_path.display()
@@ -682,7 +682,7 @@ fn resolve_source_origin(source_repo: &Path, url: &str) -> Option<String> {
         return Some(url.to_string());
     };
     let local = Path::new(local);
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canonical = |p: &Path| intent_core::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let resolved = canonical(&source_repo.join(local));
     if resolved == canonical(source_repo) {
         return None;
@@ -1126,8 +1126,8 @@ mod tests {
         let url = std::path::Path::new(origin.url().unwrap());
         assert!(url.is_absolute(), "relative origin must be absolutized");
         assert_eq!(
-            std::fs::canonicalize(url).unwrap(),
-            std::fs::canonicalize(&upstream).unwrap(),
+            intent_core::canonicalize(url).unwrap(),
+            intent_core::canonicalize(&upstream).unwrap(),
             "absolutized origin still names the same upstream"
         );
         assert_self_contained(&checkout, &source);
@@ -1314,8 +1314,8 @@ mod tests {
             "relative pushurl must be absolutized"
         );
         assert_eq!(
-            std::fs::canonicalize(pushurl).unwrap(),
-            std::fs::canonicalize(&upstream).unwrap(),
+            intent_core::canonicalize(pushurl).unwrap(),
+            intent_core::canonicalize(&upstream).unwrap(),
             "absolutized pushurl still names the same upstream"
         );
         assert_self_contained(&checkout, &source);
@@ -1723,7 +1723,7 @@ mod tests {
             eprintln!("INTENT_GIT_BENCH_REPO not set; skipping benchmark");
             return;
         };
-        let repo_path = PathBuf::from(&repo).canonicalize().unwrap();
+        let repo_path = intent_core::canonicalize(&repo).unwrap();
         let dest_parent = std::env::var("INTENT_GIT_BENCH_DEST")
             .map_or_else(|_| repo_path.parent().unwrap().to_path_buf(), PathBuf::from);
         std::fs::create_dir_all(&dest_parent).unwrap();

@@ -4107,7 +4107,8 @@ mod home_stops {
         let mut machine = backend.machine().await;
         let node = backend.expose(&mut machine).await;
         // Canonical root: the resolved module path follows macOS's /var symlink.
-        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let dir =
+            tempfile::tempdir_in(intent_core::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
         let git = |cwd: &std::path::Path, args: &[&str]| {
             let out = std::process::Command::new("git")
                 .current_dir(cwd)

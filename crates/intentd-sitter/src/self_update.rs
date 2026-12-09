@@ -354,7 +354,7 @@ pub fn running_exe() -> io::Result<PathBuf> {
         Some(stripped) => PathBuf::from(stripped),
         None => exe,
     };
-    exe.canonicalize()
+    dunce::canonicalize(exe)
 }
 
 /// One self-update check for the running sitter, logged to stderr: the

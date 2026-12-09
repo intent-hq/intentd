@@ -129,6 +129,7 @@ thiserror = "2"
 anyhow = "1"
 toml = "1.1"
 directories = "6"
+dunce = "1.0.5"
 nix = { version = "0.32", features = ["signal", "process", "poll"] }
 libc = "0.2"
 portable-pty = "0.9"

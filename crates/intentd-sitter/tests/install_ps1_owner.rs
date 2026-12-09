@@ -424,7 +424,7 @@ fn a_relative_data_dir_is_anchored_to_the_installers_working_directory() {
     let dir = tempfile::tempdir().unwrap();
     let owned = dir.path().join("owned");
     fs::create_dir_all(&owned).unwrap();
-    let owned = owned.canonicalize().unwrap();
+    let owned = dunce::canonicalize(&owned).unwrap();
     let elsewhere = dir.path().join("elsewhere");
     fs::create_dir_all(&elsewhere).unwrap();
     let daemon = LiveProcess::spawn();

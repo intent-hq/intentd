@@ -50,7 +50,8 @@ impl Fixture {
         #[cfg(target_os = "linux")]
         {
             let node =
-                fs::canonicalize(intent_providers::find_node().expect("Node required")).unwrap();
+                intent_core::canonicalize(intent_providers::find_node().expect("Node required"))
+                    .unwrap();
             // Keep toolchain selection beside the fixture npx. Only synthetic
             // launchers disable host tracing; production probe bounds stay intact.
             symlink(&node, bin.join("node-real")).unwrap();
@@ -377,10 +378,13 @@ fn fixture_launch_is_selected() {
     // macOS temporary roots can be aliases such as /var -> /private/var.
     // Compare file identity after resolution, while still requiring the exact
     // fixture executable before doctor can run any provider check.
-    let root = fs::canonicalize(config.parent().unwrap()).unwrap();
+    let root = intent_core::canonicalize(config.parent().unwrap()).unwrap();
     match (expected.as_str(), launch.selection()) {
         ("managed" | "override" | "discovered", ProviderLaunch::Managed { npx, .. }) => {
-            assert_eq!(fs::canonicalize(npx).unwrap(), root.join("bin/npx"));
+            assert_eq!(
+                intent_core::canonicalize(npx).unwrap(),
+                root.join("bin/npx")
+            );
         }
         _ => panic!("host provider resolution escaped the doctor fixture"),
     }

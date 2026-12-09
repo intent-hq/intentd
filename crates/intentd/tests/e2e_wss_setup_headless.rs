@@ -424,21 +424,15 @@ async fn setup_finishes_without_terminal_client_input() {
 }
 
 #[test]
-fn strip_windows_verbatim_drive_preserves_drive_paths_for_node() {
-    use std::path::PathBuf;
-
-    assert_eq!(
-        common::strip_windows_verbatim_drive(PathBuf::from(
-            r"\\?\C:\Users\runneradmin\AppData\Local\Temp\setup headless"
-        )),
-        PathBuf::from(r"C:\Users\runneradmin\AppData\Local\Temp\setup headless")
+fn test_tempdir_uses_plain_non_verbatim_canonical_path() {
+    let dir = common::test_tempdir("itd-setup-plain-");
+    let path = dir.path().to_string_lossy();
+    assert!(
+        !path.starts_with(r"\\?\"),
+        "test_tempdir must not return a Windows verbatim path: {path}"
     );
     assert_eq!(
-        common::strip_windows_verbatim_drive(PathBuf::from(r"\\?\UNC\server\share\dir")),
-        PathBuf::from(r"\\?\UNC\server\share\dir")
-    );
-    assert_eq!(
-        common::strip_windows_verbatim_drive(PathBuf::from("/private/var/folders/tmp")),
-        PathBuf::from("/private/var/folders/tmp")
+        dir.path(),
+        intent_core::canonicalize(dir.path()).expect("canonicalize tempdir")
     );
 }

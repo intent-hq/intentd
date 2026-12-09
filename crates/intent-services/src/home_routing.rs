@@ -144,7 +144,7 @@ pub(crate) fn checkout_relative(worktree: &Path, path: &str) -> Option<String> {
         return Some(path.to_owned());
     }
     let mut roots = vec![worktree.to_path_buf()];
-    if let Ok(canonical) = std::fs::canonicalize(worktree) {
+    if let Ok(canonical) = intent_core::canonicalize(worktree) {
         roots.push(canonical);
     }
     let mut candidates = vec![given.to_path_buf()];
@@ -172,7 +172,7 @@ fn resolve_existing(path: &Path) -> Option<PathBuf> {
     let mut existing = path;
     let mut rest = Vec::new();
     loop {
-        if let Ok(canonical) = std::fs::canonicalize(existing) {
+        if let Ok(canonical) = intent_core::canonicalize(existing) {
             let mut resolved = canonical;
             for part in rest.iter().rev() {
                 resolved.push(part);

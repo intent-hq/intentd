@@ -3787,7 +3787,7 @@ async fn node_runner_runs_setup_before_the_agent_starts() {
     let worktree = h.storage.existing_agent_dir(&AgentId::from("a1")).unwrap();
     let env = std::fs::read_to_string(worktree.join("setup-env.txt")).unwrap();
     let fields: Vec<&str> = env.trim_end().split('|').collect();
-    let here = worktree.canonicalize().unwrap();
+    let here = intent_core::canonicalize(&worktree).unwrap();
     assert_eq!(std::path::Path::new(fields[0]), here, "{env}");
     assert_eq!(std::path::Path::new(fields[1]), worktree, "{env}");
     assert!(fields[2].ends_with("/repos/repo/main"), "{env}");

@@ -7853,12 +7853,13 @@ mod tests {
             AgentManager, BusEventSink, TurnOptions,
         };
 
-        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../intentd/tests/fixtures/mock-acp-agent.mjs")
-            .canonicalize()
-            .expect("mock-acp-agent.mjs fixture exists")
-            .display()
-            .to_string();
+        let script = intent_core::canonicalize(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../intentd/tests/fixtures/mock-acp-agent.mjs"),
+        )
+        .expect("mock-acp-agent.mjs fixture exists")
+        .display()
+        .to_string();
         let prompt_log =
             std::env::temp_dir().join(format!("itd-hook-bound-{}.jsonl", uuid::Uuid::new_v4()));
         let prompt_log_s = prompt_log.to_string_lossy().into_owned();
@@ -8054,7 +8055,7 @@ mod tests {
         assert_eq!(out["dispatched"], json!(true));
         let expected = root.path().to_string_lossy().into_owned();
         // macOS `/tmp` resolves through a `/private` symlink; accept either.
-        let canonical = std::fs::canonicalize(root.path())
+        let canonical = intent_core::canonicalize(root.path())
             .map_or_else(|_| expected.clone(), |p| p.to_string_lossy().into_owned());
         let session = svc
             .store()

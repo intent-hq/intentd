@@ -418,7 +418,7 @@ pub async fn store(state: &LargeState) -> Seeded {
             .upsert_workspace_git_root(&intent_core::WorkspaceGitRoot {
                 id: intent_core::WorkspaceGitRootId::from_string(format!("large-state-root-{i}")),
                 workspace_id: big_ws.clone(),
-                path: std::fs::canonicalize(&dir)
+                path: intent_core::canonicalize(&dir)
                     .expect("root path")
                     .display()
                     .to_string(),

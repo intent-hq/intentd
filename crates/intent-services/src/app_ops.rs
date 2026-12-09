@@ -943,16 +943,16 @@ impl Services {
         }
         let root = PathBuf::from(root);
         tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-            let canon_root = std::fs::canonicalize(&root)
+            let canon_root = intent_core::canonicalize(&root)
                 .map_err(|_| path_not_found("the workspace folder is missing"))?;
             let joined = if rel.is_empty() || rel == "." {
                 canon_root.clone()
             } else {
                 canon_root.join(&rel)
             };
-            let canon = std::fs::canonicalize(&joined)
+            let canon = intent_core::canonicalize(&joined)
                 .map_err(|_| path_not_found("the bundle directory does not exist"))?;
-            if !canon.starts_with(&canon_root) {
+            if !intent_core::canonical_path_starts_with(&canon, &canon_root) {
                 return Err(path_not_found("the path is outside the workspace root"));
             }
             if !canon.is_dir() {

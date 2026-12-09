@@ -718,9 +718,9 @@ async fn npx_launch_runs_outside_the_workspace_while_session_cwd_is_the_workspac
         .expect("fake npx recorded its cwd");
     let npx_cwds: Vec<PathBuf> = cwds.lines().map(PathBuf::from).collect();
     assert!(!npx_cwds.is_empty(), "fake npx recorded at least one cwd");
-    let canonical_workspace = std::fs::canonicalize(&workspace).expect("workspace exists");
+    let canonical_workspace = intent_core::canonicalize(&workspace).expect("workspace exists");
     for npx_cwd in &npx_cwds {
-        let canonical = std::fs::canonicalize(npx_cwd).unwrap_or_else(|_| npx_cwd.clone());
+        let canonical = intent_core::canonicalize(npx_cwd).unwrap_or_else(|_| npx_cwd.clone());
         assert!(
             !canonical.starts_with(&canonical_workspace),
             "npx ran inside the workspace ({}): launches {npx_cwds:?}",
@@ -741,13 +741,13 @@ async fn npx_launch_runs_outside_the_workspace_while_session_cwd_is_the_workspac
     assert_eq!(method, "session/new");
     let session_cwd = PathBuf::from(cwd.as_str().expect("session/new carries cwd"));
     assert_eq!(
-        std::fs::canonicalize(&session_cwd).unwrap_or(session_cwd.clone()),
+        intent_core::canonicalize(&session_cwd).unwrap_or(session_cwd.clone()),
         canonical_workspace,
         "session/new cwd must be the workspace (spaces included): {cwd}"
     );
     let process_cwd = PathBuf::from(process_cwd.as_str().expect("processCwd"));
     assert_ne!(
-        std::fs::canonicalize(&process_cwd).unwrap_or(process_cwd.clone()),
+        intent_core::canonicalize(&process_cwd).unwrap_or(process_cwd.clone()),
         canonical_workspace,
         "the adapter process must not run inside the workspace"
     );

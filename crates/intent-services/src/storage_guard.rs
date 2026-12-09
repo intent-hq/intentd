@@ -179,7 +179,7 @@ fn default_temp_roots() -> Vec<PathBuf> {
         if !p.exists() {
             return;
         }
-        let canon = p.canonicalize().unwrap_or(p);
+        let canon = intent_core::canonicalize(&p).unwrap_or(p);
         if seen.insert(canon.clone()) {
             roots.push(canon);
         }
@@ -345,7 +345,7 @@ fn parse_rfc3339_epoch_secs(iso: &str) -> Option<f64> {
 }
 
 fn sample_volume_for_root(root: &Path) -> Option<StorageVolumeSnapshot> {
-    let target = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let target = intent_core::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
     let best = disks
         .iter()
@@ -855,8 +855,7 @@ fn run_blocking_scan(
     };
 
     let current_agent_tmp_root = intent_core::agent_tmp::agent_tmp_root(&inputs.data_dir);
-    let current_agent_tmp_canon = current_agent_tmp_root
-        .canonicalize()
+    let current_agent_tmp_canon = intent_core::canonicalize(&current_agent_tmp_root)
         .unwrap_or_else(|_| current_agent_tmp_root.clone());
 
     // 1. OS Temp directories (std::env::temp_dir() + /tmp) — Tier 1
@@ -870,7 +869,7 @@ fn run_blocking_scan(
                 continue;
             }
             let p = entry.path();
-            let p_canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+            let p_canon = intent_core::canonicalize(&p).unwrap_or_else(|_| p.clone());
             if name.starts_with(intent_core::agent_tmp::AGENT_TMP_ROOT_PREFIX)
                 && p_canon == current_agent_tmp_canon
             {
@@ -878,7 +877,8 @@ fn run_blocking_scan(
                 if let Ok(subs) = std::fs::read_dir(&p) {
                     for sub in subs.flatten() {
                         let sp = sub.path();
-                        let sp_canon = sp.canonicalize().unwrap_or_else(|_| sp.clone());
+                        let sp_canon =
+                            intent_core::canonicalize(&sp).unwrap_or_else(|_| sp.clone());
                         if inputs.active_agent_tmp_dirs.contains(&sp_canon) {
                             continue;
                         }
@@ -1519,29 +1519,33 @@ fn linear_regression_consumption_rate(points: &[(f64, f64)]) -> f64 {
     -(num / den)
 }
 
+// Internal-only containment gate: all operands stay verbatim on Windows so
+// `starts_with` / `strip_prefix` match even when a nested path exceeds
+// MAX_PATH, and no canonical path escapes this function.
+#[expect(clippy::disallowed_methods)]
 fn is_path_within_managed_roots(
     target: &Path,
     workspaces_root: Option<&Path>,
     data_dir: &Path,
     temp_roots: &[PathBuf],
 ) -> bool {
-    let Ok(canon) = target.canonicalize() else {
+    let Ok(canon) = std::fs::canonicalize(target) else {
         return false;
     };
     if let Some(ws_root) = workspaces_root {
-        if let Ok(ws_canon) = ws_root.canonicalize() {
+        if let Ok(ws_canon) = std::fs::canonicalize(ws_root) {
             if canon.starts_with(&ws_canon) && canon != ws_canon {
                 return true;
             }
         }
     }
-    if let Ok(data_canon) = data_dir.canonicalize() {
+    if let Ok(data_canon) = std::fs::canonicalize(data_dir) {
         if canon.starts_with(&data_canon) && canon != data_canon {
             return true;
         }
     }
     for tr in temp_roots {
-        if let Ok(tr_canon) = tr.canonicalize() {
+        if let Ok(tr_canon) = std::fs::canonicalize(tr) {
             if let Ok(rel) = canon.strip_prefix(&tr_canon) {
                 if let Some(first) = rel.components().next() {
                     let top = first.as_os_str().to_string_lossy();
@@ -1676,7 +1680,7 @@ impl Services {
                                 &tmp_root,
                                 agent.id.as_str(),
                             );
-                            active_tmp.insert(tmp.canonicalize().unwrap_or(tmp));
+                            active_tmp.insert(intent_core::canonicalize(&tmp).unwrap_or(tmp));
                         }
                     }
                 }
@@ -2058,7 +2062,7 @@ impl Services {
                 });
                 continue;
             }
-            if let Ok(canon) = target.canonicalize() {
+            if let Ok(canon) = intent_core::canonicalize(&target) {
                 if active_tmp.contains(&canon) {
                     failed.push(StorageCleanupFailure {
                         id,

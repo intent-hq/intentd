@@ -9,9 +9,7 @@ pub(crate) fn selection(
     resolver: &CanonicalRemoteResolver,
     environment: &GitConfigEnvironment,
 ) -> Result<intent_core::ReviewSelectionResolution> {
-    let path = path
-        .canonicalize()
-        .map_err(|_| invalid("root is unavailable"))?;
+    let path = intent_core::canonicalize(path).map_err(|_| invalid("root is unavailable"))?;
     let git = GitRead {
         path: &path,
         environment,
@@ -19,11 +17,7 @@ pub(crate) fn selection(
     let root_args = ["rev-parse", "--show-toplevel"];
     let dir_args = ["rev-parse", "--path-format=absolute", "--git-dir"];
     let root = git.required(&root_args)?;
-    if Path::new(&root)
-        .canonicalize()
-        .map_err(|_| invalid("root is unavailable"))?
-        != path
-    {
+    if intent_core::canonicalize(&root).map_err(|_| invalid("root is unavailable"))? != path {
         return Err(invalid("known path is not a repository root"));
     }
     let git_dir = git.required(&dir_args)?;

@@ -142,8 +142,9 @@ mod unix {
             let root = crate::test_support::test_tempdir("codex-catalog-fixture");
             let bin = root.path().join("bin");
             std::fs::create_dir(&bin).unwrap();
-            let node = std::fs::canonicalize(intent_providers::find_node().expect("Node required"))
-                .unwrap();
+            let node =
+                intent_core::canonicalize(intent_providers::find_node().expect("Node required"))
+                    .unwrap();
             symlink(node, bin.join("node")).unwrap();
             let adapter = root
                 .path()

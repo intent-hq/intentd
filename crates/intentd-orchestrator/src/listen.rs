@@ -278,7 +278,7 @@ struct UsageSample {
 /// The `(available, total)` bytes of the mounted volume holding `root`
 /// (the longest mount point it is under), as `intentd`'s status reports.
 fn disk_sample(root: &Path) -> Option<(u64, u64)> {
-    let target = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let target = intent_core::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
     disks
         .iter()

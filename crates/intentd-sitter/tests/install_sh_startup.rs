@@ -328,7 +328,7 @@ fn write_pid_file(data_dir: &Path, contents: &str) {
 /// differ and only the physical one can be compared against.
 fn created_dir(path: &Path) -> PathBuf {
     fs::create_dir_all(path).unwrap();
-    path.canonicalize().unwrap()
+    dunce::canonicalize(path).unwrap()
 }
 
 /// A live process to stand in for the running daemon, killed on drop so a

@@ -85,7 +85,7 @@ static CHECKOUT_IDENTITIES: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 
 fn checkout_key(checkout: &Path) -> std::path::PathBuf {
-    std::fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_path_buf())
+    intent_core::canonicalize(checkout).unwrap_or_else(|_| checkout.to_path_buf())
 }
 
 /// Commit in `checkout` as `identity` from now on (`None` returns it to
