@@ -75,8 +75,9 @@ const ENSURE_KEYED_ADD_MEMBER_SQL: &str = "INSERT INTO job \
      END";
 
 /// Removes `$4` from the JSON string-array payload of currently running
-/// scheduled keyed job ($2 kind, $3 key) of tenant $1, preserving any members
-/// added during the run in insertion order.
+/// scheduled keyed job ($2 kind, $3 key) of tenant $1 when no wake/ensure
+/// arrived during the run (`wake_due_at IS NULL`), preserving remaining
+/// members in insertion order.
 const REMOVE_KEYED_MEMBERS_SQL: &str = "UPDATE job SET payload = COALESCE( \
      (SELECT jsonb_agg(e ORDER BY ord) \
       FROM jsonb_array_elements(job.payload::jsonb) WITH ORDINALITY AS t(e, ord) \
@@ -86,9 +87,12 @@ const REMOVE_KEYED_MEMBERS_SQL: &str = "UPDATE job SET payload = COALESCE( \
    WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 \
    AND state = 'scheduled' \
    AND last_started_at IS NOT NULL AND last_finished_at IS NULL \
-   AND job.payload IS NOT NULL \
-   AND pg_input_is_valid(job.payload, 'jsonb') \
-   AND jsonb_typeof(job.payload::jsonb) = 'array'";
+   AND wake_due_at IS NULL \
+   AND CASE \
+     WHEN job.payload IS NOT NULL AND pg_input_is_valid(job.payload, 'jsonb') \
+     THEN jsonb_typeof(job.payload::jsonb) = 'array' \
+     ELSE false \
+   END";
 
 /// Ensures one-shot `completion.child` row ($2 kind, $3 key) of tenant $1 due
 /// $4 ms from now with live event $5, preserving an existing scheduled

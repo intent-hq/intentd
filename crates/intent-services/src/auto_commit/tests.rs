@@ -1869,13 +1869,12 @@ async fn lease_loss_mid_batch_stops_before_next_agent_and_takeover_commits_once(
         .clone()
         .expect("runner A exposes LeaseLoss");
     // Lose runner A's lease via LeaseLoss so runner A drops the run before
-    // starting agent-2 and the lease is taken over.
+    // starting agent-2 and the lease is taken over. Wait briefly before
+    // aborting runner A so we prove LeaseLoss itself stopped agent-2.
     let taken = lease_loss.lose().await.unwrap();
     commit_hold.release();
-    runner_a.abort();
-    let _ = runner_a.await;
     // Wait for agent-1's already-started git_agent_commit to finish updating
-    // its tracked_changes row to "committed" before takeover starts.
+    // its tracked_changes row to "committed" before checking and aborting runner A.
     tokio::time::timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         async {
@@ -1893,6 +1892,9 @@ async fn lease_loss_mid_batch_stops_before_next_agent_and_takeover_commits_once(
     )
     .await
     .expect("agent-1 attribution row reaches committed");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    runner_a.abort();
+    let _ = runner_a.await;
     svc.store().release_lease(taken).await.unwrap();
 
     // Agent-1 committed, agent-2 has NOT committed yet.
@@ -1964,5 +1966,111 @@ async fn lease_loss_mid_batch_stops_before_next_agent_and_takeover_commits_once(
     );
 
     runner_b.abort();
+    svc.shutdown_store_writers().await;
+}
+
+#[intent_test_macros::daemon_test]
+async fn same_agent_re_enqueued_during_run_commits_turn_2() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::periodic_shutdown_tests::{entered, hold};
+
+    let repo = init_git_repo();
+    let (_tmp, svc, ws) = setup_dirty_workspace(&repo).await;
+    std::fs::remove_file(repo.dir.join("change.txt")).unwrap();
+    let svc = svc.with_auto_commit_cooldown_ms(60_000);
+    assert!(svc.arm_auto_commit_cooldown(&ws));
+
+    svc.store()
+        .insert_agent_session(&session("agent-re", &ws, None, false, "ReEnq", true))
+        .await
+        .unwrap();
+    std::fs::write(repo.dir.join("turn1.txt"), "turn 1\n").unwrap();
+    svc.store()
+        .upsert_tracked_change(&NewTrackedChange {
+            workspace_id: ws.clone(),
+            path: "turn1.txt".to_string(),
+            stage: "unstaged".to_string(),
+            status: "added".to_string(),
+            agent_id: Some("agent-re".to_string()),
+            session_id: None,
+            turn: None,
+            commit_hash: None,
+            old_blob_sha: None,
+            new_blob_sha: None,
+            additions: 1,
+            deletions: 0,
+        })
+        .await
+        .unwrap();
+
+    let commit_hold = hold(&svc, "git");
+    let limits = crate::jobs::JobLimits {
+        poll_min: Duration::from_millis(10),
+        poll_max: Duration::from_millis(30),
+        ..crate::jobs::JobLimits::default()
+    };
+    let runner = svc
+        .spawn_job_runner(vec![Arc::new(AutoCommitJob)], limits)
+        .expect("runner");
+
+    // Turn 1 enters git commit and parks.
+    svc.publish_agent_idle_for_test(&ws, &AgentId::from("agent-re"))
+        .await;
+    entered(&commit_hold).await;
+
+    // While turn 1's commit is in flight (before remove_keyed_job_members),
+    // the same agent writes turn 2's file and goes idle again.
+    std::fs::write(repo.dir.join("turn2.txt"), "turn 2\n").unwrap();
+    svc.store()
+        .upsert_tracked_change(&NewTrackedChange {
+            workspace_id: ws.clone(),
+            path: "turn2.txt".to_string(),
+            stage: "unstaged".to_string(),
+            status: "added".to_string(),
+            agent_id: Some("agent-re".to_string()),
+            session_id: None,
+            turn: None,
+            commit_hash: None,
+            old_blob_sha: None,
+            new_blob_sha: None,
+            additions: 1,
+            deletions: 0,
+        })
+        .await
+        .unwrap();
+    svc.publish_agent_idle_for_test(&ws, &AgentId::from("agent-re"))
+        .await;
+    commit_hold.release();
+
+    // Both turn 1 and turn 2 must commit, and the job row must drain cleanly.
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            loop {
+                let commits = intent_git::history::history(&repo.dir, 10).unwrap();
+                let re_commits = commits
+                    .iter()
+                    .filter(|c| c.message.contains("ReEnq"))
+                    .count();
+                if re_commits == 2
+                    && svc
+                        .store()
+                        .job_status(AUTO_COMMIT_JOB, ws.as_str())
+                        .await
+                        .unwrap()
+                        .is_none()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("turn 2 auto-commit must not be dropped when re-enqueued during turn 1");
+
+    runner.abort();
     svc.shutdown_store_writers().await;
 }

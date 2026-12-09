@@ -256,10 +256,13 @@ impl Store {
 
     /// Removes `members` from the JSON string-array payload of a currently
     /// running (`last_started_at IS NOT NULL AND last_finished_at IS NULL`)
-    /// scheduled keyed job row (`kind`, `key`), preserving any members added
-    /// during the run in insertion order. Returns `true` when the row was
-    /// updated. An owner write (guarded by active lease write guards on
-    /// Postgres).
+    /// scheduled keyed job row (`kind`, `key`) only when no newer wake/ensure
+    /// arrived during the run (`wake_due_at IS NULL`), preserving remaining
+    /// members in insertion order. Skipping removal when `wake_due_at IS NOT
+    /// NULL` ensures a member re-added during its own run is never dropped
+    /// (the next run re-checks every remaining member idempotently). Returns
+    /// `true` when the row was updated. An owner write (guarded by active
+    /// lease write guards on Postgres).
     ///
     /// # Errors
     ///
@@ -680,16 +683,15 @@ impl crate::SqliteStore {
         crate::with_write_txn_retry(|| async {
             let updated = sqlx::query(
                 "UPDATE job SET payload = COALESCE( \
-                   (SELECT json_group_array(v) FROM ( \
-                      SELECT value AS v FROM json_each(job.payload) \
-                      WHERE type != 'text' OR value NOT IN (SELECT value FROM json_each(?3)) \
-                      ORDER BY CAST(key AS INTEGER) \
-                   )), \
+                   (SELECT json_group_array(value ORDER BY CAST(key AS INTEGER)) \
+                    FROM json_each(job.payload) \
+                    WHERE type != 'text' OR value NOT IN (SELECT value FROM json_each(?3))), \
                    '[]' \
                  ) \
                  WHERE kind = ?1 AND job_key = ?2 \
                  AND state = 'scheduled' \
                  AND last_started_at IS NOT NULL AND last_finished_at IS NULL \
+                 AND wake_due_at IS NULL \
                  AND job.payload IS NOT NULL AND json_valid(job.payload) \
                  AND json_type(job.payload) = 'array'",
             )

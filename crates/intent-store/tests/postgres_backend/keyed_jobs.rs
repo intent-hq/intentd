@@ -796,7 +796,15 @@ parity_test!(
             serde_json::from_str(run.payload.as_deref().expect("payload")).unwrap();
         assert_eq!(initial, vec!["agent-1", tricky, "agent-2"]);
 
-        // Two new members arrive while the run is in flight.
+        // While unwoken, removing a subset strips only those members in order.
+        assert!(store
+            .remove_keyed_job_members("git.auto-commit", "ws-1", &["agent-1", tricky])
+            .await
+            .unwrap());
+
+        // Two new members arrive while the run is in flight (`wake_due_at` set).
+        // Because `wake_due_at` is now non-null, a subsequent removal is a
+        // no-op so a re-added member is never dropped before the next run.
         store
             .ensure_keyed_job_add_member("git.auto-commit", "ws-1", "agent-3")
             .await
@@ -805,10 +813,8 @@ parity_test!(
             .ensure_keyed_job_add_member("git.auto-commit", "ws-1", "agent-4")
             .await
             .unwrap();
-
-        // Removing the initial handled batch leaves only the concurrent additions in order.
-        assert!(store
-            .remove_keyed_job_members("git.auto-commit", "ws-1", &["agent-1", tricky, "agent-2"])
+        assert!(!store
+            .remove_keyed_job_members("git.auto-commit", "ws-1", &["agent-2"])
             .await
             .unwrap());
         store
@@ -817,7 +823,8 @@ parity_test!(
             .unwrap();
         store.release_lease(lease).await.unwrap();
 
-        // Row stays due because `wake_due_at` was set by the concurrent additions.
+        // Row stays due because `wake_due_at` was set by the concurrent additions,
+        // keeping `agent-2` (unremoved after wake) plus `agent-3`, `agent-4` in order.
         assert_eq!(
             due_in(&store, "git.auto-commit", "ws-1").await,
             Duration::ZERO
@@ -830,11 +837,16 @@ parity_test!(
         let run2 = store.start_job(&lease2, HOUR).await.unwrap().unwrap();
         let remaining: Vec<String> =
             serde_json::from_str(run2.payload.as_deref().expect("payload")).unwrap();
-        assert_eq!(remaining, vec!["agent-3", "agent-4"]);
+        assert_eq!(remaining, vec!["agent-2", "agent-3", "agent-4"]);
 
-        // Removing every remaining member leaves an empty array and finishes cleanly.
+        // Removing every remaining member while unwoken leaves an empty array
+        // and finishes cleanly.
         assert!(store
-            .remove_keyed_job_members("git.auto-commit", "ws-1", &["agent-3", "agent-4"])
+            .remove_keyed_job_members(
+                "git.auto-commit",
+                "ws-1",
+                &["agent-2", "agent-3", "agent-4"]
+            )
             .await
             .unwrap());
         store
@@ -847,6 +859,37 @@ parity_test!(
             .await
             .unwrap()
             .is_none());
+
+        // NULL, malformed JSON, and non-array payloads return `Ok(false)` on
+        // both SQLite and Postgres without raising a JSON syntax error.
+        for (key, seed_payload) in [
+            ("ws-rm-null", None),
+            ("ws-rm-obj", Some(r#"{"a":1}"#)),
+            ("ws-rm-bad", Some("not-json")),
+        ] {
+            store
+                .ensure_keyed_job("git.auto-commit", key, Duration::ZERO, None, seed_payload)
+                .await
+                .unwrap();
+            let l = store
+                .acquire_job_lease("git.auto-commit", key, TTL, 8)
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = store.start_job(&l, HOUR).await.unwrap().unwrap();
+            assert!(
+                !store
+                    .remove_keyed_job_members("git.auto-commit", key, &["agent-1"])
+                    .await
+                    .unwrap(),
+                "non-array/malformed payload for {key} must be a safe no-op"
+            );
+            store
+                .finish_job(&l, JobResult::Done { next: None })
+                .await
+                .unwrap();
+            store.release_lease(l).await.unwrap();
+        }
     }
 );
 
