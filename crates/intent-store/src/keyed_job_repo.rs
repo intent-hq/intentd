@@ -280,6 +280,32 @@ impl Store {
         )
     }
 
+    /// Ensures one-shot `completion.child` row for `child_id` due in `due_in`
+    /// with `{"origin":"pending_redelivery"}` when inserting or reviving a dead
+    /// row. Preserves any existing scheduled row's payload (`recovery`, `live`,
+    /// or `pending_redelivery` with `deferAttempt`) while lowering `due_at` and
+    /// `wake_due_at`.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidParams` if `due_in` exceeds [`JOB_DELAY_MAX`]; as
+    /// [`Store::wake_job`] otherwise.
+    pub async fn ensure_completion_child_pending_job(
+        &self,
+        child_id: &str,
+        due_in: Duration,
+    ) -> Result<()> {
+        validate_keyed(
+            crate::completion_watch_repo::COMPLETION_CHILD_JOB_KIND,
+            due_in,
+            None,
+        )?;
+        dispatch!(
+            self,
+            backend => backend.ensure_completion_child_pending_job(child_id, due_in).await
+        )
+    }
+
     /// Ensures one-shot `completion.group` row for `group_id` due in `due_in`.
     /// When `recovery` is `true`, stamps `{"origin":"recovery"}`; a live ensure
     /// (`recovery = false`) never downgrades an existing scheduled recovery row.
@@ -638,6 +664,42 @@ impl crate::SqliteStore {
         .await
     }
 
+    pub async fn ensure_completion_child_pending_job(
+        &self,
+        child_id: &str,
+        due_in: Duration,
+    ) -> Result<()> {
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let now = crate::job_repo::now_ms();
+            let due_at = now.saturating_add(millis(due_in));
+            sqlx::query(
+                "INSERT INTO job (kind, job_key, period_ms, due_at, payload, created_at) \
+                 VALUES (?1, ?2, NULL, ?3, '{\"origin\":\"pending_redelivery\"}', ?4) \
+                 ON CONFLICT (kind, job_key) DO UPDATE SET \
+                 state = 'scheduled', \
+                 attempt = CASE WHEN job.state = 'dead' THEN 0 ELSE job.attempt END, \
+                 last_error = CASE WHEN job.state = 'dead' THEN NULL ELSE job.last_error END, \
+                 due_at = CASE WHEN job.state = 'dead' THEN excluded.due_at ELSE MIN(job.due_at, excluded.due_at) END, \
+                 wake_due_at = MIN(COALESCE(job.wake_due_at, excluded.due_at), excluded.due_at), \
+                 period_ms = NULL, \
+                 payload = CASE \
+                   WHEN job.state = 'dead' OR job.payload IS NULL THEN excluded.payload \
+                   ELSE job.payload \
+                 END",
+            )
+            .bind(crate::completion_watch_repo::COMPLETION_CHILD_JOB_KIND)
+            .bind(child_id)
+            .bind(due_at)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .map_err(internal("ensure completion.child pending job"))?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn ensure_completion_group_job(
         &self,
         group_id: &str,
@@ -692,7 +754,8 @@ impl crate::SqliteStore {
             let updated = sqlx::query(
                 "UPDATE job SET payload = ?1 \
                  WHERE kind = ?2 AND job_key = ?3 AND state = 'scheduled' \
-                 AND last_finished_at IS NULL AND wake_due_at IS NULL",
+                 AND last_started_at IS NOT NULL AND last_finished_at IS NULL \
+                 AND wake_due_at IS NULL",
             )
             .bind(payload)
             .bind(kind)

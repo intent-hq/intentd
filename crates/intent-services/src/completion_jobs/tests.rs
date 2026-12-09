@@ -228,6 +228,168 @@ async fn a_delivery_retry_keeps_its_pace() {
     svc.shutdown_settings().await;
 }
 
+/// Regression (PR #4261 review): when `PendingScriptWake` clears during a
+/// `pending_redelivery` job run, the interim marker is consumed and a synthetic
+/// completion event is built. If the ensuing wake fails, the handler must
+/// persist the synthesized event into the job row so the retry delivers and
+/// retires the watch without another child event.
+#[intent_test_macros::daemon_test]
+async fn pending_redelivery_preserves_synthesized_event_on_retry() {
+    let (_tmp, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "ParentPendingRetry").await;
+    let child = create_agent(&svc, &ws, "ChildPendingRetry").await;
+    svc.register_completion_watch_durable(
+        &ws,
+        &ws,
+        parent.clone(),
+        "ParentPendingRetry".into(),
+        child.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Seed a settled script monitor so `WaitingKind::PendingScriptWake` is true.
+    let mut monitor = intent_core::ScriptMonitor {
+        monitor_id: "mon-pending-retry".into(),
+        workspace_id: ws.clone(),
+        agent_id: child.clone(),
+        script_id: "script-pending-retry".into(),
+        run_id: "run-pending-retry".into(),
+        script_name: "pending retry fixture".into(),
+        mode: intent_core::ScriptMode::Command,
+        state: "active".into(),
+        created_at: now_iso(),
+        expires_at: now_iso(),
+        output_pattern: None,
+        line_count: None,
+        settled_at: None,
+        reason: None,
+        result: None,
+        trigger: None,
+    };
+    svc.store().insert_script_monitor(&monitor).await.unwrap();
+    monitor.state = "expired".into();
+    monitor.reason = Some("ttl-expired".into());
+    monitor.settled_at = Some(now_iso());
+    assert!(svc.store().settle_script_monitor(&monitor).await.unwrap());
+
+    let _runner = svc.spawn_completion_job_runner_for_test();
+    svc.publish_agent_event(
+        &ws,
+        &child,
+        AGENT_IDLE,
+        json!({ "agentId": child.0, "lastResponseSummary": "deferred summary" }),
+    )
+    .await;
+
+    // Wait for the job to defer on `PendingScriptWake` and switch to
+    // `origin: "pending_redelivery"` with the interim marker recorded.
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if svc.has_interim_skipped_idle(&child) {
+                    if let Some(status) = svc
+                        .store()
+                        .job_status(COMPLETION_CHILD_JOB_KIND, &child.0)
+                        .await
+                        .unwrap()
+                    {
+                        if status.due_in > Duration::ZERO {
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("completion.child deferred on PendingScriptWake");
+
+    // Inject a wake-write failure before clearing PendingScriptWake.
+    sqlx::query(
+        "CREATE TRIGGER fail_pending_retry_wake BEFORE INSERT ON agent_message BEGIN \
+         SELECT RAISE(FAIL, 'simulated wake write failure'); END",
+    )
+    .execute(svc.store().write_pool())
+    .await
+    .unwrap();
+
+    // Clear PendingScriptWake and make the deferred job due immediately.
+    sqlx::query("DELETE FROM script_notification_job WHERE agent_id = ?")
+        .bind(&child.0)
+        .execute(svc.store().write_pool())
+        .await
+        .unwrap();
+    assert!(!svc
+        .store()
+        .script_monitor_pending_for_agent(&child)
+        .await
+        .unwrap());
+    let _ = svc
+        .store()
+        .age_job(COMPLETION_CHILD_JOB_KIND, &child.0, Duration::from_secs(10))
+        .await
+        .unwrap();
+    let _ = svc.wake_job(COMPLETION_CHILD_JOB_KIND, &child.0).await;
+
+    // Wait until the pending-redelivery attempt consumed the interim marker
+    // and failed the ensuing wake write.
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if !svc.has_interim_skipped_idle(&child) {
+                    if let Some(status) = svc
+                        .store()
+                        .job_status(COMPLETION_CHILD_JOB_KIND, &child.0)
+                        .await
+                        .unwrap()
+                    {
+                        if status.attempt >= 1 && status.last_error.is_some() {
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("pending_redelivery consumed marker and recorded retry after wake failure");
+
+    // Clear the fault WITHOUT publishing another child event.
+    sqlx::query("DROP TRIGGER fail_pending_retry_wake")
+        .execute(svc.store().write_pool())
+        .await
+        .unwrap();
+
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if parent_message_count(&svc, &parent).await == 1
+                    && svc.find_watches_for_child(&child).is_empty()
+                    && svc
+                        .store()
+                        .job_status(COMPLETION_CHILD_JOB_KIND, &child.0)
+                        .await
+                        .unwrap()
+                        .is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("synthesized completion delivered and watch retired on retry without another event");
+    svc.shutdown_settings().await;
+}
+
 /// Design §8: a runner that does not host runtimes refuses `RuntimeHost`
 /// completion kinds and leaves their rows untouched.
 #[intent_test_macros::daemon_test]

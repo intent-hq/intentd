@@ -61,6 +61,28 @@ const fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires a reference"
+)]
+const fn is_true(b: &bool) -> bool {
+    *b
+}
+
+/// Outcome of `Services::redeliver_completion_after_queue_mutation_inner`.
+#[derive(Debug, Default)]
+pub(crate) struct PendingRedeliveryOutcome {
+    pub(crate) classification: crate::CompletionIdleClassification,
+    /// Synthesized `(event, allow_advisory)` to persist into the job row when
+    /// the interim marker was consumed and delivery must retry due to claim
+    /// contention or transient failure.
+    pub(crate) synthesized_retry: Option<(Event, bool)>,
+}
+
 /// Payload stored on a `completion.child` job row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,6 +99,11 @@ pub(crate) struct CompletionChildPayload {
     /// rows onto which a live event landed before the recovery job ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<Event>,
+    /// Whether live-event delivery may emit a monitoring-idle advisory.
+    /// Defaults to `true` for live events; `false` when retrying a synthesized
+    /// pending-redelivery event whose marker had no advisory-pending provenance.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub allow_advisory: bool,
     /// Deferral attempt count for `PendingScriptWake` (`JobNext::After` resets
     /// `job.attempt` to 0).
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -125,6 +152,7 @@ fn parse_child_payload(raw: Option<&str>) -> Option<CompletionChildPayload> {
             watch_ids: Vec::new(),
             fallback_workspace_id: None,
             event: Some(event),
+            allow_advisory: true,
             defer_attempt: 0,
         })
 }
@@ -184,15 +212,24 @@ impl JobHandler for CompletionChildJob {
             let mut pending_script_wake = false;
             let mut claim_contended = false;
             let mut ungrouped_delivery_failed = false;
+            let mut recovery_needs_retry = false;
+            let mut payload_needs_persist = false;
 
             match payload.origin.as_str() {
                 ORIGIN_PENDING_REDELIVERY => {
                     let outcome = services
                         .redeliver_completion_after_queue_mutation_inner(&child, true)
                         .await;
-                    pending_script_wake |= outcome.pending_script_wake;
-                    claim_contended |= outcome.claim_contended;
-                    ungrouped_delivery_failed |= outcome.ungrouped_delivery_failed;
+                    pending_script_wake |= outcome.classification.pending_script_wake;
+                    claim_contended |= outcome.classification.claim_contended;
+                    ungrouped_delivery_failed |= outcome.classification.ungrouped_delivery_failed;
+                    if let Some((synthesized_event, allow_advisory)) = outcome.synthesized_retry {
+                        ORIGIN_LIVE.clone_into(&mut payload.origin);
+                        payload.event = Some(synthesized_event);
+                        payload.allow_advisory = allow_advisory;
+                        payload.defer_attempt = 0;
+                        payload_needs_persist = true;
+                    }
                 }
                 ORIGIN_RECOVERY => {
                     let watch_id_set: HashSet<String> = payload.watch_ids.iter().cloned().collect();
@@ -211,6 +248,7 @@ impl JobHandler for CompletionChildJob {
                     pending_script_wake |= rec.pending_script_wake;
                     claim_contended |= rec.claim_contended;
                     ungrouped_delivery_failed |= rec.ungrouped_delivery_failed;
+                    recovery_needs_retry = rec.claim_contended || rec.ungrouped_delivery_failed;
 
                     if let Some(live_event) = payload.event.as_ref() {
                         let live = services
@@ -236,7 +274,13 @@ impl JobHandler for CompletionChildJob {
                     };
                     let live = services
                         .deliver_completion_to_watches_inner(
-                            &child, event, true, true, None, None, true,
+                            &child,
+                            event,
+                            payload.allow_advisory,
+                            true,
+                            None,
+                            None,
+                            true,
                         )
                         .await;
                     pending_script_wake |= live.pending_script_wake;
@@ -262,7 +306,9 @@ impl JobHandler for CompletionChildJob {
             if pending_script_wake {
                 let delay = pending_defer_delay(payload.defer_attempt);
                 payload.defer_attempt = payload.defer_attempt.saturating_add(1);
-                ORIGIN_PENDING_REDELIVERY.clone_into(&mut payload.origin);
+                if !recovery_needs_retry {
+                    ORIGIN_PENDING_REDELIVERY.clone_into(&mut payload.origin);
+                }
                 if let Ok(updated) = serde_json::to_string(&payload) {
                     if let Err(e) = services
                         .store
@@ -277,6 +323,21 @@ impl JobHandler for CompletionChildJob {
                     }
                 }
                 return Ok(JobNext::After(delay));
+            }
+            if payload_needs_persist {
+                if let Ok(updated) = serde_json::to_string(&payload) {
+                    if let Err(e) = services
+                        .store
+                        .set_job_payload_if_unwoken(COMPLETION_CHILD_JOB_KIND, &child.0, &updated)
+                        .await
+                    {
+                        tracing::warn!(
+                            child = %child.0,
+                            error = %e,
+                            "completion.child: could not persist synthesized retry payload"
+                        );
+                    }
+                }
             }
             if claim_contended {
                 return Ok(JobNext::After(CLAIM_CONTENDED_RETRY));
@@ -415,7 +476,8 @@ impl Services {
     }
 
     /// Ensure a `completion.child` job row to retry `PendingScriptWake`
-    /// deferral via `redeliver_completion_after_queue_mutation`.
+    /// deferral via `redeliver_completion_after_queue_mutation`. Preserves any
+    /// existing scheduled payload (recovery, live, or deferral counter).
     pub(crate) async fn enqueue_completion_child_pending_job(
         &self,
         child: &AgentId,
@@ -424,25 +486,9 @@ impl Services {
         if self.delivery_tasks.is_closed() {
             return;
         }
-        let payload = CompletionChildPayload {
-            origin: ORIGIN_PENDING_REDELIVERY.to_owned(),
-            watch_ids: Vec::new(),
-            fallback_workspace_id: None,
-            event: None,
-            defer_attempt: 0,
-        };
-        let Ok(payload_json) = serde_json::to_string(&payload) else {
-            return;
-        };
         if let Err(e) = self
             .store
-            .ensure_keyed_job(
-                COMPLETION_CHILD_JOB_KIND,
-                &child.0,
-                due_in,
-                None,
-                Some(&payload_json),
-            )
+            .ensure_completion_child_pending_job(&child.0, due_in)
             .await
         {
             if !matches!(e, Error::NotOwner(_) | Error::TenantClosed(_)) {
@@ -538,6 +584,7 @@ impl Services {
                 watch_ids,
                 fallback_workspace_id: Some(workspace.0),
                 event: None,
+                allow_advisory: true,
                 defer_attempt: 0,
             };
             let Ok(payload_json) = serde_json::to_string(&payload) else {

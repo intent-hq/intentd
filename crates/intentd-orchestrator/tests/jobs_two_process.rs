@@ -916,6 +916,7 @@ async fn a_completion_survives_a_crash_before_delivery() {
     let (_ws, parent, _child, expected_wake_id) = seed_completion_fixture(&pool, false).await;
 
     let mut a = Orch::start(&url, dir.path(), "orch-a", &[(COMPLETION_PARK_ENV, "1")]);
+    let mut logs = LogOnPanic(vec![a.log.clone()]);
     a.logged("completion job parked for test").await;
     assert!(
         parent_message_ids(&pool, &parent.0).await.is_empty(),
@@ -924,6 +925,7 @@ async fn a_completion_survives_a_crash_before_delivery() {
 
     // Replica runs no completion job while A holds the tenant.
     let mut replica = Orch::start(&url, dir.path(), "orch-r", &[(REPLICA_ENV, "1")]);
+    logs.0.push(replica.log.clone());
     replica.logged("serving as a replica").await;
     assert!(
         parent_message_ids(&pool, &parent.0).await.is_empty(),
@@ -938,6 +940,7 @@ async fn a_completion_survives_a_crash_before_delivery() {
     lapse_leases(&pool, &["tenant", "job.completion.child"]).await;
 
     let mut b = Orch::start(&url, dir.path(), "orch-b", &[(CLAIM_WAIT_ENV, "0")]);
+    logs.0.push(b.log.clone());
     b.logged("serving the tenant").await;
 
     let ids = tokio::time::timeout(wait(), async {
@@ -952,6 +955,7 @@ async fn a_completion_survives_a_crash_before_delivery() {
             if !ids.is_empty() && watches == 0 {
                 return ids;
             }
+            // timing-guard: poll Postgres until B delivers the wake and retires the watch
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
@@ -985,6 +989,7 @@ async fn a_group_fires_once_across_a_takeover() {
     let (_ws, parent, _child, expected_wake_id) = seed_completion_fixture(&pool, true).await;
 
     let mut a = Orch::start(&url, dir.path(), "orch-a", &[(COMPLETION_PARK_ENV, "1")]);
+    let mut logs = LogOnPanic(vec![a.log.clone()]);
     a.logged("completion job parked for test").await;
     assert!(
         parent_message_ids(&pool, &parent.0).await.is_empty(),
@@ -1000,6 +1005,7 @@ async fn a_group_fires_once_across_a_takeover() {
     .await;
 
     let mut b = Orch::start(&url, dir.path(), "orch-b", &[(CLAIM_WAIT_ENV, "0")]);
+    logs.0.push(b.log.clone());
     b.logged("serving the tenant").await;
 
     let ids = tokio::time::timeout(wait(), async {
@@ -1014,6 +1020,7 @@ async fn a_group_fires_once_across_a_takeover() {
             if !ids.is_empty() && groups == 0 {
                 return ids;
             }
+            // timing-guard: poll Postgres until B delivers the group wake and settles the group
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })

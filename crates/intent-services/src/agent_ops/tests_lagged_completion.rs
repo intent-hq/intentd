@@ -136,15 +136,36 @@ async fn a_lagged_bus_does_not_drop_a_completion() {
     fill(&bus, &ws, FILL_AFTER);
     park.open();
 
-    // The parent is still woken for the target.
+    // The parent is still woken for both the blocker and the target.
+    let _ = wait_for_wake(&svc, &parent, "blocker report").await;
     let text = wait_for_wake(&svc, &parent, "target report").await;
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if svc
+                    .store()
+                    .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &target.0)
+                    .await
+                    .unwrap()
+                    .is_none()
+                    && svc.find_watches_for_child(&target).is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("target completion job finished and watch retired");
     assert!(
         svc.find_watches_for_child(&target).is_empty(),
         "the target's watch is retired:\n{text}"
     );
 
-    // Exactly once: publish a sentinel completion and confirm both earlier
-    // wakes landed once each.
+    // Exactly once: publish a sentinel completion and confirm all wakes
+    // landed once each.
     svc.publish_agent_event(
         &ws,
         &sentinel,

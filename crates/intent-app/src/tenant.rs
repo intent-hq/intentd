@@ -279,7 +279,10 @@ pub async fn seed_startup_jobs(services: &Services, orchestration: &impl Admissi
         // Test seam: `e2e_wss_serve_resume_all` holds startup completion
         // recovery until the test opens `INTENTD_TEST_STARTUP_COMPLETION_GATE`.
         // When unset (always in production), seed immediately here.
+        #[cfg(unix)]
         let held = std::env::var_os("INTENTD_TEST_STARTUP_COMPLETION_GATE").is_some();
+        #[cfg(not(unix))]
+        let held = false;
         if !held {
             services.seed_startup_completion_jobs().await;
         }

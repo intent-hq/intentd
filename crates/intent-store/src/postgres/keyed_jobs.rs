@@ -97,6 +97,25 @@ const ENSURE_COMPLETION_CHILD_LIVE_SQL: &str = "INSERT INTO job \
        ELSE excluded.payload \
      END";
 
+/// Ensures one-shot `completion.child` row ($2 kind, $3 key) of tenant $1 due
+/// $4 ms from now with `{"origin":"pending_redelivery"}` on insert or when
+/// reviving a dead row, preserving any existing scheduled payload.
+const ENSURE_COMPLETION_CHILD_PENDING_SQL: &str = "INSERT INTO job \
+     (tenant_id, kind, job_key, period_ms, due_at, payload, created_at) \
+     VALUES ($1, $2, $3, NULL, clock_timestamp() + $4::bigint * interval '1 millisecond', \
+     '{\"origin\":\"pending_redelivery\"}', clock_timestamp()) \
+     ON CONFLICT (tenant_id, kind, job_key) DO UPDATE SET \
+     state = 'scheduled', \
+     attempt = CASE WHEN job.state = 'dead' THEN 0 ELSE job.attempt END, \
+     last_error = CASE WHEN job.state = 'dead' THEN NULL ELSE job.last_error END, \
+     due_at = CASE WHEN job.state = 'dead' THEN excluded.due_at ELSE LEAST(job.due_at, excluded.due_at) END, \
+     wake_due_at = LEAST(job.wake_due_at, excluded.due_at), \
+     period_ms = NULL, \
+     payload = CASE \
+       WHEN job.state = 'dead' OR job.payload IS NULL THEN excluded.payload \
+       ELSE job.payload \
+     END";
+
 /// Ensures one-shot `completion.group` row ($2 kind, $3 key) of tenant $1 due
 /// $4 ms from now with optional payload $5, preserving an existing scheduled
 /// `origin: "recovery"` payload.
@@ -124,7 +143,7 @@ const ENSURE_COMPLETION_GROUP_SQL: &str = "INSERT INTO job \
 /// only when no wake/ensure arrived during the run (`wake_due_at IS NULL`).
 const SET_PAYLOAD_IF_UNWOKEN_SQL: &str = "UPDATE job SET payload = $4 \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND state = 'scheduled' \
-     AND last_finished_at IS NULL AND wake_due_at IS NULL";
+     AND last_started_at IS NOT NULL AND last_finished_at IS NULL AND wake_due_at IS NULL";
 
 /// Keys in $3 that have a `scheduled` job row of kind $2 for tenant $1.
 const JOB_ROWS_EXIST_SQL: &str = "SELECT job_key FROM job \
@@ -300,6 +319,23 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(internal("ensure completion.child live job"))?;
+        tx.commit().await.map_err(db)
+    }
+
+    pub async fn ensure_completion_child_pending_job(
+        &self,
+        child_id: &str,
+        due_in: Duration,
+    ) -> Result<()> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        sqlx::query(ENSURE_COMPLETION_CHILD_PENDING_SQL)
+            .bind(self.tenant())
+            .bind(crate::completion_watch_repo::COMPLETION_CHILD_JOB_KIND)
+            .bind(child_id)
+            .bind(millis(due_in))
+            .execute(&mut *tx)
+            .await
+            .map_err(internal("ensure completion.child pending job"))?;
         tx.commit().await.map_err(db)
     }
 

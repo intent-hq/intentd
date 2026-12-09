@@ -33,10 +33,8 @@ pub fn resume_on_claim(setting: ResumeInterruptedOnStart) -> bool {
 pub async fn run_startup_resume_sweep(
     services: &Services,
     candidates: StartupResumeCandidates,
-    stopping: watch::Receiver<bool>,
+    mut stopping: watch::Receiver<bool>,
 ) {
-    #[cfg(unix)]
-    let mut stopping = stopping;
     let ids = candidates.ids().to_vec();
     // Preserve the startup order (completion recovery before interrupted-agent
     // resume) until slice 4e moves resumes onto `agent.resume` jobs.

@@ -9473,9 +9473,9 @@ impl Services {
         &self,
         child_id: &AgentId,
         from_job: bool,
-    ) -> CompletionIdleClassification {
+    ) -> crate::completion_jobs::PendingRedeliveryOutcome {
         if !self.has_interim_skipped_idle(child_id) {
-            return CompletionIdleClassification::default();
+            return crate::completion_jobs::PendingRedeliveryOutcome::default();
         }
         let waiting = self
             .agent_waiting_reasons(
@@ -9484,7 +9484,7 @@ impl Services {
             )
             .await;
         if waiting.has(WaitingKind::ReadyToSend) || waiting.has(WaitingKind::Busy) {
-            return CompletionIdleClassification::default();
+            return crate::completion_jobs::PendingRedeliveryOutcome::default();
         }
         // Soft-retire inertness: a retired session's watches settle via its
         // own terminal `agent:retired` emit, never a synthesized
@@ -9498,7 +9498,7 @@ impl Services {
         // watches. Lookup failures fall through (conservative: not retired).
         if let Ok(Some(_)) = self.store.get_agent_session_retired_at(child_id).await {
             self.take_interim_skipped_idle(child_id);
-            return CompletionIdleClassification::default();
+            return crate::completion_jobs::PendingRedeliveryOutcome::default();
         }
         // A terminal monitor can still own an undelivered notification, even
         // though it no longer appears in the active-monitor query below.
@@ -9512,9 +9512,12 @@ impl Services {
                 )
                 .await;
             }
-            return CompletionIdleClassification {
-                pending_script_wake: true,
-                ..CompletionIdleClassification::default()
+            return crate::completion_jobs::PendingRedeliveryOutcome {
+                classification: CompletionIdleClassification {
+                    pending_script_wake: true,
+                    ..CompletionIdleClassification::default()
+                },
+                synthesized_retry: None,
             };
         }
         // Idle-visibility deferral: an idle agent still owning active
@@ -9571,7 +9574,7 @@ impl Services {
                         Box::pin(self.try_fire_group(&gid)).await;
                     }
                 }
-                return CompletionIdleClassification::default();
+                return crate::completion_jobs::PendingRedeliveryOutcome::default();
             }
         }
         // The take clears the stale-report provenance with the marker;
@@ -9580,7 +9583,7 @@ impl Services {
         // Consume the marker only after the guards pass; losing this take to
         // a concurrent mutation path means that path owns the redelivery.
         let Some(turn) = self.take_interim_skipped_idle(child_id) else {
-            return CompletionIdleClassification::default();
+            return crate::completion_jobs::PendingRedeliveryOutcome::default();
         };
         let session = match self.store.get_agent_session_summary(child_id).await {
             Ok(session) => session,
@@ -9603,7 +9606,13 @@ impl Services {
                 } else {
                     self.mark_interim_skipped_idle(child_id, None);
                 }
-                return CompletionIdleClassification::default();
+                return crate::completion_jobs::PendingRedeliveryOutcome {
+                    classification: CompletionIdleClassification {
+                        ungrouped_delivery_failed: from_job,
+                        ..CompletionIdleClassification::default()
+                    },
+                    synthesized_retry: None,
+                };
             }
         };
         // monorepo#2532 Gap B (PR #1250 review): a stale-provenance marker
@@ -9703,7 +9712,14 @@ impl Services {
                 }
             }
         }
-        classification
+        let synthesized_retry = (from_job
+            && !classification.pending_script_wake
+            && (classification.claim_contended || classification.ungrouped_delivery_failed))
+            .then_some((event, advisory_pending));
+        crate::completion_jobs::PendingRedeliveryOutcome {
+            classification,
+            synthesized_retry,
+        }
     }
 
     /// Take (consume) the agent's recorded flipped completions as trigger

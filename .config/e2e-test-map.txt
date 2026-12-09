@@ -212,6 +212,7 @@ crates/*/src/*.rs                                     intent-app::tracked_change
 crates/*/src/*.rs                                     intent-app::pr_monitor_is_a_job
 crates/*/src/*.rs                                     intent-app::pr_refresh_is_a_job
 crates/*/src/*.rs                                     intent-app::job_placement
+crates/*/src/*.rs                                     intent-services::lib           completion_jobs::tests
 crates/intentd/src/main.rs                            intentd-orchestrator::startup_parity
 crates/intent-app/src/lib.rs                          intentd-orchestrator::startup_parity
 crates/intent-app/src/tenant.rs                       intentd-orchestrator::startup_parity

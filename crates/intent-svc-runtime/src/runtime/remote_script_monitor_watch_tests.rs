@@ -99,8 +99,6 @@ struct Harness {
     ws: WorkspaceId,
     parent: AgentId,
     remote: AgentId,
-    observer: AgentId,
-    sentinel: AgentId,
     monitor_id: String,
     _delivery: tokio::task::JoinHandle<()>,
 }
@@ -161,8 +159,6 @@ impl Harness {
         .with_remote_launch_port(Arc::new(FakeMachine(UnavailableRemoteLaunch)));
         let parent = agent(&svc, &ws, "Parent").await;
         let remote = agent(&svc, &ws, "Mac test runner").await;
-        let observer = agent(&svc, &ws, "Observer").await;
-        let sentinel = agent(&svc, &ws, "Sentinel").await;
         let delivery = svc.spawn_completion_job_runner_for_test().unwrap();
 
         let script = svc
@@ -225,8 +221,6 @@ impl Harness {
             ws,
             parent,
             remote,
-            observer,
-            sentinel,
             monitor_id,
             _delivery: delivery,
         }
@@ -260,22 +254,23 @@ impl Harness {
         self.idle(&self.remote, data).await;
     }
 
-    /// Fence the in-order delivery loop: every idle published before this
-    /// returns has been handled.
+    /// Fence the `completion.child` job for `self.remote`: returns once the
+    /// remote child's completion job row has finished and cleared.
     async fn settle(&self) {
-        let before = messages(&self.svc, &self.observer).await;
-        self.watch(&self.observer, &self.sentinel)
-            .await
-            .expect("watch the sentinel");
-        self.idle(&self.sentinel, json!({ "agentId": self.sentinel }))
-            .await;
         timeout(wait(), async {
-            while messages(&self.svc, &self.observer).await == before {
+            while self
+                .svc
+                .store()
+                .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &self.remote.0)
+                .await
+                .unwrap()
+                .is_some()
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the sentinel idle was delivered");
+        .expect("remote completion.child job finished");
     }
 
     /// The parent's live watches on the remote agent.
