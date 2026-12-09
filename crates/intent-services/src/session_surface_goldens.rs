@@ -95,10 +95,10 @@ const FROZEN_SURFACES: &[(&str, usize, &str, usize, &str)] = &[
     ),
     (
         "antigravity",
-        477_137,
-        "b99a2c7db798e86e69ca85378323f296f9a55ae6bca754c01740922115177dc9",
-        128_784,
-        "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
+        9_527,
+        "383f2f93e47a0c71d326b3e8e2c996b4ec153d5468109e1f77ba8e763b7e3f16",
+        256_111,
+        "c020329d883f5f4d3e10f08e4ca704cc998c5d3fa170b16c90921ba6599678d9",
     ),
     (
         "cursor",
@@ -354,10 +354,10 @@ const V3_10_WORKSPACE_API: &[(&str, usize, &str, usize, &str)] = &[
     ),
     (
         "antigravity",
-        55_479,
-        "69c04b4e1ab9789ca0ed4ce44bd69fe3d376f8740733890339563a6c6c21e8aa",
-        12,
-        "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
+        4_682,
+        "7e0084a973e2675cb00e155af601296de3a1ac373611d5a9b8a7b77146f9a643",
+        51_709,
+        "81d8b5cd39cedabc8c24fec0ea1c68629bd5ec97b136f18279f2b4a86e5f4dec",
     ),
     (
         "cursor",

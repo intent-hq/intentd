@@ -565,8 +565,16 @@ async fn antigravity_runs_agy_acp_and_applies_the_stored_model_over_wss() {
         assert!(
             agent_session["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
                 .as_str()
-                .is_some_and(|append| !append.trim().is_empty()),
-            "instructions ride agy's systemPrompt.append: {agent_session}"
+                .is_some_and(|append| {
+                    !append.trim().is_empty()
+                        && append.contains(intent_acp::WORKSPACE_API_SYSTEM_PROMPT_HEADING)
+                }),
+            "instructions and ws.* reference ride agy's systemPrompt.append: {agent_session}"
+        );
+        assert_eq!(
+            agent_session["params"]["_meta"]["antigravity"]["eagerMcpServers"],
+            json!([intent_acp::WORKSPACE_MCP_SERVER_NAME]),
+            "session/new opts workspace-mcp into eager loading: {agent_session}"
         );
         assert!(
             !prompts[0]["params"]["prompt"]
@@ -574,10 +582,19 @@ async fn antigravity_runs_agy_acp_and_applies_the_stored_model_over_wss() {
                 .contains("<system>"),
             "no first-turn <system> copy"
         );
-        assert_eq!(
-            calls.iter().any(|call| call["method"] == "session/load"),
-            load
-        );
+        let load_session = calls.iter().find(|call| call["method"] == "session/load");
+        assert_eq!(load_session.is_some(), load);
+        if let Some(load_session) = load_session {
+            assert_eq!(
+                load_session["params"]["_meta"]["antigravity"]["eagerMcpServers"],
+                json!([intent_acp::WORKSPACE_MCP_SERVER_NAME]),
+                "session/load opts workspace-mcp into eager loading: {load_session}"
+            );
+            assert!(
+                load_session["params"]["_meta"]["antigravity"]["systemPrompt"].is_null(),
+                "session/load does not resend systemPrompt.append: {load_session}"
+            );
+        }
         let agent = wss_rpc(
             &mut rpc,
             40,
