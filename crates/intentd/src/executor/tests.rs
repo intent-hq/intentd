@@ -3849,6 +3849,20 @@ async fn unreadable_recovery_file_blocks_open_allocation_and_defers_cleanup() {
     );
 }
 
+/// Poll `future` once on the current task and assert it is pending, proving a
+/// follower has observed `in_flight` and registered on its `watch` channel
+/// before the leader is released or aborted.
+async fn assert_pending_once<F: std::future::Future + Unpin>(future: &mut F) {
+    let poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx))
+    })
+    .await;
+    assert!(
+        poll.is_pending(),
+        "follower must suspend on the in-flight refresh"
+    );
+}
+
 /// Concurrent refreshes share a single in-flight probe instead of running
 /// back-to-back, while sequential refreshes still run again.
 #[tokio::test]
@@ -3883,27 +3897,17 @@ async fn refresh_coalescer_shares_an_in_flight_probe() {
 
     entered.notified().await;
 
-    let second = {
-        let coalescer = Arc::clone(&coalescer);
+    let mut second = std::pin::pin!(coalescer.run(|| {
         let runs = Arc::clone(&runs);
-        tokio::spawn(async move {
-            coalescer
-                .run(|| {
-                    let runs = Arc::clone(&runs);
-                    async move {
-                        runs.fetch_add(1, Ordering::SeqCst);
-                    }
-                })
-                .await;
-        })
-    };
-
-    // Give the second caller a chance to join the in-flight flight before releasing.
-    tokio::task::yield_now().await;
+        async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    assert_pending_once(&mut second).await;
     release.notify_one();
 
     first.await.unwrap();
-    second.await.unwrap();
+    second.await;
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 
     // A later sequential call runs a fresh probe.
@@ -3954,25 +3958,17 @@ async fn refresh_coalescer_handles_invalidation_and_leader_cancellation() {
     entered.notified().await;
     coalescer.invalidate();
 
-    let after_invalidation = {
-        let coalescer = Arc::clone(&coalescer);
+    let mut after_invalidation = std::pin::pin!(coalescer.run(|| {
         let runs = Arc::clone(&runs);
-        tokio::spawn(async move {
-            coalescer
-                .run(|| {
-                    let runs = Arc::clone(&runs);
-                    async move {
-                        runs.fetch_add(1, Ordering::SeqCst);
-                    }
-                })
-                .await;
-        })
-    };
-    tokio::task::yield_now().await;
+        async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    assert_pending_once(&mut after_invalidation).await;
     release.notify_one();
 
     leader.await.unwrap();
-    after_invalidation.await.unwrap();
+    after_invalidation.await;
     assert_eq!(runs.load(Ordering::SeqCst), 2);
 
     // 2. Leader cancellation wakes the waiter to run the refresh itself.
@@ -3997,24 +3993,16 @@ async fn refresh_coalescer_handles_invalidation_and_leader_cancellation() {
     };
     entered.notified().await;
 
-    let waiter = {
-        let coalescer = Arc::clone(&coalescer);
+    let mut waiter = std::pin::pin!(coalescer.run(|| {
         let completed = Arc::clone(&completed);
-        tokio::spawn(async move {
-            coalescer
-                .run(|| {
-                    let completed = Arc::clone(&completed);
-                    async move {
-                        completed.fetch_add(1, Ordering::SeqCst);
-                    }
-                })
-                .await;
-        })
-    };
-    tokio::task::yield_now().await;
+        async move {
+            completed.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    assert_pending_once(&mut waiter).await;
     cancelled.abort();
     let _ = cancelled.await;
-    waiter.await.unwrap();
+    waiter.await;
     assert_eq!(completed.load(Ordering::SeqCst), 1);
 }
 
