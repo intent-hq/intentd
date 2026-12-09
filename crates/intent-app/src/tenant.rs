@@ -16,6 +16,7 @@ use std::time::Duration;
 use intent_core::tenant_fence::SelfFence;
 use intent_services::attachment_idempotency_sweep::AttachmentIdempotencySweepJob;
 use intent_services::auto_archive::AutoArchiveJob;
+use intent_services::auto_commit::AutoCommitJob;
 use intent_services::auto_retire::AutoRetireJob;
 use intent_services::event_subscriptions::EventSubscriptionCatchUpJob;
 use intent_services::git_root_maintenance::GitRootMaintenanceJob;
@@ -80,19 +81,11 @@ struct BackgroundLoop {
 /// [`TENANT_LOOPS`] are derived from this list so adding or removing a loop
 /// updates the counts automatically.
 const BACKGROUND_LOOPS: &[BackgroundLoop] = &[
-    // Background PR refresh (§7.6), PR monitors (`ws.pr.monitor`), and
-    // completion delivery (`completion.child`, `completion.group`) run as
-    // keyed jobs: see `shared_jobs`. The `agent:idle` PR nudge runs as a
-    // direct trigger in `Services::agent_completion_triggers`.
-    // Auto-commit-on-idle worker (LNI-1, §5.6): subscribe to `agent:idle` and
-    // commit each task-linked agent's changes with `Agent-Id:` and
-    // `Linked-Note-Id:` trailers via `git_agent_commit`. No-op-safe without an
-    // event bus. Aborted on clean shutdown.
-    BackgroundLoop {
-        name: "auto_commit",
-        gate: LoopGate::Orchestration,
-        start: Services::spawn_auto_commit_loop,
-    },
+    // Background PR refresh (§7.6), PR monitors (`ws.pr.monitor`),
+    // completion delivery (`completion.child`, `completion.group`), and
+    // auto-commit-on-idle (`git.auto-commit`, RuntimeHost) run as keyed jobs:
+    // see `shared_jobs`. The `agent:idle` PR nudge and auto-commit enqueue
+    // run as direct triggers in `Services::agent_completion_triggers`.
     // Push relay publisher: idle until `push.relayEnabled` is on and a phone
     // is linked; holds the per-tenant `push-publisher` lease and releases it
     // on clean shutdown.
@@ -101,10 +94,10 @@ const BACKGROUND_LOOPS: &[BackgroundLoop] = &[
         gate: LoopGate::Orchestration,
         start: Services::spawn_push_publisher,
     },
-    // Agent-locks recompute worker (§5.19/§6.5): watch agent lifecycle, task
-    // status, auto-commit policy, and tracked-change events and publish the
-    // per-workspace `changes:agent-locks` snapshot when it changes. No-op-safe
-    // without an event bus. Aborted on clean shutdown.
+    // Agent-locks recompute worker (runtime host; §5.19/§6.5): watch agent
+    // lifecycle, task status, auto-commit policy, and tracked-change events
+    // and publish the per-workspace `changes:agent-locks` snapshot when it
+    // changes. No-op-safe without an event bus. Aborted on clean shutdown.
     BackgroundLoop {
         name: "agent_locks",
         gate: LoopGate::Orchestration,
@@ -432,6 +425,7 @@ pub fn shared_jobs(
             timing.tracked_changes_sweep_interval,
             timing.tracked_changes_sweep_start_delay,
         )));
+        jobs.push(Arc::new(AutoCommitJob));
         jobs.push(Arc::new(
             intent_services::jobs::reconcile::ReconcileKeyedJobsJob::new(
                 intent_services::jobs::reconcile::RECONCILE_KEYED_PERIOD,

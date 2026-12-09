@@ -125,7 +125,7 @@ pub fn app_guide_help(topic: &str) -> Option<std::result::Result<String, String>
 }
 mod attachment_upload;
 mod auggie_cli;
-mod auto_commit;
+pub mod auto_commit;
 pub mod browser_ops;
 mod bundled_cli;
 mod capability;
@@ -156,7 +156,6 @@ mod discussion_ops;
 mod disk_usage;
 mod drafts;
 mod enhance_ops;
-mod event_lag;
 mod event_ops;
 pub mod event_subscriptions;
 pub mod events;

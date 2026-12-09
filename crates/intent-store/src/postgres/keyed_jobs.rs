@@ -74,6 +74,26 @@ const ENSURE_KEYED_ADD_MEMBER_SQL: &str = "INSERT INTO job \
        ELSE (job.payload::jsonb || jsonb_build_array($4::text))::text \
      END";
 
+/// Removes `$4` from the JSON string-array payload of currently running
+/// scheduled keyed job ($2 kind, $3 key) of tenant $1 when no wake/ensure
+/// arrived during the run (`wake_due_at IS NULL`), preserving remaining
+/// members in insertion order.
+const REMOVE_KEYED_MEMBERS_SQL: &str = "UPDATE job SET payload = COALESCE( \
+     (SELECT jsonb_agg(e ORDER BY ord) \
+      FROM jsonb_array_elements(job.payload::jsonb) WITH ORDINALITY AS t(e, ord) \
+      WHERE NOT (jsonb_typeof(e) = 'string' AND (e #>> '{}') = ANY($4::text[]))), \
+     '[]'::jsonb \
+   )::text \
+   WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 \
+   AND state = 'scheduled' \
+   AND last_started_at IS NOT NULL AND last_finished_at IS NULL \
+   AND wake_due_at IS NULL \
+   AND CASE \
+     WHEN job.payload IS NOT NULL AND pg_input_is_valid(job.payload, 'jsonb') \
+     THEN jsonb_typeof(job.payload::jsonb) = 'array' \
+     ELSE false \
+   END";
+
 /// Ensures one-shot `completion.child` row ($2 kind, $3 key) of tenant $1 due
 /// $4 ms from now with live event $5, preserving an existing scheduled
 /// `origin: "recovery"` row while attaching `event`.
@@ -311,6 +331,26 @@ impl PgStore {
             .await
             .map_err(internal("ensure keyed job add member"))?;
         tx.commit().await.map_err(db)
+    }
+
+    pub async fn remove_keyed_job_members(
+        &self,
+        kind: &str,
+        key: &str,
+        members: &[&str],
+    ) -> Result<bool> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        let updated = sqlx::query(REMOVE_KEYED_MEMBERS_SQL)
+            .bind(self.tenant())
+            .bind(kind)
+            .bind(key)
+            .bind(members)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal("remove keyed job members"))?
+            .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(updated > 0)
     }
 
     pub async fn ensure_completion_child_live_job(

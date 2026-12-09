@@ -1103,3 +1103,85 @@ async fn idle_trigger_and_queued_wake_survive_owner_takeover() {
     .expect("owner B's runner acted on owner A's idle trigger");
     runner.abort();
 }
+
+/// Slice 4c: `remove_keyed_job_members` runs under the `git.auto-commit` job
+/// lease's write guard on Postgres; losing the lease via the
+/// [`LeaseLoss`](intent_store::LeaseLoss) seam fences the write with
+/// `Error::LeaseLost` and leaves the unhandled members intact for the new
+/// owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_commit_remove_members_is_fenced_on_lease_loss() {
+    use std::time::Duration;
+
+    use intent_services::auto_commit::AUTO_COMMIT_JOB;
+    use intent_store::LeaseKeeper;
+
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("auto-commit-lease");
+    let store = open(&pool, &tenant, "owner-a").await;
+    let ws = seed_workspace(&store).await;
+
+    for agent in ["agent-1", "agent-2"] {
+        store
+            .ensure_keyed_job_add_member(AUTO_COMMIT_JOB, ws.as_str(), agent)
+            .await
+            .unwrap();
+    }
+
+    let lease = store
+        .acquire_job_lease(
+            AUTO_COMMIT_JOB,
+            ws.as_str(),
+            Duration::from_secs(60),
+            u32::MAX,
+        )
+        .await
+        .unwrap()
+        .expect("acquire git.auto-commit lease");
+    let run = store
+        .start_job(&lease, Duration::from_secs(3600))
+        .await
+        .unwrap()
+        .expect("start git.auto-commit job");
+    let initial: Vec<String> =
+        serde_json::from_str(run.payload.as_deref().expect("payload")).unwrap();
+    assert_eq!(initial, vec!["agent-1", "agent-2"]);
+
+    let keeper = LeaseKeeper::keep(store.clone(), lease);
+    let loss = keeper.loss_for_tests(&store);
+
+    // While the lease is held, removing the first handled member succeeds.
+    assert!(keeper
+        .guard_writes(store.remove_keyed_job_members(AUTO_COMMIT_JOB, ws.as_str(), &["agent-1"]))
+        .await
+        .unwrap());
+
+    // Lose the lease via LeaseLoss: removing the second member must be fenced.
+    let taken = loss.take().await.expect("take git.auto-commit lease");
+    let err = keeper
+        .guard_writes(store.remove_keyed_job_members(AUTO_COMMIT_JOB, ws.as_str(), &["agent-2"]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, intent_core::Error::LeaseLost(_)),
+        "remove_keyed_job_members must fail with LeaseLost, got: {err:?}"
+    );
+
+    // Age the row past the unfinished-run backoff so the new lease holder can
+    // start it immediately and verify `["agent-2"]` is still intact.
+    store
+        .age_job(AUTO_COMMIT_JOB, ws.as_str(), Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let run2 = store
+        .start_job(&taken, Duration::from_secs(3600))
+        .await
+        .unwrap()
+        .expect("new owner starts git.auto-commit");
+    let remaining: Vec<String> =
+        serde_json::from_str(run2.payload.as_deref().expect("payload")).unwrap();
+    assert_eq!(remaining, vec!["agent-2"]);
+
+    store.release_lease(taken).await.unwrap();
+    drop(keeper);
+}
