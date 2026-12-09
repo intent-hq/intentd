@@ -569,9 +569,10 @@ async fn custom_retry_base_paces_failed_retries() {
                     .await
                     .unwrap()
                 {
-                    if status.finished {
-                        // 1 s +/- 10% jitter (attempt 1) or 2 s +/- 10% (if attempt 2 already
-                        // started under a stall) -> must be well under 10 s (not 27-33 s).
+                    if status.finished || status.attempt >= 2 {
+                        // Either attempt 1's failure is visible (`finished`, ~1 s) or
+                        // attempt 2 already started after the ~1 s retry (`attempt >= 2`,
+                        // `start_job` sets ~2 s retry delay) -> well under 10 s (not 27-33 s).
                         assert!(
                             status.due_in <= Duration::from_secs(10),
                             "expected ~1 s retry delay, got {:?}",
