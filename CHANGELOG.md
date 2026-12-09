@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.397] - 2026-12-09
+
+### 🐛 Bug Fixes
+
+- *(remote)* Clean refs on delete, reset state on revive, and overlay live runningAgents ([#4227](https://github.com/intent-hq/intentd/pull/4227))
+
+
 ## [0.11.396] - 2026-12-09
 
 ### 🚀 Features
