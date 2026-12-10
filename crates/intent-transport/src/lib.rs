@@ -46,7 +46,8 @@ pub use tls::{
     ensure_tls_certificate, generate_certificate, inspect_cert, CertStatus, TlsCertificate,
 };
 pub use ws::{
-    GuestConnectionLimits, SharedGuestLimits, WsApiServer, WsOptions, GUEST_CAP_RETRY_AFTER_SECS,
+    GuestConnectionLimits, SharedGuestLimits, SharedGuestSeats, SharedSeat, WsApiServer, WsOptions,
+    GUEST_CAP_RETRY_AFTER_SECS,
 };
 
 /// This crate's version, which ships in `intentd`'s release-plz version
