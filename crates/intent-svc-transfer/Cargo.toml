@@ -1,6 +1,6 @@
 [package]
 name = "intent-svc-transfer"
-version = "0.11.409"
+version = "0.11.410"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true

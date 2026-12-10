@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.410] - 2026-12-10
+
+### 🧪 Testing
+
+- Take a lost lease in one step so a retrying standby cannot win it ([#4310](https://github.com/intent-hq/intentd/pull/4310))
+
+
 ## [0.11.409] - 2026-12-10
 
 ### 🐛 Bug Fixes
