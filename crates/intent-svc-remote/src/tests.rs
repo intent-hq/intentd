@@ -426,6 +426,28 @@ impl NodeEnd {
         .await;
     }
 
+    /// Wait until head has sent both `agent`'s launch and an ack of `seq`,
+    /// in either order: a relaunch gated on an ingested record races that
+    /// record's batched ack, and [`Self::expect`] drops what it skips.
+    async fn launched_and_acked(&mut self, agent: &AgentId, seq: u64) {
+        let (mut launched, mut acked) = (false, false);
+        while !(launched && acked) {
+            self.expect(|frame| match frame {
+                LinkFrame::Launch(command) if command.agent_id == *agent => {
+                    launched = true;
+                    Some(())
+                }
+                LinkFrame::Ack { seq: got } if got.0 >= seq => {
+                    assert_eq!(got.0, seq, "head acks no further than it ingested");
+                    acked = true;
+                    Some(())
+                }
+                _ => None,
+            })
+            .await;
+        }
+    }
+
     /// The id of the next stop head sends for `agent`, skipping other
     /// frames.
     async fn stop_for(&mut self, agent: &AgentId) -> StopId {
@@ -2332,13 +2354,8 @@ mod stop_acks {
         .await;
         assert!(early.is_err(), "launched before the old exit arrived");
         link.journal(exited(1, &agent)).await;
-        link.expect(|frame| match frame {
-            LinkFrame::Launch(command) if command.agent_id == agent => Some(()),
-            _ => None,
-        })
-        .await;
         // Head has ingested (and delivered) the old exit before the check.
-        link.acked(1).await;
+        link.launched_and_acked(&agent, 1).await;
         let relaunched = tokio::time::timeout(wait(), launching)
             .await
             .unwrap()
@@ -3043,12 +3060,7 @@ mod final_stops {
         let stop_id = link.stop_for(&agent).await;
         link.ack_stop(stop_id, &agent, StopOutcome::Stopped).await;
         link.journal(exited(1, &agent)).await;
-        link.expect(|frame| match frame {
-            LinkFrame::Launch(command) if command.agent_id == agent => Some(()),
-            _ => None,
-        })
-        .await;
-        link.acked(1).await;
+        link.launched_and_acked(&agent, 1).await;
         let relaunched = tokio::time::timeout(wait(), launching)
             .await
             .unwrap()
