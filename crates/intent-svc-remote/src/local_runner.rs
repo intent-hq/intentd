@@ -281,9 +281,8 @@ async fn ready(
         }
         Err(error) => {
             tracing::warn!(%error, "local runner: could not start or pair it");
-            let error = error.to_string();
-            *crate::lock(&runner.failed) = Some((Instant::now(), error.clone()));
-            Err(unavailable(runner, &error))
+            *crate::lock(&runner.failed) = Some((Instant::now(), failure_text(&error)));
+            Err(start_refusal(runner, &error))
         }
     }
 }
@@ -745,6 +744,20 @@ fn still_starting(node_id: &str, provider: &str) -> Error {
         )),
         ..failure
     }))
+}
+
+/// What a start failure says to the user: an internal failure's own text,
+/// without the error type's "internal error:" prefix.
+fn failure_text(error: &Error) -> String {
+    match error {
+        Error::Internal(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// [`unavailable`] for the start failure `error`.
+pub(crate) fn start_refusal(runner: &LocalRunner, error: &Error) -> Error {
+    unavailable(runner, &failure_text(error))
 }
 
 /// The refusal of the "This computer" row of an isolated walk whose runner
