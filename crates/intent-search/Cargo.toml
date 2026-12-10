@@ -1,6 +1,6 @@
 [package]
 name = "intent-search"
-version = "0.11.406"
+version = "0.11.407"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true

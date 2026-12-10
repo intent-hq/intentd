@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.407] - 2026-12-10
+
+### 📚 Documentation
+
+- *(assistant)* Document Cmd+W closing workspace tab on last panel ([#4302](https://github.com/intent-hq/intentd/pull/4302))
+
+
 ## [0.11.406] - 2026-12-10
 
 ### 🐛 Bug Fixes
