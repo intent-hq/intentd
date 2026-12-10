@@ -319,13 +319,91 @@ impl Services {
                 .run_read(surface.as_ref(), &agent_id, call, class, remaining)
                 .await);
         }
+        let diffs = self
+            .build_call_diffs(surface.as_ref(), &held, class_deadline)
+            .await;
         self.hold_for_approval(
             surface.as_ref(),
             workspace_id,
             &agent_id,
             request.title.as_deref(),
             &held,
+            &diffs,
         )
+    }
+
+    async fn build_call_diffs(
+        &self,
+        surface: &dyn AgentRpcSurface,
+        held: &[(HeldCall, AgentRpcClass)],
+        deadline: tokio::time::Instant,
+    ) -> Vec<Option<Value>> {
+        let mut diffs = Vec::with_capacity(held.len());
+        for (call, _) in held {
+            diffs.push(self.build_call_diff(surface, call, deadline).await);
+        }
+        diffs
+    }
+
+    async fn build_call_diff(
+        &self,
+        surface: &dyn AgentRpcSurface,
+        call: &HeldCall,
+        deadline: tokio::time::Instant,
+    ) -> Option<Value> {
+        if call.method != "rules.update" {
+            return None;
+        }
+        let rule_type = call
+            .params
+            .get("ruleType")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let new_content = call.params.get("content").and_then(Value::as_str)?;
+        let old_content = if call.backend == LOCAL_BACKEND_ID {
+            crate::rules::RulesService::new(&self.store)
+                .get(rule_type)
+                .await
+                .ok()
+                .and_then(|v| v.get("content").and_then(Value::as_str).map(str::to_string))?
+        } else {
+            let wait = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(Duration::from_secs(3));
+            if wait.is_zero() {
+                return None;
+            }
+            let workspace_id = call
+                .params
+                .get("workspaceId")
+                .and_then(Value::as_str)
+                .unwrap_or("global");
+            self.call_on(
+                surface,
+                &call.backend,
+                "rules.get",
+                json!({ "workspaceId": workspace_id, "ruleType": rule_type }),
+                wait,
+            )
+            .await
+            .ok()
+            .and_then(|v| v.get("content").and_then(Value::as_str).map(str::to_string))?
+        };
+        if old_content == new_content {
+            return None;
+        }
+        let file_name = if rule_type == "base-system-prompt" {
+            "Global instructions".to_string()
+        } else {
+            format!("Instructions ({rule_type})")
+        };
+        Some(json!({
+            "fileName": file_name,
+            "language": "markdown",
+            "oldContent": old_content,
+            "newContent": new_content,
+        }))
     }
 
     async fn run_read(
@@ -366,13 +444,14 @@ impl Services {
         agent_id: &AgentId,
         title: Option<&str>,
         held: &[(HeldCall, AgentRpcClass)],
+        diffs: &[Option<Value>],
     ) -> Result<Value> {
         let proposal_id = format!("rpc-{}", uuid::Uuid::new_v4());
         let calls_json: Vec<Value> = held
             .iter()
             .enumerate()
             .map(|(index, (call, class))| {
-                json!({
+                let mut entry = json!({
                     "index": index,
                     "backend": {
                         "id": call.backend,
@@ -383,13 +462,17 @@ impl Services {
                     "class": class.as_str(),
                     "summary": surface.summary(&call.method).unwrap_or_default(),
                     "params": call.params,
-                })
+                });
+                if let Some(diff) = diffs.get(index).and_then(Option::as_ref) {
+                    entry["diff"] = diff.clone();
+                }
+                entry
             })
             .collect();
         let title = title.map(str::trim).filter(|t| !t.is_empty()).map_or_else(
             || {
                 if held.len() == 1 {
-                    format!("Run {}", held[0].0.method)
+                    default_single_call_title(&held[0].0)
                 } else {
                     format!("Run {} daemon calls", held.len())
                 }
@@ -791,6 +874,15 @@ impl Services {
             Target::Remote(remote) => Self::relay(surface, &remote, method, params, wait).await,
         }
     }
+}
+
+fn default_single_call_title(call: &HeldCall) -> String {
+    if call.method == "rules.update"
+        && call.params.get("ruleType").and_then(Value::as_str) == Some("base-system-prompt")
+    {
+        return "Update global instructions".to_string();
+    }
+    format!("Run {}", call.method)
 }
 
 fn info_view(backend: &Value, version: &str, protocol_version: &str) -> Value {

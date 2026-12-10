@@ -425,9 +425,20 @@ When the user asks the Assistant to change a setting, `ws.app.settings.propose` 
 change card the user applies or discards; the card can be undone. It accepts only
 settings whose definition has `proposable: true`. Credentials, remote access and
 sharing, forge connections, executable and folder paths, command permissions, and
-global or workspace instructions are refused: send the user to the matching Settings section above instead.
+legacy `userRules` / `workspaceRules` keys are refused: send the user to the matching Settings section above instead.
 
-<!-- Sources: packages/intentd/crates/intent-services/src/settings.rs (PROPOSAL_EXCLUDED_*); packages/intentd/crates/intent-acp/src/mcp_server/bindings/app/settings.rs; packages/cloudlands-fe/src/lib/components/chat/proposals/{settings-proposal-actions,settings-proposal-definitions}.ts. -->
+To inspect or edit the custom global instructions in **Settings → Instructions**, use
+`ws.rpc`: read the current text with
+`ws.rpc.call("rules.get", { workspaceId: "global", ruleType: "base-system-prompt" })`,
+then propose the full updated text with
+`ws.rpc.call("rules.update", { workspaceId: "global", ruleType: "base-system-prompt", content, enabled: true }, { title: "Update global instructions" })`
+(pass `content: ""` to clear them; max 50,000 characters). The user reviews a diff card
+and approves or rejects it (older desktop versions show the raw RPC parameters instead).
+End your turn after proposing; the daemon runs the update on approval and reports the
+result in `proposal_resolved`. Only propose an edit when the user asks to change their
+instructions, and preserve existing lines they did not ask to change.
+
+<!-- Sources: packages/intentd/crates/intent-services/src/settings.rs (PROPOSAL_EXCLUDED_*); packages/intentd/crates/intent-services/src/{rules,agent_rpc}.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/app/settings.rs; packages/cloudlands-fe/src/lib/components/chat/proposals/{settings-proposal-actions,settings-proposal-definitions}.ts; packages/cloudlands-fe/src/lib/components/chat/proposals/RpcCallProposalCard.svelte; packages/cloudlands-fe/src/features/settings/settings-hydration-service.ts. -->
 
 <!-- Sources: packages/intentd/crates/intent-services/src/mcp_servers.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/app/mcp.rs; packages/cloudlands-fe/src/lib/components/settings/McpServersSettings.svelte; packages/cloudlands-fe/src/lib/components/settings/mcp/mcp-options.ts; packages/cloudlands-fe/src/features/mcp/main/mcp-oauth.ts. -->
 
