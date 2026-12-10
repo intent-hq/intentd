@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.405] - 2026-12-10
+
+### 📚 Documentation
+
+- Drop the removed Wait action from the home-unavailable guide ([#4289](https://github.com/intent-hq/intentd/pull/4289))
+
+
 ## [0.11.404] - 2026-12-10
 
 ### 🐛 Bug Fixes
