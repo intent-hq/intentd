@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.403] - 2026-12-10
+
+### 🐛 Bug Fixes
+
+- Re-read guest event visibility per event on a replica ([#4292](https://github.com/intent-hq/intentd/pull/4292))
+- *(agents)* The runner start refusal quotes its cause without the internal-error prefix ([#4291](https://github.com/intent-hq/intentd/pull/4291))
+
+### 🧪 Testing
+
+- *(jobs)* Add JobTestClock, due-order helpers, due_at lint, and e2e map ([#4290](https://github.com/intent-hq/intentd/pull/4290))
+
+
 ## [0.11.402] - 2026-12-10
 
 ### 🐛 Bug Fixes
