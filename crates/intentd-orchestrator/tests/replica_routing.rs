@@ -876,6 +876,62 @@ async fn rotate_tenant_token(store: &Store, token: String) {
     .unwrap();
 }
 
+/// A random legacy token of the real shape.
+fn fresh_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// A replica never creates the tenant's legacy owner token: on a tenant with
+/// none yet it refuses legacy-token connections and writes nothing, so it
+/// cannot race the owner's own token. Once the owner writes the token, the
+/// replica accepts it within its short cache bound ("absent" is not cached
+/// longer than a present token).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_never_creates_the_owner_token() {
+    let Some(pool) = pool().await else { return };
+    let run = run_id();
+    let tenant = format!("replica-no-token-{run}");
+    let (owner_store, _lease) = claim_as(&pool, &tenant, &format!("orch-a-{run}"), LONG_TTL).await;
+    let dir = tempfile::tempdir().unwrap();
+    let served = replica(&pool, &tenant, dir.path(), &format!("orch-b-{run}")).await;
+    let listeners = listen(&served, dir.path()).await;
+    let fingerprint = listeners.fingerprint().expect("TLS is on").to_owned();
+    assert_eq!(
+        tenant_token(&owner_store).await,
+        None,
+        "a replica listening on a tenant with no token must not create one"
+    );
+    let token = fresh_token();
+    let refused = wss(listeners.ws_port(), &fingerprint, Some(&token))
+        .await
+        .expect_err("no legacy token is accepted before the owner creates one");
+    assert_eq!(common::refused_status(&refused), Some(401), "{refused:?}");
+
+    rotate_tenant_token(&owner_store, token.clone()).await;
+    let written_at = std::time::Instant::now();
+    let accepted_after = tokio::time::timeout(rotation_bound(), async {
+        loop {
+            if wss(listeners.ws_port(), &fingerprint, Some(&token))
+                .await
+                .is_ok()
+            {
+                return written_at.elapsed();
+            }
+            // timing-guard: poll interval while the replica's token cache expires
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the owner's token connects to the replica within the bound");
+    assert_eq!(tenant_token(&owner_store).await.as_deref(), Some(&*token));
+    eprintln!("owner token created after the replica started: accepted after {accepted_after:?}");
+    served.shutdown().await;
+}
+
 /// A legacy owner token rotated in another process (the owner's
 /// `server.rotateToken`) takes effect on a replica within a few seconds:
 /// the new token connects, the old one is refused, and a connection the old
@@ -888,13 +944,13 @@ async fn a_token_rotated_by_the_owner_takes_effect_on_a_replica_within_seconds()
     let tenant = format!("replica-rotate-{run}");
     let (owner_store, _lease) = claim_as(&pool, &tenant, &format!("orch-a-{run}"), LONG_TTL).await;
     let ws = seed_workspace(&owner_store).await;
+    // The owner created the tenant's token; a replica never does.
+    let old = fresh_token();
+    rotate_tenant_token(&owner_store, old.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let served = replica(&pool, &tenant, dir.path(), &format!("orch-b-{run}")).await;
     let listeners = listen(&served, dir.path()).await;
     let fingerprint = listeners.fingerprint().expect("TLS is on").to_owned();
-    let old = tenant_token(&owner_store)
-        .await
-        .expect("the tenant has a legacy token once a process listens");
     // The old token connects (and the replica caches it), and listens.
     let mut open = wss(listeners.ws_port(), &fingerprint, Some(&old))
         .await
@@ -909,11 +965,7 @@ async fn a_token_rotated_by_the_owner_takes_effect_on_a_replica_within_seconds()
         .await,
     );
 
-    let new = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
+    let new = fresh_token();
     rotate_tenant_token(&owner_store, new.clone()).await;
     let rotated_at = std::time::Instant::now();
 

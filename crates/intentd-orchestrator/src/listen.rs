@@ -741,9 +741,15 @@ pub async fn start_client_listeners_with_public_hosts(
         } else {
             AsyncTokenStore::new(token_source)
         });
-        intent_transport::get_or_create_token(&tokens)
-            .await
-            .map_err(|e| format!("owner token: {e}"))?;
+        // Only the owner creates the token. A replica that created one too
+        // could race the owner's write and leave the owner handing out a
+        // token the store no longer holds; it refuses legacy-token clients
+        // until the owner's token appears, read through its short cache.
+        if !services.is_replica() {
+            intent_transport::get_or_create_token(&tokens)
+                .await
+                .map_err(|e| format!("owner token: {e}"))?;
+        }
         let pairing: Arc<dyn ServerPairingInfo> = Arc::new(Pairing {
             tls_dir: config.tls_dir.clone(),
             tokens: (*tokens).clone(),
