@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.406] - 2026-12-10
+
+### 🐛 Bug Fixes
+
+- *(agents)* Agent help names a cloud sandbox, not an E2B sandbox ([#4297](https://github.com/intent-hq/intentd/pull/4297))
+
+
 ## [0.11.405] - 2026-12-10
 
 ### 📚 Documentation
