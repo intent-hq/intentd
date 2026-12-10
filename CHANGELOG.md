@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.402] - 2026-12-10
+
+### 🐛 Bug Fixes
+
+- *(antigravity)* Serve compact workspace_api description and mark workspace-mcp eager ([#4278](https://github.com/intent-hq/intentd/pull/4278))
+
+
 ## [0.11.401] - 2026-12-10
 
 ### 📚 Documentation
