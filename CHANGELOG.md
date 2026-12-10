@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.414] - 2026-12-10
+
+### 🚀 Features
+
+- *(tunnel)* Let workspace guests forward service ports ([#4321](https://github.com/intent-hq/intentd/pull/4321))
+
+
 ## [0.11.413] - 2026-12-10
 
 ### 📚 Documentation
