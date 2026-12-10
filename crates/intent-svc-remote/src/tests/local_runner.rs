@@ -177,3 +177,19 @@ async fn only_a_runner_logs_this_run_is_quoted() {
         assert!(quoted.contains("memory containment"), "{quoted}");
     }
 }
+
+/// A runner start failure reads as its cause, without the "internal error:"
+/// prefix of the error type (the intent1 re-test read "did not start:
+/// internal error: the runner's intentd did not answer within 60s").
+#[test]
+fn a_start_failure_is_quoted_without_the_internal_error_prefix() {
+    use crate::local_runner::{start_refusal, LocalRunner};
+    let cause =
+        intent_core::Error::Internal("the runner's intentd did not answer within 60s".into());
+    let message = start_refusal(&LocalRunner::default(), &cause).to_string();
+    assert!(
+        message.contains("The local runner did not start: the runner's intentd did not answer"),
+        "{message}"
+    );
+    assert!(!message.contains("internal error"), "{message}");
+}
