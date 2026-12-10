@@ -236,6 +236,12 @@ async fn a_replica_socket_serves_its_methods_and_refuses_the_rest() {
         .await,
     );
     no_gate("client.hello");
+    // The status panel's poll: a replica hosts no agents, so its counts
+    // come from no agent manager.
+    id += 1;
+    let status = uds.rpc(id, "system.status", json!({})).await;
+    assert_eq!(result(&status)["busyAgents"], 0, "{status}");
+    no_gate("system.status");
     id += 1;
     result(
         &uds.rpc(
