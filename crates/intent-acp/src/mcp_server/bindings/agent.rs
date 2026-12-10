@@ -466,7 +466,7 @@ fn check_options(args: &Value, what: &str, accepted: &[&str]) -> Result<(), Stri
 
 /// Where an agent runs, for a create result: `{ target: "local" }` on this
 /// backend, else the placement target with the machine's id and name. A
-/// placed agent with no machine bound (an E2B sandbox starting or gone)
+/// placed agent with no machine bound (a cloud sandbox starting or gone)
 /// reports its target alone, never `local`.
 async fn runs_on(api: &Arc<dyn WorkspaceApi>, ws: &WorkspaceId, agent_id: &str) -> Option<Value> {
     let agent = api
