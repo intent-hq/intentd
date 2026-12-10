@@ -154,6 +154,13 @@ const ONE_SHOT_RETRY_CAP: Duration = Duration::from_secs(3600);
 /// The default [`JobLimits::stop_grace`].
 pub const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(5);
 
+/// The tracing target of the per-run lines: `job run started` and `job run
+/// ended`, at debug, with the run's kind, key, attempt and lease token (the
+/// fencing token of its job lease, unique per run of a job across every
+/// process of the tenant). Off by default; the two-daemon proof enables it
+/// to tell which process ran each run.
+pub const RUN_LOG_TARGET: &str = "intent_services::jobs::runs";
+
 /// The unkeyed job that repairs keyed jobs' rows
 /// ([`reconcile::ReconcileKeyedJobsJob`]).
 pub const RECONCILE_KEYED_JOB: &str = reconcile::RECONCILE_KEYED_JOB;

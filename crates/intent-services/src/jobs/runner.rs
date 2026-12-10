@@ -711,23 +711,48 @@ async fn run_one(
 ) {
     let store = services.store().clone();
     let run = ctx.run().clone();
+    let token = keeper.token();
+    tracing::debug!(
+        target: super::RUN_LOG_TARGET,
+        kind = run.kind,
+        key = run.key,
+        attempt = run.attempt,
+        token,
+        "job run started"
+    );
     let ran = tokio::select! {
         biased;
         () = services.settings_tasks.closed() => None,
         _ = stop.wait_for(|stop| *stop) => None,
         () = keeper.fired() => {
             tracing::info!(kind = run.kind, key = run.key, "job runner: the job lease was lost; the run records nothing");
+            run_ended(&run, token, "lost");
             return;
         }
         ran = keeper.guard_writes(handler.run(ctx)) => Some(ran),
     };
     let Some(ran) = ran else {
         keeper.release(&store).await;
+        run_ended(&run, token, "stopped");
         return;
     };
     let result = result_of(ran.as_ref().copied(), &run, rules);
     finish(&store, &keeper, &run.kind, result).await;
     keeper.release(&store).await;
+    run_ended(&run, token, if ran.is_ok() { "ok" } else { "failed" });
+}
+
+/// The `job run ended` line ([`super::RUN_LOG_TARGET`]) of `run`.
+fn run_ended(run: &intent_store::JobRun, token: u64, outcome: &'static str) {
+    tracing::debug!(
+        target: super::RUN_LOG_TARGET,
+        kind = run.kind,
+        key = run.key,
+        attempt = run.attempt,
+        token,
+        outcome,
+        "job run ended"
+    );
 }
 
 pub(super) async fn finish(store: &Store, keeper: &LeaseKeeper, kind: &str, result: JobResult) {
