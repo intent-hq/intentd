@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.411] - 2026-12-10
+
+### 🐛 Bug Fixes
+
+- Reap the local runner as soon as it exits ([#4308](https://github.com/intent-hq/intentd/pull/4308))
+
+
 ## [0.11.410] - 2026-12-10
 
 ### 🧪 Testing

@@ -1,6 +1,6 @@
 [package]
 name = "intent-acp"
-version = "0.11.410"
+version = "0.11.411"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
