@@ -724,3 +724,120 @@ async fn a_revoked_listener_is_closed_while_pushes_keep_coming() {
     writer.abort();
     served.shutdown().await;
 }
+
+/// `note.create` of `title` in `ws` through a replica socket client.
+async fn create_note(uds: &mut Uds, id: i64, ws: &WorkspaceId, title: &str) {
+    result(
+        &uds.rpc(
+            id,
+            "note.create",
+            json!({ "workspaceId": ws, "title": title, "content": "c" }),
+        )
+        .await,
+    );
+}
+
+/// The `note:created` titles a WSS event stream delivers, until one named
+/// `last` arrives.
+async fn note_titles_until<S>(
+    conn: &mut tokio_tungstenite::WebSocketStream<S>,
+    last: &str,
+) -> Vec<String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::StreamExt as _;
+    let mut seen = Vec::new();
+    tokio::time::timeout(common::wait(), async {
+        loop {
+            match conn.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["method"] != "events.event" {
+                        continue;
+                    }
+                    let event = &frame["params"]["event"];
+                    if event["type"] != "note:created" {
+                        continue;
+                    }
+                    let title = event["data"]["note"]["title"]
+                        .as_str()
+                        .or_else(|| event["data"]["title"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let done = title == last;
+                    seen.push(title);
+                    if done {
+                        return;
+                    }
+                }
+                None | Some(Err(_) | Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => {
+                    panic!("the stream ended before {last:?}; saw {seen:?}")
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {last:?} on the stream; saw {seen:?}"));
+    seen
+}
+
+/// A guest removed from a workspace in another process (the owner) stops
+/// receiving that workspace's events on its replica stream at once. The
+/// owner's unshare event never reaches the replica's bus, so the replica
+/// must not answer from a cached visibility verdict: it re-reads the
+/// guest's membership through the store for each event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_removed_by_the_owner_stops_getting_replica_events_at_once() {
+    let Some(pool) = pool().await else { return };
+    let run = run_id();
+    let tenant = format!("replica-unshare-{run}");
+    let (owner_store, _lease) = claim_as(&pool, &tenant, &format!("orch-a-{run}"), LONG_TTL).await;
+    let removed_from = seed_workspace(&owner_store).await;
+    let kept = seed_workspace(&owner_store).await;
+    let (guest, token) =
+        seed_credentialed(&pool, &tenant, &owner_store, &removed_from, false).await;
+    owner_store
+        .add_workspace_member(&kept, &guest, intent_core::WorkspaceRole::Collaborator)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let served = replica(&pool, &tenant, dir.path(), &format!("orch-b-{run}")).await;
+    let listeners = listen(&served, dir.path()).await;
+    let fingerprint = listeners.fingerprint().expect("TLS is on").to_owned();
+    let mut conn = wss(listeners.ws_port(), &fingerprint, Some(&token))
+        .await
+        .expect("the guest connects to the replica");
+    result(
+        &ws_rpc(
+            &mut conn,
+            1,
+            "events.subscribe",
+            json!({ "eventTypes": ["note:*"] }),
+        )
+        .await,
+    );
+
+    let mut uds = Uds::connect(listeners.socket_path()).await;
+    // The guest sees the workspace before the removal.
+    create_note(&mut uds, 1, &removed_from, "before removal").await;
+    assert_eq!(
+        note_titles_until(&mut conn, "before removal").await,
+        ["before removal"]
+    );
+
+    // The owner removes the guest; only the store says so.
+    assert!(owner_store
+        .remove_workspace_member(&removed_from, &guest)
+        .await
+        .unwrap());
+    create_note(&mut uds, 2, &removed_from, "after removal").await;
+    create_note(&mut uds, 3, &kept, "still shared").await;
+    assert_eq!(
+        note_titles_until(&mut conn, "still shared").await,
+        ["still shared"],
+        "the removed workspace's event must not reach the guest"
+    );
+    served.shutdown().await;
+}
