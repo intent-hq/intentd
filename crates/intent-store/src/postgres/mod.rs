@@ -84,6 +84,7 @@ mod events;
 mod forge_budget;
 #[cfg(test)]
 mod future_size_tests;
+mod guest_connections;
 mod homes;
 mod hook_jobs;
 mod hooks;

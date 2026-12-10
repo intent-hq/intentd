@@ -773,7 +773,8 @@ CREATE TABLE IF NOT EXISTS forge_budget (
 -- below a cap and both insert. The row holds no count: the count is read
 -- from the quota's own rows under the lock, so nothing can drift. Scopes:
 -- 'pr-monitor' (lock_key: the agent id; its active monitors) and
--- 'invite-nonce' (lock_key ''; the tenant's outstanding nonces). SQLite
+-- 'invite-nonce' (lock_key ''; the tenant's outstanding nonces) and
+-- 'guest-connection' (lock_key ''; the tenant's guest connections). SQLite
 -- (desktop) has one writer, so its transaction alone serializes the count.
 -- A row outlives its agent: one key-sized row per agent that ever admitted
 -- a monitor, and deleting it could race a concurrent seed.
@@ -782,8 +783,30 @@ CREATE TABLE IF NOT EXISTS quota_lock (
     scope text NOT NULL,
     lock_key text NOT NULL,
     PRIMARY KEY (tenant_id, scope, lock_key),
-    CHECK (scope IN ('pr-monitor', 'invite-nonce'))
+    CHECK (scope IN ('pr-monitor', 'invite-nonce', 'guest-connection'))
 );
+
+-- Postgres only (orchestrator mode): one row per live guest connection
+-- (a per-principal credential's WSS connection), so the guest connection
+-- caps (`sharing.maxConnectionsPerGuest`, `sharing.maxGuestConnections`)
+-- hold across every process serving the tenant. `holder` names the
+-- listener that admitted it (random per listener); the holder renews
+-- `expires_at` while it runs and deletes its rows when the connection or
+-- the listener closes. A row past `expires_at` (its process crashed or lost
+-- the database) does not count and is swept by the next admission. Times
+-- are the database clock (`clock_timestamp()`), never a process's.
+-- Admission locks the 'guest-connection' quota row first. SQLite (desktop)
+-- is one process: it counts in memory.
+CREATE TABLE IF NOT EXISTS guest_connection (
+    tenant_id text NOT NULL,
+    seat_id text NOT NULL,
+    principal_id text NOT NULL,
+    holder text NOT NULL,
+    expires_at timestamptz NOT NULL,
+    PRIMARY KEY (tenant_id, seat_id)
+);
+CREATE INDEX IF NOT EXISTS guest_connection_holder ON guest_connection (tenant_id, holder);
+CREATE INDEX IF NOT EXISTS guest_connection_principal ON guest_connection (tenant_id, principal_id);
 
 -- sqlite: 0204_invite_nonce.sql
 CREATE TABLE IF NOT EXISTS invite_nonce (

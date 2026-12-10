@@ -58,6 +58,8 @@ mod event_append;
 mod events;
 #[path = "postgres_backend/forge_budget.rs"]
 mod forge_budget;
+#[path = "postgres_backend/guest_connections.rs"]
+mod guest_connections;
 #[path = "postgres_backend/harness.rs"]
 mod harness;
 #[path = "postgres_backend/homes.rs"]

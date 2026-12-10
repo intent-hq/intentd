@@ -550,6 +550,9 @@ struct Running {
     /// Its client-event publisher holds the tenant's API until stopped,
     /// and the tenant's `Services` hold the registry.
     reverse: Arc<PrimaryReverseRegistry>,
+    /// The listener's guest seats in the tenant's store, given back once
+    /// its connections closed; `None` on a store that shares none.
+    guest_seats: Option<Arc<StoreGuestSeats>>,
 }
 
 /// Guarantees [`ListenersStop::stopped`] resolves even if the teardown task
@@ -575,6 +578,7 @@ impl ListenersStop {
             ws,
             stop_socket,
             reverse,
+            guest_seats,
         }) = running
         else {
             return;
@@ -584,6 +588,9 @@ impl ListenersStop {
             let _notify = NotifyStopped(stopped);
             ws.stop().await;
             drop(ws);
+            if let Some(seats) = guest_seats {
+                seats.stop().await;
+            }
             let _ = stop_socket.send(());
             if let Err(error) = reverse.shutdown_publisher().await {
                 tracing::warn!(%error, "the client-event publisher did not stop cleanly");
@@ -771,6 +778,15 @@ pub async fn start_client_listeners_with_public_hosts(
         (ws, Some(pairing))
     };
     ws.install_connection_set(hook.clone());
+    // The guest connection caps count every process's guests in the
+    // tenant's store, so the owner and its replicas share them.
+    let guest_seats = services
+        .store()
+        .shares_guest_seats()
+        .then(|| StoreGuestSeats::start(services.store().clone(), GUEST_SEAT_TTL));
+    if let Some(seats) = &guest_seats {
+        ws.install_guest_seats(seats.clone());
+    }
     attach_tenant_surfaces(
         services,
         &api,
@@ -835,6 +851,7 @@ pub async fn start_client_listeners_with_public_hosts(
             ws,
             stop_socket,
             reverse,
+            guest_seats,
         }))),
         stopped: Arc::new(tokio::sync::watch::channel(false).0),
     };
@@ -881,6 +898,9 @@ fn attach_tenant_surfaces(
         .with_reverse_registry(reverse.clone()),
     ));
 }
+
+mod guest_seats;
+pub use guest_seats::{StoreGuestSeats, GUEST_SEAT_TTL};
 
 #[cfg(test)]
 mod tests;
