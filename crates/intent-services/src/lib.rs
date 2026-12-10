@@ -38241,13 +38241,12 @@ impl WorkspaceApi for Services {
             // audio, the transcript text or a key.
             let request_id = parsed.request_id.as_deref().unwrap_or("-");
             let started = std::time::Instant::now();
-            let whisper_model = if injected.is_none()
-                && provider == intent_voice::VoiceProvider::Whisper
-            {
-                Some(self.voice_whisper_model().await)
-            } else {
-                None
-            };
+            let whisper_model =
+                if injected.is_none() && provider == intent_voice::VoiceProvider::Whisper {
+                    Some(self.voice_whisper_model().await)
+                } else {
+                    None
+                };
             tracing::info!(
                 target: "intent_voice::transcribe",
                 request_id,

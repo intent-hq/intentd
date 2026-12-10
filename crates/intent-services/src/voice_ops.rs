@@ -508,7 +508,10 @@ mod tests {
                 .unwrap()
                 .request_id
         };
-        assert_eq!(parse(json!("dict-7f3a91c2b04e")).as_deref(), Some("dict-7f3a91c2b04e"));
+        assert_eq!(
+            parse(json!("dict-7f3a91c2b04e")).as_deref(),
+            Some("dict-7f3a91c2b04e")
+        );
         assert_eq!(parse(json!("  a.b:c_d-1  ")).as_deref(), Some("a.b:c_d-1"));
         assert_eq!(parse(json!("has space")), None);
         assert_eq!(parse(json!("line\nbreak")), None);
@@ -517,7 +520,9 @@ mod tests {
         assert_eq!(parse(json!(42)), None);
         assert_eq!(parse(json!(null)), None);
         assert_eq!(
-            parse_request(&json!({ "audio": b64(b"hi") })).unwrap().request_id,
+            parse_request(&json!({ "audio": b64(b"hi") }))
+                .unwrap()
+                .request_id,
             None
         );
     }
@@ -530,9 +535,15 @@ mod tests {
             ),
             "voice api error: error sending request for url (<url>)"
         );
-        assert_eq!(log_safe_detail("fal.ai returned 500"), "fal.ai returned 500");
+        assert_eq!(
+            log_safe_detail("fal.ai returned 500"),
+            "fal.ai returned 500"
+        );
         let long = "e".repeat(MAX_LOG_DETAIL_CHARS + 50);
-        assert_eq!(log_safe_detail(&long).chars().count(), MAX_LOG_DETAIL_CHARS + 1);
+        assert_eq!(
+            log_safe_detail(&long).chars().count(),
+            MAX_LOG_DETAIL_CHARS + 1
+        );
     }
 
     #[test]
