@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.404] - 2026-12-10
+
+### 🐛 Bug Fixes
+
+- Bound a replica's legacy token cache to 2 s ([#4293](https://github.com/intent-hq/intentd/pull/4293))
+
+
 ## [0.11.403] - 2026-12-10
 
 ### 🐛 Bug Fixes
