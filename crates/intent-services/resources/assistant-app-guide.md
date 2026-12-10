@@ -1635,6 +1635,18 @@ tabs to the right**. When any open tab belongs to an archived workspace, the men
 also offers **Close all archived**, which closes every archived tab, including
 the clicked one. Older versions may not show it.
 
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/workspace/utils/workspace-tab-navigation.ts; src/shared/keyboard-shortcut-bindings.ts; messages/en.json. -->
+
+Use **Close Active Pane** (default **Cmd+W** on macOS, **Ctrl+W** on
+Windows/Linux) to close extra panels and stacked tabs inside a workspace until
+one open panel with one closable tab remains. On that final panel, **Cmd+W** /
+**Ctrl+W** leaves the panel intact and closes the workspace tab instead (and
+closes the window if no workspace tab remains), so reopening the workspace
+restores its last panel. Non-closable tabs stop the cascade, and already-empty
+workspaces close the workspace tab. Older versions may differ: earlier builds
+emptied the last panel before closing the workspace tab. Use **Cmd+Shift+W**
+(**Ctrl+Shift+W**) to close the workspace tab directly.
+
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/recent-agents/RecentAgentSwitcher.svelte; src/features/recent-agents/RecentAgentCard.svelte; src/features/recent-agents/main/recent-agents.ipc.ts; src/shared/recent-agents.ts; src/shared/keyboard-shortcut-bindings.ts; src/store/renderer/slices/recent-agents/sagas/recent-agents-saga.ts. -->
 
 Pending frontend release (not in current builds): to jump between agents,
