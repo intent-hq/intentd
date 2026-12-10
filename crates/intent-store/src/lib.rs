@@ -279,7 +279,8 @@ pub use event_repo::{CommittedEvents, EventQuery, EventSeq, NewEvent, NoHandOff,
 pub use event_subscription_repo::PersistedEventSubscription;
 pub use executor_repo::ExecutorRevocation;
 pub use hook_job_repo::{
-    hook_job_schedule, HookPendingWakes, HOOK_JOB_FALLBACK_PERIOD, HOOK_JOB_KIND, HOOK_KEYED_KIND,
+    hook_job_schedule, HookColumn, HookPendingWakes, HookRunEnd, HookRunRecord,
+    HOOK_JOB_FALLBACK_PERIOD, HOOK_JOB_KIND, HOOK_KEYED_KIND,
 };
 pub use hook_repo::ActiveHookMetadata;
 pub use host_membership_repo::{
