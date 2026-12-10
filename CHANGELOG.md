@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.409] - 2026-12-10
+
+### 🐛 Bug Fixes
+
+- *(jobs)* Release a job lease a stopped take committed ([#4309](https://github.com/intent-hq/intentd/pull/4309))
+
+
 ## [0.11.408] - 2026-12-10
 
 ### 🚀 Features
