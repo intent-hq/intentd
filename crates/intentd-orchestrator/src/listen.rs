@@ -730,9 +730,13 @@ pub async fn start_client_listeners_with_public_hosts(
     } else {
         let tls = intent_transport::ensure_tls_certificate(&config.tls_dir)
             .map_err(|e| format!("TLS certificate in {}: {e}", config.tls_dir.display()))?;
-        let tokens = Arc::new(AsyncTokenStore::new(Arc::new(SecretTokenStore::new(
-            services.secret_source(),
-        ))));
+        // A replica follows the owner's rotations through a short cache.
+        let token_source = Arc::new(SecretTokenStore::new(services.secret_source()));
+        let tokens = Arc::new(if services.is_replica() {
+            AsyncTokenStore::new_for_replica(token_source)
+        } else {
+            AsyncTokenStore::new(token_source)
+        });
         intent_transport::get_or_create_token(&tokens)
             .await
             .map_err(|e| format!("owner token: {e}"))?;
