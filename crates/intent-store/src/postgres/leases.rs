@@ -237,8 +237,9 @@ impl PgStore {
     }
 
     /// Releases `old` and acquires `new`'s key in one writer transaction:
-    /// the release's row lock holds off every other acquire of the key until
-    /// the commit, when the key is held again (`Store::take_lease_for_tests`).
+    /// the tenant writer lock (which every acquire takes) and the release's
+    /// row lock hold off every other acquire of the key until the commit,
+    /// when the key is held again (`Store::take_lease_for_tests`).
     #[cfg(any(test, feature = "test-support"))]
     pub async fn lease_take_for_tests(&self, old: &Lease, new: &Lease) -> Result<Option<u64>> {
         let ttl = ttl_millis(new.ttl())?;

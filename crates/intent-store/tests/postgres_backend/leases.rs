@@ -432,7 +432,9 @@ async fn a_test_take_hands_the_key_over_with_no_window_for_a_standby() {
         tokio::spawn(async move {
             let mut won = Vec::new();
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Some(lease) = b.acquire_lease(SCOPE, "", TTL).await.unwrap() {
+                // A busy store (writer lock contention) is a lost try, not
+                // a win; only an acquired lease fails the test.
+                if let Ok(Some(lease)) = b.acquire_lease(SCOPE, "", TTL).await {
                     won.push(lease.token());
                 }
             }
