@@ -41,6 +41,12 @@ const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// upgrades cheap without turning token rotations into a long propagation
 /// window.
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Token cache TTL of a replica (stage D): the token lives in the tenant's
+/// shared secret store and the owner rotates it, so a replica's cache is the
+/// only thing between a rotation and this process. Matched to the replica's
+/// credential re-check (`replica_gate::CREDENTIAL_RECHECK`), it bounds how
+/// long a replica follows a rotated-out token to about two re-checks.
+pub const REPLICA_CACHE_TTL: Duration = Duration::from_secs(2);
 /// Rate-limit window for the `secret-store load/write timed out` warning so a
 /// wedged backing store doesn't drown the daemon log.
 const DEFAULT_WARN_INTERVAL: Duration = Duration::from_secs(60);
@@ -175,6 +181,19 @@ impl AsyncTokenStore {
             DEFAULT_LOAD_TIMEOUT,
             DEFAULT_WRITE_TIMEOUT,
             DEFAULT_CACHE_TTL,
+            DEFAULT_WARN_INTERVAL,
+        )
+    }
+
+    /// Wrap `inner` with the production timeouts and a replica's short
+    /// cache ([`REPLICA_CACHE_TTL`]): another process rotates the token, and
+    /// a write there does not reach this process's cache.
+    pub fn new_for_replica(inner: Arc<dyn TokenStore>) -> Self {
+        Self::with_timings(
+            inner,
+            DEFAULT_LOAD_TIMEOUT,
+            DEFAULT_WRITE_TIMEOUT,
+            REPLICA_CACHE_TTL,
             DEFAULT_WARN_INTERVAL,
         )
     }
