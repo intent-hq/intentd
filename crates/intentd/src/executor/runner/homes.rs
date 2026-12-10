@@ -338,15 +338,47 @@ impl Runner {
             wip: pushed.map(|p| p.wip.clone()),
             error,
         };
-        let Some(home) = self.leased_home(&frame.workspace_id, &frame.home_id) else {
-            return reply(
-                HomePushOutcome::Failed,
-                None,
-                Some(format!(
-                    "{NODE_HOME_UNKNOWN}: this machine holds no home {}",
-                    frame.home_id
-                )),
-            );
+        let home = if let Some(home) = self.leased_home(&frame.workspace_id, &frame.home_id) {
+            home
+        } else {
+            // Serialize with any in-flight `home_open`, `resume_leased_homes`,
+            // or `purge_idle_homes` so a push arriving mid-purge sees either
+            // the live home or the finished `idle-purged` tombstone.
+            let _opening = self.inner.home_opens.lock().await;
+            if let Some(home) = self.leased_home(&frame.workspace_id, &frame.home_id) {
+                home
+            } else {
+                let leased = lock(&self.inner.homes).lease.contains(&frame.home_id);
+                let recorded_other_ws = self
+                    .inner
+                    .checkouts
+                    .homes()
+                    .into_iter()
+                    .find(|(id, _)| id == &frame.home_id)
+                    .and_then(|(_, workspace)| workspace)
+                    .is_some_and(|workspace| workspace != frame.workspace_id);
+                if leased
+                    && !recorded_other_ws
+                    && self.inner.checkouts.existing_home(&frame.home_id).is_none()
+                    && self
+                        .inner
+                        .checkouts
+                        .read_home_idle_purge(&frame.home_id)
+                        .is_some()
+                {
+                    // An idle-purged leased home has no checkout on disk and
+                    // no unpushed local work beyond the hub's refs.
+                    return reply(HomePushOutcome::Pushed, None, None);
+                }
+                return reply(
+                    HomePushOutcome::Failed,
+                    None,
+                    Some(format!(
+                        "{NODE_HOME_UNKNOWN}: this machine holds no home {}",
+                        frame.home_id
+                    )),
+                );
+            }
         };
         self.touch_home_activity(&home.of.home_id, false);
         let deadline = tokio::time::Instant::now() + PUSH_TIMEOUT;
@@ -700,27 +732,30 @@ impl Runner {
                     }
                 }
             }
-            let closed_opened = {
-                let _opening = self.inner.home_opens.lock().await;
-                if self
-                    .inner
-                    .checkouts
-                    .home_last_used(&home_id)
-                    .is_none_or(|ts| ts > cutoff)
-                    || self.home_is_busy(&home_id)
-                {
-                    continue;
-                }
-                // Remove from `open` while keeping `home_id` in `lease` so a
-                // later `homeOpen` recreates it cleanly.
-                let removed = lock(&self.inner.homes).open.remove(&home_id);
-                if let Some(opened) = &removed {
-                    lock(&opened.setup_stop).take();
-                    opened.closed.send_replace(true);
-                    lock(&opened.events_watch).take();
-                }
-                removed
-            };
+            // Hold `home_opens` across removing from `homes.open`, forgetting
+            // hidden records, and deleting the checkout on disk so no
+            // concurrent `home_open` or `resume_leased_homes` can reopen the
+            // home before its worktree is purged.
+            let _opening = self.inner.home_opens.lock().await;
+            if self
+                .inner
+                .checkouts
+                .home_last_used(&home_id)
+                .is_none_or(|ts| ts > cutoff)
+                || self.home_is_busy(&home_id)
+            {
+                continue;
+            }
+            // Remove from `open` while keeping `home_id` in `lease` so a
+            // later `homeOpen` recreates it cleanly.
+            let closed_opened = lock(&self.inner.homes).open.remove(&home_id);
+            if let Some(opened) = &closed_opened {
+                lock(&opened.setup_stop).take();
+                opened.closed.send_replace(true);
+                lock(&opened.events_watch).take();
+            }
+            #[cfg(test)]
+            self.inner.checkouts.before_home_idle_purge(&home_id).await;
             let forget_path = closed_opened
                 .as_ref()
                 .map_or(worktree.as_path(), |h| h.worktree.as_path());

@@ -4889,17 +4889,29 @@ impl Runner {
     pub(super) async fn sweep_checkouts(&self, candidates: Vec<AgentId>) -> Vec<AgentId> {
         let mut swept = Vec::new();
         for agent_id in candidates {
-            {
-                let mut state = lock(&self.inner.state);
-                if state.launched.contains(&agent_id)
-                    || state.agents.contains_key(&agent_id)
-                    || state.exiting.contains_key(&agent_id)
-                    || state.finalizing.contains_key(&agent_id)
-                    || !state.live_sharers(&agent_id).is_empty()
+            let claimed = loop {
+                let notified = self.inner.swept.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 {
-                    continue;
+                    let mut state = lock(&self.inner.state);
+                    if state.launched.contains(&agent_id)
+                        || state.agents.contains_key(&agent_id)
+                        || state.exiting.contains_key(&agent_id)
+                        || state.finalizing.contains_key(&agent_id)
+                        || !state.live_sharers(&agent_id).is_empty()
+                    {
+                        break false;
+                    }
+                    if !state.sweeping.contains(&agent_id) {
+                        state.sweeping.insert(agent_id.clone());
+                        break true;
+                    }
                 }
-                state.sweeping.insert(agent_id.clone());
+                notified.await;
+            };
+            if !claimed {
+                continue;
             }
             #[cfg(test)]
             self.inner.checkouts.before_sweep_removal(&agent_id).await;
@@ -4994,6 +5006,11 @@ impl Runner {
                 runner: self.clone(),
                 agent_id: agent_id.clone(),
             };
+            #[cfg(test)]
+            self.inner
+                .checkouts
+                .before_agent_idle_purge(&agent_id)
+                .await;
             let serial = self.push_lock(&agent_id);
             let _serial = serial.lock().await;
             if self
@@ -5545,13 +5562,12 @@ async fn run_turn(
         }
     }
     let notice = lock(&agent.notice).take();
-    if let Some(notice) = notice {
-        match serde_json::from_value(serde_json::json!({ "type": "text", "text": notice })) {
+    let mut pending_purge_ack = None;
+    if let Some(notice_text) = &notice {
+        match serde_json::from_value(serde_json::json!({ "type": "text", "text": notice_text })) {
             Ok(block) => {
                 blocks.insert(0, block);
-                if let Some(ack) = lock(&agent.pending_purge_ack).take() {
-                    ack();
-                }
+                pending_purge_ack = lock(&agent.pending_purge_ack).take();
             }
             Err(error) => {
                 tracing::warn!(error = %error, "node: the checkout notice is not a prompt block");
@@ -5567,14 +5583,31 @@ async fn run_turn(
     )
     .await
     {
-        Ok(outcome) => (
-            serde_json::to_value(outcome.stop_reason)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_else(|| "end_turn".to_owned()),
-            None,
-        ),
+        Ok(outcome) => {
+            if let Some(ack) = pending_purge_ack {
+                ack();
+            }
+            (
+                serde_json::to_value(outcome.stop_reason)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "end_turn".to_owned()),
+                None,
+            )
+        }
         Err(error) => {
+            if let Some(notice_text) = notice {
+                let mut slot = lock(&agent.notice);
+                if slot.is_none() {
+                    *slot = Some(notice_text);
+                }
+            }
+            if let Some(ack) = pending_purge_ack {
+                let mut slot = lock(&agent.pending_purge_ack);
+                if slot.is_none() {
+                    *slot = Some(ack);
+                }
+            }
             if agent
                 .shutdown_stop
                 .load(std::sync::atomic::Ordering::SeqCst)

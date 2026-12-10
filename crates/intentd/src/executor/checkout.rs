@@ -336,6 +336,22 @@ pub(super) trait Checkouts: Send + Sync {
         let _ = agent_id;
         Box::pin(async {})
     }
+
+    /// Test seam: runs during `purge_idle_homes` after removing the home from
+    /// `homes.open` and before deleting the checkout on disk.
+    #[cfg(test)]
+    fn before_home_idle_purge<'a>(&'a self, home_id: &'a HomeId) -> BoxFuture<'a, ()> {
+        let _ = home_id;
+        Box::pin(async {})
+    }
+
+    /// Test seam: runs during `purge_idle_agents` while holding `state.sweeping`
+    /// and before deleting the checkout on disk.
+    #[cfg(test)]
+    fn before_agent_idle_purge<'a>(&'a self, agent_id: &'a AgentId) -> BoxFuture<'a, ()> {
+        let _ = agent_id;
+        Box::pin(async {})
+    }
 }
 
 /// Worktrees in the node's per-repository bare caches.
@@ -1210,6 +1226,22 @@ pub(super) struct PlainCheckouts {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    /// Holds the next idle home purge between removing from `homes.open` and
+    /// deleting the checkout on disk.
+    pub(super) hold_home_purge: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    /// Holds the next idle agent purge while holding `state.sweeping` and
+    /// before deleting the checkout on disk.
+    pub(super) hold_agent_purge: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 
 /// Beside the test home directories (so it outlives a removed checkout):
@@ -1271,6 +1303,8 @@ impl PlainCheckouts {
             prepared_homes: std::sync::Mutex::default(),
             hold_prepare: std::sync::Mutex::default(),
             hold_discard: std::sync::Mutex::default(),
+            hold_home_purge: std::sync::Mutex::default(),
+            hold_agent_purge: std::sync::Mutex::default(),
         })
     }
 
@@ -1460,6 +1494,26 @@ impl Checkouts for PlainCheckouts {
     fn before_sweep_removal<'a>(&'a self, _agent_id: &'a AgentId) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let hold = self.hold_sweep.lock().unwrap().take();
+            if let Some((entered, release)) = hold {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        })
+    }
+
+    fn before_home_idle_purge<'a>(&'a self, _home_id: &'a HomeId) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let hold = self.hold_home_purge.lock().unwrap().take();
+            if let Some((entered, release)) = hold {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        })
+    }
+
+    fn before_agent_idle_purge<'a>(&'a self, _agent_id: &'a AgentId) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let hold = self.hold_agent_purge.lock().unwrap().take();
             if let Some((entered, release)) = hold {
                 let _ = entered.send(());
                 let _ = release.await;

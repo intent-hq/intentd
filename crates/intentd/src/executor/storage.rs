@@ -713,16 +713,17 @@ pub(super) struct HomePurgeRecreated {
 /// Atomically write `bytes` to `path` with mode `0600`.
 fn write_atomic_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write as _;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp_name = path
         .file_name()
         .map(std::ffi::OsString::from)
         .unwrap_or_default();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
     let scratch = path.with_file_name(tmp_name);
     let written = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&scratch)
         .and_then(|mut f| f.write_all(bytes))
@@ -2832,5 +2833,36 @@ mod tests {
             storage.remove_home(&hid).unwrap();
             assert!(!root.join(HOMES).join(&hid.0).exists());
         }
+    }
+
+    #[test]
+    fn concurrent_touch_agent_writes_never_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("exec");
+        let storage = std::sync::Arc::new(Storage::open(&root, None).unwrap());
+        let id = AgentId::from("concurrent-touch");
+        let _ = storage.agent_dir(&id).unwrap();
+        let mut handles = Vec::new();
+        for t in 0..16u64 {
+            let storage = storage.clone();
+            let id = id.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..20u64 {
+                    let ts = std::time::UNIX_EPOCH
+                        + std::time::Duration::from_secs(1_700_000_000 + t * 100 + i);
+                    storage.touch_agent(&id, ts).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(storage.agent_last_used(&id).is_some());
+        let leftovers: Vec<_> = std::fs::read_dir(root.join(AGENTS).join(&id.0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     }
 }
