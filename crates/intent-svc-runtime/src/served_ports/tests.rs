@@ -91,7 +91,11 @@ fn daemon_ports_are_never_served_and_output_is_sorted_and_unique() {
         v4(Ipv4Addr::LOCALHOST, 3000, 4),
     ];
     assert_eq!(
-        served_ports(&listeners, &keys(&[1, 2, 3, 4]), &[9000].into_iter().collect()),
+        served_ports(
+            &listeners,
+            &keys(&[1, 2, 3, 4]),
+            &[9000].into_iter().collect()
+        ),
         vec![3000, 4000]
     );
 }
@@ -191,8 +195,8 @@ mod linux {
             .iter()
             .find(|l| l.port == port)
             .expect("listener in the sock_diag dump");
-        let bindv6only = std::fs::read_to_string("/proc/sys/net/ipv6/bindv6only")
-            .is_ok_and(|s| s.trim() == "1");
+        let bindv6only =
+            std::fs::read_to_string("/proc/sys/net/ipv6/bindv6only").is_ok_and(|s| s.trim() == "1");
         assert_eq!(row.dual_stack, Some(!bindv6only));
     }
 

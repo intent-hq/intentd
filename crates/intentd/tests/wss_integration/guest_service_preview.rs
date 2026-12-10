@@ -100,7 +100,12 @@ async fn await_served_ports(srv: &Server, ws: &WorkspaceId, id: &str, want: Opti
     let deadline =
         tokio::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(30));
     while tokio::time::Instant::now() < deadline {
-        let status = owner(srv, "script.status", json!({"workspaceId":ws,"scriptId":id})).await;
+        let status = owner(
+            srv,
+            "script.status",
+            json!({"workspaceId":ws,"scriptId":id}),
+        )
+        .await;
         let runtime = status["result"]["runtime"].clone();
         let runtime = if runtime.is_null() {
             status["result"].clone()
@@ -136,7 +141,9 @@ async fn guest_service_preview_tunnel_reaches_only_served_ports() {
         .unwrap();
 
     // Support discovery: `client.hello` and `system.capabilities`.
-    let hello = guest.call("client.hello", json!({"name":"Guest preview"})).await;
+    let hello = guest
+        .call("client.hello", json!({"name":"Guest preview"}))
+        .await;
     assert_eq!(
         hello["result"]["server"]["capabilities"]["guestServicePreview"], 1,
         "{hello}"
@@ -202,10 +209,13 @@ async fn guest_service_preview_tunnel_reaches_only_served_ports() {
             .env("PREVIEW_CHILD", "1"),
     )
     .unwrap();
-    let listening = tokio::time::Instant::now()
-        + intentd_test_support::test_timeout(Duration::from_secs(15));
+    let listening =
+        tokio::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(15));
     while !dir.path().join("unrelated.pid").exists() {
-        assert!(tokio::time::Instant::now() < listening, "unrelated server never listened");
+        assert!(
+            tokio::time::Instant::now() < listening,
+            "unrelated server never listened"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await; // timing-guard: waiting for a child process's pidfile
     }
 
@@ -217,7 +227,10 @@ async fn guest_service_preview_tunnel_reaches_only_served_ports() {
 
     // The served port opens and relays.
     send_tunnel(&mut tunnel, Frame::Open { stream_id: 1, port }).await;
-    assert_eq!(tunnel_frame(&mut tunnel).await, Frame::OpenOk { stream_id: 1 });
+    assert_eq!(
+        tunnel_frame(&mut tunnel).await,
+        Frame::OpenOk { stream_id: 1 }
+    );
     send_tunnel(
         &mut tunnel,
         Frame::Data {
@@ -275,7 +288,10 @@ async fn guest_service_preview_tunnel_reaches_only_served_ports() {
         json!({"workspaceId":ws,"scriptId":script_id}),
     )
     .await;
-    assert_eq!(tunnel_frame(&mut tunnel).await, Frame::Close { stream_id: 1 });
+    assert_eq!(
+        tunnel_frame(&mut tunnel).await,
+        Frame::Close { stream_id: 1 }
+    );
     let pid = detached.pid().expect("detached server pid");
     assert!(
         nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok(),

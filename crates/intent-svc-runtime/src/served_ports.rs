@@ -79,7 +79,9 @@ pub(crate) fn served_ports(
 /// Whether the socket that accepts `127.0.0.1:<port>` belongs to `tree`.
 pub(crate) fn port_owned(listeners: &[Listener], tree: &HashSet<SocketKey>, port: u16) -> bool {
     let on_port = || listeners.iter().filter(move |l| l.port == port);
-    let mut ipv4 = on_port().filter(|l| accepts_ipv4_loopback(l.addr)).peekable();
+    let mut ipv4 = on_port()
+        .filter(|l| accepts_ipv4_loopback(l.addr))
+        .peekable();
     if ipv4.peek().is_some() {
         return ipv4.all(|l| tree.contains(&l.key));
     }
@@ -139,7 +141,10 @@ impl Snapshot {
     /// The sockets held by `root` and its descendants.
     #[cfg_attr(
         not(target_os = "macos"),
-        expect(clippy::unused_self, reason = "only the macOS reader keeps a process table")
+        expect(
+            clippy::unused_self,
+            reason = "only the macOS reader keeps a process table"
+        )
     )]
     fn tree(&self, root: u32) -> HashSet<SocketKey> {
         #[cfg(target_os = "linux")]
@@ -396,14 +401,8 @@ mod linux {
             request[body + 4..body + 8].copy_from_slice(&(1u32 << TCP_LISTEN).to_ne_bytes());
             // SAFETY: `request` is a valid buffer of the given length; a
             // netlink socket with no address sends to the kernel.
-            let sent = unsafe {
-                libc::send(
-                    fd.as_raw_fd(),
-                    request.as_ptr().cast(),
-                    request.len(),
-                    0,
-                )
-            };
+            let sent =
+                unsafe { libc::send(fd.as_raw_fd(), request.as_ptr().cast(), request.len(), 0) };
             if sent < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -411,7 +410,8 @@ mod linux {
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 // SAFETY: `buf` is a valid writable buffer of its length.
-                let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+                let n =
+                    unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
                 let Ok(n) = usize::try_from(n) else {
                     return Err(std::io::Error::last_os_error());
                 };
@@ -429,7 +429,8 @@ mod linux {
             mut data: &[u8],
             out: &mut Vec<Listener>,
         ) -> std::io::Result<bool> {
-            let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "short sock_diag message");
+            let bad =
+                || std::io::Error::new(std::io::ErrorKind::InvalidData, "short sock_diag message");
             while data.len() >= NLMSG_HDR_LEN {
                 let len = u32::from_ne_bytes(data[0..4].try_into().expect("4 bytes")) as usize;
                 let kind = u16::from_ne_bytes(data[4..6].try_into().expect("2 bytes"));
@@ -580,7 +581,9 @@ mod macos {
                     }
                 }
             }
-            tree.into_iter().flat_map(|pid| self.sockets_of(pid)).collect()
+            tree.into_iter()
+                .flat_map(|pid| self.sockets_of(pid))
+                .collect()
         }
     }
 

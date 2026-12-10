@@ -37809,7 +37809,10 @@ impl WorkspaceApi for Services {
         port: u16,
     ) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async move {
-            match self.guest_preview_member(&principal_id, &workspace_id).await {
+            match self
+                .guest_preview_member(&principal_id, &workspace_id)
+                .await
+            {
                 Ok(()) => {}
                 Err(Error::Forbidden(_) | Error::NotFound(_)) => return Ok(false),
                 Err(e) => return Err(e),

@@ -557,12 +557,20 @@ pub(crate) async fn run_tunnel_connection<S>(
                                 .await
                                 .unwrap_or(false)
                         {
-                            tracing::info!(stream_id, port, "tunnel OPEN refused: port not served for this guest");
+                            tracing::info!(
+                                stream_id,
+                                port,
+                                "tunnel OPEN refused: port not served for this guest"
+                            );
                             let refusal = Frame::OpenErr {
                                 stream_id: *stream_id,
                                 message: NOT_SHARED.to_string(),
                             };
-                            if sink.send(Message::Binary(refusal.encode().into())).await.is_err() {
+                            if sink
+                                .send(Message::Binary(refusal.encode().into()))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                             continue;
@@ -684,7 +692,11 @@ where
             .filter(|(_, handle)| handle.port == port)
             .map(|(id, _)| *id)
             .collect();
-        tracing::info!(port, streams = revoked.len(), "closing guest tunnel streams: port no longer served");
+        tracing::info!(
+            port,
+            streams = revoked.len(),
+            "closing guest tunnel streams: port no longer served"
+        );
         for stream_id in revoked {
             if let Some(handle) = streams.remove(&stream_id) {
                 handle.abort.abort();
