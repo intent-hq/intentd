@@ -78,6 +78,12 @@ const RELEASE_SQL: &str = "UPDATE lease \
      WHERE tenant_id = $1 AND scope = $2 AND lease_key = $3 \
      AND lease_id = $4 AND token = $5";
 
+/// [`RELEASE_SQL`] by lease id alone: the id is unique per acquire, so it
+/// names one holder's acquire whatever token that acquire got.
+const RELEASE_BY_ID_SQL: &str = "UPDATE lease \
+     SET holder = NULL, lease_id = NULL, expires_at = clock_timestamp() \
+     WHERE tenant_id = $1 AND scope = $2 AND lease_key = $3 AND lease_id = $4";
+
 /// Whether ($1 tenant, $2 scope, $3 key) names lease $4 with token $5 and
 /// has not expired by the database clock.
 const HELD_SQL: &str = "SELECT EXISTS (SELECT 1 FROM lease \
@@ -211,6 +217,19 @@ impl PgStore {
             .bind(lease.key())
             .bind(lease.lease_id())
             .bind(lease.db_token())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("release lease failed: {e}")))?;
+        tx.commit().await.map_err(db)
+    }
+
+    pub async fn lease_release_by_id(&self, scope: &str, key: &str, id: &str) -> Result<()> {
+        let mut tx: WriteTx = self.begin_write_as(Fence::LeaseRelease).await?;
+        sqlx::query(RELEASE_BY_ID_SQL)
+            .bind(self.tenant())
+            .bind(scope)
+            .bind(key)
+            .bind(id)
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Internal(format!("release lease failed: {e}")))?;
