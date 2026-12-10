@@ -247,6 +247,67 @@ async fn guest_service_preview_tunnel_reaches_only_served_ports() {
         }
     );
 
+    // A service whose process runs with the dev daemon bridge on (it would
+    // proxy to the daemon socket with full authority) is never shared, though
+    // its own process tree owns the listener.
+    let bridge_port = free_port();
+    let bridge_pid = dir.path().join("bridge.pid");
+    let bridge_command = format!(
+        "'{}' '{}' {bridge_port} '{}'",
+        node.display(),
+        script_path.display(),
+        bridge_pid.display()
+    );
+    let bridge = owner(
+        &srv,
+        "script.create",
+        json!({
+            "workspaceId": ws,
+            "name": "bridged preview",
+            "command": bridge_command,
+            "mode": "service",
+            "env": {"PREVIEW_CHILD": "1", "INTENT_DEV_DAEMON_BRIDGE": "1"},
+        }),
+    )
+    .await;
+    let bridge_id = bridge["result"]["id"].as_str().unwrap().to_string();
+    owner(
+        &srv,
+        "script.start",
+        json!({"workspaceId":ws,"scriptId":bridge_id}),
+    )
+    .await;
+    let listening =
+        tokio::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(15));
+    while !bridge_pid.exists() {
+        assert!(
+            tokio::time::Instant::now() < listening,
+            "bridged server never listened"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await; // timing-guard: waiting for a child process's pidfile
+    }
+    send_tunnel(
+        &mut tunnel,
+        Frame::Open {
+            stream_id: 5,
+            port: bridge_port,
+        },
+    )
+    .await;
+    assert_eq!(
+        tunnel_frame(&mut tunnel).await,
+        Frame::OpenErr {
+            stream_id: 5,
+            message: NOT_SHARED.to_string()
+        }
+    );
+    owner(
+        &srv,
+        "script.stop",
+        json!({"workspaceId":ws,"scriptId":bridge_id}),
+    )
+    .await;
+
     // Another process's port is refused, and the connection stays open.
     send_tunnel(
         &mut tunnel,

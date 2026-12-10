@@ -14,6 +14,11 @@
 //!   listener on the port belongs to the tree. An IPv6-only socket, or one
 //!   whose mode cannot be read, does not count.
 //! - The daemon's own listener ports are never included.
+//! - A tree with any process whose environment turns on the dev daemon
+//!   bridge ([`DAEMON_BRIDGE_ENV`] set to anything but empty or `0`) shares
+//!   no ports: such a server proxies to the daemon socket with full
+//!   authority. A tree process whose environment cannot be read (other than
+//!   one that has already exited) also shares nothing.
 //!
 //! Linux reads `/proc/net/tcp` for IPv4, `sock_diag` netlink for IPv6 (the
 //! only source of `IPV6_V6ONLY`), and `/proc/<pid>/fd` for socket ownership.
@@ -23,6 +28,65 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// Set by the dev app and stack sandboxes on a Vite server that proxies to
+/// the daemon's socket with full authority; a tree carrying it is never
+/// guest-shareable.
+pub(crate) const DAEMON_BRIDGE_ENV: &str = "INTENT_DEV_DAEMON_BRIDGE";
+
+/// Whether a NUL-separated environment block turns the daemon bridge on:
+/// any `INTENT_DEV_DAEMON_BRIDGE=` entry whose value is neither empty nor
+/// `0`.
+pub(crate) fn bridge_enabled(environ: &[u8]) -> bool {
+    let mut prefix = DAEMON_BRIDGE_ENV.as_bytes().to_vec();
+    prefix.push(b'=');
+    environ
+        .split(|&b| b == 0)
+        .filter_map(|entry| entry.strip_prefix(prefix.as_slice()))
+        .any(|value| !value.is_empty() && value != b"0")
+}
+
+/// One tree process's environment, as far as it could be read.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    expect(dead_code, reason = "no environment reader on this platform")
+)]
+enum Environ {
+    Read(Vec<u8>),
+    /// The process exited before it could be read: it serves nothing.
+    Gone,
+    Unreadable,
+}
+
+/// Whether one tree process keeps the whole tree from being shared.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    expect(dead_code, reason = "no environment reader on this platform")
+)]
+fn blocks_sharing(environ: Environ) -> bool {
+    match environ {
+        Environ::Read(block) => bridge_enabled(&block),
+        Environ::Gone => false,
+        Environ::Unreadable => true,
+    }
+}
+
+/// The environment block of a `KERN_PROCARGS2` buffer: after `argc`, the
+/// exec path, its NUL padding and `argc` arguments. `None` when malformed.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn procargs2_environ(buf: &[u8]) -> Option<&[u8]> {
+    let argc = usize::try_from(i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?)).ok()?;
+    let mut rest = &buf[4..];
+    let path_end = rest.iter().position(|&b| b == 0)?;
+    rest = &rest[path_end..];
+    let args_start = rest.iter().position(|&b| b != 0)?;
+    rest = &rest[args_start..];
+    for _ in 0..argc {
+        let end = rest.iter().position(|&b| b == 0)?;
+        rest = &rest[end + 1..];
+    }
+    Some(rest)
+}
 
 /// Opaque per-socket identity, shared by the system-wide listener table and
 /// the per-process socket sets (an inode on Linux, a kernel socket handle on
@@ -138,7 +202,9 @@ impl Snapshot {
         }
     }
 
-    /// The sockets held by `root` and its descendants.
+    /// The sockets held by `root` and its descendants, or `None` when the
+    /// tree may not be shared with guests: a process in it turns the daemon
+    /// bridge on, or its environment cannot be read.
     #[cfg_attr(
         not(target_os = "macos"),
         expect(
@@ -146,33 +212,49 @@ impl Snapshot {
             reason = "only the macOS reader keeps a process table"
         )
     )]
-    fn tree(&self, root: u32) -> HashSet<SocketKey> {
+    fn shareable_tree(&self, root: u32) -> Option<HashSet<SocketKey>> {
         #[cfg(target_os = "linux")]
         {
-            linux::descendants(root)
-                .into_iter()
-                .flat_map(linux::process_sockets)
-                .collect()
+            let pids = linux::descendants(root);
+            if pids.iter().any(|&pid| blocks_sharing(linux::environ(pid))) {
+                return None;
+            }
+            Some(pids.into_iter().flat_map(linux::process_sockets).collect())
         }
         #[cfg(target_os = "macos")]
         {
-            self.processes.tree_sockets(root)
+            let pids = self.processes.tree_pids(root);
+            if pids.iter().any(|&pid| blocks_sharing(macos::environ(pid))) {
+                return None;
+            }
+            Some(
+                pids.into_iter()
+                    .flat_map(|pid| self.processes.sockets_of(pid))
+                    .collect(),
+            )
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = root;
-            HashSet::new()
+            None
         }
     }
 
-    /// The ports `root`'s process tree serves.
+    /// The ports `root`'s process tree serves (none for a tree that may not
+    /// be shared).
     pub(crate) fn served_by(&self, root: u32) -> Vec<u16> {
-        served_ports(&self.listeners, &self.tree(root), &self.excluded)
+        self.shareable_tree(root)
+            .map(|tree| served_ports(&self.listeners, &tree, &self.excluded))
+            .unwrap_or_default()
     }
 
-    /// Whether `root`'s process tree serves `port` (one fresh evaluation).
+    /// Whether `root`'s process tree serves `port` (one fresh evaluation,
+    /// under the same rule as [`Self::served_by`]).
     pub(crate) fn serves(&self, root: u32, port: u16) -> bool {
-        !self.excluded.contains(&port) && port_owned(&self.listeners, &self.tree(root), port)
+        !self.excluded.contains(&port)
+            && self
+                .shareable_tree(root)
+                .is_some_and(|tree| port_owned(&self.listeners, &tree, port))
     }
 }
 
@@ -269,6 +351,18 @@ mod linux {
                     .ok()
             })
             .collect()
+    }
+
+    /// `/proc/<pid>/environ`; a process whose `/proc` entry is gone has
+    /// exited.
+    pub(super) fn environ(pid: u32) -> super::Environ {
+        match std::fs::read(format!("/proc/{pid}/environ")) {
+            Ok(block) => super::Environ::Read(block),
+            Err(_) if !std::path::Path::new(&format!("/proc/{pid}")).exists() => {
+                super::Environ::Gone
+            }
+            Err(_) => super::Environ::Unreadable,
+        }
     }
 
     /// `root` and every live descendant. Uses `/proc/<pid>/task/*/children`
@@ -569,7 +663,7 @@ mod macos {
                 .collect()
         }
 
-        pub(super) fn tree_sockets(&self, root: u32) -> HashSet<SocketKey> {
+        pub(super) fn tree_pids(&self, root: u32) -> Vec<u32> {
             let mut tree = vec![root];
             let mut next = 0;
             while next < tree.len() {
@@ -581,9 +675,64 @@ mod macos {
                     }
                 }
             }
-            tree.into_iter()
-                .flat_map(|pid| self.sockets_of(pid))
-                .collect()
+            tree
+        }
+    }
+
+    /// The environment block from `KERN_PROCARGS2`; a process that no longer
+    /// exists (`ESRCH`) has exited.
+    pub(super) fn environ(pid: u32) -> super::Environ {
+        let gone = || {
+            i32::try_from(pid).is_ok_and(|p| {
+                // SAFETY: signal 0 only probes for existence.
+                let rc = unsafe { libc::kill(p, 0) };
+                rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            })
+        };
+        let Ok(cpid) = libc::c_int::try_from(pid) else {
+            return super::Environ::Unreadable;
+        };
+        let mut argmax: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>();
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        // SAFETY: `argmax` is valid for `size` bytes.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                std::ptr::from_mut(&mut argmax).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let Some(capacity) = usize::try_from(argmax).ok().filter(|&n| rc == 0 && n > 0) else {
+            return super::Environ::Unreadable;
+        };
+        let mut buf = vec![0u8; capacity];
+        let mut size = capacity;
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, cpid];
+        // SAFETY: `buf` is valid for `size` bytes.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return if gone() {
+                super::Environ::Gone
+            } else {
+                super::Environ::Unreadable
+            };
+        }
+        match super::procargs2_environ(&buf[..size.min(capacity)]) {
+            Some(block) => super::Environ::Read(block.to_vec()),
+            None => super::Environ::Unreadable,
         }
     }
 

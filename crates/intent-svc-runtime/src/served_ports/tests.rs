@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use super::{port_owned, served_ports, Listener};
+use super::{bridge_enabled, port_owned, procargs2_environ, served_ports, Listener};
 
 fn v4(addr: Ipv4Addr, port: u16, key: u64) -> Listener {
     Listener {
@@ -100,15 +100,52 @@ fn daemon_ports_are_never_served_and_output_is_sorted_and_unique() {
     );
 }
 
+#[test]
+fn daemon_bridge_env_parser_treats_empty_and_zero_as_off() {
+    assert!(!bridge_enabled(b""));
+    assert!(!bridge_enabled(b"PATH=/bin\0HOME=/h\0"));
+    assert!(!bridge_enabled(b"INTENT_DEV_DAEMON_BRIDGE=\0"));
+    assert!(!bridge_enabled(b"INTENT_DEV_DAEMON_BRIDGE=0\0PATH=/bin"));
+    assert!(!bridge_enabled(b"XINTENT_DEV_DAEMON_BRIDGE=1\0"));
+    assert!(!bridge_enabled(b"INTENT_DEV_DAEMON_BRIDGE_X=1\0"));
+    assert!(bridge_enabled(b"INTENT_DEV_DAEMON_BRIDGE=1"));
+    assert!(bridge_enabled(b"PATH=/bin\0INTENT_DEV_DAEMON_BRIDGE=1\0"));
+    assert!(bridge_enabled(b"INTENT_DEV_DAEMON_BRIDGE=true\0"));
+    assert!(bridge_enabled(b"INTENT_DEV_DAEMON_BRIDGE=00\0"));
+    assert!(
+        bridge_enabled(b"INTENT_DEV_DAEMON_BRIDGE=0\0INTENT_DEV_DAEMON_BRIDGE=1\0"),
+        "any enabling entry wins"
+    );
+}
+
+#[test]
+fn procargs2_environ_skips_argc_path_padding_and_arguments() {
+    let mut buf = 2i32.to_ne_bytes().to_vec();
+    buf.extend_from_slice(
+        b"/usr/bin/node\0\0\0\0node\0server.js\0A=1\0INTENT_DEV_DAEMON_BRIDGE=1\0\0",
+    );
+    let env = procargs2_environ(&buf).unwrap();
+    assert!(env.starts_with(b"A=1\0"));
+    assert!(bridge_enabled(env));
+    assert!(procargs2_environ(&[1, 0]).is_none());
+    let mut short = 3i32.to_ne_bytes().to_vec();
+    short.extend_from_slice(b"/bin/sh\0sh\0");
+    assert!(
+        procargs2_environ(&short).is_none(),
+        "fewer arguments than argc"
+    );
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::HashSet;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
 
     use super::super::linux::{
-        descendants, ipv6_listeners, listeners, parent_of, parse_batch, parse_proc_net,
+        descendants, environ, ipv6_listeners, listeners, parent_of, parse_batch, parse_proc_net,
         process_sockets,
     };
+    use super::super::Environ;
     use super::super::Snapshot;
 
     #[test]
@@ -205,5 +242,11 @@ mod linux {
         let me = std::process::id();
         let tree: HashSet<u32> = descendants(me).into_iter().collect();
         assert!(tree.contains(&me));
+    }
+
+    #[test]
+    fn environ_reads_this_process_and_reports_an_exited_one_gone() {
+        assert!(matches!(environ(std::process::id()), Environ::Read(block) if !block.is_empty()));
+        assert!(matches!(environ(u32::MAX - 7), Environ::Gone));
     }
 }
