@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.412] - 2026-12-10
+
+### 🐛 Bug Fixes
+
+- *(jobs)* Release a dropped run_job_now call's lease by its id ([#4315](https://github.com/intent-hq/intentd/pull/4315))
+- *(agents)* Resend a remote steer whose answer a link drop lost (nodeProtocol 28) ([#4281](https://github.com/intent-hq/intentd/pull/4281))
+
+### 🧪 Testing
+
+- *(remote)* Wait for relaunch and ack in either order ([#4317](https://github.com/intent-hq/intentd/pull/4317))
+- Prove the two-daemon replica contract end to end ([#4312](https://github.com/intent-hq/intentd/pull/4312))
+
+
 ## [0.11.411] - 2026-12-10
 
 ### 🐛 Bug Fixes
