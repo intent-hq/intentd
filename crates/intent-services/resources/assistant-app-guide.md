@@ -1038,8 +1038,7 @@ files, terminals and scripts still work. **Show output** shows the checkout and 
 output, and the X dismisses a failure. When the
 home has been offline for a minute, a banner in the workspace and a **Home unavailable**
 marker on its Home card say so: chats, notes and script logs keep working, and file, diff
-and terminal panels show the reason instead, and they return when the machine reconnects.
-**Move home…**
+and terminal panels show the reason instead until the machine reconnects. **Move home…**
 (owner and managers; also in the workspace header's menu) moves the home to a machine,
 starting from the last backup. The dialog lists each machine once, in the Settings →
 Machines order, with the agents that run on it. A cloud entry starts a new sandbox; an
