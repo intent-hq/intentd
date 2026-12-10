@@ -1949,9 +1949,12 @@ contain the match.
 
 Above the composer, the watch tray shows one category for each kind that has
 items: PRs, Hooks, Scripts, Agents, Proposals, Updates, and Events, each with a
-count and a dot when something needs you. Click a category to open its list;
-click it again or press **Escape** to close it. Use the arrow keys to move between
-categories, **Up** to enter the list, and **Down** to return. In a narrow chat
+count and a dot when something needs you. Rest the pointer on a category, or click
+it, to open its list; while a list is open, pointing at another category switches to
+it. A list opened by pointing closes when the pointer leaves the tray. Click a
+category to keep its list open, then click it again or press **Escape** to close it
+(older versions may differ: they open a list only on click). Use the arrow keys to
+move between categories, **Up** to enter the list, and **Down** to return. In a narrow chat
 the categories scroll sideways. Select a row to open its details card. In a PR or
 MR card, select the title to open it in the app; **Check & send** runs a fresh
 check and sends pending updates, and the eye icon stops watching. The button that
