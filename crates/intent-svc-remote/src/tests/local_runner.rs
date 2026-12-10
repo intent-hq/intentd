@@ -193,3 +193,54 @@ fn a_start_failure_is_quoted_without_the_internal_error_prefix() {
     );
     assert!(!message.contains("internal error"), "{message}");
 }
+
+/// Whether process `pid` still exists, as a zombie too.
+#[cfg(unix)]
+fn exists(pid: u32) -> bool {
+    let pid = libc::pid_t::try_from(pid).unwrap();
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// A runner that exits is reaped at once, not left a zombie until the next
+/// start (the intent1 re-test found a killed runner as a zombie).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_runner_that_exits_is_reaped_at_once() {
+    use crate::local_runner::RunnerProcess;
+    let child = tokio::process::Command::new("sh")
+        .args(["-c", "exit 3"])
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    let mut runner = RunnerProcess::watch(child);
+    assert!(runner.ended(std::time::Duration::from_secs(10)).await);
+    assert!(
+        runner.exited().unwrap().contains('3'),
+        "{:?}",
+        runner.exited()
+    );
+    assert!(!exists(pid), "the exited runner {pid} is still a process");
+}
+
+/// A kill ends the runner and reaps it; one asked to stop with a grace
+/// period is killed when it outlasts it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_killed_runner_is_reaped() {
+    use crate::local_runner::RunnerProcess;
+    for grace in [
+        std::time::Duration::ZERO,
+        std::time::Duration::from_millis(200),
+    ] {
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let mut runner = RunnerProcess::watch(child);
+        runner.kill_after(grace);
+        assert!(runner.ended(std::time::Duration::from_secs(10)).await);
+        assert!(!exists(pid), "the killed runner {pid} is still a process");
+    }
+}

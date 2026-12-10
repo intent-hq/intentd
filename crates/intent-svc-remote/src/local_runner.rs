@@ -79,7 +79,7 @@ pub(crate) struct LocalRunner {
     /// Held while a start is checked or made, so one runs at a time.
     starting: tokio::sync::Mutex<()>,
     /// Kept apart from `starting`, so [`LocalRunner::stop`] never waits.
-    child: std::sync::Mutex<Option<tokio::process::Child>>,
+    child: std::sync::Mutex<Option<RunnerProcess>>,
     failed: std::sync::Mutex<Option<(Instant, String)>>,
     /// Set by [`LocalRunner::stop`]: no runner starts after it.
     stopping: std::sync::atomic::AtomicBool,
@@ -130,25 +130,8 @@ impl LocalRunner {
         if let Err(error) = &asked {
             tracing::warn!(%error, "local runner: could not ask it to shut down");
         }
-        let Some(mut child) = child else {
-            return;
-        };
-        let watch = std::thread::Builder::new()
-            .name("local-runner-stop".into())
-            .spawn(move || {
-                let deadline = Instant::now() + STOP_WAIT;
-                while Instant::now() < deadline {
-                    if !matches!(child.try_wait(), Ok(None)) {
-                        return;
-                    }
-                    // timing-guard: polls a child with no async runtime.
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                tracing::warn!("local runner: still running after a shutdown request; killing it");
-                let _ = child.start_kill();
-            });
-        if watch.is_err() {
-            tracing::warn!("local runner: could not watch its shutdown");
+        if let Some(child) = child {
+            child.kill_after(STOP_WAIT);
         }
     }
 
@@ -255,17 +238,17 @@ async fn ready(
                 // before the next one starts in its folder.
                 let stale = crate::lock(&runner.child).take();
                 if let Some(mut stale) = stale {
-                    let _ = stale.start_kill();
-                    let _ = tokio::time::timeout(STOP_WAIT, stale.wait()).await;
+                    stale.kill_after(Duration::ZERO);
+                    stale.ended(STOP_WAIT).await;
                 }
                 prepare(dir)?;
                 let spawned = spawn(dir)?;
                 *crate::lock(&runner.started) = Some(tokio::time::Instant::now());
-                *crate::lock(&runner.child) = Some(spawned);
+                *crate::lock(&runner.child) = Some(RunnerProcess::watch(spawned));
                 // A stop that ran meanwhile did not see this child.
                 if runner.stopping() {
-                    if let Some(mut child) = crate::lock(&runner.child).take() {
-                        let _ = child.start_kill();
+                    if let Some(child) = crate::lock(&runner.child).take() {
+                        child.kill_after(Duration::ZERO);
                     }
                     return Err(Error::Internal("this backend is shutting down".into()));
                 }
@@ -284,6 +267,74 @@ async fn ready(
             *crate::lock(&runner.failed) = Some((Instant::now(), failure_text(&error)));
             Err(start_refusal(runner, &error))
         }
+    }
+}
+
+/// A runner process this backend started. A task owns it and waits on it,
+/// so it is reaped as soon as it exits (the intent1 re-test found a killed
+/// runner left a zombie until the next start); kills go through that task.
+/// The task is not one of the feature's tracked background tasks: a backend
+/// that closes its links does not wait for the runner's exit. The process is
+/// not killed on drop, so a backend that exits before the grace ends leaves
+/// the runner to finish the shutdown it was asked for.
+pub(crate) struct RunnerProcess {
+    exit: tokio::sync::watch::Receiver<Option<String>>,
+    kill: tokio::sync::watch::Sender<Option<Duration>>,
+}
+
+impl RunnerProcess {
+    pub(crate) fn watch(mut child: tokio::process::Child) -> Self {
+        let (exited, exit) = tokio::sync::watch::channel(None);
+        let (kill, mut asked) = tokio::sync::watch::channel(None::<Duration>);
+        tokio::spawn(async move {
+            let killed = async {
+                let asked = asked
+                    .wait_for(Option::is_some)
+                    .await
+                    .map(|grace| (*grace).unwrap_or_default());
+                // Never asked: it ends on its own.
+                let Ok(grace) = asked else {
+                    return std::future::pending().await;
+                };
+                tokio::time::sleep(grace).await;
+                grace
+            };
+            let status = tokio::select! {
+                status = child.wait() => status,
+                grace = killed => {
+                    if !grace.is_zero() {
+                        tracing::warn!(
+                            "local runner: still running after a shutdown request; killing it"
+                        );
+                    }
+                    let _ = child.start_kill();
+                    child.wait().await
+                }
+            };
+            exited.send_replace(Some(match status {
+                Ok(status) => status.to_string(),
+                Err(error) => format!("not waited for: {error}"),
+            }));
+        });
+        Self { exit, kill }
+    }
+
+    /// How it exited, once it has.
+    pub(crate) fn exited(&self) -> Option<String> {
+        self.exit.borrow().clone()
+    }
+
+    /// Kill it unless it exits within `grace`. Only the first request
+    /// counts: a later one does not shorten a grace already started.
+    pub(crate) fn kill_after(&self, grace: Duration) {
+        self.kill.send_replace(Some(grace));
+    }
+
+    /// Wait up to `within` for it to exit. Whether it did.
+    pub(crate) async fn ended(&mut self, within: Duration) -> bool {
+        tokio::time::timeout(within, self.exit.wait_for(Option::is_some))
+            .await
+            .is_ok_and(|exited| exited.is_ok())
     }
 }
 
@@ -377,8 +428,8 @@ pub(crate) async fn wait_listening(
             }
         }
         let exited = crate::lock(&runner.child)
-            .as_mut()
-            .and_then(|child| child.try_wait().ok().flatten());
+            .as_ref()
+            .and_then(RunnerProcess::exited);
         if let Some(exit) = exited {
             return Err(Error::Internal(format!(
                 "the runner's intentd exited ({exit}): {}",
@@ -386,8 +437,8 @@ pub(crate) async fn wait_listening(
             )));
         }
         if tokio::time::Instant::now() >= deadline {
-            if let Some(child) = crate::lock(&runner.child).as_mut() {
-                let _ = child.start_kill();
+            if let Some(child) = crate::lock(&runner.child).as_ref() {
+                child.kill_after(Duration::ZERO);
             }
             let secs = start_wait().as_secs();
             return Err(Error::Internal(match start {
