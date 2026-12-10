@@ -67,10 +67,21 @@ pub(crate) const TENANT_SCOPE: &str = "tenant";
 
 impl Lease {
     pub(crate) fn new(scope: &str, key: &str, ttl: Duration, started: Instant) -> Self {
+        Self::with_id(scope, key, uuid::Uuid::new_v4().to_string(), ttl, started)
+    }
+
+    /// [`Self::new`] with a lease id the caller chose (unique per acquire).
+    pub(crate) fn with_id(
+        scope: &str,
+        key: &str,
+        id: String,
+        ttl: Duration,
+        started: Instant,
+    ) -> Self {
         Self {
             scope: scope.to_owned(),
             key: key.to_owned(),
-            id: uuid::Uuid::new_v4().to_string(),
+            id,
             token: 0,
             ttl,
             deadline: started + ttl,
@@ -387,6 +398,18 @@ impl LocalLeases {
         }
     }
 
+    /// Frees (`scope`, `key`) while lease `id` holds it, whatever its token.
+    pub(crate) fn release_by_id(&self, scope: &str, key: &str, id: &str) {
+        let mut leases = self.lock();
+        let now = Instant::now();
+        if let Some(slot) = leases.get_mut(&(scope.to_owned(), key.to_owned())) {
+            if slot.lease_id.as_deref() == Some(id) {
+                slot.lease_id = None;
+                slot.deadline = now;
+            }
+        }
+    }
+
     /// Drops the key's slot while it names `lease`; see
     /// `SqliteStore::retire_lease`.
     fn retire(&self, lease: &Lease) {
@@ -437,6 +460,12 @@ impl crate::SqliteStore {
     #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]
     pub async fn lease_release(&self, lease: &Lease) -> Result<()> {
         self.leases.release(lease);
+        Ok(())
+    }
+
+    #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]
+    pub async fn lease_release_by_id(&self, scope: &str, key: &str, id: &str) -> Result<()> {
+        self.leases.release_by_id(scope, key, id);
         Ok(())
     }
 

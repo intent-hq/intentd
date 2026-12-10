@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use intent_store::{
-    Error, JobCap, JobResult, JobSeed, KeyedKind, KeyedKindSql, KeyedReconcile, Store,
+    Error, JobCap, JobLeaseId, JobResult, JobSeed, KeyedKind, KeyedKindSql, KeyedReconcile, Store,
 };
 
 use crate::harness::{parity_test, TestDb};
@@ -341,6 +341,67 @@ parity_test!(class_caps_hold_across_handles, |store, tenant, db| {
         .unwrap()
         .is_some());
 });
+
+// A lease acquired under a caller-chosen id is released by that id alone
+// (a runner cut short before its keeper knows the token): another id,
+// an acquire that committed nothing, or a later acquire of the key under
+// a new id is never freed by it.
+parity_test!(
+    a_job_lease_is_released_by_its_acquire_id,
+    |store, tenant, db| {
+        let kinds: &[&str] = &["test.cut"];
+        let cap = JobCap { kinds, cap: 4 };
+        let other = second_handle(&store, tenant, db).await;
+        let never = JobLeaseId::new();
+        store
+            .release_job_lease_by_id("test.cut", "k", &never)
+            .await
+            .expect("an id that acquired nothing releases nothing");
+
+        let id = JobLeaseId::new();
+        store
+            .acquire_class_job_lease_as("test.cut", "k", TTL, cap, &id)
+            .await
+            .unwrap()
+            .expect("the key is free");
+        other
+            .release_job_lease_by_id("test.cut", "k", &JobLeaseId::new())
+            .await
+            .unwrap();
+        assert!(
+            other
+                .acquire_class_job_lease("test.cut", "k", TTL, cap)
+                .await
+                .unwrap()
+                .is_none(),
+            "another id does not free the lease"
+        );
+
+        store
+            .release_job_lease_by_id("test.cut", "k", &id)
+            .await
+            .unwrap();
+        let successor = other
+            .acquire_class_job_lease("test.cut", "k", TTL, cap)
+            .await
+            .unwrap()
+            .expect("its id frees the lease at once");
+
+        store
+            .release_job_lease_by_id("test.cut", "k", &id)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .acquire_class_job_lease("test.cut", "k", TTL, cap)
+                .await
+                .unwrap()
+                .is_none(),
+            "an old id does not free the key's next lease"
+        );
+        other.release_lease(successor).await.unwrap();
+    }
+);
 
 /// A keyed kind over test resources: each `test.resource` row (an ordinary
 /// job row, standing in for a resource table) keeps a `test.keyed` row of

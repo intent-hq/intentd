@@ -125,6 +125,27 @@ fn internal(what: &str) -> impl Fn(sqlx::Error) -> Error + '_ {
     move |e| Error::Internal(format!("{what} failed: {e}"))
 }
 
+/// The id of one job lease acquire, chosen before it starts
+/// ([`Store::acquire_class_job_lease_as`]): a caller cut short while the
+/// acquire commits still knows the id, and frees whatever that acquire
+/// left with [`Store::release_job_lease_by_id`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobLeaseId(String);
+
+impl JobLeaseId {
+    /// A fresh id, unique to one acquire.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(uuid::Uuid::new_v4().to_string())
+    }
+}
+
+impl Default for JobLeaseId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Store {
     /// Acquires the lease of job (`kind`, `key`) for `ttl`, as
     /// [`Store::acquire_job_lease`], but under its class's cap: `None` while
@@ -144,6 +165,24 @@ impl Store {
         ttl: Duration,
         class: JobCap<'_>,
     ) -> Result<Option<Lease>> {
+        self.acquire_class_job_lease_as(kind, key, ttl, class, &JobLeaseId::new())
+            .await
+    }
+
+    /// [`Store::acquire_class_job_lease`] under the lease id `id` (one
+    /// acquire per id).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::acquire_class_job_lease`].
+    pub async fn acquire_class_job_lease_as(
+        &self,
+        kind: &str,
+        key: &str,
+        ttl: Duration,
+        class: JobCap<'_>,
+        id: &JobLeaseId,
+    ) -> Result<Option<Lease>> {
         validate_key(kind)?;
         if !class.kinds.contains(&kind) {
             return Err(Error::InvalidParams(format!(
@@ -156,10 +195,35 @@ impl Store {
             ));
         }
         ttl_millis(ttl)?;
-        let lease = Lease::new(&job_scope(kind), key, ttl, tokio::time::Instant::now());
+        let lease = Lease::with_id(
+            &job_scope(kind),
+            key,
+            id.0.clone(),
+            ttl,
+            tokio::time::Instant::now(),
+        );
         let scopes: Vec<String> = class.kinds.iter().map(|kind| job_scope(kind)).collect();
         let token = dispatch!(self, backend => backend.class_job_lease_acquire(&lease, &scopes, class.cap).await)?;
         Ok(token.map(|token| lease.acquired(token)))
+    }
+
+    /// Frees job (`kind`, `key`) while the acquire `id` holds it, so a
+    /// caller cut short between that acquire's commit and its keeper leaves
+    /// no lease to lapse. A no-op when that acquire committed nothing, or
+    /// its lease was released, lapsed and was taken again (a new id).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::release_lease`].
+    pub async fn release_job_lease_by_id(
+        &self,
+        kind: &str,
+        key: &str,
+        id: &JobLeaseId,
+    ) -> Result<()> {
+        validate_key(kind)?;
+        let scope = job_scope(kind);
+        dispatch!(self, backend => backend.lease_release_by_id(&scope, key, &id.0).await)
     }
 
     /// "Run this job now": makes the scheduled row (`kind`, `key`) due now

@@ -57,9 +57,13 @@
 //!   stops and tells its runs to stop and release their leases, waiting up
 //!   to [`JobLimits::stop_grace`]; a release the fence refuses leaves the
 //!   lease to lapse by its TTL.
-//! - A lease the stopped pass had just acquired is released too. A lease
-//!   lapses by its TTL instead when the stop cuts short its acquire, its
-//!   release, or a result write in the pass.
+//! - A lease the stopped pass took and had not handed to a run yet is
+//!   released too, by the acquire's lease id, even when the stop cut short
+//!   the acquire (after its commit), a release, or a result write in the
+//!   pass. The release is best effort: one the fence refuses, or that does
+//!   not finish within [`JobLimits::stop_grace`], leaves the lease to lapse
+//!   by its TTL. A run still going when the grace ends keeps its lease
+//!   until the TTL, so no successor runs a job this process may still run.
 //! - An abort (`JoinHandle::abort`): the runs are aborted with it, and
 //!   their leases lapse. A graceful stop of a tenant runtime
 //!   (`intent_app::tenant::JobRunnerSlot::stop`) closes the settings task
