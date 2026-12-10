@@ -6,7 +6,7 @@ use intent_core::{AgentId, Error, Hook, HookId, HookState, Result, WorkspaceId};
 use sqlx::Row;
 
 use super::{db, PgStore, WriteTx};
-use crate::hook_job_repo::{hook_job_schedule, HookPendingWakes, HOOK_JOB_KIND};
+use crate::hook_job_repo::{hook_job_schedule, HookPendingWakes, HookRunRecord, HOOK_JOB_KIND};
 use crate::hook_repo::state_to_db;
 
 const HOOK_INSERT_COLUMNS: &str = "hook_id, workspace_id, agent_id, name, code, delay_ms, state, \
@@ -137,6 +137,52 @@ impl PgStore {
             .map_err(internal("finish hook"))?
             .rows_affected();
         if updated > 0 {
+            super::keyed_jobs::delete_keyed_job_tx(
+                &mut tx,
+                self.tenant(),
+                HOOK_JOB_KIND,
+                &hook_id.0,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(updated > 0)
+    }
+
+    pub async fn record_hook_run(&self, hook_id: &HookId, run: &HookRunRecord<'_>) -> Result<bool> {
+        let sql = format!(
+            "UPDATE hook SET \
+             run_count = CASE WHEN last_run_at IS NOT DISTINCT FROM $3 THEN run_count ELSE run_count + 1 END, \
+             last_run_at = $3, \
+             last_logs = CASE WHEN $4::boolean THEN $5::text ELSE last_logs END, \
+             last_state = CASE WHEN $6::boolean THEN $7::text ELSE last_state END, \
+             last_error = CASE WHEN $8::boolean THEN $9::text ELSE last_error END, \
+             dispatch_count = GREATEST(dispatch_count, COALESCE($10::bigint, dispatch_count)), \
+             state = $11, next_run_at = $12, pending_wake = {} \
+             WHERE tenant_id = $1 AND hook_id = $2 AND state IN ('scheduled', 'running')",
+            append(13)
+        );
+        let (state, next_run_at) = run.end_columns();
+        let mut tx: WriteTx = self.begin_write().await?;
+        let updated = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(self.tenant())
+            .bind(&hook_id.0)
+            .bind(run.last_run_at)
+            .bind(run.last_logs.writes())
+            .bind(run.last_logs.value())
+            .bind(run.last_state.writes())
+            .bind(run.last_state.value())
+            .bind(run.last_error.writes())
+            .bind(run.last_error.value())
+            .bind(run.dispatch_count)
+            .bind(state)
+            .bind(next_run_at)
+            .bind(run.wakes)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal("record hook run"))?
+            .rows_affected();
+        if updated > 0 && run.finishes() {
             super::keyed_jobs::delete_keyed_job_tx(
                 &mut tx,
                 self.tenant(),

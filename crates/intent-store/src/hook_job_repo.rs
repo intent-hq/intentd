@@ -42,6 +42,73 @@ pub const HOOK_JOB_KIND: &str = "hook";
 /// own next due time.
 pub const HOOK_JOB_FALLBACK_PERIOD: Duration = Duration::from_secs(3600);
 
+/// One text column of a [`HookRunRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookColumn<'a> {
+    /// Leave the stored value.
+    Keep,
+    Set(&'a str),
+    /// Write NULL.
+    Clear,
+}
+
+impl<'a> HookColumn<'a> {
+    /// `Set` for `Some`, `Clear` for `None`.
+    #[must_use]
+    pub fn from_value(value: Option<&'a str>) -> Self {
+        value.map_or(Self::Clear, Self::Set)
+    }
+
+    pub(crate) fn writes(self) -> bool {
+        self != Self::Keep
+    }
+
+    pub(crate) fn value(self) -> Option<&'a str> {
+        match self {
+            Self::Set(v) => Some(v),
+            Self::Keep | Self::Clear => None,
+        }
+    }
+}
+
+/// A finished run's outcome ([`Store::record_hook_run`]).
+#[derive(Debug, Clone, Copy)]
+pub struct HookRunRecord<'a> {
+    /// When the run finished; keys the run count's bump.
+    pub last_run_at: &'a str,
+    pub last_logs: HookColumn<'a>,
+    pub last_state: HookColumn<'a>,
+    pub last_error: HookColumn<'a>,
+    /// The dispatch count is raised to at least this.
+    pub dispatch_count: Option<i64>,
+    pub end: HookRunEnd<'a>,
+    /// Wakes added to the outbox (a JSON array), as [`Store::finish_hook`].
+    pub wakes: Option<&'a str>,
+}
+
+/// Where a finished run leaves its hook.
+#[derive(Debug, Clone, Copy)]
+pub enum HookRunEnd<'a> {
+    /// Back to `scheduled`, next due at `next_run_at`.
+    Reschedule { next_run_at: &'a str },
+    /// A terminal state; the hook's job row goes too.
+    Finish(HookState),
+}
+
+impl HookRunRecord<'_> {
+    /// The row's state and `next_run_at` after the run.
+    pub(crate) fn end_columns(&self) -> (&'static str, Option<&str>) {
+        match self.end {
+            HookRunEnd::Reschedule { next_run_at } => ("scheduled", Some(next_run_at)),
+            HookRunEnd::Finish(state) => (state_to_db(state), None),
+        }
+    }
+
+    pub(crate) fn finishes(&self) -> bool {
+        matches!(self.end, HookRunEnd::Finish(_))
+    }
+}
+
 /// The reconcile of the hook rows ([`Store::reconcile_keyed_jobs`]). A
 /// missing row is due as [`hook_job_schedule`] computes it (now when
 /// overdue, both the due time and the period capped at [`JOB_DELAY_MAX`],
@@ -233,6 +300,32 @@ impl Store {
         dispatch!(self, backend => backend.finish_hook(hook_id, state, wakes).await)
     }
 
+    /// Records a finished run's whole outcome in one guarded write: the
+    /// run count (bumped once per `last_run_at`, so a retried write never
+    /// double-counts), `last_run_at`, the logs, state and error the record
+    /// sets, the dispatch count (raised to a floor), the hook's end (back to
+    /// `scheduled` with its next run, or a terminal state that also deletes
+    /// its job row) and the outbox wakes. A stop either keeps all of it or
+    /// none, so the run count never covers a run whose state was lost.
+    /// `false` (nothing written) when the hook is no longer active.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidParams` for an active terminal state or malformed
+    /// wakes; `Error::Internal` if the write fails.
+    pub async fn record_hook_run(&self, hook_id: &HookId, run: &HookRunRecord<'_>) -> Result<bool> {
+        if let HookRunEnd::Finish(state) = run.end {
+            if is_active(state) {
+                return Err(Error::InvalidParams(format!(
+                    "a finished run ends in a terminal state, not {}",
+                    state_to_db(state)
+                )));
+            }
+        }
+        check_wakes(run.wakes)?;
+        dispatch!(self, backend => backend.record_hook_run(hook_id, run).await)
+    }
+
     /// `hook.cancel`: [`Store::finish_hook`] to `cancelled`. A run in flight
     /// on any process fails its next guarded write.
     ///
@@ -386,6 +479,55 @@ impl crate::SqliteStore {
                     .await?;
             }
             tx.commit().await.map_err(internal("finish hook commit"))?;
+            Ok(updated > 0)
+        })
+        .await
+    }
+
+    pub async fn record_hook_run(&self, hook_id: &HookId, run: &HookRunRecord<'_>) -> Result<bool> {
+        let pool = self.write_pool().clone();
+        let sql = format!(
+            "UPDATE hook SET \
+             run_count = CASE WHEN last_run_at IS ?1 THEN run_count ELSE run_count + 1 END, \
+             last_run_at = ?1, \
+             last_logs = CASE WHEN ?2 THEN ?3 ELSE last_logs END, \
+             last_state = CASE WHEN ?4 THEN ?5 ELSE last_state END, \
+             last_error = CASE WHEN ?6 THEN ?7 ELSE last_error END, \
+             dispatch_count = MAX(dispatch_count, COALESCE(?8, dispatch_count)), \
+             state = ?9, next_run_at = ?10, pending_wake = {} \
+             WHERE hook_id = ?12 AND state IN ('scheduled', 'running')",
+            sqlite_append(11)
+        );
+        let (state, next_run_at) = run.end_columns();
+        crate::with_write_txn_retry(|| async {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(internal("record hook run begin"))?;
+            let updated = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(run.last_run_at)
+                .bind(run.last_logs.writes())
+                .bind(run.last_logs.value())
+                .bind(run.last_state.writes())
+                .bind(run.last_state.value())
+                .bind(run.last_error.writes())
+                .bind(run.last_error.value())
+                .bind(run.dispatch_count)
+                .bind(state)
+                .bind(next_run_at)
+                .bind(run.wakes)
+                .bind(&hook_id.0)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal("record hook run"))?
+                .rows_affected();
+            if updated > 0 && run.finishes() {
+                crate::keyed_job_repo::delete_keyed_job_tx(&mut tx, HOOK_JOB_KIND, &hook_id.0)
+                    .await?;
+            }
+            tx.commit()
+                .await
+                .map_err(internal("record hook run commit"))?;
             Ok(updated > 0)
         })
         .await
