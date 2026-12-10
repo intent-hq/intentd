@@ -966,6 +966,13 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         // `session/new` `_meta.antigravity.systemPrompt.append` (agy
         // >= `antigravity::MIN_VERSION`) adds to agy's own system prompt.
         injection_mechanism: InjectionMechanism::SessionMeta,
+        // `agy <= 1.5.25` loads client MCP tools eagerly inside a shared
+        // customization token budget and drops tools that exceed it (dropping
+        // the ~104 KB pre-3.10 `workspace_api` schema), and `agy 1.5.26+`
+        // defaults client MCP servers to lazy loading. Serve the compact
+        // `workspace_api` description and carry the ws.* reference in the
+        // system prompt (`_meta.antigravity.systemPrompt.append`).
+        truncates_tool_descriptions: true,
         // `configOptions[id="model"]` takes the base id ("gemini-3.8-flash")
         // or an effort variant ("gemini-3.8-flash-low"); `thought_level`
         // carries the effort. A saved model agy no longer offers fails setup

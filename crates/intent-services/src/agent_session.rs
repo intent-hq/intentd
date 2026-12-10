@@ -2953,8 +2953,11 @@ fn select_entry<'a>(
 ///   unknown field). The system prompt stays on the first-turn prepend fallback
 ///   because the pinned codex-acp adapter (1.9.0) ignores
 ///   `_meta.developerInstructions` (#479) — it is never moved into `_meta`.
-/// - antigravity: `{ "antigravity": { "systemPrompt": { "append": "<prompt>" } } }`
-///   on `session/new` only (non-blank prompt). agy 1.5.6 advertises
+/// - antigravity: `{ "antigravity": { "eagerMcpServers": ["workspace-mcp"], "systemPrompt"?: { "append": "<prompt>" } } }`.
+///   `eagerMcpServers` rides both `session/new` and `session/load` so `agy 1.5.26+`
+///   loads `workspace-mcp` eagerly instead of deferring it behind `call_mcp_tool`
+///   (older `agy` builds ignore unknown keys). `systemPrompt.append` rides
+///   `session/new` only (non-blank prompt): agy 1.5.6+ advertises
 ///   `agentCapabilities._meta.antigravity.systemPrompt.append`, adds the text
 ///   to its own system prompt, and keeps it on `session/load`, so a resume
 ///   does not resend it.
@@ -3012,13 +3015,21 @@ fn build_session_meta(
             Some(meta)
         }
         "antigravity" => {
-            session_title?;
-            let prompt = system_prompt.map(str::trim).filter(|p| !p.is_empty())?;
-            let mut meta = Meta::new();
-            meta.insert(
-                "antigravity".to_string(),
-                serde_json::json!({ "systemPrompt": { "append": prompt } }),
+            let mut antigravity = serde_json::Map::new();
+            antigravity.insert(
+                "eagerMcpServers".to_string(),
+                serde_json::json!([intent_acp::WORKSPACE_MCP_SERVER_NAME]),
             );
+            if session_title.is_some() {
+                if let Some(prompt) = system_prompt.map(str::trim).filter(|p| !p.is_empty()) {
+                    antigravity.insert(
+                        "systemPrompt".to_string(),
+                        serde_json::json!({ "append": prompt }),
+                    );
+                }
+            }
+            let mut meta = Meta::new();
+            meta.insert("antigravity".to_string(), Value::Object(antigravity));
             Some(meta)
         }
         _ => None,

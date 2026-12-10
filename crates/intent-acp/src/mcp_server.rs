@@ -68,6 +68,9 @@ pub use dispatch::{default_workspace_api_timeout, make_workspace_host_for_bridge
 /// Protocol version advertised on `initialize` (matches the TS server).
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Reserved MCP server name of Intent's per-agent workspace bridge.
+pub const WORKSPACE_MCP_SERVER_NAME: &str = "workspace-mcp";
+
 /// The agent→BE MCP server: a fixed workspace context, the shared service
 /// surface, and the set of tool names denied for this agent's type.
 // Each bool is an independent spawn-time capture (chief-ness, sub-agent,
@@ -190,7 +193,7 @@ impl WorkspaceMcpServer {
             api,
             workspace_id,
             denylist: HashSet::new(),
-            name: "workspace-mcp".to_string(),
+            name: WORKSPACE_MCP_SERVER_NAME.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             caller_agent_id: None,
             is_chief,

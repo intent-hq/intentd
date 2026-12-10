@@ -984,6 +984,14 @@ pub const PROVIDER_RETURN_METADATA_KEY: &str = "providerReturn";
 /// `cloud.startedBy` of a sandbox an agent starts names this person.
 pub const CREATED_BY_PRINCIPAL_METADATA_KEY: &str = "createdByPrincipalId";
 
+/// Session metadata flag armed when a pre-upgrade Antigravity session
+/// (existing `acp_session_id`, stored `system_prompt` lacking
+/// `# Workspace API Reference`) spawns under `truncates_tool_descriptions: true`,
+/// so its first turn after `session/load` receives the reference once.
+/// Internal bookkeeping: never projected to clients.
+pub const ANTIGRAVITY_WORKSPACE_API_REF_PENDING_METADATA_KEY: &str =
+    "antigravityWorkspaceApiRefPending";
+
 /// Daemon-owned `metadata` keys: each has dedicated single-key writers, and
 /// whole-document writes ([`Store::update_agent_session`],
 /// [`Store::update_agent_session_metadata`]) never set or clear them, so a
@@ -993,11 +1001,12 @@ pub const CREATED_BY_PRINCIPAL_METADATA_KEY: &str = "createdByPrincipalId";
 /// the writers keep it only while their `keep_choice` condition holds.
 /// `tests/daemon_owned_metadata_key_lint.rs` fails when a key written with
 /// [`Store::set_agent_session_metadata_key_json`] is missing here.
-pub const DAEMON_OWNED_METADATA_KEYS: [&str; 8] = [
+pub const DAEMON_OWNED_METADATA_KEYS: [&str; 9] = [
     MANUAL_CHOICE_METADATA_KEY,
     PROVIDER_RETURN_METADATA_KEY,
     intent_core::remote_launch::REMOTE_PLACEMENT_METADATA_KEY,
     CREATED_BY_PRINCIPAL_METADATA_KEY,
+    ANTIGRAVITY_WORKSPACE_API_REF_PENDING_METADATA_KEY,
     intent_core::SECRET_REQUEST_RESOLUTIONS_KEY,
     intent_core::PENDING_PROPOSALS_KEY,
     intent_core::PROPOSAL_RESOLUTIONS_KEY,
