@@ -273,6 +273,10 @@ async fn ready(
 /// A runner process this backend started. A task owns it and waits on it,
 /// so it is reaped as soon as it exits (the intent1 re-test found a killed
 /// runner left a zombie until the next start); kills go through that task.
+/// The task is not one of the feature's tracked background tasks: a backend
+/// that closes its links does not wait for the runner's exit. The process is
+/// not killed on drop, so a backend that exits before the grace ends leaves
+/// the runner to finish the shutdown it was asked for.
 pub(crate) struct RunnerProcess {
     exit: tokio::sync::watch::Receiver<Option<String>>,
     kill: tokio::sync::watch::Sender<Option<Duration>>,
@@ -320,7 +324,8 @@ impl RunnerProcess {
         self.exit.borrow().clone()
     }
 
-    /// Kill it unless it exits within `grace`.
+    /// Kill it unless it exits within `grace`. Only the first request
+    /// counts: a later one does not shorten a grace already started.
     pub(crate) fn kill_after(&self, grace: Duration) {
         self.kill.send_replace(Some(grace));
     }
