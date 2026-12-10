@@ -36,7 +36,11 @@ echo "Running all workspace tests with coverage instrumentation (nextest)..."
 # In CI, ci-killed-rustc-retry.sh retries the build once when the runner
 # kills rustc with no compiler error (an out-of-memory kill); locally it
 # runs the command unchanged.
-INTENTD_TEST_TIMEOUT_MULTIPLIER=3 "$BASH" scripts/ci-killed-rustc-retry.sh "$BASH" scripts/with-test-policy.sh cargo llvm-cov --no-report nextest --max-fail=25 --workspace
+NEXTEST_ARGS=(--max-fail=25 --workspace)
+if [ -n "${COVERAGE_PARTITION:-}" ]; then
+    NEXTEST_ARGS+=(--partition "$COVERAGE_PARTITION")
+fi
+INTENTD_TEST_TIMEOUT_MULTIPLIER=3 "$BASH" scripts/ci-killed-rustc-retry.sh "$BASH" scripts/with-test-policy.sh cargo llvm-cov --no-report nextest "${NEXTEST_ARGS[@]}"
 
 # Generate lcov.info if requested (for CI artifact upload)
 # Do this BEFORE the floor check so the artifact is available even on failure
@@ -44,6 +48,12 @@ if [ "${GENERATE_LCOV:-}" = "1" ]; then
     echo ""
     echo "Generating lcov.info..."
     "$BASH" scripts/coverage-report.sh --lcov --output-path lcov.info
+fi
+
+# Sharded CI runs merge all shard lcov.info files in a dedicated report job
+# that prints the combined summary and enforces the line floor once.
+if [ "${SKIP_SUMMARY:-}" = "1" ]; then
+    exit 0
 fi
 
 # One report invocation prints the summary AND enforces the floor (if a numeric

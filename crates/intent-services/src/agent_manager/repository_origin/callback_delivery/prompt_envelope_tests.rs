@@ -40,10 +40,11 @@ impl Harness {
 
     async fn with_behavior(stamp: Option<&str>, session_mcp: bool, behavior: &Value) -> Self {
         let git = GitFixture::new().await;
-        let original_script = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../intentd/tests/fixtures/mock-acp-agent.mjs")
-            .canonicalize()
-            .unwrap();
+        let original_script = intent_core::canonicalize(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../intentd/tests/fixtures/mock-acp-agent.mjs"),
+        )
+        .unwrap();
         let logs = git.dir.path();
         // Ordinary ACP fixture behavior only: a fresh child creates a distinct
         // opaque session; load preserves the requested session. Reusing the

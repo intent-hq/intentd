@@ -1,5 +1,5 @@
 //! Private raw-delivery receipts. Controls never occupy the broadcast ring.
-use super::{Delivery, Event};
+use super::{Delivery, Event, QueuedDelivery};
 use std::sync::{Mutex, Weak};
 use tokio::sync::{mpsc, oneshot};
 
@@ -47,20 +47,26 @@ impl FenceHandle {
 pub(super) async fn flush_fence(
     request: FenceRequest,
     buffer: &mut Vec<Event>,
-    out: &mpsc::Sender<Delivery>,
+    buffer_max_seq: &mut Option<intent_store::EventSeq>,
+    out: &mpsc::Sender<QueuedDelivery>,
 ) -> bool {
     if request.ack.is_closed() {
         return true;
     }
     if !buffer.is_empty()
         && out
-            .send(Delivery::Batch(std::mem::take(buffer)))
+            .send(QueuedDelivery {
+                delivery: Delivery::Batch(std::mem::take(buffer)),
+                max_seq: buffer_max_seq.take(),
+            })
             .await
             .is_err()
     {
         return false;
     }
-    out.send(Delivery::Fence(request.ack)).await.is_ok()
+    out.send(QueuedDelivery::other(Delivery::Fence(request.ack)))
+        .await
+        .is_ok()
 }
 
 #[cfg(test)]
@@ -97,7 +103,7 @@ mod tests {
             metadata: None,
             data: serde_json::json!({}),
         };
-        raw.send(Arc::new(BroadcastEvent::Public(event)));
+        raw.send(Arc::new(BroadcastEvent::Public(event, None)));
         assert!(worker
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
@@ -114,7 +120,13 @@ mod tests {
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending());
         assert!(
-            matches!(deliveries.try_recv(), Ok(Delivery::Batch(batch)) if batch.len() == 1),
+            matches!(
+                deliveries.try_recv(),
+                Ok(QueuedDelivery {
+                    delivery: Delivery::Batch(batch),
+                    ..
+                }) if batch.len() == 1
+            ),
             "cancelled fence must leave the ordinary batch timer armed"
         );
     }

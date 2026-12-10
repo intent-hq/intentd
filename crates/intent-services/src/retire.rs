@@ -702,6 +702,18 @@ impl Services {
             tracing::warn!(workspace = %ws.id.as_str(), error = %e, "revive: branch flag write failed");
         }
         self.git_status_cache.evict(&wt);
+        if let Err(e) = self
+            .ports
+            .remote_launch()
+            .reset_revived_workspace(self, &ws.id, &wt, &sha)
+            .await
+        {
+            tracing::warn!(
+                workspace = %ws.id.as_str(),
+                error = %e,
+                "revive: failed to reset remote agent state"
+            );
+        }
         Ok(Some(RevivedCheckout {
             previous_branch,
             branch,
@@ -1102,7 +1114,7 @@ pub(crate) fn resolve_within_root(
     {
         return None;
     }
-    let root = std::fs::canonicalize(root).ok()?;
+    let root = intent_core::canonicalize(root).ok()?;
     let mut existing = path;
     let mut missing = Vec::new();
     // `symlink_metadata`: a dangling symlink counts as present, so its
@@ -1112,11 +1124,13 @@ pub(crate) fn resolve_within_root(
         missing.push(existing.file_name()?);
         existing = existing.parent()?;
     }
-    let mut resolved = std::fs::canonicalize(existing).ok()?;
+    let mut resolved = intent_core::canonicalize(existing).ok()?;
     for name in missing.into_iter().rev() {
         resolved.push(name);
     }
-    (resolved != root && resolved.starts_with(&root)).then_some(resolved)
+    intent_core::strip_canonical_prefix(&resolved, &root)
+        .is_some_and(|rel| !rel.as_os_str().is_empty())
+        .then_some(resolved)
 }
 
 /// Retire is only for daemon-owned checkouts — linked worktrees and

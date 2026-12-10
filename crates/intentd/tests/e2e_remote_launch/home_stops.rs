@@ -314,3 +314,347 @@ async fn a_moved_home_pushes_its_leftover_work_to_orphaned_refs_when_its_machine
     drop(machine);
     drop(scratch);
 }
+
+async fn wait_for_home_stops_drained(head_dir: &Path, node_id: &str) {
+    let db = intent_store::DiagnosticStore::open(&head_dir.join("intentd.db"))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        let (left,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM home_stop WHERE node_id = ?")
+            .bind(node_id)
+            .fetch_one(db.read_pool())
+            .await
+            .unwrap();
+        if left == 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the home stop was never acknowledged"
+        );
+        // timing-guard: poll while the backend records the machine's ack
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_archiving_from_a_home_sharing_agent_finishes_its_turn_before_home_stop() {
+    let Some(mut homed) = homed("itd-self-archive-").await else {
+        return;
+    };
+    let commit = commit_on(&homed.work, "kept.txt", "kept\n", "kept");
+    let (mirror, head_ref) = (homed.mirror.clone(), homed.home_ref("head"));
+    until("the commit is backed up", || {
+        (try_rev(&mirror, &head_ref).as_deref() == Some(commit.as_str())).then_some(())
+    })
+    .await;
+    std::fs::write(homed.work.join("dirty.txt"), "left uncommitted\n").unwrap();
+
+    let id = homed.id();
+    let ws_id = homed.ws_id.clone();
+    let created = ok(
+        &mut homed.rpc_ws,
+        id,
+        "agent.create",
+        json!({ "workspaceId": ws_id, "name": "Sharer", "model": "default", "provider": "mock" }),
+    )
+    .await;
+    let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
+
+    let id = homed.id();
+    ok(
+        &mut homed.rpc_ws,
+        id,
+        "agent.sendMessage",
+        json!({
+            "workspaceId": ws_id,
+            "agentId": agent_id,
+            "content": r#"wsapi const r = await ws.workspace.archive(); return JSON.stringify({ marker: "archived-ok", r });"#,
+        }),
+    )
+    .await;
+    let id = homed.id();
+    let reply = reply_containing(&mut homed.rpc_ws, (&ws_id, &agent_id), "archived-ok", id).await;
+    homed.next_id += 200;
+    assert!(
+        reply.contains("Archived") && reply.contains("archivedAt"),
+        "expected archive ok in reply: {reply}"
+    );
+
+    // Wait for the agent's turn to settle into a non-error idle state with an empty queue.
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        let id = homed.id();
+        let agent = ok(
+            &mut homed.rpc_ws,
+            id,
+            "agent.get",
+            json!({ "workspaceId": ws_id, "agentId": agent_id }),
+        )
+        .await;
+        let status = agent["agent"]["status"].as_str().unwrap_or("");
+        assert_ne!(
+            status, "error",
+            "self-archiving agent must not fail with transport closed: {agent}"
+        );
+        if status == "idle" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "self-archiving agent never settled idle: {agent}"
+        );
+        // timing-guard: wait for post-reply turn settlement
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let id = homed.id();
+    let queue = ok(
+        &mut homed.rpc_ws,
+        id,
+        "agent.getQueue",
+        json!({ "workspaceId": ws_id, "agentId": agent_id }),
+    )
+    .await;
+    assert!(
+        queue["messages"].as_array().is_none_or(Vec::is_empty),
+        "failed prompt must not be requeued: {queue}"
+    );
+
+    // Once the calling agent's turn ended, HomeStop pushes the final backup and removes the checkout.
+    let mirror = homed.mirror.clone();
+    let (head_ref, wip_ref) = (homed.home_ref("head"), homed.home_ref("wip"));
+    let wip = until("the last push of the home after self-archive", || {
+        let head = try_rev(&mirror, &head_ref)?;
+        let wip = try_rev(&mirror, &wip_ref)?;
+        (head == commit && tree_files(&mirror, &wip).contains(&"dirty.txt".to_owned()))
+            .then_some(wip)
+    })
+    .await;
+    assert_eq!(git(&mirror, &["rev-parse", &format!("{wip}^")]), commit);
+    let (node_dir, home_id) = (homed.node_dir.clone(), homed.home_id.clone());
+    until("the home checkout is removed after self-archive", || {
+        home_checkout(&node_dir, &home_id).is_none().then_some(())
+    })
+    .await;
+    assert!(!homed.work.exists());
+    wait_for_home_stops_drained(&homed.head_dir, &homed.machine.daemon_id).await;
+
+    let id = homed.id();
+    let got = ok(
+        &mut homed.rpc_ws,
+        id,
+        "workspace.get",
+        json!({ "workspaceId": ws_id }),
+    )
+    .await;
+    assert_eq!(got["workspace"]["archived"], json!(true), "{got}");
+    assert!(
+        got["workspace"].get("home").is_none_or(Value::is_null),
+        "{got}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sending_a_message_to_an_archived_homed_workspace_auto_unarchives_and_restores_the_home() {
+    let Some(mut homed) = homed("itd-unarchive-home-").await else {
+        return;
+    };
+    let commit = commit_on(&homed.work, "kept.txt", "kept\n", "kept");
+    let (mirror, head_ref) = (homed.mirror.clone(), homed.home_ref("head"));
+    until("the commit is backed up", || {
+        (try_rev(&mirror, &head_ref).as_deref() == Some(commit.as_str())).then_some(())
+    })
+    .await;
+    std::fs::write(homed.work.join("dirty.txt"), "left uncommitted\n").unwrap();
+
+    let id = homed.id();
+    let ws_id = homed.ws_id.clone();
+    let created = ok(
+        &mut homed.rpc_ws,
+        id,
+        "agent.create",
+        json!({ "workspaceId": ws_id, "name": "Sharer", "model": "default", "provider": "mock" }),
+    )
+    .await;
+    let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
+
+    let id = homed.id();
+    ok(
+        &mut homed.rpc_ws,
+        id,
+        "agent.sendMessage",
+        json!({
+            "workspaceId": ws_id,
+            "agentId": agent_id,
+            "content": r#"wsapi return JSON.stringify({ marker: "before-archive" });"#,
+        }),
+    )
+    .await;
+    let id = homed.id();
+    reply_containing(&mut homed.rpc_ws, (&ws_id, &agent_id), "before-archive", id).await;
+    homed.next_id += 200;
+    assert!(
+        homed.work.join("agent.pid").is_file(),
+        "agent should start in the initial home checkout"
+    );
+
+    // Wait for the turn to settle idle before archiving.
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        let id = homed.id();
+        let agent = ok(
+            &mut homed.rpc_ws,
+            id,
+            "agent.get",
+            json!({ "workspaceId": ws_id, "agentId": agent_id }),
+        )
+        .await;
+        if agent["agent"]["status"] == "idle" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "agent never settled idle before archive: {agent}"
+        );
+        // timing-guard: wait for post-reply turn settlement
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Archive the workspace and wait for its home checkout to be backed up and removed.
+    let id = homed.id();
+    ok(
+        &mut homed.rpc_ws,
+        id,
+        "workspace.archive",
+        json!({ "workspaceId": ws_id }),
+    )
+    .await;
+    let mirror = homed.mirror.clone();
+    let (head_ref, wip_ref) = (homed.home_ref("head"), homed.home_ref("wip"));
+    until("the archive backup of home/wip", || {
+        let head = try_rev(&mirror, &head_ref)?;
+        let wip = try_rev(&mirror, &wip_ref)?;
+        (head == commit && tree_files(&mirror, &wip).contains(&"dirty.txt".to_owned()))
+            .then_some(())
+    })
+    .await;
+    let (node_dir, old_home_id) = (homed.node_dir.clone(), homed.home_id.clone());
+    until("the old home checkout is removed", || {
+        home_checkout(&node_dir, &old_home_id)
+            .is_none()
+            .then_some(())
+    })
+    .await;
+    wait_for_home_stops_drained(&homed.head_dir, &homed.machine.daemon_id).await;
+
+    // Sending a message to the archived workspace auto-unarchives it, restores a workspace home
+    // from home/head + home/wip, and continues running the agent in the restored home checkout.
+    // Plain text (not `wsapi ...`) because auto-unarchive prepends a system notice to the prompt.
+    let id = homed.id();
+    ok(
+        &mut homed.rpc_ws,
+        id,
+        "agent.sendMessage",
+        json!({
+            "workspaceId": ws_id,
+            "agentId": agent_id,
+            "content": "after-unarchive",
+        }),
+    )
+    .await;
+    let id = homed.id();
+    let reply = reply_containing(
+        &mut homed.rpc_ws,
+        (&ws_id, &agent_id),
+        "after-unarchive",
+        id,
+    )
+    .await;
+    homed.next_id += 200;
+    assert!(reply.contains("after-unarchive"), "{reply}");
+
+    let id = homed.id();
+    let got = ok(
+        &mut homed.rpc_ws,
+        id,
+        "workspace.get",
+        json!({ "workspaceId": ws_id }),
+    )
+    .await;
+    assert_eq!(got["workspace"]["archived"], json!(false), "{got}");
+    let restored = &got["workspace"]["home"];
+    assert!(
+        restored.is_object(),
+        "unarchive must restore a workspace home: {got}"
+    );
+    let new_home_id = restored["homeId"]
+        .as_str()
+        .expect("restored homeId")
+        .to_owned();
+    assert_ne!(new_home_id, old_home_id, "restored home gets a new homeId");
+    assert_eq!(
+        restored["nodeId"],
+        homed.machine.daemon_id.as_str(),
+        "{got}"
+    );
+    assert_eq!(restored["state"], "attached", "{got}");
+
+    let new_work = opened_home(
+        &mut homed.rpc_ws,
+        &mut homed.next_id,
+        &ws_id,
+        &homed.node_dir,
+        &new_home_id,
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(new_work.join("kept.txt")).unwrap(),
+        "kept\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(new_work.join("dirty.txt")).unwrap(),
+        "left uncommitted\n"
+    );
+    assert!(
+        new_work.join("agent.pid").is_file(),
+        "agent should run inside the restored home checkout"
+    );
+
+    let id = homed.id();
+    let agent = ok(
+        &mut homed.rpc_ws,
+        id,
+        "agent.get",
+        json!({ "workspaceId": ws_id, "agentId": agent_id }),
+    )
+    .await;
+    assert_ne!(agent["agent"]["status"], "error", "{agent}");
+
+    // Confirm no bogus "home moved" notice was added to the agent transcript.
+    let id = homed.id();
+    let convo = ok(
+        &mut homed.rpc_ws,
+        id,
+        "agent.getConversation",
+        json!({ "workspaceId": ws_id, "agentId": agent_id }),
+    )
+    .await;
+    let convo_text = convo.to_string();
+    assert!(
+        !convo_text.contains("checkout of its own"),
+        "agent must stay in the restored home rather than detaching: {convo}"
+    );
+
+    // Home-routed file reads work again on the restored home.
+    let id = homed.id();
+    let file = ok(
+        &mut homed.rpc_ws,
+        id,
+        "file.read",
+        json!({ "workspaceId": ws_id, "path": "dirty.txt" }),
+    )
+    .await;
+    assert_eq!(file, json!("left uncommitted\n"), "{file}");
+}

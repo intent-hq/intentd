@@ -31,7 +31,11 @@ FETCH_RUN = 'python3 -I -B scripts/fetch-locked-crates.py'
 PACKAGE_RUN = 'cargo package --workspace --no-verify --locked'
 NETWORK_ENV = {'CARGO_HTTP_MULTIPLEXING': 'false', 'CARGO_NET_RETRY': '10'}
 # PR-reachable jobs that build the workspace; each fetches before its first build.
-FETCH_JOBS = ('check', 'windows-cross-lint', 'macos-cross-lint', 'coverage-changed')
+FETCH_JOBS = (
+    'check-lint', 'check-contracts', 'windows-cross-lint', 'macos-cross-lint',
+    'store-postgres-backend', 'store-postgres-orchestrator', 'store-postgres-clippy',
+    'coverage-changed',
+)
 TOOLCHAIN = 'dtolnay/rust-toolchain@'
 
 
@@ -85,7 +89,7 @@ class CiCargoNetwork(unittest.TestCase):
     def test_check_packages_the_workspace_like_release_plz(self):
         # intentd#3867 passed every PR check but `cargo package --workspace` rejected it, and
         # release-plz could not release from v0.11.321 until intentd#3888 repaired the baseline.
-        steps = self.doc['jobs']['check']['steps']
+        steps = self.doc['jobs']['check-lint']['steps']
         packages = [i for i, s in enumerate(steps) if PACKAGE_RUN in (s.get('run') or '')]
         self.assertEqual(len(packages), 1, 'check runs one cargo package --workspace dry run')
         step = steps[packages[0]]

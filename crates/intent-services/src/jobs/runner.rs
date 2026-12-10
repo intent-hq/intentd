@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use intent_core::Error;
-use intent_store::{DueJob, JobCap, JobResult, LeaseKeeper, Store, JOB_DELAY_MAX};
+use intent_store::{DueJob, JobCap, JobLeaseId, JobResult, LeaseKeeper, Store, JOB_DELAY_MAX};
 use tokio::sync::{oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
-use super::{job_retry_after, JobClass, JobContext, JobHandler, JobLimits, JobNext, JobSpec};
+use super::{job_retry_after_from, JobClass, JobContext, JobHandler, JobLimits, JobNext, JobSpec};
 use crate::Services;
 
 /// What a pass found.
@@ -101,6 +101,12 @@ pub(super) struct JobRunner {
     /// A job lease the pass in flight holds and has not handed to a run
     /// yet: a stop that cuts the pass short releases it.
     pending: Option<LeaseKeeper>,
+    /// The job lease acquire the pass in flight started and has not handed
+    /// to a run or released yet, by kind, key and lease id: set before the
+    /// acquire, so a stop that cuts the pass short anywhere from the
+    /// acquire's commit to the hand-off (before [`Self::pending`] holds the
+    /// keeper, or while a release is under way) still frees the lease.
+    held: Option<(String, String, JobLeaseId)>,
     /// Whether the last pass found the tenant not open (logged once).
     closed: bool,
     /// Whether this pass failed to take a due job for a reason other than
@@ -110,6 +116,11 @@ pub(super) struct JobRunner {
     take_failed: bool,
     /// When the pass in flight began.
     pass_started: tokio::time::Instant,
+    /// Test seam: once set, `take` signals it right after a job lease is
+    /// acquired and then waits forever (a stop that lands between the
+    /// lease's commit and its keeper).
+    #[cfg(test)]
+    pause_after_acquire: Option<Arc<Notify>>,
 }
 
 impl JobRunner {
@@ -174,9 +185,12 @@ impl JobRunner {
             ended: Arc::new(Notify::new()),
             stop: watch::channel(false).0,
             pending: None,
+            held: None,
             closed: false,
             take_failed: false,
             pass_started: tokio::time::Instant::now(),
+            #[cfg(test)]
+            pause_after_acquire: None,
         }
     }
 
@@ -230,14 +244,27 @@ impl JobRunner {
     }
 
     /// Tells the runs to stop and release their leases, releases a lease a
-    /// cut-short pass held, and waits for the runs up to the grace; the
-    /// runs still going then are aborted (their leases lapse).
+    /// cut-short pass held (no handler ever ran under it), and waits for the
+    /// runs up to the grace; the runs still going then are aborted and keep
+    /// their leases until they lapse, so no successor runs their jobs while
+    /// a handler here may still be running.
     async fn shut_down(mut self) {
         self.stop.send_replace(true);
         let grace = self.limits.stop_grace;
-        if let Some(keeper) = self.pending.take() {
-            let _ = tokio::time::timeout(grace, keeper.release(&self.store)).await;
-        }
+        let pending = self.pending.take();
+        let held = self.held.take();
+        let store = self.store.clone();
+        let _ = tokio::time::timeout(grace, async move {
+            if let Some(keeper) = pending {
+                keeper.release(&store).await;
+            }
+            if let Some((kind, key, id)) = held {
+                if let Err(e) = store.release_job_lease_by_id(&kind, &key, &id).await {
+                    tracing::warn!(kind, key, error = %e, "job runner: releasing a cut-short take's lease failed; it lapses");
+                }
+            }
+        })
+        .await;
         let runs = &mut self.runs.0;
         let drained = tokio::time::timeout(grace, async {
             for run in runs.iter_mut() {
@@ -367,6 +394,13 @@ impl JobRunner {
         self.take_failed = true;
     }
 
+    /// Makes the next take pause for good right after its lease is
+    /// acquired; the returned notify fires when it gets there.
+    #[cfg(test)]
+    pub(super) fn pause_after_acquire_for_tests(&mut self) -> Arc<Notify> {
+        Arc::clone(self.pause_after_acquire.insert(Arc::new(Notify::new())))
+    }
+
     /// How long to sleep while a due job is held: until the tenant's
     /// earliest job lease lapses (a dead runner's lease lapses then and
     /// frees its job or a place under the cap; a live one is renewed
@@ -465,14 +499,21 @@ impl JobRunner {
             kinds: &class_kinds,
             cap: class.cap,
         };
+        let id = JobLeaseId::new();
+        self.held = Some((job.kind.clone(), job.key.clone(), id.clone()));
         let lease = match self
             .store
-            .acquire_class_job_lease(&job.kind, &job.key, spec.lease_ttl, cap)
+            .acquire_class_job_lease_as(&job.kind, &job.key, spec.lease_ttl, cap, &id)
             .await
         {
             Ok(Some(lease)) => lease,
-            Ok(None) => return None,
+            Ok(None) => {
+                self.held = None;
+                return None;
+            }
             Err(e) => {
+                // The acquire may have committed before it failed.
+                self.release_held().await;
                 if let Some(stop) = classify(&e) {
                     return Some(stop);
                 }
@@ -481,10 +522,16 @@ impl JobRunner {
                 return None;
             }
         };
+        #[cfg(test)]
+        if let Some(reached) = &self.pause_after_acquire {
+            reached.notify_one();
+            std::future::pending::<()>().await;
+        }
         let keeper = self
             .pending
             .insert(LeaseKeeper::keep(self.store.clone(), lease));
-        let retry_after = job_retry_after(job.attempt.saturating_add(1), spec.period);
+        let retry_after =
+            job_retry_after_from(spec.retry_base, job.attempt.saturating_add(1), spec.period);
         let started = {
             let held = keeper.lease().await;
             match held.as_ref() {
@@ -492,16 +539,21 @@ impl JobRunner {
                 None => Ok(None),
             }
         };
-        let keeper = self.pending.take()?;
+        let Some(keeper) = self.pending.take() else {
+            self.release_held().await;
+            return None;
+        };
         let run = match started {
             Ok(Some(run)) => run,
             Ok(None) => {
                 keeper.release(&self.store).await;
+                self.held = None;
                 self.take_failed = true;
                 return None;
             }
             Err(e) => {
                 keeper.release(&self.store).await;
+                self.held = None;
                 if let Some(stop) = classify(&e) {
                     return Some(stop);
                 }
@@ -521,12 +573,15 @@ impl JobRunner {
             };
             finish(&self.store, &keeper, &run.kind, gave_up).await;
             keeper.release(&self.store).await;
+            self.held = None;
             return None;
         }
         let ctx = JobContext {
             services: self.services.clone(),
             fence: keeper.fence(),
             run,
+            #[cfg(any(test, feature = "test-hooks"))]
+            loss: Arc::new(keeper.loss_for_tests(&self.store)),
         };
         // The run's task gets the lease only once it is spawned: if the
         // drain refuses the spawn, this pass still holds the lease and
@@ -537,6 +592,7 @@ impl JobRunner {
         let next_min = self.limits.poll_min;
         let max_attempts = spec.max_attempts;
         let keyed = spec.keyed;
+        let retry_base = spec.retry_base;
         let ended = Ended(Arc::clone(&self.ended));
         // Relies on every settings drain closing the group before it waits
         // (`Services::shutdown_settings`): a run waits on `closed()`.
@@ -548,35 +604,62 @@ impl JobRunner {
                 max_attempts,
                 keyed,
                 next_min,
+                retry_base,
             };
             run_one(services, handler, rules, keeper, ctx, stop).await;
         });
         let Some(run) = spawned else {
             keeper.release(&self.store).await;
+            self.held = None;
             return Some(Pass::Draining);
         };
+        self.runs.0.push(run);
         if let Err(keeper) = handoff.send(keeper) {
             keeper.release(&self.store).await;
         }
-        self.runs.0.push(run);
+        // The run owns the lease now (or it was released): its handler's
+        // stop decides the release, not this pass.
+        self.held = None;
         None
+    }
+
+    /// Releases the lease of the take in flight by its id (whatever the
+    /// acquire committed), logged when the release fails (it then lapses).
+    /// Cleared only once the release returns, so a stop during it still
+    /// releases in [`Self::shut_down`].
+    async fn release_held(&mut self) {
+        let Some((kind, key, id)) = self.held.clone() else {
+            return;
+        };
+        match self.store.release_job_lease_by_id(&kind, &key, &id).await {
+            Ok(()) => {}
+            Err(e) if expected(&e) => {
+                tracing::debug!(kind, key, error = %e, "job runner: a failed take's lease was not released; it lapses");
+            }
+            Err(e) => {
+                tracing::warn!(kind, key, error = %e, "job runner: releasing a failed take's lease failed; it lapses");
+            }
+        }
+        self.held = None;
     }
 }
 
 /// The rules a run's result follows.
 #[derive(Clone, Copy)]
-struct RunRules {
+pub(super) struct RunRules {
     /// A one-shot job goes dead after this many attempts.
-    max_attempts: u32,
+    pub(super) max_attempts: u32,
     /// Whether the job is keyed: only then may a run remove its row.
-    keyed: bool,
+    pub(super) keyed: bool,
     /// The floor on a handler's next delay.
-    next_min: Duration,
+    pub(super) next_min: Duration,
+    /// The first retry delay after a failed run.
+    pub(super) retry_base: Duration,
 }
 
 /// The result `ran` records for `run` under `rules`.
-fn result_of(
-    ran: Result<JobNext, Error>,
+pub(super) fn result_of(
+    ran: Result<JobNext, &Error>,
     run: &intent_store::JobRun,
     rules: RunRules,
 ) -> JobResult {
@@ -586,7 +669,7 @@ fn result_of(
         } else {
             JobResult::Failed {
                 error,
-                retry_after: job_retry_after(run.attempt, run.period),
+                retry_after: job_retry_after_from(rules.retry_base, run.attempt, run.period),
             }
         }
     };
@@ -605,7 +688,7 @@ fn result_of(
             failed("a job the runner seeds cannot remove its row".to_owned())
         }
         Err(e) => {
-            if expected(&e) {
+            if expected(e) {
                 tracing::info!(kind = run.kind, key = run.key, attempt = run.attempt, error = %e, "job run stopped");
             } else {
                 tracing::warn!(kind = run.kind, key = run.key, attempt = run.attempt, error = %e, "job run failed");
@@ -628,26 +711,51 @@ async fn run_one(
 ) {
     let store = services.store().clone();
     let run = ctx.run().clone();
+    let token = keeper.token();
+    tracing::debug!(
+        target: super::RUN_LOG_TARGET,
+        kind = run.kind,
+        key = run.key,
+        attempt = run.attempt,
+        token,
+        "job run started"
+    );
     let ran = tokio::select! {
         biased;
         () = services.settings_tasks.closed() => None,
         _ = stop.wait_for(|stop| *stop) => None,
         () = keeper.fired() => {
             tracing::info!(kind = run.kind, key = run.key, "job runner: the job lease was lost; the run records nothing");
+            run_ended(&run, token, "lost");
             return;
         }
         ran = keeper.guard_writes(handler.run(ctx)) => Some(ran),
     };
     let Some(ran) = ran else {
         keeper.release(&store).await;
+        run_ended(&run, token, "stopped");
         return;
     };
-    let result = result_of(ran, &run, rules);
+    let result = result_of(ran.as_ref().copied(), &run, rules);
     finish(&store, &keeper, &run.kind, result).await;
     keeper.release(&store).await;
+    run_ended(&run, token, if ran.is_ok() { "ok" } else { "failed" });
 }
 
-async fn finish(store: &Store, keeper: &LeaseKeeper, kind: &str, result: JobResult) {
+/// The `job run ended` line ([`super::RUN_LOG_TARGET`]) of `run`.
+fn run_ended(run: &intent_store::JobRun, token: u64, outcome: &'static str) {
+    tracing::debug!(
+        target: super::RUN_LOG_TARGET,
+        kind = run.kind,
+        key = run.key,
+        attempt = run.attempt,
+        token,
+        outcome,
+        "job run ended"
+    );
+}
+
+pub(super) async fn finish(store: &Store, keeper: &LeaseKeeper, kind: &str, result: JobResult) {
     let finished = {
         let held = keeper.lease().await;
         match held.as_ref() {

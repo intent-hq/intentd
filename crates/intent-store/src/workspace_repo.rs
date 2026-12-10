@@ -2317,6 +2317,19 @@ impl crate::SqliteStore {
                 .await
                 .map_err(|e| Error::Internal(format!("revive pending notice write failed: {e}")))?;
             }
+            // Mark any pending pre-revive WorkspaceRetired final stops as
+            // post-revive so late node pushes land in a disposable sink rather
+            // than recreating pre-purge refs over the revived checkout, while
+            // keeping normal pre-retire drains targeting `repo_path`.
+            sqlx::query(
+                "UPDATE remote_final_stop SET repo_path = '', submodules = '[]' \
+                 WHERE workspace_id = ? AND reason = ?",
+            )
+            .bind(&id.0)
+            .bind(intent_core::remote_launch::FinalStopReason::WorkspaceRetired.as_str())
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| Error::Internal(format!("revive final-stop invalidation failed: {e}")))?;
             Ok(true)
         }
         .await;

@@ -409,3 +409,65 @@ async fn guarded_work_writes_nothing_once_its_lease_is_lost() {
         .await
         .expect("a write outside the guard is not fenced by the lease");
 }
+
+/// The `LeaseLoss` test seam's take (`Store::take_lease_for_tests`) frees a
+/// held lease and acquires its key as a new holder in one transaction: a
+/// standby process retrying the key in a tight loop never wins it in
+/// between, so every take succeeds with a higher token and the standby gets
+/// nothing. A separate release then acquire lost this race (the push
+/// publisher takeover test failed 7 of 30 stress runs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_test_take_hands_the_key_over_with_no_window_for_a_standby() {
+    let Some(db) = crate::harness::test_db(false).await else {
+        return;
+    };
+    let tenant = "lease-test-take";
+    let a = open_as_process(&db, tenant, "process-a").await;
+    let b = open_as_process(&db, tenant, "process-b").await;
+    let mut held = a.acquire_lease(SCOPE, "", TTL).await.unwrap().unwrap();
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let standby = {
+        let stop = Arc::clone(&stop);
+        tokio::spawn(async move {
+            let mut won = Vec::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                // A busy store (writer lock contention) is a lost try, not
+                // a win; only an acquired lease fails the test.
+                if let Ok(Some(lease)) = b.acquire_lease(SCOPE, "", TTL).await {
+                    won.push(lease.token());
+                }
+            }
+            won
+        })
+    };
+    for _ in 0..50 {
+        let taken = a
+            .take_lease_for_tests(&held)
+            .await
+            .unwrap()
+            .expect("the take wins the key over the standby");
+        assert!(taken.token() > held.token(), "a new holder: a higher token");
+        assert!(
+            !a.lease_is_held(&held).await.unwrap(),
+            "the old lease is lost"
+        );
+        assert!(a.lease_is_held(&taken).await.unwrap());
+        held = taken;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        standby.await.unwrap(),
+        Vec::<u64>::new(),
+        "the standby never acquired the key"
+    );
+
+    // Another holder has the key: taking a lost lease acquires nothing.
+    let stale = held;
+    let fresh = a.take_lease_for_tests(&stale).await.unwrap().unwrap();
+    a.release_lease(fresh).await.unwrap();
+    let other = open_as_process(&db, tenant, "process-c").await;
+    let current = other.acquire_lease(SCOPE, "", TTL).await.unwrap().unwrap();
+    assert!(a.take_lease_for_tests(&stale).await.unwrap().is_none());
+    assert!(other.lease_is_held(&current).await.unwrap());
+}

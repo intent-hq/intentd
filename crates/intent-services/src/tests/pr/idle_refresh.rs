@@ -1,37 +1,28 @@
-//! `agent:idle` opportunistic PR refresh: the idle worker reuses the
-//! automatic admission clock, so it never adds forge calls inside the
-//! shared 60 s gate, during a rate-limit pause, or for a burst.
+//! `agent:idle` PR nudge: the idle worker makes the workspace's
+//! `pr.refresh` job due unless it was checked within the shared gate, so it
+//! never adds forge calls inside the gate, during a rate-limit pause, or for
+//! a burst. The forge calls happen in the job run (`run_due_pr_refresh_jobs`
+//! stands in for the runner's pass).
 use super::*;
 
-fn age(svc: &Services, ws: &WorkspaceId, secs: u64) {
-    svc.age_automatic_pr_refresh(ws, secs);
+/// The idle nudge, then one runner pass over the due `pr.refresh` rows.
+async fn idle(svc: &Services, ws: &WorkspaceId) {
+    svc.refresh_prs_on_agent_idle(ws).await;
+    svc.run_due_pr_refresh_jobs().await;
 }
 
 fn get_pr_calls(forge: &StubForge) -> usize {
     forge.seen_get_pr.lock().unwrap().len()
 }
 
-async fn publish_idle(bus: &crate::EventBus, ws: &WorkspaceId, agent: &str) {
-    bus.publish(&intent_store::NewEvent {
-        workspace_id: ws.clone(),
-        timestamp: now_iso(),
-        event_type: intent_core::events::AGENT_IDLE.to_string(),
-        actor: intent_core::EventActor {
-            actor_type: intent_core::ActorType::System,
-            id: Some("test".into()),
-            name: None,
-            email: None,
-            model: None,
-            metadata: None,
-        },
-        session_id: None,
-        correlation_id: None,
-        parent_event_id: None,
-        metadata: None,
-        data: serde_json::json!({ "agentId": agent, "finishReason": "end_turn" }),
-    })
-    .await
-    .unwrap();
+async fn publish_idle(svc: &Services, ws: &WorkspaceId, agent: &str) {
+    svc.publish_agent_event(
+        ws,
+        &intent_core::AgentId::from(agent),
+        intent_core::events::AGENT_IDLE,
+        serde_json::json!({ "agentId": agent, "finishReason": "end_turn" }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -41,7 +32,7 @@ async fn idle_refresh_links_a_newly_opened_pr_when_the_last_attempt_is_stale() {
         ..Default::default()
     });
     let (_t, svc, ws) = refresh_setup_shared(forge.clone(), "feature", None).await;
-    svc.refresh_prs_on_agent_idle(&ws).await;
+    idle(&svc, &ws).await;
     assert_eq!(
         svc.store().get_workspace(&ws).await.unwrap().pr_number,
         Some(42)
@@ -59,19 +50,26 @@ async fn idle_refresh_inside_the_shared_gate_makes_no_forge_call() {
     let forge = Arc::new(StubForge::default());
     let (_t, svc, ws) = refresh_setup_shared(forge.clone(), "feature", Some(42)).await;
     let svc = svc.with_pr_monitor_poll_seconds(60);
-    // The 60 s sweep (or any automatic command) just checked this workspace.
-    svc.refresh_all_workspace_prs().await;
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
+    // The job (or any automatic command) just checked this workspace.
+    assert_eq!(svc.run_due_pr_refresh_jobs().await, 1);
     assert_eq!(get_pr_calls(&forge), 1);
-    svc.refresh_prs_on_agent_idle(&ws).await;
+    idle(&svc, &ws).await;
     assert_eq!(get_pr_calls(&forge), 1, "fresh: no forge call");
-    age(&svc, &ws, 59);
-    svc.refresh_prs_on_agent_idle(&ws).await;
-    assert_eq!(get_pr_calls(&forge), 1, "59 s old: still fresh");
-    age(&svc, &ws, 1);
-    svc.refresh_prs_on_agent_idle(&ws).await;
+    clock
+        .advance(std::time::Duration::from_secs(45))
+        .await
+        .unwrap();
+    idle(&svc, &ws).await;
+    assert_eq!(get_pr_calls(&forge), 1, "45 s old: still fresh");
+    clock
+        .advance(std::time::Duration::from_secs(15))
+        .await
+        .unwrap();
+    idle(&svc, &ws).await;
     assert_eq!(get_pr_calls(&forge), 2, "60 s old: one refresh");
-    // The idle attempt resets the shared clock for the sweep too.
-    svc.refresh_all_workspace_prs().await;
+    // The idle run moved the row's due time too.
+    assert_eq!(svc.run_due_pr_refresh_jobs().await, 0);
     assert_eq!(get_pr_calls(&forge), 2);
 }
 
@@ -89,27 +87,54 @@ async fn idle_gate_uses_the_configured_active_interval_not_the_idle_tier() {
         .await
         .unwrap();
     let svc = svc.with_pr_monitor_poll_seconds(120);
-    svc.refresh_prs_on_agent_idle(&ws).await;
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
+    idle(&svc, &ws).await;
     assert_eq!(get_pr_calls(&forge), 1);
-    age(&svc, &ws, 119);
-    svc.refresh_prs_on_agent_idle(&ws).await;
+    clock
+        .advance(std::time::Duration::from_secs(105))
+        .await
+        .unwrap();
+    idle(&svc, &ws).await;
     assert_eq!(get_pr_calls(&forge), 1, "inside the 120 s active interval");
-    age(&svc, &ws, 1);
-    svc.refresh_prs_on_agent_idle(&ws).await;
+    clock
+        .advance(std::time::Duration::from_secs(15))
+        .await
+        .unwrap();
+    idle(&svc, &ws).await;
     assert_eq!(get_pr_calls(&forge), 2, "not held to the 900 s idle tier");
 }
 
+/// A nudge during the pause makes no forge call: the run defers, at most an
+/// interval, so once the pause is over the next nudge past the gate
+/// refreshes.
 #[tokio::test]
 async fn idle_refresh_makes_no_forge_call_during_a_rate_limit_pause() {
     let forge = Arc::new(StubForge::default());
     let (_t, svc, ws) = refresh_setup_shared(forge.clone(), "feature", Some(42)).await;
+    let svc = svc.with_pr_monitor_poll_seconds(60);
     svc.pause_forge_budget_for(std::time::Duration::from_secs(3600), false)
         .await;
-    svc.refresh_prs_on_agent_idle(&ws).await;
+    idle(&svc, &ws).await;
     assert_eq!(get_pr_calls(&forge), 0);
+    let deferred = svc
+        .store()
+        .job_status(crate::pr_refresh_job::PR_REFRESH_JOB, ws.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        deferred.due_in <= std::time::Duration::from_secs(66),
+        "deferred at most an interval (plus spread), not the hour: {:?}",
+        deferred.due_in
+    );
     svc.expire_forge_pause().await;
-    svc.refresh_prs_on_agent_idle(&ws).await;
-    assert_eq!(get_pr_calls(&forge), 1, "a pause reserves no attempt");
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
+    clock
+        .advance(std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
+    idle(&svc, &ws).await;
+    assert_eq!(get_pr_calls(&forge), 1);
 }
 
 #[tokio::test]
@@ -123,17 +148,17 @@ async fn idle_refresh_bursts_are_coalesced() {
     let first = {
         let svc = svc.clone();
         let ws = ws.clone();
-        tokio::spawn(async move { svc.refresh_prs_on_agent_idle(&ws).await })
+        tokio::spawn(async move { idle(&svc, &ws).await })
     };
     park.pause.wait_reached().await;
     // Several agents in the workspace finish while the refresh is running.
     for _ in 0..4 {
-        svc.refresh_prs_on_agent_idle(&ws).await;
+        idle(&svc, &ws).await;
     }
     park.pause.release();
     first.await.unwrap();
     for _ in 0..4 {
-        svc.refresh_prs_on_agent_idle(&ws).await;
+        idle(&svc, &ws).await;
     }
     assert_eq!(get_pr_calls(&forge), 1);
     svc.shutdown_store_writers().await;
@@ -146,20 +171,35 @@ async fn idle_loop_refreshes_once_for_a_burst_of_idle_events() {
         ..Default::default()
     });
     let (_t, svc, ws) = refresh_setup_shared(forge.clone(), "feature", None).await;
-    let bus = svc.event_bus.clone().expect("bus");
-    let task = svc.spawn_idle_pr_refresh_loop();
-    tokio::time::timeout(
-        intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
-        async {
-            while bus.subscriber_count() == 0 {
-                tokio::task::yield_now().await;
-            }
-        },
-    )
-    .await
-    .unwrap();
+    // The row was checked recently (due in an hour), so only the nudge makes
+    // the runner refresh it now.
+    let job = crate::pr_refresh_job::PR_REFRESH_JOB;
+    svc.store()
+        .delete_keyed_job(job, ws.as_str())
+        .await
+        .unwrap();
+    svc.store()
+        .ensure_keyed_job(
+            job,
+            ws.as_str(),
+            std::time::Duration::from_secs(3600),
+            Some(intent_store::PR_REFRESH_JOB_PERIOD),
+            None,
+        )
+        .await
+        .unwrap();
+    let runner = svc
+        .spawn_job_runner(
+            vec![Arc::new(crate::pr_refresh_job::PrRefreshJob)],
+            crate::jobs::JobLimits {
+                poll_min: std::time::Duration::from_millis(10),
+                poll_max: std::time::Duration::from_millis(50),
+                ..crate::jobs::JobLimits::default()
+            },
+        )
+        .expect("an owner runs jobs");
     for agent in ["agent-a", "agent-b", "agent-c"] {
-        publish_idle(&bus, &ws, agent).await;
+        publish_idle(&svc, &ws, agent).await;
     }
     tokio::time::timeout(
         intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
@@ -192,7 +232,7 @@ async fn idle_loop_refreshes_once_for_a_burst_of_idle_events() {
             .len(),
         1
     );
-    task.abort();
+    runner.abort();
 }
 
 #[tokio::test]
@@ -211,17 +251,24 @@ async fn idle_refresh_covers_git_roots_with_the_same_gate() {
     let svc = svc
         .with_source_control(forge.clone())
         .with_pr_monitor_poll_seconds(60);
-    svc.refresh_prs_on_agent_idle(&ws.id).await;
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
+    idle(&svc, &ws.id).await;
     assert_eq!(get_pr_calls(&forge), 1, "the root's PR is refreshed");
-    svc.refresh_prs_on_agent_idle(&ws.id).await;
+    idle(&svc, &ws.id).await;
     assert_eq!(get_pr_calls(&forge), 1, "fresh root: no forge call");
-    age(&svc, &ws.id, 60);
-    svc.refresh_prs_on_agent_idle(&ws.id).await;
+    clock
+        .advance(std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
+    idle(&svc, &ws.id).await;
     assert_eq!(get_pr_calls(&forge), 2, "stale root refreshed again");
-    age(&svc, &ws.id, 60);
+    clock
+        .advance(std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
     svc.pause_forge_budget_for(std::time::Duration::from_secs(3600), false)
         .await;
-    svc.refresh_prs_on_agent_idle(&ws.id).await;
+    idle(&svc, &ws.id).await;
     assert_eq!(get_pr_calls(&forge), 2, "paused: no root forge call");
 }
 
@@ -236,7 +283,7 @@ async fn idle_refresh_skips_unconfigured_source_control_and_archived_workspaces(
     ws.repository_name = Some("r".into());
     store.insert_workspace(&ws).await.unwrap();
     let unconfigured = Services::new_isolated(store.clone());
-    unconfigured.refresh_prs_on_agent_idle(&ws_id).await;
+    idle(&unconfigured, &ws_id).await;
     assert_eq!(
         unconfigured
             .store()
@@ -258,17 +305,25 @@ async fn idle_refresh_skips_unconfigured_source_control_and_archived_workspaces(
         .await
         .unwrap();
     assert!(svc.store().get_workspace(&ws_id).await.unwrap().archived);
-    svc.refresh_prs_on_agent_idle(&ws_id).await;
-    svc.refresh_prs_on_agent_idle(&WorkspaceId::new()).await;
+    idle(&svc, &ws_id).await;
+    idle(&svc, &WorkspaceId::new()).await;
+    assert!(
+        svc.store()
+            .job_status(crate::pr_refresh_job::PR_REFRESH_JOB, ws_id.as_str())
+            .await
+            .unwrap()
+            .is_none(),
+        "archiving removed the row"
+    );
     assert_eq!(get_pr_calls(&forge), 0);
     assert_eq!(forge.seen_pr_queries.lock().unwrap().len(), 0);
 }
 
-/// Shutdown drains an in-flight idle refresh, including the git-root tail
-/// that runs after the workspace refresh: the worker's jobs are owned, not
-/// detached.
+/// Shutdown drains an in-flight `pr.refreshAutomatic` run, including the
+/// git-root tail that runs after the workspace refresh: the run is owned by
+/// the store writers, not detached with its caller.
 #[tokio::test]
-async fn shutdown_drains_an_in_flight_idle_refresh() {
+async fn shutdown_drains_an_in_flight_automatic_refresh() {
     let primary = SweepRepo::init("main", None);
     let sub = SweepRepo::init("feature", Some("https://github.com/o/r.git"));
     sweep_commit(&sub.dir);
@@ -291,28 +346,20 @@ async fn shutdown_drains_an_in_flight_idle_refresh() {
         get_pr_park: Some(park.clone()),
         ..Default::default()
     });
-    let bus = crate::EventBus::new(store.clone());
-    let svc = Services::new_isolated(store)
-        .with_event_bus(bus.clone())
-        .with_source_control(forge.clone());
-    let task = svc.spawn_idle_pr_refresh_loop();
-    tokio::time::timeout(
-        intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
-        async {
-            while bus.subscriber_count() == 0 {
-                tokio::task::yield_now().await;
-            }
-        },
-    )
-    .await
-    .unwrap();
-    publish_idle(&bus, &ws_id, "agent-a").await;
+    let svc = Services::new_isolated(store).with_source_control(forge.clone());
+    let caller = {
+        let svc = svc.clone();
+        let ws_id = ws_id.clone();
+        tokio::spawn(async move { svc.refresh_workspace_pr_automatically(&ws_id).await })
+    };
     tokio::time::timeout(
         intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
         park.pause.wait_reached(),
     )
     .await
     .expect("the workspace refresh reached the forge");
+    // The caller goes away; the run stays owned.
+    caller.abort();
     let shutdown = {
         let svc = svc.clone();
         tokio::spawn(async move { svc.shutdown_store_writers().await })
@@ -343,7 +390,6 @@ async fn shutdown_drains_an_in_flight_idle_refresh() {
         vec![42, 43],
         "the root tail ran before shutdown returned"
     );
-    task.await.unwrap();
 }
 
 async fn refresh_setup_shared(

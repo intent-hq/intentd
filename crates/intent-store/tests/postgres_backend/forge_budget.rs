@@ -7,21 +7,45 @@
 
 use std::time::{Duration, Instant};
 
-use intent_store::{Error, ForgeBudgetPolicy, ForgeGrant, ForgeProbe, Store};
+use intent_store::{Error, ForgeBudgetPolicy, ForgeGrant, ForgeProbe, ForgeWaitingTake, Store};
 use intent_store::{FORGE_BUDGET_MAX_PAUSE, FORGE_PROBE_MAX_RESET};
 
 use crate::harness::{parity_test, TestDb};
 
 const KEY: &str = "github:https://api.github.com";
 
-/// One token a second, twenty at most.
+/// One token a second, twenty at most, no list takes.
 fn policy() -> ForgeBudgetPolicy {
     ForgeBudgetPolicy {
         rate_per_hour: 3600,
         capacity: 20,
         share_percent: 50,
         probe_fresh_for: Duration::from_secs(300),
+        hold_min_cost: u64::MAX,
+        hold_ttl: Duration::from_secs(360),
     }
+}
+
+/// Ten tokens a second, twenty at most; a take of 5 or more is a list
+/// take whose mark outlives its reported wait by 100 ms.
+fn list_policy() -> ForgeBudgetPolicy {
+    ForgeBudgetPolicy {
+        rate_per_hour: 36_000,
+        hold_min_cost: 5,
+        hold_ttl: Duration::from_millis(100),
+        ..policy()
+    }
+}
+
+/// Takes `cost` until a take is denied; returns the grants.
+async fn take_until_denied(store: &Store, cost: u64, policy: &ForgeBudgetPolicy) -> u64 {
+    let mut granted = 0;
+    while let ForgeGrant::Granted { .. } = store.take_forge_budget(KEY, cost, policy).await.unwrap()
+    {
+        granted += 1;
+        assert!(granted <= 1000, "the bucket never empties");
+    }
+    granted
 }
 
 /// A second handle of the same tenant: another leak-trapped Postgres
@@ -90,21 +114,43 @@ parity_test!(the_budget_is_shared_across_handles, |store, tenant, db| {
 
 // An empty bucket refills at the policy rate.
 parity_test!(an_empty_bucket_refills_at_its_rate, |store| {
-    let fast = ForgeBudgetPolicy {
-        rate_per_hour: 36_000,
+    // 1 token per 100 s so wall-clock jitter during the drain cannot refill a
+    // token on its own; elapsed database-clock time is advanced via the store's
+    // refill-clock seam instead of sleeping.
+    let slow = ForgeBudgetPolicy {
+        rate_per_hour: 36,
         capacity: 5,
         ..policy()
     };
-    assert_eq!(drain(&store, &fast).await, 5);
-    let ForgeGrant::Wait(wait) = store.take_forge_budget(KEY, 2, &fast).await.unwrap() else {
+    assert_eq!(drain(&store, &slow).await, 5);
+    let ForgeGrant::Wait(wait) = store.take_forge_budget(KEY, 2, &slow).await.unwrap() else {
         panic!("an empty bucket makes the take wait");
     };
-    assert!(wait <= Duration::from_millis(200), "ten a second: {wait:?}");
-    // timing-guard: the refill is earned by elapsed database-clock time, the thing under test
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        wait <= Duration::from_secs(200) && wait > Duration::from_secs(100),
+        "one token per 100 s: {wait:?}"
+    );
+    // One token's worth of elapsed time still makes a take of 2 wait.
+    store
+        .rewind_forge_budget_refill(KEY, Duration::from_secs(100))
+        .await
+        .unwrap();
+    let ForgeGrant::Wait(half_wait) = store.take_forge_budget(KEY, 2, &slow).await.unwrap() else {
+        panic!("one refilled token is still short of two");
+    };
+    assert!(
+        half_wait <= Duration::from_secs(100),
+        "one token left to refill: {half_wait:?}"
+    );
+    // Another 101 s completes the second token (1 s margin against float rounding
+    // when zero wall-clock milliseconds elapse between calls) and grants the take.
+    store
+        .rewind_forge_budget_refill(KEY, Duration::from_secs(101))
+        .await
+        .unwrap();
     assert!(
         matches!(
-            store.take_forge_budget(KEY, 2, &fast).await.unwrap(),
+            store.take_forge_budget(KEY, 2, &slow).await.unwrap(),
             ForgeGrant::Granted { .. }
         ),
         "tokens refilled after the wait"
@@ -273,6 +319,10 @@ parity_test!(a_budget_refuses_bad_arguments, |store| {
         },
         ForgeBudgetPolicy {
             share_percent: 101,
+            ..policy
+        },
+        ForgeBudgetPolicy {
+            hold_min_cost: 0,
             ..policy
         },
     ] {
@@ -618,3 +668,94 @@ parity_test!(
         assert_eq!(monitor_error(&store, &monitor).await, None);
     }
 );
+
+// A denied list take marks the row on every handle: smaller takes leave its
+// cost in the bucket, so the list is served once the bucket refills to it,
+// and the grant clears the mark.
+parity_test!(
+    a_denied_list_holds_smaller_takes_until_it_is_served,
+    |store, tenant, db| {
+        let other = second_handle(&store, tenant, db).await;
+        // The mark outlives the sleep below.
+        let policy = ForgeBudgetPolicy {
+            hold_ttl: Duration::from_secs(60),
+            ..list_policy()
+        };
+        take_until_denied(&store, 1, &crate::forge_budget::policy()).await;
+        let ForgeGrant::Wait(_) = store.take_forge_budget(KEY, 5, &policy).await.unwrap() else {
+            panic!("an empty bucket makes the list wait");
+        };
+        let status = other
+            .forge_budget_status(KEY)
+            .await
+            .unwrap()
+            .expect("a row");
+        let Some(ForgeWaitingTake {
+            cost: 5,
+            since_ms,
+            until_ms,
+        }) = status.waiting
+        else {
+            panic!(
+                "the other handle sees the list's mark: {:?}",
+                status.waiting
+            );
+        };
+        assert!(since_ms <= status.now_ms && until_ms > status.now_ms);
+        // timing-guard: the refill is earned by elapsed database-clock time, the thing under test
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        take_until_denied(&other, 1, &policy).await;
+        let status = store
+            .forge_budget_status(KEY)
+            .await
+            .unwrap()
+            .expect("a row");
+        assert!(
+            status.tokens >= 5.0 - 1e-9,
+            "small takes left the list's cost: {}",
+            status.tokens
+        );
+        assert!(
+            matches!(
+                store.take_forge_budget(KEY, 5, &policy).await.unwrap(),
+                ForgeGrant::Granted { .. }
+            ),
+            "the list is served"
+        );
+        let status = other
+            .forge_budget_status(KEY)
+            .await
+            .unwrap()
+            .expect("a row");
+        assert_eq!(status.waiting, None, "a served list clears its mark");
+    }
+);
+
+// A list whose waiter stopped retrying holds smaller takes back only until
+// its mark expires; after that they drain the bucket below its cost.
+parity_test!(an_abandoned_list_mark_expires, |store| {
+    let policy = list_policy();
+    take_until_denied(&store, 1, &crate::forge_budget::policy()).await;
+    let ForgeGrant::Wait(wait) = store.take_forge_budget(KEY, 5, &policy).await.unwrap() else {
+        panic!("an empty bucket makes the list wait");
+    };
+    // timing-guard: the mark expires by elapsed database-clock time, the thing under test
+    tokio::time::sleep(wait + policy.hold_ttl + Duration::from_millis(200)).await;
+    let status = store
+        .forge_budget_status(KEY)
+        .await
+        .unwrap()
+        .expect("a row");
+    assert_eq!(status.waiting, None, "the mark expired");
+    take_until_denied(&store, 1, &crate::forge_budget::policy()).await;
+    let status = store
+        .forge_budget_status(KEY)
+        .await
+        .unwrap()
+        .expect("a row");
+    assert!(
+        status.tokens < 4.0,
+        "small takes drained below the list's cost: {}",
+        status.tokens
+    );
+});

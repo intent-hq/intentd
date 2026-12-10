@@ -219,9 +219,14 @@ fn enforce_symlink_containment(root: &str, full: &Path) -> Result<()> {
     if root.trim_end_matches(['/', '\\']).is_empty() {
         return Ok(());
     }
+    // Internal-only containment gate: both operands stay verbatim on Windows so
+    // `starts_with` matches even when a nested path exceeds MAX_PATH, and
+    // neither canonical path escapes this function.
+    #[expect(clippy::disallowed_methods)]
     let canon_root = std::fs::canonicalize(root).map_err(|_| denied())?;
     let mut probe = full.to_path_buf();
     let canon = loop {
+        #[expect(clippy::disallowed_methods)]
         if let Ok(c) = std::fs::canonicalize(&probe) {
             break c;
         }
@@ -1271,7 +1276,7 @@ mod tests {
             std::fs::create_dir_all(&path).unwrap();
             // Canonicalize so the root matches the resolved paths' prefix (the
             // OS temp dir may be a symlink, e.g. macOS `/var` → `/private/var`).
-            let path = std::fs::canonicalize(&path).unwrap();
+            let path = intent_core::canonicalize(&path).unwrap();
             Self { path }
         }
         fn root(&self) -> String {

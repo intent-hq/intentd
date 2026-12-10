@@ -831,6 +831,8 @@ impl crate::SqliteStore {
                         "missing-provenance"
                     };
                     claim.insert("target_unresolved_reason".into(), reason.into());
+                    claim.insert("queued_wake_message_id".into(), serde_json::Value::Null);
+                    claim.insert("queued_wake_baseline".into(), serde_json::Value::Null);
                     Some(claim)
                 } else {
                     None
@@ -1411,7 +1413,7 @@ mod tests {
 
     fn old_monitor_fields(value: &serde_json::Value) -> serde_json::Value {
         let mut old = value.as_object().unwrap().clone();
-        old.retain(|key, _| !key.starts_with("target_"));
+        old.retain(|key, _| !key.starts_with("target_") && !key.starts_with("queued_wake_"));
         serde_json::Value::Object(old)
     }
 
@@ -1629,6 +1631,16 @@ mod tests {
         sqlx::query("UPDATE repository_authority_revision SET revision=100 WHERE kind='workspace' AND subject_id='monitor-import'")
             .execute(source.write_pool()).await.unwrap();
         let ws = WorkspaceId("monitor-import".into());
+        let id = intent_core::PrMonitorId("transferred".into());
+        assert!(source
+            .set_pr_monitor_queued_wake(
+                &id,
+                "updated",
+                "source-queued-msg",
+                Some(r#"{"head":"a"}"#)
+            )
+            .await
+            .unwrap());
         let exported = source.transfer_export_rows(&ws).await.unwrap();
         assert!(!exported
             .iter()
@@ -1661,6 +1673,14 @@ mod tests {
             old_monitor_fields(&input[2].1[0])
         );
         assert_eq!(saved.monitor().agent_id.0, "monitor-owner");
+        assert!(
+            destination
+                .get_pr_monitor_queued_wake(&id)
+                .await
+                .unwrap()
+                .is_none(),
+            "imported monitor clears any queued-wake record"
+        );
     }
 
     /// A unique temp DB path cleaned up on drop (mirrors `crate::tests::TempDb`,
@@ -2411,9 +2431,9 @@ interrupted_agent: agent_id, workspace_id, prev_status, interrupted_at, resoluti
 agent_flipped_completion: agent_id, workspace_id, task_note_id, recorded_at
 delegation_group: group_id, workspace_id, parent_agent_id, await_mode, expected_agent_ids, completed_agent_ids, deleted_agent_ids, sealed, delivered, event_summaries, raw_events, created_at, updated_at
 completion_watch: id, parent_workspace_id, child_workspace_id, parent_agent_id, parent_agent_name, child_agent_id, group_id, report_delivered, wake_on_attention, created_at, completion_only
-event_subscription: id, workspace_id, subscriber_agent_id, event_types, exclude_self, batch_window_ms, created_at
+event_subscription: id, workspace_id, subscriber_agent_id, event_types, exclude_self, batch_window_ms, created_at, delivered_seq
 hook: hook_id, workspace_id, agent_id, name, code, delay_ms, state, created_at, last_run_at, next_run_at, run_count, last_error, last_logs, last_state, expires_at, perpetual, dispatch_count, cron, run_at, pending_wake
-pr_monitor: monitor_id, workspace_id, agent_id, repo_owner, repo_name, pr_number, state, last_snapshot, pending_changes, pending_since, last_change_at, last_polled_at, last_error, created_at, updated_at, baseline_snapshot, target_provider, target_instance_base_url, target_project_path, target_kind, target_provenance, target_unresolved_reason
+pr_monitor: monitor_id, workspace_id, agent_id, repo_owner, repo_name, pr_number, state, last_snapshot, pending_changes, pending_since, last_change_at, last_polled_at, last_error, created_at, updated_at, baseline_snapshot, target_provider, target_instance_base_url, target_project_path, target_kind, target_provenance, target_unresolved_reason, queued_wake_message_id, queued_wake_baseline
 script: id, workspace_id, name, command, cwd, env, mode, category, source, auto_start, created_at, updated_at, was_running, purpose, archived_at, last_run, pending_run_id, pending_started_at, latest_run_id, latest_run_result, remote_author
 task_agent_link: workspace_id, note_id, task_key, task_text, agent_id, created_at
 tracked_changes: id, workspace_id, path, stage, status, agent_id, session_id, turn, commit_hash, old_blob_sha, new_blob_sha, additions, deletions, created_at, updated_at

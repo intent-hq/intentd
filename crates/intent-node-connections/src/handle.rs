@@ -94,6 +94,17 @@ pub trait MachineAgents: Send + Sync {
         id: &'a AgentId,
         bound: Duration,
     ) -> BoxFuture<'a, bool>;
+    fn defer_home_stop(&self, home_id: HomeId) -> u64;
+    fn clear_deferred_home_stop(&self, home_id: &HomeId);
+    fn release_deferred_home_stop(&self, home_id: &HomeId, token: u64);
+    fn is_home_stop_deferred(&self, home_id: &HomeId) -> bool;
+    fn await_turn_before_home_stop<'a>(
+        &'a self,
+        home_id: &'a HomeId,
+        agent_id: &'a AgentId,
+        token: u64,
+        bound: Duration,
+    ) -> BoxFuture<'a, bool>;
     fn stop_all(&self) -> BoxFuture<'_, Vec<AgentId>>;
     fn wait_stops<'a>(
         &'a self,
@@ -107,6 +118,7 @@ pub trait MachineAgents: Send + Sync {
         reason: &'a str,
     ) -> BoxFuture<'a, Vec<AgentId>>;
     fn processes_lost(&self, ids: &[AgentId], error: &str);
+    fn take_shutdown_exit_generation(&self, id: &AgentId) -> Option<u64>;
     fn setup_output_tail(&self, id: &AgentId) -> Option<(String, bool)>;
     fn remove_budget(&self) -> Duration;
     fn machine_skills(&self, query: bool) -> BoxFuture<'_, MachineSkills>;
@@ -284,6 +296,29 @@ impl MachineAgents for RemoteNode {
     ) -> BoxFuture<'a, bool> {
         Box::pin(RemoteNode::await_turn_before_final_stop(self, id, bound))
     }
+    fn defer_home_stop(&self, home_id: HomeId) -> u64 {
+        RemoteNode::defer_home_stop(self, home_id)
+    }
+    fn clear_deferred_home_stop(&self, home_id: &HomeId) {
+        RemoteNode::clear_deferred_home_stop(self, home_id);
+    }
+    fn release_deferred_home_stop(&self, home_id: &HomeId, token: u64) {
+        RemoteNode::release_deferred_home_stop(self, home_id, token);
+    }
+    fn is_home_stop_deferred(&self, home_id: &HomeId) -> bool {
+        RemoteNode::is_home_stop_deferred(self, home_id)
+    }
+    fn await_turn_before_home_stop<'a>(
+        &'a self,
+        home_id: &'a HomeId,
+        agent_id: &'a AgentId,
+        token: u64,
+        bound: Duration,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(RemoteNode::await_turn_before_home_stop(
+            self, home_id, agent_id, token, bound,
+        ))
+    }
     fn stop_all(&self) -> BoxFuture<'_, Vec<AgentId>> {
         Box::pin(RemoteNode::stop_all(self))
     }
@@ -306,6 +341,9 @@ impl MachineAgents for RemoteNode {
     }
     fn processes_lost(&self, ids: &[AgentId], error: &str) {
         RemoteNode::processes_lost(self, ids, error);
+    }
+    fn take_shutdown_exit_generation(&self, id: &AgentId) -> Option<u64> {
+        RemoteNode::take_shutdown_exit_generation(self, id)
     }
     fn setup_output_tail(&self, id: &AgentId) -> Option<(String, bool)> {
         RemoteNode::setup_output_tail(self, id)

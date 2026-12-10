@@ -182,7 +182,7 @@ pub(super) async fn serve(
 }
 
 /// The reserved name of the agent's own workspace server.
-const WORKSPACE_SERVER: &str = "workspace-mcp";
+const WORKSPACE_SERVER: &str = intent_acp::WORKSPACE_MCP_SERVER_NAME;
 
 /// How much longer than a proxied frame's link budget its listener lets a
 /// request run before answering with the watchdog error.

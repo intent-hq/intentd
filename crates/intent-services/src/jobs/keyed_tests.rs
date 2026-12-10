@@ -115,6 +115,7 @@ async fn a_kind_backlog_does_not_hide_other_kinds() {
                 &format!("k{n:03}"),
                 Duration::ZERO,
                 Some(HOUR),
+                None,
             )
             .await
             .unwrap();
@@ -122,11 +123,11 @@ async fn a_kind_backlog_does_not_hide_other_kinds() {
     // timing-guard: the backlog must be due before the other rows (SQLite due times are in ms)
     tokio::time::sleep(Duration::from_millis(20)).await;
     store
-        .ensure_keyed_job("test.forge-other", "f", Duration::ZERO, Some(HOUR))
+        .ensure_keyed_job("test.forge-other", "f", Duration::ZERO, Some(HOUR), None)
         .await
         .unwrap();
     store
-        .ensure_keyed_job("test.hook", "h", Duration::ZERO, Some(HOUR))
+        .ensure_keyed_job("test.hook", "h", Duration::ZERO, Some(HOUR), None)
         .await
         .unwrap();
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -198,7 +199,7 @@ async fn a_keyed_kind_runs_its_rows_and_removes_a_gone_one() {
     for key in ["kept", "gone"] {
         services
             .store()
-            .ensure_keyed_job("test.keyed", key, Duration::ZERO, Some(HOUR))
+            .ensure_keyed_job("test.keyed", key, Duration::ZERO, Some(HOUR), None)
             .await
             .unwrap();
     }
@@ -268,7 +269,7 @@ async fn a_wake_runs_the_job_at_once() {
     let (_dir, services) = services().await;
     services
         .store()
-        .ensure_keyed_job("test.keyed", "k", HOUR, Some(HOUR))
+        .ensure_keyed_job("test.keyed", "k", HOUR, Some(HOUR), None)
         .await
         .unwrap();
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -293,7 +294,7 @@ async fn a_wake_during_a_run_runs_the_job_again() {
     let (_dir, services) = services().await;
     services
         .store()
-        .ensure_keyed_job("test.keyed", "k", Duration::ZERO, Some(HOUR))
+        .ensure_keyed_job("test.keyed", "k", Duration::ZERO, Some(HOUR), None)
         .await
         .unwrap();
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -355,6 +356,7 @@ async fn a_full_class_does_not_block_another_class() {
             upkeep: 1,
             forge: 1,
             hook: 1,
+            agent: 1,
         },
         ..fast()
     };
@@ -424,5 +426,166 @@ async fn the_reconcile_job_creates_missing_keyed_rows_at_once() {
         runs_of(&log, "test.keyed") == 2
     })
     .await;
+    runner.abort();
+}
+
+/// A process that is not a runtime host (`with_runtime_host(false)` or node
+/// mode) refuses to register `JobPlacement::RuntimeHost` kinds and leaves
+/// their due rows untouched, while still running `JobPlacement::Any` kinds.
+#[tokio::test]
+async fn a_non_host_runner_takes_no_runtime_kind() {
+    for mode in ["non-host", "node-mode"] {
+        let (_dir, base) = services().await;
+        let non_host = match mode {
+            "non-host" => base.clone().with_runtime_host(false),
+            "node-mode" => base.clone().with_node_mode(true),
+            _ => unreachable!(),
+        };
+        assert!(!non_host.hosts_runtimes(), "{mode} must not host runtimes");
+
+        non_host
+            .store()
+            .ensure_keyed_job("test.any", "a", Duration::ZERO, Some(HOUR), None)
+            .await
+            .unwrap();
+        non_host
+            .store()
+            .ensure_keyed_job("test.rt-keyed", "r", Duration::ZERO, Some(HOUR), None)
+            .await
+            .unwrap();
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let make_handlers = |log: &Arc<Mutex<Vec<(String, String)>>>| -> Vec<Arc<dyn JobHandler>> {
+            vec![
+                logged(
+                    JobSpec::keyed("test.any", JobClass::Upkeep),
+                    log,
+                    succeed(JobNext::Period),
+                ),
+                logged(
+                    JobSpec::keyed("test.rt-keyed", JobClass::Agent)
+                        .with_placement(super::JobPlacement::RuntimeHost),
+                    log,
+                    succeed(JobNext::Period),
+                ),
+                logged(
+                    JobSpec::periodic("test.rt-periodic", HOUR)
+                        .with_placement(super::JobPlacement::RuntimeHost),
+                    log,
+                    succeed(JobNext::Period),
+                ),
+            ]
+        };
+
+        let runner = non_host
+            .spawn_job_runner(make_handlers(&log), fast())
+            .expect("non-host owner still spawns a runner for Any kinds");
+        until("the Any kind to run", || runs_of(&log, "test.any") == 1).await;
+        // Give the runner a couple of passes to prove RuntimeHost kinds stay untouched.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        runner.abort();
+
+        assert_eq!(
+            runs_of(&log, "test.rt-keyed"),
+            0,
+            "{mode}: non-host runner must never run a RuntimeHost keyed kind"
+        );
+        assert_eq!(
+            runs_of(&log, "test.rt-periodic"),
+            0,
+            "{mode}: non-host runner must never run a RuntimeHost periodic kind"
+        );
+        let rt_status = non_host
+            .store()
+            .job_status("test.rt-keyed", "r")
+            .await
+            .unwrap()
+            .expect("RuntimeHost row remains intact");
+        assert!(
+            !rt_status.started,
+            "{mode}: RuntimeHost row was never started"
+        );
+        assert!(
+            non_host
+                .store()
+                .job_status("test.rt-periodic", "")
+                .await
+                .unwrap()
+                .is_none(),
+            "{mode}: RuntimeHost periodic kind was not seeded"
+        );
+
+        // On a runtime host (base), the RuntimeHost kinds DO run.
+        assert!(base.hosts_runtimes());
+        let host_runner = base
+            .spawn_job_runner(make_handlers(&log), fast())
+            .expect("runtime host runs all kinds");
+        until("both RuntimeHost kinds to run on the host", || {
+            runs_of(&log, "test.rt-keyed") == 1 && runs_of(&log, "test.rt-periodic") == 1
+        })
+        .await;
+        host_runner.abort();
+    }
+}
+
+/// A job spec with a custom `retry_base` (e.g. 1 s for `JobClass::Agent`
+/// kinds) retries on that pace instead of the 30 s default.
+#[tokio::test]
+async fn custom_retry_base_paces_failed_retries() {
+    let (_dir, services) = services().await;
+    services
+        .store()
+        .ensure_keyed_job("test.fast-retry", "k", Duration::ZERO, None, None)
+        .await
+        .unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let handler = logged(
+        JobSpec::keyed("test.fast-retry", JobClass::Agent).with_retry_base(Duration::from_secs(1)),
+        &log,
+        |run| {
+            let attempt = run.attempt;
+            Box::pin(async move {
+                if attempt == 1 {
+                    Err(intent_core::Error::Internal("boom".into()))
+                } else {
+                    std::future::pending().await
+                }
+            })
+        },
+    );
+    let runner = services.spawn_job_runner(vec![handler], fast()).unwrap();
+    until("first failed attempt recorded", || {
+        runs_of(&log, "test.fast-retry") >= 1
+    })
+    .await;
+    // Wait until finish_job has recorded the failure.
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if let Some(status) = services
+                    .store()
+                    .job_status("test.fast-retry", "k")
+                    .await
+                    .unwrap()
+                {
+                    if status.finished || status.attempt >= 2 {
+                        // Either attempt 1's failure is visible (`finished`, ~1 s) or
+                        // attempt 2 already started after the ~1 s retry (`attempt >= 2`,
+                        // `start_job` sets ~2 s retry delay) -> well under 10 s (not 27-33 s).
+                        assert!(
+                            status.due_in <= Duration::from_secs(10),
+                            "expected ~1 s retry delay, got {:?}",
+                            status.due_in
+                        );
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("failure recorded");
     runner.abort();
 }

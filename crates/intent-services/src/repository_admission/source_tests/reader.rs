@@ -67,7 +67,7 @@ impl Interaction {
     async fn from_fixtures(auth: Fixture, mut git: GitFixture, server: &Server) -> Self {
         // Admission compares against the canonical root. Temporary directories
         // can have symlinked parents (for example /var on macOS).
-        git.path = std::fs::canonicalize(&git.path).unwrap();
+        git.path = intent_core::canonicalize(&git.path).unwrap();
         // Reuse the disposable Git setup, but every exercised source and writer
         // uses the SAME Store owned by the adopted Services instance.
         auth.service
@@ -751,7 +751,7 @@ async fn reader_fixture_under_symlinked_parent_reaches_repository_dispatch() {
     std::os::unix::fs::symlink(git.dir.path(), &parent).unwrap();
     git.path = parent.join("repo");
     git.workspace.repository_path = Some(git.path.to_str().unwrap().into());
-    assert_ne!(git.path, std::fs::canonicalize(&git.path).unwrap());
+    assert_ne!(git.path, intent_core::canonicalize(&git.path).unwrap());
     let f = Interaction::from_fixtures(Fixture::new(&server).await, git, &server).await;
     *server.control.expected_project_token.lock().unwrap() = Some("stored-pat");
     f.run(&server, vec![NativeReviewStage::CreatePr], |admission| {

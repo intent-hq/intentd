@@ -7154,7 +7154,7 @@ async fn collaborator_steer_runs_host_exec_through_bound_bridge_over_wss() {
     let mut lines = stdout.lines();
     assert_eq!(lines.next(), Some("steered"), "{body}");
     let printed = lines.next().expect("pwd line");
-    let canonical = std::fs::canonicalize(&checkout).unwrap_or_else(|_| checkout.clone());
+    let canonical = intent_core::canonicalize(&checkout).unwrap_or_else(|_| checkout.clone());
     assert!(
         Path::new(printed) == checkout || Path::new(printed) == canonical,
         "host.exec must run in the workspace checkout ({}), got {printed}",
@@ -9354,8 +9354,12 @@ async fn sub_threshold_queued_message_drains_without_annotation_over_wss() {
             "daemon-measured wait ({waited_ms}ms) exceeds the observed upper \
              bound {wait_upper_bound:?}: {drained}"
         );
+        // Principal and submission stamps stay row-level only (as above).
+        let mut folded = drained["metadata"].clone();
+        folded.as_object_mut().unwrap().remove("fromPrincipalId");
+        folded.as_object_mut().unwrap().remove("submissionIds");
         assert_eq!(
-            drained["contentBlocks"][0]["messageMetadata"], drained["metadata"],
+            drained["contentBlocks"][0]["messageMetadata"], folded,
             "annotated drain must fold the same messageMetadata: {drained}"
         );
     } else {

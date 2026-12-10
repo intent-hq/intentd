@@ -339,6 +339,8 @@ struct Harness {
     root: PathBuf,
     workspace: WorkspaceId,
     registered: WorkspaceGitRootId,
+    // Read only by the HTTPS push test, which macOS skips.
+    #[cfg_attr(target_os = "macos", expect(dead_code))]
     guest: PrincipalId,
     port: u16,
     cfg: Arc<ClientConfig>,
@@ -1018,9 +1020,13 @@ threading.Thread(target=git.serve_forever,daemon=True).start();api.serve_forever
 fn execute_query(h: &Harness, p: &Value, action: &str) -> Value {
     json!({"workspaceId":h.workspace,"action":action,"review":{"operationId":p["reviewOperation"]["operationId"],"root":p["reviewOperation"]["root"]},"commitMessage":"native owned commit","prTitle":"native owned ready MR","prBody":"body"})
 }
+#[cfg_attr(target_os = "macos", expect(dead_code))]
 fn reconcile_query(h: &Harness, p: &Value) -> Value {
     json!({"workspaceId":h.workspace,"root":p["reviewOperation"]["root"],"operationId":p["reviewOperation"]["operationId"]})
 }
+// macOS libgit2 uses SecureTransport, which trusts only the Keychain, so the
+// fixture CA (SSL_CERT_FILE / http.sslCAInfo) cannot reach the HTTPS push.
+#[cfg(not(target_os = "macos"))]
 #[tokio::test]
 async fn native_review_real_cold_uds_wss_commit_https_push_ready_create_and_receipts() {
     if run_in_tls_process(
@@ -1619,7 +1625,10 @@ fn driver_descriptor_phase(
         parent.as_os_str().len() <= 64,
         "owned Unix socket path bound"
     );
-    anyhow::ensure!(std::fs::canonicalize(parent)? == parent, "symlink parent");
+    anyhow::ensure!(
+        intent_core::canonicalize(parent)? == parent,
+        "symlink parent"
+    );
     let directory = std::fs::symlink_metadata(parent)?;
     let file = std::fs::symlink_metadata(path)?;
     // SAFETY: geteuid takes no pointers and has no preconditions.
@@ -1688,7 +1697,7 @@ fn driver_descriptor_phase(
         if child && name == "tls" {
             if tls_created {
                 anyhow::ensure!(
-                    std::fs::canonicalize(parent.join(name))? == parent.join(name),
+                    intent_core::canonicalize(parent.join(name))? == parent.join(name),
                     "owned TLS path"
                 );
             } else {
@@ -4725,7 +4734,7 @@ mod startup_milestones {
                 return Self(false);
             }
             let opened = (|| -> std::io::Result<std::fs::File> {
-                if !path.is_absolute() || std::fs::canonicalize(path)? != path {
+                if !path.is_absolute() || intent_core::canonicalize(path)? != path {
                     return Err(std::io::ErrorKind::PermissionDenied.into());
                 }
                 let directory = std::fs::OpenOptions::new()
@@ -5429,18 +5438,22 @@ mod startup_milestones {
         );
         assert!(!read(&bytes).complete);
         assert!(String::from_utf8_lossy(&bytes).contains("\"overflow\":"));
-        let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
-        let session = Session::with_file(full);
-        let original: Result<(), u8> = result(Phase::Runtime, || Err(23));
-        assert_eq!(original, Err(23));
-        let counters = STATE.with(|s| {
-            let s = s.borrow();
-            let s = s.as_ref().unwrap();
-            (s.counts.io, s.counts.dropped, s.failed)
-        });
-        eprintln!("startup real write failure: {counters:?}");
-        assert!(counters.0 > 0 && counters.1 > 0 && counters.2);
-        drop(session);
+        // /dev/full (every write fails with ENOSPC) is Linux-only.
+        #[cfg(target_os = "linux")]
+        {
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+            let session = Session::with_file(full);
+            let original: Result<(), u8> = result(Phase::Runtime, || Err(23));
+            assert_eq!(original, Err(23));
+            let counters = STATE.with(|s| {
+                let s = s.borrow();
+                let s = s.as_ref().unwrap();
+                (s.counts.io, s.counts.dropped, s.failed)
+            });
+            eprintln!("startup real write failure: {counters:?}");
+            assert!(counters.0 > 0 && counters.1 > 0 && counters.2);
+            drop(session);
+        }
     }
     #[test]
     fn native_startup_milestones_destination_and_lifetime() {
@@ -5939,7 +5952,7 @@ mod startup_failure_evidence {
     ) -> Value {
         // Only this fresh private fixture directory is a source. No parent-link
         // traversal or broad directory scan is allowed, including on failure.
-        let private = std::fs::canonicalize(root).is_ok_and(|p| p == root)
+        let private = intent_core::canonicalize(root).is_ok_and(|p| p == root)
             && std::fs::symlink_metadata(root).is_ok_and(|m| {
                 // SAFETY: geteuid has no preconditions.
                 m.is_dir() && m.mode() & 0o777 == 0o700 && m.uid() == unsafe { libc::geteuid() }
@@ -6014,7 +6027,7 @@ mod startup_failure_evidence {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
-        if !root.is_absolute() || std::fs::canonicalize(root)? != root {
+        if !root.is_absolute() || intent_core::canonicalize(root)? != root {
             return Err(ExportError::Unavailable);
         }
         let directory = std::fs::OpenOptions::new()

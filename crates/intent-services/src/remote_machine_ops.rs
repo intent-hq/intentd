@@ -497,6 +497,220 @@ impl Services {
         Ok(())
     }
 
+    /// Re-home an unarchived (or revived) workspace on an orchestrator when it
+    /// has no current workspace home: waits briefly outside the fence for any
+    /// in-flight retired home stop to finish backing up, then acquires the
+    /// archive fence to re-check that the workspace is still active/unhomed,
+    /// chooses a home (preferring the triggering agent's or an existing
+    /// home-sharing agent's machine), converts any remaining retired stops to
+    /// `moved` so they can never overwrite the restored home's refs, records
+    /// and opens the new home, and re-binds matching home-sharing agents to
+    /// the restored `homeId`. Best-effort: returns whether a home was restored.
+    pub(crate) async fn restore_unarchived_workspace_home(
+        &self,
+        workspace_id: &WorkspaceId,
+        workspace: &intent_core::Workspace,
+        triggering_agent: Option<&AgentId>,
+    ) -> bool {
+        if !self.workspace_homes() || workspace.repository_path.is_none() || workspace.plain_folder
+        {
+            return false;
+        }
+        match self.store.get_workspace_home(workspace_id).await {
+            Ok(Some(_)) => return false,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    workspace = %workspace_id,
+                    %error,
+                    "unarchive: could not read workspace home"
+                );
+                return false;
+            }
+        }
+        self.ports
+            .remote_launch()
+            .wait_retired_home_stops(self, workspace_id)
+            .await;
+        // Serialize home restoration and agent rebinding against concurrent
+        // `workspace.archive` and duplicate `workspace.unarchive` calls under
+        // the archive fence (lock order: TurnStartGate → ArchiveFence; caller
+        // runs this before `try_drain_queue`).
+        let fence = match self.archive_fence.acquire(workspace_id).await {
+            Ok(fence) => fence,
+            Err(error) => {
+                tracing::warn!(
+                    workspace = %workspace_id,
+                    %error,
+                    "unarchive: could not acquire archive fence to restore workspace home"
+                );
+                return false;
+            }
+        };
+        let current = match self.store.get_workspace(workspace_id).await {
+            Ok(current) => current,
+            Err(error) => {
+                tracing::warn!(
+                    workspace = %workspace_id,
+                    %error,
+                    "unarchive: could not re-read workspace under fence"
+                );
+                return false;
+            }
+        };
+        if current.archived
+            || current.is_retired()
+            || current.repository_path.is_none()
+            || current.plain_folder
+        {
+            return false;
+        }
+        match self.store.get_workspace_home(workspace_id).await {
+            Ok(Some(_)) => return false,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    workspace = %workspace_id,
+                    %error,
+                    "unarchive: could not re-read workspace home under fence"
+                );
+                return false;
+            }
+        }
+        let sessions = self
+            .store
+            .list_agent_session_summaries(workspace_id)
+            .await
+            .unwrap_or_default();
+        let preferred = triggering_agent
+            .and_then(|id| sessions.iter().find(|s| &s.id == id))
+            .and_then(|s| RemotePlacementView::from_metadata(s.metadata.as_ref()))
+            .or_else(|| {
+                sessions
+                    .iter()
+                    .filter(|s| s.retired_at.is_none())
+                    .filter_map(|s| RemotePlacementView::from_metadata(s.metadata.as_ref()))
+                    .find(|view| view.home_checkout.is_some())
+            });
+        let home = match self
+            .choose_workspace_home(current.plain_folder, preferred.as_ref())
+            .await
+        {
+            Ok(Some(home)) => home,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(
+                    workspace = %workspace_id,
+                    %error,
+                    "unarchive: could not choose a workspace home; workspace stays active without a home"
+                );
+                return false;
+            }
+        };
+        let now = now_iso();
+        if let Err(error) = fence.check() {
+            tracing::warn!(
+                workspace = %workspace_id,
+                %error,
+                "unarchive: archive fence lease lost before recording restored home"
+            );
+            return false;
+        }
+        if let Err(error) = fence
+            .guard_writes(
+                self.store
+                    .orphan_retired_workspace_home_stops(workspace_id, &now),
+            )
+            .await
+        {
+            tracing::warn!(
+                workspace = %workspace_id,
+                %error,
+                "unarchive: could not convert remaining retired home stops to moved"
+            );
+        }
+        if let Err(error) = fence
+            .guard_writes(self.store.set_workspace_home(workspace_id, &home))
+            .await
+        {
+            tracing::warn!(
+                workspace = %workspace_id,
+                %error,
+                "unarchive: could not record restored workspace home"
+            );
+            return false;
+        }
+        if home.node_id.is_some() {
+            self.home_setups.opening(workspace_id, &home.home_id);
+        }
+        let mut rebound = Vec::new();
+        for session in sessions {
+            if session.retired_at.is_some() {
+                continue;
+            }
+            let Some(mut view) = RemotePlacementView::from_metadata(session.metadata.as_ref())
+            else {
+                continue;
+            };
+            if view.home_checkout.is_none() {
+                continue;
+            }
+            let same_target = if home.node_id.is_some() {
+                !view.is_cloud() && home.node_id.as_deref() == Some(view.node_id.as_str())
+            } else if home.cloud_machine_id.is_some() {
+                view.is_cloud() && home.cloud_machine_id == view.placement.cloud_machine_id
+            } else {
+                false
+            };
+            if !same_target || view.home_checkout.as_ref() == Some(&home.home_id) {
+                continue;
+            }
+            view.home_checkout = Some(home.home_id.clone());
+            let Ok(encoded) = serde_json::to_string(&view) else {
+                continue;
+            };
+            if let Err(error) = fence
+                .guard_writes(self.store.set_agent_session_metadata_key_json(
+                    workspace_id,
+                    &session.id,
+                    intent_core::remote_launch::REMOTE_PLACEMENT_METADATA_KEY,
+                    &encoded,
+                    &now,
+                ))
+                .await
+            {
+                tracing::warn!(
+                    workspace = %workspace_id,
+                    agent = %session.id,
+                    %error,
+                    "unarchive: could not re-bind agent to restored workspace home"
+                );
+                continue;
+            }
+            rebound.push(session.id.clone());
+        }
+        drop(fence);
+        self.publish_workspace_home_changed(workspace_id).await;
+        for agent_id in rebound {
+            self.publish_agent_placement_changed(workspace_id, &agent_id)
+                .await;
+        }
+        let opener = self.clone();
+        let workspace_id = workspace_id.clone();
+        // caller-binding: allow — opens the restored workspace home on its machine
+        intent_core::spawn_detached(async move {
+            if let Err(error) = opener
+                .ports
+                .remote_launch()
+                .open_home(&opener, &workspace_id)
+                .await
+            {
+                tracing::warn!(workspace = %workspace_id, %error, "could not open the restored workspace home; it opens at the machine's next bind");
+            }
+        });
+        true
+    }
+
     /// How far each workspace home's opening has got (nodes.md "Opening the
     /// home"). A change the caller makes is announced with
     /// [`Self::publish_workspace_home_changed`].

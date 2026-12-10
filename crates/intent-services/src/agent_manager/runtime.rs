@@ -163,6 +163,23 @@ impl AgentRuntime for LocalAgentRuntime {
         Box::pin(async move { intent_acp::session::cancel(&connection, session_id).await })
     }
 
+    fn steer<'a>(
+        &'a self,
+        session_id: &'a str,
+        prompt: Self::Prompt,
+    ) -> BoxFuture<'a, intent_acp::AcpResult<bool>> {
+        let connection = self.connection();
+        Box::pin(async move {
+            match intent_acp::steering::steer(&connection, session_id, &prompt).await? {
+                intent_acp::steering::SteerOutcome::Injected => Ok(true),
+                intent_acp::steering::SteerOutcome::PromptRequired(reason) => {
+                    tracing::debug!(%reason, "steer not injected");
+                    Ok(false)
+                }
+            }
+        })
+    }
+
     fn notifications(&self) -> Notifications {
         self.resources.lock().unwrap().notifications.clone()
     }

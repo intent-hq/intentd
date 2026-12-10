@@ -42,6 +42,8 @@
 mod assistant_rpc;
 #[path = "e2e_wss_chief_workspace/assistant_rpc_remote.rs"]
 mod assistant_rpc_remote;
+#[path = "e2e_wss_chief_workspace/attachments.rs"]
+mod attachments;
 #[path = "e2e_wss_chief_workspace/chat_management.rs"]
 mod chat_management;
 use crate::common;
@@ -797,8 +799,8 @@ async fn chief_agent_spawns_in_dedicated_cwd_over_wss() {
 
     // The kernel resolves symlinks in the spawn cwd (`/tmp` →
     // `/private/tmp` on macOS), so compare canonicalized paths.
-    let expected = std::fs::canonicalize(&chief_cwd).expect("chief cwd created on demand");
-    let actual = std::fs::canonicalize(&echoed).unwrap_or_else(|_| PathBuf::from(&echoed));
+    let expected = intent_core::canonicalize(&chief_cwd).expect("chief cwd created on demand");
+    let actual = intent_core::canonicalize(&echoed).unwrap_or_else(|_| PathBuf::from(&echoed));
     assert_eq!(
         actual, expected,
         "chief child must spawn in the dedicated chief-cwd dir, got {echoed}"
@@ -808,7 +810,7 @@ async fn chief_agent_spawns_in_dedicated_cwd_over_wss() {
         Path::new("/tmp"), // tmp-hygiene: allow (assertion comparand, not a scratch dir)
         "chief child must never spawn in /tmp"
     );
-    if let Ok(shared_tmp) = std::fs::canonicalize("/tmp") {
+    if let Ok(shared_tmp) = intent_core::canonicalize("/tmp") {
         assert_ne!(
             shared_tmp, actual,
             "chief child must never spawn in the shared temp dir"

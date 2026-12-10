@@ -208,6 +208,34 @@ pub(crate) const PROMPT_IDLE_TIMEOUT_STREAMED_SUFFIX: &str = "[turn streamed out
 pub(crate) const PROMPT_SUSPEND_INTERRUPT_PREFIX: &str =
     "session/prompt interrupted by system suspend:";
 
+/// `interrupted_agent.reason` tag for turns interrupted by a remote execution
+/// node shutting down or restarting (for example during a node `intentd`
+/// update). Resumed automatically when that node binds a new link.
+pub const NODE_RESTART_INTERRUPTED_REASON: &str = "node_restart";
+
+/// Prefix marking a `session/prompt` failure caused by a remote node shutting
+/// down or restarting: [`Services::run_prompt_turn`] already enrolled the turn
+/// as interrupted (partial persisted with [`InterruptReason::DaemonShutdown`] +
+/// `interrupted_agent` row tagged [`NODE_RESTART_INTERRUPTED_REASON`]) and
+/// emitted the interrupted terminal `agent:stream:end` instead of
+/// `agent:failed`, so the turn worker suppresses the terminal-failure path.
+pub(crate) const PROMPT_NODE_RESTART_INTERRUPT_PREFIX: &str =
+    "session/prompt interrupted by node shutdown:";
+
+/// Whether an ACP prompt error indicates that the remote execution node shut
+/// down or restarted (prefix-anchored so provider output quoting the code
+/// cannot false-trigger it).
+fn is_node_shutdown_transport_error(err: &AcpError) -> bool {
+    matches!(
+        err,
+        AcpError::Transport(msg)
+            if msg
+                .strip_prefix("node-agent-not-running: ")
+                .unwrap_or(msg)
+                .starts_with(intent_core::node_link::NODE_SHUTTING_DOWN_CODE)
+    )
+}
+
 /// Prefix of the auth-required `session/prompt` failure mapping
 /// (intent-hq/intent#3941): [`Services::run_prompt_turn`] surfaces such a
 /// failure as `Error::InvalidParams("session/prompt: provider \"…\" … is not
@@ -441,93 +469,6 @@ impl ThoughtLevelOption {
     }
 }
 
-/// Accumulates streamed assistant content into one transcript message per turn,
-/// coalescing consecutive text chunks into a single text block and pushing
-/// `tool_use`/`tool_result` blocks for tool calls (CS-0 D6). Every block is
-/// stamped with a stable id `{messageId}:{blockIndex}` (CS-0 D1), where
-/// `messageId` is the assistant `AgentMessage` id minted at turn start; blocks
-/// are append-only so a block's index (and thus id) is fixed once assigned.
-///
-/// Streamed reasoning (`agent_thought_chunk`) shares the same coalescing
-/// buffer but flushes as a `thinking` block: consecutive thoughts merge into
-/// one block and a thought↔text switch closes the open block and starts a new
-/// one (Zed's model), so thoughts interleave with text/tool blocks in stream
-/// order.
-struct Transcript {
-    callback_routes: Arc<CallbackToolRoutes>,
-    /// Apply Cursor's tool-naming pass ([`intent_acp::session::apply_cursor_tool_names`])
-    /// to this turn's tool calls; set only for Cursor sessions.
-    cursor_tool_names: bool,
-    /// Assistant `AgentMessage` id minted at turn start (the block-id prefix).
-    message_id: String,
-    blocks: Vec<Value>,
-    text: String,
-    /// Whether the pending [`text`](Self::text) buffer holds reasoning (flushes
-    /// as a `thinking` block) rather than assistant text.
-    pending_thought: bool,
-    /// `toolCallId` → index of its `tool_use` block (for status patching).
-    tool_use_index: HashMap<String, usize>,
-    /// `toolCallId` → index of its `tool_result` block (append-once, then patch).
-    tool_result_index: HashMap<String, usize>,
-    /// `toolCallId` → index of its standalone proposal-resource block (§7.1;
-    /// append-once, then patch — mirrors `tool_result_index`).
-    proposal_index: HashMap<String, usize>,
-    /// Latest cumulative session cost seen in an ACP `usage_update` during
-    /// this turn (§5.23). Cumulative per ACP session, so the last one wins;
-    /// `None` when the provider reported no cost.
-    usage_cost: Option<UsageCost>,
-    /// `toolCallId`s recorded by [`record_tool`](Self::record_tool) whose
-    /// latest status is non-terminal (neither `completed` nor `error`).
-    /// Drives tool-call-aware stall suppression (intent-hq/monorepo#3466):
-    /// while non-empty, the mid-turn `stalled` advisory is suppressed —
-    /// long tool runs are legitimately silent. Anonymous updates dropped by
-    /// `record_tool` (STAB-124) never enter this set.
-    open_tool_calls: HashSet<String>,
-    /// `toolCallId`s whose recorded name came from an authoritative
-    /// identifier (`MappedToolCall::name_authoritative`: MCP `server`/`tool`
-    /// metadata or a namespaced title) on any frame so far. The §7.1 registry
-    /// claim's input-shape gate is withheld for these ids: a foreign tool
-    /// whose arguments happen to be `{ code, summary }` keeps its own name
-    /// and must never claim a `workspace_api` batch (intent-hq/intent#4491).
-    identified_tool_calls: HashSet<String>,
-    /// Resolution context for the Markdown image dimension probe (§7.1 text
-    /// block `media` sidecar); `None` disables probing (unit drivers).
-    probe: Option<ProbeContext>,
-    /// Per-turn probe cache: Markdown `src` → header-only dimensions (`None`
-    /// = unresolvable), so a source repeated across blocks is probed once.
-    probe_cache: HashMap<String, Option<(u32, u32)>>,
-    /// `media` entries resolved for the PENDING text buffer so far (the union
-    /// [`flush_text`](Self::flush_text) stamps onto the block).
-    pending_media: BTreeMap<String, (u32, u32)>,
-    /// Byte offset into [`text`](Self::text) up to which completed image
-    /// references were already consumed (see `scan_image_refs`).
-    media_scan_pos: usize,
-    /// Image references examined for the pending buffer (cap, see
-    /// [`MAX_IMAGE_REFS_PER_BLOCK`]).
-    media_refs_seen: usize,
-    /// Whether this turn's first provider output was already reported to
-    /// the shared quota cache (once per turn, off the per-chunk path).
-    provider_output_seen: bool,
-    /// `toolCallId`s that already reached a terminal status this turn, so
-    /// the usage-stats tally (§5.36 `toolCalls`) counts each call once.
-    terminal_tool_calls: HashSet<String>,
-    /// Latest `diff` line counts per `toolCallId` (§5.36 `linesAdded`).
-    edit_lines: HashMap<String, session::EditLines>,
-    /// `toolCallId`s whose first terminal status was `completed`: only
-    /// their edits count as lines written.
-    succeeded_tool_calls: HashSet<String>,
-    /// This turn's terminal tool-call tally, shared with the live-turn slot
-    /// and claimed once into the usage-stats bucket (§5.36).
-    pub(crate) tool_tally: ToolTallyCell,
-    /// Block indices whose heavy body was staged mid-turn under
-    /// [`message_id`](Self::message_id) (0109): such a block cannot move to
-    /// another row at a steer split.
-    prestaged: BTreeSet<usize>,
-    /// Holds the start of each assistant text block until it is known not
-    /// to be a Codex `::browser-complete{…}` directive (intent#10267).
-    leading_directive: LeadingDirectiveFilter,
-}
-
 /// Tool calls that reached a terminal status in one turn (§5.36): `total`
 /// counts each call id once, at its first `completed` or `error`; `failed`
 /// is the subset whose first terminal status was `error`. `lines_added` /
@@ -603,705 +544,1060 @@ impl ToolTallyCell {
 /// the header probes and the `media` sidecar size of one block.
 const MAX_IMAGE_REFS_PER_BLOCK: usize = 32;
 
-/// The block indices one [`Transcript::record_tool`] call materialized. The
-/// `agent:tool:call` event carries the ids derived from them (§7.1
-/// `resultBlockId` / `proposalBlockIds`) so the live `chat.subscribe` delta
-/// path stamps the REAL persisted ids on its synthesized `tool_result` /
-/// proposal-resource blocks instead of predicting `tool_use index + 1` —
-/// a prediction that collides with an interleaved text block or a parallel
-/// call's `tool_use` (monorepo#2029).
-struct RecordedToolBlocks {
-    /// Index of the `tool_use` block (the block the event is enriched against).
-    use_index: usize,
-    /// Index of the `tool_result` block, once the call completed WITH output.
-    result_index: Option<usize>,
-    /// Indices of the standalone proposal-resource blocks, in attach order.
-    proposal_indices: Vec<usize>,
-}
+/// Encapsulates [`Transcript`] and raw block extraction so live turns outside
+/// this module cannot consume a transcript without going through
+/// [`Services::finalize_turn_transcript`] (which always flushes held text and
+/// drains `AtTurnEnd` attachments). Historical `session/load` replays go
+/// through [`replay_to_messages`] (which strips block IDs), and raw
+/// [`Transcript::into_blocks`] exists only under `#[cfg(test)]`.
+mod transcript {
+    use super::{
+        image_dimensions, json, session, text_block_strings, AgentId, Arc, BTreeMap, BTreeSet,
+        CallbackToolRoutes, Cow, HashMap, HashSet, IncomingNotification, LeadingDirectiveFilter,
+        Map, MappedToolCall, MappedUpdate, ProbeContext, ReplayedMessage, Services, SplitPlan,
+        SplitState, ToolTallyCell, UsageCost, Value, WorkspaceId, MAX_IMAGE_REFS_PER_BLOCK,
+    };
 
-impl Transcript {
-    fn new(message_id: String) -> Self {
-        Self {
-            callback_routes: Arc::default(),
-            cursor_tool_names: false,
-            message_id,
-            blocks: Vec::new(),
-            text: String::new(),
-            pending_thought: false,
-            tool_use_index: HashMap::new(),
-            tool_result_index: HashMap::new(),
-            proposal_index: HashMap::new(),
-            usage_cost: None,
-            open_tool_calls: HashSet::new(),
-            identified_tool_calls: HashSet::new(),
-            probe: None,
-            probe_cache: HashMap::new(),
-            pending_media: BTreeMap::new(),
-            media_scan_pos: 0,
-            media_refs_seen: 0,
-            provider_output_seen: false,
-            terminal_tool_calls: HashSet::new(),
-            edit_lines: HashMap::new(),
-            succeeded_tool_calls: HashSet::new(),
-            tool_tally: ToolTallyCell::default(),
-            prestaged: BTreeSet::new(),
-            leading_directive: LeadingDirectiveFilter::default(),
-        }
-    }
-
-    fn with_callback_routes(mut self, routes: Arc<CallbackToolRoutes>) -> Self {
-        self.callback_routes = routes;
-        self
-    }
-
-    fn with_cursor_tool_names(mut self, enabled: bool) -> Self {
-        self.cursor_tool_names = enabled;
-        self
-    }
-
-    /// Enable the Markdown image dimension probe for this turn's text blocks.
-    #[must_use]
-    fn with_probe_context(mut self, probe: ProbeContext) -> Self {
-        self.probe = Some(probe);
-        self
-    }
-
-    /// Detect the image references the last chunk COMPLETED in the pending
-    /// assistant-text buffer, probe each (once per turn per `src`, cached),
-    /// and return the `media` entries newly resolved for the block — the
-    /// live delta's `media` field (§7.1) — or `None` when nothing new
-    /// resolved. The entries also join [`pending_media`](Self::pending_media),
-    /// the union [`flush_text`](Self::flush_text) persists, so live and
-    /// persisted `media` agree by construction. Reasoning (`thinking`)
-    /// buffers and probe-less transcripts never resolve anything.
-    fn probe_new_images(&mut self) -> Option<Map<String, Value>> {
-        let probe = self.probe.as_ref()?;
-        if self.pending_thought || self.media_refs_seen >= MAX_IMAGE_REFS_PER_BLOCK {
-            return None;
-        }
-        let refs = image_dimensions::scan_image_refs(&self.text, &mut self.media_scan_pos);
-        let mut new_entries = Map::new();
-        for src in refs {
-            if self.media_refs_seen >= MAX_IMAGE_REFS_PER_BLOCK {
-                break;
-            }
-            self.media_refs_seen += 1;
-            if self.pending_media.contains_key(&src) {
-                continue;
-            }
-            let dims = *self
-                .probe_cache
-                .entry(src.clone())
-                .or_insert_with(|| probe.probe(&src));
-            let Some((width, height)) = dims else {
-                continue;
-            };
-            self.pending_media.insert(src.clone(), (width, height));
-            new_entries.insert(src, json!({ "width": width, "height": height }));
-        }
-        (!new_entries.is_empty()).then_some(new_entries)
-    }
-
-    /// The `media` sidecar of the pending text buffer as a JSON object, or
-    /// `None` when nothing resolved (the key is then omitted).
-    fn pending_media_json(&self) -> Option<Value> {
-        if self.pending_media.is_empty() {
-            return None;
-        }
-        Some(Value::Object(
-            self.pending_media
-                .iter()
-                .map(|(src, (w, h))| (src.clone(), json!({ "width": w, "height": h })))
-                .collect(),
-        ))
-    }
-
-    /// Number of recorded tool calls still awaiting a terminal
-    /// `tool_call_update` (see [`open_tool_calls`](Self::open_tool_calls)).
-    fn open_tool_call_count(&self) -> usize {
-        self.open_tool_calls.len()
-    }
-
-    /// Human-readable label of one open tool call — `"{id} ({name}: {title})"`
-    /// (title omitted when absent) — for the open-tool terminal provider-stall
-    /// error and attention reason (intent-hq/intent#5395). Deterministic
-    /// under several open calls (smallest id), `None` when none is open.
-    fn open_tool_call_label(&self) -> Option<String> {
-        let id = self.open_tool_calls.iter().min()?;
-        let block = self
-            .tool_use_index
-            .get(id)
-            .and_then(|&index| self.blocks.get(index));
-        let name = block
-            .and_then(|b| b.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("unknown tool");
-        let title = block
-            .and_then(|b| b.get("input"))
-            .and_then(|input| input.get("_acpTitle"))
-            .and_then(Value::as_str)
-            .filter(|title| !title.is_empty());
-        Some(match title {
-            Some(title) => format!("{id} ({name}: {title})"),
-            None => format!("{id} ({name})"),
-        })
-    }
-
-    /// The stable block id for a 0-based block index (`{messageId}:{index}`).
-    fn block_id(&self, index: usize) -> String {
-        format!("{}:{index}", self.message_id)
-    }
-
-    /// Append a streamed chunk to the coalescing buffer and return the index
-    /// the block it lands in will occupy once flushed — the same value for
-    /// every consecutive chunk of the same kind, so they share one block id. A
-    /// thought↔text switch (either direction) flushes the open block first, so
-    /// the returned index names the freshly opened one.
+    /// Accumulates streamed assistant content into one transcript message per turn,
+    /// coalescing consecutive text chunks into a single text block and pushing
+    /// `tool_use`/`tool_result` blocks for tool calls (CS-0 D6). Every block is
+    /// stamped with a stable id `{messageId}:{blockIndex}` (CS-0 D1), where
+    /// `messageId` is the assistant `AgentMessage` id minted at turn start; blocks
+    /// are append-only so a block's index (and thus id) is fixed once assigned.
     ///
-    /// Assistant text first passes the leading-directive filter: the returned
-    /// text is what was appended (and must be streamed), `None` while the
-    /// block start is held back.
-    fn push_chunk<'a>(&mut self, t: &'a str, thought: bool) -> (usize, Option<Cow<'a, str>>) {
-        if thought != self.pending_thought {
+    /// Streamed reasoning (`agent_thought_chunk`) shares the same coalescing
+    /// buffer but flushes as a `thinking` block: consecutive thoughts merge into
+    /// one block and a thought↔text switch closes the open block and starts a new
+    /// one (Zed's model), so thoughts interleave with text/tool blocks in stream
+    /// order.
+    pub(super) struct Transcript {
+        callback_routes: Arc<CallbackToolRoutes>,
+        /// Apply Cursor's tool-naming pass ([`intent_acp::session::apply_cursor_tool_names`])
+        /// to this turn's tool calls; set only for Cursor sessions.
+        cursor_tool_names: bool,
+        /// Assistant `AgentMessage` id minted at turn start (the block-id prefix).
+        message_id: String,
+        blocks: Vec<Value>,
+        text: String,
+        /// Whether the pending [`text`](Self::text) buffer holds reasoning (flushes
+        /// as a `thinking` block) rather than assistant text.
+        pending_thought: bool,
+        /// `toolCallId` → index of its `tool_use` block (for status patching).
+        tool_use_index: HashMap<String, usize>,
+        /// `toolCallId` → index of its `tool_result` block (append-once, then patch).
+        tool_result_index: HashMap<String, usize>,
+        /// `toolCallId` → index of its standalone proposal-resource block (§7.1;
+        /// append-once, then patch — mirrors `tool_result_index`).
+        proposal_index: HashMap<String, usize>,
+        /// Latest cumulative session cost seen in an ACP `usage_update` during
+        /// this turn (§5.23). Cumulative per ACP session, so the last one wins;
+        /// `None` when the provider reported no cost.
+        usage_cost: Option<UsageCost>,
+        /// `toolCallId`s recorded by [`record_tool`](Self::record_tool) whose
+        /// latest status is non-terminal (neither `completed` nor `error`).
+        /// Drives tool-call-aware stall suppression (intent-hq/monorepo#3466):
+        /// while non-empty, the mid-turn `stalled` advisory is suppressed —
+        /// long tool runs are legitimately silent. Anonymous updates dropped by
+        /// `record_tool` (STAB-124) never enter this set.
+        open_tool_calls: HashSet<String>,
+        /// `toolCallId`s whose recorded name came from an authoritative
+        /// identifier (`MappedToolCall::name_authoritative`: MCP `server`/`tool`
+        /// metadata or a namespaced title) on any frame so far. The §7.1 registry
+        /// claim's input-shape gate is withheld for these ids: a foreign tool
+        /// whose arguments happen to be `{ code, summary }` keeps its own name
+        /// and must never claim a `workspace_api` batch (intent-hq/intent#4491).
+        identified_tool_calls: HashSet<String>,
+        /// Resolution context for the Markdown image dimension probe (§7.1 text
+        /// block `media` sidecar); `None` disables probing (unit drivers).
+        probe: Option<ProbeContext>,
+        /// Per-turn probe cache: Markdown `src` → header-only dimensions (`None`
+        /// = unresolvable), so a source repeated across blocks is probed once.
+        probe_cache: HashMap<String, Option<(u32, u32)>>,
+        /// `media` entries resolved for the PENDING text buffer so far (the union
+        /// [`flush_text`](Self::flush_text) stamps onto the block).
+        pending_media: BTreeMap<String, (u32, u32)>,
+        /// Byte offset into [`text`](Self::text) up to which completed image
+        /// references were already consumed (see `scan_image_refs`).
+        media_scan_pos: usize,
+        /// Image references examined for the pending buffer (cap, see
+        /// [`MAX_IMAGE_REFS_PER_BLOCK`]).
+        media_refs_seen: usize,
+        /// Whether this turn's first provider output was already reported to
+        /// the shared quota cache (once per turn, off the per-chunk path).
+        provider_output_seen: bool,
+        /// `toolCallId`s that already reached a terminal status this turn, so
+        /// the usage-stats tally (§5.36 `toolCalls`) counts each call once.
+        terminal_tool_calls: HashSet<String>,
+        /// Latest `diff` line counts per `toolCallId` (§5.36 `linesAdded`).
+        edit_lines: HashMap<String, session::EditLines>,
+        /// `toolCallId`s whose first terminal status was `completed`: only
+        /// their edits count as lines written.
+        succeeded_tool_calls: HashSet<String>,
+        /// This turn's terminal tool-call tally, shared with the live-turn slot
+        /// and claimed once into the usage-stats bucket (§5.36).
+        pub(super) tool_tally: ToolTallyCell,
+        /// Block indices whose heavy body was staged mid-turn under
+        /// [`message_id`](Self::message_id) (0109): such a block cannot move to
+        /// another row at a steer split.
+        prestaged: BTreeSet<usize>,
+        /// Holds the start of each assistant text block until it is known not
+        /// to be a Codex `::browser-complete{…}` directive (intent#10267).
+        leading_directive: LeadingDirectiveFilter,
+    }
+
+    /// The block indices one [`Transcript::record_tool`] call materialized. The
+    /// `agent:tool:call` event carries the ids derived from them (§7.1
+    /// `resultBlockId` / `proposalBlockIds`) so the live `chat.subscribe` delta
+    /// path stamps the REAL persisted ids on its synthesized `tool_result` /
+    /// proposal-resource blocks instead of predicting `tool_use index + 1` —
+    /// a prediction that collides with an interleaved text block or a parallel
+    /// call's `tool_use` (monorepo#2029).
+    pub(super) struct RecordedToolBlocks {
+        /// Index of the `tool_use` block (the block the event is enriched against).
+        pub(super) use_index: usize,
+        /// Index of the `tool_result` block, once the call completed WITH output.
+        pub(super) result_index: Option<usize>,
+        /// Indices of the standalone proposal-resource blocks, in attach order.
+        pub(super) proposal_indices: Vec<usize>,
+    }
+
+    /// Post-persist marker scans derived from a finalized block slice in one place.
+    pub(super) struct PersistedTurnMarkers {
+        pub(super) questions_persisted: bool,
+        pub(super) secret_request_ids: Vec<String>,
+        pub(super) proposal_ids: Vec<String>,
+    }
+
+    impl PersistedTurnMarkers {
+        pub(super) fn scan(blocks: &[Value]) -> Self {
+            Self {
+                questions_persisted: crate::agent_ops::question_block_count_in(blocks) > 0,
+                secret_request_ids: crate::secret_requests::secret_request_ids_in(blocks),
+                proposal_ids: crate::tool_block::proposal_ids_in(blocks),
+            }
+        }
+    }
+
+    /// Finalized output of one live turn's [`Transcript`], produced exclusively
+    /// by [`Services::finalize_turn_transcript`].
+    pub(super) struct FinalizedTurn {
+        pub(super) message_id: String,
+        pub(super) usage_cost: Option<UsageCost>,
+        pub(super) tool_tally: ToolTallyCell,
+        pub(super) blocks: Vec<Value>,
+        pub(super) block_count: usize,
+        /// Drained §7.1 `AtTurnEnd` blocks as persisted (post id-stamping, in
+        /// registration order) for the terminal `agent:stream:end` payload.
+        pub(super) trailing_blocks: Vec<Value>,
+        /// Full turn text blocks for the terminal `agent:stream:end` preview.
+        pub(super) preview_text_blocks: Vec<String>,
+        pub(super) markers: PersistedTurnMarkers,
+    }
+
+    impl Transcript {
+        pub(super) fn new(message_id: String) -> Self {
+            Self {
+                callback_routes: Arc::default(),
+                cursor_tool_names: false,
+                message_id,
+                blocks: Vec::new(),
+                text: String::new(),
+                pending_thought: false,
+                tool_use_index: HashMap::new(),
+                tool_result_index: HashMap::new(),
+                proposal_index: HashMap::new(),
+                usage_cost: None,
+                open_tool_calls: HashSet::new(),
+                identified_tool_calls: HashSet::new(),
+                probe: None,
+                probe_cache: HashMap::new(),
+                pending_media: BTreeMap::new(),
+                media_scan_pos: 0,
+                media_refs_seen: 0,
+                provider_output_seen: false,
+                terminal_tool_calls: HashSet::new(),
+                edit_lines: HashMap::new(),
+                succeeded_tool_calls: HashSet::new(),
+                tool_tally: ToolTallyCell::default(),
+                prestaged: BTreeSet::new(),
+                leading_directive: LeadingDirectiveFilter::default(),
+            }
+        }
+
+        pub(super) fn with_callback_routes(mut self, routes: Arc<CallbackToolRoutes>) -> Self {
+            self.callback_routes = routes;
+            self
+        }
+
+        pub(super) fn with_cursor_tool_names(mut self, enabled: bool) -> Self {
+            self.cursor_tool_names = enabled;
+            self
+        }
+
+        /// Enable the Markdown image dimension probe for this turn's text blocks.
+        #[must_use]
+        pub(super) fn with_probe_context(mut self, probe: ProbeContext) -> Self {
+            self.probe = Some(probe);
+            self
+        }
+
+        pub(super) fn message_id(&self) -> &str {
+            &self.message_id
+        }
+
+        pub(super) fn block_count(&self) -> usize {
+            self.blocks.len()
+        }
+
+        pub(super) fn block_at(&self, index: usize) -> Option<&Value> {
+            self.blocks.get(index)
+        }
+
+        pub(super) fn mark_prestaged(&mut self, ordinal: usize, placeholder: Value) {
+            self.blocks[ordinal] = placeholder;
+            self.prestaged.insert(ordinal);
+        }
+
+        pub(super) fn pending_text_len(&self) -> usize {
+            self.text.len()
+        }
+
+        pub(super) fn callback_routes(&self) -> &Arc<CallbackToolRoutes> {
+            &self.callback_routes
+        }
+
+        pub(super) fn cursor_tool_names(&self) -> bool {
+            self.cursor_tool_names
+        }
+
+        pub(super) fn mark_provider_output_seen(&mut self) -> bool {
+            let first = !self.provider_output_seen;
+            self.provider_output_seen = true;
+            first
+        }
+
+        pub(super) fn set_usage_cost(&mut self, cost: UsageCost) {
+            self.usage_cost = Some(cost);
+        }
+
+        #[cfg(test)]
+        pub(super) fn seed_open_tool_call_for_test(
+            &mut self,
+            tool_call_id: impl Into<String>,
+            index: usize,
+            prestaged: bool,
+        ) {
+            let id = tool_call_id.into();
+            self.tool_use_index.insert(id.clone(), index);
+            self.open_tool_calls.insert(id);
+            if prestaged {
+                self.prestaged.insert(index);
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn tool_use_index_for_test(&self, tool_call_id: &str) -> Option<usize> {
+            self.tool_use_index.get(tool_call_id).copied()
+        }
+
+        /// Detect the image references the last chunk COMPLETED in the pending
+        /// assistant-text buffer, probe each (once per turn per `src`, cached),
+        /// and return the `media` entries newly resolved for the block — the
+        /// live delta's `media` field (§7.1) — or `None` when nothing new
+        /// resolved. The entries also join [`pending_media`](Self::pending_media),
+        /// the union [`flush_text`](Self::flush_text) persists, so live and
+        /// persisted `media` agree by construction. Reasoning (`thinking`)
+        /// buffers and probe-less transcripts never resolve anything.
+        pub(super) fn probe_new_images(&mut self) -> Option<Map<String, Value>> {
+            let probe = self.probe.as_ref()?;
+            if self.pending_thought || self.media_refs_seen >= MAX_IMAGE_REFS_PER_BLOCK {
+                return None;
+            }
+            let refs = image_dimensions::scan_image_refs(&self.text, &mut self.media_scan_pos);
+            let mut new_entries = Map::new();
+            for src in refs {
+                if self.media_refs_seen >= MAX_IMAGE_REFS_PER_BLOCK {
+                    break;
+                }
+                self.media_refs_seen += 1;
+                if self.pending_media.contains_key(&src) {
+                    continue;
+                }
+                let dims = *self
+                    .probe_cache
+                    .entry(src.clone())
+                    .or_insert_with(|| probe.probe(&src));
+                let Some((width, height)) = dims else {
+                    continue;
+                };
+                self.pending_media.insert(src.clone(), (width, height));
+                new_entries.insert(src, json!({ "width": width, "height": height }));
+            }
+            (!new_entries.is_empty()).then_some(new_entries)
+        }
+
+        /// The `media` sidecar of the pending text buffer as a JSON object, or
+        /// `None` when nothing resolved (the key is then omitted).
+        fn pending_media_json(&self) -> Option<Value> {
+            if self.pending_media.is_empty() {
+                return None;
+            }
+            Some(Value::Object(
+                self.pending_media
+                    .iter()
+                    .map(|(src, (w, h))| (src.clone(), json!({ "width": w, "height": h })))
+                    .collect(),
+            ))
+        }
+
+        /// Number of recorded tool calls still awaiting a terminal
+        /// `tool_call_update` (see [`open_tool_calls`](Self::open_tool_calls)).
+        pub(super) fn open_tool_call_count(&self) -> usize {
+            self.open_tool_calls.len()
+        }
+
+        /// Human-readable label of one open tool call — `"{id} ({name}: {title})"`
+        /// (title omitted when absent) — for the open-tool terminal provider-stall
+        /// error and attention reason (intent-hq/intent#5395). Deterministic
+        /// under several open calls (smallest id), `None` when none is open.
+        pub(super) fn open_tool_call_label(&self) -> Option<String> {
+            let id = self.open_tool_calls.iter().min()?;
+            let block = self
+                .tool_use_index
+                .get(id)
+                .and_then(|&index| self.blocks.get(index));
+            let name = block
+                .and_then(|b| b.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown tool");
+            let title = block
+                .and_then(|b| b.get("input"))
+                .and_then(|input| input.get("_acpTitle"))
+                .and_then(Value::as_str)
+                .filter(|title| !title.is_empty());
+            Some(match title {
+                Some(title) => format!("{id} ({name}: {title})"),
+                None => format!("{id} ({name})"),
+            })
+        }
+
+        /// The stable block id for a 0-based block index (`{messageId}:{index}`).
+        pub(super) fn block_id(&self, index: usize) -> String {
+            format!("{}:{index}", self.message_id)
+        }
+
+        /// Append a streamed chunk to the coalescing buffer and return the index
+        /// the block it lands in will occupy once flushed — the same value for
+        /// every consecutive chunk of the same kind, so they share one block id. A
+        /// thought↔text switch (either direction) flushes the open block first, so
+        /// the returned index names the freshly opened one.
+        ///
+        /// Assistant text first passes the leading-directive filter: the returned
+        /// text is what was appended (and must be streamed), `None` while the
+        /// block start is held back.
+        pub(super) fn push_chunk<'a>(
+            &mut self,
+            t: &'a str,
+            thought: bool,
+        ) -> (usize, Option<Cow<'a, str>>) {
+            if thought != self.pending_thought {
+                self.flush_text();
+                self.pending_thought = thought;
+            }
+            let visible = if thought {
+                Some(Cow::Borrowed(t))
+            } else {
+                self.leading_directive.push(t)
+            };
+            if let Some(visible) = &visible {
+                self.text.push_str(visible);
+            }
+            (self.blocks.len(), visible)
+        }
+
+        /// Release text the leading-directive filter still holds (a block
+        /// boundary or the turn end is next) into the pending buffer. Returns the
+        /// released text so the caller can stream it.
+        /// Text the leading-directive filter holds that an interrupt now would
+        /// keep. Never part of [`snapshot_blocks`](Self::snapshot_blocks): a
+        /// subscriber seeded with it would de-duplicate the later stream wrongly.
+        pub(super) fn held_text(&self) -> Option<String> {
+            if self.pending_thought {
+                return None;
+            }
+            self.leading_directive.held_text().map(str::to_owned)
+        }
+
+        pub(super) fn release_held_text(&mut self) -> Option<String> {
+            if self.pending_thought || !self.leading_directive.is_holding() {
+                return None;
+            }
+            let released = self.leading_directive.finish()?;
+            self.text.push_str(&released);
+            Some(released)
+        }
+
+        /// Push a non-text passthrough content block, stamping its id; returns its
+        /// index.
+        pub(super) fn push_block(&mut self, mut block: Value) -> usize {
             self.flush_text();
-            self.pending_thought = thought;
-        }
-        let visible = if thought {
-            Some(Cow::Borrowed(t))
-        } else {
-            self.leading_directive.push(t)
-        };
-        if let Some(visible) = &visible {
-            self.text.push_str(visible);
-        }
-        (self.blocks.len(), visible)
-    }
-
-    /// Release text the leading-directive filter still holds (a block
-    /// boundary or the turn end is next) into the pending buffer. Returns the
-    /// released text so the caller can stream it.
-    /// Text the leading-directive filter holds that an interrupt now would
-    /// keep. Never part of [`snapshot_blocks`](Self::snapshot_blocks): a
-    /// subscriber seeded with it would de-duplicate the later stream wrongly.
-    fn held_text(&self) -> Option<String> {
-        if self.pending_thought {
-            return None;
-        }
-        self.leading_directive.held_text().map(str::to_owned)
-    }
-
-    fn release_held_text(&mut self) -> Option<String> {
-        if self.pending_thought || !self.leading_directive.is_holding() {
-            return None;
-        }
-        let released = self.leading_directive.finish()?;
-        self.text.push_str(&released);
-        Some(released)
-    }
-
-    /// Push a non-text passthrough content block, stamping its id; returns its
-    /// index.
-    fn push_block(&mut self, mut block: Value) -> usize {
-        self.flush_text();
-        let index = self.blocks.len();
-        if let Some(obj) = block.as_object_mut() {
-            obj.insert("id".to_string(), Value::String(self.block_id(index)));
-        }
-        self.blocks.push(block);
-        index
-    }
-
-    /// The block type the pending buffer flushes as: `thinking` for streamed
-    /// reasoning, `text` for assistant text.
-    fn pending_block_type(&self) -> &'static str {
-        if self.pending_thought {
-            "thinking"
-        } else {
-            "text"
-        }
-    }
-
-    /// Close the pending chunk buffer into a `text`/`thinking` block. A text
-    /// block carries the `media` sidecar — the union of every entry
-    /// [`probe_new_images`](Self::probe_new_images) resolved for it (§7.1),
-    /// omitted when nothing resolved — and the per-block scan state resets.
-    fn flush_text(&mut self) {
-        self.release_held_text();
-        self.leading_directive.reset();
-        if !self.text.is_empty() {
             let index = self.blocks.len();
-            let id = self.block_id(index);
-            let block_type = self.pending_block_type();
-            let mut block =
-                json!({ "type": block_type, "id": id, "text": std::mem::take(&mut self.text) });
-            if let Some(media) = self.pending_media_json() {
-                block["media"] = media;
+            if let Some(obj) = block.as_object_mut() {
+                obj.insert("id".to_string(), Value::String(self.block_id(index)));
             }
             self.blocks.push(block);
+            index
         }
-        self.pending_thought = false;
-        self.pending_media.clear();
-        self.media_scan_pos = 0;
-        self.media_refs_seen = 0;
-    }
 
-    /// Record a tool call into the transcript (CS-0 D6). On first sight of a
-    /// `toolCallId`, flush any open text and push a `tool_use` block; on repeats,
-    /// merge the NON-EMPTY update fields into the existing block —
-    /// `tool_call_update`s are sparse (absent fields map to `""`/`Null`), so a
-    /// status-only update must not wipe the recorded name/title/input, while a
-    /// richer title/input arriving mid-flight must be persisted. Status always
-    /// patches. When the tool reaches `completed`/`error`
-    /// WITH output, append (then patch) a matching `tool_result` block; when a
-    /// `completed` (not `error`) output carries a proposal-MIME resource item
-    /// (§7.1), a standalone proposal-resource block is additionally appended
-    /// right after the `tool_result` (the resource stays in
-    /// `tool_result.output` too). Returns
-    /// `Some(`[`RecordedToolBlocks`]`)` naming every block index this update
-    /// materialized — the `tool_use` block the `agent:tool:call` event is
-    /// enriched against plus the real `tool_result` / proposal-resource
-    /// indices the event carries so the live delta path never has to guess
-    /// them — or `None` when the update was dropped; callers must skip event
-    /// publishing for dropped updates.
-    ///
-    /// STAB-124: a first-sight update whose derived name is empty is DROPPED
-    /// (returns `None`, nothing recorded). This is the stale shape a cancelled
-    /// child echoes after an interrupt — a title-less `tool_call_update` for a
-    /// toolCallId the (fresh) transcript never saw. Fabricating a `tool_use`
-    /// block from it persists an anonymous block (`name: ""`) that breaks FE
-    /// conversation loading. Known-id patching is unaffected.
-    ///
-    /// `registered` is the canonical resource-item batch claimed from the
-    /// turn-attachment registry (§7.1 deterministic attach) for this
-    /// terminal call, if any. On a registry hit the batch is attached even
-    /// after a later JS error or a status-only update, and echo parsing is
-    /// skipped; otherwise only a successful call's legacy lift/wrap-repair
-    /// inspects the echoed output.
-    fn record_tool(
-        &mut self,
-        tc: &MappedToolCall,
-        registered: Vec<Value>,
-    ) -> Option<RecordedToolBlocks> {
-        let use_index = match self.tool_use_index.get(&tc.tool_call_id) {
-            Some(&i) => {
-                let block = &mut self.blocks[i];
-                // A non-empty title refreshes the echoed `_acpTitle` (and the
-                // derived name when non-empty); a non-null input replaces the
-                // block input, re-attaching the freshest title.
-                if !tc.title.is_empty() && !tc.tool_name.trim().is_empty() {
-                    if let Some(obj) = block.as_object_mut() {
-                        obj.insert("name".to_string(), Value::String(tc.tool_name.clone()));
-                    }
-                }
-                if !tc.input.is_null() {
-                    let title = if tc.title.is_empty() {
-                        block["input"]
-                            .get("_acpTitle")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string()
-                    } else {
-                        tc.title.clone()
-                    };
-                    if let Some(obj) = block.as_object_mut() {
-                        obj.insert(
-                            "input".to_string(),
-                            crate::tool_block::attach_acp_title(tc.input.clone(), &title),
-                        );
-                        // 0109 (intent-hq/intent#3884 part 2): a replaced
-                        // input invalidates any mid-turn prestage placeholder
-                        // — strip the slim flags so the block re-extracts on
-                        // its next terminal update (or the final append), and
-                        // the prestaged append's reconcile drops the stale
-                        // staged row if the new body stays inline.
-                        obj.remove("inputTruncated");
-                        obj.remove("inputBytes");
-                    }
-                } else if !tc.title.is_empty() {
-                    // 0109: skip the title-only patch when the block carries a
-                    // prestage placeholder (`inputTruncated`) — the full input
-                    // lives ONLY in the staged row (old title), so patching the
-                    // preview would make it disagree with what hydration
-                    // splices back. Keeping the preview untouched keeps slim
-                    // and hydrated reads consistent; the rare post-terminal
-                    // title-only update is carried by the live event, and any
-                    // later input replace above re-attaches the fresh title
-                    // and re-stages.
-                    if block.get("inputTruncated").and_then(Value::as_bool) != Some(true) {
-                        if let Some(obj) = block.get_mut("input").and_then(Value::as_object_mut) {
-                            obj.insert("_acpTitle".to_string(), Value::String(tc.title.clone()));
-                        }
-                    }
-                }
-                if let Some(meta) = block.get_mut("metadata").and_then(Value::as_object_mut) {
-                    meta.insert("status".to_string(), Value::String(tc.status.to_string()));
-                }
-                i
+        /// The block type the pending buffer flushes as: `thinking` for streamed
+        /// reasoning, `text` for assistant text.
+        fn pending_block_type(&self) -> &'static str {
+            if self.pending_thought {
+                "thinking"
+            } else {
+                "text"
             }
-            None if tc.tool_name.trim().is_empty() => return None,
-            None => {
-                self.flush_text();
+        }
+
+        /// Close the pending chunk buffer into a `text`/`thinking` block. A text
+        /// block carries the `media` sidecar — the union of every entry
+        /// [`probe_new_images`](Self::probe_new_images) resolved for it (§7.1),
+        /// omitted when nothing resolved — and the per-block scan state resets.
+        fn flush_text(&mut self) {
+            self.release_held_text();
+            self.leading_directive.reset();
+            if !self.text.is_empty() {
                 let index = self.blocks.len();
                 let id = self.block_id(index);
-                // Shared factory (§7.1): keeps the persisted block
-                // byte-identical to the live `chat.subscribe` delta.
-                self.blocks.push(crate::tool_block::build_tool_use_block(
-                    &id,
-                    &tc.tool_name,
-                    &tc.title,
-                    tc.input.clone(),
-                    &tc.tool_call_id,
-                    tc.tool_kind,
-                    tc.status,
-                ));
-                self.tool_use_index.insert(tc.tool_call_id.clone(), index);
-                index
-            }
-        };
-        if tc.name_authoritative {
-            self.identified_tool_calls.insert(tc.tool_call_id.clone());
-        }
-        let mut result_index = None;
-        let mut proposal_indices = Vec::new();
-        let completed = tc.status == "completed" || tc.status == "error";
-        // Stall suppression bookkeeping (intent-hq/monorepo#3466): every
-        // recorded (non-dropped) update flips the id's membership on its
-        // latest status — open on a non-terminal status, closed on a
-        // terminal one. Reaching here means the update was NOT dropped
-        // (anonymous first sights returned above), so STAB-124 stale ids
-        // can never leak into the set.
-        if completed {
-            self.open_tool_calls.remove(&tc.tool_call_id);
-            // Usage stats (§5.36): count the call at its FIRST terminal
-            // status only — a repeated `completed`, or `error` then
-            // `completed`, never counts again.
-            if self.terminal_tool_calls.insert(tc.tool_call_id.clone()) {
-                self.tool_tally.add(tc.status == "error");
-                if tc.status == "completed" {
-                    self.succeeded_tool_calls.insert(tc.tool_call_id.clone());
+                let block_type = self.pending_block_type();
+                let mut block =
+                    json!({ "type": block_type, "id": id, "text": std::mem::take(&mut self.text) });
+                if let Some(media) = self.pending_media_json() {
+                    block["media"] = media;
                 }
+                self.blocks.push(block);
             }
-        } else {
-            self.open_tool_calls.insert(tc.tool_call_id.clone());
+            self.pending_thought = false;
+            self.pending_media.clear();
+            self.media_scan_pos = 0;
+            self.media_refs_seen = 0;
         }
-        if let Some(lines) = tc.edit_lines {
-            self.edit_lines.insert(tc.tool_call_id.clone(), lines);
-        }
-        if (completed || tc.edit_lines.is_some())
-            && self.succeeded_tool_calls.contains(&tc.tool_call_id)
-        {
-            self.tool_tally.set_lines(self.succeeded_edit_lines());
-        }
-        if completed {
-            if let Some(output) = &tc.output {
-                let is_error = tc.status == "error";
-                if let Some(&ri) = self.tool_result_index.get(&tc.tool_call_id) {
-                    result_index = Some(ri);
-                    if let Some(obj) = self.blocks[ri].as_object_mut() {
-                        obj.insert("output".to_string(), output.clone());
-                        obj.insert("is_error".to_string(), Value::Bool(is_error));
-                        // 0109: same placeholder invalidation as the input
-                        // replace above — a re-patched output supersedes any
-                        // prestage placeholder for this block.
-                        obj.remove("outputTruncated");
-                        obj.remove("outputBytes");
+
+        /// Record a tool call into the transcript (CS-0 D6). On first sight of a
+        /// `toolCallId`, flush any open text and push a `tool_use` block; on repeats,
+        /// merge the NON-EMPTY update fields into the existing block —
+        /// `tool_call_update`s are sparse (absent fields map to `""`/`Null`), so a
+        /// status-only update must not wipe the recorded name/title/input, while a
+        /// richer title/input arriving mid-flight must be persisted. Status always
+        /// patches. When the tool reaches `completed`/`error`
+        /// WITH output, append (then patch) a matching `tool_result` block; when a
+        /// `completed` (not `error`) output carries a proposal-MIME resource item
+        /// (§7.1), a standalone proposal-resource block is additionally appended
+        /// right after the `tool_result` (the resource stays in
+        /// `tool_result.output` too). Returns
+        /// `Some(`[`RecordedToolBlocks`]`)` naming every block index this update
+        /// materialized — the `tool_use` block the `agent:tool:call` event is
+        /// enriched against plus the real `tool_result` / proposal-resource
+        /// indices the event carries so the live delta path never has to guess
+        /// them — or `None` when the update was dropped; callers must skip event
+        /// publishing for dropped updates.
+        ///
+        /// STAB-124: a first-sight update whose derived name is empty is DROPPED
+        /// (returns `None`, nothing recorded). This is the stale shape a cancelled
+        /// child echoes after an interrupt — a title-less `tool_call_update` for a
+        /// toolCallId the (fresh) transcript never saw. Fabricating a `tool_use`
+        /// block from it persists an anonymous block (`name: ""`) that breaks FE
+        /// conversation loading. Known-id patching is unaffected.
+        ///
+        /// `registered` is the canonical resource-item batch claimed from the
+        /// turn-attachment registry (§7.1 deterministic attach) for this
+        /// terminal call, if any. On a registry hit the batch is attached even
+        /// after a later JS error or a status-only update, and echo parsing is
+        /// skipped; otherwise only a successful call's legacy lift/wrap-repair
+        /// inspects the echoed output.
+        pub(super) fn record_tool(
+            &mut self,
+            tc: &MappedToolCall,
+            registered: Vec<Value>,
+        ) -> Option<RecordedToolBlocks> {
+            let use_index = match self.tool_use_index.get(&tc.tool_call_id) {
+                Some(&i) => {
+                    let block = &mut self.blocks[i];
+                    // A non-empty title refreshes the echoed `_acpTitle` (and the
+                    // derived name when non-empty); a non-null input replaces the
+                    // block input, re-attaching the freshest title.
+                    if !tc.title.is_empty() && !tc.tool_name.trim().is_empty() {
+                        if let Some(obj) = block.as_object_mut() {
+                            obj.insert("name".to_string(), Value::String(tc.tool_name.clone()));
+                        }
                     }
-                } else {
-                    self.flush_text();
-                    let rindex = self.blocks.len();
-                    let rid = self.block_id(rindex);
-                    self.blocks.push(json!({
-                        "type": "tool_result",
-                        "id": rid,
-                        "tool_use_id": tc.tool_call_id,
-                        "output": output,
-                        "is_error": is_error,
-                    }));
-                    self.tool_result_index
-                        .insert(tc.tool_call_id.clone(), rindex);
-                    result_index = Some(rindex);
+                    if !tc.input.is_null() {
+                        let title = if tc.title.is_empty() {
+                            block["input"]
+                                .get("_acpTitle")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string()
+                        } else {
+                            tc.title.clone()
+                        };
+                        if let Some(obj) = block.as_object_mut() {
+                            obj.insert(
+                                "input".to_string(),
+                                crate::tool_block::attach_acp_title(tc.input.clone(), &title),
+                            );
+                            // 0109 (intent-hq/intent#3884 part 2): a replaced
+                            // input invalidates any mid-turn prestage placeholder
+                            // — strip the slim flags so the block re-extracts on
+                            // its next terminal update (or the final append), and
+                            // the prestaged append's reconcile drops the stale
+                            // staged row if the new body stays inline.
+                            obj.remove("inputTruncated");
+                            obj.remove("inputBytes");
+                        }
+                    } else if !tc.title.is_empty() {
+                        // 0109: skip the title-only patch when the block carries a
+                        // prestage placeholder (`inputTruncated`) — the full input
+                        // lives ONLY in the staged row (old title), so patching the
+                        // preview would make it disagree with what hydration
+                        // splices back. Keeping the preview untouched keeps slim
+                        // and hydrated reads consistent; the rare post-terminal
+                        // title-only update is carried by the live event, and any
+                        // later input replace above re-attaches the fresh title
+                        // and re-stages.
+                        if block.get("inputTruncated").and_then(Value::as_bool) != Some(true) {
+                            if let Some(obj) = block.get_mut("input").and_then(Value::as_object_mut)
+                            {
+                                obj.insert(
+                                    "_acpTitle".to_string(),
+                                    Value::String(tc.title.clone()),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(meta) = block.get_mut("metadata").and_then(Value::as_object_mut) {
+                        meta.insert("status".to_string(), Value::String(tc.status.to_string()));
+                    }
+                    i
                 }
+                None if tc.tool_name.trim().is_empty() => return None,
+                None => {
+                    self.flush_text();
+                    let index = self.blocks.len();
+                    let id = self.block_id(index);
+                    // Shared factory (§7.1): keeps the persisted block
+                    // byte-identical to the live `chat.subscribe` delta.
+                    self.blocks.push(crate::tool_block::build_tool_use_block(
+                        &id,
+                        &tc.tool_name,
+                        &tc.title,
+                        tc.input.clone(),
+                        &tc.tool_call_id,
+                        tc.tool_kind,
+                        tc.status,
+                    ));
+                    self.tool_use_index.insert(tc.tool_call_id.clone(), index);
+                    index
+                }
+            };
+            if tc.name_authoritative {
+                self.identified_tool_calls.insert(tc.tool_call_id.clone());
             }
-            // §7.1: attach the standalone resource block(s) so the FE can
-            // render them directly (the items also stay in
-            // `tool_result.output` when the provider echoed them). The
-            // registry-claimed canonical batch wins (deterministic attach —
-            // no echo parsing); otherwise fall back to lifting a
-            // proposal-MIME resource item out of the echoed output.
-            // An errored tool may attach an already-created, registered
-            // proposal (the JS can throw after the binding succeeds), but
-            // must never lift an actionable card from an error's echo.
-            // Asymmetry: a re-completion whose
-            // output DROPS the item leaves a previously appended block in
-            // place (the transcript is append-only; index-derived ids
-            // preclude removal).
-            if tc.status == "completed" || !registered.is_empty() {
-                let items = if registered.is_empty() {
-                    tc.output
-                        .as_ref()
-                        .and_then(crate::tool_block::lift_proposal_resource)
-                        .into_iter()
-                        .collect()
-                } else {
-                    registered
-                };
-                for (i, item) in items.into_iter().enumerate() {
-                    // The first item upserts via `proposal_index` (patch
-                    // on re-completion); batch extras append. A claim
-                    // consumes its registry batch, so extras cannot
-                    // re-attach on a re-completion echo.
-                    if let Some(&pi) = (i == 0)
-                        .then(|| self.proposal_index.get(&tc.tool_call_id))
-                        .flatten()
-                    {
-                        let id = self.block_id(pi);
-                        self.blocks[pi] =
-                            crate::tool_block::build_proposal_resource_block(&id, &item);
-                        proposal_indices.push(pi);
+            let mut result_index = None;
+            let mut proposal_indices = Vec::new();
+            let completed = tc.status == "completed" || tc.status == "error";
+            // Stall suppression bookkeeping (intent-hq/monorepo#3466): every
+            // recorded (non-dropped) update flips the id's membership on its
+            // latest status — open on a non-terminal status, closed on a
+            // terminal one. Reaching here means the update was NOT dropped
+            // (anonymous first sights returned above), so STAB-124 stale ids
+            // can never leak into the set.
+            if completed {
+                self.open_tool_calls.remove(&tc.tool_call_id);
+                // Usage stats (§5.36): count the call at its FIRST terminal
+                // status only — a repeated `completed`, or `error` then
+                // `completed`, never counts again.
+                if self.terminal_tool_calls.insert(tc.tool_call_id.clone()) {
+                    self.tool_tally.add(tc.status == "error");
+                    if tc.status == "completed" {
+                        self.succeeded_tool_calls.insert(tc.tool_call_id.clone());
+                    }
+                }
+            } else {
+                self.open_tool_calls.insert(tc.tool_call_id.clone());
+            }
+            if let Some(lines) = tc.edit_lines {
+                self.edit_lines.insert(tc.tool_call_id.clone(), lines);
+            }
+            if (completed || tc.edit_lines.is_some())
+                && self.succeeded_tool_calls.contains(&tc.tool_call_id)
+            {
+                self.tool_tally.set_lines(self.succeeded_edit_lines());
+            }
+            if completed {
+                if let Some(output) = &tc.output {
+                    let is_error = tc.status == "error";
+                    if let Some(&ri) = self.tool_result_index.get(&tc.tool_call_id) {
+                        result_index = Some(ri);
+                        if let Some(obj) = self.blocks[ri].as_object_mut() {
+                            obj.insert("output".to_string(), output.clone());
+                            obj.insert("is_error".to_string(), Value::Bool(is_error));
+                            // 0109: same placeholder invalidation as the input
+                            // replace above — a re-patched output supersedes any
+                            // prestage placeholder for this block.
+                            obj.remove("outputTruncated");
+                            obj.remove("outputBytes");
+                        }
                     } else {
                         self.flush_text();
-                        let pindex = self.blocks.len();
-                        let pid = self.block_id(pindex);
-                        self.blocks
-                            .push(crate::tool_block::build_proposal_resource_block(
-                                &pid, &item,
-                            ));
-                        if i == 0 {
-                            self.proposal_index.insert(tc.tool_call_id.clone(), pindex);
+                        let rindex = self.blocks.len();
+                        let rid = self.block_id(rindex);
+                        self.blocks.push(json!({
+                            "type": "tool_result",
+                            "id": rid,
+                            "tool_use_id": tc.tool_call_id,
+                            "output": output,
+                            "is_error": is_error,
+                        }));
+                        self.tool_result_index
+                            .insert(tc.tool_call_id.clone(), rindex);
+                        result_index = Some(rindex);
+                    }
+                }
+                // §7.1: attach the standalone resource block(s) so the FE can
+                // render them directly (the items also stay in
+                // `tool_result.output` when the provider echoed them). The
+                // registry-claimed canonical batch wins (deterministic attach —
+                // no echo parsing); otherwise fall back to lifting a
+                // proposal-MIME resource item out of the echoed output.
+                // An errored tool may attach an already-created, registered
+                // proposal (the JS can throw after the binding succeeds), but
+                // must never lift an actionable card from an error's echo.
+                // Asymmetry: a re-completion whose
+                // output DROPS the item leaves a previously appended block in
+                // place (the transcript is append-only; index-derived ids
+                // preclude removal).
+                if tc.status == "completed" || !registered.is_empty() {
+                    let items = if registered.is_empty() {
+                        tc.output
+                            .as_ref()
+                            .and_then(crate::tool_block::lift_proposal_resource)
+                            .into_iter()
+                            .collect()
+                    } else {
+                        registered
+                    };
+                    for (i, item) in items.into_iter().enumerate() {
+                        // The first item upserts via `proposal_index` (patch
+                        // on re-completion); batch extras append. A claim
+                        // consumes its registry batch, so extras cannot
+                        // re-attach on a re-completion echo.
+                        if let Some(&pi) = (i == 0)
+                            .then(|| self.proposal_index.get(&tc.tool_call_id))
+                            .flatten()
+                        {
+                            let id = self.block_id(pi);
+                            self.blocks[pi] =
+                                crate::tool_block::build_proposal_resource_block(&id, &item);
+                            proposal_indices.push(pi);
+                        } else {
+                            self.flush_text();
+                            let pindex = self.blocks.len();
+                            let pid = self.block_id(pindex);
+                            self.blocks
+                                .push(crate::tool_block::build_proposal_resource_block(
+                                    &pid, &item,
+                                ));
+                            if i == 0 {
+                                self.proposal_index.insert(tc.tool_call_id.clone(), pindex);
+                            }
+                            proposal_indices.push(pindex);
                         }
-                        proposal_indices.push(pindex);
                     }
                 }
             }
-        }
-        Some(RecordedToolBlocks {
-            use_index,
-            result_index,
-            proposal_indices,
-        })
-    }
-
-    /// The recorded tool name for a known `toolCallId` (from its `tool_use`
-    /// block), or `None` when the id was never seen. ACP `tool_call_update`s
-    /// are name-less — the name only arrives on the first `tool_call` — so
-    /// the completion-side registry claim resolves the name here.
-    /// The status recorded for a known tool call.
-    fn tool_status_for(&self, tool_call_id: &str) -> Option<&'static str> {
-        let &i = self.tool_use_index.get(tool_call_id)?;
-        match self.blocks[i]["metadata"]["status"].as_str()? {
-            "completed" => Some("completed"),
-            "error" => Some("error"),
-            "started" => Some("started"),
-            _ => None,
-        }
-    }
-
-    fn tool_name_for(&self, tool_call_id: &str) -> Option<&str> {
-        let &i = self.tool_use_index.get(tool_call_id)?;
-        self.blocks[i].get("name").and_then(Value::as_str)
-    }
-
-    /// Sum of the latest edit line counts of the calls that completed.
-    fn succeeded_edit_lines(&self) -> session::EditLines {
-        let mut sum = session::EditLines::default();
-        for id in &self.succeeded_tool_calls {
-            if let Some(lines) = self.edit_lines.get(id) {
-                sum.added += lines.added;
-                sum.deleted += lines.deleted;
-            }
-        }
-        sum
-    }
-
-    /// The input the §7.1 registry claim's input-shape gate may inspect for
-    /// `tc` (intent-hq/intent#4491): the update's own input when it carries
-    /// one (the freshest — `record_tool` is about to replace the block input
-    /// with it, and a first sight with `rawInput: null` persisted only an
-    /// `_acpTitle` placeholder), otherwise the input recorded at first sight
-    /// (`tool_call_update`s are usually input-less). `None` when the call was
-    /// authoritatively identified on this or any earlier frame
-    /// ([`identified_tool_calls`](Self::identified_tool_calls)) — the gate
-    /// is for identifier-less frames only — or when no input exists.
-    fn unidentified_input_for<'a>(&'a self, tc: &'a MappedToolCall) -> Option<&'a Value> {
-        if tc.name_authoritative || self.identified_tool_calls.contains(&tc.tool_call_id) {
-            return None;
-        }
-        if !tc.input.is_null() {
-            return Some(&tc.input);
-        }
-        let &i = self.tool_use_index.get(&tc.tool_call_id)?;
-        self.blocks[i].get("input").filter(|v| !v.is_null())
-    }
-
-    fn into_blocks(mut self) -> Vec<Value> {
-        self.flush_text();
-        self.blocks
-    }
-
-    /// Where a steer may close the assistant row (PROTOCOL §5.5 "Steering a
-    /// running turn"): every finished block stays in the current row, in
-    /// order. A tool call that is still running moves to the next row with
-    /// its result and proposal blocks, so its later updates patch that row.
-    /// A call the provider abandoned stays open for the rest of the turn, so
-    /// moving every block after it would move the work done since then too.
-    /// `None` when a block that would move was staged mid-turn (its body is
-    /// stored under the current id). Flushes pending text so it belongs to
-    /// the current row.
-    fn split_point(&mut self) -> Option<SplitPlan> {
-        self.flush_text();
-        let mut moved: Vec<usize> = self
-            .open_tool_calls
-            .iter()
-            .flat_map(|id| {
-                [
-                    self.tool_use_index.get(id),
-                    self.tool_result_index.get(id),
-                    self.proposal_index.get(id),
-                ]
+            Some(RecordedToolBlocks {
+                use_index,
+                result_index,
+                proposal_indices,
             })
-            .flatten()
-            .copied()
-            .collect();
-        moved.sort_unstable();
-        moved.dedup();
-        if moved.iter().any(|i| self.prestaged.contains(i)) {
-            return None;
         }
-        Some(SplitPlan {
-            moved,
-            payload_moves: Vec::new(),
-        })
-    }
 
-    /// Continue the turn under `next_id` with the blocks `plan` moves,
-    /// re-stamped `{next_id}:{index}`. Returns the old id and the finished
-    /// blocks, which keep their ids (the caller persists them under the old
-    /// id). Clears [`prestaged`](Self::prestaged) and records in `plan` where
-    /// each staged block now sits in the closed row.
-    fn split_off_at(&mut self, plan: &mut SplitPlan, next_id: String) -> (String, Vec<Value>) {
-        let moved_at: HashMap<usize, usize> = plan
-            .moved
-            .iter()
-            .enumerate()
-            .map(|(new, &old)| (old, new))
-            .collect();
-        let blocks = std::mem::take(&mut self.blocks);
-        let mut kept = Vec::with_capacity(blocks.len() - moved_at.len());
-        let mut moved = Vec::with_capacity(moved_at.len());
-        for (index, block) in blocks.into_iter().enumerate() {
-            if moved_at.contains_key(&index) {
-                moved.push(block);
-            } else {
-                if self.prestaged.contains(&index) && index != kept.len() {
-                    plan.payload_moves.push((index, kept.len()));
+        /// The recorded tool name for a known `toolCallId` (from its `tool_use`
+        /// block), or `None` when the id was never seen. ACP `tool_call_update`s
+        /// are name-less — the name only arrives on the first `tool_call` — so
+        /// the completion-side registry claim resolves the name here.
+        /// The status recorded for a known tool call.
+        pub(super) fn tool_status_for(&self, tool_call_id: &str) -> Option<&'static str> {
+            let &i = self.tool_use_index.get(tool_call_id)?;
+            match self.blocks[i]["metadata"]["status"].as_str()? {
+                "completed" => Some("completed"),
+                "error" => Some("error"),
+                "started" => Some("started"),
+                _ => None,
+            }
+        }
+
+        pub(super) fn tool_name_for(&self, tool_call_id: &str) -> Option<&str> {
+            let &i = self.tool_use_index.get(tool_call_id)?;
+            self.blocks[i].get("name").and_then(Value::as_str)
+        }
+
+        /// Sum of the latest edit line counts of the calls that completed.
+        fn succeeded_edit_lines(&self) -> session::EditLines {
+            let mut sum = session::EditLines::default();
+            for id in &self.succeeded_tool_calls {
+                if let Some(lines) = self.edit_lines.get(id) {
+                    sum.added += lines.added;
+                    sum.deleted += lines.deleted;
                 }
-                kept.push(block);
             }
+            sum
         }
-        self.prestaged.clear();
-        let old_id = std::mem::replace(&mut self.message_id, next_id);
-        for index in [
-            &mut self.tool_use_index,
-            &mut self.tool_result_index,
-            &mut self.proposal_index,
-        ] {
-            index.retain(|_, i| match moved_at.get(i) {
-                Some(&new) => {
-                    *i = new;
-                    true
+
+        /// The input the §7.1 registry claim's input-shape gate may inspect for
+        /// `tc` (intent-hq/intent#4491): the update's own input when it carries
+        /// one (the freshest — `record_tool` is about to replace the block input
+        /// with it, and a first sight with `rawInput: null` persisted only an
+        /// `_acpTitle` placeholder), otherwise the input recorded at first sight
+        /// (`tool_call_update`s are usually input-less). `None` when the call was
+        /// authoritatively identified on this or any earlier frame
+        /// ([`identified_tool_calls`](Self::identified_tool_calls)) — the gate
+        /// is for identifier-less frames only — or when no input exists.
+        pub(super) fn unidentified_input_for<'a>(
+            &'a self,
+            tc: &'a MappedToolCall,
+        ) -> Option<&'a Value> {
+            if tc.name_authoritative || self.identified_tool_calls.contains(&tc.tool_call_id) {
+                return None;
+            }
+            if !tc.input.is_null() {
+                return Some(&tc.input);
+            }
+            let &i = self.tool_use_index.get(&tc.tool_call_id)?;
+            self.blocks[i].get("input").filter(|v| !v.is_null())
+        }
+
+        /// Raw block extraction — private to `mod transcript` so live turns must
+        /// go through [`Services::finalize_turn_transcript`] and cannot bypass
+        /// `AtTurnEnd` attachment draining.
+        fn into_blocks_raw(mut self) -> Vec<Value> {
+            self.flush_text();
+            self.blocks
+        }
+
+        #[cfg(test)]
+        pub(super) fn into_blocks(self) -> Vec<Value> {
+            self.into_blocks_raw()
+        }
+
+        /// Where a steer may close the assistant row (PROTOCOL §5.5 "Steering a
+        /// running turn"): every finished block stays in the current row, in
+        /// order. A tool call that is still running moves to the next row with
+        /// its result and proposal blocks, so its later updates patch that row.
+        /// A call the provider abandoned stays open for the rest of the turn, so
+        /// moving every block after it would move the work done since then too.
+        /// `None` when a block that would move was staged mid-turn (its body is
+        /// stored under the current id). Flushes pending text so it belongs to
+        /// the current row.
+        pub(super) fn split_point(&mut self) -> Option<SplitPlan> {
+            self.flush_text();
+            let mut moved: Vec<usize> = self
+                .open_tool_calls
+                .iter()
+                .flat_map(|id| {
+                    [
+                        self.tool_use_index.get(id),
+                        self.tool_result_index.get(id),
+                        self.proposal_index.get(id),
+                    ]
+                })
+                .flatten()
+                .copied()
+                .collect();
+            moved.sort_unstable();
+            moved.dedup();
+            if moved.iter().any(|i| self.prestaged.contains(i)) {
+                return None;
+            }
+            Some(SplitPlan {
+                moved,
+                payload_moves: Vec::new(),
+            })
+        }
+
+        /// Continue the turn under `next_id` with the blocks `plan` moves,
+        /// re-stamped `{next_id}:{index}`. Returns the old id and the finished
+        /// blocks, which keep their ids (the caller persists them under the old
+        /// id). Clears [`prestaged`](Self::prestaged) and records in `plan` where
+        /// each staged block now sits in the closed row.
+        pub(super) fn split_off_at(
+            &mut self,
+            plan: &mut SplitPlan,
+            next_id: String,
+        ) -> (String, Vec<Value>) {
+            let moved_at: HashMap<usize, usize> = plan
+                .moved
+                .iter()
+                .enumerate()
+                .map(|(new, &old)| (old, new))
+                .collect();
+            let blocks = std::mem::take(&mut self.blocks);
+            let mut kept = Vec::with_capacity(blocks.len() - moved_at.len());
+            let mut moved = Vec::with_capacity(moved_at.len());
+            for (index, block) in blocks.into_iter().enumerate() {
+                if moved_at.contains_key(&index) {
+                    moved.push(block);
+                } else {
+                    if self.prestaged.contains(&index) && index != kept.len() {
+                        plan.payload_moves.push((index, kept.len()));
+                    }
+                    kept.push(block);
                 }
-                None => false,
-            });
-        }
-        for mut block in moved {
-            let id = self.block_id(self.blocks.len());
-            if let Some(obj) = block.as_object_mut() {
-                obj.insert("id".to_string(), Value::String(id));
             }
-            self.blocks.push(block);
-        }
-        (old_id, kept)
-    }
-
-    /// The state [`split_off_at`](Self::split_off_at) rewrites, so
-    /// [`restore_split`](Self::restore_split) can undo it exactly.
-    fn split_state(&self) -> SplitState {
-        SplitState {
-            message_id: self.message_id.clone(),
-            blocks: self.blocks.clone(),
-            tool_use_index: self.tool_use_index.clone(),
-            tool_result_index: self.tool_result_index.clone(),
-            proposal_index: self.proposal_index.clone(),
-            prestaged: self.prestaged.clone(),
-        }
-    }
-
-    /// Undo [`split_off_at`](Self::split_off_at) when the closed row could not
-    /// be stored. Nothing routes into the transcript in between.
-    fn restore_split(&mut self, saved: SplitState) {
-        self.message_id = saved.message_id;
-        self.blocks = saved.blocks;
-        self.tool_use_index = saved.tool_use_index;
-        self.tool_result_index = saved.tool_result_index;
-        self.proposal_index = saved.proposal_index;
-        self.prestaged = saved.prestaged;
-    }
-
-    /// [`split_point`](Self::split_point) then [`split_off_at`](Self::split_off_at).
-    #[cfg(test)]
-    fn split_off(&mut self, next_id: String) -> Option<(String, Vec<Value>)> {
-        let mut plan = self.split_point()?;
-        Some(self.split_off_at(&mut plan, next_id))
-    }
-
-    /// A non-consuming snapshot of the coalesced blocks AS THEY STAND mid-turn
-    /// (CS-0 D5): the pushed blocks plus, when a chunk buffer is pending, the
-    /// synthetic `text`/`thinking` block it will flush into (same index/id it
-    /// would ultimately take).
-    /// Used to publish the in-flight partial into the per-agent live-turn slot so
-    /// a `chat.subscribe` arriving mid-turn can reconstruct it.
-    fn snapshot_blocks(&self) -> Vec<Value> {
-        let mut blocks = self.blocks.clone();
-        if !self.text.is_empty() {
-            let index = blocks.len();
-            let mut block = json!({
-                "type": self.pending_block_type(),
-                "id": self.block_id(index),
-                "text": self.text.clone(),
-            });
-            if let Some(media) = self.pending_media_json() {
-                block["media"] = media;
+            self.prestaged.clear();
+            let old_id = std::mem::replace(&mut self.message_id, next_id);
+            for index in [
+                &mut self.tool_use_index,
+                &mut self.tool_result_index,
+                &mut self.proposal_index,
+            ] {
+                index.retain(|_, i| match moved_at.get(i) {
+                    Some(&new) => {
+                        *i = new;
+                        true
+                    }
+                    None => false,
+                });
             }
-            blocks.push(block);
+            for mut block in moved {
+                let id = self.block_id(self.blocks.len());
+                if let Some(obj) = block.as_object_mut() {
+                    obj.insert("id".to_string(), Value::String(id));
+                }
+                self.blocks.push(block);
+            }
+            (old_id, kept)
         }
-        blocks
+
+        /// The state [`split_off_at`](Self::split_off_at) rewrites, so
+        /// [`restore_split`](Self::restore_split) can undo it exactly.
+        pub(super) fn split_state(&self) -> SplitState {
+            SplitState {
+                message_id: self.message_id.clone(),
+                blocks: self.blocks.clone(),
+                tool_use_index: self.tool_use_index.clone(),
+                tool_result_index: self.tool_result_index.clone(),
+                proposal_index: self.proposal_index.clone(),
+                prestaged: self.prestaged.clone(),
+            }
+        }
+
+        /// Undo [`split_off_at`](Self::split_off_at) when the closed row could not
+        /// be stored. Nothing routes into the transcript in between.
+        pub(super) fn restore_split(&mut self, saved: SplitState) {
+            self.message_id = saved.message_id;
+            self.blocks = saved.blocks;
+            self.tool_use_index = saved.tool_use_index;
+            self.tool_result_index = saved.tool_result_index;
+            self.proposal_index = saved.proposal_index;
+            self.prestaged = saved.prestaged;
+        }
+
+        /// [`split_point`](Self::split_point) then [`split_off_at`](Self::split_off_at).
+        #[cfg(test)]
+        pub(super) fn split_off(&mut self, next_id: String) -> Option<(String, Vec<Value>)> {
+            let mut plan = self.split_point()?;
+            Some(self.split_off_at(&mut plan, next_id))
+        }
+
+        /// A non-consuming snapshot of the coalesced blocks AS THEY STAND mid-turn
+        /// (CS-0 D5): the pushed blocks plus, when a chunk buffer is pending, the
+        /// synthetic `text`/`thinking` block it will flush into (same index/id it
+        /// would ultimately take).
+        /// Used to publish the in-flight partial into the per-agent live-turn slot so
+        /// a `chat.subscribe` arriving mid-turn can reconstruct it.
+        pub(super) fn snapshot_blocks(&self) -> Vec<Value> {
+            let mut blocks = self.blocks.clone();
+            if !self.text.is_empty() {
+                let index = blocks.len();
+                let mut block = json!({
+                    "type": self.pending_block_type(),
+                    "id": self.block_id(index),
+                    "text": self.text.clone(),
+                });
+                if let Some(media) = self.pending_media_json() {
+                    block["media"] = media;
+                }
+                blocks.push(block);
+            }
+            blocks
+        }
+
+        /// The text of the coalesced `type: "text"` blocks AS THEY STAND mid-turn
+        /// (the pushed text blocks plus, when assistant text is pending, the
+        /// unflushed buffer) — the input to the `agent:stream:activity` live-preview
+        /// derivation. Cheaper than [`snapshot_blocks`](Self::snapshot_blocks):
+        /// tool payloads (which can be large mid-turn) are never cloned. Reasoning
+        /// never contributes: `thinking` blocks are skipped by the block filter and
+        /// a pending THOUGHT buffer is not appended.
+        pub(super) fn text_block_strings(&self) -> Vec<String> {
+            let mut out = text_block_strings(&self.blocks);
+            if !self.text.is_empty() && !self.pending_thought {
+                out.push(self.text.clone());
+            }
+            out
+        }
+
+        /// Whether the FINAL text block is still open (assistant text pending in
+        /// the coalescing buffer, not yet flushed by a block boundary). The
+        /// live preview derivation only clips the trailing partial line of an
+        /// OPEN final block — a text block closed by e.g. a tool call is complete
+        /// even without a trailing newline. A pending THOUGHT buffer feeds no
+        /// preview, so it leaves the final text block closed.
+        pub(super) fn final_text_block_open(&self) -> bool {
+            !self.text.is_empty() && !self.pending_thought
+        }
     }
 
-    /// The text of the coalesced `type: "text"` blocks AS THEY STAND mid-turn
-    /// (the pushed text blocks plus, when assistant text is pending, the
-    /// unflushed buffer) — the input to the `agent:stream:activity` live-preview
-    /// derivation. Cheaper than [`snapshot_blocks`](Self::snapshot_blocks):
-    /// tool payloads (which can be large mid-turn) are never cloned. Reasoning
-    /// never contributes: `thinking` blocks are skipped by the block filter and
-    /// a pending THOUGHT buffer is not appended.
-    fn text_block_strings(&self) -> Vec<String> {
-        let mut out = text_block_strings(&self.blocks);
-        if !self.text.is_empty() && !self.pending_thought {
-            out.push(self.text.clone());
+    impl Services {
+        /// Finalize a live turn's [`Transcript`] in one shared place for both
+        /// prompt turns and harness-wake turns:
+        /// 1. Flush any held leading-directive text (`intent#10267`).
+        /// 2. Drain §7.1 `AtTurnEnd` attachments (e.g. `ws.app.question.ask`,
+        ///    `ws.secret.request`) as trailing resource blocks and drop
+        ///    unclaimed `AtToolResult` leftovers (`intent-hq/intent#11011`).
+        /// 3. Build the finalized block list, the post-id-stamped
+        ///    `trailing_blocks` slice, the final preview text blocks, and the
+        ///    question / secret-request / proposal marker scans.
+        pub(super) async fn finalize_turn_transcript(
+            &self,
+            workspace_id: &WorkspaceId,
+            agent_id: &AgentId,
+            mut transcript: Transcript,
+        ) -> FinalizedTurn {
+            self.publish_held_text(workspace_id, agent_id, &mut transcript)
+                .await;
+            let drained_attachments = self.turn_attachments.finish_turn(agent_id);
+            let trailing_count = drained_attachments.len();
+            for attachment in drained_attachments {
+                transcript.push_block(attachment.resource_item());
+            }
+            let message_id = transcript.message_id.clone();
+            let usage_cost = transcript.usage_cost.clone();
+            let tool_tally = transcript.tool_tally.clone();
+            let blocks = transcript.into_blocks_raw();
+            let block_count = blocks.len();
+            let preview_text_blocks = text_block_strings(&blocks);
+            let trailing_blocks = blocks[blocks.len() - trailing_count..].to_vec();
+            let markers = PersistedTurnMarkers::scan(&blocks);
+            FinalizedTurn {
+                message_id,
+                usage_cost,
+                tool_tally,
+                blocks,
+                block_count,
+                trailing_blocks,
+                preview_text_blocks,
+                markers,
+            }
         }
+    }
+
+    /// Rebuild the visible conversation from the notifications a `session/load`
+    /// replayed, in order. `user_message_chunk` text opens (or extends) a user
+    /// message; agent text, thoughts and tool calls accumulate into one
+    /// assistant message per run, through the same [`Transcript`] a live turn
+    /// uses, so imported blocks have the shape of native ones. Non-text user
+    /// content, plans, modes, usage and notices are skipped.
+    pub(crate) fn replay_to_messages(notes: &[IncomingNotification]) -> Vec<ReplayedMessage> {
+        fn strip_ids(mut blocks: Vec<Value>) -> Vec<Value> {
+            for block in &mut blocks {
+                if let Some(obj) = block.as_object_mut() {
+                    obj.remove("id");
+                }
+            }
+            blocks
+        }
+        let mut out: Vec<ReplayedMessage> = Vec::new();
+        let mut user_text = String::new();
+        let mut assistant: Option<Transcript> = None;
+        let flush_user = |text: &mut String, out: &mut Vec<ReplayedMessage>| {
+            if !text.trim().is_empty() {
+                out.push(ReplayedMessage {
+                    role: "user",
+                    blocks: vec![json!({ "type": "text", "text": std::mem::take(text) })],
+                });
+            }
+            text.clear();
+        };
+        let flush_assistant = |t: &mut Option<Transcript>, out: &mut Vec<ReplayedMessage>| {
+            if let Some(t) = t.take() {
+                let blocks = strip_ids(t.into_blocks_raw());
+                if !blocks.is_empty() {
+                    out.push(ReplayedMessage {
+                        role: "assistant",
+                        blocks,
+                    });
+                }
+            }
+        };
+        for note in notes {
+            if note.method != "session/update" {
+                continue;
+            }
+            let update = &note.params["update"];
+            if update["sessionUpdate"] == "user_message_chunk" {
+                flush_assistant(&mut assistant, &mut out);
+                if let Some(text) = update["content"]["text"].as_str() {
+                    user_text.push_str(text);
+                }
+                continue;
+            }
+            let Some(mapped) = session::map_notification(note) else {
+                continue;
+            };
+            match mapped {
+                MappedUpdate::Chunk {
+                    content,
+                    text,
+                    thought,
+                } => {
+                    flush_user(&mut user_text, &mut out);
+                    let t = assistant.get_or_insert_with(|| Transcript::new(String::new()));
+                    match text {
+                        Some(text) => {
+                            t.push_chunk(&text, thought);
+                        }
+                        None => {
+                            t.push_block(content);
+                        }
+                    }
+                }
+                MappedUpdate::ToolCall(mut call) => {
+                    flush_user(&mut user_text, &mut out);
+                    // A replay often carries the result only as `content`
+                    // (no `rawOutput`): keep it as the tool's output.
+                    if call.output.is_none() {
+                        call.output = update
+                            .get("content")
+                            .filter(|c| c.as_array().is_some_and(|a| !a.is_empty()))
+                            .cloned();
+                    }
+                    let t = assistant.get_or_insert_with(|| Transcript::new(String::new()));
+                    t.record_tool(&call, Vec::new());
+                }
+                MappedUpdate::Usage(_) | MappedUpdate::Notice(_) => {}
+            }
+        }
+        flush_user(&mut user_text, &mut out);
+        flush_assistant(&mut assistant, &mut out);
         out
     }
-
-    /// Whether the FINAL text block is still open (assistant text pending in
-    /// the coalescing buffer, not yet flushed by a block boundary). The
-    /// live preview derivation only clips the trailing partial line of an
-    /// OPEN final block — a text block closed by e.g. a tool call is complete
-    /// even without a trailing newline. A pending THOUGHT buffer feeds no
-    /// preview, so it leaves the final text block closed.
-    fn final_text_block_open(&self) -> bool {
-        !self.text.is_empty() && !self.pending_thought
-    }
 }
+
+pub(crate) use transcript::replay_to_messages;
+use transcript::{FinalizedTurn, PersistedTurnMarkers, Transcript};
 
 /// One Intent chat message rebuilt from a provider's `session/load` replay
 /// (`agent.importSession`): `role` is `user` or `assistant`, `blocks` the
@@ -1310,97 +1606,6 @@ impl Transcript {
 pub(crate) struct ReplayedMessage {
     pub(crate) role: &'static str,
     pub(crate) blocks: Vec<Value>,
-}
-
-/// Rebuild the visible conversation from the notifications a `session/load`
-/// replayed, in order. `user_message_chunk` text opens (or extends) a user
-/// message; agent text, thoughts and tool calls accumulate into one
-/// assistant message per run, through the same [`Transcript`] a live turn
-/// uses, so imported blocks have the shape of native ones. Non-text user
-/// content, plans, modes, usage and notices are skipped.
-pub(crate) fn replay_to_messages(notes: &[IncomingNotification]) -> Vec<ReplayedMessage> {
-    fn strip_ids(mut blocks: Vec<Value>) -> Vec<Value> {
-        for block in &mut blocks {
-            if let Some(obj) = block.as_object_mut() {
-                obj.remove("id");
-            }
-        }
-        blocks
-    }
-    let mut out: Vec<ReplayedMessage> = Vec::new();
-    let mut user_text = String::new();
-    let mut assistant: Option<Transcript> = None;
-    let flush_user = |text: &mut String, out: &mut Vec<ReplayedMessage>| {
-        if !text.trim().is_empty() {
-            out.push(ReplayedMessage {
-                role: "user",
-                blocks: vec![json!({ "type": "text", "text": std::mem::take(text) })],
-            });
-        }
-        text.clear();
-    };
-    let flush_assistant = |t: &mut Option<Transcript>, out: &mut Vec<ReplayedMessage>| {
-        if let Some(t) = t.take() {
-            let blocks = strip_ids(t.into_blocks());
-            if !blocks.is_empty() {
-                out.push(ReplayedMessage {
-                    role: "assistant",
-                    blocks,
-                });
-            }
-        }
-    };
-    for note in notes {
-        if note.method != "session/update" {
-            continue;
-        }
-        let update = &note.params["update"];
-        if update["sessionUpdate"] == "user_message_chunk" {
-            flush_assistant(&mut assistant, &mut out);
-            if let Some(text) = update["content"]["text"].as_str() {
-                user_text.push_str(text);
-            }
-            continue;
-        }
-        let Some(mapped) = session::map_notification(note) else {
-            continue;
-        };
-        match mapped {
-            MappedUpdate::Chunk {
-                content,
-                text,
-                thought,
-            } => {
-                flush_user(&mut user_text, &mut out);
-                let t = assistant.get_or_insert_with(|| Transcript::new(String::new()));
-                match text {
-                    Some(text) => {
-                        t.push_chunk(&text, thought);
-                    }
-                    None => {
-                        t.push_block(content);
-                    }
-                }
-            }
-            MappedUpdate::ToolCall(mut call) => {
-                flush_user(&mut user_text, &mut out);
-                // A replay often carries the result only as `content`
-                // (no `rawOutput`): keep it as the tool's output.
-                if call.output.is_none() {
-                    call.output = update
-                        .get("content")
-                        .filter(|c| c.as_array().is_some_and(|a| !a.is_empty()))
-                        .cloned();
-                }
-                let t = assistant.get_or_insert_with(|| Transcript::new(String::new()));
-                t.record_tool(&call, Vec::new());
-            }
-            MappedUpdate::Usage(_) | MappedUpdate::Notice(_) => {}
-        }
-    }
-    flush_user(&mut user_text, &mut out);
-    flush_assistant(&mut assistant, &mut out);
-    out
 }
 
 /// The per-agent in-flight ("live") turn slot (CS-0 D5): the assistant message
@@ -2221,6 +2426,40 @@ fn stamp_preview(data: &mut Value, (last_response, digest): (Option<String>, Opt
     }
 }
 
+/// Inputs to [`stream_end_payload`] for a normal (non-interrupted) turn-end
+/// `agent:stream:end` event, shared by prompt turns and harness-wake turns so
+/// `messageId`, `trailingBlocks`, and preview fields stay in lockstep.
+struct StreamEndPayloadInput<'a> {
+    agent_id: &'a AgentId,
+    /// Present iff the turn persisted an assistant message row; `trailingBlocks`
+    /// is only attached when a row was persisted (PROTOCOL §7: `trailingBlocks`
+    /// presence implies `messageId`).
+    message_id: Option<&'a str>,
+    trailing_blocks: Vec<Value>,
+    turn_id: Option<&'a str>,
+    finish_reason: Option<&'a Value>,
+    preview_text_blocks: &'a [String],
+}
+
+/// Build the normal (non-interrupted) terminal `agent:stream:end` payload.
+fn stream_end_payload(input: StreamEndPayloadInput<'_>) -> Value {
+    let mut end_data = json!({ "agentId": input.agent_id.0 });
+    if let Some(message_id) = input.message_id {
+        end_data["messageId"] = json!(message_id);
+        if !input.trailing_blocks.is_empty() {
+            end_data["trailingBlocks"] = Value::Array(input.trailing_blocks);
+        }
+    }
+    if let Some(tid) = input.turn_id {
+        end_data["turnId"] = json!(tid);
+    }
+    if let Some(reason) = input.finish_reason {
+        end_data["finishReason"] = reason.clone();
+    }
+    stamp_preview_fields(&mut end_data, input.preview_text_blocks);
+    end_data
+}
+
 /// The `agent` actor stamped on streaming events (carries the agent id).
 pub(crate) fn agent_actor(agent_id: &AgentId) -> EventActor {
     EventActor {
@@ -2714,8 +2953,11 @@ fn select_entry<'a>(
 ///   unknown field). The system prompt stays on the first-turn prepend fallback
 ///   because the pinned codex-acp adapter (1.9.0) ignores
 ///   `_meta.developerInstructions` (#479) — it is never moved into `_meta`.
-/// - antigravity: `{ "antigravity": { "systemPrompt": { "append": "<prompt>" } } }`
-///   on `session/new` only (non-blank prompt). agy 1.5.6 advertises
+/// - antigravity: `{ "antigravity": { "eagerMcpServers": ["workspace-mcp"], "systemPrompt"?: { "append": "<prompt>" } } }`.
+///   `eagerMcpServers` rides both `session/new` and `session/load` so `agy 1.5.26+`
+///   loads `workspace-mcp` eagerly instead of deferring it behind `call_mcp_tool`
+///   (older `agy` builds ignore unknown keys). `systemPrompt.append` rides
+///   `session/new` only (non-blank prompt): agy 1.5.6+ advertises
 ///   `agentCapabilities._meta.antigravity.systemPrompt.append`, adds the text
 ///   to its own system prompt, and keeps it on `session/load`, so a resume
 ///   does not resend it.
@@ -2773,13 +3015,21 @@ fn build_session_meta(
             Some(meta)
         }
         "antigravity" => {
-            session_title?;
-            let prompt = system_prompt.map(str::trim).filter(|p| !p.is_empty())?;
-            let mut meta = Meta::new();
-            meta.insert(
-                "antigravity".to_string(),
-                serde_json::json!({ "systemPrompt": { "append": prompt } }),
+            let mut antigravity = serde_json::Map::new();
+            antigravity.insert(
+                "eagerMcpServers".to_string(),
+                serde_json::json!([intent_acp::WORKSPACE_MCP_SERVER_NAME]),
             );
+            if session_title.is_some() {
+                if let Some(prompt) = system_prompt.map(str::trim).filter(|p| !p.is_empty()) {
+                    antigravity.insert(
+                        "systemPrompt".to_string(),
+                        serde_json::json!({ "append": prompt }),
+                    );
+                }
+            }
+            let mut meta = Meta::new();
+            meta.insert("antigravity".to_string(), Value::Object(antigravity));
             Some(meta)
         }
         _ => None,
@@ -5358,20 +5608,23 @@ impl Services {
         // `agent.diagnostics` and, past [`silent_tail_suspect_ms`], stamped
         // on the terminal `agent:idle` payload below.
         let silent_tail_ms = activity.idle_ms();
-        // §7.1 deterministic attach — turn-end drain: append the registered
-        // `AtTurnEnd` attachments as trailing resource blocks, and clear ALL
-        // remaining registry entries for this agent (unclaimed `AtToolResult`
-        // leftovers are dropped so they cannot attach to a later turn). Runs
-        // on the error path too — the registry must not leak; the interrupt/
-        // abort path (worker dropped) is covered by the next turn's drain +
-        // the registry TTL.
-        self.publish_held_text(workspace_id, agent_id, &mut transcript)
+        // §7.1 deterministic attach + held-text flush + block finalization +
+        // post-persist marker scans, shared with harness-wake turns. Runs on
+        // the error path too so `turn_attachments` cannot leak to a later turn;
+        // the interrupt/abort path (worker dropped) is covered by the next
+        // turn's drain + the registry TTL.
+        let FinalizedTurn {
+            message_id,
+            usage_cost: turn_cost,
+            tool_tally,
+            blocks,
+            block_count,
+            trailing_blocks,
+            preview_text_blocks,
+            markers,
+        } = self
+            .finalize_turn_transcript(workspace_id, agent_id, transcript)
             .await;
-        let drained_attachments = self.turn_attachments.finish_turn(agent_id);
-        let trailing_count = drained_attachments.len();
-        for attachment in drained_attachments {
-            transcript.push_block(attachment.resource_item());
-        }
         // Split the PromptOutcome into its stop reason, the optional
         // end-of-turn usage snapshot (persisted below once the turn's message
         // is durable), and the raw `_meta` payload — the fallback usage
@@ -5384,32 +5637,8 @@ impl Services {
             turn_meta = outcome.meta;
             outcome.stop_reason
         });
-        // Latest ACP `usage_update` cost of the turn (§5.23), accumulated by
-        // `route_notification`; persisted alongside the token snapshot below.
-        let turn_cost = transcript.usage_cost.clone();
-        // Terminal tool calls of the turn (§5.36), flushed with the turn-end
-        // stats delta even when the turn failed without a usage report.
-        let tool_tally = transcript.tool_tally.clone();
-        // A steer may have moved the turn to a new assistant row (PROTOCOL
-        // §5.5): the turn end persists that row, timed from the split.
-        let message_id = transcript.message_id.clone();
         let turn_started_at = segment_started_at;
-        // Accumulate the assistant message (one per turn, or one per steer
-        // segment) into the append-only log.
-        let blocks = transcript.into_blocks();
-        let block_count = blocks.len();
         let last_response_summary = last_response_summary(&blocks);
-        // Final-value preview for the terminal `agent:stream:end` below: the
-        // last throttled `agent:stream:activity` may have missed the response
-        // tail, so the terminal frame re-derives from the full turn text.
-        let preview_text_blocks = text_block_strings(&blocks);
-        // Snapshot the drained AtTurnEnd blocks AS PERSISTED (post id-stamping
-        // — the drain pushed them last, so they are the trailing slice) for
-        // the terminal `agent:stream:end` payload below: the FE finalizes the
-        // in-flight message from accumulated chunks at stream-end, so blocks
-        // appended only after the stream loop would never reach it live
-        // (monorepo#732 fix wave). Byte-identical to the persisted blocks.
-        let trailing_blocks = blocks[blocks.len() - trailing_count..].to_vec();
         // Set only AFTER the successful store append below, so the terminal
         // emit can never advertise a `messageId` for a row that was never
         // written (append failures `?`-propagate before the emit).
@@ -5421,6 +5650,27 @@ impl Services {
         // BEFORE the terminal emits below, so a redriven attempt never
         // flashes a failed turn at the FE. Any error after streamed content
         // keeps the existing terminal emit path unchanged.
+        // Remote node shutdown / restart interruption: the node stopped or
+        // refused this agent because the node daemon is shutting down (e.g. an
+        // intentd update), or restarted without journaling an exit. Enroll it
+        // as interrupted (suppressing both pre-output silent redrive into the
+        // shutting-down node and terminal failure) so it auto-resumes with the
+        // standard harness-interruption continuation once the node reconnects.
+        if matches!(&result, Err(e) if is_node_shutdown_transport_error(e)) {
+            let err = result.expect_err("node shutdown implies Err");
+            return self
+                .enroll_node_restart_interrupted_turn(
+                    agent_id,
+                    workspace_id,
+                    message_id,
+                    turn_started_at,
+                    blocks,
+                    tool_tally,
+                    turn_id,
+                    err,
+                )
+                .await;
+        }
         // A remote agent's automatic switch (quota failover, or the timed
         // return home) is unconfirmed until the node runs it: the node
         // starts the agent asynchronously, so a start failure (a backup not
@@ -5470,17 +5720,6 @@ impl Services {
         // count as activity for the streak accounting too.
         let idle_timeout_streamed =
             prompt_idle_timeout && (any_update_received || !blocks.is_empty());
-        // Whether this turn's persisted content carries question resource
-        // blocks (`ws.app.question.ask`) — computed BEFORE the append consumes
-        // `blocks`, used for the pending-questions marker write below.
-        let questions_persisted = crate::agent_ops::question_block_count_in(&blocks) > 0;
-        let secret_request_ids = crate::secret_requests::secret_request_ids_in(&blocks);
-        // Proposal ids carried by this turn's lifted proposal-resource blocks
-        // (both the registry/array path and the wrapped-echo path in
-        // `record_tool` land as persisted blocks) — computed BEFORE the
-        // append consumes `blocks`, used for the pending-proposals recording
-        // below (PROTOCOL §5.5).
-        let proposal_ids = crate::tool_block::proposal_ids_in(&blocks);
         // Sleep-induced turn failure: the turn died with a transient upstream
         // disconnect or provider-fetch failure AND a host suspend overlapped
         // its active window `[turn_started, now]`. Enroll it as interrupted (so the wake
@@ -5599,7 +5838,7 @@ impl Services {
         let mut truncation_terminal_outcome = "suspected_truncated_ineligible";
         let truncation_redrive = if suspected_truncated
             && !compaction
-            && !questions_persisted
+            && !markers.questions_persisted
             && !self.has_ready_to_send(agent_id)
             && self.truncation_redrive_eligible(agent_id).await
         {
@@ -5643,7 +5882,7 @@ impl Services {
         let unwatched_jobs = if matches!(&result, Ok(stop) if *stop != StopReason::Cancelled)
             && !compaction
             && !truncation_redrive
-            && !questions_persisted
+            && !markers.questions_persisted
             && !self.has_ready_to_send(agent_id)
         {
             self.unwatched_background_jobs(agent_id).await
@@ -5743,40 +5982,8 @@ impl Services {
                 .await;
             message_persisted = true;
         }
-        // Stored-on-write pending-questions marker (PROTOCOL §5.5): a
-        // question-bearing assistant tail arms the marker under this
-        // turn's message id (a newer question set overwrites an older marker
-        // — single-slot). A question-FREE turn end deliberately does NOT
-        // clear the marker: pendingness survives the agent's later turns
-        // until the user answers or dismisses.
-        let marker_moved = if message_persisted && questions_persisted {
-            self.record_pending_questions_marker(workspace_id, agent_id, &message_id)
-                .await
-        } else {
-            false
-        };
-        // A question-bearing tail arms the marker above and so RAISES the
-        // workspace's needs_attention displayStatus (§6.5 step 0):
-        // recompute-and-compare. A question-FREE tail no longer moves the
-        // derivation at all — pendingness now survives the agent's later
-        // turns — so those turn ends skip the workspace-wide probe entirely
-        // instead of relying on the dedup cache to stay silent.
-        if marker_moved {
-            self.maybe_emit_display_status_changed(workspace_id).await;
-        }
-        // Persisted secret-request cards (§5.56) put their requests in front
-        // of the user: surface them for the needs_attention derivation.
         if message_persisted {
-            self.surface_secret_requests(workspace_id, agent_id, &secret_request_ids)
-                .await;
-        }
-        // Stored-on-write pending-proposals recording (PROTOCOL §5.5): a
-        // proposal-bearing tail merges its `{ proposalId, messageId }`
-        // entries into the session's ordered pending set (dedupe by id,
-        // newest wins). A proposal-FREE turn leaves the list untouched —
-        // pendingness survives later turns until resolution.
-        if message_persisted && !proposal_ids.is_empty() {
-            self.record_pending_proposals(workspace_id, agent_id, &message_id, &proposal_ids)
+            self.surface_persisted_turn_markers(workspace_id, agent_id, &message_id, &markers)
                 .await;
         }
         // The turn's message is now durable: clear the live-turn slot so the next
@@ -6189,27 +6396,14 @@ impl Services {
                 block_count,
                 outcome,
             );
-            let mut end_data = json!({ "agentId": agent_id.0 });
-            if message_persisted {
-                end_data["messageId"] = json!(message_id);
-            }
-            if !trailing_blocks.is_empty() {
-                end_data["trailingBlocks"] = Value::Array(trailing_blocks);
-            }
-            // Turn correlation (monorepo#1022): the terminal stream:end names
-            // the logical turn it closes, same contract as `agent:failed`.
-            if let Some(tid) = turn_id {
-                end_data["turnId"] = json!(tid);
-            }
-            // Abnormal finish reason: same value tagged on the persisted
-            // assistant row above — omitted on normal endings, never `null`.
-            if let Some(reason) = &abnormal_finish_reason {
-                end_data["finishReason"] = reason.clone();
-            }
-            // Final live-preview values (same fields as the throttled
-            // activity frames) so a client tracking the preview push-style
-            // lands on the turn's true final state.
-            stamp_preview_fields(&mut end_data, &preview_text_blocks);
+            let end_data = stream_end_payload(StreamEndPayloadInput {
+                agent_id,
+                message_id: message_persisted.then_some(message_id.as_str()),
+                trailing_blocks,
+                turn_id,
+                finish_reason: abnormal_finish_reason.as_ref(),
+                preview_text_blocks: &preview_text_blocks,
+            });
             self.publish_agent_event(workspace_id, agent_id, AGENT_STREAM_END, end_data)
                 .await;
         }
@@ -6455,6 +6649,153 @@ impl Services {
                 services.resume_suspend_interrupted_agents().await;
             })
             .is_some()
+    }
+
+    pub(crate) fn schedule_node_restart_self_heal(
+        &self,
+        machine_id: String,
+        debounce: Duration,
+    ) -> bool {
+        let services = self.clone();
+        let tasks = (*self.settings_tasks).clone();
+        self.settings_tasks
+            .spawn_draining(async move {
+                tokio::select! {
+                    biased;
+                    () = tasks.closed() => return,
+                    () = tokio::time::sleep(debounce) => {}
+                }
+                services.resume_node_interrupted_agents(&machine_id).await;
+            })
+            .is_some()
+    }
+
+    /// Enroll a turn interrupted because its remote execution node shut down
+    /// or restarted. Persists the partial turn tagged
+    /// [`InterruptReason::DaemonShutdown`], writes an `interrupted_agent` row
+    /// tagged [`NODE_RESTART_INTERRUPTED_REASON`], emits the interrupted
+    /// `agent:stream:end` (never `agent:failed`), and registers the agent for
+    /// automatic resume once the node binds a new link (or schedules an
+    /// immediate debounced resume if the node has already reconnected).
+    #[expect(clippy::too_many_arguments)]
+    async fn enroll_node_restart_interrupted_turn(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        message_id: String,
+        started_at: String,
+        blocks: Vec<Value>,
+        tool_tally: ToolTallyCell,
+        turn_id: Option<&str>,
+        err: AcpError,
+    ) -> Result<StopReason> {
+        let correlation_id = message_id.clone();
+        let block_count = blocks.len();
+        let preview_text_blocks = text_block_strings(&blocks);
+        let live = LiveTurn {
+            message_id,
+            blocks,
+            final_text_block_open: false,
+            started_at,
+            last_activity_at: now_iso(),
+            last_activity_emit: None,
+            flush_pending: false,
+            flush_failed: false,
+            pending_prefix: None,
+            tool_tally,
+            held_text: None,
+        };
+        let interrupted_message_id = self
+            .flush_partial_turn_on_interruption(
+                agent_id,
+                live,
+                InterruptReason::DaemonShutdown,
+                None,
+                false,
+            )
+            .await
+            .appended_message_id()
+            .map(str::to_owned);
+        let prev_status = match self.store.get_agent_session_summary(agent_id).await {
+            Ok(session) => serde_json::to_string(&session.status)
+                .unwrap_or_else(|_| "\"active\"".to_string())
+                .trim_matches('"')
+                .to_string(),
+            Err(e) => {
+                tracing::debug!(
+                    agent = %agent_id,
+                    error = %e,
+                    "node-restart enrollment: session status lookup failed, defaulting prev_status=active"
+                );
+                "active".to_string()
+            }
+        };
+        // Park queue draining before publishing the interrupted row so an
+        // overlapping reconnect claim cannot release queued follow-up work
+        // ahead of the continuation prompt and its tail recap.
+        self.park_node_restart_drain(agent_id);
+        match self
+            .store
+            .insert_interrupted_agent_with_reason(
+                agent_id,
+                workspace_id,
+                &prev_status,
+                &now_iso(),
+                Some(NODE_RESTART_INTERRUPTED_REASON),
+            )
+            .await
+        {
+            Ok(_) => {
+                if let Some(machine_id) = self
+                    .feature_remote_launch_port()
+                    .note_node_restart_interrupted(self, agent_id)
+                    .await
+                {
+                    let debounce = wake_resume_self_heal_debounce().min(Duration::from_millis(250));
+                    self.schedule_node_restart_self_heal(machine_id, debounce);
+                }
+            }
+            Err(e) => {
+                self.unpark_node_restart_drain(agent_id);
+                tracing::warn!(
+                    agent = %agent_id,
+                    workspace_id = %workspace_id.0,
+                    error = %e,
+                    "failed to enroll node-restart-interrupted agent row"
+                );
+            }
+        }
+        let mut end_data = json!({
+            "agentId": agent_id.0,
+            "stopReason": "interrupted",
+            "interruptReason": InterruptReason::DaemonShutdown.as_str(),
+        });
+        if let Some(ref mid) = interrupted_message_id {
+            end_data["messageId"] = json!(mid);
+        }
+        if let Some(tid) = turn_id {
+            end_data["turnId"] = json!(tid);
+        }
+        stamp_preview_fields(&mut end_data, &preview_text_blocks);
+        trace_stream_lifecycle(
+            Some(correlation_id.as_str()),
+            "message",
+            "agent_stream_end",
+            None,
+            block_count,
+            "interrupted",
+        );
+        self.publish_agent_event(workspace_id, agent_id, AGENT_STREAM_END, end_data)
+            .await;
+        self.flush_deferred_attention(agent_id, workspace_id).await;
+        tracing::info!(
+            agent = %agent_id,
+            error = %err,
+            "turn interrupted by node shutdown — enrolled for reconnect resume"
+        );
+        Err(Error::Internal(format!(
+            "{PROMPT_NODE_RESTART_INTERRUPT_PREFIX} {err}"
+        )))
     }
 
     /// Enroll a sleep-induced turn failure: a transient upstream disconnect or
@@ -6782,26 +7123,28 @@ impl Services {
                 Err(_) => {}
             }
         }
+        let FinalizedTurn {
+            message_id,
+            usage_cost,
+            tool_tally,
+            blocks,
+            block_count,
+            trailing_blocks,
+            preview_text_blocks,
+            markers,
+        } = self
+            .finalize_turn_transcript(workspace_id, agent_id, transcript)
+            .await;
         // A wake turn has no `session/prompt` and therefore no end-of-turn
         // token report, but the burst may still carry an ACP `usage_update`
         // cost (§5.23) — persist it (cost-only) so it is not lost.
-        if let Some(cost) = transcript.usage_cost.clone() {
+        if let Some(cost) = usage_cost {
             self.persist_cost_only_ordered(agent_id, workspace_id, cost)
                 .await;
         }
         // A wake turn records no run, but its terminal tool calls still
         // count toward usage stats (§5.36).
-        self.flush_tool_tally_detached(agent_id, workspace_id, transcript.tool_tally.claim());
-        self.publish_held_text(workspace_id, agent_id, &mut transcript)
-            .await;
-        let blocks = transcript.into_blocks();
-        let block_count = blocks.len();
-        let preview_text_blocks = text_block_strings(&blocks);
-        let questions_persisted = crate::agent_ops::question_block_count_in(&blocks) > 0;
-        let secret_request_ids = crate::secret_requests::secret_request_ids_in(&blocks);
-        // Same pre-append proposal-id scan as the prompt-turn persist
-        // (PROTOCOL §5.5, pending proposals).
-        let proposal_ids = crate::tool_block::proposal_ids_in(&blocks);
+        self.flush_tool_tally_detached(agent_id, workspace_id, tool_tally.claim());
         // Empty-response classification (intent-hq/monorepo#3262): the wake
         // turn OPENED (a chunk/tool-call materialized content) but finalized
         // with nothing meaningful — whitespace-only text/thinking blocks, the
@@ -6868,29 +7211,8 @@ impl Services {
         } else if !updates_applied {
             tracing::debug!(agent = %agent_id, "harness-wake turn produced no content");
         }
-        // Same stored-on-write pending-questions marker as the prompt-turn
-        // persist: a question-bearing wake tail arms the marker (question-free
-        // tails leave the marker untouched).
-        let marker_moved = if message_persisted && questions_persisted {
-            self.record_pending_questions_marker(workspace_id, agent_id, &message_id)
-                .await
-        } else {
-            false
-        };
-        // Same §6.5 step-0 recompute as the prompt-turn persist: only a
-        // question-bearing tail moves the pending-questions derivation.
-        if marker_moved {
-            self.maybe_emit_display_status_changed(workspace_id).await;
-        }
-        // Same §5.56 surfacing as the prompt-turn persist.
         if message_persisted {
-            self.surface_secret_requests(workspace_id, agent_id, &secret_request_ids)
-                .await;
-        }
-        // Same stored-on-write pending-proposals recording as the prompt-turn
-        // persist (PROTOCOL §5.5).
-        if message_persisted && !proposal_ids.is_empty() {
-            self.record_pending_proposals(workspace_id, agent_id, &message_id, &proposal_ids)
+            self.surface_persisted_turn_markers(workspace_id, agent_id, &message_id, &markers)
                 .await;
         }
         // Pin-respecting, same as the prompt-turn end above (monorepo#2110).
@@ -6920,13 +7242,14 @@ impl Services {
         } else {
             None
         };
-        let mut end_data = json!({ "agentId": agent_id.0 });
-        if message_persisted {
-            end_data["messageId"] = json!(message_id);
-        }
-        // Final live-preview values, same contract as the prompt-turn
-        // terminal `agent:stream:end` above.
-        stamp_preview_fields(&mut end_data, &preview_text_blocks);
+        let end_data = stream_end_payload(StreamEndPayloadInput {
+            agent_id,
+            message_id: message_persisted.then_some(message_id.as_str()),
+            trailing_blocks,
+            turn_id: None,
+            finish_reason: None,
+            preview_text_blocks: &preview_text_blocks,
+        });
         trace_stream_lifecycle(
             Some(message_id.as_str()),
             "message",
@@ -7726,22 +8049,41 @@ impl Services {
         self.invalidate_agent_list_cache(workspace_id);
         self.publish_agent_message_events(workspace_id, agent_id, &message, turn_id)
             .await;
-        if crate::agent_ops::question_block_count_in(&blocks) > 0
-            && self
-                .record_pending_questions_marker(workspace_id, agent_id, &message_id)
+        let markers = PersistedTurnMarkers::scan(&blocks);
+        self.surface_persisted_turn_markers(workspace_id, agent_id, &message_id, &markers)
+            .await;
+        true
+    }
+
+    /// Apply post-persist marker updates (pending questions, surfaced secret
+    /// requests, pending proposals) for one persisted assistant message row.
+    async fn surface_persisted_turn_markers(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        message_id: &str,
+        markers: &PersistedTurnMarkers,
+    ) {
+        let marker_moved = if markers.questions_persisted {
+            self.record_pending_questions_marker(workspace_id, agent_id, message_id)
                 .await
-        {
+        } else {
+            false
+        };
+        if marker_moved {
             self.maybe_emit_display_status_changed(workspace_id).await;
         }
-        let secret_request_ids = crate::secret_requests::secret_request_ids_in(&blocks);
-        self.surface_secret_requests(workspace_id, agent_id, &secret_request_ids)
+        self.surface_secret_requests(workspace_id, agent_id, &markers.secret_request_ids)
             .await;
-        let proposal_ids = crate::tool_block::proposal_ids_in(&blocks);
-        if !proposal_ids.is_empty() {
-            self.record_pending_proposals(workspace_id, agent_id, &message_id, &proposal_ids)
-                .await;
+        if !markers.proposal_ids.is_empty() {
+            self.record_pending_proposals(
+                workspace_id,
+                agent_id,
+                message_id,
+                &markers.proposal_ids,
+            )
+            .await;
         }
-        true
     }
 
     /// Store a steer split's closed row on the interrupt path. A row already
@@ -7803,23 +8145,22 @@ impl Services {
         ordinals: impl IntoIterator<Item = usize>,
     ) {
         for ordinal in ordinals {
-            let Some(block) = transcript.blocks.get(ordinal) else {
+            let Some(block) = transcript.block_at(ordinal) else {
                 continue;
             };
             match self
                 .store
-                .prestage_agent_message_payload(agent_id, &transcript.message_id, ordinal, block)
+                .prestage_agent_message_payload(agent_id, transcript.message_id(), ordinal, block)
                 .await
             {
                 Ok(Some(placeholder)) => {
-                    transcript.blocks[ordinal] = placeholder;
-                    transcript.prestaged.insert(ordinal);
+                    transcript.mark_prestaged(ordinal, placeholder);
                 }
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!(
                         agent = %agent_id,
-                        message_id = %transcript.message_id,
+                        message_id = %transcript.message_id(),
                         block_ordinal = ordinal,
                         error = %e,
                         "mid-turn payload prestage failed — leaving block inline (#3884)"
@@ -7838,7 +8179,7 @@ impl Services {
         transcript: &Transcript,
         chunk: ChunkEvent<'_>,
     ) {
-        let message_id = &transcript.message_id;
+        let message_id = transcript.message_id();
         // Internal chat-channel delta (§7.1): the full content-bearing
         // payload the per-agent `chat.subscribe` forwarder accumulates
         // into block deltas (D4 block identity kept).
@@ -7854,7 +8195,7 @@ impl Services {
             // UTF-8 byte position within this block, not the turn.
             // A recovery snapshot can already contain this chunk by
             // the time a standing subscriber consumes its event.
-            delta["textOffset"] = json!(transcript.text.len() - t.len());
+            delta["textOffset"] = json!(transcript.pending_text_len() - t.len());
         }
         if let Some(media) = chunk.media {
             delta["media"] = Value::Object(media);
@@ -7894,7 +8235,7 @@ impl Services {
         let Some(released) = transcript.release_held_text() else {
             return;
         };
-        let block_index = transcript.blocks.len();
+        let block_index = transcript.block_count();
         let media = transcript.probe_new_images();
         self.publish_chunk_events(
             workspace_id,
@@ -7929,11 +8270,11 @@ impl Services {
         }
         self.observe_compaction_update(agent_id, &note.params["update"]);
         let Some(mut mapped) =
-            session::map_notification_with_callback_routes(note, &transcript.callback_routes)
+            session::map_notification_with_callback_routes(note, transcript.callback_routes())
         else {
             return false;
         };
-        if transcript.cursor_tool_names {
+        if transcript.cursor_tool_names() {
             if let MappedUpdate::ToolCall(call) = &mut mapped {
                 session::apply_cursor_tool_names(call);
             }
@@ -7945,8 +8286,7 @@ impl Services {
             mapped,
             MappedUpdate::Chunk { .. } | MappedUpdate::ToolCall(_)
         ) {
-            if !transcript.provider_output_seen {
-                transcript.provider_output_seen = true;
+            if transcript.mark_provider_output_seen() {
                 self.note_provider_working(agent_id);
             }
             // A remote agent's pending quota failover is confirmed (and
@@ -7956,7 +8296,7 @@ impl Services {
             Box::pin(self.complete_remote_failover(workspace_id, agent_id)).await;
             Box::pin(self.announce_provider_return_if_pending(workspace_id, agent_id)).await;
         }
-        let message_id = transcript.message_id.clone();
+        let message_id = transcript.message_id().to_string();
         match mapped {
             MappedUpdate::Chunk {
                 content,
@@ -8054,7 +8394,7 @@ impl Services {
                 // content and publishes no event, so this is NOT a turn
                 // update (the redrive eligibility must stay unaffected).
                 if let Some(cost) = usage.cost {
-                    transcript.usage_cost = Some(UsageCost {
+                    transcript.set_usage_cost(UsageCost {
                         amount: cost.amount,
                         currency: cost.currency,
                     });
@@ -8110,7 +8450,9 @@ impl Services {
                 // byte-identical to the persisted one (§7.1). First-sight
                 // events carry the mapped fields verbatim, as before.
                 let (tool_name, title, tool_kind, input) = if known {
-                    let block = &transcript.blocks[block_index];
+                    let block = transcript
+                        .block_at(block_index)
+                        .expect("recorded tool block exists");
                     (
                         block["name"].as_str().unwrap_or(&tc.tool_name).to_string(),
                         block["input"]
@@ -8397,7 +8739,10 @@ impl Services {
         if event_type == CHAT_STREAM_DELTA || event_type == AGENT_STREAM_ACTIVITY {
             crate::publish_event_transient(self.event_bus.as_ref(), &event);
         } else {
-            crate::publish_event(self.event_bus.as_ref(), event).await;
+            let published = crate::publish_event_returning(self.event_bus.as_ref(), event).await;
+            if crate::completion_jobs::is_completion_event_type(event_type) {
+                self.agent_completion_triggers(&published).await;
+            }
         }
     }
 

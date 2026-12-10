@@ -202,7 +202,7 @@ async fn a_new_workspace_gets_a_home_that_is_backed_up_and_mirrored() {
     .await;
     let expected = format!(
         "at:{}:50 132",
-        std::fs::canonicalize(&work).unwrap().display()
+        intent_core::canonicalize(&work).unwrap().display()
     );
     let deadline = tokio::time::Instant::now() + wait();
     loop {
@@ -507,7 +507,7 @@ async fn home_runs_and_autostart_run_in_the_home_checkout() {
         home_checkout(&node_dir, &home_id).filter(|work| work.join("README.md").is_file())
     })
     .await;
-    let work = std::fs::canonicalize(&work).unwrap();
+    let work = intent_core::canonicalize(&work).unwrap();
 
     // The autoStart service started on create, in the home checkout on the
     // machine, not in the orchestrator's mirror.

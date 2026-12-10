@@ -346,21 +346,18 @@ async fn native_monitor_check_honours_quota_pause_on_the_provider_clock() {
     );
     provider.status(MR, 200);
     provider.replies.quota_headers.lock().unwrap().remove(MR);
-    // A native Check runs on the monitor loop. Stretch its timer so only the
-    // Check, not a timed sweep, can read the provider during this test.
+    // Stretch the monitor interval so only the native Check reads the provider
+    // during this test.
     f.auth
         .registry
         .apply(&[("prMonitor.pollSeconds".into(), json!(3600))])
         .unwrap();
-    let loop_task = services.spawn_pr_monitor_loop();
     let calls = provider.count();
     let native = NativeRecipient::new(services.clone()).await;
     let checked = native
         .flush(f.git.workspace.id.clone(), id.clone(), true)
         .await
-        .expect("the native Check reaches the monitor loop");
-    loop_task.abort();
-    let _ = loop_task.await;
+        .expect("the native Check runs under the job lease");
     assert_eq!(checked, json!({"ok":true,"flushed":false}));
     assert_eq!(
         provider.count(),
@@ -375,6 +372,117 @@ async fn native_monitor_check_honours_quota_pause_on_the_provider_clock() {
             .unwrap()
             .last_snapshot,
         paused.last_snapshot
+    );
+}
+
+#[cfg(unix)]
+#[intent_test_macros::daemon_test]
+async fn native_flush_waits_for_held_job_lease_and_reports_in_progress() {
+    let provider = ReadServer::new().await;
+    let f = ActualRead::new(&provider).await;
+    routing_options(&f);
+    let registered = routing_json(&run(&f.server(), "return await ws.mr.monitor(4);").await);
+    let id = intent_core::PrMonitorId(registered["monitor"]["monitorId"].as_str().unwrap().into());
+    let services = &f.auth.service;
+    services.set_pr_monitor_flush_lease_timeout(std::time::Duration::from_millis(120));
+    let qualified = services.store.get_qualified_pr_monitor(&id).await.unwrap();
+    let job_key = intent_store::qualified_pr_monitor_job_key(&qualified).unwrap();
+
+    // 1. While the lease stays held past the timeout, native Check reports "in progress".
+    let held = services
+        .store
+        .acquire_job_lease(
+            crate::pr_monitor_job::PR_MONITOR_JOB,
+            &job_key,
+            std::time::Duration::from_secs(600),
+            u32::MAX,
+        )
+        .await
+        .unwrap()
+        .expect("hold qualified pr.monitor job lease");
+    let calls = provider.count();
+    let native = NativeRecipient::new(services.clone()).await;
+    let err = native
+        .flush(f.git.workspace.id.clone(), id.clone(), true)
+        .await
+        .expect_err("native flush must report in progress when lease stays held");
+    assert!(
+        matches!(err, intent_core::Error::StoreBusy(ref msg) if msg.contains("in progress")),
+        "expected StoreBusy(\"in progress\"), got {err:?}"
+    );
+    assert_eq!(provider.count(), calls, "no provider read while lease held");
+    services.store.release_lease(held).await.unwrap();
+
+    // 2. When a held background poll updates the row and leaves a pending
+    //    notification inside the debounce window before releasing its lease,
+    //    a waiting native Flush (`check: false`) sees the fresh row and
+    //    performs the forced delivery (`flushed: true`).
+    services.set_pr_monitor_flush_lease_timeout(std::time::Duration::from_secs(5));
+    provider.set_monitor_review("new-head", "opened", 1);
+    let held = services
+        .store
+        .acquire_job_lease(
+            crate::pr_monitor_job::PR_MONITOR_JOB,
+            &job_key,
+            std::time::Duration::from_secs(600),
+            u32::MAX,
+        )
+        .await
+        .unwrap()
+        .expect("hold qualified pr.monitor job lease");
+    let native2 = NativeRecipient::new(services.clone()).await;
+    let calls_before = provider.count();
+    let flush_fut = native2.flush(f.git.workspace.id.clone(), id.clone(), false);
+    let release_fut = async {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert_eq!(
+            provider.count(),
+            calls_before,
+            "native flush must wait while the PR key's job lease is held"
+        );
+        // Simulate a background poll updating `last_polled_at` / `updated_at`
+        // and leaving a pending change inside the debounce window before
+        // releasing the lease.
+        let before_row = services.store.get_pr_monitor(&id).await.unwrap();
+        let next_ts = "2099-01-01T00:00:00Z";
+        let pending = vec!["new commits pushed".to_string()];
+        assert!(services
+            .store
+            .update_pr_monitor_poll(
+                &id,
+                intent_store::PrMonitorPollUpdate {
+                    last_snapshot: before_row.last_snapshot.as_deref(),
+                    baseline_snapshot: before_row.baseline_snapshot.as_deref(),
+                    pending_changes: &pending,
+                    pending_since: Some(next_ts),
+                    last_change_at: Some(next_ts),
+                    last_polled_at: Some(next_ts),
+                    last_error: before_row.last_error.as_deref(),
+                    updated_at: next_ts,
+                    expected_updated_at: &before_row.updated_at,
+                },
+            )
+            .await
+            .unwrap());
+        services.store.release_lease(held).await.unwrap();
+    };
+    let (res, ()) = tokio::join!(flush_fut, release_fut);
+    let ok = res.expect("native flush succeeds after lease release");
+    assert_eq!(ok["ok"], json!(true));
+    assert!(
+        provider.count() > calls_before,
+        "native flush polled against fresh row after lease release"
+    );
+    let after_row = services.store.get_pr_monitor(&id).await.unwrap();
+    assert_ne!(
+        after_row.last_polled_at.as_deref(),
+        Some("2099-01-01T00:00:00Z"),
+        "native flush committed a fresh poll via CAS against the updated row"
+    );
+    assert!(
+        !after_row.pending_changes.is_empty(),
+        "fresh poll preserved pending changes for delivery: {:?}",
+        after_row.pending_changes
     );
 }
 

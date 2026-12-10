@@ -63,7 +63,10 @@ use intent_core::{
     now_iso, AgentId, AgentStatus, Error, Hook, HookId, HookState, Result, WorkspaceApi,
     WorkspaceId,
 };
-use intent_store::{ActiveHookMetadata, NewEvent, HOOK_JOB_KIND, HOOK_KEYED_KIND};
+use intent_store::{
+    ActiveHookMetadata, HookColumn, HookRunEnd, HookRunRecord, NewEvent, HOOK_JOB_KIND,
+    HOOK_KEYED_KIND,
+};
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -298,6 +301,15 @@ impl StateUpdate {
             StateUpdate::Keep => {}
             StateUpdate::Clear => hook.last_state = None,
             StateUpdate::Set(s) => hook.last_state = Some(s),
+        }
+    }
+
+    /// The `last_state` column write of [`intent_store::HookRunRecord`].
+    fn column(&self) -> HookColumn<'_> {
+        match self {
+            StateUpdate::Keep => HookColumn::Keep,
+            StateUpdate::Clear => HookColumn::Clear,
+            StateUpdate::Set(s) => HookColumn::Set(s),
         }
     }
 }
@@ -994,12 +1006,6 @@ pub(crate) trait HookServicesExt {
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T>>;
-    async fn persist_hook_exec_error(
-        &self,
-        hook: &mut Hook,
-        exec_error: Option<String>,
-    ) -> Result<()>;
-    async fn persist_hook_state(&self, hook: &mut Hook, state: StateUpdate) -> Result<()>;
     async fn evict_hook_after_store_error(&self, hook: &mut Hook, cause: &Error) -> Result<()>;
     async fn expire_hook(&self, hook: &mut Hook) -> Result<()>;
     fn expiry_wake(&self, hook: &Hook) -> HookWake;
@@ -2062,6 +2068,11 @@ impl HookServicesExt for Services {
             return Err(Error::ShuttingDown);
         }
         let last_run_at = now_iso();
+        // A finished run records its whole outcome (count, logs, state,
+        // error, dispatch count, end and wakes) in one guarded write
+        // ([`Store::record_hook_run`]): a stop that drops the run keeps all
+        // of it or none, so the next run never starts from a state the count
+        // has moved past.
         match outcome {
             RunOutcome::Continue {
                 logs,
@@ -2094,64 +2105,70 @@ impl HookServicesExt for Services {
                         }
                     }
                 };
+                let error_change = if hook.last_error == exec_error {
+                    HookColumn::Keep
+                } else {
+                    HookColumn::from_value(exec_error.as_deref())
+                };
                 let Some((next_run_at, next_delay)) = next else {
-                    let run_at = last_run_at.as_str();
-                    self.hook_store_retry(id, "update_hook_run", move || {
-                        store.update_hook_run(id, run_at, None)
-                    })
-                    .await?;
-                    let logs_ref = logs.as_deref();
-                    self.hook_store_retry(id, "update_hook_last_logs", move || {
-                        store.update_hook_last_logs(id, logs_ref)
-                    })
-                    .await?;
-                    self.persist_hook_state(hook, state).await?;
-                    self.persist_hook_exec_error(hook, exec_error).await?;
-                    hook.state = HookState::Expired;
-                    hook.last_run_at = Some(last_run_at.clone());
-                    hook.next_run_at = None;
-                    hook.run_count += 1;
-                    hook.last_logs = logs;
-                    let wake = if hook.run_at.is_some() && !expired {
-                        self.run_at_fired_wake(hook)
+                    // The hook as it stands after this run, for the wake.
+                    let mut after = hook.clone();
+                    after.state = HookState::Expired;
+                    after.last_run_at = Some(last_run_at.clone());
+                    after.next_run_at = None;
+                    after.run_count += 1;
+                    after.last_logs.clone_from(&logs);
+                    let wake = if after.run_at.is_some() && !expired {
+                        self.run_at_fired_wake(&after)
                     } else {
-                        self.expiry_wake(hook)
+                        self.expiry_wake(&after)
                     };
                     let wakes = wakes_json(std::slice::from_ref(&wake));
-                    let wakes_ref = wakes.as_deref();
+                    let run = HookRunRecord {
+                        last_run_at: &last_run_at,
+                        last_logs: HookColumn::from_value(logs.as_deref()),
+                        last_state: state.column(),
+                        last_error: error_change,
+                        dispatch_count: None,
+                        end: HookRunEnd::Finish(HookState::Expired),
+                        wakes: wakes.as_deref(),
+                    };
                     let finished = self
-                        .hook_store_retry(id, "expire_hook", move || {
-                            store.finish_hook(id, HookState::Expired, wakes_ref)
+                        .hook_store_retry(id, "record_hook_run", move || async move {
+                            store.record_hook_run(id, &run).await
                         })
                         .await?;
                     if !finished {
                         return Ok(None);
                     }
+                    state.apply(&mut after);
+                    after.last_error = exec_error;
+                    *hook = after;
                     self.emit_hook_event(HOOK_RUN_COMPLETED, hook, None).await;
                     self.finish_expiry(hook, &wake).await;
                     return Ok(None);
                 };
-                let run_at = last_run_at.as_str();
-                let next_ref = next_run_at.as_str();
-                self.hook_store_retry(id, "update_hook_run", move || {
-                    store.update_hook_run(id, run_at, Some(next_ref))
-                })
-                .await?;
-                let logs_ref = logs.as_deref();
-                self.hook_store_retry(id, "update_hook_last_logs", move || {
-                    store.update_hook_last_logs(id, logs_ref)
-                })
-                .await?;
-                self.persist_hook_state(hook, state).await?;
-                self.persist_hook_exec_error(hook, exec_error).await?;
+                let run = HookRunRecord {
+                    last_run_at: &last_run_at,
+                    last_logs: HookColumn::from_value(logs.as_deref()),
+                    last_state: state.column(),
+                    last_error: error_change,
+                    dispatch_count: None,
+                    end: HookRunEnd::Reschedule {
+                        next_run_at: &next_run_at,
+                    },
+                    wakes: None,
+                };
                 let rescheduled = self
-                    .hook_store_retry(id, "update_hook_state(scheduled)", move || {
-                        store.reschedule_hook(id, next_ref, None)
+                    .hook_store_retry(id, "record_hook_run", move || async move {
+                        store.record_hook_run(id, &run).await
                     })
                     .await?;
                 if !rescheduled {
                     return Ok(None);
                 }
+                state.apply(hook);
+                hook.last_error = exec_error;
                 hook.state = HookState::Scheduled;
                 hook.last_run_at = Some(last_run_at.clone());
                 hook.next_run_at = Some(next_run_at.clone());
@@ -2167,122 +2184,99 @@ impl HookServicesExt for Services {
                 state,
                 exec_error,
             } => {
-                let run_at = last_run_at.as_str();
-                self.hook_store_retry(id, "update_hook_run", move || {
-                    store.update_hook_run(id, run_at, None)
-                })
-                .await?;
-                let logs_ref = logs.as_deref();
-                self.hook_store_retry(id, "update_hook_last_logs", move || {
-                    store.update_hook_last_logs(id, logs_ref)
-                })
-                .await?;
-                self.persist_hook_state(hook, state).await?;
-                self.persist_hook_exec_error(hook, exec_error).await?;
+                let error_change = if hook.last_error == exec_error {
+                    HookColumn::Keep
+                } else {
+                    HookColumn::from_value(exec_error.as_deref())
+                };
+                // The wake's message and the in-memory hook reflect this run
+                // before the write; the write records them together.
+                let message = with_wake_logs(&message, logs.as_deref());
                 let dispatched = hook.dispatch_count + 1;
-                self.hook_store_retry(id, "record_hook_dispatch", move || {
-                    store.record_hook_dispatch(id, dispatched)
-                })
-                .await?;
-                hook.last_run_at = Some(last_run_at.clone());
-                hook.run_count += 1;
-                hook.dispatch_count += 1;
-                hook.last_logs = logs;
                 // A perpetual hook survives its own dispatch: count the fire,
                 // wake the owner, then return to `scheduled`.
                 // `hook:dispatched` is non-terminal here and may fire once
-                // per cadence tick.
-                if hook.perpetual {
-                    // In-flight-run-at-expiry: the dispatch still wins (the
-                    // owner is woken below regardless), but a fire at/after
-                    // `expiresAt` expires the hook instead of rescheduling
-                    // it. Resolve and persist that outcome BEFORE emitting
-                    // `hook:run-completed`/`hook:dispatched` so their `state`
-                    // field reflects the real post-dispatch state rather than
-                    // the transient `running` set at run start — matching the
-                    // schedule-time validation path, which sets `state`
-                    // before emitting. An exhausted cron expression (no
-                    // computable next occurrence) expires the same way —
-                    // `perpetual` is rejected for `runAt`, so re-arming only
-                    // ever recomputes a delay or cron cadence.
-                    let expired = is_expired(hook.expires_at.as_deref(), self.hook_clock_skew_ms());
-                    let next = if expired {
-                        None
-                    } else {
-                        match hook_next_fire(hook) {
-                            Ok(next) => Some(next),
-                            Err(e) => {
-                                tracing::warn!(
-                                    hook = %hook.hook_id.0,
-                                    error = %e,
-                                    "cron schedule exhausted; expiring hook"
-                                );
-                                None
-                            }
+                // per cadence tick. In-flight-run-at-expiry: the dispatch
+                // still wins (the owner is woken below regardless), but a
+                // fire at/after `expiresAt` expires the hook instead of
+                // rescheduling it. An exhausted cron expression (no
+                // computable next occurrence) expires the same way —
+                // `perpetual` is rejected for `runAt`, so re-arming only
+                // ever recomputes a delay or cron cadence.
+                let next = if !hook.perpetual
+                    || is_expired(hook.expires_at.as_deref(), self.hook_clock_skew_ms())
+                {
+                    None
+                } else {
+                    match hook_next_fire(hook) {
+                        Ok(next) => Some(next),
+                        Err(e) => {
+                            tracing::warn!(
+                                hook = %hook.hook_id.0,
+                                error = %e,
+                                "cron schedule exhausted; expiring hook"
+                            );
+                            None
                         }
-                    };
-                    let message = with_wake_logs(&message, hook.last_logs.as_deref());
-                    let mut next_delay = None;
-                    let (dispatch_wake, expiry_wake, written) =
-                        if let Some((next_run_at, sleep)) = next {
-                            hook.state = HookState::Scheduled;
-                            hook.next_run_at = Some(next_run_at);
-                            next_delay = Some(sleep);
-                            let dispatch_wake = self.hook_wake(hook, &message, "dispatched");
-                            let wakes = wakes_json(std::slice::from_ref(&dispatch_wake));
-                            let wakes_ref = wakes.as_deref();
-                            let next_ref = hook.next_run_at.as_deref().unwrap_or_default();
-                            let written = self
-                                .hook_store_retry(id, "update_hook_state(scheduled)", move || {
-                                    store.reschedule_hook(id, next_ref, wakes_ref)
-                                })
-                                .await?;
-                            (dispatch_wake, None, written)
-                        } else {
-                            hook.state = HookState::Expired;
-                            hook.next_run_at = None;
-                            let dispatch_wake = self.hook_wake(hook, &message, "dispatched");
-                            let expiry_wake = self.expiry_wake(hook);
-                            let wakes = wakes_json(&[dispatch_wake.clone(), expiry_wake.clone()]);
-                            let wakes_ref = wakes.as_deref();
-                            let written = self
-                                .hook_store_retry(id, "expire_hook", move || {
-                                    store.finish_hook(id, HookState::Expired, wakes_ref)
-                                })
-                                .await?;
-                            (dispatch_wake, Some(expiry_wake), written)
-                        };
-                    if !written {
-                        return Ok(None);
                     }
-                    self.emit_hook_event(HOOK_RUN_COMPLETED, hook, None).await;
-                    self.deliver_hook_wakes(hook, &[dispatch_wake]).await;
-                    self.emit_hook_event(HOOK_DISPATCHED, hook, None).await;
-                    if let Some(wake) = expiry_wake {
-                        self.finish_expiry(hook, &wake).await;
-                        return Ok(None);
+                };
+                // The hook as it stands after this run, for the wakes.
+                let mut after = hook.clone();
+                after.last_run_at = Some(last_run_at.clone());
+                after.run_count += 1;
+                after.dispatch_count = dispatched;
+                after.last_logs.clone_from(&logs);
+                let (end_state, next_run_at, next_delay) = match (&next, hook.perpetual) {
+                    (Some((at, sleep)), _) => {
+                        (HookState::Scheduled, Some(at.clone()), Some(*sleep))
                     }
+                    (None, true) => (HookState::Expired, None, None),
+                    (None, false) => (HookState::Dispatched, None, None),
+                };
+                after.state = end_state;
+                after.next_run_at.clone_from(&next_run_at);
+                let dispatch_wake = self.hook_wake(&after, &message, "dispatched");
+                let expiry_wake =
+                    (end_state == HookState::Expired).then(|| self.expiry_wake(&after));
+                let mut wakes = vec![dispatch_wake.clone()];
+                wakes.extend(expiry_wake.clone());
+                let wakes = wakes_json(&wakes);
+                let end = match next_run_at.as_deref() {
+                    Some(next_run_at) => HookRunEnd::Reschedule { next_run_at },
+                    None => HookRunEnd::Finish(end_state),
+                };
+                let run = HookRunRecord {
+                    last_run_at: &last_run_at,
+                    last_logs: HookColumn::from_value(logs.as_deref()),
+                    last_state: state.column(),
+                    last_error: error_change,
+                    dispatch_count: Some(dispatched),
+                    end,
+                    wakes: wakes.as_deref(),
+                };
+                let written = self
+                    .hook_store_retry(id, "record_hook_run", move || async move {
+                        store.record_hook_run(id, &run).await
+                    })
+                    .await?;
+                if !written {
+                    return Ok(None);
+                }
+                state.apply(&mut after);
+                after.last_error = exec_error;
+                *hook = after;
+                self.emit_hook_event(HOOK_RUN_COMPLETED, hook, None).await;
+                self.deliver_hook_wakes(hook, &[dispatch_wake]).await;
+                self.emit_hook_event(HOOK_DISPATCHED, hook, None).await;
+                if let Some(wake) = expiry_wake {
+                    self.finish_expiry(hook, &wake).await;
+                    return Ok(None);
+                }
+                if hook.state == HookState::Scheduled {
                     self.emit_hook_event(HOOK_SCHEDULED, hook, hook.next_run_at.clone())
                         .await;
                     return Ok(next_delay);
                 }
-                hook.state = HookState::Dispatched;
-                hook.next_run_at = None;
-                let message = with_wake_logs(&message, hook.last_logs.as_deref());
-                let wake = self.hook_wake(hook, &message, "dispatched");
-                let wakes = wakes_json(std::slice::from_ref(&wake));
-                let wakes_ref = wakes.as_deref();
-                let finished = self
-                    .hook_store_retry(id, "update_hook_state(dispatched)", move || {
-                        store.finish_hook(id, HookState::Dispatched, wakes_ref)
-                    })
-                    .await?;
-                if !finished {
-                    return Ok(None);
-                }
-                self.emit_hook_event(HOOK_RUN_COMPLETED, hook, None).await;
-                self.deliver_hook_wakes(hook, &[wake]).await;
-                self.emit_hook_event(HOOK_DISPATCHED, hook, None).await;
                 // The last active hook settling can demote the derived
                 // displayStatus (§6.5) and drop the `waiting` flag (§5.1).
                 self.maybe_emit_display_status_changed(&hook.workspace_id)
@@ -2321,51 +2315,49 @@ impl HookServicesExt for Services {
                 Ok(Some(next_delay))
             }
             RunOutcome::Failed { error, logs, .. } => {
-                let run_at = last_run_at.as_str();
-                self.hook_store_retry(id, "update_hook_run", move || {
-                    store.update_hook_run(id, run_at, None)
-                })
-                .await?;
                 // A timed-out/engine-failed eval dies before the capture can
                 // be returned (RunLogs::Lost): leave the previous run's
                 // persisted last_logs untouched rather than clobbering it.
+                let mut after = hook.clone();
                 if let RunLogs::Captured(ref logs) = logs {
-                    let logs_ref = logs.as_deref();
-                    self.hook_store_retry(id, "update_hook_last_logs", move || {
-                        store.update_hook_last_logs(id, logs_ref)
-                    })
-                    .await?;
-                    hook.last_logs.clone_from(logs);
+                    after.last_logs.clone_from(logs);
                 }
-                // Persist the error before the terminal state so a reader
-                // that observes `evicted` always sees `lastError`.
-                let error_ref = error.as_str();
-                self.hook_store_retry(id, "update_hook_last_error", move || {
-                    store.update_hook_last_error(id, Some(error_ref))
-                })
-                .await?;
-                hook.state = HookState::Evicted;
-                hook.last_run_at = Some(last_run_at.clone());
-                hook.next_run_at = None;
-                hook.run_count += 1;
-                hook.last_error = Some(error.clone());
+                after.state = HookState::Evicted;
+                after.last_run_at = Some(last_run_at.clone());
+                after.next_run_at = None;
+                after.run_count += 1;
+                after.last_error = Some(error.clone());
                 let notice = intent_services::feature_api::harness::latest_hook_framing()
-                    .hook_evicted_failed_run_notice(&hook.name, &bound_wake_text(&error));
+                    .hook_evicted_failed_run_notice(&after.name, &bound_wake_text(&error));
                 let notice = match logs {
                     RunLogs::Captured(ref l) => with_wake_logs(&notice, l.as_deref()),
                     RunLogs::Lost => notice,
                 };
-                let wake = self.hook_wake(hook, &notice, "evicted");
+                let wake = self.hook_wake(&after, &notice, "evicted");
                 let wakes = wakes_json(std::slice::from_ref(&wake));
-                let wakes_ref = wakes.as_deref();
+                // The error lands with the terminal state: a reader that
+                // observes `evicted` always sees `lastError`.
+                let run = HookRunRecord {
+                    last_run_at: &last_run_at,
+                    last_logs: match logs {
+                        RunLogs::Captured(ref l) => HookColumn::from_value(l.as_deref()),
+                        RunLogs::Lost => HookColumn::Keep,
+                    },
+                    last_state: HookColumn::Keep,
+                    last_error: HookColumn::Set(&error),
+                    dispatch_count: None,
+                    end: HookRunEnd::Finish(HookState::Evicted),
+                    wakes: wakes.as_deref(),
+                };
                 let finished = self
-                    .hook_store_retry(id, "update_hook_state(evicted)", move || {
-                        store.finish_hook(id, HookState::Evicted, wakes_ref)
+                    .hook_store_retry(id, "record_hook_run", move || async move {
+                        store.record_hook_run(id, &run).await
                     })
                     .await?;
                 if !finished {
                     return Ok(None);
                 }
+                *hook = after;
                 self.emit_hook_event(HOOK_EVICTED, hook, None).await;
                 self.deliver_hook_wakes(hook, &[wake]).await;
                 // The last active hook settling can demote the derived
@@ -2384,10 +2376,10 @@ impl HookServicesExt for Services {
     /// sleeping `hook_store_retry_base` doubled per attempt and capped at
     /// [`HOOK_STORE_RETRY_MAX_BACKOFF`]. Only the store call is repeated —
     /// `op` must be idempotent and must not re-run the script or re-deliver
-    /// a wake. The counter writes satisfy this per run: `update_hook_run`
-    /// keys its `run_count` bump on `last_run_at`, and `record_hook_dispatch`
-    /// raises `dispatch_count` to a floor rather than incrementing it, so a
-    /// retry after an error reported on an already-committed write never
+    /// a wake. A run's outcome write (`record_hook_run`) satisfies this: it
+    /// keys its `run_count` bump on `last_run_at` and raises
+    /// `dispatch_count` to a floor rather than incrementing it, so a retry
+    /// after an error reported on an already-committed write never
     /// double-counts. Any other error (`NotFound`, …) is returned at once; when
     /// the budget is exhausted the last `Internal` error is returned annotated
     /// with the step and attempt count (so the eviction's `lastError` and
@@ -2438,56 +2430,6 @@ impl HookServicesExt for Services {
             }
         }
         unreachable!("hook_store_retry loop returns on the final attempt")
-    }
-
-    /// Persist a non-evicting run's `ws.host.exec` failure summary to
-    /// `last_error` (monorepo#3231) — or clear a previously recorded one when
-    /// this run's execs all succeeded, so a recovered check stops reading as
-    /// broken. Skips the write when nothing changes (the common all-healthy
-    /// cadence).
-    async fn persist_hook_exec_error(
-        &self,
-        hook: &mut Hook,
-        exec_error: Option<String>,
-    ) -> Result<()> {
-        if hook.last_error == exec_error {
-            return Ok(());
-        }
-        let store = &self.store();
-        let id = &hook.hook_id;
-        let error = exec_error.as_deref();
-        self.hook_store_retry(id, "update_hook_last_error", move || {
-            store.update_hook_last_error(id, error)
-        })
-        .await?;
-        hook.last_error = exec_error;
-        Ok(())
-    }
-
-    /// Apply a run's [`StateUpdate`] to the persisted row and the in-memory
-    /// hook (`Keep` writes nothing).
-    async fn persist_hook_state(&self, hook: &mut Hook, state: StateUpdate) -> Result<()> {
-        let store = &self.store();
-        let id = &hook.hook_id;
-        match state {
-            StateUpdate::Keep => {}
-            StateUpdate::Clear => {
-                self.hook_store_retry(id, "update_hook_last_state", move || {
-                    store.update_hook_last_state(id, None)
-                })
-                .await?;
-                hook.last_state = None;
-            }
-            StateUpdate::Set(s) => {
-                let state = Some(s.as_str());
-                self.hook_store_retry(id, "update_hook_last_state", move || {
-                    store.update_hook_last_state(id, state)
-                })
-                .await?;
-                hook.last_state = Some(s);
-            }
-        }
-        Ok(())
     }
 
     /// Eviction after a store error ended a run: without this the row can
@@ -5639,14 +5581,7 @@ mod tests {
     /// executes exactly once more.
     #[tokio::test]
     async fn transient_store_error_on_persistence_retries_instead_of_evicting() {
-        for step in [
-            "get_hook",
-            "update_hook_state(running)",
-            "update_hook_run",
-            "update_hook_last_logs",
-            "update_hook_last_state",
-            "update_hook_state(scheduled)",
-        ] {
+        for step in ["get_hook", "update_hook_state(running)", "record_hook_run"] {
             let h = flaky_hook(step, TICK_SCRIPT, false).await;
             h.svc.hook_run_now_op(&h.ws, &h.id).await.expect("runNow");
             let hook = wait_for_hook(&h.svc, &h.id, |x| {
@@ -5702,7 +5637,7 @@ mod tests {
     /// following run persists its own summary.
     #[tokio::test]
     async fn transient_store_error_on_last_error_persistence_recovers() {
-        let h = flaky_hook("update_hook_last_error", TICK_EXEC_SCRIPT, false).await;
+        let h = flaky_hook("record_hook_run", TICK_EXEC_SCRIPT, false).await;
         h.svc.hook_run_now_op(&h.ws, &h.id).await.expect("runNow");
         let hook = wait_for_hook(&h.svc, &h.id, |x| {
             x.run_count == 2 && x.state == HookState::Scheduled
@@ -5734,11 +5669,7 @@ mod tests {
     /// once, the fire is counted once, and the hook lands `dispatched`.
     #[tokio::test]
     async fn transient_store_error_on_dispatch_wakes_owner_once() {
-        for step in [
-            "update_hook_run",
-            "record_hook_dispatch",
-            "update_hook_state(dispatched)",
-        ] {
+        for step in ["record_hook_run"] {
             let h = flaky_hook(step, TICK_DISPATCH_SCRIPT, false).await;
             open_gate(&h.svc, &h.ws).await;
             h.svc.hook_run_now_op(&h.ws, &h.id).await.expect("runNow");
@@ -5771,7 +5702,7 @@ mod tests {
     /// the job alive, and the next fire occurs exactly once.
     #[tokio::test]
     async fn transient_store_error_on_perpetual_dispatch_reschedules_and_wakes_once() {
-        for step in ["record_hook_dispatch", "update_hook_state(scheduled)"] {
+        for step in ["record_hook_run"] {
             let h = flaky_hook(step, TICK_DISPATCH_SCRIPT, true).await;
             open_gate(&h.svc, &h.ws).await;
             h.svc.hook_run_now_op(&h.ws, &h.id).await.expect("runNow");
@@ -5887,6 +5818,85 @@ mod tests {
         assert!(!types.contains(&HOOK_EVICTED.to_string()), "{types:?}");
     }
 
+    /// A stop that lands while a run records its outcome keeps the whole
+    /// outcome or none of it: whichever post-run write the stop cuts, the
+    /// run count and the carried state still agree once the hook runs
+    /// again. (A stop drops the run mid-flight; split writes kept the count
+    /// of a run whose state was lost, and the rerun started from the old
+    /// state.)
+    #[tokio::test]
+    async fn a_stop_while_recording_a_run_keeps_count_and_state_together() {
+        for cut in 1..=4usize {
+            let (_tmp, _root, svc, ws, owner) = setup().await;
+            let post_run = Arc::new(Mutex::new(0usize));
+            let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let fault: HookStoreFault = {
+                let post_run = Arc::clone(&post_run);
+                let armed = Arc::clone(&armed);
+                Arc::new(Mutex::new(Box::new(move |name: &str| {
+                    if !armed.load(std::sync::atomic::Ordering::SeqCst)
+                        || matches!(name, "get_hook" | "update_hook_state(running)")
+                    {
+                        return None;
+                    }
+                    let mut n = post_run.lock().unwrap();
+                    *n += 1;
+                    (*n == cut).then_some(Error::ShuttingDown)
+                })))
+            };
+            let svc = svc
+                .with_hook_store_retry_base(Duration::from_millis(5))
+                .with_hook_store_fault(fault);
+            start_hook_jobs(&svc);
+            svc.store()
+                .insert_note(&note(&ws, "runs", ""))
+                .await
+                .unwrap();
+            let out = svc
+                .hook_schedule_op(
+                    &ws,
+                    &owner,
+                    &json!({ "name": format!("cut-{cut}"), "code": TICK_SCRIPT, "delayMs": 10_000 }),
+                )
+                .await
+                .expect("schedule");
+            let id = HookId(out["hook"]["hookId"].as_str().unwrap().to_string());
+            // The cut run, then a clean one; each ends once its script has
+            // ticked and its task has exited.
+            for (run, ticks_after) in [("cut", 2), ("clean", 3)] {
+                svc.hook_run_now_op(&ws, &id).await.expect("runNow");
+                let deadline = std::time::Instant::now() + poll_deadline();
+                while ticks(&svc, &ws).await < ticks_after && std::time::Instant::now() < deadline {
+                    // timing-guard: poll interval while the run's script executes
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert_eq!(
+                    ticks(&svc, &ws).await,
+                    ticks_after,
+                    "cut {cut}: the {run} run executed"
+                );
+                while svc.hook_run_in_flight(&id) {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "cut {cut}: the {run} run ends"
+                    );
+                    // timing-guard: poll interval while the run records its outcome
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                // Only the first run is cut.
+                armed.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            let hook = svc.store().get_hook(&id).await.unwrap();
+            assert_eq!(hook.state, HookState::Scheduled, "cut {cut}");
+            let state: Value = serde_json::from_str(hook.last_state.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                state["n"].as_i64(),
+                Some(hook.run_count),
+                "cut {cut}: the carried count is the run count (after the post-run write the stop cut)"
+            );
+        }
+    }
+
     /// The retry budget is bounded: a store that keeps failing past
     /// `HOOK_STORE_RETRY_ATTEMPTS` still evicts the hook, with `lastError`
     /// and the single eviction wake naming the step, the attempt count, and
@@ -5894,7 +5904,7 @@ mod tests {
     #[tokio::test]
     async fn persistent_store_error_still_evicts_after_retry_budget() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
-        let (fault, seen) = store_fault("update_hook_last_state", usize::MAX);
+        let (fault, seen) = store_fault("record_hook_run", usize::MAX);
         let svc = svc
             .with_hook_store_retry_base(Duration::from_millis(5))
             .with_hook_store_fault(fault);
@@ -5926,7 +5936,7 @@ mod tests {
         );
         assert!(
             err.contains(&format!(
-                "update_hook_last_state failed after {HOOK_STORE_RETRY_ATTEMPTS} attempts"
+                "record_hook_run failed after {HOOK_STORE_RETRY_ATTEMPTS} attempts"
             )),
             "{err}"
         );
@@ -5949,7 +5959,7 @@ mod tests {
             text.contains(&format!("after {HOOK_STORE_RETRY_ATTEMPTS} attempts")),
             "{text}"
         );
-        assert!(text.contains("update_hook_last_state"), "{text}");
+        assert!(text.contains("record_hook_run"), "{text}");
     }
 
     #[tokio::test]
@@ -7853,12 +7863,13 @@ mod tests {
             AgentManager, BusEventSink, TurnOptions,
         };
 
-        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../intentd/tests/fixtures/mock-acp-agent.mjs")
-            .canonicalize()
-            .expect("mock-acp-agent.mjs fixture exists")
-            .display()
-            .to_string();
+        let script = intent_core::canonicalize(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../intentd/tests/fixtures/mock-acp-agent.mjs"),
+        )
+        .expect("mock-acp-agent.mjs fixture exists")
+        .display()
+        .to_string();
         let prompt_log =
             std::env::temp_dir().join(format!("itd-hook-bound-{}.jsonl", uuid::Uuid::new_v4()));
         let prompt_log_s = prompt_log.to_string_lossy().into_owned();
@@ -8054,7 +8065,7 @@ mod tests {
         assert_eq!(out["dispatched"], json!(true));
         let expected = root.path().to_string_lossy().into_owned();
         // macOS `/tmp` resolves through a `/private` symlink; accept either.
-        let canonical = std::fs::canonicalize(root.path())
+        let canonical = intent_core::canonicalize(root.path())
             .map_or_else(|_| expected.clone(), |p| p.to_string_lossy().into_owned());
         let session = svc
             .store()

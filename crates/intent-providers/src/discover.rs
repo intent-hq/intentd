@@ -1043,7 +1043,7 @@ fn find_npx_in_dirs_for(
 /// in the nvm bin dir, whose npx matches that node), then in node's own
 /// directory when the link target dir carries no npx.
 fn npx_beside_node(node: &std::path::Path, is_windows: bool) -> Option<PathBuf> {
-    let real_dir = std::fs::canonicalize(node)
+    let real_dir = intent_core::canonicalize(node)
         .ok()
         .and_then(|real| real.parent().map(std::path::Path::to_path_buf));
     let own_dir = node.parent().map(std::path::Path::to_path_buf);
@@ -1157,7 +1157,8 @@ mod find_provider_binary_tests {
     fn unique_temp_dir(tag: &str) -> tempfile::TempDir {
         let mut dir = tempfile::Builder::new()
             .prefix(&format!("intent-providers-{tag}-"))
-            .tempdir()
+            // Canonical root: discovery resolves macOS's /var symlink.
+            .tempdir_in(intent_core::canonicalize(std::env::temp_dir()).unwrap())
             .expect("create test temp dir");
         if std::env::var_os("INTENTD_TEST_KEEP_TMP").is_some_and(|v| !v.is_empty()) {
             dir.disable_cleanup(true);
@@ -1990,7 +1991,8 @@ mod override_aware_discovery_tests {
     fn unique_temp_dir(tag: &str) -> tempfile::TempDir {
         let mut dir = tempfile::Builder::new()
             .prefix(&format!("intent-providers-{tag}-"))
-            .tempdir()
+            // Canonical root: discovery resolves macOS's /var symlink.
+            .tempdir_in(intent_core::canonicalize(std::env::temp_dir()).unwrap())
             .expect("create test temp dir");
         if std::env::var_os("INTENTD_TEST_KEEP_TMP").is_some_and(|v| !v.is_empty()) {
             dir.disable_cleanup(true);
@@ -2354,7 +2356,8 @@ mod windows_resolution_tests {
     fn unique_temp_dir(tag: &str) -> tempfile::TempDir {
         let mut dir = tempfile::Builder::new()
             .prefix(&format!("intent-providers-{tag}-"))
-            .tempdir()
+            // Canonical root: discovery resolves macOS's /var symlink.
+            .tempdir_in(intent_core::canonicalize(std::env::temp_dir()).unwrap())
             .expect("create test temp dir");
         if std::env::var_os("INTENTD_TEST_KEEP_TMP").is_some_and(|v| !v.is_empty()) {
             dir.disable_cleanup(true);

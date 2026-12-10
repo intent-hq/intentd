@@ -23,6 +23,9 @@ pub(crate) enum QuotaScope {
     PrMonitor,
     /// The tenant's outstanding invite nonces; the key is `''`.
     InviteNonce,
+    /// The tenant's guest connection seats (`guest_connections.rs`); the
+    /// key is `''`.
+    GuestConnection,
 }
 
 impl QuotaScope {
@@ -30,6 +33,7 @@ impl QuotaScope {
         match self {
             Self::PrMonitor => "pr-monitor",
             Self::InviteNonce => "invite-nonce",
+            Self::GuestConnection => "guest-connection",
         }
     }
 }

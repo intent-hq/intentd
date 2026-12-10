@@ -63,8 +63,8 @@ pub const JOB_ERROR_MAX_BYTES: usize = 2048;
 /// delay), so a due time never leaves either backend's range.
 pub const JOB_DELAY_MAX: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 
-/// The first retry delay of [`job_retry_delay`].
-const RETRY_BASE: Duration = Duration::from_secs(30);
+/// The default first retry delay of [`job_retry_delay`].
+pub const DEFAULT_RETRY_BASE: Duration = Duration::from_secs(30);
 
 /// A job to keep scheduled ([`Store::ensure_job`]).
 ///
@@ -168,6 +168,9 @@ pub struct JobStatus {
     pub started: bool,
     /// Whether the last started run recorded a result.
     pub finished: bool,
+    /// Time since the last started run recorded its result; `None` while a
+    /// run is in flight or before the first run finished.
+    pub since_finished: Option<Duration>,
 }
 
 /// The default retry delay before attempt `attempt + 1`: 30 s, doubling
@@ -175,8 +178,15 @@ pub struct JobStatus {
 /// an hour for a one-shot job). Runners add jitter.
 #[must_use]
 pub fn job_retry_delay(attempt: u32, cap: Duration) -> Duration {
+    job_retry_delay_from(DEFAULT_RETRY_BASE, attempt, cap)
+}
+
+/// The retry delay before attempt `attempt + 1`, starting from `base` and
+/// doubling with each attempt, at most `cap`. Runners add jitter.
+#[must_use]
+pub fn job_retry_delay_from(base: Duration, attempt: u32, cap: Duration) -> Duration {
     let doublings = attempt.saturating_sub(1).min(20);
-    RETRY_BASE.saturating_mul(1 << doublings).min(cap)
+    base.saturating_mul(1 << doublings).min(cap)
 }
 
 /// The job (`kind`, `key`) a job lease names.
@@ -461,6 +471,16 @@ impl Store {
     pub async fn job_status(&self, kind: &str, key: &str) -> Result<Option<JobStatus>> {
         dispatch!(self, backend => backend.job_status(kind, key).await)
     }
+
+    /// The stored payload of job (`kind`, `key`), or `None` when the row does
+    /// not exist or carries no payload.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Internal` if the read fails.
+    pub async fn job_payload(&self, kind: &str, key: &str) -> Result<Option<String>> {
+        dispatch!(self, backend => backend.job_payload(kind, key).await)
+    }
 }
 
 /// This process's wall clock in Unix milliseconds (`SQLite` due times).
@@ -623,24 +643,27 @@ impl crate::SqliteStore {
             let now = now_ms();
             let matched = match result {
                 JobResult::Done { next } => {
+                    let next_ms = next.map(millis);
                     let periodic = sqlx::query(
-                        "UPDATE job SET due_at = CASE WHEN period_ms IS NULL THEN wake_due_at \
+                        "UPDATE job SET due_at = CASE WHEN COALESCE(?, period_ms) IS NULL THEN wake_due_at \
                          ELSE MIN(? + COALESCE(?, period_ms), \
                          COALESCE(wake_due_at, ? + COALESCE(?, period_ms))) END, attempt = 0, \
                          last_error = NULL, last_finished_at = ? \
                          WHERE kind = ? AND job_key = ? AND last_token = ? AND last_lease_id = ? \
                          AND last_finished_at IS NULL AND state = 'scheduled' \
-                         AND (period_ms IS NOT NULL OR wake_due_at IS NOT NULL)",
+                         AND (period_ms IS NOT NULL OR ? IS NOT NULL OR wake_due_at IS NOT NULL)",
                     )
+                    .bind(next_ms)
                     .bind(now)
-                    .bind(next.map(millis))
+                    .bind(next_ms)
                     .bind(now)
-                    .bind(next.map(millis))
+                    .bind(next_ms)
                     .bind(now)
                     .bind(kind)
                     .bind(key)
                     .bind(token)
                     .bind(lease.lease_id())
+                    .bind(next_ms)
                     .execute(&mut *tx)
                     .await
                     .map_err(internal("finish job"))?
@@ -751,11 +774,23 @@ impl crate::SqliteStore {
         .await
     }
 
+    pub async fn job_payload(&self, kind: &str, key: &str) -> Result<Option<String>> {
+        let payload: Option<Option<String>> =
+            sqlx::query_scalar("SELECT payload FROM job WHERE kind = ? AND job_key = ?")
+                .bind(kind)
+                .bind(key)
+                .fetch_optional(self.read_pool())
+                .await
+                .map_err(internal("read job payload"))?;
+        Ok(payload.flatten())
+    }
+
     pub async fn job_status(&self, kind: &str, key: &str) -> Result<Option<JobStatus>> {
         let row = sqlx::query(
             "SELECT state, period_ms, due_at, attempt, last_error, last_token, \
              last_started_at IS NOT NULL AS started, \
-             (last_started_at IS NOT NULL AND last_finished_at IS NOT NULL) AS finished \
+             (last_started_at IS NOT NULL AND last_finished_at IS NOT NULL) AS finished, \
+             last_finished_at \
              FROM job WHERE kind = ? AND job_key = ?",
         )
         .bind(kind)
@@ -774,6 +809,9 @@ impl crate::SqliteStore {
                 last_token: token_of(r.get("last_token")),
                 started: r.get("started"),
                 finished: r.get::<Option<bool>, _>("finished").unwrap_or(false),
+                since_finished: r
+                    .get::<Option<i64>, _>("last_finished_at")
+                    .map(|at| from_millis(now.saturating_sub(at))),
             })
         })
         .transpose()

@@ -4,18 +4,25 @@
 //!
 //! When head binds a newer generation, the listener closes the older link,
 //! but its session may still hold frames it already received, or be about
-//! to adopt its lease. Every session therefore takes the runner's link gate
-//! (the binding of the newest session) around adoption and around each
-//! frame's side effect, and acts only while its link is open and no newer
-//! generation holds the gate. A replaced session can launch, stop or
+//! to adopt its lease. Every incoming [`LinkFrame`] is therefore classified
+//! exhaustively into an explicit read-only set ([`ReadOnlyFrame`]), a fenced
+//! action set ([`FencedFrame`]), or ignored frames. Every fenced frame passes
+//! through one shared admission gate ([`apply_fenced`] → [`admit_session`]),
+//! which locks the runner's link gate and hands a typed [`AdmittedSession`]
+//! witness to [`apply_admitted`] only while this link is open and no newer
+//! generation holds the gate. A replaced session can launch, stop, mutate or
 //! acknowledge nothing, and cannot move the journal back to its lease.
 
 use intent_core::node_link::{
-    FinalPush, LeaseBinding, LinkChannel, LinkFrame, LinkHello, LinkOutcome, LinkRpcError,
-    MachineCapabilities, PushWipResult, SkillsReply, StopId, StopOutcome, AGENT_WORKERS_PROTOCOL,
-    CHECKOUT_FILES_PROTOCOL, FINAL_STOP_PROTOCOL, FORGE_TOKEN_PROTOCOL, HOMES_PROTOCOL,
-    NODE_INVITE_PROTOCOL, NODE_LINK_PROTOCOLS, ONE_SHOT_PROTOCOL, SETUP_RETRY_PROTOCOL,
-    SKILLS_PROTOCOL,
+    CheckoutRead, FinalPush, ForgeToken, HomeCall, HomeCallCancel, HomeOpen, HomePush, HomeStop,
+    LaunchCommand, LeaseBinding, LinkChannel, LinkFrame, LinkHello, LinkOutcome, LinkRpcError,
+    MachineCapabilities, NodeInviteRequest, OneShot, OneShotCancel, PtyAck, PtyInput, PtyKill,
+    PtyOpen, PtyResize, PushWipRequest, PushWipResult, ScriptProcessRef, ScriptStartCommand,
+    SecretForget, SecretList, SecretPut, SetupRetry, SkillsQuery, SkillsReply, SteerRequest,
+    StopId, StopOutcome, WorkerStop, AGENT_WORKERS_PROTOCOL, CHECKOUT_FILES_PROTOCOL,
+    FINAL_STOP_PROTOCOL, FORGE_TOKEN_PROTOCOL, HOMES_PROTOCOL, NODE_INVITE_PROTOCOL,
+    NODE_LINK_PROTOCOLS, ONE_SHOT_PROTOCOL, SETUP_RETRY_PROTOCOL, SKILLS_PROTOCOL,
+    STEERING_PROTOCOL,
 };
 use intent_core::nodes::NodeCounter;
 use intent_core::AgentId;
@@ -75,30 +82,433 @@ async fn adopt(
             if journal.use_lease(&lease_id)? {
                 tracing::info!("node: new lease; journal sequence restarted");
             }
-            journal.acknowledge(acked)
+            journal.acknowledge(acked)?;
+            Ok(journal.acked_seq())
         })
         .await;
     match result {
-        Ok(()) => Adopted::Ready,
+        Ok(synced) => {
+            runner.sync_acked(synced);
+            Adopted::Ready
+        }
         Err(error) => Adopted::Refused(error.to_string()),
     }
 }
 
-/// What applying a frame asks of the link.
-#[derive(Debug, PartialEq, Eq)]
-enum Applied {
+/// How an incoming [`LinkFrame`] is routed on the runner's session loop.
+///
+/// [`classify_frame`] matches [`LinkFrame`] exhaustively with no wildcard arm,
+/// so every new frame variant must be placed explicitly into the read-only
+/// (unfenced), fenced (mutating or session-scoped), or ignored set.
+enum IncomingFrame {
+    /// Pure read-only queries that never mutate runner or journal state.
+    /// Explicitly exempt from `link_gate`.
+    ReadOnly(ReadOnlyFrame),
+    /// Mutating or session-scoped actions that must pass [`apply_fenced`]
+    /// before invoking or spawning any runner work.
+    Fenced(FencedFrame),
+    /// Frames that do not target a node session (machine → backend replies,
+    /// transport/RPC frames handled below `serve_link`, or frames gated off by
+    /// the negotiated protocol).
+    Ignored(LinkChannel),
+}
+
+/// Read-only queries explicitly separated from fenced runner mutations.
+enum ReadOnlyFrame {
+    Capabilities,
+    Skills(SkillsQuery),
+    CheckoutRead(CheckoutRead),
+}
+
+/// Mutating or session-scoped frames that require an [`AdmittedSession`]
+/// witness before touching the runner or spawning work.
+enum FencedFrame {
+    Launch(Box<LaunchCommand>),
+    Prompt {
+        agent_id: AgentId,
+        turn_id: String,
+        prompt: Vec<serde_json::Value>,
+    },
+    Cancel {
+        agent_id: AgentId,
+    },
+    Stop {
+        agent_id: AgentId,
+        stop_id: StopId,
+        final_stop: bool,
+    },
+    Ack {
+        seq: NodeCounter,
+    },
+    ScriptStart(ScriptStartCommand),
+    ScriptStop(ScriptProcessRef),
+    SecretPut(SecretPut),
+    SecretForget(SecretForget),
+    SecretList(SecretList),
+    ForgeToken(ForgeToken),
+    PushWip(PushWipRequest),
+    SetupRetry(SetupRetry),
+    NodeInvite(NodeInviteRequest),
+    WorkerStop(WorkerStop),
+    Steer(SteerRequest),
+    OneShot(OneShot),
+    OneShotCancel(OneShotCancel),
+    HomeCall(HomeCall),
+    HomeCallCancel(HomeCallCancel),
+    HomeOpen(HomeOpen),
+    HomePush(HomePush),
+    HomeStop(HomeStop),
+    PtyOpen(PtyOpen),
+    PtyInput(PtyInput),
+    PtyResize(PtyResize),
+    PtyKill(PtyKill),
+    PtyAck(PtyAck),
+}
+
+impl FencedFrame {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Launch(_) => "launch",
+            Self::Prompt { .. } => "prompt",
+            Self::Cancel { .. } => "cancel",
+            Self::Stop { .. } => "stop",
+            Self::Ack { .. } => "ack",
+            Self::ScriptStart(_) => "scriptStart",
+            Self::ScriptStop(_) => "scriptStop",
+            Self::SecretPut(_) => "secretPut",
+            Self::SecretForget(_) => "secretForget",
+            Self::SecretList(_) => "secretList",
+            Self::ForgeToken(_) => "forgeToken",
+            Self::PushWip(_) => "pushWip",
+            Self::SetupRetry(_) => "setupRetry",
+            Self::NodeInvite(_) => "nodeInvite",
+            Self::WorkerStop(_) => "workerStop",
+            Self::Steer(_) => "steer",
+            Self::OneShot(_) => "oneShot",
+            Self::OneShotCancel(_) => "oneShotCancel",
+            Self::HomeCall(_) => "homeCall",
+            Self::HomeCallCancel(_) => "homeCallCancel",
+            Self::HomeOpen(_) => "homeOpen",
+            Self::HomePush(_) => "homePush",
+            Self::HomeStop(_) => "homeStop",
+            Self::PtyOpen(_) => "ptyOpen",
+            Self::PtyInput(_) => "ptyInput",
+            Self::PtyResize(_) => "ptyResize",
+            Self::PtyKill(_) => "ptyKill",
+            Self::PtyAck(_) => "ptyAck",
+        }
+    }
+}
+
+/// Classify every [`LinkFrame`] exhaustively into read-only, fenced, or
+/// ignored for a session on `protocol`.
+fn classify_frame(frame: LinkFrame, protocol: u32) -> IncomingFrame {
+    let channel = frame.channel();
+    match frame {
+        // Read-only queries: explicitly unfenced.
+        LinkFrame::Capabilities => IncomingFrame::ReadOnly(ReadOnlyFrame::Capabilities),
+        LinkFrame::Skills(query) => {
+            if protocol >= SKILLS_PROTOCOL {
+                IncomingFrame::ReadOnly(ReadOnlyFrame::Skills(query))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::CheckoutRead(read) => {
+            if protocol >= CHECKOUT_FILES_PROTOCOL {
+                IncomingFrame::ReadOnly(ReadOnlyFrame::CheckoutRead(read))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+
+        // Mutating and session-scoped actions: every variant passes through
+        // `apply_fenced` before invoking or spawning runner work.
+        LinkFrame::Launch(command) => IncomingFrame::Fenced(FencedFrame::Launch(command)),
+        LinkFrame::Prompt {
+            agent_id,
+            turn_id,
+            prompt,
+        } => IncomingFrame::Fenced(FencedFrame::Prompt {
+            agent_id,
+            turn_id,
+            prompt,
+        }),
+        LinkFrame::Cancel { agent_id } => IncomingFrame::Fenced(FencedFrame::Cancel { agent_id }),
+        LinkFrame::Stop {
+            agent_id,
+            stop_id,
+            final_stop,
+        } => IncomingFrame::Fenced(FencedFrame::Stop {
+            agent_id,
+            stop_id,
+            final_stop,
+        }),
+        LinkFrame::Ack { seq } => IncomingFrame::Fenced(FencedFrame::Ack { seq }),
+        LinkFrame::ScriptStart(command) => IncomingFrame::Fenced(FencedFrame::ScriptStart(command)),
+        LinkFrame::ScriptStop(process) => IncomingFrame::Fenced(FencedFrame::ScriptStop(process)),
+        LinkFrame::SecretPut(put) => IncomingFrame::Fenced(FencedFrame::SecretPut(put)),
+        LinkFrame::SecretForget(forget) => IncomingFrame::Fenced(FencedFrame::SecretForget(forget)),
+        LinkFrame::SecretList(list) => IncomingFrame::Fenced(FencedFrame::SecretList(list)),
+        LinkFrame::ForgeToken(token) => IncomingFrame::Fenced(FencedFrame::ForgeToken(token)),
+        LinkFrame::PushWip(request) => IncomingFrame::Fenced(FencedFrame::PushWip(request)),
+        LinkFrame::SetupRetry(retry) => {
+            if protocol >= SETUP_RETRY_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::SetupRetry(retry))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::NodeInvite(request) => {
+            if protocol >= NODE_INVITE_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::NodeInvite(request))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::WorkerStop(stop) => {
+            if protocol >= AGENT_WORKERS_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::WorkerStop(stop))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::Steer(steer) => {
+            if protocol >= STEERING_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::Steer(steer))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::OneShot(frame) => {
+            if protocol >= ONE_SHOT_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::OneShot(frame))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::OneShotCancel(cancel) => {
+            if protocol >= ONE_SHOT_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::OneShotCancel(cancel))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::HomeCall(frame) => {
+            if protocol >= HOMES_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::HomeCall(frame))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::HomeCallCancel(cancel) => {
+            if protocol >= HOMES_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::HomeCallCancel(cancel))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::HomeOpen(open) => {
+            if protocol >= HOMES_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::HomeOpen(open))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::HomePush(push) => {
+            if protocol >= HOMES_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::HomePush(push))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::HomeStop(stop) => {
+            if protocol >= HOMES_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::HomeStop(stop))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::PtyOpen(open) => {
+            if protocol >= HOMES_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::PtyOpen(open))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::PtyInput(input) => {
+            if protocol >= HOMES_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::PtyInput(input))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::PtyResize(resize) => {
+            if protocol >= HOMES_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::PtyResize(resize))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::PtyKill(kill) => {
+            if protocol >= HOMES_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::PtyKill(kill))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::PtyAck(ack) => {
+            if protocol >= HOMES_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::PtyAck(ack))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+
+        // Transport/RPC frames handled below `serve_link` and machine → backend
+        // replies that a node session never expects to receive.
+        LinkFrame::Hello(_)
+        | LinkFrame::Welcome(_)
+        | LinkFrame::Heartbeat { .. }
+        | LinkFrame::HeartbeatReply { .. }
+        | LinkFrame::StopAck { .. }
+        | LinkFrame::Journal(_)
+        | LinkFrame::ReplayComplete { .. }
+        | LinkFrame::Request(_)
+        | LinkFrame::Response { .. }
+        | LinkFrame::CancelRequest { .. }
+        | LinkFrame::CapabilitiesReply { .. }
+        | LinkFrame::ScriptStarted(_)
+        | LinkFrame::ScriptOutput(_)
+        | LinkFrame::ScriptExited(_)
+        | LinkFrame::SetupOutput(_)
+        | LinkFrame::SkillsReply(_)
+        | LinkFrame::PushWipReply(_)
+        | LinkFrame::SecretReply(_)
+        | LinkFrame::ForgeTokenReply(_)
+        | LinkFrame::CheckoutReadReply(_)
+        | LinkFrame::OneShotReply(_)
+        | LinkFrame::HomeOpenReply(_)
+        | LinkFrame::HomePushReply(_)
+        | LinkFrame::HomeStopAck(_)
+        | LinkFrame::PtyOutput(_)
+        | LinkFrame::PtyExited(_)
+        | LinkFrame::HomeCallReply(_)
+        | LinkFrame::HomeEvents(_)
+        | LinkFrame::SetupRetryReply(_)
+        | LinkFrame::NodeInviteReply(_)
+        | LinkFrame::WorkerStopReply(_)
+        | LinkFrame::SteerReply(_) => IncomingFrame::Ignored(channel),
+    }
+}
+
+/// Link handle passed into [`apply_fenced`]: a live [`NodeLink`] in
+/// production, or a closed-flag stub in unit tests.
+enum SessionLink<'a> {
+    Live(&'a NodeLink),
+    #[cfg(test)]
+    Test {
+        closed: bool,
+    },
+}
+
+impl<'a> SessionLink<'a> {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Live(link) => link.is_closed(),
+            #[cfg(test)]
+            Self::Test { closed } => *closed,
+        }
+    }
+
+    fn live(&self) -> &'a NodeLink {
+        match self {
+            Self::Live(link) => link,
+            #[cfg(test)]
+            Self::Test { .. } => panic!("script frame requires a live NodeLink"),
+        }
+    }
+}
+
+/// Proof that `binding`'s session holds the runner's link gate (its link is
+/// open and no newer generation has bound).
+///
+/// Constructed exclusively by [`admit_session`]. [`apply_admitted`] receives
+/// the runner only through this witness, so a fenced handler cannot execute
+/// without passing through the replaced-link gate.
+struct AdmittedSession<'a> {
+    runner: &'a Runner,
+    binding: &'a LeaseBinding,
+    gate: tokio::sync::MutexGuard<'a, Option<LeaseBinding>>,
+}
+
+impl<'a> AdmittedSession<'a> {
+    fn runner(&self) -> &'a Runner {
+        self.runner
+    }
+
+    fn generation(&self) -> NodeCounter {
+        self.binding.generation
+    }
+
+    /// Release `link_gate` after admission (and any synchronous registration)
+    /// has completed, returning a cloned [`Runner`] for a detached reply task
+    /// that must not hold the gate across slow I/O.
+    fn release(self) -> Runner {
+        let runner = self.runner.clone();
+        drop(self.gate);
+        runner
+    }
+}
+
+/// Lock the runner's link gate and produce an [`AdmittedSession`] witness if
+/// `binding` is still current and `link` is still open.
+async fn admit_session<'a>(
+    runner: &'a Runner,
+    binding: &'a LeaseBinding,
+    link: &SessionLink<'_>,
+) -> Option<AdmittedSession<'a>> {
+    let gate = runner.link_gate().lock().await;
+    if admit(gate.as_ref(), binding, link.is_closed()) == Admission::Replaced {
+        return None;
+    }
+    Some(AdmittedSession {
+        runner,
+        binding,
+        gate,
+    })
+}
+
+/// What applying one fenced frame asks of the link.
+enum FencedOutcome {
+    /// Applied inline; no reply to send.
     Done,
-    /// Dropped: the session was replaced.
+    /// Dropped at the gate: the session was replaced or closed.
     Stale,
     /// The frame was invalid for this link; close it.
     Close,
-    /// A stop was applied for the current session: send its
-    /// acknowledgement once [`PendingAck::ack`] resolves.
-    Stopping(PendingAck),
+    /// An immediate reply ready to send on the link.
+    Reply(Box<LinkFrame>),
+    /// A detached task running outside `link_gate` that yields an optional
+    /// reply to send on the link.
+    AsyncReply(BoxFuture<'static, Option<LinkFrame>>),
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for FencedOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Done => f.write_str("Done"),
+            Self::Stale => f.write_str("Stale"),
+            Self::Close => f.write_str("Close"),
+            Self::Reply(frame) => f.debug_tuple("Reply").field(frame).finish(),
+            Self::AsyncReply(_) => f.write_str("AsyncReply(..)"),
+        }
+    }
 }
 
 /// The acknowledgement owed for one stop, sent once the stop is applied.
-pub(super) struct PendingAck {
+struct PendingAck {
     stop_id: StopId,
     agent_id: AgentId,
     wait: AckWait,
@@ -115,7 +525,7 @@ impl PendingAck {
     /// Wait until the stop is applied, then build its `stopAck`; `None`
     /// when it may not be acknowledged (the exit record was not journaled,
     /// or a final stop's checkout could not be removed).
-    pub(super) async fn ack(self) -> Option<LinkFrame> {
+    async fn ack(self) -> Option<LinkFrame> {
         let (outcome, final_push) = match self.wait {
             AckWait::Plain(wait) => (wait.wait().await?, None),
             AckWait::Final(wait) => {
@@ -132,44 +542,65 @@ impl PendingAck {
     }
 }
 
-impl std::fmt::Debug for PendingAck {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PendingAck")
-            .field("stop_id", &self.stop_id)
-            .field("agent_id", &self.agent_id)
-            .finish_non_exhaustive()
-    }
-}
-
-impl PartialEq for PendingAck {
-    fn eq(&self, other: &Self) -> bool {
-        (self.stop_id, &self.agent_id) == (other.stop_id, &other.agent_id)
-    }
-}
-
-impl Eq for PendingAck {}
-
-/// Apply one control or journal frame for `binding`'s session.
-async fn apply(
+/// Single replaced-link admission gate for every fenced frame.
+///
+/// Acquires `runner.link_gate()`, rejects replaced or closed links with
+/// [`FencedOutcome::Stale`], and otherwise hands the typed [`AdmittedSession`]
+/// witness to [`apply_admitted`].
+async fn apply_fenced(
     runner: &Runner,
     binding: &LeaseBinding,
-    closed: impl Fn() -> bool,
-    frame: LinkFrame,
-) -> Applied {
-    let gate = runner.link_gate().lock().await;
-    if admit(gate.as_ref(), binding, closed()) == Admission::Replaced {
-        tracing::debug!(frame = ?frame.channel(), "node: dropping a frame from a replaced link");
-        return Applied::Stale;
-    }
+    link: SessionLink<'_>,
+    frame: FencedFrame,
+) -> FencedOutcome {
+    let Some(admitted) = admit_session(runner, binding, &link).await else {
+        tracing::debug!(
+            frame = frame.label(),
+            "node: dropping a frame from a replaced link"
+        );
+        return FencedOutcome::Stale;
+    };
+    apply_admitted(admitted, link, frame).await
+}
+
+fn secret_outcome(admitted: &AdmittedSession<'_>, frame: LinkFrame) -> FencedOutcome {
+    admitted
+        .runner()
+        .secret_frame(frame)
+        .map_or(FencedOutcome::Done, |reply| {
+            FencedOutcome::Reply(Box::new(LinkFrame::SecretReply(reply)))
+        })
+}
+
+/// Execute one admitted [`FencedFrame`] using the [`AdmittedSession`] witness.
+///
+/// Ordered mutations run while `admitted` keeps `link_gate` locked; detached
+/// work calls [`AdmittedSession::release`] (after any synchronous registration)
+/// and returns [`FencedOutcome::AsyncReply`] so slow I/O never blocks other
+/// frames.
+async fn apply_admitted(
+    admitted: AdmittedSession<'_>,
+    link: SessionLink<'_>,
+    frame: FencedFrame,
+) -> FencedOutcome {
     match frame {
-        LinkFrame::Launch(command) => runner.launch(*command).await,
-        LinkFrame::Prompt {
+        FencedFrame::Launch(command) => {
+            admitted.runner().launch(*command).await;
+            FencedOutcome::Done
+        }
+        FencedFrame::Prompt {
             agent_id,
             turn_id,
             prompt,
-        } => runner.prompt(&agent_id, turn_id, prompt).await,
-        LinkFrame::Cancel { agent_id } => runner.cancel(&agent_id).await,
-        LinkFrame::Stop {
+        } => {
+            admitted.runner().prompt(&agent_id, turn_id, prompt).await;
+            FencedOutcome::Done
+        }
+        FencedFrame::Cancel { agent_id } => {
+            admitted.runner().cancel(&agent_id).await;
+            FencedOutcome::Done
+        }
+        FencedFrame::Stop {
             agent_id,
             stop_id,
             final_stop,
@@ -178,127 +609,225 @@ async fn apply(
             // acknowledgement waits outside it, so a slow teardown (or a
             // final stop's push and removal) holds up no other frame.
             let wait = if final_stop {
-                AckWait::Final(runner.final_stop(&agent_id))
+                AckWait::Final(admitted.runner().final_stop(&agent_id))
             } else {
-                AckWait::Plain(runner.stop(&agent_id))
+                AckWait::Plain(admitted.runner().stop(&agent_id))
             };
-            return Applied::Stopping(PendingAck {
+            let pending = PendingAck {
                 stop_id,
                 agent_id,
                 wait,
-            });
+            };
+            FencedOutcome::AsyncReply(Box::pin(pending.ack()))
         }
-        LinkFrame::Ack { seq } => {
-            if let Err(error) = runner
-                .with_journal(move |journal| journal.acknowledge(seq))
+        FencedFrame::Ack { seq } => {
+            match admitted
+                .runner()
+                .with_journal(move |journal| {
+                    journal.acknowledge(seq)?;
+                    Ok(journal.acked_seq())
+                })
                 .await
             {
-                tracing::warn!(%error, "node: closing link after a bad acknowledgement");
-                return Applied::Close;
+                Ok(synced) => admitted.runner().sync_acked(synced),
+                Err(error) => {
+                    tracing::warn!(%error, "node: closing link after a bad acknowledgement");
+                    return FencedOutcome::Close;
+                }
             }
+            FencedOutcome::Done
         }
-        other => {
-            tracing::debug!(frame = ?other.channel(), "node: ignoring unexpected frame");
+        FencedFrame::ScriptStart(command) => {
+            admitted
+                .runner()
+                .script_start(link.live(), admitted.generation(), command)
+                .await;
+            FencedOutcome::Done
+        }
+        FencedFrame::ScriptStop(process) => {
+            admitted.runner().script_stop(link.live(), &process);
+            FencedOutcome::Done
+        }
+        FencedFrame::SecretPut(put) => secret_outcome(&admitted, LinkFrame::SecretPut(put)),
+        FencedFrame::SecretForget(forget) => {
+            secret_outcome(&admitted, LinkFrame::SecretForget(forget))
+        }
+        FencedFrame::SecretList(list) => secret_outcome(&admitted, LinkFrame::SecretList(list)),
+        FencedFrame::ForgeToken(token) => {
+            // Handled in order under the gate, so it precedes any launch sent after it.
+            let reply = admitted.runner().forge_frame(token);
+            FencedOutcome::Reply(Box::new(LinkFrame::ForgeTokenReply(reply)))
+        }
+        FencedFrame::SetupRetry(retry) => {
+            // SetupStarted is journaled under the gate before the retry script spawns.
+            let reply = admitted.runner().setup_retry(retry).await;
+            FencedOutcome::Reply(Box::new(LinkFrame::SetupRetryReply(reply)))
+        }
+        FencedFrame::PushWip(request) => {
+            let runner = admitted.release();
+            FencedOutcome::AsyncReply(Box::pin(async move {
+                let (outcome, error) = runner.push_now(&request.agent_id).await;
+                Some(LinkFrame::PushWipReply(PushWipResult {
+                    request_id: request.request_id,
+                    agent_id: request.agent_id,
+                    outcome,
+                    error,
+                }))
+            }))
+        }
+        FencedFrame::NodeInvite(request) => {
+            let runner = admitted.release();
+            FencedOutcome::AsyncReply(Box::pin(async move {
+                Some(LinkFrame::NodeInviteReply(
+                    runner.node_invite(request).await,
+                ))
+            }))
+        }
+        FencedFrame::WorkerStop(stop) => {
+            let runner = admitted.release();
+            FencedOutcome::AsyncReply(Box::pin(async move {
+                Some(LinkFrame::WorkerStopReply(runner.stop_worker(stop).await))
+            }))
+        }
+        FencedFrame::Steer(steer) => {
+            let runner = admitted.release();
+            FencedOutcome::AsyncReply(Box::pin(async move {
+                Some(LinkFrame::SteerReply(runner.steer(steer).await))
+            }))
+        }
+        FencedFrame::OneShot(frame) => {
+            // Registered under the gate before the task runs, under this link's
+            // generation, so this link's end always cancels it and never a newer
+            // link's.
+            let cancelled = admitted
+                .runner()
+                .begin_one_shot(frame.request_id, admitted.generation());
+            let runner = admitted.release();
+            FencedOutcome::AsyncReply(Box::pin(async move {
+                Some(LinkFrame::OneShotReply(
+                    runner.one_shot(frame, cancelled).await,
+                ))
+            }))
+        }
+        FencedFrame::OneShotCancel(cancel) => {
+            admitted.runner().cancel_one_shot(cancel.request_id);
+            FencedOutcome::Done
+        }
+        FencedFrame::HomeCall(frame) => {
+            // Registered under the gate before the task runs, under this link's
+            // generation, so this link's end always ends it.
+            let cancelled = admitted.runner().begin_home_call(
+                frame.request_id,
+                frame.home_id.clone(),
+                admitted.generation(),
+            );
+            let runner = admitted.release();
+            let Some(cancelled) = cancelled else {
+                let reply = Runner::duplicate_home_call(frame.request_id);
+                return FencedOutcome::AsyncReply(Box::pin(async move {
+                    Some(LinkFrame::HomeCallReply(reply))
+                }));
+            };
+            FencedOutcome::AsyncReply(Box::pin(async move {
+                runner
+                    .home_call(frame, cancelled)
+                    .await
+                    .map(LinkFrame::HomeCallReply)
+            }))
+        }
+        FencedFrame::HomeCallCancel(cancel) => {
+            admitted.runner().cancel_home_call(cancel.request_id);
+            FencedOutcome::Done
+        }
+        FencedFrame::HomeOpen(open) => {
+            let runner = admitted.release();
+            FencedOutcome::AsyncReply(Box::pin(async move {
+                Some(LinkFrame::HomeOpenReply(runner.home_open(open).await))
+            }))
+        }
+        FencedFrame::HomePush(push) => {
+            let runner = admitted.release();
+            FencedOutcome::AsyncReply(Box::pin(async move {
+                Some(LinkFrame::HomePushReply(runner.home_push(push).await))
+            }))
+        }
+        FencedFrame::HomeStop(stop) => {
+            let runner = admitted.release();
+            FencedOutcome::AsyncReply(Box::pin(async move {
+                runner.home_stop(stop).await.map(LinkFrame::HomeStopAck)
+            }))
+        }
+        FencedFrame::PtyOpen(open) => {
+            admitted.runner().pty_open(open);
+            FencedOutcome::Done
+        }
+        FencedFrame::PtyInput(input) => {
+            admitted.runner().terminals().input(&input);
+            FencedOutcome::Done
+        }
+        FencedFrame::PtyResize(resize) => {
+            admitted.runner().terminals().resize(&resize);
+            FencedOutcome::Done
+        }
+        FencedFrame::PtyKill(kill) => {
+            admitted.runner().terminals().kill(&kill);
+            FencedOutcome::Done
+        }
+        FencedFrame::PtyAck(ack) => {
+            admitted.runner().terminals().ack(&ack);
+            FencedOutcome::Done
         }
     }
-    drop(gate);
-    Applied::Done
 }
 
-/// Apply one script-lane frame (nodeProtocol 8) for `binding`'s session, on
-/// `link`. A replaced session starts and stops nothing.
-async fn apply_script(runner: &Runner, binding: &LeaseBinding, link: &NodeLink, frame: LinkFrame) {
-    let gate = runner.link_gate().lock().await;
-    if admit(gate.as_ref(), binding, link.is_closed()) == Admission::Replaced {
-        tracing::debug!("node: dropping a script frame from a replaced link");
-        return;
-    }
+/// Dispatch a read-only frame without acquiring `link_gate`.
+///
+/// Only pure read-only queries belong here; any mutating or session-scoped
+/// frame must be classified into [`FencedFrame`] so it passes through
+/// [`apply_fenced`].
+fn dispatch_read_only(runner: &Runner, link: &NodeLink, report: &Report, frame: ReadOnlyFrame) {
     match frame {
-        LinkFrame::ScriptStart(command) => {
-            runner.script_start(link, binding.generation, command).await;
+        // A read-only report; it neither needs the link gate nor waits
+        // in line with control frames.
+        ReadOnlyFrame::Capabilities => {
+            let link = link.clone();
+            let report = report.clone();
+            // caller-binding: allow — answers one capabilities request on its link
+            tokio::spawn(async move {
+                let capabilities = report().await;
+                let _ = link
+                    .send(&LinkFrame::CapabilitiesReply { capabilities })
+                    .await;
+            });
         }
-        LinkFrame::ScriptStop(process) => runner.script_stop(link, &process),
-        other => {
-            tracing::debug!(frame = ?other.channel(), "node: ignoring unexpected script frame");
+        // Read-only like the capabilities report: the machine's user
+        // skills for a profile, before any checkout exists.
+        ReadOnlyFrame::Skills(query) => {
+            let link = link.clone();
+            let home = runner.home();
+            // caller-binding: allow — answers one skills query on its link
+            tokio::spawn(async move {
+                let skills = skills::discover(None, home).await;
+                let _ = link
+                    .send(&LinkFrame::SkillsReply(SkillsReply {
+                        query_id: query.query_id,
+                        skills,
+                    }))
+                    .await;
+            });
         }
-    }
-}
-
-/// Apply one secret frame (nodeProtocol 14, node-link.md § Secrets on the
-/// machine) for `binding`'s session and build its one `secretReply`. A
-/// replaced session holds, drops and answers nothing.
-async fn apply_secret(
-    runner: &Runner,
-    binding: &LeaseBinding,
-    closed: impl Fn() -> bool,
-    frame: LinkFrame,
-) -> Option<LinkFrame> {
-    let gate = runner.link_gate().lock().await;
-    if admit(gate.as_ref(), binding, closed()) == Admission::Replaced {
-        tracing::debug!("node: dropping a secret frame from a replaced link");
-        return None;
-    }
-    let reply = runner.secret_frame(frame)?;
-    drop(gate);
-    Some(LinkFrame::SecretReply(reply))
-}
-
-/// Apply a `setupRetry` frame (nodeProtocol 22, node-link.md § Setup
-/// retry) for `binding`'s session and build its one `setupRetryReply`. A
-/// replaced session starts no retry and answers nothing.
-async fn apply_setup_retry(
-    runner: &Runner,
-    binding: &LeaseBinding,
-    closed: impl Fn() -> bool,
-    retry: intent_core::node_link::SetupRetry,
-) -> Option<LinkFrame> {
-    let gate = runner.link_gate().lock().await;
-    if admit(gate.as_ref(), binding, closed()) == Admission::Replaced {
-        tracing::debug!("node: dropping a setup retry from a replaced link");
-        return None;
-    }
-    let reply = runner.setup_retry(retry).await;
-    drop(gate);
-    Some(LinkFrame::SetupRetryReply(reply))
-}
-
-/// Apply a `workerStop` frame (nodeProtocol 26, §5.5b) for `binding`'s
-/// session and build its `workerStopReply`. A replaced link stops and answers
-/// nothing.
-async fn apply_worker_stop(
-    runner: &Runner,
-    binding: &LeaseBinding,
-    closed: impl Fn() -> bool,
-    stop: intent_core::node_link::WorkerStop,
-) -> Option<LinkFrame> {
-    {
-        let gate = runner.link_gate().lock().await;
-        if admit(gate.as_ref(), binding, closed()) == Admission::Replaced {
-            tracing::debug!("node: dropping a worker stop from a replaced link");
-            return None;
+        // Reads a piece of an agent's checkout for another agent's pull
+        // (nodeProtocol 16); the reply rides the script lane.
+        ReadOnlyFrame::CheckoutRead(read) => {
+            let link = link.clone();
+            let runner = runner.clone();
+            // caller-binding: allow — answers one checkout read on its link
+            tokio::spawn(async move {
+                let reply = runner.checkout_read(read).await;
+                let _ = link.send(&LinkFrame::CheckoutReadReply(reply)).await;
+            });
         }
     }
-    let reply = runner.stop_worker(stop).await;
-    Some(LinkFrame::WorkerStopReply(reply))
-}
-
-/// Apply a `forgeToken` frame (nodeProtocol 15, node-link.md § Forge token
-/// on the machine) for `binding`'s session and build its one
-/// `forgeTokenReply`. A replaced session holds, drops and answers nothing.
-async fn apply_forge(
-    runner: &Runner,
-    binding: &LeaseBinding,
-    closed: impl Fn() -> bool,
-    frame: intent_core::node_link::ForgeToken,
-) -> Option<LinkFrame> {
-    let gate = runner.link_gate().lock().await;
-    if admit(gate.as_ref(), binding, closed()) == Admission::Replaced {
-        tracing::debug!("node: dropping a forge token frame from a replaced link");
-        return None;
-    }
-    let reply = runner.forge_frame(frame);
-    drop(gate);
-    Some(LinkFrame::ForgeTokenReply(reply))
 }
 
 /// A fresh capabilities report, for [`LinkFrame::Capabilities`].
@@ -329,6 +858,9 @@ pub(super) async fn serve_link(
                 // backend restores its projection even when original records
                 // were already acknowledged.
                 runner.reemit_agent_workers().await;
+            }
+            if restarted && protocol >= STEERING_PROTOCOL {
+                runner.reemit_agent_steering().await;
             }
             // Terminals from the same backend session resume on this link;
             // a new session (or a link without homes) ends them.
@@ -402,276 +934,32 @@ pub(super) async fn serve_link(
     };
     while let Some(event) = events.recv().await {
         match event {
-            // A read-only report; it neither needs the link gate nor waits
-            // in line with control frames.
-            LinkEvent::Frame(LinkFrame::Capabilities) => {
-                let link = link.clone();
-                let report = report.clone();
-                // caller-binding: allow — answers one capabilities request on its link
-                tokio::spawn(async move {
-                    let capabilities = report().await;
-                    let _ = link
-                        .send(&LinkFrame::CapabilitiesReply { capabilities })
-                        .await;
-                });
-            }
-            // Read-only like the capabilities report: the machine's user
-            // skills for a profile, before any checkout exists.
-            LinkEvent::Frame(LinkFrame::Skills(query)) if protocol >= SKILLS_PROTOCOL => {
-                let link = link.clone();
-                let home = runner.home();
-                // caller-binding: allow — answers one skills query on its link
-                tokio::spawn(async move {
-                    let skills = skills::discover(None, home).await;
-                    let _ = link
-                        .send(&LinkFrame::SkillsReply(SkillsReply {
-                            query_id: query.query_id,
-                            skills,
-                        }))
-                        .await;
-                });
-            }
-            // Pushes the agent's checkout now (nodeProtocol 13); the push
-            // waits in line with the checkout's other pushes, not with
-            // control frames.
-            LinkEvent::Frame(LinkFrame::PushWip(request)) => {
-                let link = link.clone();
-                let runner = runner.clone();
-                // caller-binding: allow — answers one push request on its link
-                tokio::spawn(async move {
-                    let (outcome, error) = runner.push_now(&request.agent_id).await;
-                    let _ = link
-                        .send(&LinkFrame::PushWipReply(PushWipResult {
-                            request_id: request.request_id,
-                            agent_id: request.agent_id,
-                            outcome,
-                            error,
-                        }))
-                        .await;
-                });
-            }
-            // Runs a running agent's setup again in its kept checkout
-            // (nodeProtocol 22); answered once the run has started.
-            LinkEvent::Frame(LinkFrame::SetupRetry(retry)) if protocol >= SETUP_RETRY_PROTOCOL => {
-                let link = link.clone();
-                let runner = runner.clone();
-                let binding = binding.clone();
-                // caller-binding: allow — answers one setup retry on its link
-                tokio::spawn(async move {
-                    let closed = || link.is_closed();
-                    if let Some(reply) = apply_setup_retry(&runner, &binding, closed, retry).await {
-                        let _ = link.send(&reply).await;
-                    }
-                });
-            }
-            // Mints a short-lived single-use node invite for machine transfer (nodeProtocol 25).
-            LinkEvent::Frame(LinkFrame::NodeInvite(request))
-                if protocol >= NODE_INVITE_PROTOCOL =>
-            {
-                let replaced = {
-                    let gate = runner.link_gate().lock().await;
-                    admit(gate.as_ref(), &binding, link.is_closed()) == Admission::Replaced
-                };
-                if replaced {
-                    tracing::debug!("node: dropping a nodeInvite from a replaced link");
-                    continue;
+            LinkEvent::Frame(frame) => match classify_frame(frame, protocol) {
+                IncomingFrame::ReadOnly(frame) => {
+                    dispatch_read_only(&runner, &link, &report, frame);
                 }
-                let link = link.clone();
-                let runner = runner.clone();
-                // caller-binding: allow — answers one delegated node invite on its link
-                tokio::spawn(async move {
-                    let reply = runner.node_invite(request).await;
-                    let _ = link.send(&LinkFrame::NodeInviteReply(reply)).await;
-                });
-            }
-            // Stops one provider background worker (§5.5b, nodeProtocol 26).
-            LinkEvent::Frame(LinkFrame::WorkerStop(stop)) if protocol >= AGENT_WORKERS_PROTOCOL => {
-                let link = link.clone();
-                let runner = runner.clone();
-                let binding = binding.clone();
-                // caller-binding: allow — answers one worker stop on its link
-                tokio::spawn(async move {
-                    let closed = || link.is_closed();
-                    if let Some(reply) = apply_worker_stop(&runner, &binding, closed, stop).await {
-                        let _ = link.send(&reply).await;
-                    }
-                });
-            }
-            // Reads a piece of an agent's checkout for another agent's pull
-            // (nodeProtocol 16); the reply rides the script lane.
-            LinkEvent::Frame(LinkFrame::CheckoutRead(read))
-                if protocol >= CHECKOUT_FILES_PROTOCOL =>
-            {
-                let link = link.clone();
-                let runner = runner.clone();
-                // caller-binding: allow — answers one checkout read on its link
-                tokio::spawn(async move {
-                    let reply = runner.checkout_read(read).await;
-                    let _ = link.send(&LinkFrame::CheckoutReadReply(reply)).await;
-                });
-            }
-            // Quick actions for an orchestrator (nodeProtocol 18): each runs
-            // on its own task and answers once; a cancel ends it.
-            LinkEvent::Frame(LinkFrame::OneShot(frame)) if protocol >= ONE_SHOT_PROTOCOL => {
-                // A replaced session starts nothing, as for script frames.
-                let replaced = {
-                    let gate = runner.link_gate().lock().await;
-                    admit(gate.as_ref(), &binding, link.is_closed()) == Admission::Replaced
-                };
-                if replaced {
-                    tracing::debug!("node: dropping a quick action from a replaced link");
-                    continue;
-                }
-                let link = link.clone();
-                let runner = runner.clone();
-                // Registered here, before the task runs and under this link's
-                // generation, so this link's end always cancels it and never
-                // a newer link's.
-                let cancelled = runner.begin_one_shot(frame.request_id, binding.generation);
-                // caller-binding: allow — answers one quick action on its link
-                tokio::spawn(async move {
-                    let reply = runner.one_shot(frame, cancelled).await;
-                    let _ = link.send(&LinkFrame::OneShotReply(reply)).await;
-                });
-            }
-            LinkEvent::Frame(LinkFrame::OneShotCancel(cancel)) if protocol >= ONE_SHOT_PROTOCOL => {
-                runner.cancel_one_shot(cancel.request_id);
-            }
-            // Files and git on the home (nodeProtocol 19): each call runs on
-            // its own task and answers once, unless cancelled; a replaced
-            // session starts nothing.
-            LinkEvent::Frame(LinkFrame::HomeCall(frame)) if protocol >= HOMES_PROTOCOL => {
-                let replaced = {
-                    let gate = runner.link_gate().lock().await;
-                    admit(gate.as_ref(), &binding, link.is_closed()) == Admission::Replaced
-                };
-                if replaced {
-                    tracing::debug!("node: dropping a home call from a replaced link");
-                    continue;
-                }
-                let link = link.clone();
-                let runner = runner.clone();
-                // Registered before the task runs, under this link's
-                // generation, so this link's end always ends it.
-                let Some(cancelled) = runner.begin_home_call(frame.request_id, binding.generation)
-                else {
-                    let reply = Runner::duplicate_home_call(frame.request_id);
-                    // caller-binding: allow — answers one refused home call on its link
-                    tokio::spawn(async move {
-                        let _ = link.send(&LinkFrame::HomeCallReply(reply)).await;
-                    });
-                    continue;
-                };
-                // caller-binding: allow — answers one home call on its link
-                tokio::spawn(async move {
-                    if let Some(reply) = runner.home_call(frame, cancelled).await {
-                        let _ = link.send(&LinkFrame::HomeCallReply(reply)).await;
-                    }
-                });
-            }
-            LinkEvent::Frame(LinkFrame::HomeCallCancel(cancel)) if protocol >= HOMES_PROTOCOL => {
-                runner.cancel_home_call(cancel.request_id);
-            }
-            // Workspace homes (nodeProtocol 19): each answers once on its
-            // own task; a replaced session starts nothing.
-            LinkEvent::Frame(
-                frame @ (LinkFrame::HomeOpen(_) | LinkFrame::HomePush(_) | LinkFrame::HomeStop(_)),
-            ) if protocol >= HOMES_PROTOCOL => {
-                let replaced = {
-                    let gate = runner.link_gate().lock().await;
-                    admit(gate.as_ref(), &binding, link.is_closed()) == Admission::Replaced
-                };
-                if replaced {
-                    tracing::debug!("node: dropping a home frame from a replaced link");
-                    continue;
-                }
-                let link = link.clone();
-                let runner = runner.clone();
-                // caller-binding: allow — answers one home frame on its link
-                tokio::spawn(async move {
-                    let reply = match frame {
-                        LinkFrame::HomeOpen(open) => {
-                            LinkFrame::HomeOpenReply(runner.home_open(open).await)
+                IncomingFrame::Fenced(frame) => {
+                    match apply_fenced(&runner, &binding, SessionLink::Live(&link), frame).await {
+                        FencedOutcome::Done | FencedOutcome::Stale => {}
+                        FencedOutcome::Close => link.close(),
+                        FencedOutcome::Reply(reply) => {
+                            let _ = link.send(&reply).await;
                         }
-                        LinkFrame::HomePush(push) => {
-                            LinkFrame::HomePushReply(runner.home_push(push).await)
+                        FencedOutcome::AsyncReply(work) => {
+                            let link = link.clone();
+                            // caller-binding: allow — sends one admitted frame's reply on its link
+                            tokio::spawn(async move {
+                                if let Some(reply) = work.await {
+                                    let _ = link.send(&reply).await;
+                                }
+                            });
                         }
-                        LinkFrame::HomeStop(stop) => match runner.home_stop(stop).await {
-                            Some(ack) => LinkFrame::HomeStopAck(ack),
-                            None => return,
-                        },
-                        _ => return,
-                    };
-                    let _ = link.send(&reply).await;
-                });
-            }
-            // Home terminals (nodeProtocol 19): input, resize, kill and
-            // acks apply at once, in order; an open may first reopen a
-            // leased home. A replaced session touches none.
-            LinkEvent::Frame(
-                frame @ (LinkFrame::PtyOpen(_)
-                | LinkFrame::PtyInput(_)
-                | LinkFrame::PtyResize(_)
-                | LinkFrame::PtyKill(_)
-                | LinkFrame::PtyAck(_)),
-            ) if protocol >= HOMES_PROTOCOL => {
-                let replaced = {
-                    let gate = runner.link_gate().lock().await;
-                    admit(gate.as_ref(), &binding, link.is_closed()) == Admission::Replaced
-                };
-                if replaced {
-                    tracing::debug!("node: dropping a terminal frame from a replaced link");
-                    continue;
-                }
-                let terminals = runner.terminals();
-                match frame {
-                    LinkFrame::PtyOpen(open) => runner.pty_open(open),
-                    LinkFrame::PtyInput(input) => terminals.input(&input),
-                    LinkFrame::PtyResize(resize) => terminals.resize(&resize),
-                    LinkFrame::PtyKill(kill) => terminals.kill(&kill),
-                    LinkFrame::PtyAck(ack) => terminals.ack(&ack),
-                    _ => {}
-                }
-            }
-            LinkEvent::Frame(LinkFrame::ForgeToken(frame)) => {
-                // Handled in order, so it precedes any launch sent after it.
-                if let Some(reply) =
-                    apply_forge(&runner, &binding, || link.is_closed(), frame).await
-                {
-                    let _ = link.send(&reply).await;
-                }
-            }
-            LinkEvent::Frame(
-                frame @ (LinkFrame::SecretPut(_)
-                | LinkFrame::SecretForget(_)
-                | LinkFrame::SecretList(_)),
-            ) => {
-                if let Some(reply) =
-                    apply_secret(&runner, &binding, || link.is_closed(), frame).await
-                {
-                    let _ = link.send(&reply).await;
-                }
-            }
-            LinkEvent::Frame(frame) if frame.channel() == LinkChannel::Script => {
-                apply_script(&runner, &binding, &link, frame).await;
-            }
-            LinkEvent::Frame(frame) => {
-                match apply(&runner, &binding, || link.is_closed(), frame).await {
-                    Applied::Close => link.close(),
-                    Applied::Stopping(pending) => {
-                        let link = link.clone();
-                        // caller-binding: allow — acknowledges one applied stop on its link
-                        tokio::spawn(async move {
-                            // No ack, or a link that closed meanwhile: the
-                            // backend resends the stop.
-                            if let Some(ack) = pending.ack().await {
-                                let _ = link.send(&ack).await;
-                            }
-                        });
                     }
-                    Applied::Done | Applied::Stale => {}
                 }
-            }
+                IncomingFrame::Ignored(channel) => {
+                    tracing::debug!(frame = ?channel, "node: ignoring unexpected frame");
+                }
+            },
             LinkEvent::Request(request) => {
                 let _ = request
                     .respond(LinkOutcome::Err(LinkRpcError {

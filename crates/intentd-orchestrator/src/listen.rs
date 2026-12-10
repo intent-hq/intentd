@@ -278,7 +278,7 @@ struct UsageSample {
 /// The `(available, total)` bytes of the mounted volume holding `root`
 /// (the longest mount point it is under), as `intentd`'s status reports.
 fn disk_sample(root: &Path) -> Option<(u64, u64)> {
-    let target = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let target = intent_core::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
     disks
         .iter()
@@ -380,9 +380,13 @@ impl StatusControl {
         let ws = ws.as_deref();
         let tcp = port.is_some();
         // Agents run only on other machines; a local manager, if any, is
-        // counted as `intentd` counts its own.
+        // counted as `intentd` counts its own. A replica hosts no agents and
+        // its agent manager is not the tenant's, so it reports none.
         let services = self.services.upgrade();
-        let manager = services.as_ref().and_then(|s| s.agent_manager());
+        let manager = services
+            .as_ref()
+            .filter(|s| !s.is_replica())
+            .and_then(|s| s.agent_manager());
         let (cpu_percent, load_average, memory_bytes, local_ips, names, workspaces_disk) = {
             let sample = self
                 .sample
@@ -546,12 +550,25 @@ struct Running {
     /// Its client-event publisher holds the tenant's API until stopped,
     /// and the tenant's `Services` hold the registry.
     reverse: Arc<PrimaryReverseRegistry>,
+    /// The listener's guest seats in the tenant's store, given back once
+    /// its connections closed; `None` on a store that shares none.
+    guest_seats: Option<Arc<StoreGuestSeats>>,
+}
+
+/// Guarantees [`ListenersStop::stopped`] resolves even if the teardown task
+/// unwinds.
+struct NotifyStopped(Arc<tokio::sync::watch::Sender<bool>>);
+
+impl Drop for NotifyStopped {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
 }
 
 impl ListenersStop {
-    /// Stop accepting on both listeners and close their connections.
-    /// Idempotent: a later call waits until the first one is done.
-    pub async fn stop(&self) {
+    /// Start stopping both listeners without waiting. Idempotent: only the
+    /// first call spawns the teardown task.
+    pub fn begin_stop(&self) {
         let running = self
             .running
             .lock()
@@ -561,18 +578,33 @@ impl ListenersStop {
             ws,
             stop_socket,
             reverse,
+            guest_seats,
         }) = running
         else {
-            self.stopped().await;
             return;
         };
-        ws.stop().await;
-        drop(ws);
-        let _ = stop_socket.send(());
-        if let Err(error) = reverse.shutdown_publisher().await {
-            tracing::warn!(%error, "the client-event publisher did not stop cleanly");
-        }
-        self.stopped.send_replace(true);
+        let stopped = self.stopped.clone();
+        tokio::spawn(async move {
+            let _notify = NotifyStopped(stopped);
+            ws.stop().await;
+            drop(ws);
+            if let Some(seats) = guest_seats {
+                seats.stop().await;
+            }
+            let _ = stop_socket.send(());
+            if let Err(error) = reverse.shutdown_publisher().await {
+                tracing::warn!(%error, "the client-event publisher did not stop cleanly");
+            }
+        });
+    }
+
+    /// Stop accepting on both listeners and close their connections.
+    /// Idempotent and cancel-safe: the first call spawns the teardown so
+    /// dropping a caller's future mid-wait cannot abort teardown or leave
+    /// [`Self::stopped`] unresolved.
+    pub async fn stop(&self) {
+        self.begin_stop();
+        self.stopped().await;
     }
 
     /// Wait until [`Self::stop`] ran. Cancel-safe.
@@ -709,12 +741,22 @@ pub async fn start_client_listeners_with_public_hosts(
     } else {
         let tls = intent_transport::ensure_tls_certificate(&config.tls_dir)
             .map_err(|e| format!("TLS certificate in {}: {e}", config.tls_dir.display()))?;
-        let tokens = Arc::new(AsyncTokenStore::new(Arc::new(SecretTokenStore::new(
-            services.secret_source(),
-        ))));
-        intent_transport::get_or_create_token(&tokens)
-            .await
-            .map_err(|e| format!("owner token: {e}"))?;
+        // A replica follows the owner's rotations through a short cache.
+        let token_source = Arc::new(SecretTokenStore::new(services.secret_source()));
+        let tokens = Arc::new(if services.is_replica() {
+            AsyncTokenStore::new_for_replica(token_source)
+        } else {
+            AsyncTokenStore::new(token_source)
+        });
+        // Only the owner creates the token. A replica that created one too
+        // could race the owner's write and leave the owner handing out a
+        // token the store no longer holds; it refuses legacy-token clients
+        // until the owner's token appears, read through its short cache.
+        if !services.is_replica() {
+            intent_transport::get_or_create_token(&tokens)
+                .await
+                .map_err(|e| format!("owner token: {e}"))?;
+        }
         let pairing: Arc<dyn ServerPairingInfo> = Arc::new(Pairing {
             tls_dir: config.tls_dir.clone(),
             tokens: (*tokens).clone(),
@@ -736,6 +778,15 @@ pub async fn start_client_listeners_with_public_hosts(
         (ws, Some(pairing))
     };
     ws.install_connection_set(hook.clone());
+    // The guest connection caps count every process's guests in the
+    // tenant's store, so the owner and its replicas share them.
+    let guest_seats = services
+        .store()
+        .shares_guest_seats()
+        .then(|| StoreGuestSeats::start(services.store().clone(), GUEST_SEAT_TTL));
+    if let Some(seats) = &guest_seats {
+        ws.install_guest_seats(seats.clone());
+    }
     attach_tenant_surfaces(
         services,
         &api,
@@ -800,6 +851,7 @@ pub async fn start_client_listeners_with_public_hosts(
             ws,
             stop_socket,
             reverse,
+            guest_seats,
         }))),
         stopped: Arc::new(tokio::sync::watch::channel(false).0),
     };
@@ -846,6 +898,9 @@ fn attach_tenant_surfaces(
         .with_reverse_registry(reverse.clone()),
     ));
 }
+
+mod guest_seats;
+pub use guest_seats::{StoreGuestSeats, GUEST_SEAT_TTL};
 
 #[cfg(test)]
 mod tests;

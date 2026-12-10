@@ -459,10 +459,14 @@ async fn launch_rules_on_e2b_never_use_machine_sign_in() {
     assert_eq!(data["reason"], "not-marked");
     assert_eq!(data["name"], "Default");
     assert!(data.get("machineSignIn").is_none(), "{data}");
+    // Every cloud machine kind (E2B, Agent37, Northflank) gives this refusal,
+    // so it names none of them (intent-hq/intent#11101).
     assert!(
-        err.to_string().contains("E2B has no sign-in of its own"),
+        err.to_string()
+            .contains("a cloud machine has no sign-in of its own"),
         "{err}"
     );
+    assert!(!err.to_string().contains("E2B"), "{err}");
 
     let marked = reference_of(&fx.create("claude-code", "Token", token_env()).await);
     let plan = fx.cloud_plan(&marked).await.unwrap();

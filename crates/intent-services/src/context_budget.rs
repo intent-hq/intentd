@@ -44,20 +44,13 @@ fn ceiling_rows<'a>(rows: impl IntoIterator<Item = (&'a str, usize, usize)>) -> 
     )
 }
 
-fn ceiling_items<'a>(rows: impl IntoIterator<Item = (&'a str, usize, usize)>) -> String {
-    golden_rows::inline_items_source(
-        rows.into_iter()
-            .map(|(id, top, sub)| vec![Field::Str(id), Field::Count(top), Field::Count(sub)]),
-    )
-}
-
 /// The release the cut is measured against.
 const BASELINE: &str = "3.9";
 /// The harness under test.
 const CANDIDATE: &str = intent_core::CURRENT_HARNESS_VERSION;
 /// The release the candidate replaces, reported for reference only. The gate
 /// stays on [`BASELINE`].
-const PREVIOUS: &str = "3.21";
+const PREVIOUS: &str = "3.22";
 /// The newest harness may carry at most this share of the baseline on the
 /// realistic fixture.
 const REALISTIC_MAX_RATIO: f64 = 0.5;
@@ -72,6 +65,9 @@ const REALISTIC_MAX_RATIO: f64 = 0.5;
 /// - Droid documents native AGENTS.md loading, but neither its headless
 ///   `droid exec` mode nor a minimum version is documented, and the CLI is
 ///   closed source; an unknown version injects (`native_rules`).
+/// - Antigravity (`agy`) flags `truncates_tool_descriptions` so pre-3.10
+///   sessions stay within `agy`'s customization budget, while `native_rules`
+///   does not yet skip `AGENTS.md` injection for `agy`.
 ///
 /// For these, Intent-owned text must still halve, and the total may not grow
 /// past the measured value: `(provider, top-level chars, sub-agent chars)`.
@@ -90,8 +86,11 @@ const REALISTIC_MAX_RATIO: f64 = 0.5;
 /// 3.22's isolated sub-agents sentence (+109 chars). Revisit if
 /// either CLI's native load can be confirmed: add it to `native_rules` and drop
 /// its row.
-const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] =
-    &[("droid", 59_264, 57_338), ("grok", 59_264, 57_338)];
+const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] = &[
+    ("droid", 59_264, 57_338),
+    ("grok", 59_264, 57_338),
+    ("antigravity", 59_264, 57_338),
+];
 
 /// Clean-fixture ceiling per provider: `(provider, top-level chars,
 /// sub-agent chars)`. Measured on harness 3.12: the 3.10 compact ws.*
@@ -120,7 +119,7 @@ const CLEAN_CEILING: &[(&str, usize, usize)] = &[
     ("pi", 28_527, 26_601),
     ("droid", 28_806, 26_880),
     ("grok", 28_806, 26_880),
-    ("antigravity", 28_527, 26_601),
+    ("antigravity", 28_806, 26_880),
     ("cursor", 28_755, 26_829),
     ("dsh", 28_527, 26_601),
     ("mock", 28_527, 26_601),
@@ -237,7 +236,7 @@ fn materialize(fixture: &Fixture) -> Materialized {
             .into_iter()
             .map(SkillMetadata::from_machine)
             .collect();
-    let canonical = root.canonicalize().expect("canonical root");
+    let canonical = intent_core::canonicalize(&root).expect("canonical root");
     for skill in &mut skills {
         skill.location = normalize(&skill.location, &root, &canonical);
         skill.resource_directory = skill
@@ -441,7 +440,7 @@ async fn measure(
     } else {
         entry.harness.join_prompt_layers(&[prompt, skills])
     };
-    let canonical = fixture.root.canonicalize().expect("canonical root");
+    let canonical = intent_core::canonicalize(&fixture.root).expect("canonical root");
     Surfaces {
         tool: server.workspace_api_tool_description(),
         prompt: normalize(
@@ -984,10 +983,10 @@ async fn realistic_fixture_halves_context() {
                     (id, top.max(top_max), sub.max(sub_max))
                 })
                 .collect();
-            golden_rows::rewrite_inline_table(
+            golden_rows::rewrite_table(
                 SOURCE,
                 "REALISTIC_INJECTED_RULES_CEILING",
-                &ceiling_items(updated),
+                &ceiling_rows(updated),
             );
         }
         return;
@@ -1022,10 +1021,10 @@ fn tables_regenerate_in_rustfmt_layout() {
         "CLEAN_CEILING"
     );
     assert_eq!(
-        golden_rows::splice_inline_table(
+        golden_rows::splice_table(
             &source,
             "REALISTIC_INJECTED_RULES_CEILING",
-            &ceiling_items(REALISTIC_INJECTED_RULES_CEILING.iter().copied())
+            &ceiling_rows(REALISTIC_INJECTED_RULES_CEILING.iter().copied())
         ),
         source,
         "REALISTIC_INJECTED_RULES_CEILING"

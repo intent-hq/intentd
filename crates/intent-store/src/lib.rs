@@ -105,6 +105,8 @@ mod completion_watch_repo;
 mod connection_tracking;
 mod context_usage_repo;
 mod daemon_ownership;
+mod guest_connection_repo;
+pub use guest_connection_repo::GuestSeatCaps;
 mod delegation_group_repo;
 mod derived_index;
 mod system_notice_repo;
@@ -143,17 +145,24 @@ mod hook_repo;
 mod host_membership_repo;
 mod idempotency_repo;
 mod job_repo;
+#[cfg(any(test, feature = "test-support"))]
+mod job_test_clock;
+#[cfg(any(test, feature = "test-support"))]
+pub use job_test_clock::JobTestClock;
 mod keyed_job_repo;
+mod pr_refresh_job_repo;
 pub use forge_budget_repo::{
     forge_pause_deadline_rfc3339, ForgeBudgetPolicy, ForgeBudgetStatus, ForgeGrant,
-    ForgePauseChange, ForgeProbe, FORGE_BUDGET_MAX_PAUSE, FORGE_BUDGET_MAX_WAIT,
+    ForgePauseChange, ForgeProbe, ForgeWaitingTake, FORGE_BUDGET_MAX_PAUSE, FORGE_BUDGET_MAX_WAIT,
     FORGE_PROBE_MAX_RESET,
 };
 pub use job_repo::{
-    job_retry_delay, DueJob, JobResult, JobRun, JobSeed, JobState, JobStatus, JOB_DELAY_MAX,
-    JOB_ERROR_MAX_BYTES, JOB_LEASE_SCOPE_PREFIX,
+    job_retry_delay, job_retry_delay_from, DueJob, JobResult, JobRun, JobSeed, JobState, JobStatus,
+    DEFAULT_RETRY_BASE, JOB_DELAY_MAX, JOB_ERROR_MAX_BYTES, JOB_LEASE_SCOPE_PREFIX,
 };
-pub use keyed_job_repo::{JobCap, KeyedKind, KeyedKindSql, KeyedReconcile, KEYED_KINDS};
+pub use keyed_job_repo::{
+    JobCap, JobLeaseId, KeyedKind, KeyedKindSql, KeyedReconcile, KEYED_KINDS,
+};
 mod identity_transition_repo;
 pub use idempotency_repo::{IdempotencyClaim, IdempotencyReservation, IDEMPOTENCY_CLAIM_TTL};
 mod known_repo_repo;
@@ -170,9 +179,10 @@ mod note_search_repo;
 mod note_version_repo;
 mod note_write_connection;
 mod note_write_lock;
-pub use note_write_lock::NoteWriteLock;
+pub use note_write_lock::{NoteWriteLock, NoteWriteTx};
 mod orchestrator_only;
 pub use orchestrator_only::OrchestratorOnly;
+mod pr_monitor_job_repo;
 mod pr_monitor_repo;
 pub use intent_core::tenant_fence::TenantFence;
 mod invite_nonce_repo;
@@ -214,6 +224,8 @@ pub use workspace_home_repo::{backup_warning_in, BACKUP_WARNING_AFTER};
 mod lease_keeper;
 mod lease_repo;
 mod lease_write_guard;
+#[cfg(any(test, feature = "test-support"))]
+pub use lease_keeper::LeaseLoss;
 pub use lease_keeper::{LeaseFence, LeaseKeeper};
 mod lifecycle_leases;
 pub use lease_write_guard::{inherit_lease_write_guards, LeaseWriteGuards};
@@ -251,12 +263,16 @@ pub use agent_repo::{
     MonitorMessageProvenance, PreparedMonitorMessage, PrunedToolField, PrunedToolPayload,
     ReplaceMessage, ReviewContextEnrollment, ReviewContextEnrollmentIntent, ReviewContextOwnerKey,
     SessionMessageProjection, UsageMessageOrigin, UserMessageIndexItem, UserMessageIndexPage,
-    UserMessageIndexPageRequest, CREATED_BY_PRINCIPAL_METADATA_KEY, DAEMON_OWNED_METADATA_KEYS,
-    MANUAL_CHOICE_METADATA_KEY, PROJECTION_TEXT_BLOCK_CAP, PROVIDER_RETURN_METADATA_KEY,
+    UserMessageIndexPageRequest, AGENT_RESUME_JOB_KIND, AGENT_RESUME_KEYED_KIND,
+    ANTIGRAVITY_WORKSPACE_API_REF_PENDING_METADATA_KEY, CREATED_BY_PRINCIPAL_METADATA_KEY,
+    DAEMON_OWNED_METADATA_KEYS, MANUAL_CHOICE_METADATA_KEY, PROJECTION_TEXT_BLOCK_CAP,
+    PROVIDER_RETURN_METADATA_KEY,
 };
 pub use attachment_repo::{AttachmentIdempotencyBinding, AttachmentRecord};
 pub use completion_watch_repo::{
-    PersistedCompletionWatch, COMPLETION_WATCH_LEASE_SCOPE, DELEGATION_GROUP_LEASE_SCOPE,
+    PersistedCompletionWatch, COMPLETION_CHILD_JOB_KIND, COMPLETION_CHILD_KEYED_KIND,
+    COMPLETION_GROUP_JOB_KIND, COMPLETION_GROUP_KEYED_KIND, COMPLETION_WATCH_LEASE_SCOPE,
+    DELEGATION_GROUP_LEASE_SCOPE,
 };
 pub use delegation_group_repo::PersistedDelegationGroup;
 pub use diagnostics::DiagnosticStore;
@@ -267,7 +283,8 @@ pub use event_repo::{CommittedEvents, EventQuery, EventSeq, NewEvent, NoHandOff,
 pub use event_subscription_repo::PersistedEventSubscription;
 pub use executor_repo::ExecutorRevocation;
 pub use hook_job_repo::{
-    hook_job_schedule, HookPendingWakes, HOOK_JOB_FALLBACK_PERIOD, HOOK_JOB_KIND, HOOK_KEYED_KIND,
+    hook_job_schedule, HookColumn, HookPendingWakes, HookRunEnd, HookRunRecord,
+    HOOK_JOB_FALLBACK_PERIOD, HOOK_JOB_KIND, HOOK_KEYED_KIND,
 };
 pub use hook_repo::ActiveHookMetadata;
 pub use host_membership_repo::{
@@ -281,10 +298,18 @@ pub use node_invite_repo::{NodeInvite, NodeInviteRefusal, NodeInviteRevocation};
 pub use note_search_repo::{NoteFtsCursor, NoteFtsMatch, NoteFtsOptions};
 #[cfg(test)]
 pub(crate) use note_version_repo::MAX_NOTE_VERSIONS;
+pub use pr_monitor_job_repo::{
+    legacy_github_pr_monitor_job_key, pr_monitor_job_key, qualified_pr_monitor_job_key,
+    PR_MONITOR_JOB_KIND, PR_MONITOR_JOB_PERIOD, PR_MONITOR_KEYED_KIND,
+};
 pub use pr_monitor_repo::{
     pr_monitor_pause_error, MonitorQualificationOutcome, MonitorTargetProvenance,
     MonitorTargetUnresolvedReason, PersistedMonitorTarget, PrMonitorListEntry, PrMonitorPollUpdate,
-    PreparedMonitorWrite, QualifiedPrMonitor, WorkspacePrMonitorReads, PR_MONITOR_PAUSE_MARKER,
+    PrMonitorQueuedWakeRecord, PreparedMonitorWrite, QualifiedPrMonitor, WorkspacePrMonitorReads,
+    PR_MONITOR_PAUSE_MARKER,
+};
+pub use pr_refresh_job_repo::{
+    PR_REFRESH_JOB_KIND, PR_REFRESH_JOB_PERIOD, PR_REFRESH_KEYED_KIND, PR_REFRESH_RECONCILE_SPREAD,
 };
 pub use principal_repo::{
     ArchivedGuestSweep, CollaboratorAddOutcome, EffectiveWorkspaceMember, GuestCapFromSettings,
@@ -1112,13 +1137,13 @@ impl crate::SqliteStore {
             ));
         }
         let physical = if db_path.exists() {
-            std::fs::canonicalize(db_path)
+            intent_core::canonicalize(db_path)
         } else {
-            db_path
+            let parent = db_path
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or(Path::new("."))
-                .canonicalize()
+                .unwrap_or(Path::new("."));
+            intent_core::canonicalize(parent)
                 .map(|parent| parent.join(db_path.file_name().unwrap_or_default()))
         }
         .map_err(|e| Error::Internal(format!("resolve daemon database path: {e}")))?;

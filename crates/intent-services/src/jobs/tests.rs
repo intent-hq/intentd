@@ -445,6 +445,174 @@ async fn a_drain_stops_the_runner_and_releases_the_running_job_lease() {
     );
 }
 
+/// A stop that cuts a pass short after its job lease was committed but
+/// before the runner keeps it leaves no lease behind: a successor takes the
+/// job at once, not after the lease's TTL.
+#[tokio::test]
+async fn a_stop_between_the_lease_commit_and_its_keeper_leaves_no_lease() {
+    let (_dir, services) = services().await;
+    let probe = Probe::new(periodic("test.cut"), Behavior::Succeed(JobNext::Period));
+    let mut runner = super::runner::JobRunner::new(services.clone(), handlers(&[&probe]), fast());
+    let reached = runner.pause_after_acquire_for_tests();
+    let running = intent_core::spawn_daemon(runner.run());
+    tokio::time::timeout(wait(), reached.notified())
+        .await
+        .expect("the take acquires the job lease");
+
+    services.settings_tasks.close();
+    tokio::time::timeout(wait(), running)
+        .await
+        .expect("the drain stops the runner")
+        .unwrap();
+    assert_eq!(
+        probe.runs.load(Ordering::SeqCst),
+        0,
+        "the job never started"
+    );
+    assert!(
+        services
+            .store()
+            .acquire_job_lease("test.cut", "", HOUR, 1)
+            .await
+            .unwrap()
+            .is_some(),
+        "the stopping runner released the lease its cut-short take committed"
+    );
+}
+
+/// A handler that keeps its thread past the drain's grace still holds its
+/// job lease when the runner stops: the lease lapses on its own, so no
+/// successor runs the job while this process still does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handler_still_running_past_the_grace_keeps_its_lease() {
+    struct Stuck {
+        started: Arc<Notify>,
+        free: Arc<AtomicBool>,
+    }
+    impl JobHandler for Stuck {
+        fn spec(&self) -> JobSpec {
+            periodic("test.stuck")
+        }
+        fn run(&self, _ctx: JobContext) -> JobFuture {
+            let started = Arc::clone(&self.started);
+            let free = Arc::clone(&self.free);
+            Box::pin(async move {
+                started.notify_one();
+                // Blocks its thread, so the stop cannot drop the run.
+                while !free.load(Ordering::SeqCst) {
+                    // timing-guard: a handler that holds its thread on purpose
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(JobNext::Period)
+            })
+        }
+    }
+    let (_dir, services) = services().await;
+    let stuck = Arc::new(Stuck {
+        started: Arc::new(Notify::new()),
+        free: Arc::new(AtomicBool::new(false)),
+    });
+    let free = Arc::clone(&stuck.free);
+    let started = Arc::clone(&stuck.started);
+    let limits = JobLimits {
+        stop_grace: Duration::from_millis(200),
+        ..fast()
+    };
+    let runner = services
+        .spawn_job_runner(vec![stuck as Arc<dyn JobHandler>], limits)
+        .unwrap();
+    tokio::time::timeout(wait(), started.notified())
+        .await
+        .expect("the handler starts");
+
+    services.settings_tasks.close();
+    let stopped = tokio::time::timeout(wait(), runner).await;
+    let successor = services
+        .store()
+        .acquire_job_lease("test.stuck", "", HOUR, 1)
+        .await;
+    free.store(true, Ordering::SeqCst);
+    stopped.expect("the runner stops after the grace").unwrap();
+    assert!(
+        successor.unwrap().is_none(),
+        "the lease of a handler still running is not released"
+    );
+}
+
+/// Hands its run's [`intent_store::LeaseLoss`] to the test, then blocks
+/// until dropped.
+struct Losable {
+    loss: Arc<std::sync::Mutex<Option<Arc<intent_store::LeaseLoss>>>>,
+    started: Arc<Notify>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl JobHandler for Losable {
+    fn spec(&self) -> JobSpec {
+        periodic("test.losable")
+    }
+
+    fn run(&self, ctx: JobContext) -> JobFuture {
+        *self.loss.lock().unwrap() = Some(ctx.lease_loss());
+        let started = Arc::clone(&self.started);
+        let dropped = Arc::clone(&self.dropped);
+        Box::pin(async move {
+            let _flag = DropFlag(dropped);
+            started.notify_one();
+            std::future::pending::<Result<JobNext>>().await
+        })
+    }
+}
+
+/// The lease-loss test seam (`JobContext::lease_loss`) on `SQLite`: losing
+/// a running job's lease hands it to a newer holder and fires the run's
+/// fence, so the runner drops the run, records nothing, and cannot run the
+/// job again until that holder lets go.
+#[tokio::test]
+async fn a_run_whose_lease_the_test_loses_is_dropped_and_records_nothing() {
+    let (_dir, services) = services().await;
+    let handler = Arc::new(Losable {
+        loss: Arc::default(),
+        started: Arc::new(Notify::new()),
+        dropped: Arc::new(AtomicBool::new(false)),
+    });
+    let runner = services
+        .spawn_job_runner(vec![Arc::clone(&handler) as Arc<dyn JobHandler>], fast())
+        .unwrap();
+    tokio::time::timeout(wait(), handler.started.notified())
+        .await
+        .expect("the handler starts");
+    let loss = handler.loss.lock().unwrap().take().expect("the run's seam");
+
+    let taken = loss.lose().await.unwrap();
+    until("the runner to drop the run", || {
+        handler.dropped.load(Ordering::SeqCst)
+    })
+    .await;
+    let status = services
+        .store()
+        .job_status("test.losable", "")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.finished, "a lost run records no result");
+    assert!(
+        status.last_token.unwrap() < taken.token(),
+        "the test's holder is newer than the run's"
+    );
+    assert!(
+        services
+            .store()
+            .acquire_job_lease("test.losable", "", HOUR, 2)
+            .await
+            .unwrap()
+            .is_none(),
+        "the test's holder keeps the job lease"
+    );
+    services.store().release_lease(taken).await.unwrap();
+    runner.abort();
+}
+
 #[tokio::test]
 async fn an_aborted_runner_cancels_its_running_handlers() {
     let (_dir, services) = services().await;
@@ -579,7 +747,8 @@ fn spec_defaults() {
         super::JobCaps {
             upkeep: 2,
             forge: 2,
-            hook: 4
+            hook: 4,
+            agent: 4,
         }
     );
     assert_eq!(spec.class, super::JobClass::Upkeep);
@@ -984,4 +1153,208 @@ async fn a_reviving_one_shot_job_runs_again_after_a_restart_while_dead() {
         JobState::Dead
     );
     runner.abort();
+}
+
+/// `run_job_now` cut short at each await: its job lease is released by the
+/// acquire's id unless the run itself was in flight.
+mod run_now_drop {
+    use super::{services, wait, HOUR};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use intent_core::Result;
+    use intent_store::{JobCap, JobState};
+    use tokio::sync::Notify;
+    use tokio::task::JoinHandle;
+
+    use crate::jobs::run_now_park::{self, Stage};
+    use crate::jobs::{JobClass, JobNext, DEFAULT_LEASE_TTL};
+    use crate::Services;
+
+    const KIND: &str = "test.now";
+    const KEY: &str = "k";
+
+    async fn due_row(services: &Services) {
+        services
+            .store()
+            .ensure_keyed_job(KIND, KEY, Duration::ZERO, Some(HOUR), None)
+            .await
+            .unwrap();
+    }
+
+    /// Whether another holder takes the job lease now; it keeps it.
+    async fn another_holder_takes_it(services: &Services) -> bool {
+        let kinds = [KIND];
+        let cap = JobCap {
+            kinds: &kinds,
+            cap: 4,
+        };
+        services
+            .store()
+            .acquire_class_job_lease(KIND, KEY, HOUR, cap)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    /// Whether another holder takes the job lease well before a leaked one
+    /// would lapse (half its TTL, whatever the test time multiplier).
+    async fn another_holder_takes_it_soon(services: &Services) -> bool {
+        tokio::time::timeout(DEFAULT_LEASE_TTL / 2, async {
+            while !another_holder_takes_it(services).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Lets a release the drop spawned run, if there was one.
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    /// Calls `run_job_now` on its own task; the run signals `started`,
+    /// sets `ran`, and then blocks when `block` (else it succeeds).
+    fn call(
+        services: &Services,
+        started: Arc<Notify>,
+        ran: Arc<AtomicBool>,
+        block: bool,
+    ) -> JoinHandle<Result<Option<()>>> {
+        let services = services.clone();
+        tokio::spawn(async move {
+            services
+                .run_job_now(
+                    KIND,
+                    KEY,
+                    JobClass::Upkeep,
+                    true,
+                    |_| true,
+                    move |_| async move {
+                        ran.store(true, Ordering::SeqCst);
+                        started.notify_one();
+                        if block {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok((JobNext::Period, ()))
+                    },
+                )
+                .await
+        })
+    }
+
+    async fn drop_call(call: JoinHandle<Result<Option<()>>>) {
+        call.abort();
+        assert!(
+            call.await.unwrap_err().is_cancelled(),
+            "the call was dropped, not finished"
+        );
+    }
+
+    /// F1: a call dropped once its acquire committed, before the keeper
+    /// holds the lease, leaves no lease: another holder takes the job at
+    /// once, not after the lease's TTL.
+    #[tokio::test]
+    async fn a_call_dropped_after_its_acquire_committed_leaves_no_lease() {
+        let (_dir, services) = services().await;
+        due_row(&services).await;
+        let park = run_now_park::add_at(Stage::AfterAcquire, KIND, KEY);
+        let ran = Arc::new(AtomicBool::new(false));
+        let call = call(&services, Arc::new(Notify::new()), Arc::clone(&ran), false);
+        park.wait_reached().await;
+
+        drop_call(call).await;
+        assert!(
+            another_holder_takes_it_soon(&services).await,
+            "the dropped call released the lease its acquire committed"
+        );
+        assert!(!ran.load(Ordering::SeqCst), "the run never started");
+    }
+
+    /// F2: a call dropped after it started the run, before `run` was
+    /// called, leaves no lease; the row keeps the started attempt, as a run
+    /// that never finished.
+    #[tokio::test]
+    async fn a_call_dropped_before_its_run_leaves_no_lease() {
+        let (_dir, services) = services().await;
+        due_row(&services).await;
+        let park = run_now_park::add_at(Stage::BeforeRun, KIND, KEY);
+        let ran = Arc::new(AtomicBool::new(false));
+        let call = call(&services, Arc::new(Notify::new()), Arc::clone(&ran), false);
+        park.wait_reached().await;
+
+        drop_call(call).await;
+        assert!(
+            another_holder_takes_it_soon(&services).await,
+            "the dropped call released the lease of a run it never ran"
+        );
+        assert!(!ran.load(Ordering::SeqCst), "the run never ran");
+        let status = services
+            .store()
+            .job_status(KIND, KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, JobState::Scheduled);
+        assert_eq!(status.attempt, 1, "the start counted the attempt");
+    }
+
+    /// F3: a call dropped while its run is in flight does not release the
+    /// lease early: it lapses by its TTL, as a run cut short anywhere, so
+    /// no other holder starts the job while any of the run may still go on.
+    #[tokio::test]
+    async fn a_call_dropped_during_its_run_keeps_the_lease() {
+        let (_dir, services) = services().await;
+        due_row(&services).await;
+        let started = Arc::new(Notify::new());
+        let ran = Arc::new(AtomicBool::new(false));
+        let call = call(&services, Arc::clone(&started), ran, true);
+        tokio::time::timeout(wait(), started.notified())
+            .await
+            .expect("the run starts");
+        assert!(
+            !another_holder_takes_it(&services).await,
+            "the running call holds the lease"
+        );
+
+        drop_call(call).await;
+        settle().await;
+        assert!(
+            !another_holder_takes_it(&services).await,
+            "a dropped run's lease is not released"
+        );
+    }
+
+    /// F4: a call that finishes releases its lease and leaves nothing
+    /// behind that frees the next holder's.
+    #[tokio::test]
+    async fn a_finished_call_frees_the_lease_once() {
+        let (_dir, services) = services().await;
+        due_row(&services).await;
+        let ran = Arc::new(AtomicBool::new(false));
+        let call = call(&services, Arc::new(Notify::new()), Arc::clone(&ran), false);
+        assert_eq!(
+            tokio::time::timeout(wait(), call)
+                .await
+                .expect("the call finishes")
+                .unwrap()
+                .unwrap(),
+            Some(())
+        );
+        assert!(ran.load(Ordering::SeqCst));
+        assert!(
+            another_holder_takes_it(&services).await,
+            "the finished call released the lease"
+        );
+        settle().await;
+        assert!(
+            !another_holder_takes_it(&services).await,
+            "the next holder keeps the lease"
+        );
+    }
 }

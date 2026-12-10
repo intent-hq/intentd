@@ -208,6 +208,37 @@ struct GuestCounts {
     per_principal: HashMap<intent_core::PrincipalId, usize>,
 }
 
+/// Guest seats shared by every process serving one tenant (an
+/// orchestrator's owner and replicas): installed with
+/// [`WsApiServer::install_guest_seats`], it decides each guest admission in
+/// place of this listener's in-memory count, so the caps hold across
+/// processes. `intentd` (one process) installs none.
+pub trait SharedGuestSeats: Send + Sync + 'static {
+    /// Take a seat for `principal` under `limits`: the seat, `None` when a
+    /// cap is spent, or an error (the upgrade is refused as over the cap).
+    fn admit<'a>(
+        &'a self,
+        principal: &'a intent_core::PrincipalId,
+        limits: GuestConnectionLimits,
+    ) -> futures::future::BoxFuture<'a, std::result::Result<Option<SharedSeat>, String>>;
+
+    /// Give a seat back. Called from a drop, so it must not block: an
+    /// implementation finishes it in the background (a seat it fails to
+    /// give back stops counting once it expires).
+    fn release(&self, seat: String);
+}
+
+/// One seat taken from [`SharedGuestSeats`].
+#[derive(Debug)]
+pub struct SharedSeat {
+    /// The seat's id, handed back to [`SharedGuestSeats::release`].
+    pub id: String,
+    /// Becomes `true` (or its sender drops) once the seat can no longer be
+    /// kept, before another process may take it: the connection holding it
+    /// is closed then, so the cap still holds.
+    pub lost: tokio::sync::watch::Receiver<bool>,
+}
+
 /// Admission control for guest connections (see [`GuestConnectionLimits`]).
 /// [`admit`](Self::admit) is called at the upgrade gate before the `101`;
 /// the returned [`GuestAdmission`] rides with the connection task and gives
@@ -217,6 +248,14 @@ struct GuestCounts {
 pub(crate) struct GuestRegistry {
     limits: SharedGuestLimits,
     counts: Mutex<GuestCounts>,
+    /// The tenant-wide seats ([`SharedGuestSeats`]); unset in `intentd`.
+    shared: OnceLock<Arc<dyn SharedGuestSeats>>,
+}
+
+impl std::fmt::Debug for dyn SharedGuestSeats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedGuestSeats")
+    }
 }
 
 impl GuestRegistry {
@@ -224,6 +263,37 @@ impl GuestRegistry {
         Arc::new(Self {
             limits,
             counts: Mutex::new(GuestCounts::default()),
+            shared: OnceLock::new(),
+        })
+    }
+
+    /// Admit a guest connection at the upgrade gate: through the shared
+    /// seats when installed (the store counts every process's
+    /// connections; an error refuses), else [`Self::admit`]. The local
+    /// count still tracks this listener's guests for `/health`.
+    pub(crate) async fn admit_connection(
+        self: &Arc<Self>,
+        principal: &intent_core::PrincipalId,
+    ) -> Option<GuestAdmission> {
+        let Some(shared) = self.shared.get().cloned() else {
+            return self.admit(principal);
+        };
+        let SharedSeat { id: seat, lost } = match shared.admit(principal, self.limits.get()).await {
+            Ok(Some(seat)) => seat,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(%error, "guest seat admission failed; refusing the connection");
+                return None;
+            }
+        };
+        let mut counts = self.counts.lock().expect("guest counts poisoned");
+        counts.total += 1;
+        *counts.per_principal.entry(principal.clone()).or_insert(0) += 1;
+        Some(GuestAdmission {
+            registry: self.clone(),
+            principal: principal.clone(),
+            seat: Some((shared, seat)),
+            lost: Some(lost),
         })
     }
 
@@ -251,6 +321,8 @@ impl GuestRegistry {
         Some(GuestAdmission {
             registry: self.clone(),
             principal: principal.clone(),
+            seat: None,
+            lost: None,
         })
     }
 
@@ -277,11 +349,53 @@ impl GuestRegistry {
 pub(crate) struct GuestAdmission {
     registry: Arc<GuestRegistry>,
     principal: intent_core::PrincipalId,
+    /// The shared seat this connection holds, if the seats are shared.
+    seat: Option<(Arc<dyn SharedGuestSeats>, String)>,
+    /// The shared seat's loss signal ([`SharedSeat::lost`]).
+    lost: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl GuestAdmission {
+    /// Resolves once the shared seat is lost (or its signal is gone: fail
+    /// closed); never for an in-memory seat.
+    pub(crate) async fn lost(&mut self) {
+        match self.lost.as_mut() {
+            Some(lost) => {
+                let _ = lost.wait_for(|lost| *lost).await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// Run a guest connection's task until it ends or its shared seat is lost
+/// ([`GuestAdmission::lost`]); a lost seat drops the connection (as the
+/// heartbeat reaper's abort does) so no process serves it past its seat.
+async fn until_seat_lost(
+    guest: &mut Option<GuestAdmission>,
+    connection: impl std::future::Future<Output = ()>,
+) -> bool {
+    let lost = async {
+        match guest.as_mut() {
+            Some(guest) => guest.lost().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        () = connection => false,
+        () = lost => {
+            tracing::warn!("closing a guest connection: its shared seat could not be kept");
+            true
+        }
+    }
 }
 
 impl Drop for GuestAdmission {
     fn drop(&mut self) {
         self.registry.release(&self.principal);
+        if let Some((shared, seat)) = self.seat.take() {
+            shared.release(seat);
+        }
     }
 }
 
@@ -702,6 +816,20 @@ impl WsApiServer {
         inner.connections = Some(set);
     }
 
+    /// Install the seats every process of the tenant shares
+    /// ([`SharedGuestSeats`]): guest admissions are decided there from now
+    /// on. Call once, before [`Self::start`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if seats were already installed.
+    pub fn install_guest_seats(&self, seats: Arc<dyn SharedGuestSeats>) {
+        assert!(
+            self.inner.guests.shared.set(seats).is_ok(),
+            "guest seats are installed once"
+        );
+    }
+
     /// Start the listener, returning the bound port (single-flight).
     ///
     /// # Errors
@@ -1118,7 +1246,7 @@ impl WsInner {
                 principal_id,
                 host_role: intent_core::HostRole::Member | intent_core::HostRole::Guest,
             }) => {
-                let Some(admission) = self.guests.admit(principal_id) else {
+                let Some(admission) = self.guests.admit_connection(principal_id).await else {
                     return reject_guest_cap_spent(&mut stream).await;
                 };
                 Some(admission)
@@ -1242,9 +1370,19 @@ impl WsInner {
             let this = self.clone();
             let last_pong = last_pong.clone();
             async move {
-                let _guest = guest;
-                this.connection_loop(id, ws, cmd_rx, last_pong, caller, revocations, admitted)
-                    .await;
+                let mut guest = guest;
+                let connection = this.clone().connection_loop(
+                    id,
+                    ws,
+                    cmd_rx,
+                    last_pong,
+                    caller,
+                    revocations,
+                    admitted,
+                );
+                if until_seat_lost(&mut guest, connection).await {
+                    this.deregister(id);
+                }
             }
         });
         self.insert_client(id, cmd_tx, last_pong, handle.abort_handle());
@@ -1276,7 +1414,7 @@ impl WsInner {
         let handle = tokio::spawn({
             let last_pong = last_pong.clone();
             async move {
-                let _guest = guest;
+                let mut guest = guest;
                 let authority = caller
                     .filter(|c| !c.is_administrator())
                     .and_then(|c| c.principal_id().cloned())
@@ -1285,10 +1423,10 @@ impl WsInner {
                         principal_id,
                         revocations,
                     });
-                crate::tunnel::run_tunnel_connection(
+                let tunnel = crate::tunnel::run_tunnel_connection(
                     ws, cmd_rx, last_pong, limits, authority, rotation,
-                )
-                .await;
+                );
+                until_seat_lost(&mut guest, tunnel).await;
                 this.deregister(id);
             }
         });
@@ -2210,6 +2348,146 @@ mod tests {
         assert!(first.admit(&a).is_some());
         assert!(second.admit(&a).is_some());
         assert_eq!(live.get(), caps(2, 0));
+    }
+
+    use super::{until_seat_lost, SharedGuestSeats, SharedSeat};
+    use std::sync::{Arc, Mutex};
+
+    /// A fake [`SharedGuestSeats`]: a seat count across "processes" with one
+    /// per-guest cap, or a failing store.
+    #[derive(Default)]
+    struct FakeSeats {
+        held: Mutex<Vec<String>>,
+        released: Mutex<Vec<String>>,
+        losers: Mutex<Vec<tokio::sync::watch::Sender<bool>>>,
+        fail: bool,
+    }
+
+    impl SharedGuestSeats for FakeSeats {
+        fn admit<'a>(
+            &'a self,
+            _principal: &'a PrincipalId,
+            limits: GuestConnectionLimits,
+        ) -> futures::future::BoxFuture<'a, std::result::Result<Option<SharedSeat>, String>>
+        {
+            Box::pin(async move {
+                if self.fail {
+                    return Err("the store is down".into());
+                }
+                let mut held = self.held.lock().unwrap();
+                if held.len() >= limits.max_connections_per_guest as usize {
+                    return Ok(None);
+                }
+                let seat = format!("seat-{}", held.len());
+                held.push(seat.clone());
+                let (signal, lost) = tokio::sync::watch::channel(false);
+                self.losers.lock().unwrap().push(signal);
+                Ok(Some(SharedSeat { id: seat, lost }))
+            })
+        }
+
+        fn release(&self, seat: String) {
+            self.held.lock().unwrap().retain(|s| *s != seat);
+            self.released.lock().unwrap().push(seat);
+        }
+    }
+
+    /// Without shared seats (`intentd`), the upgrade gate admits through
+    /// the in-memory count exactly as `admit` does.
+    #[tokio::test]
+    async fn admit_connection_without_shared_seats_counts_in_memory() {
+        let registry = GuestRegistry::new(limits(0, 1));
+        let a = PrincipalId::new();
+        let first = registry.admit_connection(&a).await.expect("a's seat");
+        assert!(first.seat.is_none(), "no shared seat in intentd");
+        assert!(registry.admit_connection(&a).await.is_none());
+        assert!(registry.admit(&a).is_none(), "the same count");
+        drop(first);
+        assert!(registry.admit_connection(&a).await.is_some());
+    }
+
+    /// Two listeners (two processes) sharing seats: the shared count
+    /// decides, so a guest at its cap on one listener is refused on the
+    /// other though that listener's own count is zero; a dropped
+    /// connection gives its shared seat back and the local `/health` count
+    /// follows.
+    #[tokio::test]
+    async fn shared_seats_decide_across_listeners() {
+        let live = limits(0, 2);
+        let seats = Arc::new(FakeSeats::default());
+        let (one, two) = (GuestRegistry::new(live.clone()), GuestRegistry::new(live));
+        for registry in [&one, &two] {
+            registry.shared.set(seats.clone()).ok().unwrap();
+        }
+        let a = PrincipalId::new();
+        let s1 = one.admit_connection(&a).await.expect("first seat");
+        let _s2 = one.admit_connection(&a).await.expect("second seat");
+        assert!(
+            two.admit_connection(&a).await.is_none(),
+            "the guest holds its cap on the other listener"
+        );
+        assert_eq!((one.connections(), two.connections()), (2, 0));
+        drop(s1);
+        assert_eq!(*seats.released.lock().unwrap(), vec!["seat-0".to_owned()]);
+        let _s3 = two.admit_connection(&a).await.expect("a seat came free");
+        assert_eq!((one.connections(), two.connections()), (1, 1));
+    }
+
+    /// A lost shared seat ends the connection's task: `until_seat_lost`
+    /// drops the running connection once the seat's signal fires (or its
+    /// sender is gone), and an in-memory seat never does.
+    #[tokio::test]
+    async fn a_lost_shared_seat_ends_the_connection() {
+        let registry = GuestRegistry::new(limits(0, 4));
+        let seats = Arc::new(FakeSeats::default());
+        registry.shared.set(seats.clone()).ok().unwrap();
+        let a = PrincipalId::new();
+        let mut guest = Some(registry.admit_connection(&a).await.unwrap());
+        let signal = seats.losers.lock().unwrap().remove(0);
+        let ended = tokio::spawn(async move {
+            let ended_by_loss = until_seat_lost(&mut guest, std::future::pending()).await;
+            (ended_by_loss, guest)
+        });
+        tokio::task::yield_now().await;
+        assert!(!ended.is_finished());
+        signal.send_replace(true);
+        let (ended_by_loss, guest) = ended.await.unwrap();
+        assert!(
+            ended_by_loss,
+            "the connection ended because its seat was lost"
+        );
+        drop(guest);
+        assert_eq!(*seats.released.lock().unwrap(), vec!["seat-0".to_owned()]);
+
+        // A dropped signal fails closed too.
+        let mut guest = Some(registry.admit_connection(&a).await.unwrap());
+        seats.losers.lock().unwrap().clear();
+        assert!(until_seat_lost(&mut guest, std::future::pending()).await);
+
+        // An in-memory seat (intentd) never ends the connection.
+        let local = GuestRegistry::new(limits(0, 0));
+        let mut guest = Some(local.admit_connection(&a).await.unwrap());
+        assert!(!until_seat_lost(&mut guest, async {}).await);
+    }
+
+    /// A shared-seat failure refuses the guest (fails closed) and leaves the
+    /// local count alone.
+    #[tokio::test]
+    async fn a_shared_seat_failure_refuses_the_guest() {
+        let registry = GuestRegistry::new(limits(0, 0));
+        registry
+            .shared
+            .set(Arc::new(FakeSeats {
+                fail: true,
+                ..FakeSeats::default()
+            }))
+            .ok()
+            .unwrap();
+        assert!(registry
+            .admit_connection(&PrincipalId::new())
+            .await
+            .is_none());
+        assert_eq!(registry.connections(), 0);
     }
 
     /// The listener-wide cap refuses any guest once spent, whoever holds the

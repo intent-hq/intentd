@@ -16,7 +16,7 @@ use intent_core::agent_runtime::AgentRuntime;
 use intent_core::machines::ExecutorCredential;
 use intent_core::node_link::{
     JournalBody, JournalRecord, LaunchCommand, LaunchLabels, LinkFrame, LinkHello, LinkOutcome,
-    LinkWelcome, MachineCapabilities, StopId, StopOutcome,
+    LinkWelcome, MachineCapabilities, SteerReply, StopId, StopOutcome,
 };
 use intent_core::nodes::{NodeArch, NodeCounter, NodeOs};
 use intent_core::placement::AgentPlatform;
@@ -44,6 +44,7 @@ use crate::RemoteServicesExt as _;
 mod cloud;
 mod forge_token;
 mod launch;
+mod local_runner;
 mod methods;
 #[cfg(unix)]
 mod resume_dial;
@@ -425,6 +426,28 @@ impl NodeEnd {
         .await;
     }
 
+    /// Wait until head has sent both `agent`'s launch and an ack of `seq`,
+    /// in either order: a relaunch gated on an ingested record races that
+    /// record's batched ack, and [`Self::expect`] drops what it skips.
+    async fn launched_and_acked(&mut self, agent: &AgentId, seq: u64) {
+        let (mut launched, mut acked) = (false, false);
+        while !(launched && acked) {
+            self.expect(|frame| match frame {
+                LinkFrame::Launch(command) if command.agent_id == *agent => {
+                    launched = true;
+                    Some(())
+                }
+                LinkFrame::Ack { seq: got } if got.0 >= seq => {
+                    assert_eq!(got.0, seq, "head acks no further than it ingested");
+                    acked = true;
+                    Some(())
+                }
+                _ => None,
+            })
+            .await;
+        }
+    }
+
     /// The id of the next stop head sends for `agent`, skipping other
     /// frames.
     async fn stop_for(&mut self, agent: &AgentId) -> StopId {
@@ -538,28 +561,38 @@ impl Backend {
         Self::with_tuning(tuning()).await
     }
 
+    async fn with_workspaces_root(root: std::path::PathBuf) -> Self {
+        Self::build(tuning(), false, Some(root)).await
+    }
+
     async fn with_tuning(tuning: Tuning) -> Self {
-        Self::build(tuning, false).await
+        Self::build(tuning, false, None).await
     }
 
     /// A backend in orchestrator mode: it runs no agent itself.
     async fn orchestrator() -> Self {
-        Self::build(tuning(), true).await
+        Self::build(tuning(), true, None).await
     }
 
-    async fn build(tuning: Tuning, orchestrator: bool) -> Self {
+    async fn build(
+        tuning: Tuning,
+        orchestrator: bool,
+        workspaces_root: Option<std::path::PathBuf>,
+    ) -> Self {
         let tmp = TempDb::new();
         let store = Store::open(&tmp.path).await.unwrap();
         let config = tempfile::TempDir::new().unwrap();
         let registry = Arc::new(SettingsRegistry::load(config.path().join("config.toml")).unwrap());
         let bus = EventBus::new(store.clone());
-        let services = crate::register(
-            Services::new(store)
-                .with_settings_registry(registry)
-                .with_secret_store(Arc::new(InMemorySecretStore::default()))
-                .with_event_bus(bus.clone())
-                .with_orchestrator_mode(orchestrator),
-        );
+        let mut services = Services::new(store)
+            .with_settings_registry(registry)
+            .with_secret_store(Arc::new(InMemorySecretStore::default()))
+            .with_event_bus(bus.clone())
+            .with_orchestrator_mode(orchestrator);
+        if let Some(root) = workspaces_root {
+            services = services.with_workspaces_root(root);
+        }
+        let services = crate::register(services);
         *crate::lock(&services.remote_feature().unwrap().tuning) = Some(tuning);
         Self {
             services,
@@ -1610,6 +1643,7 @@ struct Recording {
     after_binds: Mutex<Vec<String>>,
     stop_acks: Mutex<Vec<String>>,
     worker_exits: Mutex<Vec<AgentId>>,
+    steering: Mutex<Vec<(AgentId, bool)>>,
 }
 
 impl intent_node_connections::NodeInbound for Recording {
@@ -1763,6 +1797,26 @@ impl intent_node_connections::NodeInbound for Recording {
 
     fn agent_worker_exited(&self, agent_id: &AgentId) {
         self.worker_exits.lock().unwrap().push(agent_id.clone());
+    }
+
+    fn agent_steering<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        supported: bool,
+    ) -> intent_core::BoxFuture<'a, ()> {
+        self.steering
+            .lock()
+            .unwrap()
+            .push((agent_id.clone(), supported));
+        Box::pin(async {})
+    }
+
+    fn agent_steering_lost(&self, agent_id: &AgentId) -> intent_core::BoxFuture<'static, ()> {
+        self.steering
+            .lock()
+            .unwrap()
+            .push((agent_id.clone(), false));
+        Box::pin(async {})
     }
 
     fn machine_became_orchestrator(&self, _: String, _: String) {}
@@ -2036,6 +2090,7 @@ mod stop_acks {
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
+            load_recorded_session: None,
             harness_version: None,
             session_meta: None,
             warm: None,
@@ -2299,13 +2354,8 @@ mod stop_acks {
         .await;
         assert!(early.is_err(), "launched before the old exit arrived");
         link.journal(exited(1, &agent)).await;
-        link.expect(|frame| match frame {
-            LinkFrame::Launch(command) if command.agent_id == agent => Some(()),
-            _ => None,
-        })
-        .await;
         // Head has ingested (and delivered) the old exit before the check.
-        link.acked(1).await;
+        link.launched_and_acked(&agent, 1).await;
         let relaunched = tokio::time::timeout(wait(), launching)
             .await
             .unwrap()
@@ -2344,6 +2394,68 @@ mod stop_acks {
             .unwrap()
             .unwrap();
         assert!(relaunched.is_running());
+        node.shutdown();
+    }
+
+    /// Regression: when the link is up but the machine does not acknowledge an
+    /// earlier stop within `stop_wait`, `no_stop_pending` fails with
+    /// `node-stop-timeout` rather than `node-link-unavailable`.
+    #[tokio::test]
+    async fn a_relaunch_while_connected_times_out_with_node_stop_timeout() {
+        let (mut machine, backend, bare) = exposed().await;
+        bare.shutdown();
+        let mut quick = tuning();
+        quick.stop_wait = Duration::from_millis(200);
+        let node = backend.bare_with(&machine, quick).await;
+        let (agent, runtime, mut link) = live(&mut machine, &node).await;
+        runtime.stop().await;
+        let _stop_id = link.stop_for(&agent).await;
+        let err = tokio::time::timeout(wait(), relaunch(&node, &agent))
+            .await
+            .unwrap()
+            .unwrap()
+            .expect_err("relaunch must fail when stop is unacknowledged");
+        let message = err.to_string();
+        assert!(
+            message.contains(intent_core::node_link::NODE_STOP_TIMEOUT_CODE),
+            "expected node-stop-timeout while link is up, got: {message}"
+        );
+        assert!(
+            !message.contains("node-link-unavailable"),
+            "must not report link loss while link is up, got: {message}"
+        );
+        node.shutdown();
+    }
+
+    /// When the link is actually down and an earlier stop is unacknowledged
+    /// past `stop_wait`, `no_stop_pending` still reports `node-link-unavailable`.
+    #[tokio::test]
+    async fn a_relaunch_while_disconnected_times_out_with_node_link_unavailable() {
+        let (mut machine, backend, bare) = exposed().await;
+        bare.shutdown();
+        let mut quick = tuning();
+        quick.stop_wait = Duration::from_millis(200);
+        let node = backend.bare_with(&machine, quick).await;
+        let (agent, runtime, mut link) = live(&mut machine, &node).await;
+        runtime.stop().await;
+        let _stop_id = link.stop_for(&agent).await;
+        machine.stop().await;
+        link.link.close();
+        let deadline = tokio::time::Instant::now() + wait();
+        while node.shared_ref().current_link().is_some() {
+            assert!(tokio::time::Instant::now() < deadline, "link never closed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let err = tokio::time::timeout(wait(), relaunch(&node, &agent))
+            .await
+            .unwrap()
+            .unwrap()
+            .expect_err("relaunch must fail when link is down");
+        let message = err.to_string();
+        assert!(
+            message.contains("node-link-unavailable"),
+            "expected node-link-unavailable while disconnected, got: {message}"
+        );
         node.shutdown();
     }
 
@@ -2948,12 +3060,7 @@ mod final_stops {
         let stop_id = link.stop_for(&agent).await;
         link.ack_stop(stop_id, &agent, StopOutcome::Stopped).await;
         link.journal(exited(1, &agent)).await;
-        link.expect(|frame| match frame {
-            LinkFrame::Launch(command) if command.agent_id == agent => Some(()),
-            _ => None,
-        })
-        .await;
-        link.acked(1).await;
+        link.launched_and_acked(&agent, 1).await;
         let relaunched = tokio::time::timeout(wait(), launching)
             .await
             .unwrap()
@@ -3528,7 +3635,7 @@ mod final_stops {
         let defaults = crate::connector::Tuning::default();
         assert_eq!(defaults.remove_timeout, expected.remove_timeout);
         assert_eq!(defaults.final_remove_timeout, expected.final_remove_timeout);
-        assert_eq!(defaults.stop_wait, Duration::from_secs(30));
+        assert_eq!(defaults.stop_wait, Duration::from_secs(90));
         node.shutdown();
     }
 
@@ -3897,7 +4004,7 @@ mod home_stops {
             .archive_workspace_detaching_guests(&workspace(), &intent_core::now_iso())
             .await
             .unwrap();
-        crate::homes::send_workspace_stops(&backend.services, &workspace()).await;
+        crate::homes::send_workspace_stops(&backend.services, &workspace(), None).await;
         let stop = backend
             .store()
             .get_home_stop(&HomeId::from("h1"))
@@ -4021,7 +4128,9 @@ mod home_stops {
         let backend = Backend::new().await;
         let mut machine = backend.machine().await;
         let node = backend.expose(&mut machine).await;
-        let dir = tempfile::tempdir().unwrap();
+        // Canonical root: the resolved module path follows macOS's /var symlink.
+        let dir =
+            tempfile::tempdir_in(intent_core::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
         let git = |cwd: &std::path::Path, args: &[&str]| {
             let out = std::process::Command::new("git")
                 .current_dir(cwd)
@@ -4570,6 +4679,129 @@ mod home_stops {
         assert_eq!(home.state, intent_core::HomeState::Detached);
     }
 
+    /// If a node restarts abruptly without journaling `Exited` and reconnects
+    /// with `runningAgents: []`, `ReplayComplete` ends any still-live pre-bind
+    /// sink with `node-shutting-down` and records a prior generation so
+    /// enrollment knows the node has already reconnected. Pending node resumes
+    /// also keep `link_wanted()` true so the connector keeps redialing.
+    #[tokio::test]
+    async fn replay_complete_ends_orphaned_sinks_and_pending_resumes_keep_link_wanted() {
+        use intent_core::agent_runtime::AgentRuntime as _;
+        let backend = Backend::new().await;
+        let mut machine = backend.machine().await;
+        let node = backend.expose(&mut machine).await;
+        let repo = tempfile::tempdir().unwrap();
+        workspace_at(&backend, repo.path()).await;
+        node.connect().await.unwrap();
+        let link1 = machine.accept().await;
+        link1.replay_complete(0).await;
+        bound(&node).await;
+
+        let agent_id = AgentId::from("agent-orphan-restart");
+        let runtime = node
+            .launch(super::stop_acks::launch_of(&agent_id))
+            .await
+            .unwrap();
+        let activity = intent_acp::session::ActivityTracker::new();
+        let prompt_task = tokio::spawn({
+            let runtime = runtime.clone();
+            async move {
+                runtime
+                    .prompt("s1", super::text_prompt("work"), &activity)
+                    .await
+            }
+        });
+        // Close link 1 without journaling `Exited` (simulates SIGKILL / crash).
+        link1.link.close();
+
+        // Node restarts and binds link 2 with `running_agents: []`.
+        let link2 = machine.accept().await;
+        let gen2 = link2.hello.binding.generation.0;
+        assert!(gen2 >= 2, "expected second link generation, got {gen2}");
+        link2.replay_complete(0).await;
+
+        let err = tokio::time::timeout(wait(), prompt_task)
+            .await
+            .expect("orphaned prompt ends at ReplayComplete")
+            .unwrap()
+            .expect_err("orphaned prompt fails with node-shutting-down");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("node-agent-not-running: node-shutting-down"),
+            "expected node-shutting-down error, got: {msg}"
+        );
+        let exit_gen = node
+            .take_shutdown_exit_generation(&agent_id)
+            .expect("shutdown exit generation recorded");
+        assert!(
+            exit_gen < gen2,
+            "orphan exit generation ({exit_gen}) must be strictly less than new link generation ({gen2})"
+        );
+
+        // Pending node resumes keep `link_wanted()` true even with 0 live agents.
+        drop(runtime);
+        let feature = backend.services.remote_feature().unwrap();
+        feature.note_pending_node_resume(&machine.id(), &agent_id);
+        assert!(
+            node.link_wanted(),
+            "pending node resume must keep link wanted"
+        );
+        feature.clear_pending_node_resume(&agent_id);
+        node.shutdown();
+    }
+
+    /// A fresh `RemoteNode::launch` attaches its sink before `link_within`
+    /// resolves. When the link binds and sends `ReplayComplete` with
+    /// `runningAgents: []`, the freshly launched runtime must NOT be killed by
+    /// orphan detection.
+    #[tokio::test]
+    async fn fresh_launch_attached_before_link_binds_survives_replay_complete() {
+        let backend = Backend::new().await;
+        let mut machine = backend.machine().await;
+        let node = backend.expose(&mut machine).await;
+        let repo = tempfile::tempdir().unwrap();
+        workspace_at(&backend, repo.path()).await;
+
+        let agent_id = AgentId::from("agent-fresh-cold-launch");
+        let launch_task = tokio::spawn({
+            let node = node.clone();
+            let agent_id = agent_id.clone();
+            async move { node.launch(super::stop_acks::launch_of(&agent_id)).await }
+        });
+
+        let mut link = machine.accept().await;
+        // Send ReplayComplete with `running_agents: []` right as the cold
+        // launch is waiting to send `Launch` on this newly published link.
+        link.replay_complete(0).await;
+
+        let runtime = tokio::time::timeout(wait(), launch_task)
+            .await
+            .expect("cold launch finishes")
+            .unwrap()
+            .expect("cold launch succeeds");
+
+        let launched = link
+            .expect(|frame| match frame {
+                LinkFrame::Launch(cmd) if cmd.agent_id == agent_id => Some(()),
+                _ => None,
+            })
+            .await;
+        assert_eq!(launched, ());
+        // Allow any ReplayComplete processing to settle, then confirm the fresh
+        // launch was not killed as an orphan.
+        link.journal(super::note(1, &agent_id, "alive")).await;
+        link.acked(1).await;
+        assert!(
+            runtime.is_running(),
+            "fresh launch attached before bind must survive ReplayComplete"
+        );
+        assert!(
+            node.take_shutdown_exit_generation(&agent_id).is_none(),
+            "fresh launch must not record a shutdown exit generation"
+        );
+        node.shutdown();
+    }
+
     /// intent-hq/intent#10944: ending remote agents without a `JournalBody::Exited`
     /// record (`processes_lost`, `final_stop`) still notifies `agent_worker_exited`
     /// so `AgentWorkers` entries never leak and permanently block idle updates.
@@ -4606,4 +4838,517 @@ mod home_stops {
         );
         node.shutdown();
     }
+
+    /// Pre-commit deferral keeps an already-running resend worker on the same
+    /// machine from sending a self-archiving agent's newly committed `home_stop`
+    /// during the commit-to-`send_workspace_stops` gap, and dropping an unused
+    /// hold on a failed archive releases the deferral immediately.
+    #[tokio::test]
+    async fn a_self_archive_deferral_blocks_resends_across_the_commit_to_send_gap() {
+        use intent_core::agent_runtime::AgentRuntime as _;
+        use intent_core::remote_launch::{
+            RemoteAgentRecord, RemotePlacementView, REMOTE_PLACEMENT_METADATA_KEY,
+        };
+        use intent_core::{AgentSession, AgentStatus};
+
+        let backend = Backend::new().await;
+        let mut machine = backend.machine().await;
+        let node = backend.expose(&mut machine).await;
+        let repo = tempfile::tempdir().unwrap();
+        workspace_at(&backend, repo.path()).await;
+        backend
+            .store()
+            .insert_workspace(&intent_core::Workspace {
+                id: WorkspaceId::from("ws-other"),
+                title: "ws-other".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Seed another pending stop on the same machine so its resend worker is
+        // already ticking every 200 ms before the self-archive commits.
+        let other_stop = HomeStopRecord::new(
+            WorkspaceId::from("ws-other"),
+            HomeId::from("h-other"),
+            machine.id(),
+            HomeStopReason::Retired,
+            &intent_core::now_iso(),
+        );
+        backend.store().record_home_stop(&other_stop).await.unwrap();
+
+        node.connect().await.unwrap();
+        let mut link = machine.accept().await;
+        link.replay_complete(0).await;
+        bound(&node).await;
+        // Consume the initial bind send of `h-other`; resend worker is now active.
+        assert_eq!(sent_stop(&mut link).await.home_id, HomeId::from("h-other"));
+
+        let home_id = HomeId::from("h-self-archive");
+        backend
+            .store()
+            .set_workspace_home(
+                &workspace(),
+                &intent_core::WorkspaceHome {
+                    home_id: home_id.clone(),
+                    node_id: Some(machine.id()),
+                    cloud_machine_id: None,
+                    name: "Machine".into(),
+                    state: intent_core::HomeState::Attached,
+                    since: intent_core::now_iso(),
+                    last_backup_at: None,
+                    backup_warning: false,
+                    setup: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let agent_id = AgentId::from("agent-self-archive");
+        let now = intent_core::now_iso();
+        let view = RemotePlacementView {
+            node_id: machine.id(),
+            lease_id: node.status().lease_id,
+            node_name: "Machine".into(),
+            placement: intent_core::placement::AgentPlacement {
+                target: Some(intent_core::placement::PlacementTarget::Remote),
+                node_id: Some(machine.id()),
+                ..Default::default()
+            },
+            effective_isolation: intent_core::remote_launch::EffectiveIsolation::Isolated,
+            placement_error: None,
+            base_commit: "deadbeef".into(),
+            submodules: None,
+            setup: None,
+            setup_script: None,
+            skills: None,
+            shared_checkout_of: None,
+            parent_work: None,
+            launched_on: None,
+            launched_machine_sign_in: None,
+            cloud_start: None,
+            home_checkout: Some(home_id.clone()),
+        };
+        backend
+            .store()
+            .insert_agent_session(&AgentSession {
+                id: agent_id.clone(),
+                workspace_id: workspace(),
+                name: "SelfArchiver".into(),
+                status: AgentStatus::Active,
+                metadata: Some(serde_json::json!({
+                    REMOTE_PLACEMENT_METADATA_KEY: view,
+                })),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        backend
+            .store()
+            .record_remote_agent(&RemoteAgentRecord {
+                agent_id: agent_id.clone(),
+                workspace_id: workspace(),
+                node_id: machine.id(),
+                lease_id: node.status().lease_id,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+
+        // Dropping an unused hold (e.g. failed/refused archive) clears deferral.
+        let aborted_hold = crate::homes::prepare_self_archive_home_stop(
+            &backend.services,
+            &workspace(),
+            Some(&agent_id),
+        )
+        .await
+        .expect("hold created before commit");
+        assert!(node.is_home_stop_deferred(&home_id));
+        drop(aborted_hold);
+        assert!(
+            !node.is_home_stop_deferred(&home_id),
+            "dropping an unused hold must release the deferral"
+        );
+
+        // Attach a live turn for the calling agent on the node.
+        let runtime = node
+            .launch(super::stop_acks::launch_of(&agent_id))
+            .await
+            .unwrap();
+        let activity = intent_acp::session::ActivityTracker::new();
+        let prompt_task = tokio::spawn({
+            let runtime = runtime.clone();
+            async move {
+                runtime
+                    .prompt("s1", super::text_prompt("archive"), &activity)
+                    .await
+            }
+        });
+        let turn_id = link
+            .expect(|frame| match frame {
+                LinkFrame::Prompt { turn_id, .. } => Some(turn_id),
+                _ => None,
+            })
+            .await;
+
+        // Pre-register the deferral BEFORE committing the archive transaction.
+        let hold = crate::homes::prepare_self_archive_home_stop(
+            &backend.services,
+            &workspace(),
+            Some(&agent_id),
+        )
+        .await
+        .expect("hold created before commit");
+        backend
+            .store()
+            .archive_workspace_detaching_guests(&workspace(), &intent_core::now_iso())
+            .await
+            .unwrap();
+
+        // Wait through two resend ticks of `h-other` during the commit-to-send
+        // gap: `h-self-archive` must NEVER be sent while deferred.
+        for _ in 0..2 {
+            let stop = sent_stop(&mut link).await;
+            assert_eq!(
+                stop.home_id,
+                HomeId::from("h-other"),
+                "deferred self-archive home stop leaked during commit-to-send gap: {stop:?}"
+            );
+        }
+
+        // Hand the hold off to `send_workspace_stops`; still suppressed while
+        // the calling agent's turn is open.
+        crate::homes::send_workspace_stops(&backend.services, &workspace(), Some(hold)).await;
+        let stop = sent_stop(&mut link).await;
+        assert_eq!(
+            stop.home_id,
+            HomeId::from("h-other"),
+            "deferred self-archive home stop leaked while turn was active: {stop:?}"
+        );
+
+        // Acknowledge `h-other` and end the calling agent's turn: `h-self-archive`
+        // must now be dispatched.
+        ack(
+            &link,
+            &other_stop,
+            &other_stop.stop_id,
+            HomeStopOutcome::Removed,
+        )
+        .await;
+        link.link
+            .send(&LinkFrame::Journal(super::turn_ended(
+                1, &agent_id, &turn_id, None,
+            )))
+            .await
+            .unwrap();
+        prompt_task.await.unwrap().unwrap();
+
+        let self_stop = tokio::time::timeout(wait(), async {
+            loop {
+                let stop = sent_stop(&mut link).await;
+                if stop.home_id == home_id {
+                    return stop;
+                }
+            }
+        })
+        .await
+        .expect("self-archive home stop goes out once caller's turn ends");
+        assert_eq!(self_stop.reason, HomeStopReason::Retired);
+        node.shutdown();
+    }
+
+    /// Unarchive home restoration holds the archive fence across its state
+    /// re-check and writes: a concurrent archive during the retired-stop wait
+    /// prevents attaching a home to the archived workspace, and duplicate
+    /// concurrent manual unarchives create exactly one home and bind agents
+    /// consistently to it.
+    #[tokio::test]
+    async fn unarchive_home_restoration_fences_against_concurrent_archive_and_duplicate_unarchive()
+    {
+        use intent_core::remote_launch::{RemotePlacementView, REMOTE_PLACEMENT_METADATA_KEY};
+        use intent_core::{AgentSession, AgentStatus, WorkspaceApi};
+
+        let backend = Backend::orchestrator().await;
+        let mut machine = backend.machine().await;
+        let node = backend.expose(&mut machine).await;
+        let repo = tempfile::tempdir().unwrap();
+        committed_repo(repo.path());
+        workspace_at(&backend, repo.path()).await;
+
+        node.connect().await.unwrap();
+        let mut link = machine.accept().await;
+        link.replay_complete(0).await;
+        bound(&node).await;
+
+        // Place a home-sharing agent so we also verify consistent rebinding.
+        let agent_id = AgentId::from("agent-unarchive-race");
+        let now = intent_core::now_iso();
+        let view = RemotePlacementView {
+            node_id: machine.id(),
+            lease_id: node.status().lease_id,
+            node_name: "Machine".into(),
+            placement: intent_core::placement::AgentPlacement {
+                target: Some(intent_core::placement::PlacementTarget::Remote),
+                node_id: Some(machine.id()),
+                ..Default::default()
+            },
+            effective_isolation: intent_core::remote_launch::EffectiveIsolation::Isolated,
+            placement_error: None,
+            base_commit: "deadbeef".into(),
+            submodules: None,
+            setup: None,
+            setup_script: None,
+            skills: None,
+            shared_checkout_of: None,
+            parent_work: None,
+            launched_on: None,
+            launched_machine_sign_in: None,
+            cloud_start: None,
+            home_checkout: Some(HomeId::from("h-initial")),
+        };
+        backend
+            .store()
+            .insert_agent_session(&AgentSession {
+                id: agent_id.clone(),
+                workspace_id: workspace(),
+                name: "Sharer".into(),
+                status: AgentStatus::RuntimeIdle,
+                metadata: Some(serde_json::json!({
+                    REMOTE_PLACEMENT_METADATA_KEY: view,
+                })),
+                created_at: now.clone(),
+                updated_at: now,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // --- Sub-case 1: concurrent archive during unarchive's stop wait ---
+        backend
+            .store()
+            .set_workspace_home(
+                &workspace(),
+                &intent_core::WorkspaceHome {
+                    home_id: HomeId::from("h-initial"),
+                    node_id: Some(machine.id()),
+                    cloud_machine_id: None,
+                    name: "Machine".into(),
+                    state: intent_core::HomeState::Attached,
+                    since: intent_core::now_iso(),
+                    last_backup_at: None,
+                    backup_warning: false,
+                    setup: None,
+                },
+            )
+            .await
+            .unwrap();
+        backend
+            .store()
+            .archive_workspace_detaching_guests(&workspace(), &intent_core::now_iso())
+            .await
+            .unwrap();
+        let pending_stop = backend
+            .store()
+            .get_home_stop(&HomeId::from("h-initial"))
+            .await
+            .unwrap()
+            .expect("archive recorded pending stop");
+
+        // Start unarchive: it flips `archived = false`, releases the first fence,
+        // and pauses in `wait_retired_home_stops` while `h-initial` is unacked.
+        let unarchive_svc = backend.services.clone();
+        let unarchive_task = tokio::spawn(async move {
+            with_caller(
+                Caller::Daemon,
+                WorkspaceApi::unarchive_workspace(&unarchive_svc, workspace()),
+            )
+            .await
+        });
+        tokio::time::timeout(wait(), async {
+            while backend
+                .store()
+                .get_workspace(&workspace())
+                .await
+                .unwrap()
+                .archived
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("unarchive flipped workspace active before stop wait");
+
+        // Archive again while unarchive is waiting on `h-initial`.
+        with_caller(
+            Caller::Daemon,
+            WorkspaceApi::archive_workspace(&backend.services, workspace(), None),
+        )
+        .await
+        .unwrap();
+        // Now ack `h-initial` so `wait_retired_home_stops` returns and
+        // `restore_unarchived_workspace_home` acquires `archive_fence`.
+        ack(
+            &link,
+            &pending_stop,
+            &pending_stop.stop_id,
+            HomeStopOutcome::Removed,
+        )
+        .await;
+        unarchive_task.await.unwrap().unwrap();
+        assert!(
+            backend
+                .store()
+                .get_workspace(&workspace())
+                .await
+                .unwrap()
+                .archived,
+            "workspace must remain archived"
+        );
+        assert!(
+            backend
+                .store()
+                .get_workspace_home(&workspace())
+                .await
+                .unwrap()
+                .is_none(),
+            "unarchive must not attach a home to a concurrently re-archived workspace"
+        );
+
+        // --- Sub-case 2: duplicate concurrent manual unarchives ---
+        let s1 = backend.services.clone();
+        let s2 = backend.services.clone();
+        let (r1, r2) = tokio::join!(
+            with_caller(
+                Caller::Daemon,
+                WorkspaceApi::unarchive_workspace(&s1, workspace())
+            ),
+            with_caller(
+                Caller::Daemon,
+                WorkspaceApi::unarchive_workspace(&s2, workspace())
+            ),
+        );
+        r1.unwrap();
+        r2.unwrap();
+
+        let restored = backend
+            .store()
+            .get_workspace_home(&workspace())
+            .await
+            .unwrap()
+            .expect("duplicate manual unarchive restores one home");
+
+        // Collect `HomeOpen` frames sent to the machine: wait for the first
+        // open, then drain any trailing open briefly to prove no second home
+        // ID was leaked.
+        let mut opened_ids = Vec::new();
+        let first = link
+            .expect(|frame| match frame {
+                LinkFrame::HomeOpen(open) => Some(open),
+                _ => None,
+            })
+            .await;
+        opened_ids.push(first.home_id.clone());
+        link.link
+            .send(&LinkFrame::HomeOpenReply(
+                intent_core::node_link::HomeOpenReply {
+                    request_id: first.request_id,
+                    workspace_id: first.workspace_id,
+                    home_id: first.home_id,
+                    outcome: intent_core::node_link::HomeOpenOutcome::Ready,
+                    error: None,
+                },
+            ))
+            .await
+            .unwrap();
+        while let Ok(Some(LinkEvent::Frame(frame))) = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(200)),
+            link.events.recv(),
+        )
+        .await
+        {
+            if let LinkFrame::HomeOpen(open) = frame {
+                opened_ids.push(open.home_id.clone());
+            }
+        }
+        assert!(
+            !opened_ids.is_empty(),
+            "restored home should send HomeOpen to the machine"
+        );
+        assert!(
+            opened_ids.iter().all(|id| id == &restored.home_id),
+            "duplicate unarchives must not open multiple home IDs: {opened_ids:?} vs {:?}",
+            restored.home_id
+        );
+
+        let session = backend
+            .store()
+            .get_agent_session_summary(&agent_id)
+            .await
+            .unwrap();
+        let updated_view = RemotePlacementView::from_metadata(session.metadata.as_ref()).unwrap();
+        assert_eq!(
+            updated_view.home_checkout.as_ref(),
+            Some(&restored.home_id),
+            "agent must be bound to the single restored home"
+        );
+        node.shutdown();
+    }
+}
+
+/// A steer whose answer a link drop lost is resent with the same request id
+/// on the next link, so the machine can answer it once instead of injecting
+/// it again, and the caller gets that answer rather than a failure that
+/// would queue the content a second time.
+#[tokio::test]
+async fn a_steer_lost_to_a_link_drop_is_resent_with_its_request_id() {
+    let (mut machine, _backend, node) = exposed().await;
+    let agent = AgentId::new();
+    let runtime = node.attach(&agent, &workspace());
+    let mut first = machine.accept().await;
+    first.replay_complete(0).await;
+    bound(&node).await;
+
+    let steer = {
+        let runtime = runtime.clone();
+        tokio::spawn(async move { runtime.steer("s", text_prompt("also this")).await })
+    };
+    let sent = first
+        .expect(|frame| match frame {
+            LinkFrame::Steer(request) if request.agent_id == agent => Some(request),
+            _ => None,
+        })
+        .await;
+    // The machine took it, but the link drops before its answer.
+    first.link.close();
+
+    let mut second = machine.accept().await;
+    second.replay_complete(0).await;
+    let resent = second
+        .expect(|frame| match frame {
+            LinkFrame::Steer(request) if request.agent_id == agent => Some(request),
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        resent, sent,
+        "the same request, so the machine answers it once"
+    );
+    second
+        .link
+        .send(&LinkFrame::SteerReply(SteerReply {
+            request_id: resent.request_id,
+            injected: true,
+            error: None,
+        }))
+        .await
+        .unwrap();
+    let injected = tokio::time::timeout(wait(), steer)
+        .await
+        .expect("the steer is answered")
+        .unwrap()
+        .expect("an answered steer is no failure");
+    assert!(injected, "the caller learns the content was injected");
+    node.shutdown();
 }

@@ -82,7 +82,7 @@ async fn new_folder_is_created_without_git_and_marked_plain() {
     );
     assert!(ws.plain_folder);
     // The canonical folder is stored (§5.1 data safety).
-    let canonical = std::fs::canonicalize(&folder).expect("canonical");
+    let canonical = intent_core::canonicalize(&folder).expect("canonical");
     assert_eq!(ws.repository_path.as_deref(), canonical.to_str());
     assert_eq!(
         ws.worktree_path, None,

@@ -595,7 +595,8 @@ impl PlacementUnavailable {
     pub fn message(&self) -> String {
         let message = self.bare_message();
         match &self.hint {
-            Some(hint) => format!("{message} {hint}"),
+            Some(hint) if message.ends_with(['.', '!', '?']) => format!("{message} {hint}"),
+            Some(hint) => format!("{message}. {hint}"),
             None => message,
         }
     }

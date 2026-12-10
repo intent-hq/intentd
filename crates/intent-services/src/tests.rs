@@ -17488,6 +17488,8 @@ pub(crate) mod pr {
     mod discovery_http;
     mod git_root_maintenance;
     mod idle_refresh;
+    mod idle_refresh_lag;
+    mod pr_refresh_job;
 
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -19765,13 +19767,12 @@ pub(crate) mod pr {
 
     #[tokio::test]
     async fn refresh_all_discovers_unlinked_workspaces() {
-        // STAB-3 regression test: `refresh_all_workspace_prs()` (the background
-        // 60s loop) should discover and link PRs for unlinked workspaces, not just
-        // refresh already-linked ones. Without the fix, the background loop
+        // STAB-3 regression test: the background PR refresh (the `pr.refresh`
+        // job) should discover and link PRs for unlinked workspaces, not just
+        // refresh already-linked ones. Without the fix, the background refresh
         // skipped workspaces with `pr_number.is_none()`, so discovery was
         // on-demand only. This test asserts that an unlinked workspace on branch X
-        // with an open PR whose head ref is X gets linked when
-        // `refresh_all_workspace_prs()` runs (simulating the background loop).
+        // with an open PR whose head ref is X gets linked when its job runs.
         let forge = StubForge {
             discover: true,
             ..Default::default()
@@ -19782,8 +19783,8 @@ pub(crate) mod pr {
         let before = svc.store().get_workspace(&ws_id).await.unwrap();
         assert_eq!(before.pr_number, None);
 
-        // Run the same sweep the background loop runs (tick 0 = full sweep).
-        svc.refresh_all_workspace_prs().await;
+        // Run the due job, as a runner pass would.
+        svc.run_due_pr_refresh_jobs().await;
 
         // After the sweep the workspace is linked to PR #42.
         let after = svc.store().get_workspace(&ws_id).await.unwrap();
@@ -19810,7 +19811,7 @@ pub(crate) mod pr {
         };
         let (_t, svc, ws_id) = refresh_setup(forge, "feature", None, false).await;
 
-        svc.refresh_all_workspace_prs().await;
+        svc.run_due_pr_refresh_jobs().await;
         let after = svc.store().get_workspace(&ws_id).await.unwrap();
         assert_eq!(after.pr_number, Some(42));
         let evs = svc
@@ -19819,43 +19820,6 @@ pub(crate) mod pr {
             .await
             .unwrap();
         assert_eq!(evs.len(), 1);
-    }
-
-    #[expect(clippy::similar_names)] // deliberate parallel naming across the scenario's instances
-    #[tokio::test]
-    async fn refresh_all_pauses_between_workspaces() {
-        // Inter-workspace pause (intent-hq/monorepo#703): the sweep sleeps
-        // `SWEEP_INTER_WORKSPACE_PAUSE` after each workspace so it never
-        // monopolizes SQLite pool slots — and still completes correctly over
-        // several workspaces. `tokio::time::sleep` guarantees at least the
-        // requested duration, so the wall-clock lower bound proves the pause
-        // is wired. (Paused time is unusable here: auto-advance trips sqlx's
-        // pool-acquire timeout.)
-        let forge = StubForge {
-            discover: true,
-            ..Default::default()
-        };
-        let (_t, svc, ws_id) = refresh_setup(forge, "feature", None, false).await;
-        let ws2_id = WorkspaceId::new();
-        let mut ws2 = workspace(&ws2_id);
-        ws2.branch = "feature".to_string();
-        ws2.repository_owner = Some("o".into());
-        ws2.repository_name = Some("r".into());
-        ws2.updated_at = now_iso();
-        svc.store().insert_workspace(&ws2).await.expect("ws2");
-
-        let start = std::time::Instant::now();
-        svc.refresh_all_workspace_prs().await;
-        assert!(
-            start.elapsed() >= crate::SWEEP_INTER_WORKSPACE_PAUSE * 2,
-            "sweep should pause between each of the 2 workspaces"
-        );
-
-        // Both workspaces were linked despite the pauses.
-        for id in [&ws_id, &ws2_id] {
-            let after = svc.store().get_workspace(id).await.unwrap();
-            assert_eq!(after.pr_number, Some(42));
-        }
     }
 
     /// Regression for intent-hq/monorepo#2094 (intent-hq/monorepo#1988
@@ -19871,9 +19835,9 @@ pub(crate) mod pr {
             hang_get_pr: Some(42),
             ..Default::default()
         };
-        // The hung workspace is inserted FIRST so the sweep (created_at
-        // order) hits the hang before the healthy workspace — forward
-        // progress past the hang is exactly what the test proves. It is
+        // The hung workspace's row is made due first (below) so the runs hit
+        // the hang before the healthy workspace — forward progress past the
+        // hang is exactly what the test proves. It is
         // linked to PR #42, whose `get_pr` pends forever; the healthy
         // workspace is unlinked and discovers via `list_prs`, which stays
         // responsive.
@@ -19891,8 +19855,16 @@ pub(crate) mod pr {
         healthy.repository_name = Some("r".into());
         healthy.updated_at = now_iso();
         svc.store().insert_workspace(&healthy).await.expect("ws2");
+        // Due jobs run in due-time order (ties by random workspace id).
+        svc.store()
+            .make_job_due_before(
+                (crate::pr_refresh_job::PR_REFRESH_JOB, hung_id.as_str()),
+                (crate::pr_refresh_job::PR_REFRESH_JOB, healthy_id.as_str()),
+            )
+            .await
+            .unwrap();
 
-        svc.refresh_all_workspace_prs().await;
+        svc.run_due_pr_refresh_jobs().await;
 
         // The hung workspace was skipped untouched: no status persisted, no
         // event emitted.
@@ -20854,7 +20826,7 @@ pub(crate) mod pr {
         intent_core::WorkspaceGitRoot {
             id: intent_core::WorkspaceGitRootId::new(),
             workspace_id: ws_id.clone(),
-            path: std::fs::canonicalize(dir)
+            path: intent_core::canonicalize(dir)
                 .unwrap()
                 .to_string_lossy()
                 .into_owned(),
@@ -23116,7 +23088,7 @@ pub(crate) mod pr {
         let (_t, svc, _) = refresh_setup(StubForge::default(), "feature", Some(42), false).await;
         let svc = svc.with_source_control(sc);
         let traffic = Traffic::default();
-        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs()).await;
+        with_traffic(traffic.clone(), svc.run_due_pr_refresh_jobs()).await;
         assert!(svc.sweeps_rate_limited().await);
         let snapshot = traffic.snapshot();
         let probes = snapshot
@@ -23128,7 +23100,7 @@ pub(crate) mod pr {
             .counts
             .keys()
             .all(|(caller, _)| *caller == Caller::WorkspaceRefresh));
-        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs()).await;
+        with_traffic(traffic.clone(), svc.run_due_pr_refresh_jobs()).await;
         assert_eq!(
             traffic.snapshot(),
             snapshot,
@@ -23188,7 +23160,7 @@ pub(crate) mod pr {
         svc.pause_forge_budget_for(std::time::Duration::from_secs(300), true)
             .await;
         let traffic = Traffic::default();
-        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs()).await;
+        with_traffic(traffic.clone(), svc.run_due_pr_refresh_jobs()).await;
         assert!(
             svc.sweeps_rate_limited().await,
             "unknown quota must not lift the pause"
@@ -23204,7 +23176,7 @@ pub(crate) mod pr {
             1,
             "paused recovery must not refresh PRs"
         );
-        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs()).await;
+        with_traffic(traffic.clone(), svc.run_due_pr_refresh_jobs()).await;
         assert_eq!(
             traffic.snapshot(),
             snapshot,
@@ -23257,16 +23229,16 @@ pub(crate) mod pr {
         assert_eq!(*sc.seen_reset_probes.lock().unwrap(), 1);
     }
 
-    /// The PR-refresh sweep shares the same global gate: a rate-limited
-    /// workspace refresh pauses the forge work for every subsequent
-    /// workspace in this and later sweeps (until the window resets), while
-    /// the sweep itself keeps running its local, forge-free steps. A paused
-    /// tick spends exactly one shared quota probe on the early-lift check; a
-    /// host without a `remaining` signal never lifts early.
+    /// The forge rate limit (monorepo#2961): one workspace's rate-limited
+    /// refresh pauses the forge work of every other workspace's run (until
+    /// the window resets). Each paused run consults the shared quota probe
+    /// for the early lift once; a host without a `remaining` signal never
+    /// lifts early. A paused run is deferred, not failed.
     #[tokio::test]
-    async fn pr_refresh_sweep_rate_limit_pauses_all_workspaces() {
+    async fn pr_refresh_rate_limit_pauses_all_workspaces() {
         let tmp = TempDb::new();
         let store = Store::open(&tmp.path).await.expect("open store");
+        let mut ids = Vec::new();
         for _ in 0..2 {
             let ws_id = WorkspaceId::new();
             let mut ws = workspace(&ws_id);
@@ -23276,6 +23248,7 @@ pub(crate) mod pr {
             ws.pr_number = Some(42);
             ws.updated_at = now_iso();
             store.insert_workspace(&ws).await.expect("ws");
+            ids.push(ws_id);
         }
         let sc = Arc::new(StubForge {
             rate_limited: true,
@@ -23284,26 +23257,43 @@ pub(crate) mod pr {
         });
         let svc = Services::new_isolated(store).with_source_control(sc.clone());
 
-        svc.refresh_all_workspace_prs().await;
+        assert_eq!(svc.run_due_pr_refresh_jobs().await, 2);
         assert_eq!(
             sc.seen_get_pr.lock().unwrap().len(),
             1,
             "the first workspace's rate-limited refresh pauses the rest"
         );
-        assert_eq!(*sc.seen_reset_probes.lock().unwrap(), 1);
-
-        // The next tick is still inside the pause window: zero forge calls,
-        // one probe for the early lift (no `remaining` → deadline kept).
-        svc.refresh_all_workspace_prs().await;
-        assert_eq!(sc.seen_get_pr.lock().unwrap().len(), 1);
+        // The pause's probe, then the second run's early-lift probe.
         assert_eq!(*sc.seen_reset_probes.lock().unwrap(), 2);
+        for id in &ids {
+            let row = svc
+                .store()
+                .job_status(crate::pr_refresh_job::PR_REFRESH_JOB, id.as_str())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.attempt, 0, "a paused run is not a failure");
+            assert!(row.last_error.is_none());
+        }
+
+        // The next runs are still inside the pause window: zero forge
+        // calls, one probe each for the early lift (no `remaining` →
+        // deadline kept).
+        let clock = intent_store::JobTestClock::start(svc.store().clone());
+        clock
+            .advance(std::time::Duration::from_secs(3600))
+            .await
+            .unwrap();
+        assert_eq!(svc.run_due_pr_refresh_jobs().await, 2);
+        assert_eq!(sc.seen_get_pr.lock().unwrap().len(), 1);
+        assert_eq!(*sc.seen_reset_probes.lock().unwrap(), 4);
         assert!(svc.sweeps_rate_limited().await, "the deadline stands");
     }
 
-    /// A paused PR-refresh tick whose probe reports the quota recovered
-    /// lifts the pause and successfully refreshes in the SAME tick.
+    /// A paused PR-refresh run whose probe reports the quota recovered
+    /// lifts the pause and successfully refreshes in the SAME run.
     #[tokio::test]
-    async fn pr_refresh_sweep_lifts_the_pause_early_when_the_quota_recovered() {
+    async fn pr_refresh_lifts_the_pause_early_when_the_quota_recovered() {
         let tmp = TempDb::new();
         let store = Store::open(&tmp.path).await.expect("open store");
         let ws_id = WorkspaceId::new();
@@ -23323,7 +23313,7 @@ pub(crate) mod pr {
         });
         let svc = Services::new_isolated(store).with_source_control(sc.clone());
 
-        svc.refresh_all_workspace_prs().await;
+        svc.run_due_pr_refresh_jobs().await;
         assert_eq!(sc.seen_get_pr.lock().unwrap().len(), 1);
         assert_eq!(*sc.seen_reset_probes.lock().unwrap(), 1);
         assert!(
@@ -23331,31 +23321,26 @@ pub(crate) mod pr {
             "exhaustion opened the pause"
         );
 
-        // Keep the service and its existing gate, but let the forge report
-        // a genuinely recovered window and successful PR reads on tick 1.
+        // Keep the service and its existing pause, but let the forge report
+        // a genuinely recovered window and successful PR reads. The paused
+        // run deferred the row at most an interval; its next run is due then.
         let recovered = Arc::new(StubForge {
             rate_limit_remaining: Some(5_000),
             rate_limit_limit: Some(5_000),
             ..Default::default()
         });
         let svc = svc.with_source_control(recovered.clone());
-        svc.refresh_all_workspace_prs().await;
-        assert!(
-            !svc.sweeps_rate_limited().await,
-            "the recovered quota lifts the pause"
-        );
-        assert!(
-            recovered.seen_get_pr.lock().unwrap().is_empty(),
-            "recovery does not bypass automatic retry admission"
-        );
-        // Tick 1 is one minute later in production; quota recovery does not
-        // bypass the new per-workspace automatic attempt cadence.
-        svc.age_automatic_pr_refresh(&ws_id, 60);
-        svc.refresh_all_workspace_prs().await;
+        let clock = intent_store::JobTestClock::start(svc.store().clone());
+        assert_eq!(svc.run_due_pr_refresh_jobs().await, 0, "not due yet");
+        clock
+            .advance(std::time::Duration::from_secs(3600))
+            .await
+            .unwrap();
+        assert_eq!(svc.run_due_pr_refresh_jobs().await, 1);
         assert_eq!(
             *recovered.seen_get_pr.lock().unwrap(),
             vec![42],
-            "the lifted tick refreshes instead of skipping"
+            "the lifted run refreshes instead of skipping"
         );
         assert_eq!(*recovered.seen_reset_probes.lock().unwrap(), 1);
         assert!(
@@ -23449,8 +23434,17 @@ pub(crate) mod pr {
             ..Default::default()
         });
         let svc = Services::new_isolated(store).with_source_control(sc.clone());
+        // Due jobs run in due-time order (ties by random workspace id), so
+        // make the first workspace's row due earliest.
+        svc.store()
+            .make_job_due_before(
+                (crate::pr_refresh_job::PR_REFRESH_JOB, ids[0].as_str()),
+                (crate::pr_refresh_job::PR_REFRESH_JOB, ids[1].as_str()),
+            )
+            .await
+            .unwrap();
 
-        svc.refresh_all_workspace_prs().await;
+        svc.run_due_pr_refresh_jobs().await;
         assert_eq!(
             sc.seen_get_pr.lock().unwrap().len(),
             1,
@@ -23461,7 +23455,7 @@ pub(crate) mod pr {
         assert_eq!(ws.pr_status, Some(intent_core::PullRequestStatus::Merged));
 
         // The next tick is still inside the pause window: zero forge calls.
-        svc.refresh_all_workspace_prs().await;
+        svc.run_due_pr_refresh_jobs().await;
         assert_eq!(sc.seen_get_pr.lock().unwrap().len(), 1);
     }
 
@@ -26264,9 +26258,7 @@ mod file_tracking {
         assert!(msg.contains("did not match any files"), "got: {msg}");
         assert!(
             msg.contains(
-                &secondary
-                    .dir
-                    .canonicalize()
+                &intent_core::canonicalize(&secondary.dir)
                     .unwrap()
                     .to_string_lossy()
                     .to_string()
@@ -26290,7 +26282,9 @@ mod file_tracking {
         // Mixed set: a relative file that exists in the root plus an absolute
         // path that exists but is outside it — no hint (the old join-based
         // check matched the absolute path against any root).
-        let outside = repo.dir.canonicalize().unwrap().join("README.md");
+        let outside = intent_core::canonicalize(&repo.dir)
+            .unwrap()
+            .join("README.md");
         std::fs::write(&outside, "outside the root\n").unwrap();
         let err = svc
             .git_agent_commit(
@@ -26313,7 +26307,9 @@ mod file_tracking {
 
         // An absolute path inside the root counts via containment, so the
         // hint still fires for a mixed relative + in-root-absolute set.
-        let inside = secondary.dir.canonicalize().unwrap().join("root-only.txt");
+        let inside = intent_core::canonicalize(&secondary.dir)
+            .unwrap()
+            .join("root-only.txt");
         let err = svc
             .git_agent_commit(
                 ws,
@@ -27963,7 +27959,7 @@ mod file_tracking {
         assert_eq!(row["workspaceId"], ws_id.0);
         assert_eq!(
             row["path"],
-            std::fs::canonicalize(&secondary.dir)
+            intent_core::canonicalize(&secondary.dir)
                 .unwrap()
                 .to_string_lossy()
                 .into_owned()
@@ -28030,7 +28026,7 @@ mod file_tracking {
             .unwrap();
         assert_eq!(
             row["path"],
-            std::fs::canonicalize(&nested)
+            intent_core::canonicalize(&nested)
                 .unwrap()
                 .to_string_lossy()
                 .into_owned(),
@@ -34589,7 +34585,7 @@ mod file_ops_service {
         let ws = WorkspaceId::new();
 
         let dir_guard = test_tempdir("intentd-fileapi-");
-        let dir = std::fs::canonicalize(dir_guard.path()).unwrap();
+        let dir = intent_core::canonicalize(dir_guard.path()).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
         store.insert_workspace(&w).await.expect("ws");
@@ -34642,7 +34638,7 @@ mod file_ops_service {
         let chief = WorkspaceId::from_string(intent_core::CHIEF_WORKSPACE_ID);
 
         let data_guard = test_tempdir("intentd-chief-files-");
-        let data_dir = std::fs::canonicalize(data_guard.path()).unwrap();
+        let data_dir = intent_core::canonicalize(data_guard.path()).unwrap();
         let chief_root = intent_core::chief_cwd_root(&data_dir);
         assert!(!chief_root.exists(), "created on demand");
 
@@ -34716,7 +34712,7 @@ mod file_ops_service {
         let ws = WorkspaceId::new();
 
         let dir_guard = test_tempdir("intentd-placeatt-");
-        let dir = std::fs::canonicalize(dir_guard.path()).unwrap();
+        let dir = intent_core::canonicalize(dir_guard.path()).unwrap();
         git2::Repository::init(&dir).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
@@ -34840,7 +34836,7 @@ mod file_ops_service {
         let store = Store::open(&tmp.path).await.expect("open store");
         let ws = WorkspaceId::new();
         let dir_guard = test_tempdir("intentd-attinfo-");
-        let dir = std::fs::canonicalize(dir_guard.path()).unwrap();
+        let dir = intent_core::canonicalize(dir_guard.path()).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
         store.insert_workspace(&w).await.expect("ws");
@@ -34901,9 +34897,9 @@ mod file_ops_service {
         let ws = WorkspaceId::new();
         let other_ws = WorkspaceId::new();
         let dir_guard = test_tempdir("intentd-attidem-");
-        let dir = std::fs::canonicalize(dir_guard.path()).unwrap();
+        let dir = intent_core::canonicalize(dir_guard.path()).unwrap();
         let other_guard = test_tempdir("intentd-attidem-other-");
-        let other_dir = std::fs::canonicalize(other_guard.path()).unwrap();
+        let other_dir = intent_core::canonicalize(other_guard.path()).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
         store.insert_workspace(&w).await.expect("ws");
@@ -35210,7 +35206,7 @@ mod file_ops_service {
         let store = Store::open(&tmp.path).await.expect("open store");
         let ws = WorkspaceId::new();
         let dir_guard = test_tempdir("intentd-attidem-race-");
-        let dir = std::fs::canonicalize(dir_guard.path()).unwrap();
+        let dir = intent_core::canonicalize(dir_guard.path()).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
         store.insert_workspace(&w).await.expect("ws");
@@ -35289,7 +35285,7 @@ mod file_ops_service {
         let store = Store::open(&tmp.path).await.expect("open store");
         let ws = WorkspaceId::new();
         let dir_guard = test_tempdir("intentd-attget-");
-        let dir = std::fs::canonicalize(dir_guard.path()).unwrap();
+        let dir = intent_core::canonicalize(dir_guard.path()).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
         store.insert_workspace(&w).await.expect("ws");
@@ -35386,7 +35382,7 @@ mod file_ops_service {
         let store = Store::open(&tmp.path).await.expect("open store");
         let ws = WorkspaceId::new();
         let dir_guard = test_tempdir("intentd-attcap-");
-        let dir = std::fs::canonicalize(dir_guard.path()).unwrap();
+        let dir = intent_core::canonicalize(dir_guard.path()).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
         store.insert_workspace(&w).await.expect("ws");
@@ -35459,7 +35455,7 @@ mod file_ops_service {
         let base = test_tempdir("intentd-atttamper-");
         let dir = base.path().join("ws");
         std::fs::create_dir_all(&dir).unwrap();
-        let dir = std::fs::canonicalize(&dir).unwrap();
+        let dir = intent_core::canonicalize(&dir).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
         store.insert_workspace(&w).await.expect("ws");

@@ -1371,7 +1371,7 @@ mod tests {
             crate::test_isolation::forbidden_intent_dir().expect("guard active under nextest");
         assert_eq!(
             forbidden,
-            std::fs::canonicalize(&real)
+            crate::canonicalize(&real)
                 .unwrap_or(real.clone())
                 .join("intent")
         );

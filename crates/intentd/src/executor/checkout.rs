@@ -17,13 +17,17 @@ use intent_core::node_link::{
 use intent_core::{AgentId, BoxFuture, HomeId, WorkspaceId};
 use intent_git::node_git::{self, AgentRemote, CheckoutCache, ForgeSeed, ModuleCheckout};
 
-use super::storage::{ProviderSession, Storage};
+use super::storage::{HomePurgeRecreated, IdlePurgeMarker, ProviderSession, Storage};
 
 /// Longest a WIP push may take; a lost git connection fails it sooner.
 pub(super) const WIP_PUSH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Longest a final stop's push may take (nodeProtocol 9).
 pub(super) const FINAL_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Longest a plain stop's exit push (including lock wait) may take so it
+/// cannot stall `StopAck` past head's stop-wait budget.
+pub(super) const PLAIN_EXIT_PUSH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// An agent's prepared working directory.
 #[derive(Debug)]
@@ -36,6 +40,8 @@ pub(super) struct Prepared {
     pub(super) unrestored: Vec<String>,
     /// This launch created the checkout (it did not keep one).
     pub(super) fresh: bool,
+    /// This checkout was recreated after automatic idle cleanup purged it.
+    pub(super) idle_purged: bool,
 }
 
 /// What one push of a home checkout sent (nodeProtocol 19).
@@ -142,6 +148,47 @@ pub(super) trait Checkouts: Send + Sync {
     /// caches; removing an agent with none is a no-op.
     fn remove<'a>(&'a self, agent_id: &'a AgentId) -> BoxFuture<'a, anyhow::Result<()>>;
 
+    /// Record the workspace an agent belongs to (for safety pushes on idle cleanup).
+    fn record_agent_workspace(&self, _agent_id: &AgentId, _workspace_id: &WorkspaceId) {}
+
+    /// The workspace recorded for `agent_id`, if any.
+    fn agent_workspace(&self, _agent_id: &AgentId) -> Option<WorkspaceId> {
+        None
+    }
+
+    /// Update `agent_id`'s last-used activity timestamp.
+    fn touch_agent(&self, _agent_id: &AgentId, _now: std::time::SystemTime) {}
+
+    /// Latest known activity timestamp for `agent_id`.
+    fn agent_last_used(&self, _agent_id: &AgentId) -> Option<std::time::SystemTime> {
+        None
+    }
+
+    /// Whether `agent_id` has prior persisted history on this runner.
+    fn has_agent_record(&self, _agent_id: &AgentId) -> bool {
+        false
+    }
+
+    /// Whether `agent_id` has an active `idle-purged` marker.
+    #[cfg(test)]
+    fn has_agent_idle_purge(&self, _agent_id: &AgentId) -> bool {
+        false
+    }
+
+    /// Clear `agent_id`'s `idle-purged` marker after recreation.
+    fn clear_agent_idle_purge(&self, _agent_id: &AgentId) {}
+
+    /// Purge `agent_id`'s idle checkout directory while keeping its record and
+    /// writing an `idle-purged` marker, then prune git caches. Returns whether
+    /// a checkout was actually removed.
+    fn purge_idle_agent<'a>(
+        &'a self,
+        _agent_id: &'a AgentId,
+        _purged_at: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Give the agent's own checkout `worktree` its agent-local branch and
     /// worktree-scoped `origin` for `forge` (nodeProtocol 15), or remove
     /// them for a launch without one.
@@ -240,9 +287,68 @@ pub(super) trait Checkouts: Send + Sync {
     /// caches; removing a home with none is a no-op.
     fn remove_home<'a>(&'a self, home_id: &'a HomeId) -> BoxFuture<'a, anyhow::Result<()>>;
 
+    /// Update `home_id`'s last-used activity timestamp.
+    fn touch_home(&self, _home_id: &HomeId, _now: std::time::SystemTime) {}
+
+    /// Latest known activity timestamp for `home_id`.
+    fn home_last_used(&self, _home_id: &HomeId) -> Option<std::time::SystemTime> {
+        None
+    }
+
+    /// Read `home_id`'s `idle-purged` marker, if present.
+    fn read_home_idle_purge(&self, _home_id: &HomeId) -> Option<IdlePurgeMarker> {
+        None
+    }
+
+    /// Clear `home_id`'s `idle-purged` marker once recreated.
+    fn clear_home_idle_purge(&self, _home_id: &HomeId) {}
+
+    /// Record that `home_id` was recreated after an idle purge.
+    fn record_home_recreated_from_purge(&self, _home_id: &HomeId, _info: &HomePurgeRecreated) {}
+
+    /// Read the latest purge-recreation event for `home_id`.
+    fn home_recreated_from_purge(&self, _home_id: &HomeId) -> Option<HomePurgeRecreated> {
+        None
+    }
+
+    /// The last home `purge_id` that `agent_id` has been notified about.
+    fn agent_seen_home_purge(&self, _agent_id: &AgentId) -> Option<String> {
+        None
+    }
+
+    /// Record that `agent_id` has been notified about home `purge_id`.
+    fn mark_agent_seen_home_purge(&self, _agent_id: &AgentId, _purge_id: &str) {}
+
+    /// Purge `home_id`'s idle checkout directory while keeping its record and
+    /// writing an `idle-purged` marker, then prune git caches. Returns whether
+    /// a checkout was actually removed.
+    fn purge_idle_home<'a>(
+        &'a self,
+        _home_id: &'a HomeId,
+        _purged_at: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Test seam: runs as the bind sweep is about to remove a checkout.
     #[cfg(test)]
     fn before_sweep_removal<'a>(&'a self, agent_id: &'a AgentId) -> BoxFuture<'a, ()> {
+        let _ = agent_id;
+        Box::pin(async {})
+    }
+
+    /// Test seam: runs during `purge_idle_homes` after removing the home from
+    /// `homes.open` and before deleting the checkout on disk.
+    #[cfg(test)]
+    fn before_home_idle_purge<'a>(&'a self, home_id: &'a HomeId) -> BoxFuture<'a, ()> {
+        let _ = home_id;
+        Box::pin(async {})
+    }
+
+    /// Test seam: runs during `purge_idle_agents` while holding `state.sweeping`
+    /// and before deleting the checkout on disk.
+    #[cfg(test)]
+    fn before_agent_idle_purge<'a>(&'a self, agent_id: &'a AgentId) -> BoxFuture<'a, ()> {
         let _ = agent_id;
         Box::pin(async {})
     }
@@ -337,7 +443,13 @@ impl Checkouts for GitCheckouts {
             node_git::validate_pins(submodules).context("the launch's submodule pins")?;
             let worktree = self.storage.agent_worktree(agent_id)?;
             let remote = AgentRemote::new(&workspace_id.0, &agent_id.0)?;
-            let fresh = !worktree.join(".git").exists();
+            let mut fresh = !worktree.join(".git").exists();
+            if !fresh
+                && read_base(&base_file(&worktree)).is_some_and(|recorded| recorded != base_commit)
+            {
+                self.discard(&worktree).await;
+                fresh = true;
+            }
             let mut notices = Vec::new();
             if fresh {
                 if let Some((seed, token)) = seed {
@@ -389,6 +501,9 @@ impl Checkouts for GitCheckouts {
             // Recorded before the modules, so a push or removal of a
             // partly prepared checkout knows them.
             write_pins(&pins_file(&worktree), submodules)?;
+            if fresh || read_base(&base_file(&worktree)).is_none() {
+                write_base(&base_file(&worktree), base_commit)?;
+            }
             // A kept checkout gets the pins it lacks (one prepared before
             // the machine knew them); its present modules are left alone.
             let modules = match self
@@ -424,11 +539,13 @@ impl Checkouts for GitCheckouts {
                 self.copy_warm(repo_key, &worktree, submodules, progress)
                     .await;
             }
+            let idle_purged = self.storage.has_agent_idle_purge(agent_id);
             Ok(Prepared {
                 tmp: self.storage.agent_tmp(agent_id)?,
                 worktree,
                 unrestored: notices,
                 fresh,
+                idle_purged,
             })
         })
     }
@@ -523,6 +640,57 @@ impl Checkouts for GitCheckouts {
                 .delete_branch(&forge_agent_branch(agent_id))
                 .await;
             pruned.map_err(|e| anyhow::anyhow!("prune the checkout caches: {e}"))
+        })
+    }
+
+    fn record_agent_workspace(&self, agent_id: &AgentId, workspace_id: &WorkspaceId) {
+        if let Err(error) = self.storage.record_agent_workspace(agent_id, workspace_id) {
+            tracing::debug!(agent = %agent_id, %error, "node: could not record agent workspace");
+        }
+    }
+
+    fn agent_workspace(&self, agent_id: &AgentId) -> Option<WorkspaceId> {
+        self.storage.agent_workspace(agent_id)
+    }
+
+    fn touch_agent(&self, agent_id: &AgentId, now: std::time::SystemTime) {
+        if let Err(error) = self.storage.touch_agent(agent_id, now) {
+            tracing::debug!(agent = %agent_id, %error, "node: could not update agent last-used");
+        }
+    }
+
+    fn agent_last_used(&self, agent_id: &AgentId) -> Option<std::time::SystemTime> {
+        self.storage.agent_last_used(agent_id)
+    }
+
+    fn has_agent_record(&self, agent_id: &AgentId) -> bool {
+        self.storage.has_agent_record(agent_id)
+    }
+
+    #[cfg(test)]
+    fn has_agent_idle_purge(&self, agent_id: &AgentId) -> bool {
+        self.storage.has_agent_idle_purge(agent_id)
+    }
+
+    fn clear_agent_idle_purge(&self, agent_id: &AgentId) {
+        self.storage.clear_agent_idle_purge(agent_id);
+    }
+
+    fn purge_idle_agent<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        purged_at: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
+        Box::pin(async move {
+            let purged = self.storage.purge_idle_agent(agent_id, purged_at)?;
+            if purged {
+                let pruned = self.cache.prune().await;
+                self.cache
+                    .delete_branch(&forge_agent_branch(agent_id))
+                    .await;
+                pruned.map_err(|e| anyhow::anyhow!("prune the checkout caches: {e}"))?;
+            }
+            Ok(purged)
         })
     }
 
@@ -640,11 +808,13 @@ impl Checkouts for GitCheckouts {
                 .mode(0o700)
                 .create(&tmp)
                 .context("create the home's temp folder")?;
+            let idle_purged = fresh && self.storage.read_home_idle_purge(&home.home_id).is_some();
             Ok(Prepared {
                 worktree,
                 tmp,
                 unrestored: notices,
                 fresh,
+                idle_purged,
             })
         })
     }
@@ -753,6 +923,60 @@ impl Checkouts for GitCheckouts {
             pruned.map_err(|e| anyhow::anyhow!("prune the checkout caches: {e}"))
         })
     }
+
+    fn touch_home(&self, home_id: &HomeId, now: std::time::SystemTime) {
+        if let Err(error) = self.storage.touch_home(home_id, now) {
+            tracing::debug!(home = %home_id, %error, "node: could not update home last-used");
+        }
+    }
+
+    fn home_last_used(&self, home_id: &HomeId) -> Option<std::time::SystemTime> {
+        self.storage.home_last_used(home_id)
+    }
+
+    fn read_home_idle_purge(&self, home_id: &HomeId) -> Option<IdlePurgeMarker> {
+        self.storage.read_home_idle_purge(home_id)
+    }
+
+    fn clear_home_idle_purge(&self, home_id: &HomeId) {
+        self.storage.clear_home_idle_purge(home_id);
+    }
+
+    fn record_home_recreated_from_purge(&self, home_id: &HomeId, info: &HomePurgeRecreated) {
+        if let Err(error) = self.storage.record_home_recreated_from_purge(home_id, info) {
+            tracing::debug!(home = %home_id, %error, "node: could not record home purge recreation");
+        }
+    }
+
+    fn home_recreated_from_purge(&self, home_id: &HomeId) -> Option<HomePurgeRecreated> {
+        self.storage.home_recreated_from_purge(home_id)
+    }
+
+    fn agent_seen_home_purge(&self, agent_id: &AgentId) -> Option<String> {
+        self.storage.agent_seen_home_purge(agent_id)
+    }
+
+    fn mark_agent_seen_home_purge(&self, agent_id: &AgentId, purge_id: &str) {
+        if let Err(error) = self.storage.mark_agent_seen_home_purge(agent_id, purge_id) {
+            tracing::debug!(agent = %agent_id, %error, "node: could not record seen home purge");
+        }
+    }
+
+    fn purge_idle_home<'a>(
+        &'a self,
+        home_id: &'a HomeId,
+        purged_at: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
+        Box::pin(async move {
+            let purged = self.storage.purge_idle_home(home_id, purged_at)?;
+            if purged {
+                let pruned = self.cache.prune().await;
+                self.cache.delete_branch(&forge_home_branch(home_id)).await;
+                pruned.map_err(|e| anyhow::anyhow!("prune the checkout caches: {e}"))?;
+            }
+            Ok(purged)
+        })
+    }
 }
 
 /// Whether `old` is in `new`'s history in `worktree`'s repository. An
@@ -786,6 +1010,8 @@ impl GitCheckouts {
             tracing::warn!(%error, "node: could not remove a partial checkout");
         }
         let _ = std::fs::remove_file(pins_file(worktree));
+        let _ = std::fs::remove_file(base_file(worktree));
+        let _ = std::fs::remove_dir_all(super::setup::excludes_dir(worktree));
         if let Err(error) = self.cache.prune().await {
             tracing::warn!(%error, "node: could not prune the checkout caches");
         }
@@ -807,6 +1033,25 @@ fn size(bytes: u64) -> String {
 /// own storage directory, so neither a push nor the agent sees them.
 fn pins_file(worktree: &Path) -> PathBuf {
     worktree.with_file_name("submodules.json")
+}
+
+/// The `base_commit` this checkout was prepared from: beside `submodules.json`
+/// in the agent's storage directory, so a relaunch against a revived workspace
+/// with a new base commit discards the stale checkout instead of reusing it.
+fn base_file(worktree: &Path) -> PathBuf {
+    worktree.with_file_name("base-commit")
+}
+
+fn write_base(file: &Path, base_commit: &str) -> anyhow::Result<()> {
+    let scratch = file.with_extension("tmp");
+    std::fs::write(&scratch, base_commit).context("write the base commit")?;
+    std::fs::rename(&scratch, file).context("write the base commit")
+}
+
+fn read_base(file: &Path) -> Option<String> {
+    let value = std::fs::read_to_string(file).ok()?;
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn write_pins(file: &Path, pins: &[SubmodulePin]) -> anyhow::Result<()> {
@@ -838,12 +1083,14 @@ const NOTE: &str = "Note from Intent: ";
 /// What the agent's first turn is told about its checkout, as one notice:
 /// that it runs on `new_machine` (head says its last run was on another
 /// machine), that the machine resumed from its disk (`resumed_from_disk`),
-/// and each saved `wip` that could not be restored (`unrestored`,
-/// from [`Prepared::unrestored`]). `setup` is whether a setup script ran for
-/// the checkout. `None` when there is nothing to tell.
+/// that its checkout on this machine was automatically purged after being idle
+/// and recreated (`workspace_purged`), and each saved `wip` that could not be
+/// restored (`unrestored`, from [`Prepared::unrestored`]). `setup` is whether
+/// a setup script ran for the checkout. `None` when there is nothing to tell.
 pub(super) fn first_turn_notice(
     new_machine: Option<&str>,
     resumed_from_disk: bool,
+    workspace_purged: bool,
     unrestored: &[String],
     setup: bool,
 ) -> Option<String> {
@@ -856,6 +1103,23 @@ pub(super) fn first_turn_notice(
              outside your home folder may be gone."
                 .to_owned(),
         );
+    }
+    if workspace_purged && new_machine.is_none() {
+        let restored = if unrestored.is_empty() {
+            "Your saved work (commits and uncommitted changes from your last push) was restored."
+        } else {
+            "Your saved commits were restored, but not all of your uncommitted changes (see below)."
+        };
+        let redo = if setup {
+            "The workspace setup script ran again here; redo only any extra setup you did yourself."
+        } else {
+            "Re-run any setup you need."
+        };
+        parts.push(format!(
+            "Your workspace checkout on this machine was automatically purged after being idle \
+             and has been recreated. {restored} Local caches, build artifacts, temp files, \
+             running processes, and untracked files outside git were cleared. {redo}"
+        ));
     }
     if let Some(machine) = new_machine {
         let restored = if unrestored.is_empty() {
@@ -962,6 +1226,22 @@ pub(super) struct PlainCheckouts {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    /// Holds the next idle home purge between removing from `homes.open` and
+    /// deleting the checkout on disk.
+    pub(super) hold_home_purge: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    /// Holds the next idle agent purge while holding `state.sweeping` and
+    /// before deleting the checkout on disk.
+    pub(super) hold_agent_purge: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 
 /// Beside the test home directories (so it outlives a removed checkout):
@@ -1023,6 +1303,8 @@ impl PlainCheckouts {
             prepared_homes: std::sync::Mutex::default(),
             hold_prepare: std::sync::Mutex::default(),
             hold_discard: std::sync::Mutex::default(),
+            hold_home_purge: std::sync::Mutex::default(),
+            hold_agent_purge: std::sync::Mutex::default(),
         })
     }
 
@@ -1099,6 +1381,7 @@ impl Checkouts for PlainCheckouts {
                     .context("fetch the agent's refs from head"));
             }
             let fresh = self.storage.existing_agent_dir(agent_id).is_none();
+            let idle_purged = self.storage.has_agent_idle_purge(agent_id);
             let worktree = self.storage.agent_dir(agent_id)?;
             let hold = self.hold_prepare.lock().unwrap().take();
             if let Some((reached, release)) = hold {
@@ -1110,6 +1393,7 @@ impl Checkouts for PlainCheckouts {
                 tmp: self.storage.agent_tmp(agent_id)?,
                 unrestored: self.notice.lock().unwrap().take().into_iter().collect(),
                 fresh,
+                idle_purged,
             })
         })
     }
@@ -1164,9 +1448,72 @@ impl Checkouts for PlainCheckouts {
         })
     }
 
+    fn record_agent_workspace(&self, agent_id: &AgentId, workspace_id: &WorkspaceId) {
+        let _ = self.storage.record_agent_workspace(agent_id, workspace_id);
+    }
+
+    fn agent_workspace(&self, agent_id: &AgentId) -> Option<WorkspaceId> {
+        self.storage.agent_workspace(agent_id)
+    }
+
+    fn touch_agent(&self, agent_id: &AgentId, now: std::time::SystemTime) {
+        let _ = self.storage.touch_agent(agent_id, now);
+    }
+
+    fn agent_last_used(&self, agent_id: &AgentId) -> Option<std::time::SystemTime> {
+        self.storage.agent_last_used(agent_id)
+    }
+
+    fn has_agent_record(&self, agent_id: &AgentId) -> bool {
+        self.storage.has_agent_record(agent_id)
+    }
+
+    #[cfg(test)]
+    fn has_agent_idle_purge(&self, agent_id: &AgentId) -> bool {
+        self.storage.has_agent_idle_purge(agent_id)
+    }
+
+    fn clear_agent_idle_purge(&self, agent_id: &AgentId) {
+        self.storage.clear_agent_idle_purge(agent_id);
+    }
+
+    fn purge_idle_agent<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        purged_at: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
+        Box::pin(async move {
+            anyhow::ensure!(
+                !self.fail_removals.load(std::sync::atomic::Ordering::SeqCst),
+                "the checkout could not be removed"
+            );
+            self.storage.purge_idle_agent(agent_id, purged_at)
+        })
+    }
+
     fn before_sweep_removal<'a>(&'a self, _agent_id: &'a AgentId) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let hold = self.hold_sweep.lock().unwrap().take();
+            if let Some((entered, release)) = hold {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        })
+    }
+
+    fn before_home_idle_purge<'a>(&'a self, _home_id: &'a HomeId) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let hold = self.hold_home_purge.lock().unwrap().take();
+            if let Some((entered, release)) = hold {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        })
+    }
+
+    fn before_agent_idle_purge<'a>(&'a self, _agent_id: &'a AgentId) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let hold = self.hold_agent_purge.lock().unwrap().take();
             if let Some((entered, release)) = hold {
                 let _ = entered.send(());
                 let _ = release.await;
@@ -1196,6 +1543,7 @@ impl Checkouts for PlainCheckouts {
             let dir = self.storage.home_dir(&home.workspace_id, &home.home_id)?;
             let worktree = dir.join("work");
             let fresh = !worktree.exists();
+            let idle_purged = fresh && self.storage.read_home_idle_purge(&home.home_id).is_some();
             std::fs::create_dir_all(&worktree)?;
             if fresh {
                 std::fs::write(worktree.join(TEST_HOME_HEAD), "0".repeat(40))?;
@@ -1210,6 +1558,7 @@ impl Checkouts for PlainCheckouts {
                 tmp,
                 unrestored: Vec::new(),
                 fresh,
+                idle_purged,
             })
         })
     }
@@ -1287,5 +1636,71 @@ impl Checkouts for PlainCheckouts {
 
     fn remove_home<'a>(&'a self, home_id: &'a HomeId) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move { self.storage.remove_home(home_id) })
+    }
+
+    fn touch_home(&self, home_id: &HomeId, now: std::time::SystemTime) {
+        let _ = self.storage.touch_home(home_id, now);
+    }
+
+    fn home_last_used(&self, home_id: &HomeId) -> Option<std::time::SystemTime> {
+        self.storage.home_last_used(home_id)
+    }
+
+    fn read_home_idle_purge(&self, home_id: &HomeId) -> Option<IdlePurgeMarker> {
+        self.storage.read_home_idle_purge(home_id)
+    }
+
+    fn clear_home_idle_purge(&self, home_id: &HomeId) {
+        self.storage.clear_home_idle_purge(home_id);
+    }
+
+    fn record_home_recreated_from_purge(&self, home_id: &HomeId, info: &HomePurgeRecreated) {
+        let _ = self.storage.record_home_recreated_from_purge(home_id, info);
+    }
+
+    fn home_recreated_from_purge(&self, home_id: &HomeId) -> Option<HomePurgeRecreated> {
+        self.storage.home_recreated_from_purge(home_id)
+    }
+
+    fn agent_seen_home_purge(&self, agent_id: &AgentId) -> Option<String> {
+        self.storage.agent_seen_home_purge(agent_id)
+    }
+
+    fn mark_agent_seen_home_purge(&self, agent_id: &AgentId, purge_id: &str) {
+        let _ = self.storage.mark_agent_seen_home_purge(agent_id, purge_id);
+    }
+
+    fn purge_idle_home<'a>(
+        &'a self,
+        home_id: &'a HomeId,
+        purged_at: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
+        Box::pin(async move {
+            anyhow::ensure!(
+                !self.fail_removals.load(std::sync::atomic::Ordering::SeqCst),
+                "the checkout could not be removed"
+            );
+            self.storage.purge_idle_home(home_id, purged_at)
+        })
+    }
+}
+
+#[cfg(test)]
+mod base_commit_tests {
+    use super::*;
+
+    #[test]
+    fn base_file_round_trips_and_lives_beside_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("work");
+        let file = base_file(&worktree);
+        assert_eq!(file, dir.path().join("base-commit"));
+        assert_eq!(read_base(&file), None);
+
+        write_base(&file, "a".repeat(40).as_str()).unwrap();
+        assert_eq!(read_base(&file).as_deref(), Some("a".repeat(40).as_str()));
+
+        write_base(&file, "b".repeat(40).as_str()).unwrap();
+        assert_eq!(read_base(&file).as_deref(), Some("b".repeat(40).as_str()));
     }
 }

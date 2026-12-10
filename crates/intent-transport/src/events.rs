@@ -28,10 +28,18 @@ use serde_json::{json, Map, Value};
 /// (`workspace:updated { changes: { members, removedPrincipalId } }`)
 /// invalidates the entry immediately: the removed member sees that one
 /// event as its final notification and nothing after it.
+///
+/// A replica (`WorkspaceApi::is_replica`) caches no verdict: membership
+/// changes are owner work, so their unshare events reach the owner's bus,
+/// never the replica's, and a cached verdict would keep a removed guest's
+/// replica stream open to the workspace for the whole TTL. It re-reads the
+/// membership through the store for each event, as it does for members.
 pub(crate) struct MembershipGate {
     api: Arc<dyn WorkspaceApi>,
     principal_id: PrincipalId,
     verdicts: HashMap<String, (bool, Instant)>,
+    /// Whether verdicts may be reused for [`Self::TTL`]: false on a replica.
+    cache_verdicts: bool,
     last_role: Option<intent_core::HostRole>,
 }
 
@@ -53,6 +61,7 @@ impl MembershipGate {
                 api: Arc::clone(api),
                 principal_id,
                 verdicts: HashMap::new(),
+                cache_verdicts: !api.is_replica(),
                 last_role: None,
             }),
             _ => None,
@@ -246,7 +255,7 @@ impl MembershipGate {
             self.verdicts.remove(workspace_id);
         }
         if let Some((allowed, at)) = self.verdicts.get(workspace_id) {
-            if at.elapsed() < Self::TTL {
+            if self.cache_verdicts && at.elapsed() < Self::TTL {
                 return *allowed;
             }
         }

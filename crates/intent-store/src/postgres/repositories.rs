@@ -1595,6 +1595,8 @@ impl PgStore {
                         "missing-provenance"
                     };
                     claim.insert("target_unresolved_reason".into(), reason.into());
+                    claim.insert("queued_wake_message_id".into(), serde_json::Value::Null);
+                    claim.insert("queued_wake_baseline".into(), serde_json::Value::Null);
                     Some(claim)
                 } else {
                     None

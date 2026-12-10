@@ -1939,6 +1939,10 @@ const READ_ONLY_UNRUN: &[(&str, &str)] = &[
     ("sentry.listProjects", "needs a Sentry connection"),
     ("sentry.searchIssues", "needs a Sentry connection"),
     (
+        "skill.read",
+        "needs a listed skill; the seeded workspace has none",
+    ),
+    (
         "sourceControl.gitlab.childGit.get",
         "refused to the test caller (not diagnosed)",
     ),
@@ -2058,7 +2062,6 @@ const READ_ONLY_OWNER_LOCAL_READS: &[(&str, &[&str])] = &[
         ],
     ),
     ("agent.listActive", &["agent_manager"]),
-    ("agent.listInterrupted", &["startup_resume_candidates"]),
     ("agent.memoryUsage", &["agent_manager"]),
     ("agent.pendingPermissions", &["agent_manager"]),
     ("agent.workers.list", &["agent_workers"]),

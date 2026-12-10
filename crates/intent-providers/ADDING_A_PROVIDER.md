@@ -148,9 +148,9 @@ intentd assembles one effective system prompt per agent (`assemble_system_prompt
 | Mechanism | Providers | Wiring |
 |---|---|---|
 | `RulesFileFlag` | auggie (`--rules`), droid (`--append-system-prompt-file`) | `create_agent` writes a temp rules file; `build_provider_args` (`crates/intent-providers/src/args.rs`) appends `rules_flag` + path, gated on `supports_rules_file`. |
-| `SessionMeta` | claude-code (system prompt), codex (session title only) | `build_session_meta` (`crates/intent-services/src/agent_session.rs`) builds a provider-shaped `_meta`: claude-code `{ "claudeCode": { "options": { "disallowedTools": ["Task"] } }, "systemPrompt": "<prompt>" }` (a string `systemPrompt` fully replaces the claude_code preset prompt — at adapter 0.66.0 the string is passed to the SDK as-is and treated as a custom prompt, so the model sees only our assembled instructions), sent on `session/new` **and** `session/load` (and the recreate path); codex `{ "sessionTitle": "<agent name>" }`, sent on `session/new` only (create + recreate; never on `session/load` — monorepo#3151), while its system prompt still travels via `FirstTurnPrepend` below. Carried by `session::new_session` / `load_session` (`crates/intent-acp/src/session.rs`). |
+| `SessionMeta` | claude-code (system prompt), antigravity (system prompt + eager MCP servers), codex (session title only) | `build_session_meta` (`crates/intent-services/src/agent_session.rs`) builds a provider-shaped `_meta`: claude-code `{ "claudeCode": { "options": { "disallowedTools": ["Task"] } }, "systemPrompt": "<prompt>" }` (a string `systemPrompt` fully replaces the claude_code preset prompt — at adapter 0.66.0 the string is passed to the SDK as-is and treated as a custom prompt, so the model sees only our assembled instructions), sent on `session/new` **and** `session/load` (and the recreate path); antigravity `{ "antigravity": { "eagerMcpServers": ["workspace-mcp"], "systemPrompt"?: { "append": "<prompt>" } } }` (`eagerMcpServers` on `session/new` and `session/load`, `systemPrompt.append` on `session/new` only); codex `{ "sessionTitle": "<agent name>" }`, sent on `session/new` only (create + recreate; never on `session/load` — monorepo#3151), while its system prompt still travels via `FirstTurnPrepend` below. Carried by `session::new_session` / `load_session` (`crates/intent-acp/src/session.rs`). |
 | `EnvConfig` | opencode | `build_provider_env` (`crates/intent-providers/src/args.rs`) emits `OPENCODE_CONFIG_CONTENT` with an `instructions: [<rules file path>]` key (plus `model`, `permission`, `mcp` — see §3b and §6). |
-| `FirstTurnPrepend` | codex (the pinned codex-acp adapter ignores `_meta.developerInstructions`, #479), cortex, pi, grok (fallback), antigravity, cursor, plus the e2e-only `mock` provider | `arm_first_turn_prepend` / `build_first_turn_prepend` (`crates/intent-services/src/agent_manager.rs`): the persisted prompt is prepended as a `<system>` block on the first turn of a *fresh* session only (never on a `session/load` resume, which retained context). |
+| `FirstTurnPrepend` | codex (the pinned codex-acp adapter ignores `_meta.developerInstructions`, #479), cortex, pi, grok (fallback), cursor, plus the e2e-only `mock` provider | `arm_first_turn_prepend` / `build_first_turn_prepend` (`crates/intent-services/src/agent_manager.rs`): the persisted prompt is prepended as a `<system>` block on the first turn of a *fresh* session only (never on a `session/load` resume, which retained context). |
 | `None` | — | Provider gets no system prompt. Avoid if at all possible. |
 
 Add a new mechanism only if the provider genuinely supports none of these; prefer reusing
@@ -518,6 +518,11 @@ Intent's instructions ride `session/new` as
 `_meta.antigravity.systemPrompt.append` (advertised in `initialize` as
 `agentCapabilities._meta.antigravity.systemPrompt.append`). agy adds them to its own
 system prompt and keeps them across `session/load`, so a resume does not resend them.
+Both `session/new` and `session/load` also send `_meta.antigravity.eagerMcpServers:
+["workspace-mcp"]` so `agy 1.5.26+` binds `workspace_api` eagerly instead of deferring
+it behind `call_mcp_tool`, and `truncates_tool_descriptions: true` keeps the
+`workspace_api` MCP schema compact (~1–2 KB) while carrying the `ws.*` reference in
+`systemPrompt.append`.
 Ambient `GEMINI_API_KEY` / `GOOGLE_*` variables do not override a saved `agy acp
 --login` sign-in (checked on agy 1.5.6), so the launch keeps them for API key and
 Agent Platform users. A named Antigravity profile (`antigravity@<id>`) or Default

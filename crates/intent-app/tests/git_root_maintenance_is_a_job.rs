@@ -1,13 +1,13 @@
 //! Local git-root maintenance (submodule auto-detect, prune, commit-SHA
 //! backfill) runs only as the `git.root-maintenance` job, on the job runner
 //! of both daemons. No other production source may call it or its due
-//! predicate, and the PR refresh sweep's old tick must not come back: a
-//! second path would run the disk work outside the job's lease and on
-//! whichever process runs the forge sweep.
+//! predicate, and the retired PR refresh sweep's old tick must not come
+//! back: a second path would run the disk work outside the job's lease and
+//! on whichever process runs the forge work.
 
 use std::path::{Path, PathBuf};
 
-/// The PR refresh sweep's retired maintenance tick.
+/// The retired PR refresh sweep's maintenance tick.
 const RETIRED: &[&str] = &[
     "refresh_all_workspace_prs(tick",
     "refresh_all_workspace_prs_owned(tick",

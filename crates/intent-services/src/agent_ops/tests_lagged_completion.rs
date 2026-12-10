@@ -110,61 +110,69 @@ async fn a_lagged_bus_does_not_drop_a_completion() {
     let sentinel = delegate(&svc, &ws, &parent).await;
     assert_eq!(svc.find_watches_for_child(&target).len(), 1);
 
-    let _worker = svc.spawn_completion_delivery_loop();
+    let _worker = svc.spawn_completion_job_runner_for_test();
+
+    // Park the runner inside the blocker's delivery.
+    svc.publish_agent_event(
+        &ws,
+        &blocker,
+        AGENT_IDLE,
+        json!({ "agentId": blocker.0, "completionReport": "blocker report" }),
+    )
+    .await;
+    park.wait_reached().await;
+
+    // While parked: fill the subscriber queue, publish the target's real
+    // (logged) completion, then overflow the ring so a bus subscriber would
+    // drop it. The direct trigger writes the completion.child job row anyway.
+    fill(&bus, &ws, FILL_BEFORE);
+    svc.publish_agent_event(
+        &ws,
+        &target,
+        AGENT_IDLE,
+        json!({ "agentId": target.0, "completionReport": "target report" }),
+    )
+    .await;
+    fill(&bus, &ws, FILL_AFTER);
+    park.open();
+
+    // The parent is still woken for both the blocker and the target.
+    let _ = wait_for_wake(&svc, &parent, "blocker report").await;
+    let text = wait_for_wake(&svc, &parent, "target report").await;
     timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
         async {
-            while bus.subscriber_count() == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            loop {
+                if svc
+                    .store()
+                    .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &target.0)
+                    .await
+                    .unwrap()
+                    .is_none()
+                    && svc.find_watches_for_child(&target).is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         },
     )
     .await
-    .expect("delivery loop subscribed");
-
-    // Park the loop inside the blocker's delivery.
-    bus.publish(&completion(
-        &ws,
-        AGENT_IDLE,
-        &blocker.0,
-        json!({ "agentId": blocker.0, "completionReport": "blocker report" }),
-    ))
-    .await
-    .expect("publish blocker idle");
-    park.wait_reached().await;
-
-    // While parked: fill the subscriber queue, publish the target's real
-    // (logged) completion, then overflow the ring so it is dropped.
-    fill(&bus, &ws, FILL_BEFORE);
-    bus.publish(&completion(
-        &ws,
-        AGENT_IDLE,
-        &target.0,
-        json!({ "agentId": target.0, "completionReport": "target report" }),
-    ))
-    .await
-    .expect("publish target idle");
-    fill(&bus, &ws, FILL_AFTER);
-    park.open();
-
-    // The parent is still woken for the target.
-    let text = wait_for_wake(&svc, &parent, "target report").await;
+    .expect("target completion job finished and watch retired");
     assert!(
         svc.find_watches_for_child(&target).is_empty(),
         "the target's watch is retired:\n{text}"
     );
 
-    // Exactly once: the loop handles deliveries in order, so once a later
-    // completion's wake lands, every event queued before it (including any
-    // replayed duplicate of the target) has been handled.
-    bus.publish(&completion(
+    // Exactly once: publish a sentinel completion and confirm all wakes
+    // landed once each.
+    svc.publish_agent_event(
         &ws,
+        &sentinel,
         AGENT_IDLE,
-        &sentinel.0,
         json!({ "agentId": sentinel.0, "completionReport": "sentinel report" }),
-    ))
-    .await
-    .expect("publish sentinel idle");
+    )
+    .await;
     let text = wait_for_wake(&svc, &parent, "sentinel report").await;
     assert_eq!(
         text.matches("target report").count(),
@@ -199,47 +207,4 @@ async fn wait_for_wake(svc: &Services, parent: &AgentId, needle: &str) -> String
         "no wake containing {needle:?} reached the parent (a lagged ring dropped it); transcript:\n{text}"
     );
     text
-}
-
-/// A replay returns every logged completion in the window, oldest first,
-/// across many pages: the oldest rows are the ones a lagged ring dropped, so
-/// no page or row limit may cut them (the log query is newest first).
-#[intent_test_macros::daemon_test]
-async fn a_replay_keeps_the_oldest_completion_across_pages() {
-    // More than the 4,096-row limit an earlier version had, so a limit
-    // on the newest rows would drop `agent-0`.
-    const ROWS: usize = 5_000;
-    let tmp = TempDb::new();
-    let store = Store::open(&tmp.path).await.expect("open store");
-    let ws = WorkspaceId::new();
-    store.insert_workspace(&workspace(&ws)).await.expect("ws");
-    let svc = Services::new_isolated(store);
-    let state = crate::completion_lag::CompletionLagState::new(now_iso());
-
-    let rows: Vec<NewEvent> = (0..ROWS)
-        .map(|i| {
-            let agent = format!("agent-{i}");
-            completion(&ws, AGENT_FAILED, &agent, json!({ "agentId": agent }))
-        })
-        .collect();
-    // Batched: one insert of every row exceeds SQLite's bind-variable limit.
-    for batch in rows.chunks(500) {
-        svc.store()
-            .insert_events_seq(batch)
-            .await
-            .expect("log completions");
-    }
-
-    let replayed = svc.completion_events_for_replay(&state).await;
-    assert_eq!(replayed.len(), ROWS, "every logged completion is replayed");
-    assert_eq!(
-        replayed[0].data["agentId"], "agent-0",
-        "the oldest completion (the first one a lagged ring drops) is kept"
-    );
-    assert!(
-        replayed
-            .windows(2)
-            .all(|w| (&w[0].timestamp, &w[0].id) <= (&w[1].timestamp, &w[1].id)),
-        "replayed in publish order"
-    );
 }

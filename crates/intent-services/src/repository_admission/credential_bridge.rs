@@ -62,7 +62,9 @@ pub(super) fn valid_requests(facts: &RepositoryOperationFacts) -> bool {
 fn local_error(error: AdmissionError) -> RepositoryCredentialError {
     match error {
         AdmissionError::Denied => RepositoryCredentialError::AuthorityDenied,
-        AdmissionError::Unavailable => RepositoryCredentialError::AuthorityUnavailable,
+        AdmissionError::Unavailable | AdmissionError::InProgress => {
+            RepositoryCredentialError::AuthorityUnavailable
+        }
         AdmissionError::Retired | AdmissionError::BindingChanged | AdmissionError::StageOrder => {
             RepositoryCredentialError::Retired
         }

@@ -111,6 +111,7 @@ fn launch(id: &str) -> LinkFrame {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -119,6 +120,32 @@ fn launch(id: &str) -> LinkFrame {
 }
 
 const OPEN: fn() -> bool = || false;
+
+async fn apply_frame(
+    runner: &Runner,
+    binding: &LeaseBinding,
+    closed: bool,
+    frame: LinkFrame,
+) -> FencedOutcome {
+    let IncomingFrame::Fenced(fenced) = classify_frame(frame, NODE_LINK_PROTOCOLS.max) else {
+        panic!("expected a fenced frame");
+    };
+    apply_fenced(runner, binding, SessionLink::Test { closed }, fenced).await
+}
+
+async fn apply_reply(
+    runner: &Runner,
+    binding: &LeaseBinding,
+    closed: bool,
+    frame: LinkFrame,
+) -> Option<LinkFrame> {
+    match apply_frame(runner, binding, closed, frame).await {
+        FencedOutcome::Reply(reply) => Some(*reply),
+        FencedOutcome::AsyncReply(work) => work.await,
+        FencedOutcome::Stale => None,
+        other => panic!("expected reply or stale outcome, got {other:?}"),
+    }
+}
 
 async fn records(runner: &Runner) -> Vec<JournalRecord> {
     runner
@@ -168,32 +195,32 @@ async fn queued_frames_of_a_replaced_generation_have_no_effect() {
         Adopted::Ready
     );
     for id in ["a1", "a2", "a3"] {
-        assert_eq!(
-            apply(&h.runner, &new, OPEN, launch(id)).await,
-            Applied::Done
-        );
+        assert!(matches!(
+            apply_frame(&h.runner, &new, false, launch(id)).await,
+            FencedOutcome::Done
+        ));
     }
     let all = wait_records(&h.runner, 3).await;
     assert_eq!(exited_agents(&all), ["a1", "a2", "a3"]);
 
     // Frames the old link had already received when it was replaced. Its
     // Ack names a sequence that exists again under the new lease.
-    assert_eq!(
-        apply(
+    assert!(matches!(
+        apply_frame(
             &h.runner,
             &old,
-            OPEN,
+            false,
             LinkFrame::Ack {
                 seq: NodeCounter(3)
             }
         )
         .await,
-        Applied::Stale
-    );
-    assert_eq!(
-        apply(&h.runner, &old, OPEN, launch("old")).await,
-        Applied::Stale
-    );
+        FencedOutcome::Stale
+    ));
+    assert!(matches!(
+        apply_frame(&h.runner, &old, false, launch("old")).await,
+        FencedOutcome::Stale
+    ));
     // A replaced session's stop is dropped unacknowledged: the backend
     // resends it on its current link.
     let stop = LinkFrame::Stop {
@@ -201,7 +228,10 @@ async fn queued_frames_of_a_replaced_generation_have_no_effect() {
         stop_id: intent_core::node_link::StopId::new_v4(),
         final_stop: false,
     };
-    assert_eq!(apply(&h.runner, &old, OPEN, stop).await, Applied::Stale);
+    assert!(matches!(
+        apply_frame(&h.runner, &old, false, stop).await,
+        FencedOutcome::Stale
+    ));
 
     let acked = h
         .runner
@@ -214,18 +244,18 @@ async fn queued_frames_of_a_replaced_generation_have_no_effect() {
     assert_eq!(exited_agents(&all), ["a1", "a2", "a3"], "no stale launch");
 
     // The current session's own frames still apply.
-    assert_eq!(
-        apply(
+    assert!(matches!(
+        apply_frame(
             &h.runner,
             &new,
-            OPEN,
+            false,
             LinkFrame::Ack {
                 seq: NodeCounter(3)
             }
         )
         .await,
-        Applied::Done
-    );
+        FencedOutcome::Done
+    ));
     assert!(records(&h.runner).await.is_empty());
 }
 
@@ -239,10 +269,10 @@ async fn a_closed_link_applies_nothing_even_before_its_successor_adopts() {
     );
     // The listener closed the old link for a newer bind whose session has
     // not adopted yet.
-    assert_eq!(
-        apply(&h.runner, &old, || true, launch("old")).await,
-        Applied::Stale
-    );
+    assert!(matches!(
+        apply_frame(&h.runner, &old, true, launch("old")).await,
+        FencedOutcome::Stale
+    ));
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(records(&h.runner).await.is_empty());
 }
@@ -256,10 +286,10 @@ async fn a_delayed_old_session_cannot_take_the_journal_back_to_its_lease() {
         adopt(&h.runner, &new, NodeCounter(0), OPEN).await,
         Adopted::Ready
     );
-    assert_eq!(
-        apply(&h.runner, &new, OPEN, launch("a1")).await,
-        Applied::Done
-    );
+    assert!(matches!(
+        apply_frame(&h.runner, &new, false, launch("a1")).await,
+        FencedOutcome::Done
+    ));
     wait_records(&h.runner, 1).await;
 
     // The old session reaches adoption only now, its link still open.
@@ -294,18 +324,18 @@ async fn an_ack_past_the_journal_closes_the_link() {
         adopt(&h.runner, &current, NodeCounter(0), OPEN).await,
         Adopted::Ready
     );
-    assert_eq!(
-        apply(
+    assert!(matches!(
+        apply_frame(
             &h.runner,
             &current,
-            OPEN,
+            false,
             LinkFrame::Ack {
                 seq: NodeCounter(9)
             }
         )
         .await,
-        Applied::Close
-    );
+        FencedOutcome::Close
+    ));
 }
 
 #[test]
@@ -337,11 +367,12 @@ async fn a_current_stop_yields_an_acknowledgement_for_its_own_id() {
         stop_id,
         final_stop: false,
     };
-    let Applied::Stopping(pending) = apply(&h.runner, &current, OPEN, frame).await else {
+    let FencedOutcome::AsyncReply(ack) = apply_frame(&h.runner, &current, false, frame).await
+    else {
         panic!("a current stop is acknowledged");
     };
     assert_eq!(
-        pending.ack().await,
+        ack.await,
         Some(LinkFrame::StopAck {
             stop_id,
             agent_id: AgentId::from("ghost"),
@@ -380,24 +411,24 @@ async fn secret_frames_hold_values_for_leased_agents_until_the_backend_restarts(
     let held = |agent: &AgentId| h.runner.head_link().secrets().names(agent);
     h.runner.adopt_head(Some("hs-1"), std::slice::from_ref(&a1));
 
-    let stored = reply(apply_secret(&h.runner, &b, OPEN, put(1, "a1", "API_KEY")).await);
+    let stored = reply(apply_reply(&h.runner, &b, false, put(1, "a1", "API_KEY")).await);
     assert_eq!(stored.outcome, SecretOutcome::Ok, "{stored:?}");
     assert_eq!(held(&a1), ["API_KEY"]);
 
-    let stranger = reply(apply_secret(&h.runner, &b, OPEN, put(2, "a-stranger", "API_KEY")).await);
+    let stranger = reply(apply_reply(&h.runner, &b, false, put(2, "a-stranger", "API_KEY")).await);
     assert_eq!(stranger.outcome, SecretOutcome::Failed);
     assert_eq!(stranger.error.as_deref(), Some("agent-not-on-lease"));
     assert!(held(&AgentId::from("a-stranger")).is_empty());
 
-    let invalid = reply(apply_secret(&h.runner, &b, OPEN, put(3, "a1", "lower")).await);
+    let invalid = reply(apply_reply(&h.runner, &b, false, put(3, "a1", "lower")).await);
     assert_eq!(invalid.error.as_deref(), Some("invalid-params"));
     assert!(!format!("{invalid:?}").contains("canary-session-secret"));
 
     let listed = reply(
-        apply_secret(
+        apply_reply(
             &h.runner,
             &b,
-            OPEN,
+            false,
             LinkFrame::SecretList(SecretList {
                 request_id: intent_core::node_link::LinkId::from_u128(4),
                 agent_id: a1.clone(),
@@ -408,7 +439,7 @@ async fn secret_frames_hold_values_for_leased_agents_until_the_backend_restarts(
     assert_eq!(listed.names, Some(vec!["API_KEY".to_owned()]));
 
     assert!(
-        apply_secret(&h.runner, &b, || true, put(5, "a1", "OTHER"))
+        apply_reply(&h.runner, &b, true, put(5, "a1", "OTHER"))
             .await
             .is_none(),
         "a closed session answers and holds nothing"
@@ -424,7 +455,7 @@ async fn secret_frames_hold_values_for_leased_agents_until_the_backend_restarts(
     h.runner.adopt_head(Some("hs-2"), std::slice::from_ref(&a1));
     assert!(held(&a1).is_empty(), "a restarted backend drops them");
 
-    reply(apply_secret(&h.runner, &b, OPEN, put(6, "a1", "API_KEY")).await);
+    reply(apply_reply(&h.runner, &b, false, put(6, "a1", "API_KEY")).await);
     let forget = |request: u128| {
         LinkFrame::SecretForget(SecretForget {
             request_id: intent_core::node_link::LinkId::from_u128(request),
@@ -433,21 +464,21 @@ async fn secret_frames_hold_values_for_leased_agents_until_the_backend_restarts(
         })
     };
     assert_eq!(
-        reply(apply_secret(&h.runner, &b, OPEN, forget(7)).await).forgotten,
+        reply(apply_reply(&h.runner, &b, false, forget(7)).await).forgotten,
         Some(true)
     );
     assert_eq!(
-        reply(apply_secret(&h.runner, &b, OPEN, forget(8)).await).forgotten,
+        reply(apply_reply(&h.runner, &b, false, forget(8)).await).forgotten,
         Some(false)
     );
 
-    reply(apply_secret(&h.runner, &b, OPEN, put(9, "a1", "API_KEY")).await);
+    reply(apply_reply(&h.runner, &b, false, put(9, "a1", "API_KEY")).await);
     h.runner.final_stop(&a1).await;
     assert!(
         held(&a1).is_empty(),
         "a final stop drops the agent's secrets"
     );
-    let late = reply(apply_secret(&h.runner, &b, OPEN, put(10, "a1", "API_KEY")).await);
+    let late = reply(apply_reply(&h.runner, &b, false, put(10, "a1", "API_KEY")).await);
     assert_eq!(
         late.error.as_deref(),
         Some("agent-not-on-lease"),
@@ -463,7 +494,7 @@ async fn secret_frames_hold_values_for_leased_agents_until_the_backend_restarts(
         })
         .await;
     h.runner.adopt_head(Some("hs-2"), std::slice::from_ref(&a1));
-    let again = reply(apply_secret(&h.runner, &b, OPEN, put(11, "a1", "API_KEY")).await);
+    let again = reply(apply_reply(&h.runner, &b, false, put(11, "a1", "API_KEY")).await);
     assert_eq!(again.outcome, SecretOutcome::Ok, "{again:?}");
 }
 
@@ -474,10 +505,12 @@ async fn forge_token_frames_of_a_replaced_session_change_nothing() {
     use intent_core::node_link::{ForgeToken, LinkId, SecretOutcome, SecretValue};
     let h = harness();
     let b = binding(1, "lease-1");
-    let frame = |token: Option<&str>| ForgeToken {
-        request_id: LinkId::new_v4(),
-        host: intent_core::node_link::FORGE_HOST_GITHUB.to_owned(),
-        token: token.map(SecretValue::from),
+    let frame = |token: Option<&str>| {
+        LinkFrame::ForgeToken(ForgeToken {
+            request_id: LinkId::new_v4(),
+            host: intent_core::node_link::FORGE_HOST_GITHUB.to_owned(),
+            token: token.map(SecretValue::from),
+        })
     };
     h.runner.adopt_head(Some("hs-1"), &[]);
     let held = || {
@@ -488,7 +521,7 @@ async fn forge_token_frames_of_a_replaced_session_change_nothing() {
             .map(|token| token.to_string())
     };
     let Some(LinkFrame::ForgeTokenReply(reply)) =
-        apply_forge(&h.runner, &b, OPEN, frame(Some("ghp_one"))).await
+        apply_reply(&h.runner, &b, false, frame(Some("ghp_one"))).await
     else {
         panic!("an open session answers");
     };
@@ -496,7 +529,7 @@ async fn forge_token_frames_of_a_replaced_session_change_nothing() {
     assert_eq!(held().as_deref(), Some("ghp_one"));
 
     for token in [Some("ghp_two"), None] {
-        assert!(apply_forge(&h.runner, &b, || true, frame(token))
+        assert!(apply_reply(&h.runner, &b, true, frame(token))
             .await
             .is_none());
         assert_eq!(held().as_deref(), Some("ghp_one"), "{token:?}");
@@ -525,24 +558,22 @@ async fn setup_retry_frames_of_a_replaced_session_start_nothing() {
         adopt(&h.runner, &new, NodeCounter(0), OPEN).await,
         Adopted::Ready
     );
-    let retry = || SetupRetry {
-        request_id: LinkId::new_v4(),
-        agent_id: AgentId::from("a1"),
-        setup: SetupCommand {
-            script: "true\n".into(),
-            branch_name: "feat/x".into(),
-            source_branch: "main".into(),
-            timeout_secs: None,
-        },
+    let retry = || {
+        LinkFrame::SetupRetry(SetupRetry {
+            request_id: LinkId::new_v4(),
+            agent_id: AgentId::from("a1"),
+            setup: SetupCommand {
+                script: "true\n".into(),
+                branch_name: "feat/x".into(),
+                source_branch: "main".into(),
+                timeout_secs: None,
+            },
+        })
     };
-    assert!(apply_setup_retry(&h.runner, &old, OPEN, retry())
-        .await
-        .is_none());
-    assert!(apply_setup_retry(&h.runner, &new, || true, retry())
-        .await
-        .is_none());
+    assert!(apply_reply(&h.runner, &old, false, retry()).await.is_none());
+    assert!(apply_reply(&h.runner, &new, true, retry()).await.is_none());
     let Some(LinkFrame::SetupRetryReply(reply)) =
-        apply_setup_retry(&h.runner, &new, OPEN, retry()).await
+        apply_reply(&h.runner, &new, false, retry()).await
     else {
         panic!("the current session answers");
     };
@@ -574,30 +605,387 @@ async fn worker_stop_frames_of_a_replaced_session_stop_nothing() {
         adopt(&h.runner, &new, NodeCounter(0), OPEN).await,
         Adopted::Ready
     );
-    let stop = || WorkerStop {
-        request_id: LinkId::new_v4(),
-        agent_id: AgentId::from("a1"),
-        connection_generation: "gen-1".into(),
-        session_id: "sess-1".into(),
-        async_task_id: "bg-1".into(),
+    let stop = || {
+        LinkFrame::WorkerStop(WorkerStop {
+            request_id: LinkId::new_v4(),
+            agent_id: AgentId::from("a1"),
+            connection_generation: "gen-1".into(),
+            session_id: "sess-1".into(),
+            async_task_id: "bg-1".into(),
+        })
     };
     assert!(
-        apply_worker_stop(&h.runner, &old, OPEN, stop())
-            .await
-            .is_none(),
+        apply_reply(&h.runner, &old, false, stop()).await.is_none(),
         "replaced link must drop workerStop"
     );
     assert!(
-        apply_worker_stop(&h.runner, &new, || true, stop())
-            .await
-            .is_none(),
+        apply_reply(&h.runner, &new, true, stop()).await.is_none(),
         "closed link must drop workerStop"
     );
-    let Some(LinkFrame::WorkerStopReply(reply)) =
-        apply_worker_stop(&h.runner, &new, OPEN, stop()).await
+    let Some(LinkFrame::WorkerStopReply(reply)) = apply_reply(&h.runner, &new, false, stop()).await
     else {
         panic!("the current session answers");
     };
     assert!(!reply.stopped);
     assert!(reply.error.is_some(), "{reply:?}");
+}
+
+fn sample_fenced_frames() -> Vec<LinkFrame> {
+    use intent_core::node_link::{
+        CheckoutOwner, HomeCall, HomeCallCancel, HomeOpen, HomePush, HomeStop, HomeStopReason,
+        LinkId, NodeInviteRequest, OneShot, OneShotCancel, OneShotCompleteInput, OneShotInput,
+        OneShotOperation, PreparedCheckout, PtyAck, PtyInput, PtyKill, PtyMode, PtyOpen, PtyResize,
+        PushWipRequest, ScriptProcessRef, ScriptStartCommand,
+    };
+    use intent_core::HomeId;
+    let ws = WorkspaceId::from("ws-1");
+    let home = HomeId::from("home-1");
+    let agent = AgentId::from("a1");
+    vec![
+        LinkFrame::Prompt {
+            agent_id: agent.clone(),
+            turn_id: "t-1".into(),
+            prompt: Vec::new(),
+        },
+        LinkFrame::Cancel {
+            agent_id: agent.clone(),
+        },
+        LinkFrame::PushWip(PushWipRequest {
+            request_id: LinkId::new_v4(),
+            agent_id: agent.clone(),
+        }),
+        LinkFrame::NodeInvite(NodeInviteRequest {
+            request_id: LinkId::new_v4(),
+            label: None,
+        }),
+        LinkFrame::OneShot(OneShot {
+            request_id: LinkId::new_v4(),
+            operation: OneShotOperation::Complete,
+            input: OneShotInput::Complete(OneShotCompleteInput {
+                provider_id: "codex".into(),
+                prompt: "hi".into(),
+                system_prompt: None,
+                model: None,
+                effort: None,
+            }),
+            profile_env: None,
+            timeout_ms: 5_000,
+        }),
+        LinkFrame::OneShotCancel(OneShotCancel {
+            request_id: LinkId::new_v4(),
+        }),
+        LinkFrame::HomeCall(HomeCall {
+            request_id: LinkId::new_v4(),
+            workspace_id: ws.clone(),
+            home_id: home.clone(),
+            method: "file.list".into(),
+            params: serde_json::Map::new(),
+            timeout_ms: 5_000,
+        }),
+        LinkFrame::HomeCallCancel(HomeCallCancel {
+            request_id: LinkId::new_v4(),
+        }),
+        LinkFrame::HomeOpen(HomeOpen {
+            request_id: LinkId::new_v4(),
+            workspace_id: ws.clone(),
+            home_id: home.clone(),
+            base_commit: "base".into(),
+            repo_key: "repo".into(),
+            checkout: PreparedCheckout::default(),
+            restore: None,
+        }),
+        LinkFrame::HomePush(HomePush {
+            request_id: LinkId::new_v4(),
+            workspace_id: ws.clone(),
+            home_id: home.clone(),
+        }),
+        LinkFrame::HomeStop(HomeStop {
+            stop_id: "stop-1".into(),
+            workspace_id: ws.clone(),
+            home_id: home.clone(),
+            reason: HomeStopReason::Retired,
+            orphaned_at: None,
+        }),
+        LinkFrame::PtyOpen(PtyOpen {
+            terminal_id: "term-1".into(),
+            workspace_id: ws,
+            home_id: home,
+            mode: PtyMode::Terminal,
+            cwd: None,
+            command: None,
+            env: Vec::new(),
+            cols: None,
+            rows: None,
+        }),
+        LinkFrame::PtyInput(PtyInput {
+            terminal_id: "term-1".into(),
+            data: "aGk=".into(),
+        }),
+        LinkFrame::PtyResize(PtyResize {
+            terminal_id: "term-1".into(),
+            cols: 80,
+            rows: 24,
+        }),
+        LinkFrame::PtyKill(PtyKill {
+            terminal_id: "term-1".into(),
+        }),
+        LinkFrame::PtyAck(PtyAck {
+            terminal_id: "term-1".into(),
+            seq: 1,
+        }),
+        LinkFrame::ScriptStart(ScriptStartCommand {
+            owner: CheckoutOwner::Agent(agent.clone()),
+            script_id: "s-1".into(),
+            spawn_id: "sp-1".into(),
+            command: "true".into(),
+            mode: intent_core::ScriptMode::Command,
+            cwd: None,
+            env: Vec::new(),
+        }),
+        LinkFrame::ScriptStop(ScriptProcessRef {
+            owner: CheckoutOwner::Agent(agent),
+            script_id: "s-1".into(),
+            spawn_id: "sp-1".into(),
+        }),
+    ]
+}
+
+/// Every mutating or session-scoped frame passes through the shared gate and
+/// is dropped as `Stale` when received on a replaced generation or closed link.
+#[tokio::test]
+async fn every_fenced_frame_family_drops_on_replaced_or_closed_link() {
+    use intent_core::node_link::{LinkId, NodeInviteOutcome, NodeInviteRequest, PushWipRequest};
+    let h = harness();
+    let old = binding(1, "lease-1");
+    let new = binding(2, "lease-2");
+    assert_eq!(
+        adopt(&h.runner, &old, NodeCounter(0), OPEN).await,
+        Adopted::Ready
+    );
+    assert_eq!(
+        adopt(&h.runner, &new, NodeCounter(0), OPEN).await,
+        Adopted::Ready
+    );
+
+    for frame in sample_fenced_frames() {
+        let stale_replaced = apply_frame(&h.runner, &old, false, frame.clone()).await;
+        assert!(
+            matches!(stale_replaced, FencedOutcome::Stale),
+            "replaced link must drop {frame:?}, got {stale_replaced:?}"
+        );
+        let stale_closed = apply_frame(&h.runner, &new, true, frame.clone()).await;
+        assert!(
+            matches!(stale_closed, FencedOutcome::Stale),
+            "closed link must drop {frame:?}, got {stale_closed:?}"
+        );
+    }
+
+    // Current session still answers admitted PushWip and NodeInvite frames.
+    let push_id = LinkId::new_v4();
+    let Some(LinkFrame::PushWipReply(push_reply)) = apply_reply(
+        &h.runner,
+        &new,
+        false,
+        LinkFrame::PushWip(PushWipRequest {
+            request_id: push_id,
+            agent_id: AgentId::from("ghost"),
+        }),
+    )
+    .await
+    else {
+        panic!("current session answers PushWip");
+    };
+    assert_eq!(push_reply.request_id, push_id);
+    assert_eq!(push_reply.outcome, FinalPush::Skipped);
+
+    let invite_id = LinkId::new_v4();
+    let Some(LinkFrame::NodeInviteReply(invite_reply)) = apply_reply(
+        &h.runner,
+        &new,
+        false,
+        LinkFrame::NodeInvite(NodeInviteRequest {
+            request_id: invite_id,
+            label: None,
+        }),
+    )
+    .await
+    else {
+        panic!("current session answers NodeInvite");
+    };
+    assert_eq!(invite_reply.request_id, invite_id);
+    assert_eq!(invite_reply.outcome, NodeInviteOutcome::Refused);
+}
+
+/// A replaced or closed link's cancel frames (`oneShotCancel`,
+/// `homeCallCancel`) are dropped at the gate and cannot cancel in-flight work
+/// owned by the current session.
+#[tokio::test]
+async fn replaced_link_cancel_frames_do_not_cancel_current_sessions_in_flight_work() {
+    use intent_core::node_link::{HomeCallCancel, LinkId, OneShotCancel};
+    let h = harness();
+    let old = binding(1, "lease-1");
+    let new = binding(2, "lease-2");
+    assert_eq!(
+        adopt(&h.runner, &old, NodeCounter(0), OPEN).await,
+        Adopted::Ready
+    );
+    assert_eq!(
+        adopt(&h.runner, &new, NodeCounter(0), OPEN).await,
+        Adopted::Ready
+    );
+
+    let one_shot_id = LinkId::new_v4();
+    let mut one_shot_rx = h.runner.begin_one_shot(one_shot_id, new.generation);
+    let home_call_id = LinkId::new_v4();
+    let mut home_call_rx = h
+        .runner
+        .begin_home_call(
+            home_call_id,
+            intent_core::HomeId::from("home-test"),
+            new.generation,
+        )
+        .expect("fresh home call id");
+
+    // Stale generation and closed current link are dropped without cancelling.
+    for (binding, closed) in [(&old, false), (&new, true)] {
+        assert!(matches!(
+            apply_frame(
+                &h.runner,
+                binding,
+                closed,
+                LinkFrame::OneShotCancel(OneShotCancel {
+                    request_id: one_shot_id,
+                }),
+            )
+            .await,
+            FencedOutcome::Stale
+        ));
+        assert!(matches!(
+            apply_frame(
+                &h.runner,
+                binding,
+                closed,
+                LinkFrame::HomeCallCancel(HomeCallCancel {
+                    request_id: home_call_id,
+                }),
+            )
+            .await,
+            FencedOutcome::Stale
+        ));
+    }
+    assert!(one_shot_rx.try_recv().is_err(), "stale cancel dropped");
+    assert!(home_call_rx.try_recv().is_err(), "stale cancel dropped");
+
+    // Current session's cancel frames succeed and signal both receivers.
+    assert!(matches!(
+        apply_frame(
+            &h.runner,
+            &new,
+            false,
+            LinkFrame::OneShotCancel(OneShotCancel {
+                request_id: one_shot_id,
+            }),
+        )
+        .await,
+        FencedOutcome::Done
+    ));
+    assert!(matches!(
+        apply_frame(
+            &h.runner,
+            &new,
+            false,
+            LinkFrame::HomeCallCancel(HomeCallCancel {
+                request_id: home_call_id,
+            }),
+        )
+        .await,
+        FencedOutcome::Done
+    ));
+    assert!(one_shot_rx.try_recv().is_ok(), "current oneShotCancel runs");
+    assert!(
+        home_call_rx.try_recv().is_ok(),
+        "current homeCallCancel runs"
+    );
+}
+
+/// Read-only queries stay explicitly separated from fenced actions, protocol
+/// gates reject frames below their negotiated protocol, and machine → backend
+/// replies are ignored.
+#[test]
+fn classify_frame_separates_read_only_and_fenced_and_enforces_protocols() {
+    use intent_core::node_link::{CheckoutRead, LinkId, SkillsQuery, WorkerStop};
+    let max = NODE_LINK_PROTOCOLS.max;
+
+    // Read-only queries are classified into ReadOnly (unfenced).
+    assert!(matches!(
+        classify_frame(LinkFrame::Capabilities, 0),
+        IncomingFrame::ReadOnly(ReadOnlyFrame::Capabilities)
+    ));
+    let skills = LinkFrame::Skills(SkillsQuery {
+        query_id: LinkId::new_v4(),
+    });
+    assert!(matches!(
+        classify_frame(skills.clone(), SKILLS_PROTOCOL - 1),
+        IncomingFrame::Ignored(_)
+    ));
+    assert!(matches!(
+        classify_frame(skills, SKILLS_PROTOCOL),
+        IncomingFrame::ReadOnly(ReadOnlyFrame::Skills(_))
+    ));
+    let checkout_read = LinkFrame::CheckoutRead(CheckoutRead {
+        request_id: LinkId::new_v4(),
+        agent_id: AgentId::from("a1"),
+        path: "README.md".into(),
+        offset: 0,
+        length: 64,
+        transfer_id: None,
+    });
+    assert!(matches!(
+        classify_frame(checkout_read.clone(), CHECKOUT_FILES_PROTOCOL - 1),
+        IncomingFrame::Ignored(_)
+    ));
+    assert!(matches!(
+        classify_frame(checkout_read, CHECKOUT_FILES_PROTOCOL),
+        IncomingFrame::ReadOnly(ReadOnlyFrame::CheckoutRead(_))
+    ));
+
+    // Protocol-gated fenced frame is ignored below its protocol and fenced at it.
+    let worker_stop = LinkFrame::WorkerStop(WorkerStop {
+        request_id: LinkId::new_v4(),
+        agent_id: AgentId::from("a1"),
+        connection_generation: "gen-1".into(),
+        session_id: "sess-1".into(),
+        async_task_id: "bg-1".into(),
+    });
+    assert!(matches!(
+        classify_frame(worker_stop.clone(), AGENT_WORKERS_PROTOCOL - 1),
+        IncomingFrame::Ignored(_)
+    ));
+    assert!(matches!(
+        classify_frame(worker_stop, AGENT_WORKERS_PROTOCOL),
+        IncomingFrame::Fenced(FencedFrame::WorkerStop(_))
+    ));
+
+    // Every sample fenced frame is classified as Fenced at max protocol.
+    for frame in sample_fenced_frames() {
+        assert!(
+            frame.admitted_from_executor(),
+            "expected backend→node frame: {frame:?}"
+        );
+        assert!(
+            matches!(classify_frame(frame.clone(), max), IncomingFrame::Fenced(_)),
+            "expected Fenced classification for {frame:?}"
+        );
+    }
+
+    // Machine → backend replies are ignored on the node session loop.
+    assert!(matches!(
+        classify_frame(
+            LinkFrame::ReplayComplete {
+                through_seq: NodeCounter(0)
+            },
+            max
+        ),
+        IncomingFrame::Ignored(_)
+    ));
 }

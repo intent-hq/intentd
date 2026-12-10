@@ -67,6 +67,9 @@ async fn wait_exit_returns_every_byte_before_the_exit() {
 /// A background job (immune to the hangup at the shell's exit) keeps its
 /// copy of the terminal: the terminal preset
 /// leaves it running and returns once the bound has passed.
+/// Not on macOS: the session leader's exit revokes the terminal there, so the
+/// job cannot hold it and the wait ends at EOF.
+#[cfg(not(target_os = "macos"))]
 #[tokio::test]
 async fn terminal_wait_is_bounded_by_a_job_holding_the_terminal() {
     let host = PtyHost::new();

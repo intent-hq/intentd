@@ -1,6 +1,8 @@
 //! Adaptive checks through the production TLS, bearer and Origin-checked transport.
-//! Persisted wall clocks control monitor due selection; Tokio's test clock controls
-//! automatic admission/cache expiry. No production clock or security bypass.
+//! Persisted wall clocks control monitor due selection and automatic admission (the
+//! workspace's `pr.refresh` job row); Tokio's test clock controls cache expiry, so
+//! [`intent_store::JobTestClock`] moves both together. No production clock or
+//! security bypass.
 use super::*;
 
 const TIERS: [(i64, u64); 5] = [
@@ -25,7 +27,7 @@ async fn idle_for(fx: &Fixture, seconds: i64) {
         .unwrap();
 }
 
-async fn polled_ago(fx: &Fixture, id: &intent_core::PrMonitorId, seconds: i64) {
+async fn polled_ago(fx: &Fixture, id: &intent_core::PrMonitorId, seconds: i64, tier_interval: u64) {
     let row = fx.services.store().get_pr_monitor(id).await.unwrap();
     assert!(fx
         .services
@@ -46,6 +48,29 @@ async fn polled_ago(fx: &Fixture, id: &intent_core::PrMonitorId, seconds: i64) {
         )
         .await
         .unwrap());
+    let key = intent_store::legacy_github_pr_monitor_job_key(
+        &row.repo_owner,
+        &row.repo_name,
+        row.pr_number.cast_unsigned(),
+    );
+    let elapsed = u64::try_from(seconds).unwrap_or(0);
+    let due_in = std::time::Duration::from_secs(tier_interval.saturating_sub(elapsed));
+    fx.services
+        .store()
+        .delete_keyed_job(intent_services::pr_monitor_job::PR_MONITOR_JOB, &key)
+        .await
+        .unwrap();
+    fx.services
+        .store()
+        .ensure_keyed_job(
+            intent_services::pr_monitor_job::PR_MONITOR_JOB,
+            &key,
+            due_in,
+            Some(intent_store::PR_MONITOR_JOB_PERIOD),
+            None,
+        )
+        .await
+        .unwrap();
 }
 
 async fn call(fx: &Fixture, method: &str, mut params: Value) -> Value {
@@ -112,6 +137,7 @@ async fn adaptive_monitor_tiers_and_content_activity_over_wss() {
             &fx,
             &monitor.monitor_id,
             i64::try_from(interval / 2).unwrap(),
+            interval,
         )
         .await;
         let listed = call(&fx, "prMonitor.list", json!({})).await;
@@ -124,10 +150,25 @@ async fn adaptive_monitor_tiers_and_content_activity_over_wss() {
             &fx,
             &monitor.monitor_id,
             i64::try_from(interval).unwrap() + 1,
+            interval,
         )
         .await;
         fx.services.poll_due_pr_monitors().await;
         assert_eq!(fx.forge.fetches(), before + 1, "idle {idle}: due");
+        let key = intent_store::legacy_github_pr_monitor_job_key("o", "r", 42);
+        let status = fx
+            .services
+            .store()
+            .job_status(intent_services::pr_monitor_job::PR_MONITOR_JOB, &key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            status.due_in >= std::time::Duration::from_secs(interval.saturating_sub(5))
+                && status.due_in <= std::time::Duration::from_secs(interval + 5),
+            "idle {idle}: handler scheduled next due at tier {interval}s, got {:?}",
+            status.due_in
+        );
         let changed = next_event(&mut sub, "prMonitor:changed").await;
         assert_eq!(changed["data"]["monitorId"], monitor.monitor_id.as_str());
         let listed = call(&fx, "prMonitor.list", json!({})).await;
@@ -144,7 +185,7 @@ async fn adaptive_monitor_tiers_and_content_activity_over_wss() {
         assert_eq!(owner_messages(&fx).await, "[]", "debounce still holds");
     }
 
-    polled_ago(&fx, &monitor.monitor_id, 61).await;
+    polled_ago(&fx, &monitor.monitor_id, 61, 900).await;
     let before = fx.forge.fetches();
     fx.services.poll_due_pr_monitors().await;
     assert_eq!(
@@ -153,42 +194,33 @@ async fn adaptive_monitor_tiers_and_content_activity_over_wss() {
         "polling did not reset idle activity"
     );
     create_note(&fx).await;
+    polled_ago(&fx, &monitor.monitor_id, 61, 60).await;
     fx.services.poll_due_pr_monitors().await;
     assert_eq!(
         fx.forge.fetches(),
         before + 1,
         "wire note restores active cadence"
     );
-}
-
-/// Paused Tokio time must not auto-jump to transport/database deadlines while
-/// real socket or `SQLite` I/O is pending. Keep one runnable task until test drop;
-/// only explicit `advance()` changes the clock, including on assertion failure.
-struct ControlledClock(tokio::task::JoinHandle<()>);
-
-impl ControlledClock {
-    fn start() -> Self {
-        tokio::time::pause();
-        Self(tokio::spawn(async {
-            loop {
-                tokio::task::yield_now().await;
-            }
-        }))
-    }
-}
-
-impl Drop for ControlledClock {
-    fn drop(&mut self) {
-        self.0.abort();
-        tokio::time::resume();
-    }
+    let key = intent_store::legacy_github_pr_monitor_job_key("o", "r", 42);
+    let status = fx
+        .services
+        .store()
+        .job_status(intent_services::pr_monitor_job::PR_MONITOR_JOB, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        status.due_in <= std::time::Duration::from_secs(65),
+        "wire note restored 60 s active cadence, got {:?}",
+        status.due_in
+    );
 }
 
 #[intent_test_macros::daemon_test]
 async fn adaptive_automatic_refresh_tiers_and_explicit_bypass_over_wss() {
-    let _clock = ControlledClock::start();
     for (idle, interval) in TIERS {
         let fx = boot().await;
+        let clock = intent_store::JobTestClock::start(fx.services.store().clone());
         let mut ws = fx.services.store().get_workspace(&fx.ws_id).await.unwrap();
         ws.pr_number = Some(42);
         ws.pr_url = Some("https://github.com/o/r/pull/42".into());
@@ -200,7 +232,10 @@ async fn adaptive_automatic_refresh_tiers_and_explicit_bypass_over_wss() {
         assert_eq!(first["prNumber"], 42, "{first}");
         assert_ne!(first["outcome"], "skipped");
         assert_eq!(fx.forge.fetches(), 1);
-        tokio::time::advance(Duration::from_secs(interval - 1)).await;
+        clock
+            .advance(Duration::from_secs(interval - 15))
+            .await
+            .unwrap();
         for _ in 0..2 {
             let skipped = call(&fx, "pr.refresh", json!({"automatic":true})).await;
             assert_eq!(skipped["outcome"], "skipped", "idle {idle}: {skipped}");
@@ -208,7 +243,7 @@ async fn adaptive_automatic_refresh_tiers_and_explicit_bypass_over_wss() {
             assert_eq!(skipped["pullRequests"], first["pullRequests"]);
             assert_eq!(fx.forge.fetches(), 1, "reconnect cannot bypass admission");
         }
-        tokio::time::advance(Duration::from_secs(1)).await;
+        clock.advance(Duration::from_secs(15)).await.unwrap();
         let due = call(&fx, "pr.refresh", json!({"automatic":true})).await;
         assert_ne!(due["outcome"], "skipped", "idle {idle}: {due}");
         assert_eq!(fx.forge.fetches(), 2, "exactly due after {interval}s");
@@ -225,7 +260,7 @@ async fn adaptive_automatic_refresh_tiers_and_explicit_bypass_over_wss() {
         assert_eq!(fx.forge.fetches(), 4);
 
         if idle == 86_400 {
-            tokio::time::advance(Duration::from_secs(60)).await;
+            clock.advance(Duration::from_secs(60)).await.unwrap();
             let suppressed = call(&fx, "pr.refresh", json!({"automatic":true})).await;
             assert_eq!(suppressed["outcome"], "skipped");
             create_note(&fx).await;

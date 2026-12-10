@@ -440,7 +440,7 @@ fn fixture_golden(root: &Path) -> PathBuf {
 
 #[test]
 fn validator_accepts_physical_fixture_aliases() {
-    let fixtures = std::fs::canonicalize(fixture_root()).unwrap();
+    let fixtures = intent_core::canonicalize(fixture_root()).unwrap();
     let golden = fixture_golden(&fixtures);
     let temporary = test_tempdir("transfer-selection-paths-");
     let rows = temporary.path().join("rows.json");
@@ -470,7 +470,7 @@ fn validator_accepts_physical_fixture_aliases() {
 
 #[test]
 fn validator_rejects_corrupt_physical_inputs_despite_valid_lexical_sibling() {
-    let fixtures = std::fs::canonicalize(fixture_root()).unwrap();
+    let fixtures = intent_core::canonicalize(fixture_root()).unwrap();
     let golden = fixture_golden(&fixtures);
     let golden_name = golden.file_name().unwrap().to_str().unwrap();
     let temporary = test_tempdir("transfer-selection-corrupt-paths-");

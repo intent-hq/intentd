@@ -744,8 +744,10 @@ CREATE INDEX IF NOT EXISTS idx_job_kind_due ON job (tenant_id, kind, due_at) WHE
 -- `postgres/forge_budget.rs`): one row per (tenant, forge instance), a
 -- token bucket every background forge job of every process draws from, the
 -- rate-limit pause and the last quota probe. Each write locks the row.
--- tokens may go negative after an overrun.
+-- tokens may go negative after an overrun. waiting_* is a denied list
+-- take's mark (cost, first denial, expiry): smaller takes leave its cost.
 -- sqlite: 0216_forge_budget.sql
+-- sqlite: 0218_forge_budget_waiting.sql
 CREATE TABLE IF NOT EXISTS forge_budget (
     tenant_id text NOT NULL,
     forge_key text NOT NULL,
@@ -758,6 +760,9 @@ CREATE TABLE IF NOT EXISTS forge_budget (
     probe_remaining bigint,
     probe_limit bigint,
     probe_reset_at timestamptz,
+    waiting_cost bigint,
+    waiting_since timestamptz,
+    waiting_until timestamptz,
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (tenant_id, forge_key)
 );
@@ -768,7 +773,8 @@ CREATE TABLE IF NOT EXISTS forge_budget (
 -- below a cap and both insert. The row holds no count: the count is read
 -- from the quota's own rows under the lock, so nothing can drift. Scopes:
 -- 'pr-monitor' (lock_key: the agent id; its active monitors) and
--- 'invite-nonce' (lock_key ''; the tenant's outstanding nonces). SQLite
+-- 'invite-nonce' (lock_key ''; the tenant's outstanding nonces) and
+-- 'guest-connection' (lock_key ''; the tenant's guest connections). SQLite
 -- (desktop) has one writer, so its transaction alone serializes the count.
 -- A row outlives its agent: one key-sized row per agent that ever admitted
 -- a monitor, and deleting it could race a concurrent seed.
@@ -777,8 +783,30 @@ CREATE TABLE IF NOT EXISTS quota_lock (
     scope text NOT NULL,
     lock_key text NOT NULL,
     PRIMARY KEY (tenant_id, scope, lock_key),
-    CHECK (scope IN ('pr-monitor', 'invite-nonce'))
+    CHECK (scope IN ('pr-monitor', 'invite-nonce', 'guest-connection'))
 );
+
+-- Postgres only (orchestrator mode): one row per live guest connection
+-- (a per-principal credential's WSS connection), so the guest connection
+-- caps (`sharing.maxConnectionsPerGuest`, `sharing.maxGuestConnections`)
+-- hold across every process serving the tenant. `holder` names the
+-- listener that admitted it (random per listener); the holder renews
+-- `expires_at` while it runs and deletes its rows when the connection or
+-- the listener closes. A row past `expires_at` (its process crashed or lost
+-- the database) does not count and is swept by the next admission. Times
+-- are the database clock (`clock_timestamp()`), never a process's.
+-- Admission locks the 'guest-connection' quota row first. SQLite (desktop)
+-- is one process: it counts in memory.
+CREATE TABLE IF NOT EXISTS guest_connection (
+    tenant_id text NOT NULL,
+    seat_id text NOT NULL,
+    principal_id text NOT NULL,
+    holder text NOT NULL,
+    expires_at timestamptz NOT NULL,
+    PRIMARY KEY (tenant_id, seat_id)
+);
+CREATE INDEX IF NOT EXISTS guest_connection_holder ON guest_connection (tenant_id, holder);
+CREATE INDEX IF NOT EXISTS guest_connection_principal ON guest_connection (tenant_id, principal_id);
 
 -- sqlite: 0204_invite_nonce.sql
 CREATE TABLE IF NOT EXISTS invite_nonce (
@@ -952,6 +980,8 @@ CREATE TABLE IF NOT EXISTS event_subscription (
     exclude_self bigint NOT NULL DEFAULT 1,
     batch_window_ms bigint NOT NULL DEFAULT 500,
     created_at text NOT NULL,
+    -- sqlite: 0221_event_subscription_delivered_seq.sql
+    delivered_seq bigint NOT NULL DEFAULT 0,
     row_seq bigint NOT NULL,
     PRIMARY KEY (tenant_id, id)
 );
@@ -1409,6 +1439,9 @@ CREATE TABLE IF NOT EXISTS pr_monitor (
     target_kind text,
     target_provenance text NOT NULL DEFAULT 'unresolved',
     target_unresolved_reason text DEFAULT 'missing-provenance',
+    -- sqlite: 0222_pr_monitor_queued_wake.sql
+    queued_wake_message_id text,
+    queued_wake_baseline text,
     row_seq bigint NOT NULL,
     PRIMARY KEY (tenant_id, monitor_id),
     CHECK (state IN ('active', 'completed', 'cancelled')),
@@ -2400,6 +2433,156 @@ END
 $$;
 CREATE OR REPLACE TRIGGER agent_session_stats_after_payload_update AFTER UPDATE OF body ON agent_message_payload
     FOR EACH ROW EXECUTE FUNCTION trg_agent_session_stats_after_payload_update();
+
+-- PR refresh as a keyed job (`pr_refresh_job_repo.rs`): the workspace's own
+-- write keeps its `pr.refresh` job row. An insert or a change that makes the
+-- workspace served writes the row due now; a change that makes it not served,
+-- and its delete, remove it. The period (900000 ms) only caps a failed run's
+-- retry.
+-- sqlite: 0219_pr_refresh_job.sql
+CREATE OR REPLACE FUNCTION trg_pr_refresh_job_workspace_ai() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF new.archived = 0 AND new.is_remote = 0 AND new.plain_folder = 0 AND new.status NOT IN ('Archived', 'Retired', 'Deleted')
+        AND new.id <> '__chief__' AND substr(new.id, 1, 9) <> '__home__:' THEN
+        INSERT INTO job (tenant_id, kind, job_key, period_ms, due_at, created_at)
+        VALUES (new.tenant_id, 'pr.refresh', new.id, 900000, clock_timestamp(), clock_timestamp())
+        ON CONFLICT (tenant_id, kind, job_key) DO NOTHING;
+    END IF;
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER pr_refresh_job_workspace_ai AFTER INSERT ON workspace
+    FOR EACH ROW EXECUTE FUNCTION trg_pr_refresh_job_workspace_ai();
+
+CREATE OR REPLACE FUNCTION trg_pr_refresh_job_workspace_au() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT (new.archived = 0 AND new.is_remote = 0 AND new.plain_folder = 0 AND new.status NOT IN ('Archived', 'Retired', 'Deleted')) THEN
+        DELETE FROM job WHERE kind = 'pr.refresh' AND job_key = new.id AND job.tenant_id = new.tenant_id;
+    ELSIF NOT (old.archived = 0 AND old.is_remote = 0 AND old.plain_folder = 0 AND old.status NOT IN ('Archived', 'Retired', 'Deleted'))
+        AND new.id <> '__chief__' AND substr(new.id, 1, 9) <> '__home__:' THEN
+        INSERT INTO job (tenant_id, kind, job_key, period_ms, due_at, created_at)
+        VALUES (new.tenant_id, 'pr.refresh', new.id, 900000, clock_timestamp(), clock_timestamp())
+        ON CONFLICT (tenant_id, kind, job_key) DO NOTHING;
+        UPDATE job SET due_at = LEAST(due_at, clock_timestamp()),
+            wake_due_at = LEAST(COALESCE(wake_due_at, clock_timestamp()), clock_timestamp())
+        WHERE kind = 'pr.refresh' AND job_key = new.id AND state = 'scheduled' AND job.tenant_id = new.tenant_id;
+    END IF;
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER pr_refresh_job_workspace_au AFTER UPDATE OF archived, status, is_remote, plain_folder ON workspace
+    FOR EACH ROW EXECUTE FUNCTION trg_pr_refresh_job_workspace_au();
+
+CREATE OR REPLACE FUNCTION trg_pr_refresh_job_workspace_ad() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM job WHERE kind = 'pr.refresh' AND job_key = old.id AND job.tenant_id = old.tenant_id;
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER pr_refresh_job_workspace_ad AFTER DELETE ON workspace
+    FOR EACH ROW EXECUTE FUNCTION trg_pr_refresh_job_workspace_ad();
+
+-- sqlite: 0220_pr_monitor_job.sql
+CREATE OR REPLACE FUNCTION trg_pr_monitor_job_ai() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    k text;
+    due timestamptz;
+BEGIN
+    IF new.state = 'active' AND new.target_provenance != 'unresolved' THEN
+        k := new.target_provider || ':' || new.target_instance_base_url || '/' ||
+            (CASE WHEN new.target_provider = 'github' THEN lower(new.target_project_path) ELSE new.target_project_path END) ||
+            '#' || new.pr_number::text;
+        IF new.last_polled_at IS NULL THEN
+            due := clock_timestamp();
+        ELSE
+            due := LEAST(
+                clock_timestamp() + interval '3650 days',
+                COALESCE(
+                    to_timestamp((sqlite_julianday(new.last_polled_at) - 2440587.5) * 86400) + interval '60 seconds',
+                    clock_timestamp()
+                )
+            );
+        END IF;
+        INSERT INTO job (tenant_id, kind, job_key, period_ms, due_at, created_at)
+        VALUES (new.tenant_id, 'pr.monitor', k, 60000, due, clock_timestamp())
+        ON CONFLICT (tenant_id, kind, job_key) DO NOTHING;
+    END IF;
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER pr_monitor_job_ai AFTER INSERT ON pr_monitor
+    FOR EACH ROW EXECUTE FUNCTION trg_pr_monitor_job_ai();
+
+CREATE OR REPLACE FUNCTION trg_pr_monitor_job_au() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    old_k text;
+    new_k text;
+    due timestamptz;
+BEGIN
+    IF new.state = 'active' AND new.target_provenance != 'unresolved' THEN
+        new_k := new.target_provider || ':' || new.target_instance_base_url || '/' ||
+            (CASE WHEN new.target_provider = 'github' THEN lower(new.target_project_path) ELSE new.target_project_path END) ||
+            '#' || new.pr_number::text;
+        IF new.last_polled_at IS NULL THEN
+            due := clock_timestamp();
+        ELSE
+            due := LEAST(
+                clock_timestamp() + interval '3650 days',
+                COALESCE(
+                    to_timestamp((sqlite_julianday(new.last_polled_at) - 2440587.5) * 86400) + interval '60 seconds',
+                    clock_timestamp()
+                )
+            );
+        END IF;
+        INSERT INTO job (tenant_id, kind, job_key, period_ms, due_at, created_at)
+        VALUES (new.tenant_id, 'pr.monitor', new_k, 60000, due, clock_timestamp())
+        ON CONFLICT (tenant_id, kind, job_key) DO NOTHING;
+    END IF;
+    IF old.state = 'active' AND old.target_provenance != 'unresolved' THEN
+        old_k := old.target_provider || ':' || old.target_instance_base_url || '/' ||
+            (CASE WHEN old.target_provider = 'github' THEN lower(old.target_project_path) ELSE old.target_project_path END) ||
+            '#' || old.pr_number::text;
+        IF new_k IS NULL OR new_k != old_k THEN
+            DELETE FROM job
+            WHERE job.tenant_id = new.tenant_id AND job.kind = 'pr.monitor' AND job.job_key = old_k
+              AND NOT EXISTS (
+                SELECT 1 FROM pr_monitor m
+                WHERE m.tenant_id = new.tenant_id AND m.state = 'active' AND m.target_provenance != 'unresolved'
+                  AND (m.target_provider || ':' || m.target_instance_base_url || '/' ||
+                    (CASE WHEN m.target_provider = 'github' THEN lower(m.target_project_path) ELSE m.target_project_path END) ||
+                    '#' || m.pr_number::text) = old_k
+              );
+        END IF;
+    END IF;
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER pr_monitor_job_au AFTER UPDATE OF state, target_provenance, target_provider, target_instance_base_url, target_project_path, pr_number ON pr_monitor
+    FOR EACH ROW EXECUTE FUNCTION trg_pr_monitor_job_au();
+
+CREATE OR REPLACE FUNCTION trg_pr_monitor_job_ad() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    old_k text;
+BEGIN
+    IF old.state = 'active' AND old.target_provenance != 'unresolved' THEN
+        old_k := old.target_provider || ':' || old.target_instance_base_url || '/' ||
+            (CASE WHEN old.target_provider = 'github' THEN lower(old.target_project_path) ELSE old.target_project_path END) ||
+            '#' || old.pr_number::text;
+        DELETE FROM job
+        WHERE job.tenant_id = old.tenant_id AND job.kind = 'pr.monitor' AND job.job_key = old_k
+          AND NOT EXISTS (
+            SELECT 1 FROM pr_monitor m
+            WHERE m.tenant_id = old.tenant_id AND m.state = 'active' AND m.target_provenance != 'unresolved'
+              AND (m.target_provider || ':' || m.target_instance_base_url || '/' ||
+                (CASE WHEN m.target_provider = 'github' THEN lower(m.target_project_path) ELSE m.target_project_path END) ||
+                '#' || m.pr_number::text) = old_k
+          );
+    END IF;
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER pr_monitor_job_ad AFTER DELETE ON pr_monitor
+    FOR EACH ROW EXECUTE FUNCTION trg_pr_monitor_job_ad();
 
 CREATE OR REPLACE FUNCTION trg_host_member_added_ai() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN

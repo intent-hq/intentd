@@ -1,6 +1,6 @@
 [package]
 name = "intent-store"
-version = "0.11.372"
+version = "0.11.413"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -24,8 +24,9 @@ ignored-paths = [
 # `[dev-dependencies]`: Cargo then turns it on for builds that also compile
 # test targets (`cargo test`, `--all-targets`), never for release/packaging
 # builds of the daemon. `intentd-test-support` gives the Postgres read seam
-# (`postgres::read_probe`) the bounded `PausePoint`.
-test-support = ["dep:intentd-test-support"]
+# (`postgres::read_probe`) the bounded `PausePoint`; `tokio/test-util` backs
+# `JobTestClock`.
+test-support = ["dep:intentd-test-support", "tokio/test-util"]
 # Multi-tenant Postgres backend (`intent_store::postgres`). Enable only from
 # `[dev-dependencies]` or CI; no shipped crate depends on it, and the
 # `store-postgres` CI job checks that the intentd release graph never
@@ -65,7 +66,7 @@ sha2 = "0.10"
 libsqlite3-sys = { workspace = true }
 # Strips the `\\?\` prefix `canonicalize` adds on Windows before a path reaches
 # SQLite, which would treat it as a network share (intent-hq/intent#10613).
-dunce = "1.0.5"
+dunce = { workspace = true }
 chacha20poly1305 = { version = "0.10", optional = true }
 # Only for test-support (see [features]); a dev-dependency below as well.
 intentd-test-support = { path = "../intentd-test-support", version = "0.0.0", optional = true }

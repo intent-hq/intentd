@@ -31,6 +31,8 @@
 //! `INTENT_STORE_REQUIRE_PG=1`.
 #![cfg(all(feature = "postgres", unix))]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -194,6 +196,31 @@ impl Orch {
         })
         .await
         .unwrap_or_else(|_| panic!("{} never logged {line:?}:\n{}", self.instance, self.text()))
+    }
+
+    /// Wait until the log has `line` after the first `after`; the log.
+    async fn logged_after(&self, after: &str, line: &str) -> String {
+        tokio::time::timeout(wait(), async {
+            loop {
+                let text = self.text();
+                if text
+                    .split_once(after)
+                    .is_some_and(|(_, rest)| rest.contains(line))
+                {
+                    return text;
+                }
+                // timing-guard: poll interval while waiting for a log line
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{} never logged {line:?} after {after:?}:\n{}",
+                self.instance,
+                self.text()
+            )
+        })
     }
 
     #[track_caller]
@@ -584,6 +611,21 @@ async fn leases_held_by(pool: &PgPool, holder: &str) -> i64 {
         .fetch_one(pool)
         .await
         .expect("count the lease rows")
+}
+
+/// The job leases `holder` still holds live, as (kind, key).
+async fn live_job_leases(pool: &PgPool, holder: &str) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT substr(scope, length($3) + 1), lease_key FROM lease \
+         WHERE tenant_id = $1 AND holder = $2 AND starts_with(scope, $3) \
+         AND expires_at > clock_timestamp() ORDER BY scope, lease_key",
+    )
+    .bind(DEFAULT_TENANT)
+    .bind(holder)
+    .bind(intent_store::JOB_LEASE_SCOPE_PREFIX)
+    .fetch_all(pool)
+    .await
+    .expect("read the live job leases")
 }
 
 async fn tenant_holder(pool: &PgPool) -> Option<String> {
@@ -1241,11 +1283,23 @@ async fn concurrent_writes_to_one_note(
     .await
     .expect("count the note's events");
     assert_eq!(durable, writes);
+    // An event's `data.note` is the note as read when it is published, not
+    // as its write left it: the other process's write can land in between,
+    // so two events may name the same rev (06-events.md: concurrent
+    // mutations can coalesce to current state; CI run 47944310095 saw
+    // [.., 26, 28, 28, ..]). One rev per write is the note's rev above.
+    // Events name only revs the writes made, and the last one names the
+    // final rev.
     revs.sort_unstable();
+    assert!(
+        revs.iter()
+            .all(|rev| ((created_rev + 1)..=(created_rev + writes)).contains(rev)),
+        "every event names a rev of these writes: {revs:?}"
+    );
     assert_eq!(
-        revs,
-        ((created_rev + 1)..=(created_rev + writes)).collect::<Vec<_>>(),
-        "every write got its own rev"
+        revs.last(),
+        Some(&rev),
+        "an event names the final rev: {revs:?}"
     );
     s.report.step(
         "concurrent note writes",
@@ -1381,6 +1435,7 @@ async fn the_replica_takes_over_a_crashed_owner(
     b: &Orch,
     note: &str,
 ) -> Orch {
+    const CLAIMED: &str = "the replica claimed the tenant: serving it as its owner";
     let ws = s.ws().clone();
     a.signal("-KILL");
     a.exit_code().await;
@@ -1396,11 +1451,16 @@ async fn the_replica_takes_over_a_crashed_owner(
     .rows_affected();
     assert_eq!(lapsed, 1);
     let lapsed_at = Instant::now();
-    let text = b
-        .logged("the replica claimed the tenant: serving it as its owner")
-        .await;
+    b.logged(CLAIMED).await;
     let claim_ms = lapsed_at.elapsed().as_millis();
     assert_eq!(tenant_holder(&s.pool).await.as_deref(), Some("orch-b"));
+    // The claim comes before the handover: B then stops the replica's
+    // listeners, closing their connections, and binds the owner's on the
+    // same socket. A client that connects between the two is closed (CI run
+    // 47944310095 reset one), so wait for the owner's listeners.
+    let text = b
+        .logged_after(CLAIMED, "serving the default tenant's clients")
+        .await;
     assert!(!text.contains(" ERROR "), "{text}");
     // B's clients reconnect; B serves the tenant as its owner now (an
     // owner-only method runs).
@@ -1507,4 +1567,680 @@ impl Drop for LogOnPanic {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Jobs across the two daemons: the owner runs them, the replica runs none,
+// and after a handoff the successor runs every pending one, each once.
+
+/// Counter hooks seeded for the job proof.
+const HOOKS: usize = 3;
+
+/// Their cadence: short, so each daemon runs several of each.
+const HOOK_DELAY_MS: i64 = 1_500;
+
+/// A hook that counts its own runs in its carried state: `state.n` equals
+/// the hook's `run_count` exactly when no run was lost or applied twice.
+const COUNTER_HOOK: &str =
+    "return { dispatch: false, state: { n: ((hookState && hookState.n) || 0) + 1 } };";
+
+/// One `job run started` / `job run ended` line
+/// (`intent_services::jobs::RUN_LOG_TARGET`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunLine {
+    started: bool,
+    kind: String,
+    key: String,
+    token: u64,
+    outcome: Option<String>,
+}
+
+impl RunLine {
+    fn parse(line: &str) -> Option<Self> {
+        if !line.contains(intent_services::jobs::RUN_LOG_TARGET) {
+            return None;
+        }
+        let started = line.contains("job run started");
+        if !started && !line.contains("job run ended") {
+            return None;
+        }
+        let field = |name: &str| -> Option<String> {
+            let key = format!(" {name}=");
+            let at = line.find(&key)? + key.len();
+            let rest = &line[at..];
+            let value = match rest.strip_prefix('"') {
+                Some(quoted) => &quoted[..quoted.find('"')?],
+                None => rest.split_whitespace().next()?,
+            };
+            Some(value.to_owned())
+        };
+        Some(Self {
+            started,
+            kind: field("kind")?,
+            key: field("key").unwrap_or_default(),
+            token: field("token")?.parse().ok()?,
+            outcome: field("outcome"),
+        })
+    }
+}
+
+/// Every run line `orch` logged so far.
+fn run_lines(orch: &Orch) -> Vec<RunLine> {
+    orch.text().lines().filter_map(RunLine::parse).collect()
+}
+
+/// The started runs of `kind`/`key` in `lines`.
+fn started_of<'a>(lines: &'a [RunLine], kind: &str, key: &str) -> Vec<&'a RunLine> {
+    lines
+        .iter()
+        .filter(|l| l.started && l.kind == kind && l.key == key)
+        .collect()
+}
+
+/// The scheduled job rows that are due (by `slack` or more) and have not
+/// started since they fell due.
+async fn overdue_jobs(pool: &PgPool, slack_ms: i64) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT kind, job_key FROM job WHERE tenant_id = $1 AND state = 'scheduled' \
+         AND due_at < clock_timestamp() - make_interval(secs => $2::double precision / 1000) \
+         AND (last_started_at IS NULL OR last_started_at < due_at) ORDER BY kind, job_key",
+    )
+    .bind(DEFAULT_TENANT)
+    .bind(slack_ms)
+    .fetch_all(pool)
+    .await
+    .expect("read the overdue jobs")
+}
+
+async fn seed_counter_hooks(store: &Store, seeded: &Seeded) -> Vec<intent_core::HookId> {
+    let mut hooks = Vec::new();
+    for i in 0..HOOKS {
+        let hook = intent_core::Hook {
+            hook_id: intent_core::HookId(format!("hook-{}", uuid::Uuid::new_v4().simple())),
+            workspace_id: seeded.ws.clone(),
+            agent_id: seeded.agent.clone(),
+            name: format!("counter {i}"),
+            code: COUNTER_HOOK.to_owned(),
+            delay_ms: HOOK_DELAY_MS,
+            cron: None,
+            run_at: None,
+            state: intent_core::HookState::Scheduled,
+            created_at: intent_core::now_iso(),
+            last_run_at: None,
+            next_run_at: None,
+            run_count: 0,
+            last_error: None,
+            last_logs: None,
+            last_state: None,
+            expires_at: Some("2999-01-01T00:00:00.000Z".into()),
+            perpetual: false,
+            dispatch_count: 0,
+        };
+        store.insert_hook(&hook).await.expect("seed the hook");
+        hooks.push(hook.hook_id);
+    }
+    hooks
+}
+
+/// Wait until `done` holds for the run lines of `orch`.
+async fn runs_until(orch: &Orch, what: &str, done: impl Fn(&[RunLine]) -> bool) -> Vec<RunLine> {
+    tokio::time::timeout(wait(), async {
+        loop {
+            let lines = run_lines(orch);
+            if done(&lines) {
+                return lines;
+            }
+            // timing-guard: poll interval while waiting for job runs in the log
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} never {what}:\n{}", orch.instance, orch.text()))
+}
+
+/// The two-daemon job proof, on real orchestrator binaries and the real job
+/// kinds (with [`HOOKS`] counter hooks for keyed runs that repeat):
+///
+/// 1. A owns the tenant and runs every job that falls due; B, a replica,
+///    runs none (no run line, no job runner, no lease) while it serves a
+///    write that A reads back.
+/// 2. A stops with a handoff and leaves no live job lease (a run it cut
+///    short released its lease, so no job waits out a TTL); every job row,
+///    and every job A held a lease on, is made due at once (the rows move
+///    with the clock, not the test's sleep), and B, which claims the
+///    tenant, starts every one of them after it fell due (a lease token
+///    above the row's last one at that moment) and runs each counter hook
+///    to completion again.
+/// 3. No run happens twice: each run's job lease token is unique across
+///    both logs, and each job's tokens are all A's, then all B's.
+/// 4. Each counter hook's carried state equals its run count, so no hook
+///    run was lost or applied twice across the handoff. B keeps running
+///    while the checks read: a run records its count and state in one
+///    write. B then stops cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[expect(clippy::too_many_lines, reason = "one scenario, four checked steps")]
+async fn the_owner_runs_the_jobs_and_its_successor_runs_every_pending_one() {
+    let Some(base) = url() else { return };
+    let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+    let (database, url) = fresh_database(&base, &run).await;
+    let pool = postgres::connect(&url, 4).await.expect("connect");
+    postgres::migrate(&pool).await.expect("migrate");
+    let store = Store::open_postgres_as_process(
+        pool.clone(),
+        TenantId::new(DEFAULT_TENANT).unwrap(),
+        PostgresOptions::default(),
+        "seed",
+        OrchestratorOnly::for_tests(),
+    )
+    .await
+    .expect("open the tenant");
+    let seeded = seed(&store).await;
+    let hooks = seed_counter_hooks(&store, &seeded).await;
+    let dir = tempfile::tempdir().unwrap();
+    intentd_test_support::record_test_tempdir(dir.path());
+    let log_env = format!(
+        "info,{REPLICA_TOTALS_TARGET}=trace,{}=debug",
+        intent_services::jobs::RUN_LOG_TARGET
+    );
+    let hook_kind = intent_store::HOOK_JOB_KIND;
+
+    // 1. A runs the jobs; B runs none.
+    let mut a = Orch::start(
+        &url,
+        dir.path(),
+        "orch-a",
+        &[
+            ("RUST_LOG", log_env.as_str()),
+            (intentd_orchestrator::HANDOFF_ENV, "1"),
+        ],
+    );
+    a.logged("serving the tenant").await;
+    let mut b = Orch::start(
+        &url,
+        dir.path(),
+        "orch-b",
+        &[
+            ("RUST_LOG", log_env.as_str()),
+            (REPLICA_ENV, "1"),
+            (CLAIM_WAIT_ENV, "0"),
+        ],
+    );
+    b.logged("serving the tenant as a replica").await;
+    let _logs = LogOnPanic(vec![a.log.clone(), b.log.clone()]);
+    runs_until(&a, "ran every counter hook twice", |lines| {
+        hooks.iter().all(|hook| {
+            lines
+                .iter()
+                .filter(|l| {
+                    !l.started
+                        && l.kind == hook_kind
+                        && l.key == hook.0
+                        && l.outcome.as_deref() == Some("ok")
+                })
+                .count()
+                >= 2
+        })
+    })
+    .await;
+    tokio::time::timeout(wait(), async {
+        while !overdue_jobs(&pool, 3_000).await.is_empty() {
+            // timing-guard: poll interval while the owner catches up with due jobs
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("A left due jobs unrun:\n{}", a.text());
+    });
+    let on_b_note = {
+        let mut on_b = Client::connect("client-b", &b.socket).await;
+        on_b.ok(
+            "note.create",
+            json!({ "workspaceId": seeded.ws, "title": "Written on B", "content": "b" }),
+        )
+        .await["note"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    {
+        let mut on_a = Client::connect("client-a", &a.socket).await;
+        let read = on_a
+            .ok(
+                "note.get",
+                json!({ "workspaceId": seeded.ws, "noteId": on_b_note }),
+            )
+            .await;
+        assert_eq!(read.get("note").unwrap_or(&read)["title"], "Written on B");
+    }
+    let a_kinds: std::collections::BTreeSet<String> =
+        run_lines(&a).into_iter().map(|l| l.kind).collect();
+    assert!(
+        run_lines(&b).is_empty(),
+        "the replica ran jobs: {:?}",
+        run_lines(&b)
+    );
+    assert!(
+        !b.text().contains("job runner"),
+        "the replica started a job runner:\n{}",
+        b.text()
+    );
+    assert_eq!(leases_held_by(&pool, "orch-b").await, 0);
+    assert!(
+        !b.text().contains("reached a process-local gate"),
+        "the replica reached owner-local state:\n{}",
+        b.text()
+    );
+
+    // 2. A hands off; every job row falls due; B runs every one.
+    a.signal("-TERM");
+    assert_eq!(
+        a.exit_code().await,
+        Some(0),
+        "A stops cleanly:\n{}",
+        a.text()
+    );
+    let leased_at_handoff = live_job_leases(&pool, "orch-a").await;
+    assert!(
+        leased_at_handoff.is_empty(),
+        "A stopped cleanly but left live job leases: {leased_at_handoff:?}\n{}",
+        a.text()
+    );
+    b.logged("the replica claimed the tenant: serving it as its owner")
+        .await;
+    // Every scheduled row falls due now: the rows move, not a sleep. B, a
+    // separate process, owns the tenant, so this test's store handle cannot
+    // write (`Store::age_all_jobs` is refused with `NotOwner`); the rows move
+    // on the database clock, which is the only clock the runner compares.
+    // Each row returns the lease token of its last start: a run of the due
+    // occurrence the UPDATE made starts after it commits (a start waits on
+    // the row lock and then sees the new due time), so its token is above
+    // that one, whereas a run B started before the UPDATE is not. Every
+    // scheduled row moves, a leased one included (none should be: checked
+    // above), so a lease left to lapse would show here as a late run.
+    // job-due-at: allow — the tenant is owned by another orchestrator process, so the store helpers refuse this test's handle
+    let pending: Vec<(String, String, i64)> = sqlx::query_as(
+        "UPDATE job SET due_at = clock_timestamp() WHERE tenant_id = $1 AND state = 'scheduled' \
+         RETURNING kind, job_key, COALESCE(last_token, 0)",
+    )
+    .bind(DEFAULT_TENANT)
+    .fetch_all(&pool)
+    .await
+    .expect("make every job due");
+    for hook in &hooks {
+        assert!(
+            pending
+                .iter()
+                .any(|(kind, key, _)| kind == hook_kind && *key == hook.0),
+            "{} is pending: {pending:?}",
+            hook.0
+        );
+    }
+    let ran_since_due = |lines: &[RunLine], kind: &str, key: &str, before: i64| {
+        started_of(lines, kind, key)
+            .iter()
+            .any(|l| i64::try_from(l.token).unwrap_or(i64::MAX) > before)
+    };
+    runs_until(&b, "ran every pending job and every hook", |lines| {
+        pending
+            .iter()
+            .all(|(kind, key, before)| ran_since_due(lines, kind, key, *before))
+            && hooks.iter().all(|hook| {
+                let before = pending
+                    .iter()
+                    .find(|(kind, key, _)| kind == hook_kind && *key == hook.0)
+                    .map_or(i64::MAX, |(_, _, before)| *before);
+                lines.iter().any(|l| {
+                    !l.started
+                        && l.kind == hook_kind
+                        && l.key == hook.0
+                        && l.outcome.as_deref() == Some("ok")
+                        && i64::try_from(l.token).unwrap_or(i64::MAX) > before
+                })
+            })
+    })
+    .await;
+    tokio::time::timeout(wait(), async {
+        while !overdue_jobs(&pool, 3_000).await.is_empty() {
+            // timing-guard: poll interval while the successor catches up with due jobs
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("B left due jobs unrun:\n{}", b.text()));
+
+    // 3. No run twice: unique tokens, A's runs before B's for every job.
+    let a_lines = run_lines(&a);
+    let b_lines = run_lines(&b);
+    let mut seen = std::collections::BTreeSet::new();
+    for line in a_lines.iter().chain(&b_lines).filter(|l| l.started) {
+        assert!(
+            seen.insert((line.kind.clone(), line.key.clone(), line.token)),
+            "a run started twice: {line:?}"
+        );
+    }
+    let jobs: std::collections::BTreeSet<(String, String)> = a_lines
+        .iter()
+        .chain(&b_lines)
+        .map(|l| (l.kind.clone(), l.key.clone()))
+        .collect();
+    for (kind, key) in &jobs {
+        let last_a = started_of(&a_lines, kind, key)
+            .iter()
+            .map(|l| l.token)
+            .max();
+        let first_b = started_of(&b_lines, kind, key)
+            .iter()
+            .map(|l| l.token)
+            .min();
+        if let (Some(last_a), Some(first_b)) = (last_a, first_b) {
+            assert!(
+                last_a < first_b,
+                "{kind}/{key}: A's run {last_a} after B's run {first_b}"
+            );
+        }
+    }
+
+    // 4. Each counter hook's carried count is its run count.
+    let mut hook_runs = Vec::new();
+    for hook in &hooks {
+        let row = store.get_hook(hook).await.expect("read the hook");
+        let state: Value =
+            serde_json::from_str(row.last_state.as_deref().expect("a carried state"))
+                .expect("the state is JSON");
+        assert_eq!(
+            state["n"].as_i64(),
+            Some(row.run_count),
+            "{}: carried count vs run count",
+            hook.0
+        );
+        let ok = |lines: &[RunLine]| {
+            lines
+                .iter()
+                .filter(|l| {
+                    !l.started
+                        && l.kind == hook_kind
+                        && l.key == hook.0
+                        && l.outcome.as_deref() == Some("ok")
+                })
+                .count()
+        };
+        let (on_a, on_b) = (ok(&a_lines), ok(&b_lines));
+        assert!(
+            on_a >= 2 && on_b >= 1,
+            "{}: runs on A {on_a}, on B {on_b}",
+            hook.0
+        );
+        assert!(
+            i64::try_from(on_a + on_b).unwrap() <= row.run_count,
+            "{}: {} logged runs, run count {}",
+            hook.0,
+            on_a + on_b,
+            row.run_count
+        );
+        hook_runs
+            .push(json!({ "hook": hook.0, "onA": on_a, "onB": on_b, "runCount": row.run_count }));
+    }
+    eprintln!(
+        "two-daemon jobs: {}",
+        json!({
+            "kindsRunByA": a_kinds,
+            "pendingAtHandoff": pending.len(),
+            "runsStartedOnA": a_lines.iter().filter(|l| l.started).count(),
+            "runsStartedOnB": b_lines.iter().filter(|l| l.started).count(),
+            "hooks": hook_runs,
+        })
+    );
+    assert!(
+        !b.text().contains("reached a process-local gate"),
+        "the successor reached owner-local state as a replica:\n{}",
+        b.text()
+    );
+    b.signal("-TERM");
+    assert_eq!(
+        b.exit_code().await,
+        Some(0),
+        "B stops cleanly:\n{}",
+        b.text()
+    );
+    assert!(
+        live_job_leases(&pool, "orch-b").await.is_empty(),
+        "B stopped cleanly but left live job leases"
+    );
+
+    drop(store);
+    pool.close().await;
+    let server = postgres::connect(&base, 1)
+        .await
+        .expect("connect to server");
+    drop_database(&server, &database).await;
+    server.close().await;
+}
+
+// ---------------------------------------------------------------------------
+// The caches the replica review fixed, across the two daemons: a write on
+// the owner reaches the replica's guest event streams and its legacy token
+// check through the store, not process memory.
+
+/// A daemon's TLS listener, as its `system.status` reports it.
+async fn wss_endpoint(orch: &Orch) -> (u16, String) {
+    let mut uds = Client::connect("status", &orch.socket).await;
+    let status = uds.ok("system.status", json!({})).await;
+    let port = u16::try_from(status["port"].as_u64().expect("a TCP port")).unwrap();
+    let fingerprint = status["fingerprint"]
+        .as_str()
+        .expect("TLS is on")
+        .to_owned();
+    (port, fingerprint)
+}
+
+/// The `note:created` titles a WSS event stream delivers, until one named
+/// `last` arrives.
+async fn note_titles_until(conn: &mut common::Wss, last: &str) -> Vec<String> {
+    use futures_util::StreamExt as _;
+    let mut seen = Vec::new();
+    tokio::time::timeout(wait(), async {
+        loop {
+            match conn.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    let event = &frame["params"]["event"];
+                    if frame["method"] != "events.event" || event["type"] != "note:created" {
+                        continue;
+                    }
+                    let title = event["data"]["note"]["title"]
+                        .as_str()
+                        .or_else(|| event["data"]["title"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let done = title == last;
+                    seen.push(title);
+                    if done {
+                        return;
+                    }
+                }
+                None | Some(Err(_) | Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => {
+                    panic!("the stream ended before {last:?}; saw {seen:?}")
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {last:?} on the stream; saw {seen:?}"));
+    seen
+}
+
+/// How long the replica may follow a rotated-out legacy token: its 2 s token
+/// cache plus its 2 s credential re-check, with room for a slow host.
+fn rotation_bound() -> Duration {
+    intentd_test_support::test_timeout(Duration::from_secs(8))
+}
+
+/// The replica follows the owner's access changes through the store:
+///
+/// 1. A guest of two workspaces listens on B (the replica). A (the owner)
+///    removes it from one with `workspace.members.remove`; B's next note in
+///    that workspace does not reach the guest, while B's next note in the
+///    other one does (B re-reads guest visibility per event).
+/// 2. A legacy connection listens on B. A rotates the owner token
+///    (`server.rotateToken`): B closes the old token's connection and
+///    accepts the new token within a few seconds, then refuses the old one
+///    (B's token cache lives 2 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[expect(clippy::too_many_lines, reason = "one scenario, two checked caches")]
+async fn the_replica_follows_the_owners_access_changes() {
+    let Some(base) = url() else { return };
+    let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+    let (database, url) = fresh_database(&base, &run).await;
+    let pool = postgres::connect(&url, 4).await.expect("connect");
+    postgres::migrate(&pool).await.expect("migrate");
+    let store = Store::open_postgres_as_process(
+        pool.clone(),
+        TenantId::new(DEFAULT_TENANT).unwrap(),
+        PostgresOptions::default(),
+        "seed",
+        OrchestratorOnly::for_tests(),
+    )
+    .await
+    .expect("open the tenant");
+    let removed_from = WorkspaceId::new();
+    let kept = WorkspaceId::new();
+    for ws in [&removed_from, &kept] {
+        store
+            .insert_workspace(&fixtures::workspace(ws))
+            .await
+            .expect("seed the workspace");
+    }
+    let guest = seed_principal(&store, "guest").await;
+    let guest_token = format!("guest-{}", uuid::Uuid::new_v4().simple());
+    store
+        .insert_principal_credential(&guest, &intent_transport::auth::hash_token(&guest_token))
+        .await
+        .expect("seed the guest's credential");
+    for ws in [&removed_from, &kept] {
+        store
+            .add_workspace_member(ws, &guest, WorkspaceRole::Collaborator)
+            .await
+            .expect("seat the guest");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    intentd_test_support::record_test_tempdir(dir.path());
+    let mut a = Orch::start(&url, dir.path(), "orch-a", &[]);
+    a.logged("serving the tenant").await;
+    let mut b = Orch::start(
+        &url,
+        dir.path(),
+        "orch-b",
+        &[(REPLICA_ENV, "1"), (CLAIM_WAIT_ENV, "0")],
+    );
+    b.logged("serving the tenant as a replica").await;
+    let _logs = LogOnPanic(vec![a.log.clone(), b.log.clone()]);
+    let mut on_a = Client::connect("client-a", &a.socket).await;
+    let mut on_b = Client::connect("client-b", &b.socket).await;
+    let (b_port, b_fingerprint) = wss_endpoint(&b).await;
+
+    // 1. Guest visibility: removed on A, filtered on B at once.
+    let mut guest_conn = common::wss(b_port, &b_fingerprint, Some(&guest_token))
+        .await
+        .expect("the guest connects to B");
+    common::result(
+        &common::ws_rpc(
+            &mut guest_conn,
+            1,
+            "events.subscribe",
+            json!({ "eventTypes": ["note:*"] }),
+        )
+        .await,
+    );
+    let create = |ws: &WorkspaceId, title: &str| json!({ "workspaceId": ws, "title": title, "content": "c" });
+    on_b.ok("note.create", create(&removed_from, "before removal"))
+        .await;
+    assert_eq!(
+        note_titles_until(&mut guest_conn, "before removal").await,
+        ["before removal"]
+    );
+    on_a.ok(
+        "workspace.members.remove",
+        json!({ "workspaceId": removed_from, "principalId": guest }),
+    )
+    .await;
+    on_b.ok("note.create", create(&removed_from, "after removal"))
+        .await;
+    on_b.ok("note.create", create(&kept, "still shared")).await;
+    assert_eq!(
+        note_titles_until(&mut guest_conn, "still shared").await,
+        ["still shared"],
+        "the workspace A removed the guest from must not reach it through B"
+    );
+    drop(guest_conn);
+
+    // 2. The legacy owner token: rotated on A, followed by B within seconds.
+    let old = on_a.ok("server.pairingInfo", json!({})).await["token"]
+        .as_str()
+        .expect("the owner token")
+        .to_owned();
+    let mut open = common::wss(b_port, &b_fingerprint, Some(&old))
+        .await
+        .expect("the owner token connects to B");
+    common::result(
+        &common::ws_rpc(
+            &mut open,
+            1,
+            "events.subscribe",
+            json!({ "eventTypes": ["note:*"], "workspaceId": kept }),
+        )
+        .await,
+    );
+    let new = on_a.ok("server.rotateToken", json!({})).await["token"]
+        .as_str()
+        .expect("the rotated token")
+        .to_owned();
+    assert_ne!(new, old);
+    let rotated_at = Instant::now();
+    tokio::time::timeout(rotation_bound(), common::ws_ends(&mut open))
+        .await
+        .expect("B closes the old token's connection within the bound");
+    let closed_after = rotated_at.elapsed();
+    let accepted_after = tokio::time::timeout(rotation_bound(), async {
+        loop {
+            if common::wss(b_port, &b_fingerprint, Some(&new))
+                .await
+                .is_ok()
+            {
+                return rotated_at.elapsed();
+            }
+            // timing-guard: poll interval while B's token cache expires
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("B accepts the new token within the bound");
+    let refused = common::wss(b_port, &b_fingerprint, Some(&old))
+        .await
+        .expect_err("B refuses the old token after the rotation");
+    assert_eq!(common::refused_status(&refused), Some(401), "{refused:?}");
+    eprintln!(
+        "replica access changes: old-token connection closed after {closed_after:?}, new token accepted after {accepted_after:?}"
+    );
+
+    assert!(
+        !b.text().contains("reached a process-local gate"),
+        "the replica reached owner-local state:\n{}",
+        b.text()
+    );
+
+    drop(on_a);
+    drop(on_b);
+    b.signal("-TERM");
+    a.signal("-TERM");
+    assert_eq!(a.exit_code().await, Some(0));
+    let _ = b.exit_code().await;
+    drop(store);
+    pool.close().await;
+    let server = postgres::connect(&base, 1)
+        .await
+        .expect("connect to server");
+    drop_database(&server, &database).await;
+    server.close().await;
 }

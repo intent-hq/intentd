@@ -155,7 +155,7 @@ mod tests {
     #[tokio::test]
     async fn user_subscription_count_does_not_multiply_with_workspaces() {
         let root = crate::test_support::test_tempdir("linked-watch-fanout");
-        let root = root.path().canonicalize().unwrap();
+        let root = intent_core::canonicalize(root.path()).unwrap();
         let user: Vec<_> = (0..24).map(|n| root.join(format!("user-{n}"))).collect();
         for directory in &user {
             std::fs::create_dir_all(directory).unwrap();

@@ -14,14 +14,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use intent_core::tenant_fence::SelfFence;
+use intent_services::agent_resume_job::AgentResumeJob;
 use intent_services::attachment_idempotency_sweep::AttachmentIdempotencySweepJob;
 use intent_services::auto_archive::AutoArchiveJob;
+use intent_services::auto_commit::AutoCommitJob;
 use intent_services::auto_retire::AutoRetireJob;
+use intent_services::event_subscriptions::EventSubscriptionCatchUpJob;
 use intent_services::git_root_maintenance::GitRootMaintenanceJob;
 use intent_services::jobs::JobHandler;
+use intent_services::pr_monitor_job::PrMonitorPollJob;
+use intent_services::pr_refresh_job::PrRefreshJob;
 use intent_services::primary_identity_refresh::PrimaryIdentityRefreshJob;
 use intent_services::retention::{EventRetentionJob, IdempotencyReapJob, TenantSweepTiming};
 use intent_services::token_usage_scan::TokenUsageScanJob;
+use intent_services::tracked_changes_sweep::TrackedChangesSweepJob;
 use intent_services::Services;
 use tokio::task::{AbortHandle, JoinHandle};
 
@@ -76,85 +82,30 @@ struct BackgroundLoop {
 /// [`TENANT_LOOPS`] are derived from this list so adding or removing a loop
 /// updates the counts automatically.
 const BACKGROUND_LOOPS: &[BackgroundLoop] = &[
-    // Background PR refresh (§7.6): periodically re-fetch linked PRs (and
-    // discover/link PRs for workspaces without one), persist any change, and
-    // emit `pr:*` events so clients update without polling.
-    // Forge work only, admitted per workspace on the shared idle cadence
-    // (§7.7); local git-root maintenance is the `git.root-maintenance` job.
-    // Safe when source control is unconfigured (the sweep logs and returns).
-    // Aborted on clean shutdown.
-    BackgroundLoop {
-        name: "pr_refresh",
-        gate: LoopGate::Orchestration,
-        start: |services| services.spawn_pr_refresh_loop(Duration::from_secs(60)),
-    },
-    // Centralized PR-monitor loop (`ws.pr.monitor`): every `[prMonitor]
-    // pollSeconds` (read live, floor 10s), poll the due active monitors —
-    // each PR on an effective interval stretched to fit the `[prMonitor]
-    // hourlyRequestBudget` cost model (a cadence planner, not a request
-    // limiter) and stretched further ahead of exhaustion when the tick's
-    // shared quota probe shows the remaining quota would not cover the
-    // projected spend to reset within `quotaSharePercent`, a capped
-    // oldest-first subset per tick — diff each
-    // against its persisted baseline, and deliver one consolidated wake once
-    // the PR has been quiet for the debounce window. Safe when source control
-    // is unconfigured (the tick logs and returns). Aborted on clean shutdown.
-    BackgroundLoop {
-        name: "pr_monitor",
-        gate: LoopGate::Orchestration,
-        start: Services::spawn_pr_monitor_loop,
-    },
-    // Completion-delivery worker (AS-3): wake parents holding a
-    // completion watch when their delegated child finishes. No-op-safe without
-    // an event bus. Held for the process lifetime and aborted on clean shutdown.
-    BackgroundLoop {
-        name: "completion_delivery",
-        gate: LoopGate::Orchestration,
-        start: Services::spawn_completion_delivery_loop,
-    },
-    // Auto-commit-on-idle worker (LNI-1, §5.6): subscribe to `agent:idle` and
-    // commit each task-linked agent's changes with `Agent-Id:` and
-    // `Linked-Note-Id:` trailers via `git_agent_commit`. No-op-safe without an
-    // event bus. Aborted on clean shutdown.
-    BackgroundLoop {
-        name: "auto_commit",
-        gate: LoopGate::Orchestration,
-        start: Services::spawn_auto_commit_loop,
-    },
+    // Background PR refresh (§7.6), PR monitors (`ws.pr.monitor`),
+    // completion delivery (`completion.child`, `completion.group`), and
+    // auto-commit-on-idle (`git.auto-commit`, RuntimeHost) run as keyed jobs:
+    // see `shared_jobs`. The `agent:idle` PR nudge and auto-commit enqueue
+    // run as direct triggers in `Services::agent_completion_triggers`.
     // Push relay publisher: idle until `push.relayEnabled` is on and a phone
-    // is linked. Aborted on clean shutdown.
+    // is linked; holds the per-tenant `push-publisher` lease and releases it
+    // on clean shutdown.
     BackgroundLoop {
         name: "push_publisher",
         gate: LoopGate::Orchestration,
         start: Services::spawn_push_publisher,
     },
-    // Idle PR refresh worker: on `agent:idle`, check that workspace's branch
-    // PR, git roots, and stale PR monitors once, through the same automatic
-    // admission, rate-limit pause, and budgets as the 60 s sweep. No-op-safe
-    // without an event bus. Aborted on clean shutdown.
-    BackgroundLoop {
-        name: "idle_pr_refresh",
-        gate: LoopGate::Orchestration,
-        start: Services::spawn_idle_pr_refresh_loop,
-    },
-    // Agent-locks recompute worker (§5.19/§6.5): watch agent lifecycle, task
-    // status, auto-commit policy, and tracked-change events and publish the
-    // per-workspace `changes:agent-locks` snapshot when it changes. No-op-safe
-    // without an event bus. Aborted on clean shutdown.
+    // Agent-locks recompute worker (runtime host; §5.19/§6.5): watch agent
+    // lifecycle, task status, auto-commit policy, and tracked-change events
+    // and publish the per-workspace `changes:agent-locks` snapshot when it
+    // changes. No-op-safe without an event bus. Aborted on clean shutdown.
     BackgroundLoop {
         name: "agent_locks",
         gate: LoopGate::Orchestration,
         start: Services::spawn_agent_locks_loop,
     },
-    // Stale tracked-change sweep (intent-hq/intent#7266): shortly after
-    // startup and then periodically, delete working-stage attribution rows
-    // whose path git reports clean (ignored, deleted, reverted, committed
-    // outside the daemon). Aborted on clean shutdown.
-    BackgroundLoop {
-        name: "tracked_changes_sweep",
-        gate: LoopGate::Orchestration,
-        start: Services::spawn_tracked_changes_sweep_loop,
-    },
+    // Stale tracked-change sweep (intent-hq/intent#7266) runs as the periodic
+    // RuntimeHost job `git.tracked-changes-sweep`: see `shared_jobs`.
     // Script output cleanup: at startup delete the on-disk output of
     // workspaces that no longer exist, then hourly delete run logs older than
     // `scripts.outputRetentionHours` (read live; `0` disables), keeping the
@@ -200,15 +151,16 @@ fn start_loops(
     services: &Services,
     startup_work: &impl Admission,
     orchestration: &impl Admission,
-) -> Vec<JoinHandle<()>> {
+) -> Vec<(&'static str, JoinHandle<()>)> {
     loops
         .iter()
         .map(|spec| {
             let start = spec.start;
-            match spec.gate {
+            let handle = match spec.gate {
                 LoopGate::Upkeep => startup_work.spawn(|| start(services)),
                 LoopGate::Orchestration => orchestration.spawn(|| start(services)),
-            }
+            };
+            (spec.name, handle)
         })
         .collect()
 }
@@ -284,25 +236,78 @@ pub async fn restore_registries(services: &Services, orchestration: &impl Admiss
         }
     }
 
-    // Background hooks need no restore: each active hook is a `hook` job row
-    // the job runner runs (`intent_svc_runtime::hook_jobs`).
-
-    // Rehydrate active PR monitors (`ws.pr.monitor`) so watches resume after a
-    // restart; monitors whose owning agent is gone are cancelled. Each resumed
-    // monitor is marked for catch-up, so its first poll delivers any change
-    // detected across the downtime immediately (no debounce). Best-effort: a
-    // failure is logged but never aborts startup.
-    if orchestration.allowed() {
-        match services.rehydrate_pr_monitors().await {
-            Ok(0) => {}
-            Ok(resumed) => tracing::info!(resumed, "rehydrated active PR monitors on startup"),
-            Err(e) => tracing::warn!(error = %e, "PR monitor rehydration failed"),
-        }
-    }
+    // Background hooks and PR monitors need no restore: each active hook is a
+    // `hook` job row and each monitored PR is a `pr.monitor` job row run by
+    // the job runner (`jobs.reconcile-keyed` repairs drift).
 
     // The primary principal's GitHub identity refresh at boot
     // (intent-hq/intent#5534) runs as the one-shot job
     // `identity.primary-refresh`: see `shared_jobs`.
+}
+
+/// Seed the one-shot startup jobs (completion recovery, agent resumes,
+/// event-subscription catch-up) after [`restore_registries`] and before the
+/// job runner starts, using [`crate::resume::resume_on_claim`] to decide
+/// whether `agent.resume` rows are seeded or cleared. Refused on a replica
+/// ([`Services::refuse_owner_start`]).
+pub async fn seed_startup_jobs(services: &Services, orchestration: &impl Admission) {
+    let resume_interrupted = crate::resume::resume_on_claim(
+        services
+            .effective_settings()
+            .agents
+            .resume_interrupted_on_start,
+    );
+    seed_startup_jobs_with_resume(services, orchestration, resume_interrupted).await;
+}
+
+/// [`seed_startup_jobs`] with an explicit `resume_interrupted` decision (used
+/// by `intentd`, which also honors `--resume-all`, update restarts, and
+/// display detection). Refused on a replica ([`Services::refuse_owner_start`]).
+pub async fn seed_startup_jobs_with_resume(
+    services: &Services,
+    orchestration: &impl Admission,
+    resume_interrupted: bool,
+) {
+    if services.refuse_owner_start("seed_startup_jobs") {
+        return;
+    }
+    if orchestration.allowed() {
+        match services.seed_event_subscription_catch_up_jobs().await {
+            Ok(0) => {}
+            Ok(seeded) => tracing::info!(seeded, "seeded startup event-subscription catch-up jobs"),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "seeding event-subscription catch-up jobs failed"
+            ),
+        }
+        // Test seam: `e2e_wss_serve_resume_all` holds startup completion
+        // recovery until the test opens `INTENTD_TEST_STARTUP_COMPLETION_GATE`.
+        // When unset (always in production), seed immediately here.
+        #[cfg(unix)]
+        let held = std::env::var_os("INTENTD_TEST_STARTUP_COMPLETION_GATE").is_some();
+        #[cfg(not(unix))]
+        let held = false;
+        if held {
+            services.hold_startup_completion_gate();
+        } else {
+            services.seed_startup_completion_jobs().await;
+        }
+        if resume_interrupted {
+            match services.seed_startup_agent_resume_jobs().await {
+                Ok(0) => {}
+                Ok(seeded) => tracing::info!(seeded, "seeded startup agent.resume jobs"),
+                Err(e) => tracing::error!(
+                    error = %e,
+                    "resume-on-start: failed to seed startup agent.resume jobs"
+                ),
+            }
+        } else if let Err(e) = services.clear_startup_agent_resume_jobs().await {
+            tracing::warn!(
+                error = %e,
+                "clearing leftover startup agent.resume jobs failed"
+            );
+        }
+    }
 }
 
 /// The backend's startup sweeps and background loops, started under their
@@ -319,6 +324,7 @@ pub fn start_background(
         return Background {
             sweeps: Vec::new(),
             loops: Vec::new(),
+            services: None,
         };
     }
     let mut sweeps = Vec::new();
@@ -384,6 +390,7 @@ pub fn start_background(
     Background {
         sweeps,
         loops: start_loops(BACKGROUND_LOOPS, services, startup_work, orchestration),
+        services: Some(services.clone()),
     }
 }
 
@@ -406,8 +413,14 @@ pub fn start_background(
 ///   as their loops were, so none when `orchestration` refuses (node mode).
 /// - The git-root maintenance ([`GitRootMaintenanceJob`], every three
 ///   minutes: submodule auto-detect, prune and commit-SHA backfill, active
-///   workspaces each run and all of them every tenth): orchestration work,
-///   as the PR refresh loop it moved out of is, so none in node mode.
+///   workspaces each run and all of them every tenth) and the stale
+///   tracked-changes sweep ([`TrackedChangesSweepJob`], every 30 minutes,
+///   first after 120 s, two-pass confirmation in process memory):
+///   orchestration work on the runtime host, so none in node mode.
+/// - The background PR refresh ([`PrRefreshJob`]): the keyed `pr.refresh`
+///   kind (class forge, one row per workspace the refresh serves, due at the
+///   workspace's check interval): orchestration work, as the loop it
+///   replaces was.
 /// - The keyed-job reconcile
 ///   ([`ReconcileKeyedJobsJob`](intent_services::jobs::reconcile::ReconcileKeyedJobsJob),
 ///   hourly, first at once): repairs the rows of the keyed kinds, which are
@@ -444,11 +457,21 @@ pub fn shared_jobs(
             timing.git_root_maintenance_interval,
             timing.git_root_maintenance_start_delay,
         )));
+        jobs.push(Arc::new(TrackedChangesSweepJob::new(
+            timing.tracked_changes_sweep_interval,
+            timing.tracked_changes_sweep_start_delay,
+        )));
+        jobs.push(Arc::new(AutoCommitJob));
         jobs.push(Arc::new(
             intent_services::jobs::reconcile::ReconcileKeyedJobsJob::new(
                 intent_services::jobs::reconcile::RECONCILE_KEYED_PERIOD,
             ),
         ));
+        jobs.push(Arc::new(PrRefreshJob));
+        jobs.push(Arc::new(PrMonitorPollJob));
+        jobs.push(Arc::new(EventSubscriptionCatchUpJob));
+        jobs.push(Arc::new(AgentResumeJob));
+        jobs.extend(intent_services::completion_jobs::completion_job_handlers());
         jobs.extend(intent_svc_runtime::hook_job_handlers());
     }
     jobs
@@ -465,14 +488,15 @@ pub fn shared_jobs(
 /// (nothing is counted), and on a replica, which runs no jobs
 /// ([`Services::spawn_job_runner`] refuses there and counts the refusal).
 ///
-/// Nine periodic jobs, all of the upkeep class, share its cap
+/// Ten periodic jobs, all of the upkeep class, share its cap
 /// ([`JobCaps::upkeep`](intent_services::jobs::JobCaps), 2): each job is
 /// single-flight under its own lease, so no job can hold both places, and
 /// the earliest due job takes the next free place: a long run delays the
 /// others, it cannot starve them. The long ones are the scan,
 /// the auto-archive sweep (a git check per idle workspace), the
-/// auto-retire sweep (a work scan and a folder removal per due workspace)
-/// and the git-root maintenance (disk and git reads per due workspace);
+/// auto-retire sweep (a work scan and a folder removal per due workspace),
+/// the git-root maintenance (disk and git reads per due workspace)
+/// and the tracked-changes sweep (git status per workspace with working rows);
 /// while two of them run, the others wait for the first to end.
 #[must_use]
 pub fn start_job_runner(
@@ -516,14 +540,23 @@ pub fn start_daemon_job_runner(
     services.spawn_job_runner(shared_jobs(orchestration, &timing), timing.limits)
 }
 
+type NamedLoop = (&'static str, JoinHandle<()>);
+
+/// How long a graceful loop stop waits for a cooperative loop (one that
+/// watches `settings_tasks.closed()` to release its store lease, such as
+/// `push_publisher`) before aborting it.
+const COOPERATIVE_LOOP_STOP_BUDGET: Duration = Duration::from_secs(2);
+
 /// The handles of what [`start_background`] started.
 pub struct Background {
     /// The other startup sweeps (finite, except the hourly agent temp
     /// sweep): the daemon lets them run until the process ends; a tenant's
     /// self-fence cancels them.
     sweeps: Vec<JoinHandle<()>>,
-    /// The recurring loops, in start order.
-    loops: Vec<JoinHandle<()>>,
+    /// The recurring loops, in start order, paired with their names.
+    loops: Vec<NamedLoop>,
+    /// The services whose `settings_tasks` signals cooperative shutdown.
+    services: Option<Services>,
 }
 
 impl Background {
@@ -532,7 +565,7 @@ impl Background {
     pub fn loops_running(&self) -> usize {
         self.loops
             .iter()
-            .filter(|handle| !handle.is_finished())
+            .filter(|(_, handle)| !handle.is_finished())
             .count()
     }
 
@@ -540,15 +573,29 @@ impl Background {
     #[must_use]
     pub fn into_tasks(self) -> Vec<JoinHandle<()>> {
         let mut tasks = self.sweeps;
-        tasks.extend(self.loops);
+        tasks.extend(self.loops.into_iter().map(|(_, handle)| handle));
         tasks
     }
 
     /// Stop every loop's recurrence, in start order, and wait for each to
-    /// end. Each admitted refresh, monitor publication, tally write, or Git
+    /// end. Cooperative loops that release a store lease on settings shutdown
+    /// (`push_publisher`) are given a bounded grace to exit before abort.
+    /// Each admitted refresh, monitor publication, tally write, or Git
     /// commit retains its finite service writer owner.
     pub async fn stop_loops(&mut self) {
-        for handle in self.loops.drain(..) {
+        let cooperative = self
+            .services
+            .as_ref()
+            .is_some_and(Services::is_settings_shutting_down);
+        for (name, mut handle) in self.loops.drain(..) {
+            if cooperative
+                && name == "push_publisher"
+                && tokio::time::timeout(COOPERATIVE_LOOP_STOP_BUDGET, &mut handle)
+                    .await
+                    .is_ok()
+            {
+                continue;
+            }
             handle.abort();
             let _ = handle.await;
         }
@@ -642,13 +689,16 @@ pub struct TenantRuntime {
     tasks: Vec<AbortHandle>,
     loops: Vec<AbortHandle>,
     running: Loops,
-    recovery: Recovery,
 }
 
 /// The tenant's loops, stopped by a graceful stop or the self-fence.
 #[derive(Clone, Default)]
 struct Loops {
-    running: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    running: Arc<Mutex<Vec<NamedLoop>>>,
+    /// Abort handles kept outside `joining` so the self-fence (`Self::stop`)
+    /// cancels a cooperative loop immediately even while `stop_graceful` is
+    /// waiting on it.
+    aborts: Arc<Mutex<Vec<AbortHandle>>>,
     /// The job runner ([`start_job_runner`]), kept apart from the other
     /// loops so a graceful stop can let it end on its own
     /// ([`JobRunnerSlot::stop`]) before anything aborts it.
@@ -656,17 +706,45 @@ struct Loops {
     /// Held while a stop joins the loops: a stop that overlaps it waits
     /// for the same joins.
     joining: Arc<tokio::sync::Mutex<()>>,
+    /// The services whose `settings_tasks` signals cooperative shutdown.
+    services: Option<Services>,
 }
 
 impl Loops {
     async fn stop(&self) {
-        let _joining = self.joining.lock().await;
         self.job_runner.abort().await;
+        for abort in std::mem::take(&mut *lock(&self.aborts)) {
+            abort.abort();
+        }
+        let _joining = self.joining.lock().await;
         let loops = std::mem::take(&mut *lock(&self.running));
-        for handle in loops {
+        for (_, handle) in loops {
             handle.abort();
             let _ = handle.await;
         }
+    }
+
+    async fn stop_graceful(&self) {
+        let _joining = self.joining.lock().await;
+        self.job_runner.abort().await;
+        let cooperative = self
+            .services
+            .as_ref()
+            .is_some_and(Services::is_settings_shutting_down);
+        let loops = std::mem::take(&mut *lock(&self.running));
+        for (name, mut handle) in loops {
+            if cooperative
+                && name == "push_publisher"
+                && tokio::time::timeout(COOPERATIVE_LOOP_STOP_BUDGET, &mut handle)
+                    .await
+                    .is_ok()
+            {
+                continue;
+            }
+            handle.abort();
+            let _ = handle.await;
+        }
+        lock(&self.aborts).clear();
     }
 }
 
@@ -776,81 +854,6 @@ impl JobRunnerSlot {
     }
 }
 
-/// The tenant's startup recovery (the completion reconcile, then the
-/// interrupted-agent resume): run one after the other, stopped between
-/// operations and joined by the self-fence.
-#[derive(Clone)]
-struct Recovery {
-    stop: Arc<tokio::sync::watch::Sender<bool>>,
-    running: Arc<Mutex<Option<JoinHandle<()>>>>,
-    /// Held while a drain joins the reconcile: a drain that overlaps it
-    /// (a graceful stop and the fence) waits for the same join.
-    joining: Arc<tokio::sync::Mutex<()>>,
-    /// How many recovery steps have not finished yet.
-    pending: Arc<tokio::sync::watch::Sender<usize>>,
-}
-
-impl Default for Recovery {
-    fn default() -> Self {
-        Self {
-            stop: Arc::new(tokio::sync::watch::channel(false).0),
-            running: Arc::default(),
-            joining: Arc::default(),
-            pending: Arc::new(tokio::sync::watch::channel(0).0),
-        }
-    }
-}
-
-/// Counts one recovery step as finished when dropped, even when it is
-/// aborted or panics.
-struct StepDone(Arc<tokio::sync::watch::Sender<usize>>);
-
-impl Drop for StepDone {
-    fn drop(&mut self) {
-        self.0.send_modify(|pending| *pending -= 1);
-    }
-}
-
-impl Recovery {
-    fn stopping(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.stop.subscribe()
-    }
-
-    /// Run `step` once the steps held so far have finished. Each step
-    /// watches [`Self::stopping`] itself, so a stop request ends it between
-    /// operations.
-    fn then(&self, step: impl std::future::Future<Output = ()> + Send + 'static) {
-        let mut running = lock(&self.running);
-        let previous = running.take();
-        self.pending.send_modify(|pending| *pending += 1);
-        let done = StepDone(self.pending.clone());
-        *running = Some(intent_core::spawn_daemon(async move {
-            let _done = done;
-            if let Some(previous) = previous {
-                let _ = previous.await;
-            }
-            step.await;
-        }));
-    }
-
-    async fn finished(&self) {
-        let _ = self
-            .pending
-            .subscribe()
-            .wait_for(|pending| *pending == 0)
-            .await;
-    }
-
-    async fn drain(&self) {
-        self.stop.send_replace(true);
-        let _joining = self.joining.lock().await;
-        let running = lock(&self.running).take();
-        if let Some(running) = running {
-            let _ = running.await;
-        }
-    }
-}
-
 impl TenantRuntime {
     /// Restore and start the tenant's work over `services`, as the daemon
     /// does for its one backend, and register all of it on `runner`, the
@@ -897,7 +900,6 @@ impl TenantRuntime {
                 tasks: Vec::new(),
                 loops: Vec::new(),
                 running: Loops::default(),
-                recovery: Recovery::default(),
             };
         }
         let connections = ClientConnections::default();
@@ -916,6 +918,7 @@ impl TenantRuntime {
             }
         });
         restore_registries(services, orchestration).await;
+        seed_startup_jobs(services, orchestration).await;
         let mut background = start_background(services, data_dir, startup_work, orchestration);
         let job_runner = JobRunnerSlot::new(
             start_job_runner(services, startup_work, orchestration, sweeps),
@@ -924,19 +927,26 @@ impl TenantRuntime {
         let loops = background
             .loops
             .iter()
-            .map(JoinHandle::abort_handle)
+            .map(|(_, handle)| handle.abort_handle())
             .chain(job_runner.abort_handle())
             .collect();
         // The loops stay with the runtime, so a graceful stop can end them
         // before it drains the store writers (`Self::stop_loops`).
+        let aborts: Vec<AbortHandle> = background
+            .loops
+            .iter()
+            .map(|(_, handle)| handle.abort_handle())
+            .collect();
         let running = Loops {
             running: Arc::new(Mutex::new(std::mem::take(&mut background.loops))),
+            aborts: Arc::new(Mutex::new(aborts)),
             job_runner,
             joining: Arc::default(),
+            services: Some(services.clone()),
         };
         let mut tasks: Vec<AbortHandle> = lock(&running.running)
             .iter()
-            .map(JoinHandle::abort_handle)
+            .map(|(_, handle)| handle.abort_handle())
             .chain(running.job_runner.abort_handle())
             .collect();
         for task in background.into_tasks() {
@@ -944,14 +954,8 @@ impl TenantRuntime {
             runner.adopt_task(task);
         }
         let stopping = services.clone();
-        let recovery = Recovery::default();
-        let draining = recovery.clone();
         let looping = running.clone();
         runner.on_tasks(move || async move {
-            // Before the agent manager stops: a wake the reconcile admitted
-            // finishes (its durable claim is never stranded); later ones are
-            // skipped.
-            draining.drain().await;
             looping.stop().await;
             stopping.shutdown_pty_sessions().await;
             stopping.host_exec_runtime().shutdown().await;
@@ -964,17 +968,17 @@ impl TenantRuntime {
             tasks,
             loops,
             running,
-            recovery,
         }
     }
 
     /// Stop every loop's recurrence and wait for each to end, as `intentd`
-    /// stops its loops before it drains its store writers. Admitted work
-    /// keeps its finite writer owner. The self-fence does it again (a no-op
-    /// by then).
+    /// stops its loops before it drains its store writers. Cooperative loops
+    /// (`push_publisher`) get a bounded grace to release their store lease
+    /// before abort. Admitted work keeps its finite writer owner. The
+    /// self-fence does it again (a no-op by then).
     pub fn stop_loops(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let running = self.running.clone();
-        async move { running.stop().await }
+        async move { running.stop_graceful().await }
     }
 
     /// Stop the job runner cooperatively ([`JobRunnerSlot::stop`]), as a
@@ -984,56 +988,6 @@ impl TenantRuntime {
         services: &Services,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         self.running.job_runner.stop(services)
-    }
-
-    /// Reconcile the completion bookkeeping restored at start
-    /// (`Services::prepare_startup_completion_recovery`) on a task of its
-    /// own: deliver what finished while no one served the backend. The
-    /// tenant's self-fence drains it before the agent manager stops, as
-    /// `intentd` joins it.
-    pub fn reconcile_completions(
-        &self,
-        services: &Services,
-        completions: intent_services::StartupCompletionRecovery,
-    ) {
-        let services = services.clone();
-        let stopping = self.recovery.stopping();
-        self.recovery.then(async move {
-            services
-                .reconcile_startup_completions(completions, &stopping)
-                .await;
-        });
-    }
-
-    /// Resume the agents a stop interrupted (`candidates`, from
-    /// `Services::prepare_startup_resume`) on a task of its own, after the
-    /// completion reconcile, as `intentd` does at start. The tenant's
-    /// self-fence stops it between agents and joins it before the agent
-    /// manager stops.
-    pub fn resume_interrupted(
-        &self,
-        services: &Services,
-        candidates: intent_services::StartupResumeCandidates,
-    ) {
-        let services = services.clone();
-        let stopping = self.recovery.stopping();
-        self.recovery.then(async move {
-            crate::resume::run_startup_resume_sweep(&services, candidates, stopping).await;
-        });
-    }
-
-    /// Wait until the tenant's startup recovery (completion reconcile and
-    /// interrupted-agent resume) has finished or was stopped.
-    pub async fn recovered(&self) {
-        self.recovery.finished().await;
-    }
-
-    /// Stop the startup reconcile between operations and join it. A
-    /// graceful stop runs it once admission is closed, before the agent
-    /// checkpoint; the self-fence does it again (a no-op by then).
-    pub fn drain_reconcile(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let recovery = self.recovery.clone();
-        async move { recovery.drain().await }
     }
 
     /// The tenant's client connections.
@@ -1057,8 +1011,6 @@ impl TenantRuntime {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     use super::*;
 
     fn slot(runner: JoinHandle<()>, budget: Duration) -> JobRunnerSlot {
@@ -1102,6 +1054,46 @@ mod tests {
         assert!(probe.is_finished(), "the fence aborted the runner");
     }
 
+    /// The self-fence's abort also cancels a cooperative `push_publisher` loop
+    /// immediately while `stop_graceful` is waiting on its grace budget.
+    #[tokio::test]
+    async fn the_fences_abort_cancels_a_waiting_cooperative_loop_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("svc.db"))
+            .await
+            .unwrap();
+        let services = Services::new_isolated(store);
+        services.begin_settings_shutdown();
+
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        let probe = stuck.abort_handle();
+        let loops = Loops {
+            running: Arc::new(Mutex::new(vec![("push_publisher", stuck)])),
+            aborts: Arc::new(Mutex::new(vec![probe.clone()])),
+            services: Some(services),
+            ..Loops::default()
+        };
+        let graceful = tokio::spawn({
+            let loops = loops.clone();
+            async move { loops.stop_graceful().await }
+        });
+        while !lock(&loops.running).is_empty() {
+            tokio::task::yield_now().await;
+        }
+        // Must complete far below the 2 s COOPERATIVE_LOOP_STOP_BUDGET.
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(500)),
+            loops.stop(),
+        )
+        .await
+        .expect("the fence aborts the cooperative loop without waiting for its grace budget");
+        graceful.await.expect("graceful stop returns once aborted");
+        assert!(
+            probe.is_finished(),
+            "the fence aborted the cooperative loop"
+        );
+    }
+
     /// Past its budget the runner is aborted (its job leases lapse), so a
     /// stuck runner cannot hold up the drain.
     #[tokio::test]
@@ -1125,75 +1117,6 @@ mod tests {
             job_runner_stop_budget(&limits),
             DEFAULT_JOB_RUNNER_STOP_BUDGET
         );
-    }
-
-    /// The fence's drain tells the reconcile to stop and waits until it
-    /// has: an operation it already admitted finishes first.
-    #[tokio::test]
-    async fn the_drain_stops_the_reconcile_and_waits_for_it() {
-        let recovery = Recovery::default();
-        let mut stopping = recovery.stopping();
-        let finished = Arc::new(AtomicBool::new(false));
-        let done = finished.clone();
-        recovery.then(async move {
-            let _ = stopping.wait_for(|stop| *stop).await;
-            // The admitted operation's last step, after the stop request.
-            tokio::task::yield_now().await;
-            done.store(true, Ordering::SeqCst);
-        });
-        recovery.drain().await;
-        assert!(
-            finished.load(Ordering::SeqCst),
-            "the drain joined the reconcile"
-        );
-        // Draining again (nothing held) returns at once.
-        recovery.drain().await;
-    }
-
-    /// A graceful drain and the fence's drain overlap: the fence's waits
-    /// for the same reconcile, so its tasks step cannot report a clean stop
-    /// while the reconcile still runs; past its budget it records an
-    /// overrun.
-    #[tokio::test(start_paused = true)]
-    async fn overlapping_drains_wait_for_the_same_reconcile() {
-        use intent_core::tenant_fence::{FenceStep, SelfFence, TenantFence};
-
-        let recovery = Recovery::default();
-        let (release, held) = tokio::sync::oneshot::channel::<()>();
-        recovery.then(async move {
-            let _ = held.await;
-        });
-        let graceful = tokio::spawn({
-            let recovery = recovery.clone();
-            async move { recovery.drain().await }
-        });
-        // The graceful drain has taken the reconcile and waits for it.
-        tokio::task::yield_now().await;
-        let second = recovery.clone();
-        assert!(
-            tokio::time::timeout(
-                intentd_test_support::test_timeout(Duration::from_millis(50)),
-                second.drain()
-            )
-            .await
-            .is_err(),
-            "a second drain waits for the held reconcile"
-        );
-
-        let fence = TenantFence::new();
-        let mut runner = SelfFence::new(fence.clone()).with_step_budget(Duration::from_millis(100));
-        let draining = recovery.clone();
-        runner.on_tasks(move || async move { draining.drain().await });
-        fence.fire("lease lost");
-        let report = runner.run().await;
-        assert!(
-            report.overran.contains(&FenceStep::Tasks),
-            "the fence's tasks step overran while the reconcile ran: {report:?}"
-        );
-
-        let _ = release.send(());
-        graceful.await.unwrap();
-        recovery.drain().await;
     }
 
     struct FixedAdmission(bool);
@@ -1277,6 +1200,7 @@ mod tests {
                     &FixedAdmission(upkeep),
                     &FixedAdmission(orch),
                 ),
+                services: None,
             };
             for _ in 0..10 {
                 tokio::task::yield_now().await;

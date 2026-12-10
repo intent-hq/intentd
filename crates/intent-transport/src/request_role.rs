@@ -462,6 +462,7 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("settings.reset", OwnerOnly),
     ("settings.update", OwnerOnly),
     ("skill.list", ReadOnly),
+    ("skill.read", ReadOnly),
     ("sourceControl.authStatus", ReadOnly),
     ("sourceControl.cancelAuth", OwnerOnly),
     ("sourceControl.checkout.branches", OwnerOnly),

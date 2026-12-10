@@ -154,8 +154,10 @@ impl crate::SqliteStore {
         expected: &QualifiedPrMonitor,
         now: &str,
     ) -> Result<bool> {
-        let mut query =
-            QueryBuilder::<Sqlite>::new("UPDATE pr_monitor SET state = 'cancelled', updated_at = ");
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "UPDATE pr_monitor SET state = 'cancelled', queued_wake_message_id = NULL, \
+             queued_wake_baseline = NULL, updated_at = ",
+        );
         query.push_bind(now.to_owned());
         prepared_write::captured_condition(&mut query, expected);
         query
@@ -426,6 +428,18 @@ impl Store {
         dispatch!(self, backend => backend.load_active_qualified_pr_monitors().await)
     }
 
+    /// Load every active, target-resolved PR monitor whose canonical job key
+    /// (`pr_monitor_job_key`) equals `key`, oldest first.
+    ///
+    /// # Errors
+    /// Returns `Internal` for a database failure or malformed stored row.
+    pub async fn load_active_pr_monitors_for_key(
+        &self,
+        key: &str,
+    ) -> Result<Vec<QualifiedPrMonitor>> {
+        dispatch!(self, backend => backend.load_active_pr_monitors_for_key(key).await)
+    }
+
     /// List an agent's rows with their original target evidence, including history.
     /// This supplies provenance for projection, never provider read authority.
     ///
@@ -529,6 +543,28 @@ impl crate::SqliteStore {
             .fetch_all(self.read_pool()).await
             .map_err(|e| intent_core::Error::Internal(format!("load qualified monitors: {e}")))?
             .iter().map(qualified_from_row).collect()
+    }
+
+    pub async fn load_active_pr_monitors_for_key(
+        &self,
+        key: &str,
+    ) -> Result<Vec<QualifiedPrMonitor>> {
+        let sql = format!(
+            "SELECT {COLUMNS}, {TARGET_COLUMNS} FROM pr_monitor \
+             WHERE state = 'active' AND target_provenance != 'unresolved' \
+               AND (target_provider || ':' || target_instance_base_url || '/' || \
+                 (CASE WHEN target_provider = 'github' THEN lower(target_project_path) ELSE target_project_path END) || \
+                 '#' || pr_number) = ? \
+             ORDER BY created_at, monitor_id"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(key)
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(|e| intent_core::Error::Internal(format!("load monitors for key: {e}")))?
+            .iter()
+            .map(qualified_from_row)
+            .collect()
     }
 
     pub async fn list_qualified_pr_monitors_by_agent(
@@ -837,6 +873,15 @@ fn instant_secs_sql(instant: &str) -> String {
     format!("CAST(strftime('%s', substr({instant}, 1, 19)) AS INTEGER)")
 }
 
+/// The last `changed` wake queued for a PR monitor, persisted on the
+/// `pr_monitor` row so queued-wake replacement survives daemon restarts and
+/// owner takeovers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrMonitorQueuedWakeRecord {
+    pub message_id: String,
+    pub baseline: Option<String>,
+}
+
 /// Everything one poll write-back can change on a monitor row — the named
 /// fields keep the two snapshot columns (and the three timestamp-ish
 /// options) from being transposable at call sites. See
@@ -934,7 +979,7 @@ static ADOPT_PR_MONITOR_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE pr_monitor SET agent_id = ?1, last_snapshot = ?2, baseline_snapshot = ?3, \
          pending_changes = ?4, pending_since = ?5, last_change_at = ?6, last_polled_at = ?7, \
-         last_error = {}, updated_at = ?9 \
+         last_error = {}, updated_at = ?9, queued_wake_message_id = NULL, queued_wake_baseline = NULL \
          WHERE monitor_id = ?10 AND agent_id = ?11 AND state = 'active' AND updated_at = ?12",
         pause_preserving_last_error_sql("?8", "?13", "?9")
     )
@@ -1539,6 +1584,47 @@ impl Store {
         dispatch!(self, backend => backend.update_pr_monitor_poll(monitor_id, update).await)
     }
 
+    /// Read the monitor's persisted queued-wake replacement record, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database query fails.
+    pub async fn get_pr_monitor_queued_wake(
+        &self,
+        monitor_id: &PrMonitorId,
+    ) -> Result<Option<PrMonitorQueuedWakeRecord>> {
+        dispatch!(self, backend => backend.get_pr_monitor_queued_wake(monitor_id).await)
+    }
+
+    /// Persist the monitor's queued `changed` wake record. Guarded on
+    /// `state = 'active'` and `updated_at = expected_updated_at` (and on
+    /// Postgres, any active lease write guards) so a concurrent re-register,
+    /// adoption, or cancel never gets clobbered by a late write.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::LeaseLost` if a guarded lease was lost on Postgres, or
+    /// `Error::Internal` if the database update fails.
+    pub async fn set_pr_monitor_queued_wake(
+        &self,
+        monitor_id: &PrMonitorId,
+        expected_updated_at: &str,
+        message_id: &str,
+        baseline: Option<&str>,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.set_pr_monitor_queued_wake(monitor_id, expected_updated_at, message_id, baseline).await)
+    }
+
+    /// Clear the monitor's persisted queued-wake replacement record.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::LeaseLost` if a guarded lease was lost on Postgres, or
+    /// `Error::Internal` if the database update fails.
+    pub async fn clear_pr_monitor_queued_wake(&self, monitor_id: &PrMonitorId) -> Result<bool> {
+        dispatch!(self, backend => backend.clear_pr_monitor_queued_wake(monitor_id).await)
+    }
+
     /// Annotate `last_error` on EVERY active monitor across all workspaces
     /// with the global forge rate-limit `pause` (monorepo#2961,
     /// [`pr_monitor_pause_error`]): the monitors the paused sweeps will not
@@ -1925,7 +2011,8 @@ impl crate::SqliteStore {
         updated_at: &str,
     ) -> Result<bool> {
         let res = sqlx::query(
-            "UPDATE pr_monitor SET state = ?, updated_at = ? \
+            "UPDATE pr_monitor SET state = ?, updated_at = ?, \
+             queued_wake_message_id = NULL, queued_wake_baseline = NULL \
              WHERE monitor_id = ? AND state = 'active'",
         )
         .bind(state_to_db(state))
@@ -1981,6 +2068,67 @@ impl crate::SqliteStore {
             .map_err(|e| {
                 intent_core::Error::Internal(format!("update pr monitor poll failed: {e}"))
             })?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn get_pr_monitor_queued_wake(
+        &self,
+        monitor_id: &PrMonitorId,
+    ) -> Result<Option<PrMonitorQueuedWakeRecord>> {
+        let row = sqlx::query(
+            "SELECT queued_wake_message_id, queued_wake_baseline \
+             FROM pr_monitor WHERE monitor_id = ?1",
+        )
+        .bind(&monitor_id.0)
+        .fetch_optional(self.read_pool())
+        .await
+        .map_err(|e| {
+            intent_core::Error::Internal(format!("get pr monitor queued wake failed: {e}"))
+        })?;
+        Ok(row.and_then(|r| {
+            let message_id: Option<String> = r.get("queued_wake_message_id");
+            let baseline: Option<String> = r.get("queued_wake_baseline");
+            message_id.map(|message_id| PrMonitorQueuedWakeRecord {
+                message_id,
+                baseline,
+            })
+        }))
+    }
+
+    pub async fn set_pr_monitor_queued_wake(
+        &self,
+        monitor_id: &PrMonitorId,
+        expected_updated_at: &str,
+        message_id: &str,
+        baseline: Option<&str>,
+    ) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE pr_monitor SET queued_wake_message_id = ?1, queued_wake_baseline = ?2 \
+             WHERE monitor_id = ?3 AND state = 'active' AND updated_at = ?4",
+        )
+        .bind(message_id)
+        .bind(baseline)
+        .bind(&monitor_id.0)
+        .bind(expected_updated_at)
+        .execute(self.write_pool())
+        .await
+        .map_err(|e| {
+            intent_core::Error::Internal(format!("set pr monitor queued wake failed: {e}"))
+        })?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn clear_pr_monitor_queued_wake(&self, monitor_id: &PrMonitorId) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE pr_monitor SET queued_wake_message_id = NULL, queued_wake_baseline = NULL \
+             WHERE monitor_id = ?1 AND (queued_wake_message_id IS NOT NULL OR queued_wake_baseline IS NOT NULL)",
+        )
+        .bind(&monitor_id.0)
+        .execute(self.write_pool())
+        .await
+        .map_err(|e| {
+            intent_core::Error::Internal(format!("clear pr monitor queued wake failed: {e}"))
+        })?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -2046,7 +2194,8 @@ impl crate::SqliteStore {
         updated_at: &str,
     ) -> Result<Vec<PrMonitorId>> {
         let rows = sqlx::query(
-            "UPDATE pr_monitor SET agent_id = ?1, updated_at = ?2 \
+            "UPDATE pr_monitor SET agent_id = ?1, updated_at = ?2, \
+             queued_wake_message_id = NULL, queued_wake_baseline = NULL \
              WHERE agent_id = ?3 AND state = 'active' RETURNING monitor_id",
         )
         .bind(&to_agent_id.0)

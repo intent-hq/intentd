@@ -757,10 +757,7 @@ where
 /// the cache. A failed initialization remains unpublished and is rebuilt on retry.
 pub(crate) fn seed_detached_bare(cache: &Path, bare: &Path) -> Result<()> {
     let source = Repository::open(cache).map_err(map_git_err)?;
-    let objects = source
-        .path()
-        .join("objects")
-        .canonicalize()
+    let objects = intent_core::canonicalize(source.path().join("objects"))
         .map_err(|e| Error::Internal(format!("cache object directory: {e}")))?;
     let objects = objects
         .to_str()

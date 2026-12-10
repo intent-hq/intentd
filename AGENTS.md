@@ -329,16 +329,17 @@ clean there and still fail Windows Clippy (an import that only `cfg(unix)` code 
 CI's `windows-cross-lint` job runs the same check on every PR and merge-queue entry, on Linux, so
 a local run only saves a push round trip; the push-only `windows` job is the native MSVC check.
 
-macOS works the same way on PRs: CI's `macos-cross-lint` job runs the check and Clippy for
-`aarch64-apple-darwin` on Linux for every PR, with `scripts/macos-lint-cc.sh` standing in for
-the darwin C compiler the -sys build scripts call (check/clippy never link, so empty objects
-suffice). `make check-macos` runs the same thing locally on a Linux host. A macOS-only
-`unused_async` ejected intentd#2910 and intentd#3002 from the queue before this job existed.
-The queue's native macOS check and Clippy remain the final authority (real SDK headers). To
-get that native signal on a PR head before queueing — a change to the -sys crates, build
-scripts or C dependencies, where the stub compiler proves nothing — add the `ci:macos` label
-(or `gh workflow run macos-preflight.yml --ref main -f ref=<branch-or-sha>`): the advisory,
-opt-in (paid minutes) `macOS preflight` workflow runs the queue's macOS check and Clippy.
+macOS works the same way on PRs and in the merge queue: CI's `macos-cross-lint` job runs the check
+and Clippy for `aarch64-apple-darwin` on Linux (routed to self-hosted `intent-cache` slots, like
+`windows-cross-lint`), with `scripts/macos-lint-cc.sh` standing in for the darwin C compiler the
+-sys build scripts call (check/clippy never link, so empty objects suffice). `make check-macos` runs
+the same thing locally on a Linux host. A macOS-only `unused_async` ejected intentd#2910 and
+intentd#3002 from the queue before this job existed. The queue's native macOS `build` job still
+compiles and links the runtime proofs against the real macOS SDK. To get a native macOS check and
+Clippy on a PR head before queueing — a change to the -sys crates, build scripts or C dependencies,
+where the stub compiler proves nothing — add the `ci:macos` label (or
+`gh workflow run macos-preflight.yml --ref main -f ref=<branch-or-sha>`): the advisory, opt-in (paid
+minutes) `macOS preflight` workflow runs native macOS check and Clippy.
 
 The CI `check` job also runs the **source lints**: every `crates/<crate>/tests/*_lint.rs`
 integration test is a source-scanning lint, selected by convention — run them all with
@@ -392,6 +393,7 @@ down (the lint fails until a fixed file's entry is removed or lowered) and keep 
 | `settle_only_wait_lint` | a use of `SubHandle::wait_settled_even_if_failed` in any `crates/**/*.rs` file, test code included — it returns on a registration settled as FAILED, so a test writing next races the shared watch's creation retry and its event wait hangs (intent-hq/intent#4845, #4852, #6128); sync on `wait_established` / `wait_all_established` / `RegistrationProbe::wait_live`, which ride the retry out; one marker covers one use, and a marker that covers no use is stale | `// settle-only-wait: allow — <reason>` on the line above the use or its statement, only for a test that expects the registration to fail |
 | `test_helper_track_caller_lint` | a short sync, non-test helper — at most 3 panic points (`assert*!` / `panic!` / `unreachable!` / `todo!` / `unimplemented!` / `.unwrap()` / `.expect(`), at least one of them a macro, not counting closures, `async` blocks or `macro_rules!` — in `crates/*/tests/**`, `crates/*/src/**/test_support{.rs,/**}` or the `intentd-test-support` crate without `#[track_caller]` (or `cfg_attr(…, track_caller)`): a failure then reports the helper's line, not the test step that called it (intentd merge-group run 41006457347 blamed a line inside `success()`). Longer helpers keep their own lines, since the attribute would collapse every `unwrap()` onto the caller. `async fn` is exempt (the attribute is a no-op there); to name the caller, return the future from a sync `#[track_caller]` fn holding `common::CallerOnPanic`, as `expect_ok` in `e2e_wss_rpc_overload_limit.rs` does | `// track-caller: allow — <reason>` in the comment block above the fn or between its attributes; a marker that covers no helper needing the attribute is stale |
 | `compile_time_manifest_dir_lint` | `env!("CARGO_MANIFEST_DIR")` / `option_env!(…)` in library code (`crates/*/src/**` outside `#[cfg(test)]` / `#[cfg(all(test, …))]` items and test files; `cfg(any(test, feature = "test-hooks"))` code counts as library; `include_str!` / `include_bytes!` arguments are exempt), or anywhere in a source scanner (a `crates/*/tests/*_lint.rs` source lint, a module it loads by `#[path]`, or an `OTHER_SOURCE_SCANNERS` entry such as `intent-app/tests/payload_budget/`) — it bakes the building checkout's path into the build, and a build reused by another checkout (a shared target dir) then reads that path: `agent_hidden_field_egress_lint` scanned a deleted checkout on intentd#3648. Resolve it at run time with `source_lint::workspace_root()` / `source_lint::package_dir()` | none |
+| `job_due_at_lint` | a SQL string literal in test code (outside the `intent-store` job helper files) containing `UPDATE [schema.]job ... SET ... due_at =` or `wake_due_at =` — hand-written `due_at` backdates drift from Tokio time, break Postgres parity, and hide `(due_at, job_key)` ordering races (intentd#4219); use `intent_store::JobTestClock`, `Store::age_all_jobs` / `Store::age_job`, or `Store::make_job_due_before` / `Store::make_jobs_due_in_order` | `// job-due-at: allow — <reason>` on the line above the literal or its statement; malformed or stale markers fail |
 
 See the [root `AGENTS.md`](../../AGENTS.md)
 ([on GitHub](https://github.com/intent-hq/intent/blob/main/AGENTS.md)) for the submodule-PR →

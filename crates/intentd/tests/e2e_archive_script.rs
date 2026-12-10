@@ -157,7 +157,7 @@ async fn await_single_run(marker: &Path) -> String {
 }
 
 fn expected_line(worktree: &Path, branch: &str) -> String {
-    let cwd = std::fs::canonicalize(worktree).expect("canonical worktree");
+    let cwd = intent_core::canonicalize(worktree).expect("canonical worktree");
     format!("{}|present|{branch}", cwd.display())
 }
 

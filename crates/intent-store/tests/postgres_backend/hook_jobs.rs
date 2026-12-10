@@ -12,7 +12,7 @@ use std::time::Duration;
 use intent_core::{
     AgentId, AgentSession, AgentStatus, Hook, HookId, HookState, Workspace, WorkspaceId,
 };
-use intent_store::{Store, HOOK_JOB_KIND, HOOK_KEYED_KIND};
+use intent_store::{HookColumn, HookRunEnd, HookRunRecord, Store, HOOK_JOB_KIND, HOOK_KEYED_KIND};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -202,6 +202,103 @@ parity_test!(a_hook_job_row_follows_its_hook, |store| {
     );
 });
 
+// A run's outcome is one guarded write: count, logs, state, error,
+// dispatch count, end and wakes land together. A retried write (same
+// `last_run_at`) counts the run once and never lowers the dispatch count; a
+// `None` field keeps its column, `Some(None)` clears it; a terminal end
+// deletes the job row; and a hook that has ended takes no further outcome.
+parity_test!(a_run_outcome_is_one_guarded_write, |store| {
+    seed_parents(&store).await;
+    let mut h = hook("h-run", HookState::Scheduled);
+    h.last_error = Some("old error".into());
+    h.last_logs = Some("old logs".into());
+    store.insert_hook(&h).await.unwrap();
+    let id = HookId("h-run".into());
+    assert!(store.claim_hook_run(&id).await.unwrap());
+
+    let first_at = iso_ago(Duration::from_secs(5));
+    let next = iso_in(HOUR * 2);
+    let w1 = wakes(&["w1"]);
+    let rescheduled = HookRunRecord {
+        last_run_at: &first_at,
+        last_logs: HookColumn::Set("logs 2"),
+        last_state: HookColumn::Set(r#"{"n":2}"#),
+        last_error: HookColumn::Keep,
+        dispatch_count: Some(3),
+        end: HookRunEnd::Reschedule { next_run_at: &next },
+        wakes: Some(&w1),
+    };
+    for attempt in ["first", "retry"] {
+        assert!(
+            store.record_hook_run(&id, &rescheduled).await.unwrap(),
+            "{attempt}"
+        );
+        let row = store.get_hook(&id).await.unwrap();
+        assert_eq!(row.run_count, 2, "{attempt}: the run counts once");
+        assert_eq!(row.last_run_at.as_deref(), Some(first_at.as_str()));
+        assert_eq!(row.last_logs.as_deref(), Some("logs 2"));
+        assert_eq!(row.last_state.as_deref(), Some(r#"{"n":2}"#));
+        assert_eq!(row.last_error.as_deref(), Some("old error"), "kept");
+        assert_eq!(row.dispatch_count, 3);
+        assert_eq!(row.state, HookState::Scheduled);
+        assert_eq!(row.next_run_at.as_deref(), Some(next.as_str()));
+    }
+    assert!(
+        job_due_in(&store, "h-run").await.is_some(),
+        "a reschedule keeps the row"
+    );
+
+    assert!(store.claim_hook_run(&id).await.unwrap());
+    let second_at = iso_ago(Duration::from_secs(1));
+    let w2 = wakes(&["w2"]);
+    let finished = HookRunRecord {
+        last_run_at: &second_at,
+        last_logs: HookColumn::Keep,
+        last_state: HookColumn::Clear,
+        last_error: HookColumn::Clear,
+        dispatch_count: Some(1),
+        end: HookRunEnd::Finish(HookState::Dispatched),
+        wakes: Some(&w2),
+    };
+    assert!(store.record_hook_run(&id, &finished).await.unwrap());
+    let row = store.get_hook(&id).await.unwrap();
+    assert_eq!(row.run_count, 3);
+    assert_eq!(row.last_logs.as_deref(), Some("logs 2"), "kept");
+    assert_eq!(row.last_state, None, "cleared");
+    assert_eq!(row.last_error, None, "cleared");
+    assert_eq!(row.dispatch_count, 3, "a floor, never lowered");
+    assert_eq!(row.state, HookState::Dispatched);
+    assert_eq!(row.next_run_at, None);
+    assert_eq!(
+        job_due_in(&store, "h-run").await,
+        None,
+        "a terminal end deletes the row"
+    );
+    // A retried write may repeat a wake; delivery and clearing go by id.
+    let mut pending = pending_ids(&store, "h-run").await;
+    pending.dedup();
+    assert_eq!(pending, ["w1", "w2"]);
+
+    let late_at = iso_in(Duration::from_secs(1));
+    let late = HookRunRecord {
+        last_run_at: &late_at,
+        last_state: HookColumn::Set(r#"{"n":9}"#),
+        ..finished
+    };
+    assert!(
+        !store.record_hook_run(&id, &late).await.unwrap(),
+        "an ended hook takes no outcome"
+    );
+    let after = store.get_hook(&id).await.unwrap();
+    assert_eq!((after.run_count, after.last_state), (3, None));
+
+    let active_end = HookRunRecord {
+        end: HookRunEnd::Finish(HookState::Scheduled),
+        ..finished
+    };
+    assert!(store.record_hook_run(&id, &active_end).await.is_err());
+});
+
 // `a_cancelled_hook_never_dispatches`: handle A runs the hook; handle B
 // cancels it. Every later state write of A's run is refused, so it neither
 // dispatches nor reschedules, and it leaves no wake in the outbox.
@@ -342,7 +439,7 @@ parity_test!(reconcile_creates_rows_for_pre_upgrade_hooks, |store| {
     }
     for id in ["h-gone", "h-deleted"] {
         store
-            .ensure_keyed_job(HOOK_JOB_KIND, id, Duration::ZERO, Some(HOUR))
+            .ensure_keyed_job(HOOK_JOB_KIND, id, Duration::ZERO, Some(HOUR), None)
             .await
             .unwrap();
     }

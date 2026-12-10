@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use intent_core::node_link::{
     HomeCall, HomeCallError, HomeCallOutcome, HomePush, HomePushOutcome, LinkFrame, LinkId,
-    HOMES_PROTOCOL,
+    HOMES_PROTOCOL, NODE_HOME_UNKNOWN,
 };
 use intent_core::{Error, Result, WorkspaceHome, WorkspaceId};
 use intent_services::feature_api::Services;
@@ -103,6 +103,18 @@ async fn home_node(
     Ok((node, gate))
 }
 
+/// Whether a `HomeCallError` indicates the machine no longer holds the home
+/// open (for example, after idle runner workspace cleanup purged it).
+fn is_home_unknown(error: &HomeCallError) -> bool {
+    error
+        .data
+        .as_ref()
+        .and_then(|data| data.get("code"))
+        .and_then(Value::as_str)
+        == Some(NODE_HOME_UNKNOWN)
+        || error.message.starts_with(NODE_HOME_UNKNOWN)
+}
+
 /// See [`intent_services::feature_api::feature_ports::RemoteLaunchPort::home_call`].
 pub(crate) async fn home_call(
     svc: &Services,
@@ -114,27 +126,41 @@ pub(crate) async fn home_call(
 ) -> Result<std::result::Result<Value, HomeCallError>> {
     let home = &crate::cloud::home::ready(svc, workspace_id, home.clone()).await?;
     let (node, _use) = home_node(svc, workspace_id, home, method, true).await?;
-    let frame = HomeCall {
-        request_id: LinkId::new_v4(),
-        workspace_id: workspace_id.clone(),
-        home_id: home.home_id.clone(),
-        method: method.to_owned(),
-        params,
-        timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+    let send = |params: Map<String, Value>| {
+        let frame = HomeCall {
+            request_id: LinkId::new_v4(),
+            workspace_id: workspace_id.clone(),
+            home_id: home.home_id.clone(),
+            method: method.to_owned(),
+            params,
+            timeout_ms,
+        };
+        let node = node.clone();
+        async move {
+            node.home_call(frame, timeout + REPLY_GRACE)
+                .await
+                .map_err(|error| match error {
+                    // A request that cannot fit one frame never will: not a
+                    // reachability problem, and not worth a retry.
+                    Error::InvalidParams(message) if message.contains("node-link-frame-too-large") => {
+                        Error::InvalidParams(format!(
+                            "home-request-too-large: the request does not fit one frame to the home ({message})"
+                        ))
+                    }
+                    error => call_unavailable(home, method, &error.to_string()),
+                })
+        }
     };
-    let reply = node
-        .home_call(frame, timeout + REPLY_GRACE)
-        .await
-        .map_err(|error| match error {
-            // A request that cannot fit one frame never will: not a
-            // reachability problem, and not worth a retry.
-            Error::InvalidParams(message) if message.contains("node-link-frame-too-large") => {
-                Error::InvalidParams(format!(
-                    "home-request-too-large: the request does not fit one frame to the home ({message})"
-                ))
-            }
-            error => call_unavailable(home, method, &error.to_string()),
-        })?;
+    let mut reply = send(params.clone()).await?;
+    if reply.outcome == HomeCallOutcome::Err
+        && reply.error.as_ref().is_some_and(is_home_unknown)
+        && crate::homes::open_home_on_node(svc, &node, workspace_id, &home.home_id)
+            .await
+            .is_ok()
+    {
+        reply = send(params).await?;
+    }
     Ok(match reply.outcome {
         HomeCallOutcome::Ok => Ok(reply.result.unwrap_or(Value::Null)),
         HomeCallOutcome::Err => Err(reply.error.unwrap_or_else(|| HomeCallError {

@@ -181,7 +181,7 @@ mod tests {
         assert_eq!(r["exitCode"], 0);
         let printed = r["stdout"].as_str().unwrap().trim();
         // macOS `/tmp` resolves through a `/private` symlink; accept either.
-        let canonical = std::fs::canonicalize(&root)
+        let canonical = intent_core::canonicalize(&root)
             .map_or_else(|_| root.clone(), |p| p.to_string_lossy().into_owned());
         assert!(
             printed == root || printed == canonical,

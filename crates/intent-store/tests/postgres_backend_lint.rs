@@ -2465,6 +2465,11 @@ const LEASE_ONLY_USERS: &[(&str, &str)] = &[
     ("job_lease_acquire_counting", "Fence::LeaseOnly"),
     ("lease_renew", "Fence::LeaseOnly"),
     ("lease_release", "Fence::LeaseRelease"),
+    // A job lease freed by its acquire's id (unique per acquire), for a
+    // runner cut short before its keeper learnt the token.
+    ("lease_release_by_id", "Fence::LeaseRelease"),
+    // Test-support only: a release then an acquire in one transaction.
+    ("lease_take_for_tests", "Fence::LeaseOnly"),
 ];
 
 /// What one source file says about the fence: per function, the
@@ -2624,6 +2629,16 @@ fn only_the_claim_moves_the_fence_and_only_claim_renewal_and_release_write_the_l
         release.contains("lease_id = $2 AND token = $3") && release.contains("LEAST(expires_at,"),
         "the release must match the claim's lease id and token and never extend the lease: \
          {release}"
+    );
+    let leases = std::fs::read_to_string(src().join("postgres/leases.rs")).expect("read leases.rs");
+    let by_id = leases
+        .split("const RELEASE_BY_ID_SQL")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .expect("RELEASE_BY_ID_SQL");
+    assert!(
+        by_id.contains("AND lease_id = $4") && by_id.contains("expires_at = clock_timestamp()"),
+        "a release by id must match the acquire's lease id and end the lease now: {by_id}"
     );
 }
 

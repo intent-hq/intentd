@@ -867,7 +867,7 @@ impl Drop for PendingGuardedEntry<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod queue_merge_tests;
@@ -3905,6 +3905,21 @@ fn isolate_placement(placement: &mut intent_core::placement::AgentPlacement, iso
 /// What the local runner is called in hints (its machine row's name).
 const LOCAL_RUNNER_NAME: &str = "This computer (isolated)";
 
+/// The model a create asks the local runner's report for: none for the
+/// `"default"` sentinel, which admission reads as the provider's default.
+fn runner_model(model: Option<&str>) -> Option<&str> {
+    model.filter(|model| !model.trim().is_empty() && !model.eq_ignore_ascii_case("default"))
+}
+
+/// What an isolated walk asks of this computer's local runner: the agent's
+/// model, and whether the parent's place already tried the runner in this
+/// create (once is its whole wait budget).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RunnerAsk<'a> {
+    pub(crate) model: Option<&'a str>,
+    pub(crate) tried: bool,
+}
+
 /// `placement-unavailable` reason `no-isolated-place`: no row of an
 /// isolated walk passed or refused.
 fn no_isolated_place() -> Error {
@@ -6222,11 +6237,14 @@ impl Services {
         event_type: &str,
         data: Value,
     ) {
-        crate::publish_event(
+        let published = crate::publish_event_returning(
             self.event_bus.as_ref(),
             agent_mutation_event(workspace_id, agent_id, event_type, data),
         )
         .await;
+        if crate::completion_jobs::is_completion_event_type(event_type) {
+            self.agent_completion_triggers(&published).await;
+        }
     }
 
     /// The plan for appending `agent_id`'s mutation events in their write's
@@ -6791,12 +6809,13 @@ impl Services {
         let mut runs_here = on_backend;
         let mut first_refusal: Option<Error> = None;
         let mut admitted = None;
+        let mut runner_tried = false;
         if open && !on_backend {
             match self
                 .parent_place(
                     plan.parent_agent_id.as_ref(),
                     requested.as_ref(),
-                    &plan.provider,
+                    (&plan.provider, runner_model(plan.model.as_deref())),
                     plan.isolated,
                 )
                 .await?
@@ -6807,6 +6826,7 @@ impl Services {
                     node_name,
                     local_runner,
                 } => {
+                    runner_tried = local_runner;
                     isolate_placement(&mut placement, plan.isolated);
                     match self
                         .admit_remote_agent(
@@ -6835,7 +6855,11 @@ impl Services {
                         Err(error) => return Err(error),
                     }
                 }
-                ParentPlace::Refused(error) => first_refusal = Some(error),
+                // Only the local runner refuses here.
+                ParentPlace::Refused(error) => {
+                    runner_tried = true;
+                    first_refusal = Some(error);
+                }
                 ParentPlace::None => {}
             }
         }
@@ -6846,21 +6870,30 @@ impl Services {
             if walks {
                 let constraints = requested.clone().unwrap_or_default();
                 let walked = self
-                    .walk_machine_order(&plan.provider, &constraints, plan.isolated, |placement| {
-                        let workspace_id = &workspace_id;
-                        let provider = plan.provider.clone();
-                        let model = plan.model.clone();
-                        async move {
-                            self.admit_remote_agent(
-                                workspace_id,
-                                &provider,
-                                model.as_deref(),
-                                &placement,
-                                false,
-                            )
-                            .await
-                        }
-                    })
+                    .walk_machine_order(
+                        &plan.provider,
+                        &constraints,
+                        plan.isolated,
+                        RunnerAsk {
+                            model: runner_model(plan.model.as_deref()),
+                            tried: runner_tried,
+                        },
+                        |placement| {
+                            let workspace_id = &workspace_id;
+                            let provider = plan.provider.clone();
+                            let model = plan.model.clone();
+                            async move {
+                                self.admit_remote_agent(
+                                    workspace_id,
+                                    &provider,
+                                    model.as_deref(),
+                                    &placement,
+                                    false,
+                                )
+                                .await
+                            }
+                        },
+                    )
                     .await;
                 match walked {
                     Ok(Some(placed)) => admitted = Some(placed),
@@ -6999,7 +7032,7 @@ impl Services {
         &self,
         parent: Option<&AgentId>,
         requested: Option<&intent_core::placement::AgentPlacement>,
-        provider: &str,
+        (provider, model): (&str, Option<&str>),
         isolated: bool,
     ) -> Result<ParentPlace> {
         use intent_core::placement::{AgentPlacement, AgentPlatform, PlacementTarget};
@@ -7049,7 +7082,12 @@ impl Services {
             }
             // The backend's own place is the shared workspace checkout: an
             // isolated child runs on this computer's local runner instead.
-            return Ok(match self.ports.remote_launch().local_runner(self).await {
+            let runner = self
+                .ports
+                .remote_launch()
+                .local_runner(self, Self::base_provider(provider), model)
+                .await;
+            return Ok(match runner {
                 Ok(Some(node_id)) => ParentPlace::Machine {
                     placement: AgentPlacement {
                         target: Some(PlacementTarget::Remote),
@@ -7069,11 +7107,15 @@ impl Services {
         Ok(ParentPlace::None)
     }
 
+    /// The base id of `provider` (a base id or profile reference).
+    fn base_provider(provider: &str) -> &str {
+        crate::provider_profiles::parse_profile_ref(provider).map_or(provider, |(base, _)| base)
+    }
+
     /// Whether `provider` (a base id or profile reference) is switched off
     /// in this backend's own `providers.enabled`.
     fn local_provider_disabled(&self, provider: &str) -> bool {
-        let base = crate::provider_profiles::parse_profile_ref(provider)
-            .map_or(provider, |(base, _)| base);
+        let base = Self::base_provider(provider);
         let settings = self.effective_settings();
         provider_is_disabled(
             base,
@@ -7110,6 +7152,7 @@ impl Services {
         provider: &str,
         constraints: &intent_core::placement::AgentPlacement,
         isolated: bool,
+        runner: RunnerAsk<'_>,
         admit: F,
     ) -> Result<Option<T>>
     where
@@ -7119,29 +7162,44 @@ impl Services {
         use intent_core::machine_order::MachineOrderKey;
         use intent_core::placement::{AgentPlacement, AgentPlatform, PlacementTarget};
         let order = self.ports.remote_launch().machine_order(self).await?;
+        let mut runner_tried = runner.tried;
+        let mut runner_id = self.ports.remote_launch().local_runner_id(self);
         let mut first_refusal = None;
         let mut local_disabled = false;
         let constrained = constraints.constrains_platform();
         for key in order {
+            let row = format!("{key:?}");
             let placement = match key {
                 // "This computer" runs agents in the shared workspace
                 // checkout: an isolated agent runs on its local runner.
                 MachineOrderKey::Local if isolated => {
                     let host_matches = AgentPlatform::host()
                         .map_or(!constrained, |host| constraints.matches_platform(host));
-                    if !host_matches || self.local_provider_disabled(provider) {
+                    // One try per create is the local runner's whole budget.
+                    if runner_tried || !host_matches || self.local_provider_disabled(provider) {
                         continue;
                     }
-                    match self.ports.remote_launch().local_runner(self).await {
-                        Ok(Some(node_id)) => AgentPlacement {
-                            target: Some(PlacementTarget::Remote),
-                            node_id: Some(node_id),
-                            os: constraints.os,
-                            arch: constraints.arch,
-                            ..Default::default()
-                        },
+                    runner_tried = true;
+                    match self
+                        .ports
+                        .remote_launch()
+                        .local_runner(self, Self::base_provider(provider), runner.model)
+                        .await
+                    {
+                        Ok(Some(node_id)) => {
+                            runner_id = Some(node_id.clone());
+                            AgentPlacement {
+                                target: Some(PlacementTarget::Remote),
+                                node_id: Some(node_id),
+                                os: constraints.os,
+                                arch: constraints.arch,
+                                ..Default::default()
+                            }
+                        }
                         Ok(None) => continue,
                         Err(error) if is_placement_refusal(&error) => {
+                            runner_id = self.ports.remote_launch().local_runner_id(self);
+                            tracing::info!(%error, "placement walk: the local runner refused");
                             first_refusal.get_or_insert(error);
                             continue;
                         }
@@ -7160,13 +7218,25 @@ impl Services {
                     }
                     return Ok(None);
                 }
-                MachineOrderKey::Machine { node_id } => AgentPlacement {
-                    target: Some(PlacementTarget::Remote),
-                    node_id: Some(node_id),
-                    os: constraints.os,
-                    arch: constraints.arch,
-                    ..Default::default()
-                },
+                // The runner is also an ordinary row; a create that tried it
+                // already does not ask it again.
+                MachineOrderKey::Machine { node_id }
+                    if runner_tried && runner_id.as_deref() == Some(node_id.as_str()) =>
+                {
+                    continue
+                }
+                MachineOrderKey::Machine { node_id } => {
+                    if isolated && runner_id.as_deref() == Some(node_id.as_str()) {
+                        runner_tried = true;
+                    }
+                    AgentPlacement {
+                        target: Some(PlacementTarget::Remote),
+                        node_id: Some(node_id),
+                        os: constraints.os,
+                        arch: constraints.arch,
+                        ..Default::default()
+                    }
+                }
                 // A sandbox reports its platform only once it starts.
                 MachineOrderKey::Cloud { .. } if constrained => continue,
                 MachineOrderKey::Cloud { cloud_machine_id } => AgentPlacement {
@@ -7183,6 +7253,7 @@ impl Services {
                 // store or internal failure stops the walk, so it never
                 // quietly lands the agent on a lower row.
                 Err(error) if is_placement_refusal(&error) => {
+                    tracing::info!(%error, %row, "placement walk: row refused");
                     first_refusal.get_or_insert(error);
                 }
                 Err(error) => return Err(error),
@@ -7324,7 +7395,7 @@ impl Services {
     ///    back on keeps machines signed out of the provider as candidates.
     /// 2. After the machine is chosen, a machine signed out of the provider
     ///    runs that profile (the first marked one, in profile order).
-    /// 3. On E2B, which has no sign-in, a plain Default the launch rules
+    /// 3. On a cloud machine, which has no sign-in, a plain Default the launch rules
     ///    refuse runs that profile (it must send a set variable).
     ///
     /// With no profile to fall back on, the plain Default's own result
@@ -7394,7 +7465,13 @@ impl Services {
                         let view = admit(picked.clone(), false).await?;
                         Ok((
                             view,
-                            Some(selection(picked, "sandbox-no-sign-in", "E2B".to_owned())),
+                            // Every cloud machine kind refuses it alike, and
+                            // a failed admission names no entry.
+                            Some(selection(
+                                picked,
+                                "sandbox-no-sign-in",
+                                "a cloud machine".to_owned(),
+                            )),
                         ))
                     }
                     _ => Err(error),
@@ -7437,6 +7514,7 @@ impl Services {
                     &provider,
                     &intent_core::placement::AgentPlacement::default(),
                     false,
+                    RunnerAsk::default(),
                     |placement| {
                         let model = model.clone();
                         let provider = &provider;
@@ -7679,7 +7757,11 @@ impl Services {
                 view = stored;
             }
         }
-        if let Some(notice) = intent_core::remote_launch::sub_agent_notice(&view) {
+        if let Some(notice) = intent_core::remote_launch::sub_agent_notice(
+            &view,
+            workspace_id.as_str(),
+            agent_id.as_str(),
+        ) {
             if let Some(obj) = created.as_object_mut() {
                 obj.insert("notice".into(), json!(notice));
             }
@@ -8352,7 +8434,11 @@ impl Services {
             profiles.as_ref().map(|p| p.as_slice()),
         );
         let why = if selection.reason == "sandbox-no-sign-in" {
-            format!("{} has no sign-in of its own", selection.machine)
+            let mut machine = selection.machine.clone();
+            if let Some(first) = machine.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            format!("{machine} has no sign-in of its own")
         } else {
             format!(
                 "{} isn't signed in on {}",
@@ -8913,19 +8999,11 @@ impl Services {
             if let Some(parent) = parent_agent_id {
                 data["parentAgentId"] = json!(parent.0);
             }
-            crate::publish_event(
-                self.event_bus.as_ref(),
-                intent_store::NewEvent {
-                    workspace_id: workspace_id.clone(),
-                    timestamp: now_iso(),
-                    event_type: intent_core::events::AGENT_DELETED.to_string(),
-                    actor: crate::system_actor(),
-                    session_id: Some(agent_id.0.clone()),
-                    correlation_id: None,
-                    parent_event_id: None,
-                    metadata: None,
-                    data,
-                },
+            self.publish_agent_mutation_event(
+                &workspace_id,
+                &agent_id,
+                intent_core::events::AGENT_DELETED,
+                data,
             )
             .await;
             // Deleting a session can retire a needs_attention hold (a pending
@@ -9436,19 +9514,11 @@ impl Services {
         if let Some(r) = reason {
             data["reason"] = json!(r);
         }
-        crate::publish_event(
-            self.event_bus.as_ref(),
-            intent_store::NewEvent {
-                workspace_id: session.workspace_id.clone(),
-                timestamp: now.clone(),
-                event_type: intent_core::events::AGENT_RETIRED.to_string(),
-                actor: crate::system_actor(),
-                session_id: Some(session.id.0.clone()),
-                correlation_id: None,
-                parent_event_id: None,
-                metadata: None,
-                data,
-            },
+        self.publish_agent_mutation_event(
+            &session.workspace_id,
+            &session.id,
+            intent_core::events::AGENT_RETIRED,
+            data,
         )
         .await;
         // Retiring a session can retire a needs_attention hold too (a
@@ -16034,6 +16104,12 @@ impl Services {
                             obj.insert("disposition".into(), json!("started"));
                             obj.insert("agentId".into(), res["agentId"].clone());
                             obj.insert("agentName".into(), res["name"].clone());
+                            // A placed or isolated agent's start notice
+                            // (its head ref to merge), as on the
+                            // single-task form.
+                            if let Some(notice) = res.get("notice").filter(|v| v.is_string()) {
+                                obj.insert("notice".into(), notice.clone());
+                            }
                             started_ids.push(id.clone());
                         }
                         Err(e) => {
@@ -19788,7 +19864,9 @@ impl Services {
             let mut attempt = 0;
             let note = loop {
                 attempt += 1;
-                let mut note = match self.store.get_note_metadata(workspace_id, &listed.id).await {
+                self.park_note_metadata_write(attempt).await;
+                let mut tx = self.store.begin_note_write(&write_lane).await?;
+                let mut note = match tx.get_note_metadata().await {
                     Ok(note) => note,
                     Err(intent_core::Error::NotFound(_)) => break None,
                     Err(e) => return Err(e),
@@ -19810,9 +19888,12 @@ impl Services {
                     });
                 }
                 note.updated_at = now_iso();
-                self.park_note_metadata_write(attempt).await;
-                match self.store.update_note_metadata(&write_lane, &note).await {
-                    Ok(_) => break Some(note),
+                match tx.update_note_metadata_versioned(&note, None).await {
+                    Ok(new_rev) => {
+                        tx.commit().await?;
+                        note.rev = new_rev;
+                        break Some(note);
+                    }
                     Err(e)
                         if crate::retry_metadata_conflict(
                             &e,
@@ -19884,12 +19965,12 @@ impl Services {
                 continue;
             }
             let write_lane = self.lock_note_content(workspace_id, &listed.id).await;
-            // Another process's write between the read and the write is
-            // re-read and the strip re-applied (`retry_metadata_conflict`).
             let mut attempt = 0;
             let note = loop {
                 attempt += 1;
-                let mut note = match self.store.get_note_metadata(workspace_id, &listed.id).await {
+                self.park_note_metadata_write(attempt).await;
+                let mut tx = self.store.begin_note_write(&write_lane).await?;
+                let mut note = match tx.get_note_metadata().await {
                     Ok(note) => note,
                     Err(intent_core::Error::NotFound(_)) => break None,
                     Err(e) => return Err(e),
@@ -19901,9 +19982,12 @@ impl Services {
                     task.assigned_agent_ids.retain(|a| !stale.contains(a));
                 }
                 note.updated_at = now_iso();
-                self.park_note_metadata_write(attempt).await;
-                match self.store.update_note_metadata(&write_lane, &note).await {
-                    Ok(_) => break Some(note),
+                match tx.update_note_metadata_versioned(&note, None).await {
+                    Ok(new_rev) => {
+                        tx.commit().await?;
+                        note.rev = new_rev;
+                        break Some(note);
+                    }
                     Err(e)
                         if crate::retry_metadata_conflict(
                             &e,
@@ -23959,44 +24043,6 @@ fn build_resume_tail_recap(messages: &[AgentMessage]) -> Option<ResumeTailRecap>
     })
 }
 
-/// In-memory visibility reservations for one boot-time recovery sweep. These
-/// never change durable resolution; the normal atomic claim still decides which
-/// automatic or manual resolver wins. Dropping the sweep exposes any unfinished
-/// candidates again, including when startup fails or the worker panics.
-pub struct StartupResumeCandidates {
-    ids: Vec<AgentId>,
-    reserved: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<AgentId>>>,
-}
-
-impl StartupResumeCandidates {
-    /// The fixed candidate set captured before listeners become available.
-    #[must_use]
-    pub fn ids(&self) -> &[AgentId] {
-        &self.ids
-    }
-
-    /// Release one attempted candidate, so a failed resume is immediately
-    /// discoverable even while the remainder of the sweep is still running.
-    pub fn finished(&self, id: &AgentId) {
-        self.reserved
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(id);
-    }
-}
-
-impl Drop for StartupResumeCandidates {
-    fn drop(&mut self) {
-        let mut reserved = self
-            .reserved
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for id in &self.ids {
-            reserved.remove(id);
-        }
-    }
-}
-
 impl Services {
     /// Why an unattended resume (the startup sweep, including the forced
     /// sweep after an update restart, and the wake sweep) must leave
@@ -24070,76 +24116,33 @@ impl Services {
             self.probe_selection_sign_in(provider).await
         }
     }
-
-    /// Resume one reserved startup candidate, then expose and notify failures.
-    /// The notification invalidates the recovery list; it does not declare a
-    /// terminal agent failure or drive completion watches.
-    ///
-    /// # Errors
-    /// Returns the original resume error after releasing the reservation.
-    pub async fn resume_startup_candidate(
-        &self,
-        candidates: &StartupResumeCandidates,
-        agent_id: &AgentId,
-    ) -> Result<()> {
-        // A held agent goes through the same release + notify path as a failed
-        // resume: the reservation hid its row from `agent.listInterrupted`, and
-        // the `startupRecoveryFailed` update is what makes a window that listed
-        // during the sweep show it again for manual resume.
-        let result = match self.unattended_resume_hold(agent_id).await {
-            Some(reason) => Err(Error::InvalidParams(format!(
-                "left pending for manual resume: {reason}"
-            ))),
-            None => self.resume_interrupted_agent(agent_id).await,
-        };
-        candidates.finished(agent_id);
-        if result.is_err() {
-            // Use the durable pending row's workspace, never a caller-supplied
-            // envelope. A concurrent manual winner may already have removed it.
-            match self.store.get_interrupted_agent(agent_id).await {
-                Ok(Some(pending)) => {
-                    self.publish_agent_mutation_event(
-                        &pending.workspace_id,
-                        agent_id,
-                        AGENT_UPDATED,
-                        json!({"agentId": agent_id, "startupRecoveryFailed": true}),
-                    )
-                    .await;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(%agent_id, %error, "startup recovery failure notification lookup failed");
-                }
-            }
-        }
-        result
-    }
-
-    /// Capture automatic recovery candidates before exposing listeners.
-    ///
-    /// # Errors
-    /// Returns a store error if the candidate query fails; no reservations are
-    /// installed in that case, so manual recovery remains available.
-    pub async fn prepare_startup_resume(&self) -> Result<StartupResumeCandidates> {
-        let ids: Vec<_> = self
-            .store
-            .list_interrupted_agents()
-            .await?
-            .into_iter()
-            .map(|row| row.agent_id)
-            .collect();
-        self.startup_resume_candidates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(ids.iter().cloned());
-        Ok(StartupResumeCandidates {
-            ids,
-            reserved: (*self.startup_resume_candidates).clone(),
-        })
-    }
 }
 
 impl Services {
+    /// Park automatic queue draining for `agent_id` after a remote node
+    /// shutdown until its reconnect continuation is admitted (or the
+    /// interruption is abandoned/cleared).
+    pub fn park_node_restart_drain(&self, agent_id: &AgentId) {
+        self.node_restart_drain_parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(agent_id.clone());
+    }
+
+    pub(crate) fn unpark_node_restart_drain(&self, agent_id: &AgentId) {
+        self.node_restart_drain_parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id);
+    }
+
+    pub(crate) fn is_node_restart_drain_parked(&self, agent_id: &AgentId) -> bool {
+        self.node_restart_drain_parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(agent_id)
+    }
+
     /// Wake-triggered auto-resume sweep (sleep-resume Task D): on a host wake the
     /// daemon's resume orchestrator calls this to resume every turn Task C
     /// enrolled as `system_suspend`-interrupted. It enumerates ONLY pending
@@ -24248,6 +24251,148 @@ impl Services {
         }
         if resumed > 0 {
             tracing::info!(resumed, "wake-resume: sweep complete");
+        }
+        resumed
+    }
+
+    /// Reconnect-triggered auto-resume sweep for a remote execution node:
+    /// resumes every pending `interrupted_agent` row tagged
+    /// [`crate::agent_session::NODE_RESTART_INTERRUPTED_REASON`] whose agent is
+    /// placed on `machine_id`, via [`Self::resume_interrupted_agent`]. Rows
+    /// pending for other reasons or on other machines are left untouched.
+    pub async fn resume_node_interrupted_agents(&self, machine_id: &str) -> usize {
+        let services = self.clone();
+        let machine_id = machine_id.to_owned();
+        let Some(owner) = self.settings_tasks.spawn_draining(async move {
+            services
+                .resume_node_interrupted_agents_owned(&machine_id)
+                .await
+        }) else {
+            return 0;
+        };
+        match owner.await {
+            Ok(resumed) => resumed,
+            Err(error) => {
+                tracing::error!(%error, "node-restart resume owner failed");
+                0
+            }
+        }
+    }
+
+    async fn resume_node_interrupted_agents_owned(&self, machine_id: &str) -> usize {
+        let rows = match self.store.list_interrupted_agents().await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!(
+                    machine = %machine_id,
+                    error = %e,
+                    "node-restart resume: failed to list interrupted agents"
+                );
+                return 0;
+            }
+        };
+        let node_reason = crate::agent_session::NODE_RESTART_INTERRUPTED_REASON;
+        let mut resumed = 0usize;
+        for interrupted in rows {
+            if self.settings_tasks.is_closed() {
+                break;
+            }
+            if interrupted.reason.as_deref() != Some(node_reason) {
+                continue;
+            }
+            let agent_id = interrupted.agent_id.clone();
+            let session = match self.store.get_agent_session_summary(&agent_id).await {
+                Ok(session) => session,
+                Err(Error::NotFound(_)) => {
+                    self.unpark_node_restart_drain(&agent_id);
+                    self.feature_remote_launch_port()
+                        .clear_node_restart_interrupted(self, &agent_id);
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        machine = %machine_id,
+                        error = %e,
+                        "node-restart resume: session lookup failed; leaving row pending"
+                    );
+                    continue;
+                }
+            };
+            let placed_node = intent_core::remote_launch::RemotePlacementView::from_metadata(
+                session.metadata.as_ref(),
+            )
+            .map(|view| view.node_id);
+            let placed_node = match placed_node {
+                Some(node) => Some(node),
+                None => self
+                    .store
+                    .get_remote_agent(&agent_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|record| record.node_id),
+            };
+            if placed_node.as_deref() != Some(machine_id) {
+                self.feature_remote_launch_port()
+                    .clear_node_restart_interrupted_on_machine(self, machine_id, &agent_id);
+                continue;
+            }
+            if session.retired_at.is_some()
+                || matches!(
+                    session.status,
+                    intent_core::AgentStatus::Deleted | intent_core::AgentStatus::Completed
+                )
+            {
+                self.unpark_node_restart_drain(&agent_id);
+                self.feature_remote_launch_port()
+                    .clear_node_restart_interrupted(self, &agent_id);
+                continue;
+            }
+            if self
+                .store
+                .get_workspace(&interrupted.workspace_id)
+                .await
+                .is_ok_and(|ws| {
+                    ws.is_retired() || ws.status == intent_core::WorkspaceStatus::Archived
+                })
+            {
+                self.unpark_node_restart_drain(&agent_id);
+                self.feature_remote_launch_port()
+                    .clear_node_restart_interrupted_on_machine(self, machine_id, &agent_id);
+                continue;
+            }
+            if let Some(reason) = self.unattended_resume_hold(&agent_id).await {
+                tracing::info!(
+                    agent_id = %agent_id,
+                    machine = %machine_id,
+                    reason,
+                    "node-restart resume: provider cannot run; leaving pending"
+                );
+                continue;
+            }
+            match self.resume_interrupted_agent(&agent_id).await {
+                Ok(()) => {
+                    tracing::info!(
+                        agent_id = %agent_id,
+                        workspace = %interrupted.workspace_id,
+                        machine = %machine_id,
+                        "node-restart resume: resumed interrupted remote agent"
+                    );
+                    resumed += 1;
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        agent_id = %agent_id,
+                        machine = %machine_id,
+                        error = %e,
+                        "node-restart resume: resume skipped (already resolved or transient failure)"
+                    );
+                }
+            }
+        }
+        if resumed > 0 {
+            tracing::info!(machine = %machine_id, resumed, "node-restart resume: sweep complete");
         }
         resumed
     }
@@ -24544,15 +24689,18 @@ impl Services {
         // `TurnOptions::prepend_content`; the store-only fallback (no manager
         // attached) keeps the plain trait call — it drives no outbound
         // prompt, so there is no context to repair.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(park) = &self.interrupted_resume_park {
             park.pause().await;
         }
         let send_result = match self.agent_manager() {
             Some(manager) => {
+                let interrupt_priority = interrupted.reason.as_deref()
+                    == Some(crate::agent_session::NODE_RESTART_INTERRUPTED_REASON);
                 let options = match recap {
                     Some(recap) => crate::agent_manager::TurnOptions {
                         reject_on_shutdown: true,
+                        interrupt_priority,
                         prepend_delivery_groups: recap.delivery_groups,
                         prepend_content: Some(recap.text),
                         prepend_image_blocks: recap.image_blocks,
@@ -24563,6 +24711,7 @@ impl Services {
                     },
                     None => crate::agent_manager::TurnOptions {
                         reject_on_shutdown: true,
+                        interrupt_priority,
                         message_metadata: Some(continuation_metadata.clone()),
                         origin: intent_core::MessageOrigin::Automatic,
                         ..crate::agent_manager::TurnOptions::default()
@@ -24601,6 +24750,17 @@ impl Services {
             return Err(e);
         }
 
+        self.feature_remote_launch_port()
+            .clear_node_restart_interrupted(self, agent_id);
+        let was_parked = self.is_node_restart_drain_parked(agent_id);
+        self.unpark_node_restart_drain(agent_id);
+        if was_parked {
+            if let Some(manager) = self.agent_manager() {
+                manager
+                    .try_drain_queue(agent_id.clone(), workspace_id.clone())
+                    .await;
+            }
+        }
         Ok(())
     }
 
@@ -24660,6 +24820,17 @@ impl Services {
             }
         };
         self.invalidate_agent_list_cache(&workspace_id);
+        self.feature_remote_launch_port()
+            .clear_node_restart_interrupted(self, agent_id);
+        let was_parked = self.is_node_restart_drain_parked(agent_id);
+        self.unpark_node_restart_drain(agent_id);
+        if was_parked {
+            if let Some(manager) = self.agent_manager() {
+                manager
+                    .try_drain_queue(agent_id.clone(), workspace_id.clone())
+                    .await;
+            }
+        }
 
         // Rehydrate delegation groups for this workspace (idempotent, best-effort).
         let _ = self.rehydrate_delegation_groups(&workspace_id).await;

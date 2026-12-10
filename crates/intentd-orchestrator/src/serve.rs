@@ -13,10 +13,7 @@ use intent_services::host_exec_stream::HostExecStreamRegistry;
 use intent_services::replica::ReplicaState;
 use intent_services::retention::TenantSweepTiming;
 use intent_services::settings_store_follower::{StoreSettingsFollower, DEFAULT_POLL_INTERVAL};
-use intent_services::{
-    AgentManager, EventBus, Services, SettingsRegistry, StartupCompletionRecovery,
-    StartupResumeCandidates,
-};
+use intent_services::{AgentManager, EventBus, Services, SettingsRegistry};
 use intent_store::postgres::{
     LeaseHeld, OpenClaim, PgPool, PostgresOptions, SecretKeyring, TenantId, TenantLeaseKeeper,
     LEASE_FENCE_MARGIN, LEASE_TTL,
@@ -80,9 +77,23 @@ struct SettingsFollowerSlot(Arc<tokio::sync::Mutex<Option<StoreSettingsFollower>
 impl SettingsFollowerSlot {
     async fn stop(&self) {
         let mut slot = self.0.lock().await;
-        if let Some(mut follower) = slot.take() {
+        if let Some(follower) = slot.as_mut() {
             follower.shutdown().await;
         }
+        *slot = None;
+    }
+
+    async fn stop_with_budget(&self, budget: Duration) -> bool {
+        let Ok(mut slot) = tokio::time::timeout(budget, self.0.lock()).await else {
+            return true;
+        };
+        let timed_out = if let Some(follower) = slot.as_mut() {
+            follower.shutdown_with_budget(budget).await
+        } else {
+            false
+        };
+        *slot = None;
+        timed_out
     }
 
     fn running(&self) -> bool {
@@ -167,7 +178,7 @@ pub async fn serve_tenant_with(
         data_dir,
         instance,
         timing,
-        sweeps,
+        &sweeps,
         keyring,
         orchestrator,
         ClaimMode::Start,
@@ -218,7 +229,7 @@ pub async fn try_serve_tenant(
         data_dir,
         instance,
         timing,
-        TenantSweepTiming::default(),
+        &TenantSweepTiming::default(),
         keyring,
         orchestrator,
         ClaimMode::Start,
@@ -276,7 +287,7 @@ async fn try_serve_tenant_with(
     data_dir: &Path,
     instance: &str,
     timing: LeaseTiming,
-    sweeps: TenantSweepTiming,
+    sweeps: &TenantSweepTiming,
     keyring: Arc<SecretKeyring>,
     orchestrator: OrchestratorOnly,
     mode: ClaimMode,
@@ -387,7 +398,6 @@ async fn try_serve_tenant_with(
             )));
         }
     };
-    let resume = prepare_resume(&services, &fence).await;
     if !fence.is_fenced() {
         crate::tenant_watch::restore_repository_binding(&services).await;
     }
@@ -397,7 +407,7 @@ async fn try_serve_tenant_with(
         &admission,
         &admission,
         &mut runner,
-        sweeps,
+        *sweeps,
     )
     .await;
     if let Some(reap) = spawn_idle_reap(&services, &recovered.agents, &admission) {
@@ -410,15 +420,6 @@ async fn try_serve_tenant_with(
     // Owned, so released once every fence step ran: the stops run
     // concurrently and may still settle machine runs through the hooks.
     runner.own(ReleaseMachineRuns(services.clone()));
-    if let Some(completions) = recovered.completions {
-        // Deliver what finished while no one served the tenant, off the
-        // open path. Machines receive the wakes; no client needs to be
-        // connected for them.
-        runtime.reconcile_completions(&services, completions);
-    }
-    if let Some(candidates) = resume {
-        runtime.resume_interrupted(&services, candidates);
-    }
     tracing::info!(tenant, instance, epoch, "serving the tenant");
     Ok(Claimed::Served(Box::new(ServedTenant {
         tenant: tenant.to_owned(),
@@ -448,9 +449,6 @@ struct Recovered {
     /// The tenant's agent manager (the strong handle: `Services` holds a
     /// weak one).
     agents: Arc<AgentManager>,
-    /// The completion bookkeeping to reconcile once the tenant serves;
-    /// `None` once the fence fired.
-    completions: Option<StartupCompletionRecovery>,
 }
 
 /// The agent state a restart left in the tenant's store, restored before
@@ -555,49 +553,10 @@ async fn recover_tenant(
             Err(e) => tracing::warn!(error = %e, "stop-redelivery rehydration failed"),
         }
     }
-    let completions = if live() {
-        Some(services.prepare_startup_completion_recovery().await)
-    } else {
-        None
-    };
-    Ok(Recovered {
-        agents,
-        completions,
-    })
-}
-
-/// The interrupted agents this claim resumes once the tenant serves,
-/// captured before any client is served (so none offers them for a manual
-/// resume): none when `agents.resumeInterruptedOnStart` is `off` or the
-/// fence fired. Each resume claims its agent's row under the lease, so an
-/// instance that lost the tenant resumes nothing the new owner resumes.
-async fn prepare_resume(
-    services: &Services,
-    fence: &TenantFence,
-) -> Option<StartupResumeCandidates> {
-    if services.refuse_owner_start("prepare_resume") {
-        return None;
+    if live() {
+        let _ = services.prepare_startup_completion_recovery().await;
     }
-    let setting = services
-        .effective_settings()
-        .agents
-        .resume_interrupted_on_start;
-    let resume = intent_app::resume::resume_on_claim(setting);
-    tracing::info!(
-        setting = setting.as_str(),
-        resume,
-        "interrupted-agent resume decision"
-    );
-    if !resume || fence.is_fenced() {
-        return None;
-    }
-    match services.prepare_startup_resume().await {
-        Ok(candidates) => Some(candidates),
-        Err(error) => {
-            tracing::error!(%error, "resume on claim: failed to list interrupted agents");
-            None
-        }
-    }
+    Ok(Recovered { agents })
 }
 
 /// The tenant's idle agent reap loop (`agents.idleReapMinutes` of its
@@ -1109,7 +1068,7 @@ impl ServedReplica {
             data_dir,
             instance,
             timing,
-            TenantSweepTiming::default(),
+            &TenantSweepTiming::default(),
             keyring,
             orchestrator,
             ClaimMode::Reclaim,
@@ -1220,11 +1179,28 @@ impl ServedReplica {
         Ok(listeners)
     }
 
-    /// Stop the replica: stop its client listeners and close their
-    /// connections, stop its settings follower and lease watcher, end its
-    /// PTYs and host commands, then drain its store writers. There is no
-    /// lease to release.
+    /// Default overall budget for [`Self::shutdown`]: leaves a small margin
+    /// inside the orchestrator's 2 s `REPLICA_STOP_BUDGET` so per-step
+    /// timeouts still finish every step and log completion before the outer
+    /// safety timeout.
+    pub const DEFAULT_SHUTDOWN_BUDGET: Duration = Duration::from_millis(1800);
+
+    /// Stop the replica within [`Self::DEFAULT_SHUTDOWN_BUDGET`]: stop its
+    /// client listeners and close their connections, stop its settings
+    /// follower and lease watcher, end its PTYs and host commands, then drain
+    /// its store writers. Each step gets its own budget; a stuck step is
+    /// logged and aborted without skipping later steps. There is no lease to
+    /// release.
     pub fn shutdown(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.shutdown_with_budget(Self::DEFAULT_SHUTDOWN_BUDGET)
+    }
+
+    /// [`Self::shutdown`] with an explicit overall `total_budget` split across
+    /// every step so no single stuck step can skip later steps.
+    pub fn shutdown_with_budget(
+        &self,
+        total_budget: Duration,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
         #[cfg(unix)]
         let listeners: Vec<_> = self
             .listeners
@@ -1238,17 +1214,78 @@ impl ServedReplica {
         let follower = self.settings_follower.clone();
         let watcher = self.watcher.clone();
         async move {
+            let budget = intent_services::ShutdownStepBudget::new(total_budget, 5);
             // No new client once the drain starts.
             #[cfg(unix)]
-            for stop in listeners {
-                stop.stop().await;
+            if !listeners.is_empty() {
+                for stop in &listeners {
+                    stop.begin_stop();
+                }
+                let step_budget = budget.next_step(5);
+                if tokio::time::timeout(step_budget, async {
+                    for stop in &listeners {
+                        stop.stopped().await;
+                    }
+                })
+                .await
+                .is_err()
+                {
+                    tracing::warn!(
+                        tenant,
+                        step = "listeners",
+                        budget_ms = step_budget.as_millis(),
+                        "replica shutdown step timed out; continuing"
+                    );
+                }
             }
             let closed = connections.close_all();
-            follower.stop().await;
+            let step_budget = budget.next_step(4);
+            if follower.stop_with_budget(step_budget).await {
+                tracing::warn!(
+                    tenant,
+                    step = "settings_follower",
+                    budget_ms = step_budget.as_millis(),
+                    "replica shutdown step timed out; aborted follower and continuing"
+                );
+            }
             watcher.abort();
-            services.shutdown_pty_sessions().await;
-            services.host_exec_runtime().shutdown().await;
-            services.shutdown_store_writers().await;
+            let step_budget = budget.next_step(3);
+            if tokio::time::timeout(step_budget, services.shutdown_pty_sessions())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    tenant,
+                    step = "pty_sessions",
+                    budget_ms = step_budget.as_millis(),
+                    "replica shutdown step timed out; continuing"
+                );
+            }
+            let step_budget = budget.next_step(2);
+            if tokio::time::timeout(step_budget, services.host_exec_runtime().shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    tenant,
+                    step = "host_exec_runtime",
+                    budget_ms = step_budget.as_millis(),
+                    "replica shutdown step timed out; continuing"
+                );
+            }
+            let writers_budget = budget.remaining();
+            let writers = services
+                .shutdown_store_writers_with_budget(writers_budget)
+                .await;
+            if !writers.timed_out_steps.is_empty() {
+                tracing::warn!(
+                    tenant,
+                    timed_out_steps = ?writers.timed_out_steps,
+                    aborted_tasks = writers.aborted_tasks,
+                    budget_ms = writers_budget.as_millis(),
+                    "replica store-writer shutdown aborted stuck steps"
+                );
+            }
             tracing::info!(tenant, closed, "stopped serving the tenant as a replica");
         }
     }
@@ -1382,7 +1419,6 @@ impl ServedTenant {
         let services = self.services.clone();
         let agents = self.agents.clone();
         let connections = self.runtime.connections().clone();
-        let reconcile = self.runtime.drain_reconcile();
         let jobs = self.runtime.stop_job_runner(&self.services);
         let loops = self.runtime.stop_loops();
         let settings_follower = self.settings_follower.clone();
@@ -1399,8 +1435,6 @@ impl ServedTenant {
             // leases, before anything aborts it (`loops` below): the next
             // owner takes those jobs at once.
             jobs.await;
-            // Before the checkpoint: no startup sweep starts work after it.
-            reconcile.await;
             services.shutdown_pty_sessions().await;
             intent_app::shutdown::stop_host_commands(&services, streams).await;
             intent_app::shutdown::checkpoint_agents(&services, &agents, |_| {}).await;
@@ -1865,7 +1899,7 @@ mod tests {
 
         let recovered = recover_tenant(&services, &bus, &dir, &fence).await;
         assert!(recovered.is_err_and(|failed| failed.agents.is_none()));
-        assert!(prepare_resume(&services, &fence).await.is_none());
+        assert_eq!(services.seed_startup_agent_resume_jobs().await.unwrap(), 0);
         crate::tenant_watch::restore_repository_binding(&services).await;
         crate::tenant_watch::start(&services, &bus, &admission, &mut runner);
         crate::mcp::start_tenant_mcp(&services, &mut runner);

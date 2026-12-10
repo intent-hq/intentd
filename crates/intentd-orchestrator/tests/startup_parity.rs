@@ -138,14 +138,18 @@ const STEPS: &[(&str, Step)] = &[
         "services.prepare_startup_completion_recovery",
         Wired("prepare_startup_completion_recovery"),
     ),
-    (
-        "services.reconcile_startup_completions",
-        Wired("reconcile_startup_completions"),
-    ),
     // Shared with `intentd` through `TenantRuntime::start`.
     (
         "intent_app::tenant::restore_registries",
         Wired("restore_registries"),
+    ),
+    (
+        "intent_app::tenant::seed_startup_jobs_with_resume",
+        Wired("seed_startup_jobs"),
+    ),
+    (
+        "services.seed_startup_completion_jobs",
+        Wired("seed_startup_completion_jobs"),
     ),
     (
         "intent_app::tenant::start_background",
@@ -336,15 +340,7 @@ const STEPS: &[(&str, Step)] = &[
         "intent_app::agents::spawn_idle_reap_loop",
         Wired("spawn_idle_reap_loop"),
     ),
-    // Resume on start.
-    (
-        "services.prepare_startup_resume",
-        Wired("prepare_startup_resume"),
-    ),
-    (
-        "intent_app::resume::run_startup_resume_sweep",
-        Wired("run_startup_resume_sweep"),
-    ),
+    // Resume on start (`agent.resume` jobs are seeded by `seed_startup_jobs`).
     (
         "should_resume_on_start",
         Refused("`--resume-all`, update restarts and display detection are the desktop daemon's: a claimed tenant resumes unless the setting is `off` (`resume_on_claim`)"),
@@ -356,6 +352,14 @@ const STEPS: &[(&str, Step)] = &[
     (
         "detect_has_display",
         Refused("an orchestrator has no display: `auto` resumes, as on a headless daemon"),
+    ),
+    (
+        "services.hold_startup_resume_gate",
+        Refused("desktop daemon e2e seam (`INTENTD_TEST_STARTUP_RESUME_GATE`)"),
+    ),
+    (
+        "services.release_startup_resume_gate",
+        Refused("desktop daemon e2e seam (`INTENTD_TEST_STARTUP_RESUME_GATE`)"),
     ),
     // Repository context.
     // Repository context (`tenant_watch.rs`; the wire on each listener

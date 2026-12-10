@@ -632,7 +632,7 @@ pub(crate) fn resolve_asset_path(
 ) -> Result<std::path::PathBuf> {
     validate_single_path_segment(workspace_id, "workspace ID")?;
     validate_single_path_segment(asset_id, "asset ID")?;
-    let canon_root = std::fs::canonicalize(root)
+    let canon_root = intent_core::canonicalize(root)
         .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
     let expected_ws = canon_root.join(workspace_id);
     let ws_meta = std::fs::symlink_metadata(&expected_ws)
@@ -642,7 +642,7 @@ pub(crate) fn resolve_asset_path(
             "Asset path escapes workspace asset directory".to_string(),
         ));
     }
-    let canon_ws = std::fs::canonicalize(&expected_ws)
+    let canon_ws = intent_core::canonicalize(&expected_ws)
         .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
     if canon_ws != expected_ws {
         return Err(Error::InvalidParams(
@@ -650,9 +650,11 @@ pub(crate) fn resolve_asset_path(
         ));
     }
     let path = canon_ws.join(asset_id);
-    let canon_path = std::fs::canonicalize(&path)
+    let canon_path = intent_core::canonicalize(&path)
         .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-    if !canon_path.starts_with(&canon_ws) || canon_path == canon_ws {
+    if intent_core::strip_canonical_prefix(&canon_path, &canon_ws)
+        .is_none_or(|rel| rel.as_os_str().is_empty())
+    {
         return Err(Error::InvalidParams(
             "Asset path escapes workspace asset directory".to_string(),
         ));
@@ -668,7 +670,7 @@ pub(crate) fn resolve_asset_dir(
     validate_single_path_segment(workspace_id, "workspace ID")?;
     std::fs::create_dir_all(root)
         .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
-    let canon_root = std::fs::canonicalize(root)
+    let canon_root = intent_core::canonicalize(root)
         .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
     let expected_dir = canon_root.join(workspace_id);
     match std::fs::symlink_metadata(&expected_dir) {
@@ -701,7 +703,7 @@ pub(crate) fn resolve_asset_dir(
             "Asset directory escapes workspace asset directory".to_string(),
         ));
     }
-    let canon_dir = std::fs::canonicalize(&expected_dir)
+    let canon_dir = intent_core::canonicalize(&expected_dir)
         .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
     if canon_dir != expected_dir {
         return Err(Error::InvalidParams(

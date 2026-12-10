@@ -878,7 +878,7 @@ pub(crate) fn not_configured() -> Error {
         "not-configured",
         false,
         None,
-        "This E2B entry is not set up on this backend: add one with an E2B API key in Settings → Nodes.",
+        "This cloud machine entry is not set up on this backend: add one in Settings → Nodes.",
     )
 }
 

@@ -3435,6 +3435,13 @@ pub struct AgentManager {
     /// prompt). Consumed by [`AgentManager::build_turn_prompt`] so the block
     /// fires exactly once per fresh session and re-fires after a recreate.
     prepend_pending: Arc<Mutex<HashSet<AgentId>>>,
+    /// Formatted `# Workspace API Reference` section staged at spawn for a
+    /// pre-upgrade Antigravity session resumed via `session/load` whose
+    /// original `session/new` `systemPrompt.append` lacked it. Paired with
+    /// durable `metadata.antigravityWorkspaceApiRefPending` so retries and
+    /// restarts keep delivering it until the provider accepts a turn (or a
+    /// fresh `session/new` delivers the full prompt).
+    workspace_api_ref_catchup: Arc<Mutex<HashMap<AgentId, String>>>,
     /// Assistant agents whose current provider session already got the app
     /// guide's rules and section list; their later turns get a one-line
     /// pointer (intent-hq/intent#10785). Cleared with a fresh session or a
@@ -3992,6 +3999,7 @@ impl AgentManager {
             remote_machine_sign_in: Arc::new(Mutex::new(HashMap::new())),
             setup_failure_notified: Arc::new(Mutex::new(HashSet::new())),
             prepend_pending: Arc::new(Mutex::new(HashSet::new())),
+            workspace_api_ref_catchup: Arc::new(Mutex::new(HashMap::new())),
             guide_index_sent: Arc::new(Mutex::new(HashSet::new())),
             stale_cancels: Arc::new(Mutex::new(HashMap::new())),
             interrupt_ids: Arc::new(Mutex::new(HashMap::new())),
@@ -4767,6 +4775,62 @@ impl AgentManager {
             // its "Workspace API Reference" pointer dangling (ws.help() as
             // the only fallback).
             let workspace_api_docs = server.workspace_api_prompt_reference();
+            // Antigravity retains `systemPrompt.append` from its original
+            // `session/new` across `session/load`. A pre-upgrade session whose
+            // stored prompt predates `truncates_tool_descriptions: true` lacks
+            // `# Workspace API Reference`, while the bridge now serves the
+            // compact description pointing at it. Arm a one-time `<system>`
+            // catch-up before re-assembly overwrites `session.system_prompt`.
+            if opts.provider.id == intent_providers::antigravity::PROVIDER_ID {
+                if let Some(docs) = workspace_api_docs
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                {
+                    let already_pending = session
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| {
+                            m.get(intent_store::ANTIGRAVITY_WORKSPACE_API_REF_PENDING_METADATA_KEY)
+                        })
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                    let missing_reference = session.acp_session_id.is_some()
+                        && session.system_prompt.as_deref().is_none_or(|p| {
+                            !p.contains(intent_acp::WORKSPACE_API_SYSTEM_PROMPT_HEADING)
+                        });
+                    if already_pending || missing_reference {
+                        let section = crate::harness::resolve_entry(&session.harness_version)
+                            .context
+                            .workspace_api
+                            .prompt_section(docs);
+                        self.workspace_api_ref_catchup
+                            .lock()
+                            .unwrap()
+                            .insert(agent_id.clone(), section);
+                        if !already_pending {
+                            if let Err(e) = self
+                                .services
+                                .store
+                                .set_agent_session_metadata_key_json(
+                                    &workspace_id,
+                                    &agent_id,
+                                    intent_store::ANTIGRAVITY_WORKSPACE_API_REF_PENDING_METADATA_KEY,
+                                    "true",
+                                    &session.updated_at,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    agent = %agent_id,
+                                    error = %e,
+                                    "failed to mark antigravity workspace API reference catch-up pending"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             // Harness 3.10+ skips rule files the provider loads by itself,
             // which depends on the CLI this spawn will run.
             let rule_executor = if crate::harness::resolve_entry(&session.harness_version)
@@ -5836,6 +5900,7 @@ impl AgentManager {
             self.force_recreate.lock().unwrap().remove(agent_id);
             self.recreated.lock().unwrap().insert(agent_id.clone());
             self.arm_first_turn_prepend(agent_id, provider);
+            boxed_await(|| self.clear_antigravity_workspace_api_ref_pending(agent_id)).await;
             boxed_await(|| {
                 Self::maybe_bypass_permissions(
                     conn.as_ref(),
@@ -5916,6 +5981,7 @@ impl AgentManager {
         };
         self.force_recreate.lock().unwrap().remove(agent_id);
         self.arm_first_turn_prepend(agent_id, provider);
+        boxed_await(|| self.clear_antigravity_workspace_api_ref_pending(agent_id)).await;
         boxed_await(|| {
             Self::maybe_bypass_permissions(
                 conn.as_ref(),
@@ -6608,6 +6674,96 @@ impl AgentManager {
         }
     }
 
+    /// One-time `<system>` catch-up carrying `# Workspace API Reference` for a
+    /// pre-upgrade Antigravity session resumed via `session/load`. Kept armed
+    /// until [`Self::clear_antigravity_workspace_api_ref_pending`] runs after
+    /// the provider accepts the turn (or a fresh `session/new` runs).
+    async fn apply_antigravity_workspace_api_ref_catchup(
+        &self,
+        agent_id: &AgentId,
+    ) -> Option<String> {
+        let session = match self
+            .services
+            .store
+            .get_agent_session_without_messages(agent_id)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(agent = %agent_id, error = %e, "antigravity workspace API catch-up: session lookup failed");
+                return None;
+            }
+        };
+        let pending = session
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get(intent_store::ANTIGRAVITY_WORKSPACE_API_REF_PENDING_METADATA_KEY))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if !pending {
+            return None;
+        }
+        let section = self
+            .workspace_api_ref_catchup
+            .lock()
+            .unwrap()
+            .get(agent_id)
+            .cloned()
+            .or_else(|| {
+                session
+                    .system_prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
+            })?;
+        Some(crate::harness::latest().first_turn_prepend_block(&section))
+    }
+
+    /// Clear `antigravityWorkspaceApiRefPending` and its staged section after
+    /// the provider accepted the catch-up turn or opened a fresh `session/new`.
+    async fn clear_antigravity_workspace_api_ref_pending(&self, agent_id: &AgentId) {
+        self.workspace_api_ref_catchup
+            .lock()
+            .unwrap()
+            .remove(agent_id);
+        let Ok(session) = self
+            .services
+            .store
+            .get_agent_session_without_messages(agent_id)
+            .await
+        else {
+            return;
+        };
+        let pending = session
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get(intent_store::ANTIGRAVITY_WORKSPACE_API_REF_PENDING_METADATA_KEY))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if !pending {
+            return;
+        }
+        if let Err(e) = self
+            .services
+            .store
+            .set_agent_session_metadata_key_json(
+                &session.workspace_id,
+                agent_id,
+                intent_store::ANTIGRAVITY_WORKSPACE_API_REF_PENDING_METADATA_KEY,
+                "false",
+                &session.updated_at,
+            )
+            .await
+        {
+            tracing::warn!(
+                agent = %agent_id,
+                error = %e,
+                "antigravity workspace API catch-up: could not clear the pending flag"
+            );
+        }
+    }
+
     /// The fire-once hidden lineage note (§5.1 "Workspace lineage") for the
     /// agent's first turn: the workspace's parent, which never changes, so
     /// the agent can choose to look it up. Children change over the
@@ -7042,7 +7198,13 @@ impl AgentManager {
         // (and the system prompt the resumed session never received).
         let prepend = match self.apply_import_handoff(agent_id, prepend.clone()).await {
             Some(handoff) => Some(handoff),
-            None => prepend,
+            None => match prepend {
+                Some(p) => Some(p),
+                None => {
+                    self.apply_antigravity_workspace_api_ref_catchup(agent_id)
+                        .await
+                }
+            },
         };
         let prompt_text =
             crate::harness::latest().compose_turn_prompt(&crate::harness::TurnEnvelopeParams {
@@ -7846,6 +8008,10 @@ impl AgentManager {
         self.recreated.lock().unwrap().remove(agent_id);
         self.active_delivery_groups.lock().unwrap().remove(agent_id);
         self.prepend_pending.lock().unwrap().remove(agent_id);
+        self.workspace_api_ref_catchup
+            .lock()
+            .unwrap()
+            .remove(agent_id);
         self.guide_index_sent.lock().unwrap().remove(agent_id);
         // A spawn attempt cancelled by this teardown never reaches the
         // spawn-failure publisher that would consume its provider record.
@@ -10095,7 +10261,7 @@ impl AgentManager {
             }
             return Ok(result);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if options.reject_on_shutdown {
             if let Some(park) = &self.services.interrupted_resume_park {
                 park.pause().await;
@@ -10534,6 +10700,12 @@ impl AgentManager {
             return;
         };
         if self.is_busy(&agent_id) {
+            return;
+        }
+        // Keep queued follow-up work parked while a remote node-restart
+        // interruption is waiting for its continuation prompt (and tail recap)
+        // to be admitted.
+        if self.services.is_node_restart_drain_parked(&agent_id) {
             return;
         }
         // Only claim the in-flight slot when at least one ready-to-send (not
@@ -11103,7 +11275,11 @@ impl AgentManager {
         // Skip the transcript append for a terminal-failure requeue whose
         // user row already reached the transcript (STAB-112) — the entry id
         // already names that row.
-        if !entry.persisted {
+        if entry.persisted {
+            self.services
+                .publish_queue_processing(&agent_id, &workspace_id, std::slice::from_ref(&entry))
+                .await;
+        } else {
             #[cfg(test)]
             self.turn_schedule
                 .reach(turn_schedule::TurnStep::UserPersist)
@@ -11146,6 +11322,11 @@ impl AgentManager {
                     return Err(append_err);
                 }
             };
+            // Only a successful append starts processing; emit before `agent:message`
+            // so subscribers observe processing ahead of the persisted user row.
+            self.services
+                .publish_queue_processing(&agent_id, &workspace_id, std::slice::from_ref(&entry))
+                .await;
             // Emit `agent:message` (role=user) with the persisted row id,
             // mirroring the `send_message` direct-send branch (§5.5).
             self.services
@@ -11175,11 +11356,6 @@ impl AgentManager {
                     .await;
             }
         }
-        // Only a successful append (or an already-persisted retry) starts
-        // processing. Lost claims and failed writes restore without this event.
-        self.services
-            .publish_queue_processing(&agent_id, &workspace_id, std::slice::from_ref(&entry))
-            .await;
         drop(draining);
         self.services
             .publish_queue_updated_after_drain_persist(&agent_id, &workspace_id)
@@ -17342,6 +17518,8 @@ async fn run_message_worker(
                 // A compaction turn settles its notice and falls through to
                 // the end-of-turn drain, which delivers its `thenMessage`
                 // (intent-hq/intent#10787): no completion, retry or requeue.
+                let compaction_node_restart = options.compaction.is_some()
+                    && matches!(&turn_result, Err(e) if node_restart_interrupt_error(e));
                 let turn_result = if options.compaction.take().is_some() {
                     boxed_await(|| {
                         compaction::finish_compaction_turn(&mgr, &agent_id, &turn_result)
@@ -17354,12 +17532,26 @@ async fn run_message_worker(
                 } else {
                     Some(turn_result)
                 };
+                if compaction_node_restart && mgr.services.is_node_restart_drain_parked(&agent_id) {
+                    mgr.clear_worker(&agent_id);
+                    boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
+                    if !mgr.services.is_node_restart_drain_parked(&agent_id) {
+                        boxed_await(|| {
+                            mgr.clone()
+                                .try_drain_queue(agent_id.clone(), workspace_id.clone())
+                        })
+                        .await;
+                    }
+                    return;
+                }
                 match turn_result {
                     None => {}
                     Some(Ok(stop_reason)) => {
                         // The provider accepted the prompt: an imported
                         // session's one-time handoff block was delivered.
                         boxed_await(|| mgr.clear_import_handoff(&agent_id)).await;
+                        boxed_await(|| mgr.clear_antigravity_workspace_api_ref_pending(&agent_id))
+                            .await;
                         mgr.clear_discussion_turn(&agent_id, &options);
                         boxed_await(|| {
                             mgr.services.settle_discussion_options(
@@ -17817,6 +18009,38 @@ async fn run_message_worker(
                             .await;
                             mgr.release_in_flight_slot(&agent_id, admission);
                             break 'outer;
+                        } else if node_restart_interrupt_error(&e) {
+                            // Remote node shutdown/restart: `run_prompt_turn`
+                            // already enrolled the turn as interrupted and
+                            // emitted the interrupted `agent:stream:end`.
+                            // Suppress terminal failure and silent redrive,
+                            // drop the dead runtime handle, and leave queued
+                            // messages parked while the `node_restart` row is
+                            // still pending so we never drain them into the
+                            // down node (or ahead of the reconnect resume).
+                            tracing::info!(
+                                agent = %agent_id,
+                                error = %e,
+                                "turn interrupted by node shutdown — enrolled for reconnect resume, suppressing terminal failure"
+                            );
+                            boxed_await(|| mgr.kill_child_only(&agent_id)).await;
+                            if mgr.services.is_node_restart_drain_parked(&agent_id) {
+                                mgr.clear_worker(&agent_id);
+                                boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
+                                // Close the continuation-admission window: if
+                                // reconnect resume admitted the continuation
+                                // and cleared the park between the check above
+                                // and `end_turn`, kick the queue now so nothing
+                                // is stranded.
+                                if !mgr.services.is_node_restart_drain_parked(&agent_id) {
+                                    boxed_await(|| {
+                                        mgr.clone()
+                                            .try_drain_queue(agent_id.clone(), workspace_id.clone())
+                                    })
+                                    .await;
+                                }
+                                return;
+                            }
                         } else if suspend_interrupt_error(&e) {
                             // Sleep-induced interruption (Task C):
                             // `run_prompt_turn` already enrolled the turn as
@@ -21030,6 +21254,16 @@ fn suspend_interrupt_error(err: &Error) -> bool {
     )
 }
 
+/// Whether a `run_turn` error carries the node-shutdown interrupt marker from
+/// `run_prompt_turn` ([`crate::agent_session::PROMPT_NODE_RESTART_INTERRUPT_PREFIX`]).
+fn node_restart_interrupt_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Internal(msg)
+            if msg.starts_with(crate::agent_session::PROMPT_NODE_RESTART_INTERRUPT_PREFIX)
+    )
+}
+
 /// Whether a `run_turn` error is the `session/prompt` idle timeout
 /// (`AcpError::PromptIdleTimeout`: the whole idle window passed with no
 /// `session/update` traffic). The structured `AcpError` is flattened to a
@@ -23867,12 +24101,13 @@ mod dead_child_respawn_tests {
     /// Path to the deterministic mock ACP agent fixture (the node E2E mock),
     /// reused here so the respawn fall-through spawns a real child.
     pub(super) fn mock_agent_script() -> String {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../intentd/tests/fixtures/mock-acp-agent.mjs")
-            .canonicalize()
-            .expect("mock-acp-agent.mjs fixture exists")
-            .to_string_lossy()
-            .into_owned()
+        intent_core::canonicalize(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../intentd/tests/fixtures/mock-acp-agent.mjs"),
+        )
+        .expect("mock-acp-agent.mjs fixture exists")
+        .to_string_lossy()
+        .into_owned()
     }
 
     /// Insert a fresh agent session on provider `mock` with a cached acp

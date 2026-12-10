@@ -209,6 +209,7 @@ impl Services {
                 &provider,
                 &intent_core::placement::AgentPlacement::default(),
                 false,
+                crate::agent_ops::RunnerAsk::default(),
                 |placement| {
                     let provider = provider.clone();
                     let model = model.clone();

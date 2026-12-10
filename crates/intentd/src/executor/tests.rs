@@ -429,6 +429,9 @@ impl Running {
                     let host = host.clone();
                     Arc::new(move || *host.lock().unwrap())
                 },
+                purge_idle_after_days: Arc::new(|| {
+                    Some(intent_core::settings_file::DEFAULT_REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS)
+                }),
                 active_credentials: {
                     let api = api.clone();
                     Arc::new(move || {
@@ -540,6 +543,7 @@ fn launch_of(id: &str, provider: &str) -> LinkFrame {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -918,6 +922,7 @@ async fn executor_shutdown_settles_launches_arriving_on_a_live_link() {
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
+            load_recorded_session: None,
             harness_version: None,
             session_meta: None,
             warm: None,
@@ -936,7 +941,10 @@ async fn executor_shutdown_settles_launches_arriving_on_a_live_link() {
         .unwrap();
     // Shut down while a0's burst is being journaled (after its Started).
     let mut first = next_record(&mut dialed).await;
-    if matches!(first.body, JournalBody::Started { .. }) {
+    while matches!(
+        first.body,
+        JournalBody::Started { .. } | JournalBody::Steering { .. }
+    ) {
         first = next_record(&mut dialed).await;
     }
     assert!(matches!(first.body, JournalBody::Notification { .. }));
@@ -3842,6 +3850,280 @@ async fn unreadable_recovery_file_blocks_open_allocation_and_defers_cleanup() {
         !legacy_home.exists() && !root.exists(),
         "once recovery file is readable, inactive-storage purge cleans both work_a home and root"
     );
+}
+
+/// Poll `future` once on the current task and assert it is pending, proving a
+/// follower has observed `in_flight` and registered on its `watch` channel
+/// before the leader is released or aborted.
+async fn assert_pending_once<F: std::future::Future + Unpin>(future: &mut F) {
+    let poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx))
+    })
+    .await;
+    assert!(
+        poll.is_pending(),
+        "follower must suspend on the in-flight refresh"
+    );
+}
+
+/// Concurrent refreshes share a single in-flight probe instead of running
+/// back-to-back, while sequential refreshes still run again.
+#[tokio::test]
+async fn refresh_coalescer_shares_an_in_flight_probe() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let coalescer = Arc::new(RefreshCoalescer::default());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let first = {
+        let coalescer = Arc::clone(&coalescer);
+        let runs = Arc::clone(&runs);
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        tokio::spawn(async move {
+            coalescer
+                .run(|| {
+                    let runs = Arc::clone(&runs);
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                })
+                .await;
+        })
+    };
+
+    entered.notified().await;
+
+    let mut second = std::pin::pin!(coalescer.run(|| {
+        let runs = Arc::clone(&runs);
+        async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    assert_pending_once(&mut second).await;
+    release.notify_one();
+
+    first.await.unwrap();
+    second.await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    // A later sequential call runs a fresh probe.
+    coalescer
+        .run(|| {
+            let runs = Arc::clone(&runs);
+            async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .await;
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
+/// An invalidation mid-flight (reconcile or auth failure) ensures a caller
+/// arriving after it runs a follow-up refresh rather than reusing the stale
+/// flight; and a cancelled leader hands off to a waiting caller cleanly.
+#[tokio::test]
+async fn refresh_coalescer_handles_invalidation_and_leader_cancellation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Invalidation mid-flight forces one follow-up refresh.
+    let coalescer = Arc::new(RefreshCoalescer::default());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let leader = {
+        let coalescer = Arc::clone(&coalescer);
+        let runs = Arc::clone(&runs);
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        tokio::spawn(async move {
+            coalescer
+                .run(|| {
+                    let runs = Arc::clone(&runs);
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                })
+                .await;
+        })
+    };
+    entered.notified().await;
+    coalescer.invalidate();
+
+    let mut after_invalidation = std::pin::pin!(coalescer.run(|| {
+        let runs = Arc::clone(&runs);
+        async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    assert_pending_once(&mut after_invalidation).await;
+    release.notify_one();
+
+    leader.await.unwrap();
+    after_invalidation.await;
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+    // 2. Leader cancellation wakes the waiter to run the refresh itself.
+    let coalescer = Arc::new(RefreshCoalescer::default());
+    let completed = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+
+    let cancelled = {
+        let coalescer = Arc::clone(&coalescer);
+        let entered = Arc::clone(&entered);
+        tokio::spawn(async move {
+            coalescer
+                .run(|| {
+                    let entered = Arc::clone(&entered);
+                    async move {
+                        entered.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                })
+                .await;
+        })
+    };
+    entered.notified().await;
+
+    let mut waiter = std::pin::pin!(coalescer.run(|| {
+        let completed = Arc::clone(&completed);
+        async move {
+            completed.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    assert_pending_once(&mut waiter).await;
+    cancelled.abort();
+    let _ = cancelled.await;
+    waiter.await;
+    assert_eq!(completed.load(Ordering::SeqCst), 1);
+}
+
+/// `ExecutorService::sweep_idle_workspaces` cleans up idle agent checkouts and
+/// workspace homes for unopened (offline) active credentials on disk, skips
+/// fresh ones, forgets hidden home records, and is a no-op when
+/// `remoteAgents.purgeIdleAfterDays` is off (`None` / `0`).
+#[tokio::test]
+async fn executor_idle_sweep_cleans_unopened_offline_credentials_and_respects_disable() {
+    let dir = tempfile::tempdir().unwrap();
+    let work_base = dir.path().join("runner-work");
+    let cred_id = ExecutorCredentialId::from("cred-offline-idle");
+    let cred_root = dir.path().join(EXECUTOR_DIR).join(&cred_id.0);
+
+    // Seed an unopened credential with an old agent, a fresh agent, an old home,
+    // and a fresh home — then drop `Storage` so it behaves like an offline peer
+    // after a runner restart.
+    let old_agent = AgentId::from("agent-old");
+    let fresh_agent = AgentId::from("agent-fresh");
+    let old_home = intent_core::HomeId::from("home-old");
+    let fresh_home = intent_core::HomeId::from("home-fresh");
+    let ws = intent_core::WorkspaceId::from("ws-offline");
+
+    let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_750_000_000);
+    let ten_days_ago = now - std::time::Duration::from_secs(10 * 86_400);
+    let one_day_ago = now - std::time::Duration::from_secs(86_400);
+
+    let (old_agent_wt, fresh_agent_wt, old_home_wt, fresh_home_wt) = {
+        let storage = Storage::open(&cred_root, None)
+            .unwrap()
+            .with_work_base(Some(&work_base));
+        let old_agent_wt = storage.agent_dir(&old_agent).unwrap();
+        let fresh_agent_wt = storage.agent_dir(&fresh_agent).unwrap();
+        storage.touch_agent(&old_agent, ten_days_ago).unwrap();
+        storage.touch_agent(&fresh_agent, one_day_ago).unwrap();
+
+        let old_home_dir = storage.home_dir(&ws, &old_home).unwrap();
+        let old_home_wt = old_home_dir.join("work");
+        std::fs::create_dir_all(&old_home_wt).unwrap();
+        storage.touch_home(&old_home, ten_days_ago).unwrap();
+
+        let fresh_home_dir = storage.home_dir(&ws, &fresh_home).unwrap();
+        let fresh_home_wt = fresh_home_dir.join("work");
+        std::fs::create_dir_all(&fresh_home_wt).unwrap();
+        storage.touch_home(&fresh_home, one_day_ago).unwrap();
+
+        (old_agent_wt, fresh_agent_wt, old_home_wt, fresh_home_wt)
+    };
+
+    let days_setting = Arc::new(Mutex::new(None::<u32>));
+    let active_cred = cred_id.clone();
+    let service = ExecutorService::start_with_checkouts(
+        ExecutorDeps {
+            data_dir: dir.path().to_path_buf(),
+            work_base: storage::static_work_base(Some(work_base.clone())),
+            node_id: NODE_ID.into(),
+            admission: CountAdmission::new(2),
+            launch: Arc::new(FixedLaunch(BTreeMap::new())),
+            one_shot: None,
+            node_invite: None,
+            home_records: None,
+            report: Arc::new(FixedReport {
+                refreshes: std::sync::atomic::AtomicUsize::new(0),
+                primes: std::sync::atomic::AtomicUsize::new(0),
+                auth_failures: Mutex::new(Vec::new()),
+                reconciles: std::sync::atomic::AtomicUsize::new(0),
+                mock_enabled: std::sync::atomic::AtomicBool::new(true),
+                primed: std::sync::atomic::AtomicBool::new(false),
+            }),
+            executable: std::env::current_exe().unwrap(),
+            link_traffic: None,
+            resources: Arc::new(|| None),
+            purge_idle_after_days: {
+                let days_setting = days_setting.clone();
+                Arc::new(move || *days_setting.lock().unwrap())
+            },
+            active_credentials: Arc::new(move || {
+                let mut set = HashSet::new();
+                set.insert(active_cred.clone());
+                Box::pin(async move { Ok(set) })
+            }),
+        },
+        None,
+        |storage, _| checkout::PlainCheckouts::new(storage),
+    )
+    .unwrap();
+
+    // 1. When disabled (`None` / `0`), nothing is touched.
+    let off = service.sweep_idle_workspaces(now).await;
+    assert_eq!(off, runner::IdlePurgeReport::default());
+    assert!(old_agent_wt.exists());
+    assert!(old_home_wt.exists());
+
+    // 2. Enable 7-day window -> purges old agent & old home, keeps fresh ones.
+    *days_setting.lock().unwrap() = Some(7);
+    let report = service.sweep_idle_workspaces(now).await;
+    assert_eq!(report.purged_agents, 1, "{report:?}");
+    assert_eq!(report.purged_homes, 1, "{report:?}");
+    assert_eq!(report.failed, 0, "{report:?}");
+    assert!(!old_agent_wt.exists(), "old offline agent checkout purged");
+    assert!(fresh_agent_wt.exists(), "fresh offline agent checkout kept");
+    assert!(!old_home_wt.exists(), "old offline home checkout purged");
+    assert!(fresh_home_wt.exists(), "fresh offline home checkout kept");
+
+    // 3. Markers written so resuming agents get notified; second sweep is a no-op.
+    let storage = Storage::open(&cred_root, None)
+        .unwrap()
+        .with_work_base(Some(&work_base));
+    assert!(storage.has_agent_idle_purge(&old_agent));
+    assert!(!storage.has_agent_idle_purge(&fresh_agent));
+    assert!(storage.read_home_idle_purge(&old_home).is_some());
+    assert!(storage.read_home_idle_purge(&fresh_home).is_none());
+    drop(storage);
+
+    let repeat = service.sweep_idle_workspaces(now).await;
+    assert_eq!(repeat, runner::IdlePurgeReport::default());
+
+    service.shutdown().await;
 }
 
 mod homes;

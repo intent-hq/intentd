@@ -121,6 +121,8 @@ async fn a_failed_poll_keeps_the_observation_for_the_next_tick() {
     assert_eq!(monitor_state(&svc, &monitor).await, PrMonitorState::Active);
 
     forge.edit_quiet(|s| s.fail_get_pr = false);
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
+    clock.advance(svc.pr_monitor_poll_interval()).await.unwrap();
     svc.poll_due_pr_monitors().await;
     assert_eq!(
         monitor_state(&svc, &monitor).await,

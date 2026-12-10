@@ -38,6 +38,7 @@ async fn automatic_commands_obey_all_tiers_and_keep_cached_linkage() {
     for (idle_secs, interval) in [(0, 60), (900, 120), (3600, 300), (21600, 600), (86400, 900)] {
         let forge = Arc::new(StubForge::default());
         let (_db, svc, ws) = setup(forge.clone(), idle_secs).await;
+        let clock = intent_store::JobTestClock::start(svc.store().clone());
         let first = intent_core::with_caller(
             owner_caller(&svc).await,
             svc.pr_refresh_automatic(ws.clone()),
@@ -57,7 +58,10 @@ async fn automatic_commands_obey_all_tiers_and_keep_cached_linkage() {
             assert_eq!(cached["pullRequests"], first["pullRequests"]);
             assert_eq!(cached["prNumber"], first["prNumber"]);
         }
-        svc.age_automatic_pr_refresh(&ws, interval - 1);
+        clock
+            .advance(std::time::Duration::from_secs(interval - 15))
+            .await
+            .unwrap();
         intent_core::with_caller(
             owner_caller(&svc).await,
             svc.pr_refresh_automatic(ws.clone()),
@@ -69,7 +73,10 @@ async fn automatic_commands_obey_all_tiers_and_keep_cached_linkage() {
             1,
             "before {interval}s"
         );
-        svc.age_automatic_pr_refresh(&ws, 1);
+        clock
+            .advance(std::time::Duration::from_secs(15))
+            .await
+            .unwrap();
         intent_core::with_caller(owner_caller(&svc).await, svc.pr_refresh_automatic(ws))
             .await
             .unwrap();
@@ -83,6 +90,7 @@ async fn automatic_failures_do_not_retry_early_but_manual_refresh_bypasses() {
         ScError::Api("unavailable".into())
     }));
     let (_db, svc, ws) = setup(forge.clone(), 86400).await;
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
     assert!(intent_core::with_caller(
         owner_caller(&svc).await,
         svc.pr_refresh_automatic(ws.clone())
@@ -97,7 +105,7 @@ async fn automatic_failures_do_not_retry_early_but_manual_refresh_bypasses() {
     .unwrap();
     assert_eq!(cached["outcome"], "skipped");
     assert_eq!(cached["prNumber"], 42);
-    svc.refresh_all_workspace_prs().await;
+    svc.run_due_pr_refresh_jobs().await;
     assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 1);
     assert!(
         intent_core::with_caller(owner_caller(&svc).await, svc.pr_refresh(ws.clone()))
@@ -105,7 +113,10 @@ async fn automatic_failures_do_not_retry_early_but_manual_refresh_bypasses() {
             .is_err()
     );
     assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 2);
-    svc.age_automatic_pr_refresh(&ws, 900);
+    clock
+        .advance(std::time::Duration::from_secs(900))
+        .await
+        .unwrap();
     assert!(
         intent_core::with_caller(owner_caller(&svc).await, svc.pr_refresh_automatic(ws))
             .await
@@ -115,19 +126,23 @@ async fn automatic_failures_do_not_retry_early_but_manual_refresh_bypasses() {
 }
 
 #[tokio::test]
-async fn automatic_sweep_and_commands_share_admission_in_both_directions() {
+async fn the_job_and_automatic_commands_share_the_cadence_in_both_directions() {
     let forge = Arc::new(StubForge::default());
     let (_db, svc, ws) = setup(forge.clone(), 86400).await;
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
     intent_core::with_caller(
         owner_caller(&svc).await,
         svc.pr_refresh_automatic(ws.clone()),
     )
     .await
     .unwrap();
-    svc.refresh_all_workspace_prs().await;
+    svc.run_due_pr_refresh_jobs().await;
     assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 1);
-    svc.age_automatic_pr_refresh(&ws, 900);
-    svc.refresh_all_workspace_prs().await;
+    clock
+        .advance(std::time::Duration::from_secs(900))
+        .await
+        .unwrap();
+    svc.run_due_pr_refresh_jobs().await;
     intent_core::with_caller(owner_caller(&svc).await, svc.pr_refresh_automatic(ws))
         .await
         .unwrap();
@@ -138,6 +153,7 @@ async fn automatic_sweep_and_commands_share_admission_in_both_directions() {
 async fn automatic_activity_resumes_and_idle_workspaces_do_not_slow_active_ones() {
     let forge = Arc::new(StubForge::default());
     let (_db, svc, ws) = setup(forge.clone(), 86400).await;
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
     intent_core::with_caller(
         owner_caller(&svc).await,
         svc.pr_refresh_automatic(ws.clone()),
@@ -156,7 +172,10 @@ async fn automatic_activity_resumes_and_idle_workspaces_do_not_slow_active_ones(
     )
     .await
     .unwrap();
-    svc.age_automatic_pr_refresh(&id2, 60);
+    clock
+        .advance(std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
     intent_core::with_caller(owner_caller(&svc).await, svc.pr_refresh_automatic(id2))
         .await
         .unwrap();
@@ -167,7 +186,6 @@ async fn automatic_activity_resumes_and_idle_workspaces_do_not_slow_active_ones(
     .await
     .unwrap();
     assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 3);
-    svc.age_automatic_pr_refresh(&ws, 60);
     sqlx::query("UPDATE workspace SET last_content_activity = ? WHERE id = ?")
         .bind(now_iso())
         .bind(&ws.0)
@@ -196,8 +214,12 @@ async fn automatic_concurrent_windows_and_reconnect_share_running_attempt() {
         })
     };
     park.pause.wait_reached().await;
-    // Even after the interval passes, a slow running attempt owns admission.
-    svc.age_automatic_pr_refresh(&ws, 900);
+    // Even after the interval passes, a run in flight owns the job (only age
+    // the job rows, keeping the parked run's lease live).
+    svc.store()
+        .age_all_jobs(std::time::Duration::from_secs(900))
+        .await
+        .unwrap();
     assert_eq!(
         intent_core::with_caller(
             owner_caller(&svc).await,
@@ -219,8 +241,12 @@ async fn automatic_concurrent_windows_and_reconnect_share_running_attempt() {
     svc.shutdown_store_writers().await;
 }
 
+/// The pause defers an automatic call without a forge call or a change to
+/// the row's cadence, and the cadence is the store's: a restarted process
+/// (fresh in-memory state) does not refresh a workspace checked within its
+/// interval.
 #[tokio::test]
-async fn automatic_calls_honor_global_pause_and_restart_has_no_old_reservations() {
+async fn automatic_calls_honor_global_pause_and_the_cadence_survives_a_restart() {
     let forge = Arc::new(StubForge::default());
     let (_db, svc, ws) = setup(forge.clone(), 86400).await;
     svc.pause_forge_budget_for(std::time::Duration::from_secs(3600), false)
@@ -242,25 +268,55 @@ async fn automatic_calls_honor_global_pause_and_restart_has_no_old_reservations(
     )
     .await
     .unwrap();
+    assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 1);
     let restarted = Services::new_isolated(svc.store().clone()).with_source_control(forge.clone());
+    let clock = intent_store::JobTestClock::start(restarted.store().clone());
+    assert_eq!(
+        intent_core::with_caller(
+            owner_caller(&svc).await,
+            restarted.pr_refresh_automatic(ws.clone())
+        )
+        .await
+        .unwrap()["outcome"],
+        "skipped"
+    );
+    assert_eq!(restarted.run_due_pr_refresh_jobs().await, 0);
+    assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 1);
+    clock
+        .advance(std::time::Duration::from_secs(900))
+        .await
+        .unwrap();
     intent_core::with_caller(owner_caller(&svc).await, restarted.pr_refresh_automatic(ws))
         .await
         .unwrap();
     assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 2);
 }
 
+/// A workspace's roots refresh in its `pr.refresh` run, on the workspace's
+/// cadence: a run that is not due fetches no root, a root registered
+/// meanwhile is refreshed by the next due run, and the local root upkeep
+/// (the `git.root-maintenance` job) is independent of the forge cadence.
 #[tokio::test]
-async fn automatic_root_backoff_keeps_local_maintenance_and_new_roots_available() {
+async fn roots_refresh_on_the_workspace_cadence_and_local_maintenance_stays_independent() {
     let primary = SweepRepo::init("main", None);
     let first = SweepRepo::init("feature", Some("https://github.com/o/r.git"));
     let second = SweepRepo::init("feature", Some("https://github.com/o/r.git"));
     sweep_commit(&first.dir);
-    let (_db, svc, mut ws) = sweep_setup(&primary.dir).await;
-    let now = time::OffsetDateTime::now_utc();
-    ws.updated_at = (now - time::Duration::hours(1))
+    let (_db, svc, ws) = sweep_setup(&primary.dir).await;
+    let idle = (time::OffsetDateTime::now_utc() - time::Duration::days(2))
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
-    ws.last_activity = None;
+    sqlx::query(
+        "UPDATE workspace SET created_at = ?, last_content_activity = ?, updated_at = ?, \
+         last_activity = NULL WHERE id = ?",
+    )
+    .bind(&idle)
+    .bind(&idle)
+    .bind(&idle)
+    .bind(&ws.id.0)
+    .execute(svc.store().write_pool())
+    .await
+    .unwrap();
     let mut root = sweep_root(&ws.id, &first.dir, Some(("o", "r")));
     root.pr_number = Some(42);
     svc.store().upsert_workspace_git_root(&root).await.unwrap();
@@ -268,38 +324,28 @@ async fn automatic_root_backoff_keeps_local_maintenance_and_new_roots_available(
         discover: true,
         ..Default::default()
     });
-    let sc: Arc<dyn SourceControl> = forge.clone();
-    svc.sweep_workspace_git_roots(&ws, Some(&sc), 900, true)
-        .await;
-    assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 1);
-    // Local root bookkeeping remains available while its forge read is idle.
+    let svc = svc.with_source_control(forge.clone());
+    // The workspace has no repository, so every PR read is a root's.
+    let root_reads = || forge.seen_get_pr.lock().unwrap().len();
+    assert_eq!(svc.run_due_pr_refresh_jobs().await, 1);
+    assert_eq!(root_reads(), 1);
     sqlx::query("UPDATE workspace_git_root SET registered_commit_sha = NULL WHERE id = ?")
         .bind(&root.id.0)
         .execute(svc.store().write_pool())
         .await
         .unwrap();
-    // The stored workspace is idle too, so plain maintenance runs skip it.
-    sqlx::query("UPDATE workspace SET updated_at = ?, last_activity = NULL WHERE id = ?")
-        .bind(&ws.updated_at)
-        .bind(&ws.id.0)
-        .execute(svc.store().write_pool())
-        .await
-        .unwrap();
-    for _ in 1..15 {
-        svc.age_automatic_pr_refresh(&ws.id, 60);
-        assert_eq!(svc.maintain_git_roots(false, now, None).await.workspaces, 0);
-        svc.sweep_workspace_git_roots(&ws, Some(&sc), 900, false)
-            .await;
-        assert!(svc
-            .store()
-            .get_workspace_git_root(&root.id)
-            .await
-            .unwrap()
-            .registered_commit_sha
-            .is_none());
-        assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 1);
+    for _ in 0..3 {
+        assert_eq!(svc.run_due_pr_refresh_jobs().await, 0, "not due");
+        assert_eq!(
+            svc.maintain_git_roots(false, time::OffsetDateTime::now_utc(), None)
+                .await
+                .workspaces,
+            0,
+            "an idle workspace is left to the full maintenance run"
+        );
     }
-    svc.sweep_workspace_git_roots(&ws, Some(&sc), 900, true)
+    assert_eq!(root_reads(), 1);
+    svc.maintain_git_roots(true, time::OffsetDateTime::now_utc(), None)
         .await;
     assert!(svc
         .store()
@@ -308,24 +354,22 @@ async fn automatic_root_backoff_keeps_local_maintenance_and_new_roots_available(
         .unwrap()
         .registered_commit_sha
         .is_some());
-    assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 1);
+    assert_eq!(root_reads(), 1, "maintenance makes no forge call");
     let mut new_root = sweep_root(&ws.id, &second.dir, Some(("o", "r")));
     new_root.pr_number = Some(43);
     svc.store()
         .upsert_workspace_git_root(&new_root)
         .await
         .unwrap();
-    svc.sweep_workspace_git_roots(&ws, Some(&sc), 900, false)
-        .await;
-    assert_eq!(
-        forge.seen_get_pr.lock().unwrap().len(),
-        2,
-        "new root has independent admission"
-    );
-    svc.age_automatic_pr_refresh(&ws.id, 900);
-    svc.sweep_workspace_git_roots(&ws, Some(&sc), 900, true)
-        .await;
-    assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 4);
+    assert_eq!(svc.run_due_pr_refresh_jobs().await, 0);
+    assert_eq!(root_reads(), 1);
+    let clock = intent_store::JobTestClock::start(svc.store().clone());
+    clock
+        .advance(std::time::Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert_eq!(svc.run_due_pr_refresh_jobs().await, 1);
+    assert_eq!(root_reads(), 3, "both roots in the next due run");
 }
 
 /// A plain `git.root-maintenance` run maintains a workspace active in the
@@ -350,20 +394,21 @@ async fn automatic_local_maintenance_preserves_scan_cadence_independently_of_for
 }
 
 /// Across processes an automatic refresh is single-flight: while another
-/// process holds the workspace's refresh lease, this one skips without a
-/// forge call (keeping its own interval reservation); once the lease is free
-/// and the interval passed, it refreshes and releases the lease again.
+/// process holds the workspace's `pr.refresh` job lease, this one skips
+/// without a forge call; once the lease is free it refreshes under the job
+/// lease, records the run, and releases the lease again.
 #[tokio::test]
 async fn a_refresh_another_process_holds_is_skipped_without_a_forge_call() {
     let forge = Arc::new(StubForge::default());
     let (_db, svc, ws) = setup(forge.clone(), 0).await;
     let ttl = std::time::Duration::from_secs(600);
+    let job = crate::pr_refresh_job::PR_REFRESH_JOB;
     let held = svc
         .store()
-        .acquire_lease("pr-refresh", ws.as_str(), ttl)
+        .acquire_job_lease(job, ws.as_str(), ttl, 8)
         .await
         .unwrap()
-        .expect("the other process takes the refresh lease");
+        .expect("the other process takes the job lease");
     let skipped = intent_core::with_caller(
         owner_caller(&svc).await,
         svc.pr_refresh_automatic(ws.clone()),
@@ -374,7 +419,6 @@ async fn a_refresh_another_process_holds_is_skipped_without_a_forge_call() {
     assert!(forge.seen_get_pr.lock().unwrap().is_empty());
 
     svc.store().release_lease(held).await.unwrap();
-    svc.age_automatic_pr_refresh(&ws, 60);
     let refreshed = intent_core::with_caller(
         owner_caller(&svc).await,
         svc.pr_refresh_automatic(ws.clone()),
@@ -383,9 +427,21 @@ async fn a_refresh_another_process_holds_is_skipped_without_a_forge_call() {
     .unwrap();
     assert_eq!(refreshed["prNumber"], 42);
     assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 1);
+    let status = svc
+        .store()
+        .job_status(job, ws.as_str())
+        .await
+        .unwrap()
+        .expect("the row");
+    assert!(status.finished, "the run was recorded");
+    assert!(
+        status.due_in > std::time::Duration::from_secs(30),
+        "due again after the active interval: {:?}",
+        status.due_in
+    );
     assert!(
         svc.store()
-            .acquire_lease("pr-refresh", ws.as_str(), ttl)
+            .acquire_job_lease(job, ws.as_str(), ttl, 8)
             .await
             .unwrap()
             .is_some(),

@@ -493,9 +493,7 @@ impl Services {
             ))
         };
         let wanted = std::path::Path::new(repo_path);
-        let wanted = wanted
-            .canonicalize()
-            .unwrap_or_else(|_| wanted.to_path_buf());
+        let wanted = intent_core::canonicalize(wanted).unwrap_or_else(|_| wanted.to_path_buf());
         for workspace_id in &visible {
             let Ok(ws) = self.store.get_workspace(workspace_id).await else {
                 continue;
@@ -516,8 +514,7 @@ impl Services {
             );
             for candidate in candidates {
                 let candidate = std::path::Path::new(&candidate);
-                let candidate = candidate
-                    .canonicalize()
+                let candidate = intent_core::canonicalize(candidate)
                     .unwrap_or_else(|_| candidate.to_path_buf());
                 if candidate == wanted {
                     return Ok(());

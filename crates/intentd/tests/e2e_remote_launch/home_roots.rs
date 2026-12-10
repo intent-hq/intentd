@@ -147,7 +147,8 @@ async fn a_submodule_root_of_a_workspace_with_a_home_runs_on_the_home() {
     let store = intent_store::Store::open(&head_dir.join("intentd.db"))
         .await
         .unwrap();
-    let lib_path = std::fs::canonicalize(mirror.join("lib")).unwrap_or_else(|_| mirror.join("lib"));
+    let lib_path =
+        intent_core::canonicalize(mirror.join("lib")).unwrap_or_else(|_| mirror.join("lib"));
     let lib_root = store
         .upsert_workspace_git_root(&seeded_root(&ws_id, &lib_path))
         .await

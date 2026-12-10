@@ -69,7 +69,7 @@ jobs:
   release-plz-release:
     name: Release-plz release
     needs: [runner-route]
-    runs-on: ${{ fromJSON(needs.runner-route.outputs.runners || '{}')['gh-linux-16x'] || fromJSON('["warp-ubuntu-2404-x64-16x"]') }}
+    runs-on: ${{ fromJSON(needs.runner-route.outputs.runners || '{}')['ubuntu-24.04'] || fromJSON('["ubuntu-24.04"]') }}
     if: ${{ github.repository_owner == 'intent-hq' }}
     steps:
       - uses: actions/setup-python@v6
@@ -120,12 +120,15 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
 
-  # This job runs `cargo package --workspace`, which compiles the whole
-  # workspace — closer to ci.yml's coverage jobs (which burst to the same
-  # 16-core runner) than to check's fmt+clippy.
+  # release-plz 0.3.162 runs `cargo package --allow-dirty --workspace` on the
+  # latest tag's temp worktree solely to diff packaged source files. The cargo
+  # shim below adds `--no-verify` and extracts the `.crate` archives (ci.yml's
+  # `check-lint` already verifies workspace packaging on every PR and queue
+  # entry), so nothing is compiled here and the free ubuntu-24.04 runner
+  # finishes in under a minute.
   release-plz-pr:
     name: Release-plz PR
-    runs-on: ${{ fromJSON(needs.runner-route.outputs.runners || '{}')['gh-linux-16x'] || fromJSON('["warp-ubuntu-2404-x64-16x"]') }}
+    runs-on: ${{ fromJSON(needs.runner-route.outputs.runners || '{}')['ubuntu-24.04'] || fromJSON('["ubuntu-24.04"]') }}
     outputs:
       no_release_needed: ${{ steps.no_release.outputs.no_release_needed }}
       baseline_tag: ${{ steps.no_release.outputs.baseline_tag }}
@@ -179,23 +182,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16 (PR 187 env-passed inputs, PR 186 install retry)
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
-      # Cache Cargo downloads; compiled objects live in the self-hosted sccache.
-      - name: Set shared cargo target dir
-        shell: bash
-        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
-      - name: Configure the self-hosted compiler cache
-        shell: bash
-        env:
-          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
-          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
-          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
-        run: python3 scripts/setup-sccache.py
-      - name: Ensure CMake (whisper.cpp build)
-        run: python3 scripts/ensure-cmake.py
-      # Applies to each release-plz package verification build.
-      - name: Drop debug info from verify builds
-        shell: bash
-        run: echo "CARGO_PROFILE_DEV_DEBUG=false" >> "$GITHUB_ENV"
       # #6163/#7760: only libraries confirmed missing from the shared baseline,
       # with the exact shared library policy, get initial-release semantics. The
       # external config retires itself once the shared tag contains them, and is
@@ -214,6 +200,23 @@ jobs:
       # failing still fails the job; release-plz-rerun.yml then re-runs it.
       - name: Fetch locked crates (retrying)
         run: python3 -I -B scripts/fetch-locked-crates.py
+      # release-plz 0.3.162 calls `cargo package --allow-dirty --workspace` on
+      # a random temp worktree solely to unpack source files for diffing, which
+      # otherwise compiles 23 crates from scratch with 0% Rust sccache hits.
+      - name: Install cargo --no-verify shim for release-plz baseline packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          real_cargo=$(command -v cargo)
+          shim_dir="$RUNNER_TEMP/release-plz-cargo-shim"
+          mkdir -p "$shim_dir"
+          cat > "$shim_dir/cargo" <<EOF
+          #!/usr/bin/env bash
+          exec python3 -I -B "$GITHUB_WORKSPACE/scripts/release-plz-cargo-shim.py" "\$@"
+          EOF
+          chmod +x "$shim_dir/cargo"
+          echo "RELEASE_PLZ_REAL_CARGO=$real_cargo" >> "$GITHUB_ENV"
+          echo "$shim_dir" >> "$GITHUB_PATH"
       - name: Run release-plz release-pr
         id: release_pr
         # The only continue-on-error in this workflow: the retry below owns
@@ -255,20 +258,6 @@ jobs:
           RELEASE_PLZ_OUTCOME: ${{ steps.release_pr.outcome == 'success' && 'success' || steps.release_pr_retry.outcome }}
           RELEASE_PLZ_PRS: ${{ steps.release_pr.outcome == 'success' && steps.release_pr.outputs.prs || steps.release_pr_retry.outputs.prs }}
         run: python3 -S scripts/release-plz-noop.py >> "$GITHUB_OUTPUT"
-      # Surface cache hit rates in the log; `always()` keeps them visible
-      # when release-pr fails. Skips cleanly when sccache was never
-      # enabled, and never fails the job — this step is observability only
-      # (bash runs with -e, and --show-stats can itself error).
-      - name: Show sccache stats
-        if: ${{ always() }}
-        shell: bash
-        run: |
-          if [ -n "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null; then
-            sccache --show-stats || echo "::warning::sccache stats unavailable"
-            sccache --stop-server >/dev/null 2>&1 || true
-          else
-            echo "sccache not enabled; skipping stats"
-          fi
 
   # Machine-readable proof for the frontend's dependency guard. The run binds
   # it to the assessed main SHA; the name binds it to the released baseline.

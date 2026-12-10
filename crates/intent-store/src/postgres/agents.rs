@@ -4023,6 +4023,22 @@ impl PgStore {
         Ok(sync)
     }
 
+    pub async fn is_agent_queue_entry_done(&self, message_id: &str) -> Result<bool> {
+        let mut tx = self.begin().await?;
+        let done: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM agent_queue_done WHERE tenant_id = $1 AND id = $2) \
+             OR EXISTS(SELECT 1 FROM agent_queue_admission \
+                       WHERE tenant_id = $1 AND id = $2 AND phase = 'completed')",
+        )
+        .bind(self.tenant())
+        .bind(message_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(done)
+    }
+
     pub async fn load_all_agent_queues(&self) -> Result<Vec<AgentQueueRow>> {
         // Wait for this process's queue writes still committing on their own
         // task (each holds the queue write lock until its commit and recovery

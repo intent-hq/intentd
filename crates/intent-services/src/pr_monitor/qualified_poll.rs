@@ -1,163 +1,11 @@
 //! Qualified polling keeps private binding evidence out of public snapshots.
 use super::qualified_cache::CacheError;
-use super::{polled_within, Arc, PrMonitorState, Services, SweepScope, Value};
+use super::{Arc, PrMonitorState, Services, Value};
 use crate::repository_admission::{AdmissionError, AdmissionResult};
 use crate::repository_read_source::MonitorAuthority;
-use intent_store::{MonitorTargetProvenance, PersistedMonitorTarget, QualifiedPrMonitor};
+use intent_store::{LeaseKeeper, QualifiedPrMonitor};
 
 impl Services {
-    #[cfg(test)]
-    pub(crate) async fn sweep_qualified_pr_monitors_at(
-        &self,
-        skip_fresh: bool,
-        now: time::OffsetDateTime,
-    ) {
-        let scope = if skip_fresh {
-            SweepScope::Due
-        } else {
-            SweepScope::All
-        };
-        self.sweep_qualified_pr_monitors_scoped(&scope, now).await;
-    }
-
-    pub(super) async fn sweep_qualified_pr_monitors_scoped(
-        &self,
-        scope: &SweepScope,
-        now: time::OffsetDateTime,
-    ) {
-        let Ok(_lane) = (*self.review_monitor_poll_lane).clone().try_lock_owned() else {
-            return;
-        };
-        self.review_monitor_deliveries
-            .lock()
-            .unwrap()
-            .retain(|_, record| !record.acknowledged());
-        let Ok(rows) = self.store.load_active_qualified_pr_monitors().await else {
-            return;
-        };
-        let workspace_ids = rows
-            .iter()
-            .map(|row| row.monitor().workspace_id.clone())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let intervals = if matches!(scope, SweepScope::Due) {
-            match self
-                .workspace_automatic_check_intervals(&workspace_ids, now)
-                .await
-            {
-                Ok(intervals) => intervals,
-                Err(_) => return,
-            }
-        } else {
-            std::collections::HashMap::default()
-        };
-        for row in rows {
-            if let SweepScope::Nudge { workspace_id, .. } = scope {
-                if &row.monitor().workspace_id != workspace_id {
-                    continue;
-                }
-            }
-            if !matches!(
-                row.target(),
-                PersistedMonitorTarget::Resolved {
-                    provenance: MonitorTargetProvenance::CapturedRequest,
-                    ..
-                }
-            ) {
-                continue;
-            }
-            let monitor = row.monitor();
-            let authority = self
-                .review_monitor_authorities
-                .lock()
-                .unwrap()
-                .get(&monitor.monitor_id)
-                .cloned();
-            let Some(authority) = authority else { continue };
-            let Ok(original) = authority.original_services() else {
-                continue;
-            };
-            let delivery = self
-                .review_monitor_deliveries
-                .lock()
-                .unwrap()
-                .get(&monitor.monitor_id)
-                .cloned();
-            if let Some(delivery) = delivery {
-                if !delivery.active() && delivery.transferred() {
-                    // A transferred prompt is never resent because its SQL
-                    // acknowledgement failed. Retry only that original write.
-                    if let Ok(stamp) = now.format(&time::format_description::well_known::Rfc3339) {
-                        let _ = delivery.acknowledge(&stamp).await;
-                    }
-                }
-                if delivery.acknowledged() || (!delivery.active() && !delivery.transferred()) {
-                    let mut records = self.review_monitor_deliveries.lock().unwrap();
-                    if records
-                        .get(&monitor.monitor_id)
-                        .is_some_and(|r| Arc::ptr_eq(r, &delivery))
-                    {
-                        records.remove(&monitor.monitor_id);
-                    }
-                }
-                continue;
-            }
-            // Recovery never retries an uncertain obligation in the background.
-            // Only the original successful transfer acknowledgement releases it.
-            if authority.requires_explicit_recovery() {
-                continue;
-            }
-            let fresh_secs = match scope {
-                SweepScope::All => None,
-                SweepScope::Due => Some(
-                    self.pr_monitor_poll_interval()
-                        .as_secs()
-                        .max(intervals.get(&monitor.workspace_id).copied().unwrap_or(0)),
-                ),
-                SweepScope::Nudge { min_age_secs, .. } => Some(*min_age_secs),
-            };
-            if fresh_secs
-                .is_some_and(|secs| polled_within(monitor.last_polled_at.as_deref(), secs, now))
-            {
-                continue;
-            }
-            // Single-flight across processes; see `poll_lease`.
-            let Some(lease) = self.take_monitor_poll_lease(monitor).await else {
-                continue;
-            };
-            let polled = lease
-                .guard_writes(async {
-                    let polled = authority
-                        .run_poll(Box::pin(
-                            original.poll_qualified_monitor(&row, &authority, now, None),
-                        ))
-                        .await;
-                    // Prompt capture is a daemon-manager entry. Leave the original
-                    // polling caller scope before preparing a destination; the retained
-                    // authority and cache delivery still gate every resulting effect.
-                    match polled {
-                        Ok(Some((observed, delivery))) => original
-                            .queue_qualified_monitor_wake(
-                                &observed, &authority, delivery, now, false,
-                            )
-                            .await
-                            .map(|_| ()),
-                        Ok(None) => Ok(()),
-                        Err(error) => Err(error),
-                    }
-                })
-                .await;
-            lease.release(&self.store).await;
-            if let Err(error) = polled {
-                // An original authority failure cannot mutate its saved binding
-                // or substitute current-account permission. Later list/delivery
-                // admission withholds this row's private content.
-                tracing::debug!(monitor = %monitor.monitor_id.0, ?error, "qualified monitor poll withheld");
-            }
-        }
-    }
-
     pub(crate) async fn flush_qualified_pr_monitor(
         &self,
         expected: QualifiedPrMonitor,
@@ -166,107 +14,142 @@ impl Services {
         control: Arc<dyn intent_core::repository_request::RepositoryMonitorEventSource>,
         check: bool,
     ) -> AdmissionResult<bool> {
-        let _lane = (*self.review_monitor_poll_lane).clone().lock_owned().await;
         control
             .with_current(&mut || Ok(()))
             .map_err(|_| AdmissionError::Retired)?;
-        let current = self
-            .store
-            .get_qualified_pr_monitor(&expected.monitor().monitor_id)
-            .await
-            .map_err(|_| AdmissionError::Unavailable)?;
-        if current.monitor() != expected.monitor() || current.target() != expected.target() {
-            return Ok(false);
-        }
-        let current_authority = self
-            .review_monitor_authorities
-            .lock()
-            .unwrap()
-            .get(&expected.monitor().monitor_id)
-            .cloned();
-        match (&captured_authority, &current_authority) {
-            (Some(expected), Some(current)) if Arc::ptr_eq(expected, current) => {}
-            (None, None) => {}
-            _ => return Ok(false),
-        }
-        let previous = self
-            .review_monitor_deliveries
-            .lock()
-            .unwrap()
-            .get(&expected.monitor().monitor_id)
-            .cloned();
-        if let Some(previous) = previous {
-            if !previous.active() && previous.transferred() {
-                let _ = previous.acknowledge(&intent_core::now_iso()).await;
+        // Single-flight across processes under the PR key's `job.pr.monitor`
+        // lease: while another poll or flush holds this PR's lease, wait up to
+        // the flush lease timeout and then report "in progress".
+        let job_key = intent_store::qualified_pr_monitor_job_key(&expected)
+            .ok_or(AdmissionError::Unavailable)?;
+        let deadline = tokio::time::Instant::now() + self.pr_monitor_flush_lease_timeout();
+        let acquired = loop {
+            control
+                .with_current(&mut || Ok(()))
+                .map_err(|_| AdmissionError::Retired)?;
+            if let Some(lease) = self
+                .store
+                .acquire_job_lease(
+                    crate::pr_monitor_job::PR_MONITOR_JOB,
+                    &job_key,
+                    crate::work_leases::WORK_LEASE_TTL,
+                    u32::MAX,
+                )
+                .await
+                .map_err(|_| AdmissionError::Unavailable)?
+            {
+                break lease;
             }
-            if previous.acknowledged() || (!previous.active() && !previous.transferred()) {
-                let mut records = self.review_monitor_deliveries.lock().unwrap();
-                if records
-                    .get(&expected.monitor().monitor_id)
-                    .is_some_and(|r| Arc::ptr_eq(r, &previous))
-                {
-                    records.remove(&expected.monitor().monitor_id);
-                }
+            let now_instant = tokio::time::Instant::now();
+            if now_instant >= deadline {
+                return Err(AdmissionError::InProgress);
             }
-            return Ok(false);
-        }
-        if !check && expected.monitor().pending_changes.is_empty() {
-            return Ok(false);
-        }
-        let authority = match captured_authority.as_ref() {
-            Some(authority) if authority.binding.connection == admitted_connection => {
-                authority.clone()
-            }
-            _ => {
-                let manager = self.agent_manager().ok_or(AdmissionError::Unavailable)?;
-                let recovered = manager
-                    .recover_monitor_authority(&expected, &admitted_connection)
+            let remaining = deadline.saturating_duration_since(now_instant);
+            tokio::time::sleep(super::PR_MONITOR_FLUSH_LEASE_POLL.min(remaining)).await;
+        };
+        let lease = LeaseKeeper::keep(self.store.clone(), acquired);
+        let flushed = tokio::select! {
+            biased;
+            () = lease.fired() => Err(AdmissionError::Unavailable),
+            res = lease.guard_writes(async {
+                let current = self
+                    .store
+                    .get_qualified_pr_monitor(&expected.monitor().monitor_id)
                     .await
                     .map_err(|_| AdmissionError::Unavailable)?;
-                let original = recovered.original_services()?;
-                if !Arc::ptr_eq(
-                    &original.review_monitor_authorities,
-                    &self.review_monitor_authorities,
-                ) {
-                    return Err(AdmissionError::BindingChanged);
+                if current.target() != expected.target()
+                    || current.monitor().state != PrMonitorState::Active
+                    || current.monitor().agent_id != expected.monitor().agent_id
+                    || current.monitor().workspace_id != expected.monitor().workspace_id
+                {
+                    return Ok(false);
                 }
-                control
-                    .with_current(&mut || {
-                        let mut authorities = self.review_monitor_authorities.lock().unwrap();
-                        match (
-                            captured_authority.as_ref(),
-                            authorities.get(&expected.monitor().monitor_id),
-                        ) {
-                            (Some(expected), Some(current)) if Arc::ptr_eq(expected, current) => {}
-                            (None, None) => {}
-                            _ => return Err(crate::repository_read_source::refused()),
+                let current_authority = self
+                    .review_monitor_authorities
+                    .lock()
+                    .unwrap()
+                    .get(&expected.monitor().monitor_id)
+                    .cloned();
+                match (&captured_authority, &current_authority) {
+                    (Some(expected), Some(current)) if Arc::ptr_eq(expected, current) => {}
+                    (None, None) => {}
+                    _ => return Ok(false),
+                }
+                let previous = self
+                    .review_monitor_deliveries
+                    .lock()
+                    .unwrap()
+                    .get(&expected.monitor().monitor_id)
+                    .cloned();
+                if let Some(previous) = previous {
+                    if !previous.active() && previous.transferred() {
+                        let _ = previous.acknowledge(&intent_core::now_iso()).await;
+                    }
+                    if previous.acknowledged() || (!previous.active() && !previous.transferred()) {
+                        let mut records = self.review_monitor_deliveries.lock().unwrap();
+                        if records
+                            .get(&expected.monitor().monitor_id)
+                            .is_some_and(|r| Arc::ptr_eq(r, &previous))
+                        {
+                            records.remove(&expected.monitor().monitor_id);
                         }
-                        authorities
-                            .insert(expected.monitor().monitor_id.clone(), recovered.clone());
-                        Ok(())
-                    })
-                    .map_err(|_| AdmissionError::Retired)?;
-                recovered
-            }
-        };
-        let original = authority.original_services()?;
-        // Single-flight across processes (`poll_lease`): while another
-        // process polls this monitor the flush is unavailable; retry it.
-        let lease = self
-            .acquire_monitor_poll_lease(expected.monitor())
-            .await
-            .map_err(|_| AdmissionError::Unavailable)?
-            .ok_or(AdmissionError::Unavailable)?;
-        // The poll judges the stored retryAt against this time; take it from
-        // the clock the original's GitLab clients use.
-        let now = time::OffsetDateTime::from(original.repository_connection_directory().wall_now());
-        let flushed = lease
-            .guard_writes(async {
+                    }
+                    return Ok(false);
+                }
+                if !check && current.monitor().pending_changes.is_empty() {
+                    return Ok(false);
+                }
+                let authority = match captured_authority.as_ref() {
+                    Some(authority) if authority.binding.connection == admitted_connection => {
+                        authority.clone()
+                    }
+                    _ => {
+                        let manager = self.agent_manager().ok_or(AdmissionError::Unavailable)?;
+                        let recovered = manager
+                            .recover_monitor_authority(&current, &admitted_connection)
+                            .await
+                            .map_err(|_| AdmissionError::Unavailable)?;
+                        let original = recovered.original_services()?;
+                        if !Arc::ptr_eq(
+                            &original.review_monitor_authorities,
+                            &self.review_monitor_authorities,
+                        ) {
+                            return Err(AdmissionError::BindingChanged);
+                        }
+                        control
+                            .with_current(&mut || {
+                                let mut authorities =
+                                    self.review_monitor_authorities.lock().unwrap();
+                                match (
+                                    captured_authority.as_ref(),
+                                    authorities.get(&expected.monitor().monitor_id),
+                                ) {
+                                    (Some(expected), Some(current))
+                                        if Arc::ptr_eq(expected, current) => {}
+                                    (None, None) => {}
+                                    _ => return Err(crate::repository_read_source::refused()),
+                                }
+                                authorities.insert(
+                                    expected.monitor().monitor_id.clone(),
+                                    recovered.clone(),
+                                );
+                                Ok(())
+                            })
+                            .map_err(|_| AdmissionError::Retired)?;
+                        recovered
+                    }
+                };
+                let original = authority.original_services()?;
+                // The poll judges the stored retryAt against this time; take it from
+                // the clock the original's GitLab clients use.
+                let now = time::OffsetDateTime::from(
+                    original.repository_connection_directory().wall_now(),
+                );
                 // Even plain Flush derives sendable content from a freshly admitted read.
                 // Stored private text never becomes a replacement prompt.
                 let polled = authority
                     .run_poll(Box::pin(original.poll_qualified_monitor(
-                        &expected,
+                        &current,
                         &authority,
                         now,
                         Some(control),
@@ -278,13 +161,13 @@ impl Services {
                 original
                     .queue_qualified_monitor_wake(&observed, &authority, delivery, now, true)
                     .await
-            })
-            .await;
+            }) => res,
+        };
         lease.release(&self.store).await;
         flushed
     }
 
-    async fn poll_qualified_monitor(
+    pub(crate) async fn poll_qualified_monitor(
         &self,
         expected: &QualifiedPrMonitor,
         authority: &Arc<MonitorAuthority>,
@@ -451,7 +334,7 @@ impl Services {
         Ok(delivery.map(|delivery| (updated, delivery)))
     }
 
-    async fn queue_qualified_monitor_wake(
+    pub(crate) async fn queue_qualified_monitor_wake(
         &self,
         observed: &intent_core::PrMonitor,
         authority: &Arc<MonitorAuthority>,

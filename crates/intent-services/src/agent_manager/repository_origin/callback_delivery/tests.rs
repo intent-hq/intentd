@@ -253,7 +253,7 @@ fn callback_adapter_fixture() -> std::path::PathBuf {
         .unwrap_or_else(|| {
             panic!("INTENT_ACP_CALLBACK_ADAPTER_FIXTURE (the frozen da577fff adapter fixture) is unset: {HINT}")
         });
-    std::fs::canonicalize(&value).unwrap_or_else(|error| {
+    intent_core::canonicalize(&value).unwrap_or_else(|error| {
         panic!(
             "INTENT_ACP_CALLBACK_ADAPTER_FIXTURE={} is not a usable fixture ({error}): {HINT}",
             std::path::Path::new(&value).display()
@@ -276,7 +276,7 @@ impl NodePeer {
 
     fn with_original_repository(repository: Option<&std::path::Path>) -> Self {
         let adapter = callback_adapter_fixture();
-        let dependencies = std::fs::canonicalize(adapter.join("node_modules")).unwrap();
+        let dependencies = intent_core::canonicalize(adapter.join("node_modules")).unwrap();
         let scratch = crate::test_support::test_tempdir("manager-callback-node");
         let base =
             include_str!("../../../../../intent-acp/tests/fixtures/claude_callback_peer.mjs");
@@ -6158,7 +6158,6 @@ mod normal_launch {
             .unwrap()
             .pending_changes
             .is_empty());
-        let loop_task = h.original.spawn_pr_monitor_loop();
         let native = NativeRecipient::new(h.original.clone()).await;
         let result = native
             .flush(h.f.row.workspace_id.clone(), id.clone(), true)
@@ -6187,8 +6186,6 @@ mod normal_launch {
         assert_eq!(after.target(), before.target());
         assert_eq!(after.monitor().agent_id, before.monitor().agent_id);
         assert!(after.monitor().pending_changes.is_empty());
-        loop_task.abort();
-        let _ = loop_task.await;
         h.finish().await;
     }
 
@@ -6217,7 +6214,6 @@ mod normal_launch {
                 .pop()
                 .unwrap();
             let id = registered.monitor().monitor_id.clone();
-            let loop_task = h.original.spawn_pr_monitor_loop();
             let native = NativeRecipient::new(h.original.clone()).await;
             h.rpc("fixture/hold-prompt", json!({})).await;
             h.daemon({
@@ -6348,8 +6344,6 @@ mod normal_launch {
                     "{retire}"
                 );
             }
-            loop_task.abort();
-            let _ = loop_task.await;
             h.finish().await;
         }
     }
@@ -6372,7 +6366,6 @@ mod normal_launch {
             .unwrap();
         let id = row.monitor().monitor_id.clone();
         let native = NativeRecipient::new(h.original.clone()).await;
-        let loop_task = h.original.spawn_pr_monitor_loop();
         sqlx::query("CREATE TRIGGER reject_flush_ack BEFORE UPDATE ON pr_monitor WHEN NEW.pending_changes IS NULL BEGIN SELECT RAISE(ABORT, 'flush ack failure'); END")
             .execute(h.original.store.write_pool()).await.unwrap();
         h.http.set_monitor_review("head-b", "opened", 1);
@@ -6442,8 +6435,6 @@ mod normal_launch {
             "known original transfer retries only acknowledgement"
         );
         assert_eq!(h.prompts().await.len(), 1);
-        loop_task.abort();
-        let _ = loop_task.await;
         h.finish().await;
     }
 
@@ -6478,7 +6469,6 @@ mod normal_launch {
             })
             .await;
             let native = NativeRecipient::new(h.original.clone()).await;
-            let loop_task = h.original.spawn_pr_monitor_loop();
             match missing {
                 "runtime" => h.origin().retire(),
                 "recipient" => native.retire(),
@@ -6520,8 +6510,6 @@ mod normal_launch {
                 "no provider request without original admission: {missing}"
             );
             assert!(h.prompts().await.is_empty());
-            loop_task.abort();
-            let _ = loop_task.await;
             h.finish().await;
         }
     }
@@ -6595,7 +6583,6 @@ mod normal_launch {
                 .await
                 .unwrap();
             let native = NativeRecipient::new(h.original.clone()).await;
-            let loop_task = h.original.spawn_pr_monitor_loop();
             let calls = h.http.count();
             assert!(native
                 .flush(h.f.row.workspace_id.clone(), id.clone(), true)
@@ -6610,8 +6597,6 @@ mod normal_launch {
                 h.original.store.get_pr_monitor(&id).await.unwrap(),
                 *before.monitor()
             );
-            loop_task.abort();
-            let _ = loop_task.await;
             h.original
                 .gitlab_connect_pat(h.http.fixture.host.clone(), "stored-pat".into())
                 .await
@@ -6658,7 +6643,6 @@ mod normal_launch {
             *before.monitor()
         );
         let native = NativeRecipient::new(h.original.clone()).await;
-        let loop_task = h.original.spawn_pr_monitor_loop();
         let result = native
             .flush(h.f.row.workspace_id.clone(), id.clone(), true)
             .await;
@@ -6711,8 +6695,6 @@ mod normal_launch {
             assert_eq!(h.prompts().await.len(), 1);
             assert!(after.monitor().pending_changes.is_empty());
         }
-        loop_task.abort();
-        let _ = loop_task.await;
         h.finish().await;
     }
 
@@ -8356,7 +8338,7 @@ if(frame.method==='session/prompt' && promptErrors.length) {
             let scratch = crate::test_support::test_tempdir("normal-callback-launch");
             std::fs::write(scratch.path().join("controls.json"), options.to_string()).unwrap();
             let adapter = super::callback_adapter_fixture();
-            let node = std::fs::canonicalize(
+            let node = intent_core::canonicalize(
                 intent_providers::find_node().expect("installed Node fixture prerequisite"),
             )
             .unwrap();
@@ -9495,7 +9477,7 @@ mod genuine_native_startup {
                     fs::read_link(&path).unwrap().to_str().unwrap(),
                     entry["target"].as_str().unwrap()
                 );
-                assert!(path.canonicalize().unwrap().starts_with(root));
+                assert!(intent_core::canonicalize(&path).unwrap().starts_with(root));
             } else {
                 assert!(metadata.is_file());
                 assert_eq!(metadata.len(), entry["bytes"].as_u64().unwrap());

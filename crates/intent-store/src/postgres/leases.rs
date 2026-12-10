@@ -78,6 +78,12 @@ const RELEASE_SQL: &str = "UPDATE lease \
      WHERE tenant_id = $1 AND scope = $2 AND lease_key = $3 \
      AND lease_id = $4 AND token = $5";
 
+/// [`RELEASE_SQL`] by lease id alone: the id is unique per acquire, so it
+/// names one holder's acquire whatever token that acquire got.
+const RELEASE_BY_ID_SQL: &str = "UPDATE lease \
+     SET holder = NULL, lease_id = NULL, expires_at = clock_timestamp() \
+     WHERE tenant_id = $1 AND scope = $2 AND lease_key = $3 AND lease_id = $4";
+
 /// Whether ($1 tenant, $2 scope, $3 key) names lease $4 with token $5 and
 /// has not expired by the database clock.
 const HELD_SQL: &str = "SELECT EXISTS (SELECT 1 FROM lease \
@@ -215,6 +221,50 @@ impl PgStore {
             .await
             .map_err(|e| Error::Internal(format!("release lease failed: {e}")))?;
         tx.commit().await.map_err(db)
+    }
+
+    pub async fn lease_release_by_id(&self, scope: &str, key: &str, id: &str) -> Result<()> {
+        let mut tx: WriteTx = self.begin_write_as(Fence::LeaseRelease).await?;
+        sqlx::query(RELEASE_BY_ID_SQL)
+            .bind(self.tenant())
+            .bind(scope)
+            .bind(key)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("release lease failed: {e}")))?;
+        tx.commit().await.map_err(db)
+    }
+
+    /// Releases `old` and acquires `new`'s key in one writer transaction:
+    /// the tenant writer lock (which every acquire takes) and the release's
+    /// row lock hold off every other acquire of the key until the commit,
+    /// when the key is held again (`Store::take_lease_for_tests`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn lease_take_for_tests(&self, old: &Lease, new: &Lease) -> Result<Option<u64>> {
+        let ttl = ttl_millis(new.ttl())?;
+        let mut tx: WriteTx = self.begin_write_as(Fence::LeaseOnly).await?;
+        sqlx::query(RELEASE_SQL)
+            .bind(self.tenant())
+            .bind(old.scope())
+            .bind(old.key())
+            .bind(old.lease_id())
+            .bind(old.db_token())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("release lease failed: {e}")))?;
+        let token = sqlx::query_scalar::<_, i64>(ACQUIRE_SQL)
+            .bind(self.tenant())
+            .bind(new.scope())
+            .bind(new.key())
+            .bind(new.lease_id())
+            .bind(self.process_token())
+            .bind(ttl)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("acquire lease failed: {e}")))?;
+        tx.commit().await.map_err(db)?;
+        Ok(token.map(|t| u64::try_from(t).unwrap_or_default()))
     }
 
     pub async fn lease_held(&self, lease: &Lease) -> Result<bool> {

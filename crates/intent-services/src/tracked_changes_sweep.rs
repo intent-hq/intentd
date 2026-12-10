@@ -11,7 +11,7 @@
 //! A row is clean when git, asked by the repository that owns the path
 //! ([`intent_git::attribution::classify_paths`], submodule-aware), reports the
 //! path as [`PathState::Clean`]. A row is deleted only when **two consecutive
-//! passes** (one [`SWEEP_INTERVAL`] apart) both judge it clean with the same
+//! passes** (one [`DEFAULT_TRACKED_CHANGES_SWEEP_INTERVAL`] apart) both judge it clean with the same
 //! `updated_at`, so a momentary clean state never costs attribution:
 //!
 //! - the daemon's own commits (`agentCommit`, accept-changes) advance HEAD
@@ -26,29 +26,98 @@
 //! visible to that scan. Any scan failure deletes nothing; paths git cannot
 //! judge ([`PathState::Unknown`]) are kept.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use intent_core::{Result, WorkspaceId};
 use intent_git::attribution::PathState;
+use intent_store::LeaseFence;
+use tokio::time::Instant;
 
+use crate::jobs::{JobClass, JobContext, JobFuture, JobHandler, JobNext, JobPlacement, JobSpec};
 use crate::{git_ops, Services};
 
-/// Delay before the first sweep after startup: keeps the first scan out of
-/// the daemon's startup critical path. The first pass only marks clean rows;
-/// the confirming pass one [`SWEEP_INTERVAL`] later deletes them.
-const SWEEP_INITIAL_DELAY: Duration = Duration::from_secs(120);
+/// The job kind of the stale tracked-changes sweep ([`TrackedChangesSweepJob`]).
+pub const TRACKED_CHANGES_SWEEP_JOB: &str = "git.tracked-changes-sweep";
+
+/// Delay before the first sweep once the job's row is first seeded: keeps the
+/// first scan out of the daemon's startup critical path. The first pass only
+/// marks clean rows; the confirming pass one
+/// [`DEFAULT_TRACKED_CHANGES_SWEEP_INTERVAL`] later deletes them.
+pub const DEFAULT_TRACKED_CHANGES_SWEEP_START_DELAY: Duration = Duration::from_secs(120);
 
 /// Interval between sweeps — also the minimum time a row must stay clean
 /// before it is deleted. Locks already ignore clean paths between sweeps
 /// (`agent_locks`), so this only bounds how long dead rows linger.
-const SWEEP_INTERVAL: Duration = Duration::from_secs(30 * 60);
+pub const DEFAULT_TRACKED_CHANGES_SWEEP_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+/// The stale tracked-changes sweep as a periodic [`JobPlacement::RuntimeHost`]
+/// job. The handler keeps the two-pass confirmation memory ([`CleanRows`] per
+/// workspace) in process memory: after a restart or owner takeover the memory
+/// starts empty, so the first pass only marks clean rows and the next pass
+/// confirms and deletes them.
+#[derive(Debug)]
+pub struct TrackedChangesSweepJob {
+    interval: Duration,
+    start_delay: Duration,
+    memory: Arc<tokio::sync::Mutex<HashMap<WorkspaceId, CleanRows>>>,
+}
+
+impl TrackedChangesSweepJob {
+    #[must_use]
+    pub fn new(interval: Duration, start_delay: Duration) -> Self {
+        Self {
+            interval,
+            start_delay,
+            memory: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl Default for TrackedChangesSweepJob {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_TRACKED_CHANGES_SWEEP_INTERVAL,
+            DEFAULT_TRACKED_CHANGES_SWEEP_START_DELAY,
+        )
+    }
+}
+
+impl JobHandler for TrackedChangesSweepJob {
+    fn spec(&self) -> JobSpec {
+        JobSpec::periodic(TRACKED_CHANGES_SWEEP_JOB, self.interval)
+            .with_class(JobClass::Upkeep)
+            .with_first_delay(self.start_delay)
+            .with_placement(JobPlacement::RuntimeHost)
+    }
+
+    fn run(&self, ctx: JobContext) -> JobFuture {
+        let memory = Arc::clone(&self.memory);
+        let min_confirm_age = self.interval;
+        Box::pin(async move {
+            let mut guard = memory.lock().await;
+            let deleted = ctx
+                .services()
+                .sweep_stale_tracked_changes(&mut guard, min_confirm_age, Some(ctx.fence()))
+                .await;
+            if deleted > 0 {
+                tracing::info!(deleted, "tracked-changes sweep: pass complete");
+            }
+            Ok(JobNext::Period)
+        })
+    }
+}
 
 /// One row's identity for confirmation: `(id, updated_at)`.
 type RowKey = (String, String);
 
-/// Rows a pass judged clean — the confirmation input of the next pass.
-pub(crate) type CleanRows = HashSet<RowKey>;
+/// Rows a pass judged clean, mapped to the monotonic instant each row was
+/// first observed clean in the current streak — the confirmation input of the
+/// next pass. Requiring `now - first_seen >= min_confirm_age` preserves the
+/// minimum confirmation window even if a job retries early (e.g. after a
+/// transient `finish_job` failure or lease loss).
+pub(crate) type CleanRows = HashMap<RowKey, Instant>;
 
 /// The result of one workspace prune.
 #[derive(Debug, Default)]
@@ -71,10 +140,27 @@ impl Services {
     /// # Errors
     ///
     /// Returns `Error::Internal` when a store read or delete fails.
+    #[cfg(test)]
     pub(crate) async fn prune_stale_tracked_changes(
         &self,
         workspace_id: &WorkspaceId,
         previously_clean: &CleanRows,
+    ) -> Result<PruneOutcome> {
+        self.prune_stale_tracked_changes_fenced(
+            workspace_id,
+            previously_clean,
+            Duration::ZERO,
+            None,
+        )
+        .await
+    }
+
+    async fn prune_stale_tracked_changes_fenced(
+        &self,
+        workspace_id: &WorkspaceId,
+        previously_clean: &CleanRows,
+        min_confirm_age: Duration,
+        fence: Option<&LeaseFence>,
     ) -> Result<PruneOutcome> {
         let ws = self.store.get_workspace(workspace_id).await?;
         if ws.is_remote {
@@ -107,6 +193,10 @@ impl Services {
         if let Some(hook) = take_before_scan_hook(workspace_id) {
             hook().await;
         }
+        // Confirm against the start of this scan and stamp newly clean rows at
+        // scan completion so neither time spent on earlier workspaces nor slow
+        // scan duration counts toward `min_confirm_age`.
+        let scan_started_at = Instant::now();
         let scan_root = worktree.clone();
         let states = match tokio::task::spawn_blocking(move || {
             intent_git::attribution::classify_paths(&scan_root, &paths)
@@ -131,16 +221,39 @@ impl Services {
                 return Ok(PruneOutcome::default());
             }
         };
-        let (confirmed, clean): (Vec<RowKey>, Vec<RowKey>) = rows
-            .into_iter()
-            .zip(states)
-            .filter(|(_, state)| *state == PathState::Clean)
-            .map(|(r, _)| (r.id, r.updated_at))
-            .partition(|key| previously_clean.contains(key));
-        let mut outcome = PruneOutcome {
-            deleted: 0,
-            clean: clean.into_iter().collect(),
-        };
+        let observed_at = Instant::now();
+        let mut confirmed = Vec::new();
+        let mut clean = CleanRows::new();
+        for (row, state) in rows.into_iter().zip(states) {
+            if state != PathState::Clean {
+                continue;
+            }
+            let key = (row.id, row.updated_at);
+            match previously_clean.get(&key) {
+                Some(&first_seen)
+                    if scan_started_at.saturating_duration_since(first_seen) >= min_confirm_age =>
+                {
+                    confirmed.push(key);
+                }
+                Some(&first_seen) => {
+                    // Clean again, but the minimum confirmation interval has
+                    // not elapsed yet (e.g. an early job retry): keep the
+                    // original observation instant without deleting yet.
+                    clean.insert(key, first_seen);
+                }
+                None => {
+                    clean.insert(key, observed_at);
+                }
+            }
+        }
+        let mut outcome = PruneOutcome { deleted: 0, clean };
+        if fence.is_some_and(LeaseFence::is_fired) {
+            tracing::info!(
+                workspace = %workspace_id.0,
+                "tracked-changes sweep: job lease lost before delete; skipping"
+            );
+            return Ok(PruneOutcome::default());
+        }
         if confirmed.is_empty() {
             return Ok(outcome);
         }
@@ -162,14 +275,17 @@ impl Services {
     /// One sweep over every workspace holding working-stage rows, one
     /// workspace at a time, confirming against `memory` (the previous pass's
     /// clean rows per workspace) and replacing it with this pass's. Each
-    /// workspace's prune runs as a finite `store_tasks` writer, so shutdown
-    /// drains an in-flight delete + metrics publication instead of aborting
-    /// it midway; once shutdown has closed the writer set the pass stops. A
-    /// failure in one workspace is logged and does not stop the pass.
+    /// workspace's prune runs as a finite `store_tasks` writer that inherits
+    /// the job lease's write guard, so shutdown drains an in-flight delete +
+    /// metrics publication instead of aborting it midway, and a lost job lease
+    /// fences writes and stops the pass before the next workspace. A failure
+    /// in one workspace is logged and does not stop the pass.
     /// Returns the total number of rows deleted.
     pub(crate) async fn sweep_stale_tracked_changes(
         &self,
         memory: &mut HashMap<WorkspaceId, CleanRows>,
+        min_confirm_age: Duration,
+        fence: Option<&LeaseFence>,
     ) -> u64 {
         let workspaces = match self
             .store
@@ -183,21 +299,44 @@ impl Services {
             }
         };
         let mut previous = std::mem::take(memory);
+        let mut next = HashMap::new();
+        let mut interrupted = false;
         let mut total = 0;
         for workspace_id in workspaces {
+            if self.settings_tasks.is_closed() {
+                interrupted = true;
+                break;
+            }
+            if fence.is_some_and(LeaseFence::is_fired) {
+                tracing::info!("tracked-changes sweep: job lease lost mid-run; stopping");
+                interrupted = true;
+                break;
+            }
             let services = self.clone();
             let id = workspace_id.clone();
             let prior = previous.remove(&workspace_id).unwrap_or_default();
-            let Some(prune) = self.store_tasks.spawn_draining(async move {
-                services.prune_stale_tracked_changes(&id, &prior).await
-            }) else {
+            let task_fence = fence.cloned();
+            let Some(prune) =
+                self.store_tasks
+                    .spawn_draining(intent_store::inherit_lease_write_guards(async move {
+                        services
+                            .prune_stale_tracked_changes_fenced(
+                                &id,
+                                &prior,
+                                min_confirm_age,
+                                task_fence.as_ref(),
+                            )
+                            .await
+                    }))
+            else {
+                interrupted = true;
                 break;
             };
             match prune.await {
                 Ok(Ok(outcome)) => {
                     total += outcome.deleted;
                     if !outcome.clean.is_empty() {
-                        memory.insert(workspace_id, outcome.clean);
+                        next.insert(workspace_id, outcome.clean);
                     }
                 }
                 Ok(Err(e)) => tracing::warn!(
@@ -205,36 +344,19 @@ impl Services {
                     error = %e,
                     "tracked-changes sweep: workspace prune failed"
                 ),
-                Err(_) => break,
+                Err(_) => {
+                    interrupted = true;
+                    break;
+                }
             }
         }
+        if !interrupted
+            && !self.settings_tasks.is_closed()
+            && !fence.is_some_and(LeaseFence::is_fired)
+        {
+            *memory = next;
+        }
         total
-    }
-
-    /// Spawn the stale tracked-change sweep: a marking pass shortly after
-    /// startup, then one pass every [`SWEEP_INTERVAL`] (each confirming and
-    /// deleting what the previous one marked). Stops when shutdown closes the
-    /// settings task set (like the token-usage scan) and is aborted on clean
-    /// shutdown.
-    #[must_use]
-    pub fn spawn_tracked_changes_sweep_loop(&self) -> tokio::task::JoinHandle<()> {
-        let services = self.clone();
-        intent_core::spawn_daemon(async move {
-            let mut memory: HashMap<WorkspaceId, CleanRows> = HashMap::new();
-            let mut wait = SWEEP_INITIAL_DELAY;
-            loop {
-                tokio::select! {
-                    biased;
-                    () = services.settings_tasks.closed() => break,
-                    () = tokio::time::sleep(wait) => {}
-                }
-                let deleted = services.sweep_stale_tracked_changes(&mut memory).await;
-                if deleted > 0 {
-                    tracing::info!(deleted, "tracked-changes sweep: pass complete");
-                }
-                wait = SWEEP_INTERVAL;
-            }
-        })
     }
 }
 
@@ -260,6 +382,12 @@ fn take_before_scan_hook(workspace_id: &WorkspaceId) -> Option<BeforeScanHook> {
     let mut hooks = BEFORE_SCAN_HOOKS.lock().unwrap();
     let at = hooks.iter().position(|(id, _)| id == workspace_id)?;
     Some(hooks.remove(at).1)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_before_scan_hooks(workspace_ids: &[&WorkspaceId]) {
+    let mut hooks = BEFORE_SCAN_HOOKS.lock().unwrap();
+    hooks.retain(|(id, _)| !workspace_ids.contains(&id));
 }
 
 #[cfg(test)]

@@ -2134,3 +2134,35 @@ async fn models_reports_this_backends_own_load_unless_it_is_an_orchestrator() {
     let models = orchestrator.call("models", json!({})).await.unwrap();
     assert!(models.get("local").is_none(), "{models}");
 }
+
+/// A dial that waited on a machine which drops connects (macOS answers a
+/// bound but closed port with silence, not a reset) can complete after the
+/// link stopped being wanted. Its hello then says so: the dial ends
+/// `Unwanted` and the machine never sees a bind.
+#[tokio::test]
+async fn a_dial_whose_link_is_no_longer_wanted_binds_nothing() {
+    let backend = Backend::new().await;
+    let mut machine = backend.machine().await;
+    let target = crate::machine::MachineTarget::from_parts(
+        &machine.id(),
+        "Test machine",
+        vec!["127.0.0.1".into()],
+        machine.port,
+        None,
+        &machine.certificate.fingerprint256,
+        &machine.token,
+        None,
+    )
+    .unwrap();
+    let failure = crate::connect::connect(&target, &tuning().connect, None, || async {
+        Err(crate::connect::unwanted_hello())
+    })
+    .await
+    .err()
+    .expect("an unwanted dial does not connect");
+    assert!(
+        matches!(failure, crate::connect::ConnectFailure::Unwanted),
+        "{failure:?}"
+    );
+    machine.no_link(Duration::from_millis(300)).await;
+}

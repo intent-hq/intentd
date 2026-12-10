@@ -65,6 +65,7 @@ pub(crate) const KNOWN_PATHS: &[&str] = &[
     "remoteAgents.permission",
     "remoteAgents.allowHomes",
     "remoteAgents.workDir",
+    "remoteAgents.purgeIdleAfterDays",
     "daemon.mode",
     "providers.active",
     "providers.enabled",

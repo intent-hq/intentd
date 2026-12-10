@@ -1450,6 +1450,63 @@ pub type RemoteRuntime = dyn AgentRuntime<
 /// [`RemoteLaunchPort::launch`] places it on the node. Its provider process
 /// starts on its first turn, when the agent manager asks for its
 /// [`RemoteLaunchPort::runtime`].
+/// Pre-registered deferral of a self-archiving remote agent's workspace home,
+/// held across the archive DB commit so no concurrent resend or bind can send
+/// the newly inserted `home_stop` before `send_home_stops` hands it off to the
+/// turn-completion waiter. Dropping without calling [`Self::disarm`] releases
+/// the deferral immediately.
+pub struct SelfArchiveHomeStopHold {
+    node_id: String,
+    home_id: intent_core::HomeId,
+    caller_agent_id: AgentId,
+    token: u64,
+    release: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl SelfArchiveHomeStopHold {
+    #[must_use]
+    pub fn new(
+        node_id: String,
+        home_id: intent_core::HomeId,
+        caller_agent_id: AgentId,
+        token: u64,
+        release: impl FnOnce() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            node_id,
+            home_id,
+            caller_agent_id,
+            token,
+            release: Some(Box::new(release)),
+        }
+    }
+
+    #[must_use]
+    pub fn matches(&self, node_id: &str, home_id: &intent_core::HomeId) -> bool {
+        self.node_id == node_id && &self.home_id == home_id
+    }
+
+    /// Take ownership of the deferral token without running the drop cleanup.
+    #[must_use]
+    pub fn disarm(mut self) -> (String, intent_core::HomeId, AgentId, u64) {
+        self.release = None;
+        (
+            std::mem::take(&mut self.node_id),
+            std::mem::replace(&mut self.home_id, intent_core::HomeId(String::new())),
+            std::mem::replace(&mut self.caller_agent_id, AgentId::from("")),
+            self.token,
+        )
+    }
+}
+
+impl Drop for SelfArchiveHomeStopHold {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
 pub trait RemoteLaunchPort: Send + Sync + 'static {
     /// The configured node's supported platforms, and those that can take
     /// an agent now. Nothing when no node is configured.
@@ -1632,6 +1689,18 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
         Box::pin(async { Ok(None) })
     }
 
+    /// Reset remote agent placement views and head refs after a retired
+    /// workspace's checkout is revived to a fresh commit `base_commit_sha`.
+    fn reset_revived_workspace<'a>(
+        &'a self,
+        _svc: &'a Services,
+        _workspace_id: &'a WorkspaceId,
+        _checkout: &'a std::path::Path,
+        _base_commit_sha: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Stop the home run of PTY `id` (from [`Self::open_home_script`]) and
     /// wait up to `wait` for its machine to report the end; `Ok` too when
     /// it is not a home run (the default).
@@ -1712,10 +1781,42 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Pre-register a self-archive `HomeStop` deferral BEFORE the archive
+    /// transaction commits `home_stop`, so an already-running resend worker or
+    /// concurrent bind on the same machine cannot read and send the new stop
+    /// during the commit-to-send window. Dropping the returned hold without
+    /// handing it to [`Self::send_home_stops`] releases the deferral at once
+    /// (for example if the archive transaction fails or is refused).
+    fn prepare_self_archive_home_stop<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        caller_agent_id: Option<&'a AgentId>,
+    ) -> BoxFuture<'a, Option<SelfArchiveHomeStopHold>> {
+        let _ = (svc, workspace_id, caller_agent_id);
+        Box::pin(async { None })
+    }
+
     /// Send the pending home stops of `workspace_id` (node-link.md "Home
     /// final stop") to their machines now, connecting first; a machine not
-    /// reachable gets them after its next bind. A no-op by default.
+    /// reachable gets them after its next bind. When `hold` is present from
+    /// [`Self::prepare_self_archive_home_stop`], the matching home stop stays
+    /// deferred until the calling agent's current turn finishes. A no-op by
+    /// default.
     fn send_home_stops<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        hold: Option<SelfArchiveHomeStopHold>,
+    ) -> BoxFuture<'a, ()> {
+        let _ = (svc, workspace_id, hold);
+        Box::pin(async {})
+    }
+
+    /// Wait briefly for any active, non-deferred `retired` home stops of
+    /// `workspace_id` on connected machines to finish pushing and acknowledge
+    /// before unarchive opens a restored home from `home/head` and `home/wip`.
+    fn wait_retired_home_stops<'a>(
         &'a self,
         svc: &'a Services,
         workspace_id: &'a WorkspaceId,
@@ -1802,9 +1903,20 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
     /// # Errors
     ///
     /// A placement refusal when the runner does not start or pair.
-    fn local_runner<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<Option<String>>> {
-        let _ = svc;
+    fn local_runner<'a>(
+        &'a self,
+        svc: &'a Services,
+        provider: &'a str,
+        model: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        let _ = (svc, provider, model);
         Box::pin(async { Ok(None) })
+    }
+
+    /// The paired local runner's machine id, without starting it.
+    fn local_runner_id(&self, svc: &Services) -> Option<String> {
+        let _ = svc;
+        None
     }
 
     /// The work a backend (`target: "local"`) sub-agent of remote agent
@@ -2051,6 +2163,37 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
                 "cloudMachines.{method}: this daemon cannot start cloud machines"
             )))
         })
+    }
+
+    /// Record that remote agent `agent_id` was interrupted by a node shutdown
+    /// and should be resumed once its node binds a new link. Returns
+    /// `Some(node_id)` if the node has already bound a strictly newer link
+    /// generation since the shutdown exit (so the caller should schedule a
+    /// debounced resume immediately); otherwise the connector keeps redialing
+    /// and triggers resume on the next bind.
+    fn note_node_restart_interrupted<'a>(
+        &'a self,
+        svc: &'a Services,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Option<String>> {
+        let _ = (svc, agent_id);
+        Box::pin(async { None })
+    }
+
+    /// Remove `agent_id` from any machine's pending node-restart resume set.
+    fn clear_node_restart_interrupted(&self, svc: &Services, agent_id: &AgentId) {
+        let _ = (svc, agent_id);
+    }
+
+    /// Remove `agent_id` from `machine_id`'s pending node-restart resume set
+    /// without disturbing another machine's tracking if the agent moved.
+    fn clear_node_restart_interrupted_on_machine(
+        &self,
+        svc: &Services,
+        machine_id: &str,
+        agent_id: &AgentId,
+    ) {
+        let _ = (svc, machine_id, agent_id);
     }
 }
 

@@ -52,6 +52,9 @@ pub struct AgentSink {
     pub requests: AtomicU64,
     /// Signalled whenever a waiting turn goes away.
     turns_changed: Notify,
+    /// Link generation on which this sink's process was launched or claimed
+    /// (`0` while a fresh launch has not yet been sent on a link).
+    launched_generation: AtomicU64,
 }
 
 impl AgentSink {
@@ -65,7 +68,29 @@ impl AgentSink {
             responses: watch::channel(0).0,
             requests: AtomicU64::new(0),
             turns_changed: Notify::new(),
+            launched_generation: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn mark_launched(&self, generation: u64) {
+        if generation != 0 {
+            self.launched_generation.store(generation, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn mark_launched_if_unset(&self, generation: u64) {
+        if generation != 0 {
+            let _ = self.launched_generation.compare_exchange(
+                0,
+                generation,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    pub(crate) fn launched_generation(&self) -> u64 {
+        self.launched_generation.load(Ordering::SeqCst)
     }
 
     /// Wait for `turn_id`'s end. The receiver fails when the agent exits.
@@ -113,9 +138,10 @@ impl AgentSink {
     }
 
     /// The machine ended the agent without an exit record reaching head
-    /// (it revoked this backend's credential): it exits with `error`, so
-    /// waiting prompts fail and it is no longer live. A recorded exit wins.
-    fn end(&self, error: &str) {
+    /// (it revoked this backend's credential, or restarted without journaling
+    /// an exit): it exits with `error`, so waiting prompts fail and it is no
+    /// longer live. A recorded exit wins.
+    pub(crate) fn end(&self, error: &str) {
         let mut state = lock(&self.state);
         if state.exit.is_none() {
             state.exit = Some(Exit {
@@ -138,7 +164,7 @@ impl AgentSink {
     }
 
     /// Neither exited on the node nor stopped by head.
-    fn is_live(&self) -> bool {
+    pub(crate) fn is_live(&self) -> bool {
         let state = lock(&self.state);
         state.exit.is_none() && !state.closed
     }
@@ -152,6 +178,7 @@ impl AgentSink {
             | JournalBody::Skills { .. }
             | JournalBody::WorkerSession { .. }
             | JournalBody::WorkerEvent { .. }
+            | JournalBody::Steering { .. }
             // A home's record; never routed to an agent.
             | JournalBody::HomePushed { .. } => {}
             JournalBody::Notification { notification } => {
@@ -237,6 +264,23 @@ impl Agents {
             .iter()
             .filter(|(_, sink)| sink.is_live())
             .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Mark `agent_id`'s sink as launched on `generation` if it has not been
+    /// stamped yet.
+    pub(crate) fn mark_launched_if_unset(&self, agent_id: &AgentId, generation: u64) {
+        if let Some(sink) = lock(&self.sinks).get(agent_id).cloned() {
+            sink.mark_launched_if_unset(generation);
+        }
+    }
+
+    /// The attached agents that are still live, with their current sinks.
+    pub(crate) fn live_sinks(&self) -> Vec<(AgentId, Arc<AgentSink>)> {
+        lock(&self.sinks)
+            .iter()
+            .filter(|(_, sink)| sink.is_live())
+            .map(|(id, sink)| (id.clone(), sink.clone()))
             .collect()
     }
 

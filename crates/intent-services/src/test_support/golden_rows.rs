@@ -158,11 +158,6 @@ pub fn rewrite_table(file: &str, name: &str, body: &str) {
     rewrite_source(file, |source| splice_table(source, name, body));
 }
 
-/// Rewrites single-line slice table `name` in `file` with `items`.
-pub fn rewrite_inline_table(file: &str, name: &str, items: &str) {
-    rewrite_source(file, |source| splice_inline_table(source, name, items));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

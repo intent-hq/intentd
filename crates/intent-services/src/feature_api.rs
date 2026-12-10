@@ -77,7 +77,9 @@ pub mod agent_manager {
 
 /// Provider resolution for agent sessions.
 pub mod agent_session {
-    pub use crate::agent_session::{derived_default_provider, resolve_provider_id};
+    pub use crate::agent_session::{
+        derived_default_provider, resolve_provider_id, NODE_RESTART_INTERRUPTED_REASON,
+    };
 }
 
 /// The discovered-binary search path.
@@ -110,9 +112,9 @@ pub mod feature_ports {
         HomeExecEvent, HomeExecOpen, HomeScriptOpen, HomeTerminalOpen, MachineOneShotAnswer,
         MachineOneShotRequest, MachineScriptLink, MachineSecretAnswer, MachineSecretOp,
         MachineSkills, RemoteLaunchPort, RemoteRuntime, RemoteScriptCaller, RuntimePort,
-        ScriptFrameSender, ScriptsClosing, SetupScriptRun, TransferPort, UnavailableAgentWake,
-        UnavailableRemoteLaunch, ARCHIVE_SCRIPT_TIMEOUT, IMPORT_MAX_CHUNK_BYTES,
-        NO_QUICK_ACTION_MACHINE,
+        ScriptFrameSender, ScriptsClosing, SelfArchiveHomeStopHold, SetupScriptRun, TransferPort,
+        UnavailableAgentWake, UnavailableRemoteLaunch, ARCHIVE_SCRIPT_TIMEOUT,
+        IMPORT_MAX_CHUNK_BYTES, NO_QUICK_ACTION_MACHINE,
     };
 }
 

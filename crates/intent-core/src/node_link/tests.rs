@@ -96,9 +96,12 @@ fn the_daemon_to_daemon_link_speaks_protocols_7_to_16() {
     // 18 an orchestrator's quick actions on the machine, 19 workspace
     // homes, 20 run exit reasons, 21 the provider session `_meta`, 22 the
     // setup retry, 23 `forge` in a home, 24 the GitLab token and forge, 25
-    // delegated node invites, 26 agent background workers; a protocol-7 peer
-    // still binds and runs agents.
-    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 26 });
+    // delegated node invites, 26 agent background workers, 27 steering a
+    // running turn, 28 resending a steer whose answer was lost; a
+    // protocol-7 peer still binds and runs agents.
+    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 28 });
+    assert_eq!(STEERING_PROTOCOL, 27);
+    assert_eq!(STEER_RESEND_PROTOCOL, 28);
     assert_eq!(SETUP_RETRY_PROTOCOL, 22);
     assert_eq!(HOME_FORGE_PROTOCOL, 23);
     assert_eq!(GITLAB_FORGE_PROTOCOL, 24);
@@ -375,6 +378,7 @@ fn executor_link_requests_golden() {
             "homePush",
             "homeStop",
             "launch",
+            "nodeInvite",
             "oneShot",
             "oneShotCancel",
             "prompt",
@@ -392,6 +396,7 @@ fn executor_link_requests_golden() {
             "secretPut",
             "setupRetry",
             "skills",
+            "steer",
             "stop",
             "workerStop",
         ]
@@ -440,6 +445,7 @@ fn every_frame_is_classified_for_executors_consistently_with_the_list() {
             "homePushReply",
             "homeStopAck",
             "journal",
+            "nodeInviteReply",
             "oneShotReply",
             "ptyExited",
             "ptyOutput",
@@ -450,8 +456,10 @@ fn every_frame_is_classified_for_executors_consistently_with_the_list() {
             "scriptOutput",
             "scriptStarted",
             "secretReply",
+            "setupOutput",
             "setupRetryReply",
             "skillsReply",
+            "steerReply",
             "stopAck",
             "welcome",
             "workerStopReply",
@@ -470,11 +478,97 @@ fn record(seq: u64, body: JournalBody) -> JournalRecord {
     }
 }
 
-fn every_frame() -> Vec<LinkFrame> {
-    let agent_id = AgentId::new();
-    let request_id = LinkId::new_v4();
-    vec![
-        LinkFrame::Hello(LinkHello {
+/// Every variant of [`LinkFrame`], paired with a compile-time exhaustive match
+/// so adding a new variant fails compilation here until it is added to
+/// [`sample_frame`] and covered by [`every_frame`].
+macro_rules! link_frame_variants {
+    ($($variant:ident $(($($tuple:tt)*))? $({$($brace:tt)*})?),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        enum LinkFrameVariant {
+            $($variant),+
+        }
+
+        impl LinkFrameVariant {
+            const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            fn of(frame: &LinkFrame) -> Self {
+                match frame {
+                    $(LinkFrame::$variant $(($($tuple)*))? $({$($brace)*})? => Self::$variant),+
+                }
+            }
+        }
+    };
+}
+
+link_frame_variants! {
+    Hello(_),
+    Welcome(_),
+    Heartbeat { .. },
+    HeartbeatReply { .. },
+    Launch(_),
+    Prompt { .. },
+    Cancel { .. },
+    Stop { .. },
+    StopAck { .. },
+    Journal(_),
+    Ack { .. },
+    ReplayComplete { .. },
+    Request(_),
+    Response { .. },
+    CancelRequest { .. },
+    Capabilities,
+    CapabilitiesReply { .. },
+    ScriptStart(_),
+    ScriptStop(_),
+    ScriptStarted(_),
+    ScriptOutput(_),
+    ScriptExited(_),
+    SetupOutput(_),
+    Skills(_),
+    SkillsReply(_),
+    PushWip(_),
+    PushWipReply(_),
+    SecretPut(_),
+    SecretForget(_),
+    SecretList(_),
+    SecretReply(_),
+    ForgeToken(_),
+    ForgeTokenReply(_),
+    CheckoutRead(_),
+    CheckoutReadReply(_),
+    OneShot(_),
+    OneShotCancel(_),
+    OneShotReply(_),
+    HomeOpen(_),
+    HomeOpenReply(_),
+    HomePush(_),
+    HomePushReply(_),
+    HomeStop(_),
+    HomeStopAck(_),
+    PtyOpen(_),
+    PtyInput(_),
+    PtyResize(_),
+    PtyKill(_),
+    PtyAck(_),
+    PtyOutput(_),
+    PtyExited(_),
+    HomeCall(_),
+    HomeCallCancel(_),
+    HomeCallReply(_),
+    HomeEvents(_),
+    SetupRetry(_),
+    SetupRetryReply(_),
+    NodeInvite(_),
+    NodeInviteReply(_),
+    WorkerStop(_),
+    WorkerStopReply(_),
+    Steer(_),
+    SteerReply(_),
+}
+
+fn sample_frame(variant: LinkFrameVariant, agent_id: &AgentId, request_id: LinkId) -> LinkFrame {
+    match variant {
+        LinkFrameVariant::Hello => LinkFrame::Hello(LinkHello {
             protocol: NODE_LINK_PROTOCOLS,
             intentd_version: "0.12.0".into(),
             binding: binding("head", 3),
@@ -483,7 +577,7 @@ fn every_frame() -> Vec<LinkFrame> {
             head_session: None,
             lease_homes: None,
         }),
-        LinkFrame::Welcome(LinkWelcome {
+        LinkFrameVariant::Welcome => LinkFrame::Welcome(LinkWelcome {
             protocol: 7,
             node_id: "node-1".into(),
             running_agents: vec![agent_id.clone()],
@@ -491,9 +585,9 @@ fn every_frame() -> Vec<LinkFrame> {
             hosts: vec!["192.168.1.20".into()],
             tc_address: Some("mac-mini.tc".into()),
         }),
-        LinkFrame::Heartbeat { nonce: 1 },
-        LinkFrame::HeartbeatReply { nonce: 1 },
-        LinkFrame::Launch(Box::new(LaunchCommand {
+        LinkFrameVariant::Heartbeat => LinkFrame::Heartbeat { nonce: 1 },
+        LinkFrameVariant::HeartbeatReply => LinkFrame::HeartbeatReply { nonce: 1 },
+        LinkFrameVariant::Launch => LinkFrame::Launch(Box::new(LaunchCommand {
             agent_id: agent_id.clone(),
             workspace_id: WorkspaceId::new(),
             provider: "claude".into(),
@@ -519,42 +613,336 @@ fn every_frame() -> Vec<LinkFrame> {
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
+            load_recorded_session: None,
             harness_version: None,
             session_meta: None,
             warm: None,
             labels: LaunchLabels::default(),
         })),
-        LinkFrame::Prompt {
+        LinkFrameVariant::Prompt => LinkFrame::Prompt {
             agent_id: agent_id.clone(),
             turn_id: "turn-1".into(),
             prompt: vec![json!({ "type": "text", "text": "hi" })],
         },
-        LinkFrame::Cancel {
+        LinkFrameVariant::Cancel => LinkFrame::Cancel {
             agent_id: agent_id.clone(),
         },
-        LinkFrame::Stop {
+        LinkFrameVariant::Stop => LinkFrame::Stop {
             agent_id: agent_id.clone(),
             stop_id: request_id,
             final_stop: false,
         },
-        LinkFrame::StopAck {
+        LinkFrameVariant::StopAck => LinkFrame::StopAck {
             stop_id: request_id,
             agent_id: agent_id.clone(),
             outcome: StopOutcome::Stopped,
             final_push: None,
         },
+        LinkFrameVariant::Journal => LinkFrame::Journal(record(
+            11,
+            JournalBody::Notification {
+                notification: json!({ "sessionId": "s", "update": {} }),
+            },
+        )),
+        LinkFrameVariant::Ack => LinkFrame::Ack {
+            seq: NodeCounter(13),
+        },
+        LinkFrameVariant::ReplayComplete => LinkFrame::ReplayComplete {
+            through_seq: NodeCounter(13),
+        },
+        LinkFrameVariant::Request => LinkFrame::Request(LinkRequest {
+            request_id,
+            agent_id: agent_id.clone(),
+            method: "note.list".into(),
+            params: json!({}),
+            timeout_ms: 30_000,
+        }),
+        LinkFrameVariant::Response => LinkFrame::Response {
+            request_id,
+            outcome: LinkOutcome::Ok(json!([])),
+        },
+        LinkFrameVariant::CancelRequest => LinkFrame::CancelRequest { request_id },
+        LinkFrameVariant::Capabilities => LinkFrame::Capabilities,
+        LinkFrameVariant::CapabilitiesReply => LinkFrame::CapabilitiesReply {
+            capabilities: capabilities(),
+        },
+        LinkFrameVariant::ScriptStart => LinkFrame::ScriptStart(script_start()),
+        LinkFrameVariant::ScriptStop => LinkFrame::ScriptStop(ScriptProcessRef {
+            owner: AgentId::from("a1").into(),
+            script_id: "s1".into(),
+            spawn_id: "r1".into(),
+        }),
+        LinkFrameVariant::ScriptStarted => LinkFrame::ScriptStarted(ScriptStarted {
+            owner: AgentId::from("a1").into(),
+            script_id: "s1".into(),
+            spawn_id: "r1".into(),
+            pid: 4242,
+        }),
+        LinkFrameVariant::ScriptOutput => LinkFrame::ScriptOutput(ScriptOutput {
+            owner: AgentId::from("a1").into(),
+            script_id: "s1".into(),
+            spawn_id: "r1".into(),
+            seq: 0,
+            data: "hello\n".into(),
+        }),
+        LinkFrameVariant::ScriptExited => LinkFrame::ScriptExited(ScriptExited {
+            owner: AgentId::from("a1").into(),
+            script_id: "s1".into(),
+            spawn_id: "r1".into(),
+            exit_code: Some(0),
+            error: None,
+            exit_reason: None,
+        }),
+        LinkFrameVariant::SetupOutput => LinkFrame::SetupOutput(SetupOutput {
+            owner: AgentId::from("a1").into(),
+            seq: 0,
+            data: "installing deps\n".into(),
+        }),
+        LinkFrameVariant::Skills => LinkFrame::Skills(SkillsQuery {
+            query_id: request_id,
+        }),
+        LinkFrameVariant::SkillsReply => LinkFrame::SkillsReply(SkillsReply {
+            query_id: request_id,
+            skills: vec![machine_skill("review", "user")],
+        }),
+        LinkFrameVariant::PushWip => LinkFrame::PushWip(PushWipRequest {
+            request_id,
+            agent_id: AgentId::from("a1"),
+        }),
+        LinkFrameVariant::PushWipReply => LinkFrame::PushWipReply(PushWipResult {
+            request_id,
+            agent_id: AgentId::from("a1"),
+            outcome: FinalPush::Failed,
+            error: Some("head refused the push".into()),
+        }),
+        LinkFrameVariant::SecretPut => LinkFrame::SecretPut(SecretPut {
+            request_id,
+            agent_id: AgentId::from("a1"),
+            name: "API_KEY".into(),
+            value: SecretValue::from("canary-agent-secret"),
+        }),
+        LinkFrameVariant::SecretForget => LinkFrame::SecretForget(SecretForget {
+            request_id,
+            agent_id: AgentId::from("a1"),
+            name: Some("API_KEY".into()),
+        }),
+        LinkFrameVariant::SecretList => LinkFrame::SecretList(SecretList {
+            request_id,
+            agent_id: AgentId::from("a1"),
+        }),
+        LinkFrameVariant::SecretReply => LinkFrame::SecretReply(SecretReply {
+            request_id,
+            agent_id: AgentId::from("a1"),
+            outcome: SecretOutcome::Ok,
+            names: Some(vec!["API_KEY".into()]),
+            forgotten: None,
+            error: None,
+        }),
+        LinkFrameVariant::ForgeToken => LinkFrame::ForgeToken(ForgeToken {
+            request_id,
+            host: FORGE_HOST_GITHUB.into(),
+            token: Some(SecretValue::from("canary-forge-token")),
+        }),
+        LinkFrameVariant::ForgeTokenReply => LinkFrame::ForgeTokenReply(ForgeTokenReply {
+            request_id,
+            outcome: SecretOutcome::Failed,
+            error: Some(FORGE_TOKEN_INVALID.into()),
+        }),
+        LinkFrameVariant::CheckoutRead => LinkFrame::CheckoutRead(CheckoutRead {
+            request_id,
+            agent_id: AgentId::from("a1"),
+            path: "out/report.txt".into(),
+            offset: 0,
+            length: 4 * 1024 * 1024,
+            transfer_id: None,
+        }),
+        LinkFrameVariant::CheckoutReadReply => LinkFrame::CheckoutReadReply(CheckoutReadReply {
+            request_id,
+            agent_id: AgentId::from("a1"),
+            outcome: CheckoutReadOutcome::Ok,
+            piece: Some(CheckoutPiece {
+                kind: CheckoutEntryKind::Directory,
+                size: 3,
+                offset: 0,
+                data: "YWJj".into(),
+                sha256: Some("ba7816bf".into()),
+                transfer_id: "t1".into(),
+                skipped: Some(2),
+            }),
+            error: None,
+        }),
+        LinkFrameVariant::OneShot => LinkFrame::OneShot(OneShot {
+            request_id,
+            operation: OneShotOperation::Complete,
+            input: OneShotInput::Complete(OneShotCompleteInput {
+                provider_id: "codex".into(),
+                prompt: "canary-one-shot-prompt".into(),
+                system_prompt: None,
+                model: Some("gpt-5".into()),
+                effort: Some(EffortCandidates {
+                    requested: None,
+                    saved: vec!["high".into()],
+                }),
+            }),
+            profile_env: None,
+            timeout_ms: 30_000,
+        }),
+        LinkFrameVariant::OneShotCancel => LinkFrame::OneShotCancel(OneShotCancel { request_id }),
+        LinkFrameVariant::OneShotReply => LinkFrame::OneShotReply(OneShotReply::refused(
+            request_id,
+            OneShotOutcome::Unavailable,
+            "no-capacity",
+            "every adapter slot is busy",
+        )),
+        LinkFrameVariant::HomeOpen => LinkFrame::HomeOpen(home_open()),
+        LinkFrameVariant::HomeOpenReply => LinkFrame::HomeOpenReply(HomeOpenReply {
+            request_id,
+            workspace_id: WorkspaceId::from("ws-1"),
+            home_id: HomeId::from("home-1"),
+            outcome: HomeOpenOutcome::Ready,
+            error: None,
+        }),
+        LinkFrameVariant::HomePush => LinkFrame::HomePush(HomePush {
+            request_id,
+            workspace_id: WorkspaceId::from("ws-1"),
+            home_id: HomeId::from("home-1"),
+        }),
+        LinkFrameVariant::HomePushReply => LinkFrame::HomePushReply(HomePushReply {
+            request_id,
+            workspace_id: WorkspaceId::from("ws-1"),
+            home_id: HomeId::from("home-1"),
+            outcome: HomePushOutcome::Pushed,
+            head: Some("a".repeat(40)),
+            wip: Some("b".repeat(40)),
+            error: None,
+        }),
+        LinkFrameVariant::HomeStop => LinkFrame::HomeStop(HomeStop {
+            stop_id: "stop-1".into(),
+            workspace_id: WorkspaceId::from("ws-1"),
+            home_id: HomeId::from("home-1"),
+            reason: HomeStopReason::Moved,
+            orphaned_at: Some("20261114T140107Z".into()),
+        }),
+        LinkFrameVariant::HomeStopAck => LinkFrame::HomeStopAck(HomeStopAck {
+            stop_id: "stop-1".into(),
+            workspace_id: WorkspaceId::from("ws-1"),
+            home_id: HomeId::from("home-1"),
+            outcome: HomeStopOutcome::Removed,
+            orphaned: Some(HomeOrphaned {
+                head: "a".repeat(40),
+                wip: None,
+            }),
+        }),
+        LinkFrameVariant::PtyOpen => LinkFrame::PtyOpen(PtyOpen {
+            terminal_id: "t1".into(),
+            workspace_id: WorkspaceId::from("ws-1"),
+            home_id: HomeId::from("home-1"),
+            mode: PtyMode::Terminal,
+            cwd: Some("src".into()),
+            command: None,
+            env: vec![PtyEnvVar {
+                key: "TERM".into(),
+                value: "xterm-256color".into(),
+            }],
+            cols: Some(80),
+            rows: Some(24),
+        }),
+        LinkFrameVariant::PtyInput => LinkFrame::PtyInput(PtyInput {
+            terminal_id: "t1".into(),
+            data: "bHMK".into(),
+        }),
+        LinkFrameVariant::PtyResize => LinkFrame::PtyResize(PtyResize {
+            terminal_id: "t1".into(),
+            cols: 120,
+            rows: 40,
+        }),
+        LinkFrameVariant::PtyKill => LinkFrame::PtyKill(PtyKill {
+            terminal_id: "t1".into(),
+        }),
+        LinkFrameVariant::PtyAck => LinkFrame::PtyAck(PtyAck {
+            terminal_id: "t1".into(),
+            seq: 3,
+        }),
+        LinkFrameVariant::PtyOutput => LinkFrame::PtyOutput(PtyOutput {
+            terminal_id: "t1".into(),
+            seq: 3,
+            data: "b2sK".into(),
+            stream: Some(PtyStream::Stderr),
+        }),
+        LinkFrameVariant::PtyExited => LinkFrame::PtyExited(PtyExited {
+            terminal_id: "t1".into(),
+            exit_code: Some(0),
+            error: None,
+            exit_reason: None,
+        }),
+        LinkFrameVariant::HomeCall => LinkFrame::HomeCall(home_call()),
+        LinkFrameVariant::HomeCallCancel => LinkFrame::HomeCallCancel(HomeCallCancel {
+            request_id: LinkId::nil(),
+        }),
+        LinkFrameVariant::HomeCallReply => {
+            LinkFrame::HomeCallReply(HomeCallReply::ok(LinkId::nil(), json!({ "content": "hi" })))
+        }
+        LinkFrameVariant::HomeEvents => LinkFrame::HomeEvents(home_events()),
+        LinkFrameVariant::SetupRetry => LinkFrame::SetupRetry(SetupRetry {
+            request_id,
+            agent_id: AgentId::from("a1"),
+            setup: SetupCommand {
+                script: "pnpm install".into(),
+                branch_name: "feat/x".into(),
+                source_branch: "main".into(),
+                timeout_secs: None,
+            },
+        }),
+        LinkFrameVariant::SetupRetryReply => LinkFrame::SetupRetryReply(SetupRetryReply {
+            request_id,
+            agent_id: AgentId::from("a1"),
+            outcome: SetupRetryOutcome::Refused,
+            started_at: None,
+            error: Some(format!("{}: not running", setup_retry_codes::NOT_RUNNING)),
+        }),
+        LinkFrameVariant::NodeInvite => LinkFrame::NodeInvite(NodeInviteRequest {
+            request_id,
+            label: Some("Transferred from desktop".into()),
+        }),
+        LinkFrameVariant::NodeInviteReply => LinkFrame::NodeInviteReply(NodeInviteReply {
+            request_id,
+            outcome: NodeInviteOutcome::Created,
+            uri: Some(SecretValue::from("intent://node?canary-invite-secret")),
+            error: None,
+        }),
+        LinkFrameVariant::WorkerStop => LinkFrame::WorkerStop(WorkerStop {
+            request_id,
+            agent_id: AgentId::from("a1"),
+            connection_generation: "gen-1".into(),
+            session_id: "sess-1".into(),
+            async_task_id: "task-1".into(),
+        }),
+        LinkFrameVariant::WorkerStopReply => LinkFrame::WorkerStopReply(WorkerStopReply {
+            request_id,
+            stopped: true,
+            error: None,
+        }),
+        LinkFrameVariant::Steer => LinkFrame::Steer(SteerRequest {
+            request_id,
+            agent_id: AgentId::from("a1"),
+            prompt: vec![serde_json::json!({ "type": "text", "text": "also check the tests" })],
+        }),
+        LinkFrameVariant::SteerReply => LinkFrame::SteerReply(SteerReply {
+            request_id,
+            injected: false,
+            error: Some("no running turn".into()),
+        }),
+    }
+}
+
+fn extra_frame_shapes(agent_id: &AgentId, request_id: LinkId) -> Vec<LinkFrame> {
+    vec![
         LinkFrame::StopAck {
             stop_id: request_id,
             agent_id: agent_id.clone(),
             outcome: StopOutcome::NotRunning,
             final_push: None,
         },
-        LinkFrame::Journal(record(
-            11,
-            JournalBody::Notification {
-                notification: json!({ "sessionId": "s", "update": {} }),
-            },
-        )),
         LinkFrame::Journal(record(
             12,
             JournalBody::TurnEnded {
@@ -570,23 +958,6 @@ fn every_frame() -> Vec<LinkFrame> {
                 failure: None,
             },
         )),
-        LinkFrame::Ack {
-            seq: NodeCounter(13),
-        },
-        LinkFrame::ReplayComplete {
-            through_seq: NodeCounter(13),
-        },
-        LinkFrame::Request(LinkRequest {
-            request_id,
-            agent_id,
-            method: "note.list".into(),
-            params: json!({}),
-            timeout_ms: 30_000,
-        }),
-        LinkFrame::Response {
-            request_id,
-            outcome: LinkOutcome::Ok(json!([])),
-        },
         LinkFrame::Response {
             request_id,
             outcome: LinkOutcome::Err(LinkRpcError {
@@ -595,80 +966,12 @@ fn every_frame() -> Vec<LinkFrame> {
                 data: Some(json!({ "code": "x" })),
             }),
         },
-        LinkFrame::CancelRequest { request_id },
-        LinkFrame::Capabilities,
-        LinkFrame::CapabilitiesReply {
-            capabilities: capabilities(),
-        },
-        LinkFrame::ScriptStart(script_start()),
-        LinkFrame::ScriptStop(ScriptProcessRef {
-            owner: AgentId::from("a1").into(),
-            script_id: "s1".into(),
-            spawn_id: "r1".into(),
-        }),
-        LinkFrame::ScriptStarted(ScriptStarted {
-            owner: AgentId::from("a1").into(),
-            script_id: "s1".into(),
-            spawn_id: "r1".into(),
-            pid: 4242,
-        }),
-        LinkFrame::ScriptOutput(ScriptOutput {
-            owner: AgentId::from("a1").into(),
-            script_id: "s1".into(),
-            spawn_id: "r1".into(),
-            seq: 0,
-            data: "hello\n".into(),
-        }),
-        LinkFrame::ScriptExited(ScriptExited {
-            owner: AgentId::from("a1").into(),
-            script_id: "s1".into(),
-            spawn_id: "r1".into(),
-            exit_code: Some(0),
-            error: None,
-            exit_reason: None,
-        }),
-        LinkFrame::Skills(SkillsQuery {
-            query_id: request_id,
-        }),
-        LinkFrame::SkillsReply(SkillsReply {
-            query_id: request_id,
-            skills: vec![machine_skill("review", "user")],
-        }),
         LinkFrame::Journal(record(
             14,
             JournalBody::Skills {
                 skills: vec![machine_skill("deploy", "project")],
             },
         )),
-        LinkFrame::SetupRetry(SetupRetry {
-            request_id,
-            agent_id: AgentId::from("a1"),
-            setup: SetupCommand {
-                script: "pnpm install".into(),
-                branch_name: "feat/x".into(),
-                source_branch: "main".into(),
-                timeout_secs: None,
-            },
-        }),
-        LinkFrame::SetupRetryReply(SetupRetryReply {
-            request_id,
-            agent_id: AgentId::from("a1"),
-            outcome: SetupRetryOutcome::Refused,
-            started_at: None,
-            error: Some(format!("{}: not running", setup_retry_codes::NOT_RUNNING)),
-        }),
-        LinkFrame::WorkerStop(WorkerStop {
-            request_id,
-            agent_id: AgentId::from("a1"),
-            connection_generation: "gen-1".into(),
-            session_id: "sess-1".into(),
-            async_task_id: "task-1".into(),
-        }),
-        LinkFrame::WorkerStopReply(WorkerStopReply {
-            request_id,
-            stopped: true,
-            error: None,
-        }),
         LinkFrame::Journal(record(
             15,
             JournalBody::WorkerSession {
@@ -692,76 +995,11 @@ fn every_frame() -> Vec<LinkFrame> {
                 received_at_ms: 1000,
             },
         )),
-        LinkFrame::PushWip(PushWipRequest {
-            request_id,
-            agent_id: AgentId::from("a1"),
-        }),
-        LinkFrame::PushWipReply(PushWipResult {
-            request_id,
-            agent_id: AgentId::from("a1"),
-            outcome: FinalPush::Failed,
-            error: Some("head refused the push".into()),
-        }),
-        LinkFrame::SecretPut(SecretPut {
-            request_id,
-            agent_id: AgentId::from("a1"),
-            name: "API_KEY".into(),
-            value: SecretValue::from("canary-agent-secret"),
-        }),
-        LinkFrame::SecretForget(SecretForget {
-            request_id,
-            agent_id: AgentId::from("a1"),
-            name: Some("API_KEY".into()),
-        }),
-        LinkFrame::SecretList(SecretList {
-            request_id,
-            agent_id: AgentId::from("a1"),
-        }),
-        LinkFrame::SecretReply(SecretReply {
-            request_id,
-            agent_id: AgentId::from("a1"),
-            outcome: SecretOutcome::Ok,
-            names: Some(vec!["API_KEY".into()]),
-            forgotten: None,
-            error: None,
-        }),
-        LinkFrame::ForgeToken(ForgeToken {
-            request_id,
-            host: FORGE_HOST_GITHUB.into(),
-            token: Some(SecretValue::from("canary-forge-token")),
-        }),
+        LinkFrame::Journal(record(17, JournalBody::Steering { supported: true })),
         LinkFrame::ForgeToken(ForgeToken {
             request_id,
             host: FORGE_HOST_GITHUB.into(),
             token: None,
-        }),
-        LinkFrame::ForgeTokenReply(ForgeTokenReply {
-            request_id,
-            outcome: SecretOutcome::Failed,
-            error: Some(FORGE_TOKEN_INVALID.into()),
-        }),
-        LinkFrame::CheckoutRead(CheckoutRead {
-            request_id,
-            agent_id: AgentId::from("a1"),
-            path: "out/report.txt".into(),
-            offset: 0,
-            length: 4 * 1024 * 1024,
-            transfer_id: None,
-        }),
-        LinkFrame::CheckoutReadReply(CheckoutReadReply {
-            request_id,
-            agent_id: AgentId::from("a1"),
-            outcome: CheckoutReadOutcome::Ok,
-            piece: Some(CheckoutPiece {
-                kind: CheckoutEntryKind::Directory,
-                size: 3,
-                offset: 0,
-                data: "YWJj".into(),
-                sha256: Some("ba7816bf".into()),
-                transfer_id: "t1".into(),
-                skipped: Some(2),
-            }),
-            error: None,
         }),
         LinkFrame::CheckoutReadReply(CheckoutReadReply {
             request_id,
@@ -770,117 +1008,52 @@ fn every_frame() -> Vec<LinkFrame> {
             piece: None,
             error: Some("file-pull-not-found: out/missing".into()),
         }),
-        LinkFrame::OneShot(OneShot {
+        LinkFrame::NodeInviteReply(NodeInviteReply {
             request_id,
-            operation: OneShotOperation::Complete,
-            input: OneShotInput::Complete(OneShotCompleteInput {
-                provider_id: "codex".into(),
-                prompt: "canary-one-shot-prompt".into(),
-                system_prompt: None,
-                model: Some("gpt-5".into()),
-                effort: Some(EffortCandidates {
-                    requested: None,
-                    saved: vec!["high".into()],
-                }),
-            }),
-            profile_env: None,
-            timeout_ms: 30_000,
+            outcome: NodeInviteOutcome::Refused,
+            uri: None,
+            error: Some(format!(
+                "{}: runner is an orchestrator",
+                node_invite_link_codes::ORCHESTRATOR_MODE
+            )),
         }),
-        LinkFrame::OneShotCancel(OneShotCancel { request_id }),
-        LinkFrame::OneShotReply(OneShotReply::refused(
-            request_id,
-            OneShotOutcome::Unavailable,
-            "no-capacity",
-            "every adapter slot is busy",
-        )),
-        LinkFrame::HomeOpen(home_open()),
-        LinkFrame::HomeOpenReply(HomeOpenReply {
-            request_id,
-            workspace_id: WorkspaceId::from("ws-1"),
-            home_id: HomeId::from("home-1"),
-            outcome: HomeOpenOutcome::Ready,
-            error: None,
-        }),
-        LinkFrame::HomePush(HomePush {
-            request_id,
-            workspace_id: WorkspaceId::from("ws-1"),
-            home_id: HomeId::from("home-1"),
-        }),
-        LinkFrame::HomePushReply(HomePushReply {
-            request_id,
-            workspace_id: WorkspaceId::from("ws-1"),
-            home_id: HomeId::from("home-1"),
-            outcome: HomePushOutcome::Pushed,
-            head: Some("a".repeat(40)),
-            wip: Some("b".repeat(40)),
-            error: None,
-        }),
-        LinkFrame::HomeStop(HomeStop {
-            stop_id: "stop-1".into(),
-            workspace_id: WorkspaceId::from("ws-1"),
-            home_id: HomeId::from("home-1"),
-            reason: HomeStopReason::Moved,
-            orphaned_at: Some("20261114T140107Z".into()),
-        }),
-        LinkFrame::HomeStopAck(HomeStopAck {
-            stop_id: "stop-1".into(),
-            workspace_id: WorkspaceId::from("ws-1"),
-            home_id: HomeId::from("home-1"),
-            outcome: HomeStopOutcome::Removed,
-            orphaned: Some(HomeOrphaned {
-                head: "a".repeat(40),
-                wip: None,
-            }),
-        }),
-        LinkFrame::PtyOpen(PtyOpen {
-            terminal_id: "t1".into(),
-            workspace_id: WorkspaceId::from("ws-1"),
-            home_id: HomeId::from("home-1"),
-            mode: PtyMode::Terminal,
-            cwd: Some("src".into()),
-            command: None,
-            env: vec![PtyEnvVar {
-                key: "TERM".into(),
-                value: "xterm-256color".into(),
-            }],
-            cols: Some(80),
-            rows: Some(24),
-        }),
-        LinkFrame::PtyInput(PtyInput {
-            terminal_id: "t1".into(),
-            data: "bHMK".into(),
-        }),
-        LinkFrame::PtyResize(PtyResize {
-            terminal_id: "t1".into(),
-            cols: 120,
-            rows: 40,
-        }),
-        LinkFrame::PtyKill(PtyKill {
-            terminal_id: "t1".into(),
-        }),
-        LinkFrame::PtyAck(PtyAck {
-            terminal_id: "t1".into(),
-            seq: 3,
-        }),
-        LinkFrame::PtyOutput(PtyOutput {
-            terminal_id: "t1".into(),
-            seq: 3,
-            data: "b2sK".into(),
-            stream: Some(PtyStream::Stderr),
-        }),
-        LinkFrame::PtyExited(PtyExited {
-            terminal_id: "t1".into(),
-            exit_code: Some(0),
-            error: None,
-            exit_reason: None,
-        }),
-        LinkFrame::HomeCall(home_call()),
-        LinkFrame::HomeCallCancel(HomeCallCancel {
-            request_id: LinkId::nil(),
-        }),
-        LinkFrame::HomeCallReply(HomeCallReply::ok(LinkId::nil(), json!({ "content": "hi" }))),
-        LinkFrame::HomeEvents(home_events()),
     ]
+}
+
+fn every_frame() -> Vec<LinkFrame> {
+    let agent_id = AgentId::new();
+    let request_id = LinkId::new_v4();
+    let mut frames: Vec<LinkFrame> = LinkFrameVariant::ALL
+        .iter()
+        .map(|&variant| sample_frame(variant, &agent_id, request_id))
+        .collect();
+    frames.extend(extra_frame_shapes(&agent_id, request_id));
+    frames
+}
+
+#[test]
+fn every_frame_covers_every_link_frame_variant() {
+    let agent_id = AgentId::new();
+    let request_id = LinkId::new_v4();
+    for &variant in LinkFrameVariant::ALL {
+        let sample = sample_frame(variant, &agent_id, request_id);
+        assert_eq!(
+            LinkFrameVariant::of(&sample),
+            variant,
+            "sample_frame({variant:?}) returned the wrong LinkFrame variant"
+        );
+    }
+    let covered: std::collections::HashSet<_> =
+        every_frame().iter().map(LinkFrameVariant::of).collect();
+    let missing: Vec<_> = LinkFrameVariant::ALL
+        .iter()
+        .copied()
+        .filter(|variant| !covered.contains(variant))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "every_frame() is missing LinkFrame variants: {missing:?}"
+    );
 }
 
 fn home_events() -> HomeEvents {
@@ -1186,17 +1359,84 @@ fn every_frame_round_trips_through_the_codec() {
 #[test]
 fn frames_are_routed_to_their_lane() {
     use LinkChannel::{Control, Journal, Rpc, Script};
-    let lanes: Vec<_> = every_frame().iter().map(LinkFrame::channel).collect();
+    let mut by_tag = std::collections::BTreeMap::new();
+    for frame in every_frame() {
+        let tag = frame_tag(&frame);
+        let channel = frame.channel();
+        if let Some(prev) = by_tag.insert(tag.clone(), channel) {
+            assert_eq!(prev, channel, "conflicting lanes for {tag}");
+        }
+    }
+    let actual: Vec<(&str, LinkChannel)> = by_tag
+        .iter()
+        .map(|(tag, channel)| (tag.as_str(), *channel))
+        .collect();
     assert_eq!(
-        lanes,
+        actual,
         [
-            Control, Control, Control, Control, Control, Control, Control, Control, Control,
-            Control, Journal, Journal, Journal, Journal, Journal, Rpc, Rpc, Rpc, Rpc, Control,
-            Control, Script, Script, Script, Script, Script, Control, Control, Journal, Control,
-            Control, Control, Control, Journal, Journal, Control, Control, Control, Control,
-            Control, Control, Control, Control, Control, Script, Script, Script, Rpc, Rpc, Rpc,
-            Control, Control, Control, Control, Control, Control, Control, Control, Control,
-            Control, Control, Script, Script, Rpc, Rpc, Rpc, Script,
+            ("ack", Journal),
+            ("cancel", Control),
+            ("cancelRequest", Rpc),
+            ("capabilities", Control),
+            ("capabilitiesReply", Control),
+            ("checkoutRead", Script),
+            ("checkoutReadReply", Script),
+            ("forgeToken", Control),
+            ("forgeTokenReply", Control),
+            ("heartbeat", Control),
+            ("heartbeatReply", Control),
+            ("hello", Control),
+            ("homeCall", Rpc),
+            ("homeCallCancel", Rpc),
+            ("homeCallReply", Rpc),
+            ("homeEvents", Script),
+            ("homeOpen", Control),
+            ("homeOpenReply", Control),
+            ("homePush", Control),
+            ("homePushReply", Control),
+            ("homeStop", Control),
+            ("homeStopAck", Control),
+            ("journal", Journal),
+            ("launch", Control),
+            ("nodeInvite", Control),
+            ("nodeInviteReply", Control),
+            ("oneShot", Rpc),
+            ("oneShotCancel", Rpc),
+            ("oneShotReply", Rpc),
+            ("prompt", Control),
+            ("ptyAck", Control),
+            ("ptyExited", Script),
+            ("ptyInput", Control),
+            ("ptyKill", Control),
+            ("ptyOpen", Control),
+            ("ptyOutput", Script),
+            ("ptyResize", Control),
+            ("pushWip", Control),
+            ("pushWipReply", Control),
+            ("replayComplete", Journal),
+            ("request", Rpc),
+            ("response", Rpc),
+            ("scriptExited", Script),
+            ("scriptOutput", Script),
+            ("scriptStart", Script),
+            ("scriptStarted", Script),
+            ("scriptStop", Script),
+            ("secretForget", Control),
+            ("secretList", Control),
+            ("secretPut", Control),
+            ("secretReply", Control),
+            ("setupOutput", Script),
+            ("setupRetry", Control),
+            ("setupRetryReply", Control),
+            ("skills", Control),
+            ("skillsReply", Control),
+            ("steer", Control),
+            ("steerReply", Control),
+            ("stop", Control),
+            ("stopAck", Control),
+            ("welcome", Control),
+            ("workerStop", Control),
+            ("workerStopReply", Control),
         ]
     );
 }
@@ -1413,6 +1653,7 @@ fn launch_profile_env_never_debug_renders_its_values() {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -1455,6 +1696,7 @@ fn launch_without_a_profile_omits_profile_env() {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -1626,15 +1868,30 @@ fn script_frames_match_the_documented_wire_shapes() {
         json!({ "type": "scriptStop", "agentId": "a1", "scriptId": "s1", "spawnId": "r1" })
     );
     assert_eq!(
-        serde_json::to_value(&every_frame()[23]).unwrap(),
+        serde_json::to_value(sample_frame(
+            LinkFrameVariant::ScriptStarted,
+            &AgentId::new(),
+            LinkId::new_v4(),
+        ))
+        .unwrap(),
         json!({ "type": "scriptStarted", "agentId": "a1", "scriptId": "s1", "spawnId": "r1", "pid": 4242 })
     );
     assert_eq!(
-        serde_json::to_value(&every_frame()[24]).unwrap(),
+        serde_json::to_value(sample_frame(
+            LinkFrameVariant::ScriptOutput,
+            &AgentId::new(),
+            LinkId::new_v4(),
+        ))
+        .unwrap(),
         json!({ "type": "scriptOutput", "agentId": "a1", "scriptId": "s1", "spawnId": "r1", "seq": 0, "data": "hello\n" })
     );
     assert_eq!(
-        serde_json::to_value(&every_frame()[25]).unwrap(),
+        serde_json::to_value(sample_frame(
+            LinkFrameVariant::ScriptExited,
+            &AgentId::new(),
+            LinkId::new_v4(),
+        ))
+        .unwrap(),
         json!({ "type": "scriptExited", "agentId": "a1", "scriptId": "s1", "spawnId": "r1", "exitCode": 0 })
     );
     let refused = LinkFrame::ScriptExited(ScriptExited {
@@ -1733,9 +1990,14 @@ fn script_frames_need_protocol_8_skills_frames_12_and_push_frames_13() {
                 | LinkFrame::HomeCallReply(_)
                 | LinkFrame::HomeEvents(_)
         );
+        let setup_output = matches!(frame, LinkFrame::SetupOutput(_));
         let retry = matches!(
             frame,
             LinkFrame::SetupRetry(_) | LinkFrame::SetupRetryReply(_)
+        );
+        let node_invite = matches!(
+            frame,
+            LinkFrame::NodeInvite(_) | LinkFrame::NodeInviteReply(_)
         );
         let worker = matches!(
             frame,
@@ -1748,8 +2010,17 @@ fn script_frames_need_protocol_8_skills_frames_12_and_push_frames_13() {
                     JournalBody::WorkerSession { .. } | JournalBody::WorkerEvent { .. }
                 )
         );
-        let expected = if worker {
+        let steer = matches!(frame, LinkFrame::Steer(_) | LinkFrame::SteerReply(_))
+            || matches!(
+                frame,
+                LinkFrame::Journal(ref record) if matches!(record.body, JournalBody::Steering { .. })
+            );
+        let expected = if steer {
+            STEERING_PROTOCOL
+        } else if worker {
             AGENT_WORKERS_PROTOCOL
+        } else if node_invite {
+            NODE_INVITE_PROTOCOL
         } else if retry {
             SETUP_RETRY_PROTOCOL
         } else if home {
@@ -1766,6 +2037,8 @@ fn script_frames_need_protocol_8_skills_frames_12_and_push_frames_13() {
             SHARED_CHECKOUT_PROTOCOL
         } else if skills {
             12
+        } else if setup_output {
+            PREPARED_CHECKOUT_PROTOCOL
         } else if script {
             8
         } else {
@@ -1908,6 +2181,7 @@ fn a_launch_with_a_checkout_needs_protocol_10() {
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
+            load_recorded_session: None,
             harness_version: None,
             session_meta: None,
             warm: None,
@@ -1948,6 +2222,7 @@ fn a_launch_with_mcp_proxies_needs_protocol_11_and_carries_names_only() {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -2010,6 +2285,7 @@ fn a_launch_carries_the_harness_version_on_any_protocol() {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version,
         session_meta: None,
         warm: None,
@@ -2054,6 +2330,7 @@ fn a_launch_into_another_agents_checkout_needs_protocol_13() {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -2784,6 +3061,7 @@ fn a_launchs_git_identity_is_optional_and_closed() {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -2809,6 +3087,7 @@ fn a_launchs_git_identity_is_optional_and_closed() {
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
+            load_recorded_session: None,
             harness_version: None,
             session_meta: None,
             warm: None,
@@ -2865,6 +3144,7 @@ fn labelled_launch(labels: LaunchLabels) -> LaunchCommand {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -3355,6 +3635,7 @@ fn a_full_launch_frame_keeps_its_wire_shape() {
         }),
         new_machine: Some(MachineName("box-2".into())),
         resumed_from_disk: true,
+        load_recorded_session: Some(true),
         harness_version: Some("3.2".into()),
         session_meta: Some(LaunchSessionMeta {
             new: Some(serde_json::Map::from_iter([("n".to_owned(), json!(1))])),
@@ -3394,6 +3675,7 @@ fn a_full_launch_frame_keeps_its_wire_shape() {
         "gitIdentity": { "name": "Ada", "email": "ada@example.com" },
         "newMachine": "box-2",
         "resumedFromDisk": true,
+        "loadRecordedSession": true,
         "harnessVersion": "3.2",
         "sessionMeta": { "new": { "n": 1 }, "load": { "l": 2 } },
         "warm": { "script": "make warm", "refreshHours": 24 },
@@ -3403,4 +3685,142 @@ fn a_full_launch_frame_keeps_its_wire_shape() {
     assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     assert_eq!(serde_json::from_value::<LinkFrame>(wire).unwrap(), frame);
     assert_eq!(LinkFrame::decode(&frame.encode().unwrap()).unwrap(), frame);
+}
+
+/// `loadRecordedSession` rides on any protocol without bumping `nodeProtocol`:
+/// `None` is omitted on the wire (older backends), while `Some(true)` and
+/// `Some(false)` serialize explicitly so the machine can distinguish an
+/// explicit fresh start from an older backend. When present it is
+/// authoritative regardless of `sessionMeta`; when absent the fallback covers
+/// disk resumes, new-machine launches, and older protocol peers without
+/// inspecting provider-specific metadata keys.
+#[test]
+fn launch_load_recorded_session_wire_and_decision_contract() {
+    let obj = |v: Value| match v {
+        Value::Object(map) => map,
+        _ => unreachable!(),
+    };
+    let claude_full = LaunchSessionMeta {
+        new: Some(obj(json!({
+            "systemPrompt": "INSTRUCTIONS",
+            "claudeCode": { "options": { "disallowedTools": ["Task"] } },
+        }))),
+        load: Some(obj(json!({
+            "systemPrompt": "INSTRUCTIONS",
+            "claudeCode": { "options": { "disallowedTools": ["Task"] } },
+        }))),
+    };
+    let claude_new_only = LaunchSessionMeta {
+        new: claude_full.new.clone(),
+        load: None,
+    };
+    let codex_meta = LaunchSessionMeta {
+        new: Some(obj(json!({ "sessionTitle": "Named agent" }))),
+        load: None,
+    };
+    let future_provider_meta = LaunchSessionMeta {
+        new: Some(obj(json!({
+            "systemPrompt": "INSTRUCTIONS",
+            "customProvider": { "mode": "strict" },
+        }))),
+        load: None,
+    };
+
+    // Wire serialization: None omitted, Some(false) and Some(true) explicit,
+    // no protocol bump.
+    let mut command = labelled_launch(LaunchLabels::default());
+    assert_eq!(command.load_recorded_session, None);
+    let legacy_wire = serde_json::to_value(&command).unwrap();
+    assert!(
+        legacy_wire.get("loadRecordedSession").is_none(),
+        "{legacy_wire}"
+    );
+    assert_eq!(
+        serde_json::from_value::<LaunchCommand>(legacy_wire)
+            .unwrap()
+            .load_recorded_session,
+        None
+    );
+
+    for explicit in [false, true] {
+        command.load_recorded_session = Some(explicit);
+        assert_eq!(
+            LinkFrame::Launch(Box::new(command.clone())).min_protocol(),
+            NODE_LINK_PROTOCOLS.min
+        );
+        let wire = serde_json::to_value(&command).unwrap();
+        assert_eq!(wire["loadRecordedSession"], json!(explicit), "{wire}");
+        assert_eq!(
+            serde_json::from_value::<LaunchCommand>(wire).unwrap(),
+            command
+        );
+    }
+
+    // Explicit flag is authoritative across every provider and metadata shape.
+    for meta in [
+        None,
+        Some(claude_full.clone()),
+        Some(claude_new_only.clone()),
+        Some(codex_meta.clone()),
+        Some(future_provider_meta.clone()),
+    ] {
+        let mut reload = labelled_launch(LaunchLabels::default());
+        reload.load_recorded_session = Some(true);
+        reload.session_meta = meta.clone();
+        assert!(
+            reload.should_load_recorded_session(),
+            "Some(true) must load for meta={meta:?}"
+        );
+
+        let mut fresh = labelled_launch(LaunchLabels::default());
+        fresh.load_recorded_session = Some(false);
+        fresh.resumed_from_disk = true;
+        fresh.session_meta = meta.clone();
+        assert!(
+            !fresh.should_load_recorded_session(),
+            "Some(false) must start fresh for meta={meta:?}"
+        );
+    }
+
+    // Legacy fallback (`load_recorded_session: None` from an older head):
+    // 1. Disk resume always reloads, regardless of provider metadata.
+    for meta in [
+        None,
+        Some(claude_full.clone()),
+        Some(claude_new_only.clone()),
+        Some(codex_meta.clone()),
+        Some(future_provider_meta.clone()),
+    ] {
+        let mut resumed = labelled_launch(LaunchLabels::default());
+        resumed.resumed_from_disk = true;
+        resumed.session_meta = meta.clone();
+        assert!(
+            resumed.should_load_recorded_session(),
+            "legacy disk resume must load for meta={meta:?}"
+        );
+    }
+
+    // 2. Move to a new machine never reloads.
+    let mut moved = labelled_launch(LaunchLabels::default());
+    moved.new_machine = Some(MachineName("box-2".into()));
+    moved.session_meta = Some(claude_full.clone());
+    assert!(!moved.should_load_recorded_session());
+
+    // 3. Same-machine launch from an older head reloads when `load` is present
+    // or `new` does not inject `systemPrompt`, and skips when `new` injects
+    // `systemPrompt` without `load` (pre-restart-recovery Claude head).
+    let mut legacy_none = labelled_launch(LaunchLabels::default());
+    assert!(legacy_none.should_load_recorded_session());
+
+    legacy_none.session_meta = Some(claude_full);
+    assert!(legacy_none.should_load_recorded_session());
+
+    legacy_none.session_meta = Some(codex_meta);
+    assert!(legacy_none.should_load_recorded_session());
+
+    legacy_none.session_meta = Some(claude_new_only);
+    assert!(!legacy_none.should_load_recorded_session());
+
+    legacy_none.session_meta = Some(future_provider_meta);
+    assert!(!legacy_none.should_load_recorded_session());
 }

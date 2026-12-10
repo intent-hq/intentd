@@ -13,7 +13,52 @@ use std::time::Duration;
 use intent_core::{AgentId, Error, Result, WorkspaceId};
 use sqlx::Row;
 
+use crate::keyed_job_repo::{KeyedKind, KeyedKindSql};
 use crate::{Lease, LeaseKeeper, Store};
+
+/// The job kind for per-child completion delivery (`completion.child`, key:
+/// child agent id).
+pub const COMPLETION_CHILD_JOB_KIND: &str = "completion.child";
+
+/// The job kind for delegation-group aggregated wake delivery
+/// (`completion.group`, key: group id).
+pub const COMPLETION_GROUP_JOB_KIND: &str = "completion.group";
+
+/// Reconcile for `completion.child`: startup seeding creates recovery rows
+/// (`insert_missing` is empty); orphan rows whose child has neither an armed
+/// watch nor an undelivered delegation group as parent are deleted.
+pub const COMPLETION_CHILD_KEYED_KIND: KeyedKind = KeyedKind {
+    kind: COMPLETION_CHILD_JOB_KIND,
+    sqlite: KeyedKindSql {
+        insert_missing: "",
+        delete_orphans: "DELETE FROM job WHERE kind = 'completion.child' \
+            AND NOT EXISTS (SELECT 1 FROM completion_watch WHERE child_agent_id = job.job_key) \
+            AND NOT EXISTS (SELECT 1 FROM delegation_group WHERE parent_agent_id = job.job_key AND delivered = 0)",
+    },
+    postgres: KeyedKindSql {
+        insert_missing: "",
+        delete_orphans: "DELETE FROM job WHERE tenant_id = $1 AND kind = 'completion.child' \
+            AND NOT EXISTS (SELECT 1 FROM completion_watch WHERE tenant_id = $1 AND child_agent_id = job.job_key) \
+            AND NOT EXISTS (SELECT 1 FROM delegation_group WHERE tenant_id = $1 AND parent_agent_id = job.job_key AND delivered = 0)",
+    },
+};
+
+/// Reconcile for `completion.group`: startup seeding creates recovery rows
+/// (`insert_missing` is empty); orphan rows whose group is gone or delivered
+/// are deleted.
+pub const COMPLETION_GROUP_KEYED_KIND: KeyedKind = KeyedKind {
+    kind: COMPLETION_GROUP_JOB_KIND,
+    sqlite: KeyedKindSql {
+        insert_missing: "",
+        delete_orphans: "DELETE FROM job WHERE kind = 'completion.group' \
+            AND NOT EXISTS (SELECT 1 FROM delegation_group WHERE group_id = job.job_key AND delivered = 0)",
+    },
+    postgres: KeyedKindSql {
+        insert_missing: "",
+        delete_orphans: "DELETE FROM job WHERE tenant_id = $1 AND kind = 'completion.group' \
+            AND NOT EXISTS (SELECT 1 FROM delegation_group WHERE tenant_id = $1 AND group_id = job.job_key AND delivered = 0)",
+    },
+};
 
 /// Persisted completion-watch row (mirrors the in-memory `CompletionWatch`).
 #[derive(Debug, Clone)]
@@ -483,6 +528,12 @@ impl crate::SqliteStore {
                 .map_err(|e| {
                     Error::Internal(format!("settle delegation_group delete failed: {e}"))
                 })?;
+            crate::keyed_job_repo::delete_keyed_job_tx(
+                &mut tx,
+                COMPLETION_GROUP_JOB_KIND,
+                group_id,
+            )
+            .await?;
             tx.commit().await.map_err(|e| {
                 Error::Internal(format!("settle delegation_group commit failed: {e}"))
             })?;

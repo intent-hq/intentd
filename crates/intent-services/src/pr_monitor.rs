@@ -1,5 +1,6 @@
 //! Centralized PR monitoring (`ws.pr.monitor`). An agent registers a watch on
-//! one pull request and the daemon polls it from a SINGLE loop, diffing each
+//! one pull request and the daemon polls it through keyed `pr.monitor` jobs
+//! (`crate::pr_monitor_job`, one row per monitored PR), diffing each
 //! refreshed merge-requirements checklist against the persisted EMIT baseline
 //! — the PR state as of the last delivered wake (or registration).
 //!
@@ -16,37 +17,23 @@
 //! Cancellation (`cancelled`) is excluded from list surfaces; a user/FE
 //! cancel notifies the owning agent, an agent's own cancel does not.
 //!
-//! Monitors persist to the `pr_monitor` table and rehydrate at boot
-//! ([`Services::rehydrate_pr_monitors`]): every resumed monitor polls
-//! promptly, and anything that changed while the daemon was down — including
-//! a pending emit that was persisted but never delivered — fires immediately,
-//! without debounce. Debounce applies again from the next change onward.
+//! Monitors persist to the `pr_monitor` table and perform stateless catch-up
+//! from stored `lastPolledAt` stamps: every resumed monitor polls promptly,
+//! and anything that changed while the daemon was down — including a pending
+//! emit that was persisted but never delivered — fires immediately, without
+//! debounce. Debounce applies again from the next change onward.
 //!
-//! The loop's forge request rate is planned against
-//! `prMonitor.hourlyRequestBudget` rather than growing with the number of
-//! monitored PRs: the loop keeps ticking every `prMonitor.pollSeconds`, but
-//! each distinct PR is revisited on the **effective** interval
-//! ([`effective_pr_monitor_interval_secs`]) and each tick fetches at most a
-//! capped, oldest-first subset of the due PRs
-//! ([`pr_monitor_fetches_per_tick`]), so a large monitor set is spread
-//! across ticks instead of burst-fetched. The budget is a **cost model**
-//! that derives the cadence (each PR poll costed at
-//! [`PR_MONITOR_REQUESTS_PER_POLL`] REST calls), not a hard ceiling: no
-//! request is counted or blocked against it, and actual spend can differ
-//! (the 3-call unit is a single-page estimate: a multi-page review list or
-//! a degraded-path REST fallback costs more; GraphQL reads ride their own
-//! quota). Ahead of genuine exhaustion, each due-sweep tick also consults the
-//! shared quota probe and stretches the interval further when
-//! the projected spend to the window's reset would exceed
-//! `prMonitor.quotaSharePercent` of the REMAINING quota
-//! ([`plan_quota_cadence`]) — and defers every poll until the window
-//! resets once that share cannot pay for a single fetch. The quota is
-//! shared with agents' own `gh` use and the PR-refresh sweep, so the
-//! monitor slows down before the shared rate-limit gate has to stop it; a
-//! host without the signal plans on the hourly budget alone. Genuine
-//! quota exhaustion is handled by the shared rate-limit gate instead. The
-//! debounce window is evaluated at that effective cadence, so a wake may
-//! arrive up to one effective interval late.
+//! Background forge spend is governed by the shared store-backed forge budget
+//! (`crate::forge_budget`, keyed per tenant and forge instance): each PR
+//! monitor poll reserves [`PR_MONITOR_REQUESTS_PER_POLL`] tokens and settles
+//! against actual HTTP attempts. `prMonitor.hourlyRequestBudget` sets the
+//! steady refill rate and `prMonitor.quotaSharePercent` caps the refill rate
+//! against the shared quota probe's remaining requests until reset. When the
+//! bucket is empty, under a list hold, or paused for a rate-limit response,
+//! the job defers cleanly without a forge call, failure, or `lastError`.
+//! Explicit Check/Flush controls (`prMonitor.flush`) run inline under the PR
+//! key's `job.pr.monitor` lease, waiting for a held lease up to the flush
+//! timeout before reporting "in progress".
 //!
 //! Actual spend on a quiet PR is lower than the cost model: every sweep
 //! poll issues `get_pr`, but the sub-reads (merge-requirements probe,
@@ -79,21 +66,17 @@ use intent_core::{
     now_iso, parse_iso, AgentId, AgentStatus, Error, PrMonitor, PrMonitorId, PrMonitorState,
     PullRequestInfo, PullRequestStatus, Result, WorkspaceId,
 };
-use intent_sourcecontrol::{
-    PrObservation, PrState, PullRequest, RateLimitStatus, RepoRef, SourceControl,
-};
+use intent_sourcecontrol::{PrObservation, PrState, PullRequest, RepoRef, SourceControl};
 use intent_store::{NewEvent, PrMonitorListEntry, PrMonitorPollUpdate, QuotaWrite};
 use serde_json::{json, Value};
 
 use crate::feature_ports::CancelSettlement;
 use crate::pr_ops::{self, MergeRequirements};
-use crate::rate_limit::RATE_LIMIT_MAX_PAUSE;
 use crate::workspace_status::MonitorPrSignals;
 use crate::{publish_event, system_actor, Services};
 
 // Compiled storage/read primitives; the admitted caller directory wires these later.
 mod observation_feed;
-mod poll_lease;
 #[expect(
     dead_code,
     reason = "qualified reads await admitted caller-directory wiring"
@@ -113,19 +96,6 @@ use intent_core::config::{
     MIN_PR_MONITOR_POLL_SECONDS, MIN_PR_MONITOR_QUOTA_SHARE_PERCENT,
 };
 
-/// Which active monitors one sweep considers: every monitor (deterministic
-/// test sweeps), the due set (the loop tick), or one workspace's monitors
-/// older than a minimum age (the `agent:idle` nudge).
-#[derive(Clone, Debug)]
-pub(crate) enum SweepScope {
-    All,
-    Due,
-    Nudge {
-        workspace_id: WorkspaceId,
-        min_age_secs: u64,
-    },
-}
-
 /// Whether `last_polled_at` lies within `secs` of `now`. A missing or
 /// malformed stamp counts as never polled.
 pub(crate) fn polled_within(
@@ -138,180 +108,20 @@ pub(crate) fn polled_within(
     })
 }
 
-/// Forge REST calls one distinct-PR poll is COSTED at on the steady-state
-/// GitHub path: the PR read, the reviews list, and the conversation-comment
-/// list — a single-page estimate. The merge-requirements probe, review
-/// decision, and review threads ride GraphQL (its own quota); the REST
-/// check-runs read is a fallback taken only when the probe fails. This is
-/// the unit of the `prMonitor.hourlyRequestBudget` cost model — a planning
-/// constant for the cadence math, not a measured or enforced per-poll spend
-/// (a PR whose review list spans several REST pages, or a degraded poll
-/// taking a REST fallback, issues more calls than this; nothing counts them
-/// against the budget).
+/// Forge REST calls one distinct-PR poll reserves from the shared forge budget
+/// on the steady-state GitHub path: the PR read, the reviews list, and the
+/// conversation-comment list — a single-page estimate settled against actual
+/// HTTP attempts after the poll.
 pub(crate) const PR_MONITOR_REQUESTS_PER_POLL: u64 = 3;
 
-/// The effective per-PR poll interval (seconds) for `distinct_prs` monitored
-/// PRs: the configured `poll_secs`, stretched so that revisiting every PR
-/// at that interval is MODELLED to spend at most `hourly_budget` REST calls
-/// per hour — `max(poll_secs, ceil(distinct_prs × PR_MONITOR_REQUESTS_PER_POLL
-/// × 3600 / hourly_budget))`. Both inputs are clamped to their floors first
-/// (the budget's ceiling is applied by the settings getter). At the defaults
-/// (60s, 1500/h) up to 8 PRs keep the configured 60s; 10 PRs → 72s, 20 PRs
-/// → 144s. The budget is a cost model that sets the cadence; it is not a
-/// limiter that counts or blocks requests.
-pub(crate) fn effective_pr_monitor_interval_secs(
-    distinct_prs: usize,
-    poll_secs: u64,
-    hourly_budget: u64,
-) -> u64 {
-    let poll_secs = poll_secs.max(MIN_PR_MONITOR_POLL_SECONDS);
-    let hourly_budget = hourly_budget.max(MIN_PR_MONITOR_HOURLY_REQUEST_BUDGET);
-    let needed = (distinct_prs as u64)
-        .saturating_mul(PR_MONITOR_REQUESTS_PER_POLL)
-        .saturating_mul(3600)
-        .div_ceil(hourly_budget);
-    poll_secs.max(needed)
-}
+/// Default maximum wait for an explicit Check/Flush control (`prMonitor.flush`)
+/// when another poll or flush holds the PR key's `job.pr.monitor` lease before
+/// reporting "in progress".
+pub(crate) const PR_MONITOR_FLUSH_LEASE_WAIT: Duration = Duration::from_secs(10);
 
-/// The forge's remaining quota as read by the tick's quota probe,
-/// reduced to what the cadence math needs: the requests left in the window
-/// and how long the window still runs. Absent whenever the probe failed or
-/// the host lacks either signal, in which case the cadence falls back to
-/// the hourly-budget model alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct QuotaWindow {
-    /// Requests left in the current window.
-    pub(crate) remaining: u64,
-    /// Seconds until the window resets, clamped into
-    /// `[1, RATE_LIMIT_MAX_PAUSE]` — a reset already in the past (the
-    /// window turned over between the forge's stamp and our read) is not a
-    /// usable projection horizon and reads as absent.
-    pub(crate) reset_in_secs: u64,
-}
-
-impl QuotaWindow {
-    /// Reduce a probe result to a window, given the current unix time.
-    pub(crate) fn from_status(status: &RateLimitStatus, now_unix: u64) -> Option<Self> {
-        let remaining = status.remaining?;
-        let reset_in_secs = status.reset_at?.saturating_sub(now_unix);
-        (reset_in_secs > 0).then_some(Self {
-            remaining,
-            reset_in_secs: reset_in_secs.min(RATE_LIMIT_MAX_PAUSE.as_secs()),
-        })
-    }
-}
-
-/// What the remaining forge quota lets one due-sweep tick plan
-/// ([`plan_quota_cadence`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum QuotaCadence {
-    /// Poll each PR no more often than this many seconds (tick-aligned).
-    Interval(u64),
-    /// The allowed share cannot pay for a single fetch: nothing is due —
-    /// however stale, catch-up-marked or never-polled — until the window
-    /// resets, `reset_in_secs` from this tick's probe.
-    DeferUntilReset { reset_in_secs: u64 },
-}
-
-/// The cadence the monitor loop last logged, so a change (interval to
-/// interval, interval to deferral and back) is logged once — never per tick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LoggedCadence {
-    /// The effective per-PR poll interval, in seconds.
-    Interval(u64),
-    /// Polling deferred until the quota window resets.
-    Deferred,
-}
-
-/// Plan the per-PR cadence that keeps the PROJECTED spend until the window
-/// resets — `distinct_prs × PR_MONITOR_REQUESTS_PER_POLL × reset_in_secs /
-/// interval` — within `share_percent` of the remaining quota (the share is
-/// clamped into its catalog range first). With `allowed = remaining ×
-/// share / 100` requests:
-///
-/// - `allowed < PR_MONITOR_REQUESTS_PER_POLL` — the share cannot cover even
-///   one fetch: [`QuotaCadence::DeferUntilReset`]. A deferral is measured
-///   from NOW (this tick's probe), never from a monitor's `lastPolledAt`:
-///   an interval anchored on a stale stamp would fall due inside the
-///   window as the horizon shrinks, and would not bind catch-up rows at
-///   all.
-/// - otherwise [`QuotaCadence::Interval`]`(ceil(distinct_prs × 3 ×
-///   reset_in_secs / allowed))`, rounded UP to a whole number of
-///   `poll_secs` ticks (the revisit lands on a tick boundary anyway, and
-///   tick alignment keeps the once-per-change cadence INFO from re-logging
-///   every tick as `remaining` drifts).
-///
-/// The plan is monotone non-increasing in `remaining`: less quota never
-/// polls sooner (a deferral counts as slower than any interval). The
-/// `pollSeconds` floor is the caller's: it takes the max with the
-/// hourly-budget cadence, which is never below the configured cadence. A
-/// `None` window (probe failed, host without the signal, reset already
-/// passed) or no monitored PR plans nothing — the caller keeps today's
-/// hourly-budget formula.
-pub(crate) fn plan_quota_cadence(
-    distinct_prs: usize,
-    poll_secs: u64,
-    window: Option<QuotaWindow>,
-    share_percent: u64,
-) -> Option<QuotaCadence> {
-    let window = window?;
-    if distinct_prs == 0 {
-        return None;
-    }
-    let poll_secs = poll_secs.max(MIN_PR_MONITOR_POLL_SECONDS);
-    let share_percent = share_percent.clamp(
-        MIN_PR_MONITOR_QUOTA_SHARE_PERCENT,
-        MAX_PR_MONITOR_QUOTA_SHARE_PERCENT,
-    );
-    let allowed = window.remaining.saturating_mul(share_percent) / 100;
-    if allowed < PR_MONITOR_REQUESTS_PER_POLL {
-        return Some(QuotaCadence::DeferUntilReset {
-            reset_in_secs: window.reset_in_secs,
-        });
-    }
-    let needed = (distinct_prs as u64)
-        .saturating_mul(PR_MONITOR_REQUESTS_PER_POLL)
-        .saturating_mul(window.reset_in_secs)
-        .div_ceil(allowed);
-    Some(QuotaCadence::Interval(
-        needed.div_ceil(poll_secs).saturating_mul(poll_secs),
-    ))
-}
-
-/// How many distinct PRs one due-sweep tick may fetch so that `distinct_prs`
-/// PRs each get revisited about once per `effective_secs` while the loop
-/// ticks every `poll_secs`: `ceil(distinct_prs × poll_secs / effective_secs)`,
-/// never below 1. Equals `distinct_prs` whenever the interval is not
-/// stretched, so small monitor sets keep polling everything due each tick.
-///
-/// Once the interval spaces successive fetches further apart than one tick
-/// (`effective_secs / distinct_prs > poll_secs`), the minimum of one would
-/// let a stale backlog — a restart, a long outage, a quota-stretched
-/// interval — drain one PR per tick and spend the whole planned interval's
-/// worth of requests in a few minutes. So the tick fetches NOTHING while
-/// the newest `lastPolledAt` across the active monitors
-/// (`newest_anchor_age_secs`; `None` = nothing ever polled) is younger than
-/// that spacing: the backlog drains one fetch per spacing, i.e. within the
-/// budget the interval was planned against. The hold is measured from the
-/// stamps, so it survives a restart and needs no spend counter.
-pub(crate) fn pr_monitor_fetches_per_tick(
-    distinct_prs: usize,
-    poll_secs: u64,
-    effective_secs: u64,
-    newest_anchor_age_secs: Option<u64>,
-) -> usize {
-    let effective_secs = effective_secs.max(1);
-    let spacing = effective_secs.div_ceil((distinct_prs as u64).max(1));
-    if spacing > poll_secs && newest_anchor_age_secs.is_some_and(|age| age < spacing) {
-        return 0;
-    }
-    (distinct_prs as u64)
-        .saturating_mul(poll_secs)
-        .div_ceil(effective_secs)
-        .max(1)
-        .try_into()
-        .unwrap_or(usize::MAX)
-}
+/// Retry cadence while waiting for a held `job.pr.monitor` lease during
+/// Check/Flush.
+pub(crate) const PR_MONITOR_FLUSH_LEASE_POLL: Duration = Duration::from_millis(50);
 
 /// The distinct `(owner, repo, pr)` identity a sweep dedupes fetches on.
 /// Forge slugs are case-insensitive, so the key is the [`RepoRef`] identity
@@ -319,118 +129,13 @@ pub(crate) fn pr_monitor_fetches_per_tick(
 /// identity) and case-variant siblings share a fetch.
 type PrKey = (String, String, i64);
 
-fn pr_key(m: &PrMonitor) -> PrKey {
+pub(crate) fn pr_key(m: &PrMonitor) -> PrKey {
     pr_key_for(&m.repo(), m.pr_number)
 }
 
 fn pr_key_for(repo_ref: &RepoRef, pr_number: i64) -> PrKey {
     let (owner, name) = repo_ref.identity_parts();
     (owner, name, pr_number)
-}
-
-/// One active monitor as the due-sweep sees it: its staleness anchor (parsed
-/// `lastPolledAt`; registration and re-registration fetch their own baseline
-/// and stamp the field; `None` = never polled, sorts oldest), whether its
-/// restart catch-up marker is still unattempted, and whether another fresh
-/// read saw its PR move since the monitor's last read ([`ObservationFeed`]).
-#[derive(Clone)]
-pub(crate) struct DueCandidate {
-    pub(crate) anchor: Option<time::OffsetDateTime>,
-    pub(crate) catch_up: bool,
-    pub(crate) observed: bool,
-    pub(crate) interval: time::Duration,
-    pub(crate) monitor: PrMonitor,
-}
-
-/// Whether a monitor's catch-up marker still exempts it from the freshness
-/// check: marked by boot rehydration at `marked_at` and not yet ATTEMPTED
-/// since (its `lastPolledAt` predates the mark). A failed post-restart
-/// attempt stamps `lastPolledAt` past the mark, so the monitor rejoins the
-/// normal cadence — the marker itself survives until a successful poll
-/// consumes it, keeping the undebounced-delivery guarantee for that poll.
-fn catch_up_unattempted(
-    monitor: &PrMonitor,
-    catch_up: &HashMap<PrMonitorId, time::OffsetDateTime>,
-) -> bool {
-    catch_up.get(&monitor.monitor_id).is_some_and(|marked_at| {
-        monitor
-            .last_polled_at
-            .as_deref()
-            .and_then(parse_iso)
-            .is_none_or(|at| at <= *marked_at)
-    })
-}
-
-/// Pick the monitors one due-sweep tick polls. Monitors are grouped per
-/// distinct PR: a PR's anchor is the OLDEST anchor among its sibling
-/// monitors; the fastest interested workspace supplies the idle interval.
-/// A PR is due when its anchor exceeds both that interval and the global
-/// budget/configuration floor `interval` (or
-/// missing, or any sibling is catch-up-unattempted, or another read observed
-/// the PR move — [`ObservationFeed`]). Due PRs are ordered observed first,
-/// then oldest anchor first (PR key breaks ties), the first `cap` are kept —
-/// never fewer than the observed PRs, which a spacing hold or a small cap
-/// must not leave showing a lifecycle the workspace PR state already moved
-/// past — and EVERY active monitor on a kept PR is returned in that order — siblings
-/// share the one fetch and leave the tick with aligned `lastPolledAt`
-/// stamps, so a PR is fetched once per interval however many agents watch
-/// it and however staggered their registrations were.
-pub(crate) fn select_due_pr_monitors(
-    candidates: Vec<DueCandidate>,
-    now: time::OffsetDateTime,
-    interval: time::Duration,
-    cap: usize,
-) -> Vec<PrMonitor> {
-    struct Group {
-        anchor: Option<time::OffsetDateTime>,
-        catch_up: bool,
-        observed: bool,
-        interval: time::Duration,
-        monitors: Vec<PrMonitor>,
-    }
-    let mut index: HashMap<PrKey, usize> = HashMap::new();
-    let mut groups: Vec<(PrKey, Group)> = Vec::new();
-    for c in candidates {
-        let key = pr_key(&c.monitor);
-        if let Some(&i) = index.get(&key) {
-            let group = &mut groups[i].1;
-            if c.anchor < group.anchor {
-                group.anchor = c.anchor;
-            }
-            group.catch_up |= c.catch_up;
-            group.observed |= c.observed;
-            group.interval = group.interval.min(c.interval);
-            group.monitors.push(c.monitor);
-        } else {
-            index.insert(key.clone(), groups.len());
-            groups.push((
-                key,
-                Group {
-                    anchor: c.anchor,
-                    catch_up: c.catch_up,
-                    observed: c.observed,
-                    interval: c.interval,
-                    monitors: vec![c.monitor],
-                },
-            ));
-        }
-    }
-    let mut due: Vec<(bool, Option<time::OffsetDateTime>, PrKey, Vec<PrMonitor>)> = groups
-        .into_iter()
-        .filter(|(_, g)| {
-            g.catch_up
-                || g.observed
-                || g.anchor
-                    .is_none_or(|at| now - at >= interval.max(g.interval))
-        })
-        .map(|(key, g)| (!g.observed, g.anchor, key, g.monitors))
-        .collect();
-    due.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
-    let observed = due.iter().filter(|(unobserved, ..)| !unobserved).count();
-    due.into_iter()
-        .take(cap.max(observed))
-        .flat_map(|(.., monitors)| monitors)
-        .collect()
 }
 
 /// Upper bound on one shared `(repo, pr)` forge fetch within a sweep —
@@ -457,7 +162,8 @@ pub(crate) const PR_MONITOR_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const OVERLAP_LISTING_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One sweep's open-PR files listing per repository (`None`: unreadable).
-type OverlapListings = HashMap<RepoRef, Option<Arc<intent_sourcecontrol::OpenPrFilesListing>>>;
+pub(crate) type OverlapListings =
+    HashMap<RepoRef, Option<Arc<intent_sourcecontrol::OpenPrFilesListing>>>;
 
 /// Max-latency bound on the debounce hold, in debounce windows: a PR that
 /// never goes quiet (a long CI matrix flipping one check at a time, an active
@@ -466,50 +172,10 @@ type OverlapListings = HashMap<RepoRef, Option<Arc<intent_sourcecontrol::OpenPrF
 /// debounce-with-max-wait, so a wake can be late but never starved.
 pub(crate) const PR_MONITOR_DEBOUNCE_MAX_WAIT_FACTOR: i32 = 5;
 
-/// Monitors whose next poll must deliver WITHOUT waiting out the debounce
-/// window, keyed to the instant they were marked: populated by boot
-/// rehydration so a baseline that moved (or a pending emit that was persisted
-/// but never delivered) while the daemon was down fires immediately. Shared
-/// across [`Services`] clones; an entry is consumed by the first poll that
-/// acts on it. The mark time lets the due-sweep exempt a monitor from the
-/// freshness check only until its first post-restart ATTEMPT
-/// ([`catch_up_unattempted`]), so a failing fetch cannot keep it perpetually
-/// due and starve the rotation.
-pub(crate) type PrMonitorCatchUp = Arc<Mutex<HashMap<PrMonitorId, time::OffsetDateTime>>>;
-
-/// A monitor's last `changed` wake that went into its owner's queue instead
-/// of starting a turn — the one entry a newer wake for the same monitor may
-/// replace ([`Services::replace_queued_pr_monitor_wake`]).
-///
-/// The emit baseline advances when a wake is QUEUED, not when the agent
-/// reads it, so the next wake's own change list only covers what moved
-/// after the queued one. Replacing the queued wake with it would lose the
-/// queued wake's changes; the replacement is instead rendered against
-/// `reported_baseline` — the baseline the queued wake was diffed from, i.e.
-/// the PR state the agent last actually read about.
-///
-/// Anything else that resets the baseline (re-registration, adoption, a
-/// qualified refresh, cancellation) forgets the record
-/// ([`Services::forget_queued_pr_monitor_wake`]): the agent has just read the
-/// PR state, so the queued wake is no longer the last report it saw. A wake
-/// that started a turn directly is delivered and records nothing.
-///
-/// In memory only, shared across [`Services`] clones. After a restart the
-/// rehydrated queue entry has no record, so a newer wake queues behind it
-/// (both delivered, the pre-fix behavior) rather than guessing its baseline.
-#[derive(Debug, Clone)]
-pub(crate) struct QueuedPrMonitorWake {
-    agent_id: AgentId,
-    message_id: String,
-    /// The emit baseline the queued wake was rendered against.
-    reported_baseline: Option<String>,
-}
-
-/// See [`QueuedPrMonitorWake`].
-pub(crate) type PrMonitorQueuedWakes = Arc<Mutex<HashMap<PrMonitorId, QueuedPrMonitorWake>>>;
-
 /// What [`Services::replace_queued_pr_monitor_wake`] did with the
-/// monitor's queued `changed` wake.
+/// monitor's queued `changed` wake (persisted on `pr_monitor` as
+/// `queued_wake_message_id` / `queued_wake_baseline` so replacement survives
+/// restarts and owner takeovers).
 enum QueuedWakeReplacement {
     /// Nothing replaced: deliver the wake as rendered, keeping both.
     None,
@@ -1308,7 +974,7 @@ fn retain_pr_cache(
 /// The sweep's retention pass: [`retain_pr_cache`] against the active
 /// monitors, so the entries of monitors cancelled or completed since the
 /// last write stop being exempt.
-fn prune_pr_cache(cache: &PrCache, monitored: &HashSet<PrKey>) {
+pub(crate) fn prune_pr_cache(cache: &PrCache, monitored: &HashSet<PrKey>) {
     retain_pr_cache(&mut cache.lock().unwrap(), monitored, Instant::now());
 }
 
@@ -1793,7 +1459,7 @@ fn actionable_pending_changes(m: &PrMonitor) -> Vec<String> {
 /// polling: obsolete ancestry-only sets are cleared, while legacy accumulated
 /// actionable logs are delivered rather than silently discarded. Pre-coalescing
 /// rows had `baseline_snapshot = last_snapshot` backfilled by migration.
-fn pending_survives_recompute(m: &PrMonitor) -> bool {
+pub(crate) fn pending_survives_recompute(m: &PrMonitor) -> bool {
     let parse = |s: &Option<String>| -> Option<PrMonitorSnapshot> {
         s.as_deref().and_then(|s| serde_json::from_str(s).ok())
     };
@@ -2664,7 +2330,7 @@ impl Services {
             .read_pr_with_fetched(repo_ref, number, PrReadPolicy::Serve { max_age })
             .await?;
         if fetched {
-            self.observe_pr_record(repo_ref, &entry.pr);
+            self.observe_pr_record(repo_ref, &entry.pr).await;
         }
         if let Err(e) = self
             .fold_served_pr(
@@ -2688,13 +2354,13 @@ impl Services {
     }
 
     /// Feed a PR record another path just read fresh from the forge (the
-    /// workspace PR refresh, an on-demand serve) to the monitor sweep: when
+    /// workspace PR refresh, an on-demand serve) to the `pr.monitor` job: when
     /// it shows a monitored PR in a lifecycle the monitor has not read yet,
-    /// the PR is marked and the loop is kicked so the monitor polls it now
-    /// rather than on its idle cadence ([`ObservationFeed`]). This keeps the
-    /// monitor card and wake in step with the workspace PR pill, which the
-    /// same read updates.
-    pub(crate) fn observe_pr_record(&self, repo_ref: &RepoRef, pr: &PullRequest) {
+    /// the PR is marked and its `pr.monitor` job row is woken (`wake_job`) so
+    /// the runner polls it now rather than on its idle cadence
+    /// ([`ObservationFeed`]). This keeps the monitor card and wake in step
+    /// with the workspace PR pill, which the same read updates.
+    pub(crate) async fn observe_pr_record(&self, repo_ref: &RepoRef, pr: &PullRequest) {
         let key = pr_key_for(repo_ref, pr.number.cast_signed());
         if self.pr_monitor_feed.lock().unwrap().observe(key, pr) {
             tracing::debug!(
@@ -2702,16 +2368,30 @@ impl Services {
                 repo = %repo_ref.name,
                 pr_number = pr.number,
                 state = ?pr.state,
-                "pr monitor: another read saw a monitored PR move; polling it now"
+                "pr monitor: another read saw a monitored PR move; waking its job"
             );
-            self.pr_monitor_kick.notify_one();
+            let job_key = intent_store::legacy_github_pr_monitor_job_key(
+                &repo_ref.owner,
+                &repo_ref.name,
+                pr.number,
+            );
+            if let Err(error) = self
+                .wake_job(crate::pr_monitor_job::PR_MONITOR_JOB, &job_key)
+                .await
+            {
+                tracing::debug!(
+                    key = %job_key,
+                    %error,
+                    "pr monitor: waking job after observation failed"
+                );
+            }
         }
     }
 
     /// [`Self::observe_pr_record`] for a read that updates one monitor only
     /// (registration, check-now): seeds a missing baseline, otherwise
     /// observes ([`ObservationFeed::seed_or_observe`]).
-    fn seed_or_observe_pr_record(&self, repo_ref: &RepoRef, pr: &PullRequest) {
+    async fn seed_or_observe_pr_record(&self, repo_ref: &RepoRef, pr: &PullRequest) {
         let key = pr_key_for(repo_ref, pr.number.cast_signed());
         if self
             .pr_monitor_feed
@@ -2719,14 +2399,28 @@ impl Services {
             .unwrap()
             .seed_or_observe(key, pr)
         {
-            self.pr_monitor_kick.notify_one();
+            let job_key = intent_store::legacy_github_pr_monitor_job_key(
+                &repo_ref.owner,
+                &repo_ref.name,
+                pr.number,
+            );
+            if let Err(error) = self
+                .wake_job(crate::pr_monitor_job::PR_MONITOR_JOB, &job_key)
+                .await
+            {
+                tracing::debug!(
+                    key = %job_key,
+                    %error,
+                    "pr monitor: waking job after seed observation failed"
+                );
+            }
         }
     }
 
     /// Project a monitor observation into existing same-head workspace/root
     /// copies without replacing newer REST fields or making another forge call.
     /// Monitor-only PRs are projected separately from the persisted snapshot.
-    async fn project_monitor_queue(&self, repo_ref: &RepoRef, entry: &PrCacheEntry) {
+    pub(crate) async fn project_monitor_queue(&self, repo_ref: &RepoRef, entry: &PrCacheEntry) {
         if let Err(error) = self
             .fold_served_pr(
                 repo_ref,
@@ -2782,12 +2476,10 @@ impl Services {
             .clamp(1, MAX_PR_MONITORS_PER_AGENT)
     }
 
-    /// The tick cadence of the centralized monitor loop and the per-PR poll
-    /// interval floor (`prMonitor.pollSeconds`), clamped to
+    /// The per-PR poll interval floor (`prMonitor.pollSeconds`), clamped to
     /// [`MIN_PR_MONITOR_POLL_SECONDS`]. Read live from the settings registry
-    /// on every tick so a config change applies without a restart; an
-    /// explicit override wins when wired. The interval a PR is actually
-    /// revisited on is [`effective_pr_monitor_interval_secs`].
+    /// on every job run so a config change applies without a restart; an
+    /// explicit override wins when wired.
     pub(crate) fn pr_monitor_poll_interval(&self) -> Duration {
         let secs = self
             .pr_monitor_poll_seconds
@@ -2824,94 +2516,6 @@ impl Services {
                 MIN_PR_MONITOR_QUOTA_SHARE_PERCENT,
                 MAX_PR_MONITOR_QUOTA_SHARE_PERCENT,
             )
-    }
-
-    /// The tick's one shared quota probe, reduced to the window
-    /// the cadence plans on ([`QuotaWindow`]). `probed` is a status an
-    /// earlier step of the same tick already paid for (the early lift,
-    /// [`Services::maybe_lift_rate_limit_pause`]) — reused rather than
-    /// probed again, so a tick never spends more than one probe. A failed
-    /// probe is logged at DEBUG and reads as no window: the cadence falls
-    /// back to the hourly-budget model, exactly as before the probe existed.
-    async fn pr_monitor_quota_window(
-        &self,
-        sc: &Arc<dyn SourceControl>,
-        probed: Option<RateLimitStatus>,
-    ) -> Option<QuotaWindow> {
-        let status = match probed {
-            Some(status) => status,
-            None => self.forge_quota_probe(sc.as_ref()).await?,
-        };
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        QuotaWindow::from_status(&status, now_unix)
-    }
-
-    /// Log a quota deferral at INFO once per deferral run (never per tick):
-    /// the share of the remaining quota cannot pay for one fetch, so no PR
-    /// is polled until the window resets. The next interval cadence logs
-    /// again when polling resumes.
-    fn note_pr_monitor_deferral(&self, distinct_prs: usize, window: QuotaWindow) {
-        let mut last = self.pr_monitor_logged_interval.lock().unwrap();
-        if *last == Some(LoggedCadence::Deferred) {
-            return;
-        }
-        *last = Some(LoggedCadence::Deferred);
-        tracing::info!(
-            distinct_prs,
-            quota_remaining = window.remaining,
-            quota_reset_in_secs = window.reset_in_secs,
-            quota_share_percent = self.pr_monitor_quota_share_percent(),
-            "pr monitor: {distinct_prs} distinct PRs monitored, polling deferred until the forge \
-             quota window resets in {}s ({} requests left; the configured share does not cover \
-             one fetch)",
-            window.reset_in_secs,
-            window.remaining
-        );
-    }
-
-    /// Log the effective per-PR interval at INFO once per change (never per
-    /// tick), so the daemon log shows when the monitored-PR count — or a
-    /// running-low forge quota (`quota`, present only when the remaining
-    /// quota is what stretched the interval past the hourly-budget cadence
-    /// `budget_secs`) — stretched the cadence and back.
-    fn note_pr_monitor_cadence(
-        &self,
-        distinct_prs: usize,
-        effective_secs: u64,
-        poll_secs: u64,
-        budget_secs: u64,
-        quota: Option<QuotaWindow>,
-    ) {
-        let mut last = self.pr_monitor_logged_interval.lock().unwrap();
-        if *last == Some(LoggedCadence::Interval(effective_secs)) {
-            return;
-        }
-        *last = Some(LoggedCadence::Interval(effective_secs));
-        if let Some(window) = quota.filter(|_| effective_secs > budget_secs) {
-            tracing::info!(
-                distinct_prs,
-                effective_secs,
-                poll_secs,
-                budget_secs,
-                quota_remaining = window.remaining,
-                quota_reset_in_secs = window.reset_in_secs,
-                "pr monitor: {distinct_prs} distinct PRs monitored, effective poll interval \
-                 {effective_secs}s (configured {poll_secs}s, hourly budget {budget_secs}s) — \
-                 stretched by the remaining forge quota ({} requests left, window resets in {}s)",
-                window.remaining,
-                window.reset_in_secs
-            );
-        } else {
-            tracing::info!(
-                distinct_prs,
-                effective_secs,
-                poll_secs,
-                "pr monitor: {distinct_prs} distinct PRs monitored, effective poll interval \
-                 {effective_secs}s (configured {poll_secs}s)"
-            );
-        }
     }
 
     /// The effective debounce quiet window (`prMonitor.debounceSeconds`),
@@ -3263,6 +2867,30 @@ impl Services {
                 "pr.monitor: registration raced a concurrent monitor mutation; retry".to_string(),
             )
         })?;
+        // Pull the shared `pr.monitor` job forward to this workspace's
+        // applicable deadline so a newly active registration (insert, re-arm, or
+        // adoption) never waits behind an existing dormant sibling's schedule.
+        if !deferred {
+            let delay = if monitor.last_polled_at.is_some() {
+                let poll_secs = self.pr_monitor_poll_interval().as_secs();
+                let adaptive = self
+                    .workspace_automatic_check_intervals(
+                        std::slice::from_ref(workspace_id),
+                        time::OffsetDateTime::now_utc(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|map| map.get(workspace_id).copied())
+                    .unwrap_or(poll_secs);
+                Duration::from_secs(poll_secs.max(adaptive))
+            } else {
+                Duration::ZERO
+            };
+            let job_key = intent_store::pr_monitor_job_key(&target);
+            let _ = self
+                .pull_job_due(crate::pr_monitor_job::PR_MONITOR_JOB, &job_key, delay)
+                .await;
+        }
         if deferred {
             // A re-armed / adopted row keeps the pause annotation the pause
             // write stamped on it (the guarded write composes with it in
@@ -3333,7 +2961,7 @@ impl Services {
                 // Seeds the feed baseline for a new PR; on a PR other monitors
                 // already watch, only the sweep may advance it (it polls every
                 // sibling), so this read is an observation.
-                self.seed_or_observe_pr_record(repo_ref, &entry.pr);
+                self.seed_or_observe_pr_record(repo_ref, &entry.pr).await;
                 self.project_monitor_queue(repo_ref, &entry).await;
                 let mut baseline = entry.snapshot.materialize(None);
                 if !matches!(baseline.requirements.state.as_str(), "merged" | "closed") {
@@ -3614,12 +3242,8 @@ impl Services {
         if pause.is_some() {
             self.reconcile_pause_after_monitor_write().await;
         }
-        // A restart catch-up marker ([`Services::rehydrate_pr_monitors`])
-        // belongs to the dead owner's pre-restart backlog, which the fresh
-        // baseline just discarded; consume it so the adopter's first change
-        // is debounced like any other, not fired immediately.
-        self.consume_pr_monitor_catch_up(&m.monitor_id);
-        self.forget_queued_pr_monitor_wake(&m.monitor_id);
+        // `rearm_legacy_pr_monitor_within_quota` cleared any persisted
+        // queued-wake record atomically.
         tracing::info!(
             monitor = %m.monitor_id,
             from = %m.agent_id.0,
@@ -3680,8 +3304,8 @@ impl Services {
         if pause.is_some() {
             self.reconcile_pause_after_monitor_write().await;
         }
-        // The re-register's checklist is the owner's latest read.
-        self.forget_queued_pr_monitor_wake(&m.monitor_id);
+        // The re-register's checklist is the owner's latest read;
+        // `rearm_legacy_pr_monitor` cleared any persisted queued-wake record.
         m.last_snapshot = baseline.clone();
         m.baseline_snapshot = baseline;
         m.pending_changes = Vec::new();
@@ -3869,12 +3493,8 @@ impl Services {
         }
         monitor.state = PrMonitorState::Cancelled;
         monitor.updated_at = now;
-        self.pr_monitor_catch_up
-            .lock()
-            .unwrap()
-            .remove(&monitor.monitor_id);
-        // A queued change wake stays queued; nothing later replaces it.
-        self.forget_queued_pr_monitor_wake(&monitor.monitor_id);
+        // A queued change wake stays queued; nothing later replaces it
+        // (`update_pr_monitor_state` cleared the persisted queued-wake record).
         self.emit_pr_monitor_event(PR_MONITOR_CANCELLED, &monitor, None)
             .await;
         match settlement {
@@ -4005,9 +3625,55 @@ impl Services {
         }
     }
 
+    /// How long a Check/Flush control waits for a held `job.pr.monitor` lease
+    /// before reporting "in progress".
+    #[cfg_attr(not(test), expect(clippy::unused_self))]
+    pub(crate) fn pr_monitor_flush_lease_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = *self.test_pr_monitor_flush_lease_timeout.lock().unwrap() {
+            return timeout;
+        }
+        PR_MONITOR_FLUSH_LEASE_WAIT
+    }
+
+    /// Acquire the PR key's `job.pr.monitor` lease for an explicit Check/Flush
+    /// control. If another poll or flush holds it, wait up to
+    /// [`Self::pr_monitor_flush_lease_timeout`] and then report "in progress".
+    async fn acquire_pr_monitor_flush_lease(
+        &self,
+        job_key: &str,
+    ) -> Result<intent_store::LeaseKeeper> {
+        let deadline = tokio::time::Instant::now() + self.pr_monitor_flush_lease_timeout();
+        loop {
+            if let Some(lease) = self
+                .store
+                .acquire_job_lease(
+                    crate::pr_monitor_job::PR_MONITOR_JOB,
+                    job_key,
+                    crate::work_leases::WORK_LEASE_TTL,
+                    u32::MAX,
+                )
+                .await?
+            {
+                return Ok(intent_store::LeaseKeeper::keep(self.store.clone(), lease));
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(Error::StoreBusy(
+                    "PR monitor check is already in progress".into(),
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(PR_MONITOR_FLUSH_LEASE_POLL.min(remaining)).await;
+        }
+    }
+
     /// Deliver a monitor's pending consolidated wake right now, bypassing the
-    /// remaining debounce window, and reset the debounce state. A no-op
-    /// (`Ok(false)`) when nothing is pending.
+    /// remaining debounce window, and reset the debounce state. Runs inline
+    /// under the PR key's `job.pr.monitor` lease so it single-flights with
+    /// background polls and concurrent flushes; waits for a held lease up to
+    /// the flush timeout and then reports "in progress". A no-op (`Ok(false)`)
+    /// when nothing is pending.
     pub(crate) async fn pr_monitor_flush(
         &self,
         workspace_id: &WorkspaceId,
@@ -4020,17 +3686,39 @@ impl Services {
                 monitor_id.0
             )));
         }
-        if monitor.state != PrMonitorState::Active || monitor.pending_changes.is_empty() {
+        if monitor.state != PrMonitorState::Active {
             return Ok(false);
         }
-        self.emit_pending_changes(&monitor).await
+        let job_key = intent_store::legacy_github_pr_monitor_job_key(
+            &monitor.repo_owner,
+            &monitor.repo_name,
+            monitor.pr_number.cast_unsigned(),
+        );
+        let lease = self.acquire_pr_monitor_flush_lease(&job_key).await?;
+        let result = tokio::select! {
+            biased;
+            () = lease.fired() => Err(Error::LeaseLost(
+                "PR monitor job lease lost during flush".into(),
+            )),
+            res = lease.guard_writes(async {
+                let monitor = self.store.get_pr_monitor(monitor_id).await?;
+                if monitor.state != PrMonitorState::Active || monitor.pending_changes.is_empty() {
+                    return Ok(false);
+                }
+                self.emit_pending_changes(&monitor).await
+            }) => res,
+        };
+        lease.release(&self.store).await;
+        result
     }
 
-    /// `check: true` variant of [`Services::pr_monitor_flush`]: first re-poll
+    /// `check: true` variant of [`Services::pr_monitor_flush`]: runs inline
+    /// under the PR key's `job.pr.monitor` lease (waiting for a held lease up
+    /// to the flush timeout and then reporting "in progress"), first re-polling
     /// the one monitor on demand — fresh shared snapshot, recomputed
     /// coalesced pending set against the emit baseline, persisted through
     /// the same guarded CAS write as the sweep, terminalizing if the PR
-    /// merged/closed — then deliver whatever is pending immediately,
+    /// merged/closed — then delivering whatever is pending immediately,
     /// bypassing the debounce window. `Ok(false)` with no wake when the
     /// re-poll finds nothing changed vs. the emit baseline. A forge fetch
     /// failure records `lastError` (like a sweep poll) and propagates the
@@ -4050,135 +3738,80 @@ impl Services {
         if monitor.state != PrMonitorState::Active {
             return Ok(false);
         }
-        let sc = pr_ops::resolve_source_control(
-            self.source_control.clone(),
-            self.github_api_base_uri.as_deref(),
-            &self.secret_source(),
-        )
-        .await?;
-        let repo_ref = monitor.repo();
-        let monitored = self.monitored_pr_keys().await;
-        // A full fetch, stored for the sweep and the on-demand readers.
-        let shared = match read_pr_via(
-            sc.as_ref(),
-            &repo_ref,
+        let job_key = intent_store::legacy_github_pr_monitor_job_key(
+            &monitor.repo_owner,
+            &monitor.repo_name,
             monitor.pr_number.cast_unsigned(),
-            &self.pr_cache,
-            PrReadPolicy::REFRESH,
-            &monitored,
-        )
-        .await
-        {
-            Ok(entry) => {
-                // A check-now polls only this monitor, so it must not advance
-                // the baseline its sibling monitors (other workspaces) rely on.
-                self.seed_or_observe_pr_record(&repo_ref, &entry.pr);
-                self.project_monitor_queue(&repo_ref, &entry).await;
-                entry.snapshot
-            }
-            Err(e) => {
-                self.record_pr_monitor_error(&monitor, &e.to_string()).await;
-                return Err(e);
-            }
-        };
-        // The poll itself can deliver the wake (the terminal final wake, or
-        // a debounce window that had already elapsed).
-        let overlaps = self
-            .read_monitor_overlaps(
-                sc.as_ref(),
-                &repo_ref,
-                monitor.pr_number.cast_unsigned(),
-                &shared,
-                &mut OverlapListings::new(),
-            )
-            .await;
-        if self
-            .poll_one_pr_monitor(&monitor, &shared, overlaps.as_ref())
-            .await?
-        {
-            return Ok(true);
-        }
-        // Otherwise flush the recomputed pending set (if any) immediately.
-        let monitor = self.store.get_pr_monitor(monitor_id).await?;
-        if monitor.state != PrMonitorState::Active || monitor.pending_changes.is_empty() {
-            return Ok(false);
-        }
-        self.emit_pending_changes(&monitor).await
-    }
-
-    /// Spawn the ONE centralized poll loop: every `[prMonitor] pollSeconds`
-    /// (re-read each tick), poll the DUE active monitors — each PR on its
-    /// effective interval, at most a capped subset per tick (see the module
-    /// docs). Returns the task handle so the composition root can
-    /// hold/abort it.
-    #[must_use]
-    /// # Panics
-    /// Panics if the monitor control mutex is poisoned.
-    pub fn spawn_pr_monitor_loop(&self) -> tokio::task::JoinHandle<()> {
-        let services = self.clone();
-        let (sender, mut controls) = tokio::sync::mpsc::channel::<
-            crate::repository_native_wire::monitor::flush::Command,
-        >(32);
-        let installed = {
-            let mut current = self.review_monitor_controls.lock().unwrap();
-            if current.as_ref().is_some_and(|sender| !sender.is_closed()) {
-                false
-            } else {
-                *current = Some(sender);
-                true
-            }
-        };
-        intent_core::spawn_daemon(async move {
-            if !installed {
-                return;
-            }
-            let mut next = tokio::time::Instant::now() + services.pr_monitor_poll_interval();
-            loop {
-                tokio::select! {
-                    biased;
-                    () = services.settings_tasks.closed() => break,
-                    () = tokio::time::sleep_until(next) => {
-                        services.poll_due_pr_monitors().await;
-                        next = tokio::time::Instant::now() + services.pr_monitor_poll_interval();
-                    }
-                    // Another read saw a monitored PR move: poll it now. The
-                    // due-sweep picks only the marked PRs (everything else is
-                    // still fresh), so the regular cadence is unchanged.
-                    () = services.pr_monitor_kick.notified() => {
-                        services.poll_due_pr_monitors().await;
-                    }
-                    Some(command) = controls.recv() => command.run().await,
+        );
+        let lease = self.acquire_pr_monitor_flush_lease(&job_key).await?;
+        let result = tokio::select! {
+            biased;
+            () = lease.fired() => Err(Error::LeaseLost(
+                "PR monitor job lease lost during check".into(),
+            )),
+            res = lease.guard_writes(async {
+                let monitor = self.store.get_pr_monitor(monitor_id).await?;
+                if monitor.state != PrMonitorState::Active {
+                    return Ok(false);
                 }
-            }
-        })
-    }
-
-    /// One pass over every active monitor, regardless of freshness.
-    ///
-    /// `pub` so integration tests can drive a deterministic single sweep
-    /// instead of racing [`Self::spawn_pr_monitor_loop`]'s timer; the loop
-    /// itself goes through [`Self::poll_due_pr_monitors`], which also skips
-    /// monitors polled within the current interval.
-    pub async fn poll_pr_monitors(&self) {
-        self.sweep_pr_monitors(false).await;
-    }
-
-    /// The loop-driven sweep: like [`Self::poll_pr_monitors`] but skips
-    /// PRs whose oldest sibling `lastPolledAt` is fresher than the
-    /// **effective** poll interval — typically a PR whose monitor was just
-    /// registered or re-registered, whose registration fetch already stamped
-    /// a current baseline — and fetches at most
-    /// [`pr_monitor_fetches_per_tick`] distinct due PRs, oldest
-    /// `lastPolledAt` first, so the rest roll over to later ticks. A due PR
-    /// polls EVERY sibling monitor on it. Catch-up-marked monitors (boot
-    /// rehydration) skip the freshness check for their first post-restart
-    /// attempt and sort first.
-    ///
-    /// `pub` for the same reason as [`Self::poll_pr_monitors`]: integration
-    /// tests drive one deterministic due-sweep instead of racing the loop's
-    /// timer.
-    pub async fn poll_due_pr_monitors(&self) {
-        self.sweep_pr_monitors(true).await;
+                let sc = pr_ops::resolve_source_control(
+                    self.source_control.clone(),
+                    self.github_api_base_uri.as_deref(),
+                    &self.secret_source(),
+                )
+                .await?;
+                let repo_ref = monitor.repo();
+                let monitored = self.monitored_pr_keys().await;
+                // A full fetch, stored for the sweep and the on-demand readers.
+                let shared = match read_pr_via(
+                    sc.as_ref(),
+                    &repo_ref,
+                    monitor.pr_number.cast_unsigned(),
+                    &self.pr_cache,
+                    PrReadPolicy::REFRESH,
+                    &monitored,
+                )
+                .await
+                {
+                    Ok(entry) => {
+                        // A check-now polls only this monitor, so it must not advance
+                        // the baseline its sibling monitors (other workspaces) rely on.
+                        self.seed_or_observe_pr_record(&repo_ref, &entry.pr).await;
+                        self.project_monitor_queue(&repo_ref, &entry).await;
+                        entry.snapshot
+                    }
+                    Err(e) => {
+                        self.record_pr_monitor_error(&monitor, &e.to_string()).await;
+                        return Err(e);
+                    }
+                };
+                // The poll itself can deliver the wake (the terminal final wake, or
+                // a debounce window that had already elapsed).
+                let overlaps = self
+                    .read_monitor_overlaps(
+                        sc.as_ref(),
+                        &repo_ref,
+                        monitor.pr_number.cast_unsigned(),
+                        &shared,
+                        &mut OverlapListings::new(),
+                    )
+                    .await;
+                if self
+                    .poll_one_pr_monitor(&monitor, &shared, overlaps.as_ref(), false)
+                    .await?
+                {
+                    return Ok(true);
+                }
+                // Otherwise flush the recomputed pending set (if any) immediately.
+                let monitor = self.store.get_pr_monitor(monitor_id).await?;
+                if monitor.state != PrMonitorState::Active || monitor.pending_changes.is_empty() {
+                    return Ok(false);
+                }
+                self.emit_pending_changes(&monitor).await
+            }) => res,
+        };
+        lease.release(&self.store).await;
+        result
     }
 
     /// Age every cache entry by `by` (both its full-fetch and confirmed
@@ -4195,545 +3828,6 @@ impl Services {
         pr_cache_len(&self.pr_cache)
     }
 
-    /// One sweep over the active monitors. Per-monitor failures are logged
-    /// and persisted as `lastError` — a forge outage must never kill the
-    /// loop or terminalize a monitor.
-    ///
-    /// Forge fetches are deduplicated per distinct `(repo, pr)` WITHIN the
-    /// sweep: the first monitor on a PR fetches its shared snapshot, every
-    /// sibling monitor reuses it and diffs against its own baseline. A
-    /// failed fetch is cached the same way and recorded on each affected
-    /// monitor, so an unreachable PR costs one fetch attempt per tick, not
-    /// one per monitor.
-    ///
-    /// Across sweeps, each fetch goes through the shared PR cache
-    /// ([`PrReadPolicy::Poll`]): `get_pr` is always issued, and the
-    /// sub-reads are skipped while the PR's change fingerprint is unchanged
-    /// (bounded by [`PR_MONITOR_MAX_CHEAP_POLLS`] and
-    /// [`PR_MONITOR_MAX_CHEAP_AGE`]), so a quiet PR costs one forge call per
-    /// poll instead of five or six. The tick opens with the cache's
-    /// retention pass ([`prune_pr_cache`]) against the active monitors.
-    ///
-    /// The sweep honours the global forge rate-limit gate shared with the
-    /// PR-refresh and git-root sweeps (monorepo#2961): while the gate is
-    /// paused the tick consults the shared quota probe
-    /// ([`Services::maybe_lift_rate_limit_pause`]) and, unless that lifts
-    /// the pause early, is skipped before any forge call (no `lastError`
-    /// churn; catch-up markers survive for the post-pause sweep), and a
-    /// fetch that fails with [`Error::RateLimited`] opens the pause — which
-    /// annotates `lastError` with the pause on every active monitor, this
-    /// sweep's and every other workspace's alike, keeping any genuine error
-    /// a monitor recorded earlier in the tick — and stops fetching further
-    /// PRs in this sweep; monitors not yet reached keep their baseline and
-    /// `lastPolledAt`. The shared gate is re-consulted
-    /// before EVERY vacant-cache fetch, not just at the top of the sweep, so
-    /// a pause opened mid-sweep by a sibling sweep (PR refresh, git roots)
-    /// stops this sweep's remaining fetches too.
-    ///
-    /// With the gate open, a due-sweep tick spends the same single probe on
-    /// the cadence instead ([`Services::pr_monitor_quota_window`]): the
-    /// effective interval is stretched ahead of exhaustion so the projected
-    /// spend to the window's reset stays within `prMonitor.quotaSharePercent`
-    /// of the remaining quota ([`plan_quota_cadence`]) — or, once that share
-    /// cannot pay for one fetch, nothing is polled until the window resets. A tick
-    /// that lifted the pause reuses the lift's probe — one probe per tick
-    /// either way; a full sweep (`skip_fresh == false`) plans no cadence and
-    /// spends none.
-    async fn sweep_pr_monitors(&self, skip_fresh: bool) {
-        self.sweep_pr_monitors_scoped(if skip_fresh {
-            SweepScope::Due
-        } else {
-            SweepScope::All
-        })
-        .await;
-    }
-
-    /// The `agent:idle` nudge: poll the workspace's active monitors whose
-    /// `lastPolledAt` is at least `min_age_secs` old (or missing) through
-    /// the due-sweep lanes, skipping fresher ones. Freshness is per PR: a PR
-    /// any workspace's monitor polled within `min_age_secs` is skipped, and a
-    /// nudged PR's fetch also refreshes other workspaces' stale monitors on
-    /// it (legacy lane). The shared rate-limit
-    /// gate, the quota-share deferral, and the debounced wake delivery all
-    /// apply exactly as on a loop tick; only the idle-tier cadence and the
-    /// per-tick fetch cap are replaced by the minimum age, because the
-    /// workspace was just active.
-    pub(crate) async fn nudge_workspace_pr_monitors(
-        &self,
-        workspace_id: &WorkspaceId,
-        min_age_secs: u64,
-    ) {
-        self.sweep_pr_monitors_scoped(SweepScope::Nudge {
-            workspace_id: workspace_id.clone(),
-            min_age_secs,
-        })
-        .await;
-    }
-
-    async fn sweep_pr_monitors_scoped(&self, scope: SweepScope) {
-        let services = self.clone();
-        if let Some(owner) =
-            self.store_tasks
-                .spawn_draining(intent_sourcecontrol::traffic::inherit_context(async move {
-                    intent_sourcecontrol::traffic::with_caller(
-                        intent_sourcecontrol::traffic::Caller::PrMonitor,
-                        services.sweep_pr_monitors_accounted(scope),
-                    )
-                    .await;
-                }))
-        {
-            if let Err(error) = owner.await {
-                tracing::error!(%error, "PR monitor sweep failed");
-            }
-        }
-    }
-
-    async fn sweep_pr_monitors_accounted(&self, scope: SweepScope) {
-        // Each configured connection owns its own in-flight lane. The periodic
-        // loop never waits for GitLab before allowing another GitHub tick.
-        let services = self.clone();
-        let qualified_scope = scope.clone();
-        let qualified = self.store_tasks.spawn_draining(async move {
-            services
-                .sweep_qualified_pr_monitors_scoped(
-                    &qualified_scope,
-                    time::OffsetDateTime::now_utc(),
-                )
-                .await;
-        });
-        self.sweep_legacy_pr_monitors_accounted(&scope).await;
-        // Explicit deterministic sweeps await both lanes; the recurring loop
-        // leaves its bounded qualified fetch with the finite-task supervisor.
-        if !matches!(scope, SweepScope::Due) {
-            if let Some(qualified) = qualified {
-                let _ = qualified.await;
-            }
-        }
-    }
-
-    async fn sweep_legacy_pr_monitors_accounted(&self, scope: &SweepScope) {
-        // Hold the lane through load, selection and every poll, so the
-        // freshness each sweep reads cannot be invalidated by another sweep
-        // polling the same monitors meanwhile. A nudge never waits: a running
-        // sweep already covers whatever is due.
-        let _lane = if matches!(scope, SweepScope::Nudge { .. }) {
-            let Ok(lane) = (*self.legacy_pr_monitor_poll_lane).clone().try_lock_owned() else {
-                return;
-            };
-            lane
-        } else {
-            (*self.legacy_pr_monitor_poll_lane)
-                .clone()
-                .lock_owned()
-                .await
-        };
-        let mut probed = None;
-        if self.sweeps_rate_limited().await {
-            let lifted = match pr_ops::resolve_source_control(
-                self.source_control.clone(),
-                self.github_api_base_uri.as_deref(),
-                &self.secret_source(),
-            )
-            .await
-            {
-                Ok(sc) => self.maybe_lift_rate_limit_pause(&sc).await,
-                Err(_) => None,
-            };
-            if lifted.is_none() {
-                tracing::debug!("pr monitor sweep: forge rate limit pause active; skipping tick");
-                return;
-            }
-            probed = lifted;
-        }
-        let monitors = match self.store.load_active_qualified_pr_monitors().await {
-            Ok(monitors) => monitors
-                .into_iter()
-                .filter(|row| {
-                    matches!(
-                        row.target(),
-                        intent_store::PersistedMonitorTarget::Resolved {
-                            provenance: intent_store::MonitorTargetProvenance::LegacyGithubWriter,
-                            ..
-                        }
-                    )
-                })
-                .map(|row| row.monitor().clone())
-                .collect::<Vec<_>>(),
-            Err(e) => {
-                tracing::warn!(error = %e, "pr monitor sweep: load failed; skipping tick");
-                return;
-            }
-        };
-        let monitored: HashSet<PrKey> = monitors.iter().map(pr_key).collect();
-        prune_pr_cache(&self.pr_cache, &monitored);
-        self.pr_monitor_feed.lock().unwrap().retain(&monitored);
-        if monitors.is_empty() {
-            return;
-        }
-        let sc = match pr_ops::resolve_source_control(
-            self.source_control.clone(),
-            self.github_api_base_uri.as_deref(),
-            &self.secret_source(),
-        )
-        .await
-        {
-            Ok(sc) => sc,
-            Err(e) => {
-                tracing::debug!(error = %e, "pr monitor sweep: no source control; skipping tick");
-                return;
-            }
-        };
-        let monitors = match scope {
-            SweepScope::All => monitors,
-            SweepScope::Due => {
-                let quota = self.pr_monitor_quota_window(&sc, probed).await;
-                self.select_due_pr_monitors(monitors, quota, time::OffsetDateTime::now_utc())
-                    .await
-            }
-            SweepScope::Nudge {
-                workspace_id,
-                min_age_secs,
-            } => {
-                let now = time::OffsetDateTime::now_utc();
-                // Cheap pre-check before spending the shared quota probe.
-                if !monitors.iter().any(|m| {
-                    &m.workspace_id == workspace_id
-                        && !polled_within(m.last_polled_at.as_deref(), *min_age_secs, now)
-                }) {
-                    return;
-                }
-                let quota = self.pr_monitor_quota_window(&sc, probed).await;
-                self.select_due_pr_monitors_scoped(
-                    monitors,
-                    quota,
-                    now,
-                    Some((workspace_id, *min_age_secs)),
-                )
-                .await
-            }
-        };
-        let mut shared: HashMap<PrKey, std::result::Result<SharedPrSnapshot, String>> =
-            HashMap::new();
-        let mut listings = OverlapListings::new();
-        let mut rate_limited = false;
-        let mut budget_spent = false;
-        for monitor in monitors {
-            let key = pr_key(&monitor);
-            // The shared forge budget ran dry this tick: PRs not fetched
-            // yet stay untouched (no `lastError`) and are due next tick.
-            if !shared.contains_key(&key) && budget_spent {
-                continue;
-            }
-            // The pause opened mid-sweep — by this sweep's own fetch or by
-            // any other process sharing the budget: PRs not fetched yet stay
-            // untouched until the pause window elapses.
-            if !shared.contains_key(&key) && (rate_limited || self.sweeps_rate_limited().await) {
-                if !rate_limited {
-                    tracing::debug!(
-                        "pr monitor sweep: forge rate limit pause opened mid-sweep; skipping remaining fetches"
-                    );
-                    rate_limited = true;
-                }
-                continue;
-            }
-            // Single-flight across processes; see `poll_lease`.
-            let Some(lease) = self.take_monitor_poll_lease(&monitor).await else {
-                continue;
-            };
-            let poll = async {
-                let fetched = match shared.entry(key.clone()) {
-                    std::collections::hash_map::Entry::Occupied(entry) => {
-                        intent_sourcecontrol::traffic::record_reuse(
-                            intent_sourcecontrol::traffic::Operation::PrDetail,
-                            intent_sourcecontrol::traffic::Reuse::CacheHit,
-                        );
-                        entry.get().clone()
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        // One poll's reads come out of the shared forge
-                        // budget; the take also sees a pause another sweep
-                        // or process opened while the lease was taken.
-                        let reservation = match self
-                            .take_sweep_budget(crate::forge_budget::PR_MONITOR_POLL_COST)
-                            .await
-                        {
-                            crate::forge_budget::SweepBudget::Granted(reservation) => reservation,
-                            crate::forge_budget::SweepBudget::Wait(wait) => {
-                                tracing::debug!(
-                                    wait_secs = wait.as_secs(),
-                                    "pr monitor sweep: forge budget spent; deferring remaining fetches"
-                                );
-                                budget_spent = true;
-                                return;
-                            }
-                            crate::forge_budget::SweepBudget::Paused => {
-                                rate_limited = true;
-                                return;
-                            }
-                        };
-                        let repo_ref = monitor.repo();
-                        // Clear an observation mark before the fetch: a read that
-                        // sees the PR move while this fetch is in flight marks it
-                        // again (the baseline is still the pre-fetch state), so
-                        // a merge racing the fetch is polled on the next tick.
-                        let observed = self.pr_monitor_feed.lock().unwrap().take(&key);
-                        // The timeout is defense in depth above the client-level
-                        // network timeouts: a fetch that pends indefinitely maps
-                        // to an error (recorded as `lastError` below) instead of
-                        // wedging the sweep for every other monitor.
-                        let attempts = reservation.attempts();
-                        let admission: intent_sourcecontrol::request_budget::Admission = {
-                            let attempts = attempts.clone();
-                            let owner = self.clone();
-                            Arc::new(move || {
-                                if owner.forge_pause_seen_in_force() {
-                                    return false;
-                                }
-                                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                true
-                            })
-                        };
-                        let (read, refused) =
-                            intent_sourcecontrol::request_budget::with_admission_tracking(
-                                admission,
-                                tokio::time::timeout(
-                                    self.pr_monitor_fetch_timeout,
-                                    read_pr_via(
-                                        sc.as_ref(),
-                                        &repo_ref,
-                                        monitor.pr_number.cast_unsigned(),
-                                        &self.pr_cache,
-                                        PrReadPolicy::Poll,
-                                        &monitored,
-                                    ),
-                                ),
-                            )
-                            .await;
-                        reservation.settle().await;
-                        // The admission check refused an attempt: a pause
-                        // this process saw opened mid-read. That is the
-                        // pause, not a forge failure — leave the row (and its
-                        // siblings) untouched, as for a pause seen before
-                        // the fetch, so the monitor stays due.
-                        if refused && !matches!(read, Ok(Ok(_))) {
-                            if observed {
-                                self.pr_monitor_feed.lock().unwrap().restore(key);
-                            }
-                            rate_limited = true;
-                            return;
-                        }
-                        let fetched = match read {
-                            Ok(Err(Error::RateLimited(detail))) => {
-                                self.pause_sweeps_for_rate_limit(&sc, &detail).await;
-                                rate_limited = true;
-                                Err(self.rate_limit_pause_error().await)
-                            }
-                            Ok(Ok(read)) => {
-                                self.pr_monitor_feed
-                                    .lock()
-                                    .unwrap()
-                                    .record_poll(key.clone(), &read.pr);
-                                self.project_monitor_queue(&repo_ref, &read).await;
-                                Ok(read.snapshot)
-                            }
-                            Ok(Err(error)) => Err(error.to_string()),
-                            Err(_) => Err(format!(
-                                "PR fetch timed out after {:?}",
-                                self.pr_monitor_fetch_timeout
-                            )),
-                        };
-                        if observed && fetched.is_err() {
-                            self.pr_monitor_feed.lock().unwrap().restore(key);
-                        }
-                        entry.insert(fetched).clone()
-                    }
-                };
-                match fetched {
-                    Ok(snapshot) => {
-                        let overlaps = self
-                            .read_monitor_overlaps(
-                                sc.as_ref(),
-                                &monitor.repo(),
-                                monitor.pr_number.cast_unsigned(),
-                                &snapshot,
-                                &mut listings,
-                            )
-                            .await;
-                        if let Err(e) = self
-                            .poll_one_pr_monitor(&monitor, &snapshot, overlaps.as_ref())
-                            .await
-                        {
-                            tracing::warn!(
-                                monitor = %monitor.monitor_id.0,
-                                error = %e,
-                                "pr monitor poll failed; will retry next tick"
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        // A forge error records `lastError` without touching the
-                        // baseline — the next tick retries against the same
-                        // baseline, so a transient outage never fabricates or
-                        // loses a change (backoff is the poll interval itself).
-                        self.record_pr_monitor_error(&monitor, &error).await;
-                    }
-                }
-            };
-            lease.guard_writes(poll).await;
-            lease.release(&self.store).await;
-            tokio::time::sleep(crate::SWEEP_INTER_WORKSPACE_PAUSE).await;
-        }
-    }
-
-    /// The due-sweep selection: compute the effective per-PR interval from
-    /// the distinct active PR count (siblings on one PR count once) — the
-    /// hourly-budget cadence, stretched further when the remaining forge
-    /// quota (`quota`, this tick's probe) would not cover the projected
-    /// spend to the window's reset — then keep the oldest-polled due PRs —
-    /// every sibling monitor included — up to this tick's fetch cap
-    /// ([`select_due_pr_monitors`]). When the quota share cannot pay for
-    /// one fetch the tick selects NOTHING: the deferral is decided here,
-    /// before the stale-anchor and catch-up rules, so neither an old
-    /// `lastPolledAt` nor a catch-up marker spends against an exhausted
-    /// window; both are honoured on the first tick after the reset. The
-    /// fetch cap is likewise zero while a stretched interval's fetch
-    /// spacing has not elapsed since the newest poll
-    /// ([`pr_monitor_fetches_per_tick`]), so a stale or catch-up backlog
-    /// drains within the planned budget instead of one PR per tick.
-    async fn select_due_pr_monitors(
-        &self,
-        monitors: Vec<PrMonitor>,
-        quota: Option<QuotaWindow>,
-        now: time::OffsetDateTime,
-    ) -> Vec<PrMonitor> {
-        self.select_due_pr_monitors_scoped(monitors, quota, now, None)
-            .await
-    }
-
-    /// [`Self::select_due_pr_monitors`], optionally narrowed to one
-    /// workspace's monitors for the `agent:idle` nudge: `nudge` replaces only
-    /// the workspace's idle-tier interval with its minimum age. The hourly
-    /// budget and quota cadence, the quota deferral, the catch-up rule, and
-    /// the per-tick fetch cap (with its spacing hold) are still computed over
-    /// every active monitor, so a nudge never polls a PR sooner than the
-    /// global budget allows.
-    async fn select_due_pr_monitors_scoped(
-        &self,
-        monitors: Vec<PrMonitor>,
-        quota: Option<QuotaWindow>,
-        now: time::OffsetDateTime,
-        nudge: Option<(&WorkspaceId, u64)>,
-    ) -> Vec<PrMonitor> {
-        let distinct_prs = monitors.iter().map(pr_key).collect::<HashSet<_>>().len();
-        let poll_secs = self.pr_monitor_poll_interval().as_secs();
-        let budget_secs = effective_pr_monitor_interval_secs(
-            distinct_prs,
-            poll_secs,
-            self.pr_monitor_hourly_request_budget(),
-        );
-        let effective_secs = match plan_quota_cadence(
-            distinct_prs,
-            poll_secs,
-            quota,
-            self.pr_monitor_quota_share_percent(),
-        ) {
-            Some(QuotaCadence::DeferUntilReset { .. }) => {
-                if let Some(window) = quota {
-                    self.note_pr_monitor_deferral(distinct_prs, window);
-                }
-                return Vec::new();
-            }
-            Some(QuotaCadence::Interval(quota_secs)) => quota_secs.max(budget_secs),
-            None => budget_secs,
-        };
-        self.note_pr_monitor_cadence(distinct_prs, effective_secs, poll_secs, budget_secs, quota);
-        let interval = time::Duration::seconds(effective_secs.cast_signed());
-        // The spacing hold is global: measured over every active monitor.
-        let newest_anchor_age_secs = monitors
-            .iter()
-            .filter_map(|m| m.last_polled_at.as_deref().and_then(parse_iso))
-            .max()
-            .map(|at| u64::try_from((now - at).whole_seconds()).unwrap_or(0));
-        let (monitors, intervals) = if let Some((workspace_id, min_age_secs)) = nudge {
-            // The minimum age is a hard floor per PR across workspaces: a PR
-            // any sibling monitor polled inside it is skipped (every stamp
-            // kept), and a nudged PR carries EVERY sibling monitor — all
-            // stale by construction — so the shared fetch leaves aligned
-            // stamps and neither the next due sweep nor another workspace's
-            // nudge fetches the PR again within the floor. No catch-up
-            // marker can win the nudge's fetch.
-            let fresh_prs: HashSet<PrKey> = monitors
-                .iter()
-                .filter(|m| polled_within(m.last_polled_at.as_deref(), min_age_secs, now))
-                .map(pr_key)
-                .collect();
-            let nudged_prs: HashSet<PrKey> = monitors
-                .iter()
-                .filter(|m| &m.workspace_id == workspace_id)
-                .map(pr_key)
-                .filter(|key| !fresh_prs.contains(key))
-                .collect();
-            let monitors: Vec<_> = monitors
-                .into_iter()
-                .filter(|m| nudged_prs.contains(&pr_key(m)))
-                .collect();
-            let intervals = HashMap::from([(workspace_id.clone(), min_age_secs)]);
-            (monitors, intervals)
-        } else {
-            let workspace_ids: Vec<_> = monitors
-                .iter()
-                .map(|m| m.workspace_id.clone())
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            match self
-                .workspace_automatic_check_intervals(&workspace_ids, now)
-                .await
-            {
-                Ok(intervals) => (monitors, intervals),
-                Err(error) => {
-                    tracing::warn!(%error, "pr monitor activity read failed; skipping tick");
-                    return Vec::new();
-                }
-            }
-        };
-        let catch_up = self.pr_monitor_catch_up.lock().unwrap().clone();
-        let candidates: Vec<DueCandidate> = monitors
-            .into_iter()
-            .map(|monitor| DueCandidate {
-                anchor: monitor.last_polled_at.as_deref().and_then(parse_iso),
-                catch_up: nudge.is_none() && catch_up_unattempted(&monitor, &catch_up),
-                observed: nudge.is_none()
-                    && self
-                        .pr_monitor_feed
-                        .lock()
-                        .unwrap()
-                        .is_changed(&pr_key(&monitor)),
-                interval: time::Duration::seconds(
-                    i64::try_from(
-                        intervals
-                            .get(&monitor.workspace_id)
-                            .copied()
-                            .unwrap_or(poll_secs),
-                    )
-                    .unwrap_or(i64::MAX),
-                ),
-                monitor,
-            })
-            .collect();
-        select_due_pr_monitors(
-            candidates,
-            now,
-            interval,
-            pr_monitor_fetches_per_tick(
-                distinct_prs,
-                poll_secs,
-                effective_secs,
-                newest_anchor_age_secs,
-            ),
-        )
-    }
-
     /// The open PRs overlapping a monitored PR. Each repository's listing
     /// is read at most once per sweep (`listings`), on top of the shared
     /// cache ([`intent_sourcecontrol::open_pr_files_cache`]), so a failing or
@@ -4741,7 +3835,7 @@ impl Services {
     /// monitor. `None` — unknown, so the monitor keeps its last known set —
     /// for a PR that is no longer open, while the rate-limit pause is
     /// closed, or on any failure.
-    async fn read_monitor_overlaps(
+    pub(crate) async fn read_monitor_overlaps(
         &self,
         sc: &dyn SourceControl,
         repo: &RepoRef,
@@ -4773,11 +3867,12 @@ impl Services {
     /// terminalize (PR merged/closed → immediate final wake) or evaluate the
     /// debounce window. Returns whether a wake was delivered (the terminal
     /// final wake, or the consolidated change wake on an elapsed window).
-    async fn poll_one_pr_monitor(
+    pub(crate) async fn poll_one_pr_monitor(
         &self,
         monitor: &PrMonitor,
         shared: &SharedPrSnapshot,
         overlaps: Option<&crate::pr_overlap::Overlaps>,
+        catch_up: bool,
     ) -> Result<bool> {
         let mut previous: Option<PrMonitorSnapshot> = monitor
             .last_snapshot
@@ -4834,16 +3929,6 @@ impl Services {
             .as_ref()
             .map(|base| diff_snapshots(base, &fresh))
             .unwrap_or_default();
-
-        // The catch-up marker is set by boot rehydration; the first poll
-        // after a restart skips the debounce window. The marker is only
-        // PEEKED here and consumed after the write-back/emit succeed, so a
-        // transient store failure keeps the restart guarantee for the retry.
-        let catch_up = self
-            .pr_monitor_catch_up
-            .lock()
-            .unwrap()
-            .contains_key(&monitor.monitor_id);
 
         // Anchors: `pending_since` marks when the coalesced set first became
         // non-empty; both anchors reset when it empties (a full revert
@@ -4931,7 +4016,6 @@ impl Services {
         // not happen.
         if fresh.is_terminal() {
             let delivered = self.complete_pr_monitor(&updated, &fresh).await?;
-            self.consume_pr_monitor_catch_up(&monitor.monitor_id);
             // The PR just merged/closed: refresh the owning workspace's PR
             // linkage right away (best-effort) so the persisted
             // `prStatus`/`activePullRequest` flip within the monitor's poll
@@ -4944,7 +4028,6 @@ impl Services {
             return Ok(delivered);
         }
         if updated.pending_changes.is_empty() {
-            self.consume_pr_monitor_catch_up(&monitor.monitor_id);
             return Ok(false);
         }
         // Restart catch-up: anything accumulated across the downtime fires
@@ -4953,17 +4036,9 @@ impl Services {
         if (catch_up || self.pr_monitor_debounce_elapsed(&updated))
             && self.emit_pending_changes(&updated).await?
         {
-            self.consume_pr_monitor_catch_up(&monitor.monitor_id);
             return Ok(true);
         }
         Ok(false)
-    }
-
-    /// Consume a monitor's restart catch-up marker once its post-restart
-    /// state has been fully handled (delivered, terminalized, or found to
-    /// have nothing pending).
-    fn consume_pr_monitor_catch_up(&self, monitor_id: &PrMonitorId) {
-        self.pr_monitor_catch_up.lock().unwrap().remove(monitor_id);
     }
 
     /// Whether a monitor's pending changes are due for delivery: the PR has
@@ -5014,18 +4089,20 @@ impl Services {
     /// surviving pending state re-emits on a later tick. An EMPTY coalesced
     /// set (a PR that fully reverted to its baseline) also returns `false`:
     /// there is nothing to report, so no wake is sent.
-    async fn emit_pending_changes(&self, monitor: &PrMonitor) -> Result<bool> {
+    pub(crate) async fn emit_pending_changes(&self, monitor: &PrMonitor) -> Result<bool> {
         let services = self.clone();
         let monitor = monitor.clone();
         let caller = intent_core::current_caller().unwrap_or(intent_core::Caller::Daemon);
         let wire = intent_core::caller::current_wire_credential();
         let owner = self
             .store_tasks
-            .spawn_draining(intent_core::with_caller(
-                caller,
-                intent_core::caller::with_wire_credential(wire, async move {
-                    services.emit_pending_changes_owned(&monitor).await
-                }),
+            .spawn_draining(intent_store::inherit_lease_write_guards(
+                intent_core::with_caller(
+                    caller,
+                    intent_core::caller::with_wire_credential(wire, async move {
+                        services.emit_pending_changes_owned(&monitor).await
+                    }),
+                ),
             ))
             .ok_or_else(|| Error::Internal("PR monitor writers are shutting down".into()))?;
         owner
@@ -5115,7 +4192,7 @@ impl Services {
             &snapshot,
             CoalescibleWake::Changed,
         )
-        .await;
+        .await?;
         self.emit_pr_monitor_event(PR_MONITOR_EMITTED, &emitted, None)
             .await;
         Ok(true)
@@ -5142,13 +4219,15 @@ impl Services {
         let wire = intent_core::caller::current_wire_credential();
         let owner = self
             .store_tasks
-            .spawn_draining(intent_core::with_caller(
-                caller,
-                intent_core::caller::with_wire_credential(wire, async move {
-                    services
-                        .complete_pr_monitor_owned(&monitor, &snapshot)
-                        .await
-                }),
+            .spawn_draining(intent_store::inherit_lease_write_guards(
+                intent_core::with_caller(
+                    caller,
+                    intent_core::caller::with_wire_credential(wire, async move {
+                        services
+                            .complete_pr_monitor_owned(&monitor, &snapshot)
+                            .await
+                    }),
+                ),
             ))
             .ok_or_else(|| Error::Internal("PR monitor writers are shutting down".into()))?;
         owner
@@ -5195,10 +4274,6 @@ impl Services {
         completed.pending_since = None;
         completed.last_change_at = None;
         completed.updated_at = now;
-        self.pr_monitor_catch_up
-            .lock()
-            .unwrap()
-            .remove(&completed.monitor_id);
         self.wake_pr_monitor_owner_coalesced(
             monitor,
             &completed,
@@ -5206,7 +4281,7 @@ impl Services {
             snapshot,
             CoalescibleWake::Completed,
         )
-        .await;
+        .await?;
         self.emit_pr_monitor_event(PR_MONITOR_COMPLETED, &completed, None)
             .await;
         // Completion flips the monitor's PR signal from open to merged, so
@@ -5235,7 +4310,7 @@ impl Services {
     /// the pause annotation — [`Services::rate_limit_pause_error`] — lands
     /// as no genuine error). Best-effort — a store failure on the error path
     /// is logged, never propagated.
-    async fn record_pr_monitor_error(&self, monitor: &PrMonitor, error: &str) {
+    pub(crate) async fn record_pr_monitor_error(&self, monitor: &PrMonitor, error: &str) {
         let now = now_iso();
         if let Err(e) = self
             .store
@@ -5263,109 +4338,7 @@ impl Services {
         }
     }
 
-    /// Boot rehydration: every `active` monitor resumes. Rows whose owning
-    /// agent is gone are cancelled instead. Each resumed monitor is marked
-    /// for catch-up so its first poll delivers immediately — a baseline that
-    /// moved during downtime, or a pending emit persisted but never
-    /// delivered, must not wait out another debounce window. A pending set
-    /// the recomputing poll could not reproduce (a pre-coalescing
-    /// accumulated log left intact by the upgrade migration, which
-    /// backfilled the baseline to the last poll's snapshot) is delivered
-    /// as-is BEFORE that first poll — a wake awaiting delivery at upgrade
-    /// time is never dropped. Returns the number of resumed monitors.
-    ///
-    /// A rate-limit pause annotation can outlive its pause (monorepo#2961):
-    /// lifted while no process could reach the rows, or written before the
-    /// pause lived on the shared budget row. With no pause in force the
-    /// stale annotations are cleared first
-    /// ([`Services::reconcile_pr_monitor_pauses`]), so the surfaces do not
-    /// report a pause no process observes; a pause in force (another
-    /// process opened it, or it survived the restart) is stamped with its
-    /// deadline. The read and the write share the budget row's lock, so a
-    /// pause opening between the two keeps its fresh stamp.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if loading the persisted monitors, an owner status lookup, or re-emitting pending changes fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
-    pub async fn rehydrate_pr_monitors(&self) -> Result<usize> {
-        self.reconcile_pr_monitor_pauses().await;
-        let monitors = self.store.load_active_qualified_pr_monitors().await?;
-        let mut resumed = 0;
-        for record in monitors {
-            let legacy = matches!(
-                record.target(),
-                intent_store::PersistedMonitorTarget::Resolved {
-                    provenance: intent_store::MonitorTargetProvenance::LegacyGithubWriter,
-                    ..
-                }
-            );
-            let mut monitor = record.monitor().clone();
-            // Owner deleted, session row gone, or soft-retired — the
-            // retire-time sweep ([`Services::cancel_agent_pr_monitors`])
-            // could have been missed by a crash window.
-            let owner_gone = match self
-                .store
-                .get_agent_session_summary(&monitor.agent_id)
-                .await
-            {
-                Ok(session) => {
-                    session.status == AgentStatus::Deleted || session.retired_at.is_some()
-                }
-                Err(Error::NotFound(_)) => true,
-                Err(e) => return Err(e),
-            };
-            if owner_gone {
-                let now = now_iso();
-                let _ = self
-                    .store
-                    .update_pr_monitor_state(&monitor.monitor_id, PrMonitorState::Cancelled, &now)
-                    .await;
-                monitor.state = PrMonitorState::Cancelled;
-                monitor.updated_at = now;
-                self.emit_pr_monitor_event(PR_MONITOR_CANCELLED, &monitor, None)
-                    .await;
-                // The cancelled monitor's open-PR signal lapses (§6.5) and
-                // the last active monitor settling drops the `waiting`
-                // flag (§5.1).
-                self.maybe_emit_display_status_changed(&monitor.workspace_id)
-                    .await;
-                self.maybe_emit_waiting_changed(&monitor.workspace_id).await;
-                continue;
-            }
-            // Upgrade path: deliver legacy actionable lines the recompute would
-            // lose, or silently clear retired ancestry-only pending sets.
-            // Coalesced-era rows are a fixed point of the recompute and stay
-            // on the normal catch-up poll, which folds downtime changes into
-            // one consolidated wake.
-            // A legacy-shaped snapshot does not establish its writer. Imports
-            // and captured targets keep their exact pending bytes until their
-            // own recovery path has independently admitted the original target.
-            if legacy
-                && !monitor.pending_changes.is_empty()
-                && !pending_survives_recompute(&monitor)
-            {
-                self.emit_pending_changes(&monitor).await?;
-            }
-            if legacy {
-                self.pr_monitor_catch_up
-                    .lock()
-                    .unwrap()
-                    .insert(monitor.monitor_id.clone(), time::OffsetDateTime::now_utc());
-            }
-            resumed += 1;
-        }
-        Ok(resumed)
-    }
-
     pub(crate) async fn settle_unresolved_monitor_cancel(&self, monitor: &PrMonitor) {
-        self.pr_monitor_catch_up
-            .lock()
-            .unwrap()
-            .remove(&monitor.monitor_id);
         self.resettle_owner_after_pr_monitor_terminal(monitor).await;
         self.maybe_emit_display_status_changed(&monitor.workspace_id)
             .await;
@@ -5466,7 +4439,7 @@ impl Services {
         message: &str,
         snapshot: &PrMonitorSnapshot,
         wake: CoalescibleWake,
-    ) {
+    ) -> Result<()> {
         let queued = match self
             .replace_queued_pr_monitor_wake(after, snapshot, wake)
             .await
@@ -5482,27 +4455,41 @@ impl Services {
             QueuedWakeReplacement::InPlace => {
                 // The final wake now sits in the queue; same terminal
                 // backstop as the ordinary completed delivery.
-                self.forget_queued_pr_monitor_wake(&after.monitor_id);
+                self.forget_queued_pr_monitor_wake(&after.monitor_id)
+                    .await?;
                 self.resettle_owner_after_pr_monitor_terminal(after).await;
-                return;
+                return Ok(());
             }
         };
-        let mut wakes = self.pr_monitor_queued_wakes.lock().unwrap();
         match (wake, queued) {
             (CoalescibleWake::Changed, Some((message_id, reported_baseline))) => {
-                wakes.insert(
-                    after.monitor_id.clone(),
-                    QueuedPrMonitorWake {
-                        agent_id: after.agent_id.clone(),
-                        message_id,
-                        reported_baseline,
-                    },
-                );
+                match self
+                    .store
+                    .set_pr_monitor_queued_wake(
+                        &after.monitor_id,
+                        &after.updated_at,
+                        &message_id,
+                        reported_baseline.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(Error::LeaseLost(reason)) => return Err(Error::LeaseLost(reason)),
+                    Err(error) => {
+                        tracing::debug!(
+                            monitor = %after.monitor_id.0,
+                            %error,
+                            "pr monitor: persisting queued-wake record failed"
+                        );
+                    }
+                }
             }
             _ => {
-                wakes.remove(&after.monitor_id);
+                self.forget_queued_pr_monitor_wake(&after.monitor_id)
+                    .await?;
             }
         }
+        Ok(())
     }
 
     /// Replace the monitor's still-queued `changed` wake with this one,
@@ -5520,29 +4507,52 @@ impl Services {
     /// queue helpers re-check the entry's metadata.
     ///
     /// Returns [`QueuedWakeReplacement::None`] (nothing touched; the caller
-    /// delivers normally, keeping both) when there is no record, the record
-    /// is for another owner, the entry was already popped for delivery or
-    /// touched since it was queued, or a `changed` replacement would be
-    /// empty because everything since the last report reverted.
+    /// delivers normally, keeping both) when there is no record, the entry is
+    /// already marked done (`agent_queue_done` / completed admission), the
+    /// entry was already popped for delivery or touched since it was queued,
+    /// or a `changed` replacement would be empty because everything since the
+    /// last report reverted.
     async fn replace_queued_pr_monitor_wake(
         &self,
         monitor: &PrMonitor,
         snapshot: &PrMonitorSnapshot,
         wake: CoalescibleWake,
     ) -> QueuedWakeReplacement {
-        let Some(prior) = self
-            .pr_monitor_queued_wakes
-            .lock()
-            .unwrap()
-            .remove(&monitor.monitor_id)
-        else {
-            return QueuedWakeReplacement::None;
+        let prior = match self
+            .store
+            .get_pr_monitor_queued_wake(&monitor.monitor_id)
+            .await
+        {
+            Ok(Some(prior)) => prior,
+            Ok(None) => return QueuedWakeReplacement::None,
+            Err(error) => {
+                tracing::debug!(
+                    monitor = %monitor.monitor_id.0,
+                    %error,
+                    "pr monitor: reading queued-wake record failed; falling back to normal delivery"
+                );
+                return QueuedWakeReplacement::None;
+            }
         };
-        if prior.agent_id != monitor.agent_id {
-            return QueuedWakeReplacement::None;
+        match self
+            .store
+            .is_agent_queue_entry_done(&prior.message_id)
+            .await
+        {
+            Ok(true) => return QueuedWakeReplacement::None,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::debug!(
+                    monitor = %monitor.monitor_id.0,
+                    message_id = %prior.message_id,
+                    %error,
+                    "pr monitor: checking agent_queue_done failed; falling back to normal delivery"
+                );
+                return QueuedWakeReplacement::None;
+            }
         }
         let Some(mut reported) = prior
-            .reported_baseline
+            .baseline
             .as_deref()
             .and_then(|s| serde_json::from_str::<PrMonitorSnapshot>(s).ok())
         else {
@@ -5577,7 +4587,7 @@ impl Services {
                 };
                 QueuedWakeReplacement::Requeued {
                     message_id: queued.id,
-                    reported_baseline: prior.reported_baseline,
+                    reported_baseline: prior.baseline,
                 }
             }
             CoalescibleWake::Completed => {
@@ -5611,14 +4621,21 @@ impl Services {
         replacement
     }
 
-    /// Forget the monitor's queued-wake record ([`QueuedPrMonitorWake`]):
-    /// called wherever the baseline is reset outside a wake, so a later
-    /// wake never re-reports changes the owner has since read.
-    fn forget_queued_pr_monitor_wake(&self, monitor_id: &PrMonitorId) {
-        self.pr_monitor_queued_wakes
-            .lock()
-            .unwrap()
-            .remove(monitor_id);
+    /// Clear the monitor's persisted queued-wake record (`queued_wake_message_id`
+    /// and `queued_wake_baseline`) on the `pr_monitor` row.
+    async fn forget_queued_pr_monitor_wake(&self, monitor_id: &PrMonitorId) -> Result<()> {
+        match self.store.clear_pr_monitor_queued_wake(monitor_id).await {
+            Ok(_) => Ok(()),
+            Err(Error::LeaseLost(reason)) => Err(Error::LeaseLost(reason)),
+            Err(error) => {
+                tracing::debug!(
+                    monitor = %monitor_id.0,
+                    %error,
+                    "pr monitor: clearing queued-wake record failed"
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Wake the FORMER owner of a monitor its parent just took over
@@ -6018,7 +5035,7 @@ impl Services {
     /// Emit one `prMonitor:*` lifecycle event with the canonical
     /// `{ workspaceId, agentId, monitorId, repo, prNumber, state }` payload
     /// plus any event-specific `extra` fields.
-    async fn emit_pr_monitor_event(
+    pub(crate) async fn emit_pr_monitor_event(
         &self,
         event_type: &str,
         monitor: &PrMonitor,
@@ -6073,6 +5090,7 @@ mod tests {
     mod merge_queue_position;
     mod observation_feed_regression;
     mod overlapping_prs;
+    mod pr_monitor_job;
     mod qualified_isolation;
     mod qualified_recovery;
     mod queued_wake_coalescing;
@@ -7085,7 +6103,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_pr_committed_delta_survives_refresh_loop_abort() {
+    async fn workspace_pr_committed_delta_survives_job_runner_abort() {
         use crate::periodic_shutdown_tests::{drain_held, entered, hold};
         let (db, _root, svc, _forge, ws, _owner) = setup().await;
         let svc = svc.with_pr_refresh_fetch_timeout(Duration::from_millis(100));
@@ -7096,7 +6114,16 @@ mod tests {
         workspace.pr_number = Some(42);
         svc.store().update_workspace(&workspace).await.unwrap();
         let commit = hold(&svc, "pr");
-        let task = svc.spawn_pr_refresh_loop(Duration::from_millis(1));
+        let task = svc
+            .spawn_job_runner(
+                vec![std::sync::Arc::new(crate::pr_refresh_job::PrRefreshJob)],
+                crate::jobs::JobLimits {
+                    poll_min: Duration::from_millis(1),
+                    poll_max: Duration::from_millis(10),
+                    ..crate::jobs::JobLimits::default()
+                },
+            )
+            .expect("an owner runs jobs");
         entered(&commit).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         // The held commit still owns its clone of the pause point: a fetch
@@ -9749,31 +8776,18 @@ mod tests {
         let sibling = second_agent(&svc, &ws, "agent-sibling").await;
         kill_owner(&svc, &ws, &owner, OwnerDeath::Error).await;
 
-        // A restart: the failed owner's monitor is rehydrated (not swept —
-        // only deleted/retired/gone owners are) and marked for catch-up.
-        assert_eq!(svc.rehydrate_pr_monitors().await.expect("rehydrate"), 1);
-        assert!(
-            svc.pr_monitor_catch_up
-                .lock()
-                .unwrap()
-                .contains_key(&first.monitor_id),
-            "marked for catch-up"
-        );
+        // Simulate downtime (> 2 * interval): the dead owner's monitor would
+        // trigger stateless catch-up on its next poll.
+        backdate(&svc, &first.monitor_id, "2020-01-01T00:00:00Z").await;
 
         let (adopted, _) = svc
             .pr_monitor_register(&ws, &sibling, "o", "r", 42)
             .await
             .expect("adopt");
         assert_eq!(adopted.agent_id, sibling);
-        assert!(
-            !svc.pr_monitor_catch_up
-                .lock()
-                .unwrap()
-                .contains_key(&first.monitor_id),
-            "adoption consumed the marker"
-        );
 
-        // The adopter's first change holds for the debounce window.
+        // Adoption stamped a fresh `lastPolledAt`, so the adopter's first
+        // change holds for the debounce window rather than firing as catch-up.
         forge.edit(|s| s.conversation_comments = 2);
         svc.poll_pr_monitors().await;
         let row = svc.store().get_pr_monitor(&first.monitor_id).await.unwrap();
@@ -13162,226 +12176,92 @@ mod tests {
         assert_eq!(forge.fetches(), before + 1, "explicit sweep never skips");
 
         // Backdate `lastPolledAt` beyond the poll interval: due again.
-        let row = svc
-            .store()
-            .get_pr_monitor(&monitor.monitor_id)
-            .await
-            .unwrap();
-        let stale = now_iso();
-        assert!(svc
-            .store()
-            .update_pr_monitor_poll(
-                &monitor.monitor_id,
-                PrMonitorPollUpdate {
-                    last_snapshot: row.last_snapshot.as_deref(),
-                    baseline_snapshot: row.baseline_snapshot.as_deref(),
-                    pending_changes: &row.pending_changes,
-                    pending_since: row.pending_since.as_deref(),
-                    last_change_at: row.last_change_at.as_deref(),
-                    last_polled_at: Some("2020-01-01T00:00:00Z"),
-                    last_error: None,
-                    updated_at: &stale,
-                    expected_updated_at: &row.updated_at,
-                },
-            )
-            .await
-            .unwrap());
+        backdate(&svc, &monitor.monitor_id, "2020-01-01T00:00:00Z").await;
         let before = forge.fetches();
         svc.poll_due_pr_monitors().await;
         assert_eq!(forge.fetches(), before + 1, "stale monitor polled");
 
-        // A catch-up-marked monitor (boot rehydration) is never skipped,
-        // however fresh its `lastPolledAt` — downtime changes must deliver
-        // on the first post-restart tick.
-        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 1);
+        // A woken job (`wake_job`) is never skipped, however fresh its
+        // `lastPolledAt`.
+        let key = intent_store::legacy_github_pr_monitor_job_key("o", "r", 42);
+        svc.wake_job(crate::pr_monitor_job::PR_MONITOR_JOB, &key)
+            .await
+            .unwrap();
         let before = forge.fetches();
         svc.poll_due_pr_monitors().await;
-        assert_eq!(forge.fetches(), before + 1, "catch-up monitor polled");
-    }
-
-    /// Interval math table: the configured cadence holds until the monitored
-    /// PR count would overspend the hourly budget, then stretches linearly;
-    /// a higher configured cadence wins over the derived value, a smaller
-    /// budget stretches further, and a sub-floor budget clamps to the floor.
-    #[test]
-    fn effective_interval_scales_with_distinct_prs_and_budget() {
-        for (prs, expected) in [(0, 30), (1, 30), (4, 30), (5, 36), (10, 72), (20, 144)] {
-            assert_eq!(
-                effective_pr_monitor_interval_secs(prs, 30, 1500),
-                expected,
-                "{prs} PRs at 30s / 1500 per hour"
-            );
-        }
-        // A configured cadence above the derived value is the floor.
-        assert_eq!(effective_pr_monitor_interval_secs(10, 120, 1500), 120);
-        // A smaller budget stretches the interval further.
-        assert_eq!(effective_pr_monitor_interval_secs(10, 30, 500), 216);
-        // A sub-floor budget clamps to the floor (60/h), never divides by 0.
-        assert_eq!(
-            effective_pr_monitor_interval_secs(10, 30, 0),
-            effective_pr_monitor_interval_secs(10, 30, MIN_PR_MONITOR_HOURLY_REQUEST_BUDGET)
-        );
-        assert_eq!(effective_pr_monitor_interval_secs(10, 30, 0), 1800);
-        // A sub-floor cadence clamps to its floor too.
-        assert_eq!(
-            effective_pr_monitor_interval_secs(1, 0, 1500),
-            MIN_PR_MONITOR_POLL_SECONDS
-        );
-
-        // The per-tick fetch cap spreads the stretched set across ticks.
-        // A fetch spacing within one tick never holds, however fresh the
-        // newest poll.
-        assert_eq!(pr_monitor_fetches_per_tick(4, 30, 30, Some(0)), 4);
-        assert_eq!(pr_monitor_fetches_per_tick(10, 30, 72, Some(0)), 5);
-        assert_eq!(pr_monitor_fetches_per_tick(20, 30, 144, Some(0)), 5);
-        assert_eq!(pr_monitor_fetches_per_tick(0, 30, 30, None), 1);
-        // A spacing beyond one tick (1800s / 1 PR; 25,200s / 14 PRs =
-        // 1800s) holds the tick until it has elapsed since the newest poll;
-        // nothing ever polled never holds.
-        assert_eq!(pr_monitor_fetches_per_tick(1, 30, 1800, None), 1);
-        assert_eq!(pr_monitor_fetches_per_tick(1, 30, 1800, Some(1800)), 1);
-        assert_eq!(pr_monitor_fetches_per_tick(1, 30, 1800, Some(1799)), 0);
-        assert_eq!(pr_monitor_fetches_per_tick(14, 30, 25_200, Some(30)), 0);
-        assert_eq!(pr_monitor_fetches_per_tick(14, 30, 25_200, Some(1800)), 1);
-        // A spacing of exactly one tick is the tick itself: no hold.
-        assert_eq!(pr_monitor_fetches_per_tick(3, 30, 90, Some(0)), 1);
-    }
-
-    /// Quota-window math table: a full window plans nothing beyond the
-    /// hourly budget (the caller takes the max), a low one stretches the
-    /// interval so the projected spend to reset fits the share, the interval
-    /// is tick-aligned, a share that cannot pay for one fetch defers until
-    /// the window resets (and the plan is monotone non-increasing in the
-    /// remaining quota — less quota never polls sooner), and no usable
-    /// window (probe failed, host without the signal, reset already passed,
-    /// no PRs) plans nothing at all.
-    #[test]
-    fn quota_cadence_scales_with_remaining_quota_and_defers_below_one_fetch() {
-        use QuotaCadence::{DeferUntilReset, Interval};
-        let window = |remaining, reset_in_secs| {
-            Some(QuotaWindow {
-                remaining,
-                reset_in_secs,
-            })
-        };
-        // The 2026-09-16 shape: 14 PRs at the 30s floor. A full 5,000
-        // window an hour out is plenty — 90s, below the budget's 101s.
-        assert_eq!(
-            plan_quota_cadence(14, 30, window(4_000, 3_600), 50),
-            Some(Interval(90))
-        );
-        assert_eq!(effective_pr_monitor_interval_secs(14, 30, 1500), 101);
-        // 300 left with half an hour to go: 14 × 3 × 1800 / 150 = 504 → the
-        // 510s tick.
-        assert_eq!(
-            plan_quota_cadence(14, 30, window(300, 1_800), 50),
-            Some(Interval(510))
-        );
-        // A larger share stretches less; the floor share stretches most.
-        assert_eq!(
-            plan_quota_cadence(14, 30, window(300, 1_800), 100),
-            Some(Interval(270))
-        );
-        assert_eq!(
-            plan_quota_cadence(14, 30, window(300, 1_800), 1),
-            Some(Interval(25_200))
-        );
-        // Out-of-range shares clamp into the catalog range.
-        assert_eq!(
-            plan_quota_cadence(14, 30, window(300, 1_800), 0),
-            plan_quota_cadence(14, 30, window(300, 1_800), 1)
-        );
-        assert_eq!(
-            plan_quota_cadence(14, 30, window(300, 1_800), 250),
-            plan_quota_cadence(14, 30, window(300, 1_800), 100)
-        );
-        // The share must pay for a whole fetch (3 requests): 6 left at 50%
-        // is the last interval regime (3 allowed → 14 × 3 × 1800 / 3);
-        // 5, 2, 1 and 0 left all defer to the reset — never an interval
-        // shorter than the one more quota planned.
-        assert_eq!(
-            plan_quota_cadence(14, 30, window(6, 1_800), 50),
-            Some(Interval(25_200))
-        );
-        for remaining in [5, 2, 1, 0] {
-            assert_eq!(
-                plan_quota_cadence(14, 30, window(remaining, 1_800), 50),
-                Some(DeferUntilReset {
-                    reset_in_secs: 1_800
-                }),
-                "remaining {remaining}"
-            );
-        }
-        assert_eq!(
-            plan_quota_cadence(14, 30, window(1, 1_000), 50),
-            Some(DeferUntilReset {
-                reset_in_secs: 1_000
-            })
-        );
-        // Monotone non-increasing in the remaining quota across the whole
-        // window (a deferral counts as slower than any interval).
-        let slowness = |remaining| match plan_quota_cadence(14, 30, window(remaining, 1_800), 50) {
-            Some(Interval(secs)) => secs,
-            Some(DeferUntilReset { .. }) => u64::MAX,
-            None => unreachable!("a window and PRs always plan"),
-        };
-        let mut previous = slowness(0);
-        for remaining in 1..=5_000 {
-            let current = slowness(remaining);
-            assert!(
-                current <= previous,
-                "remaining {remaining} plans {current}s after {} planned {previous}s",
-                remaining - 1
-            );
-            previous = current;
-        }
-        // Tick alignment follows the configured cadence (floor-clamped).
-        assert_eq!(
-            plan_quota_cadence(14, 100, window(300, 1_800), 50),
-            Some(Interval(600))
-        );
-        assert_eq!(
-            plan_quota_cadence(1, 0, window(3, 15), 100),
-            Some(Interval(MIN_PR_MONITOR_POLL_SECONDS * 2))
-        );
-        // No window, or no PRs: nothing planned.
-        assert_eq!(plan_quota_cadence(14, 30, None, 50), None);
-        assert_eq!(plan_quota_cadence(0, 30, window(300, 1_800), 50), None);
-
-        // The window reduces the probe: both signals required, a reset in
-        // the past is unusable, a nonsense reset clamps to the pause cap.
-        let status = |remaining, reset_at| RateLimitStatus {
-            remaining,
-            reset_at,
-            limit: Some(5_000),
-        };
-        assert_eq!(
-            QuotaWindow::from_status(&status(Some(300), Some(1_000 + 1_800)), 1_000),
-            window(300, 1_800)
-        );
-        assert_eq!(
-            QuotaWindow::from_status(&status(None, Some(2_800)), 1_000),
-            None
-        );
-        assert_eq!(
-            QuotaWindow::from_status(&status(Some(300), None), 1_000),
-            None
-        );
-        assert_eq!(
-            QuotaWindow::from_status(&status(Some(300), Some(1_000)), 1_000),
-            None
-        );
-        assert_eq!(
-            QuotaWindow::from_status(&status(Some(300), Some(999)), 1_000),
-            None
-        );
-        assert_eq!(
-            QuotaWindow::from_status(&status(Some(300), Some(u64::MAX)), 1_000),
-            window(300, RATE_LIMIT_MAX_PAUSE.as_secs())
-        );
+        assert_eq!(forge.fetches(), before + 1, "woken monitor polled");
     }
 
     /// Backdate a monitor's `lastPolledAt` so the due-sweep sees it as stale.
+    async fn sync_monitor_job_due(svc: &Services, row: &PrMonitor, last_polled_at: &str) {
+        let key = intent_store::legacy_github_pr_monitor_job_key(
+            &row.repo_owner,
+            &row.repo_name,
+            row.pr_number.cast_unsigned(),
+        );
+        let now = time::OffsetDateTime::now_utc();
+        let siblings = svc
+            .store()
+            .load_active_pr_monitors_for_key(&key)
+            .await
+            .unwrap_or_default();
+        let ws_ids: Vec<WorkspaceId> = if siblings.is_empty() {
+            vec![row.workspace_id.clone()]
+        } else {
+            siblings
+                .iter()
+                .map(|r| r.monitor().workspace_id.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        let intervals = svc
+            .workspace_automatic_check_intervals(&ws_ids, now)
+            .await
+            .unwrap_or_default();
+        let floor = svc.pr_monitor_poll_interval().as_secs();
+        let min_secs = ws_ids
+            .iter()
+            .map(|id| floor.max(intervals.get(id).copied().unwrap_or(floor)))
+            .min()
+            .unwrap_or(floor);
+        let poll = Duration::from_secs(min_secs);
+        let oldest = siblings
+            .iter()
+            .filter_map(|r| r.monitor().last_polled_at.as_deref().and_then(parse_iso))
+            .min()
+            .or_else(|| parse_iso(last_polled_at));
+        let Some(at) = oldest else {
+            return;
+        };
+        let elapsed = Duration::try_from(now - at).unwrap_or(Duration::ZERO);
+        let _ = svc
+            .store()
+            .delete_keyed_job(crate::pr_monitor_job::PR_MONITOR_JOB, &key)
+            .await;
+        let due_in = poll.saturating_sub(elapsed);
+        let _ = svc
+            .store()
+            .ensure_keyed_job(
+                crate::pr_monitor_job::PR_MONITOR_JOB,
+                &key,
+                due_in,
+                Some(intent_store::PR_MONITOR_JOB_PERIOD),
+                None,
+            )
+            .await;
+        if elapsed > poll {
+            let _ = svc
+                .store()
+                .age_job(
+                    crate::pr_monitor_job::PR_MONITOR_JOB,
+                    &key,
+                    elapsed.saturating_sub(poll),
+                )
+                .await;
+        }
+    }
+
     async fn backdate(svc: &Services, id: &PrMonitorId, last_polled_at: &str) {
         let row = svc.store().get_pr_monitor(id).await.unwrap();
         assert!(svc
@@ -13402,6 +12282,7 @@ mod tests {
             )
             .await
             .unwrap());
+        sync_monitor_job_due(svc, &row, last_polled_at).await;
     }
 
     /// Rewrite every active monitor's `lastPolledAt` through `restamp`,
@@ -13435,6 +12316,7 @@ mod tests {
                 )
                 .await
                 .unwrap());
+            sync_monitor_job_due(svc, &row, &restamped).await;
         }
     }
 
@@ -13458,9 +12340,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_due_selection_has_exact_boundaries_and_quota_precedence() {
-        let (_db, _root, svc, _forge, ws, owner) = setup().await;
-        let mut monitor = register(&svc, &ws, &owner).await;
+    async fn idle_job_cadence_has_exact_boundaries_and_budget_precedence() {
+        let (_db, _root, svc, forge, ws, owner) = setup().await;
+        let _monitor = register(&svc, &ws, &owner).await;
+        let key = intent_store::legacy_github_pr_monitor_job_key("o", "r", 42);
         let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
         let ago = |seconds| intent_core::iso_from_unix_secs(now.unix_timestamp() - seconds);
         for (idle, interval) in [
@@ -13479,72 +12362,31 @@ mod tests {
                 .execute(svc.store().write_pool())
                 .await
                 .unwrap();
-            monitor.last_polled_at = Some(ago(interval - 1));
-            assert!(
-                svc.select_due_pr_monitors(vec![monitor.clone()], None, now)
-                    .await
-                    .is_empty(),
-                "idle={idle}, before due"
-            );
-            monitor.last_polled_at = Some(ago(interval));
+            let next = svc.poll_pr_monitor_job_key_at(&key, now).await.unwrap();
             assert_eq!(
-                svc.select_due_pr_monitors(vec![monitor.clone()], None, now)
-                    .await
-                    .len(),
-                1,
-                "idle={idle}, exactly due"
+                next,
+                crate::jobs::JobNext::After(Duration::from_secs(interval)),
+                "idle={idle} schedules next run after {interval}s"
             );
         }
-        // The 15-minute idle cap never shortens a longer quota or user floor.
-        let quota = Some(QuotaWindow {
-            remaining: 6,
-            reset_in_secs: 1800,
-        });
-        assert!(svc
-            .select_due_pr_monitors(vec![monitor.clone()], quota, now)
-            .await
-            .is_empty());
+        // The 15-minute idle cap never shortens a longer user floor.
         let slower = svc.clone().with_pr_monitor_poll_seconds(1800);
-        assert!(slower
-            .select_due_pr_monitors(vec![monitor.clone()], None, now)
-            .await
-            .is_empty());
-        monitor.last_polled_at = Some(ago(1800));
         assert_eq!(
-            svc.select_due_pr_monitors(vec![monitor.clone()], quota, now)
-                .await
-                .len(),
-            1
+            slower.poll_pr_monitor_job_key_at(&key, now).await.unwrap(),
+            crate::jobs::JobNext::After(Duration::from_secs(1800))
+        );
+        // An exhausted forge budget defers without calling the forge.
+        svc.exhaust_forge_budget().await;
+        let before = forge.fetches();
+        let deferred = svc.poll_pr_monitor_job_key_at(&key, now).await.unwrap();
+        assert!(
+            matches!(deferred, crate::jobs::JobNext::After(wait) if !wait.is_zero()),
+            "exhausted budget defers: {deferred:?}"
         );
         assert_eq!(
-            slower
-                .select_due_pr_monitors(vec![monitor.clone()], None, now)
-                .await
-                .len(),
-            1
-        );
-        // Missing stamps and restart catch-up cannot spend a zero quota share.
-        monitor.last_polled_at = None;
-        svc.pr_monitor_catch_up
-            .lock()
-            .unwrap()
-            .insert(monitor.monitor_id.clone(), now);
-        assert!(svc
-            .select_due_pr_monitors(
-                vec![monitor.clone()],
-                Some(QuotaWindow {
-                    remaining: 0,
-                    reset_in_secs: 1800
-                }),
-                now
-            )
-            .await
-            .is_empty());
-        assert_eq!(
-            svc.select_due_pr_monitors(vec![monitor], None, now)
-                .await
-                .len(),
-            1
+            forge.fetches(),
+            before,
+            "exhausted budget makes no forge call"
         );
     }
 
@@ -13583,7 +12425,8 @@ mod tests {
     #[tokio::test]
     async fn active_monitor_keeps_a_merged_workspace_off_the_settled_tier() {
         let (_db, _root, svc, _forge, ws, owner) = setup().await;
-        let mut monitor = register(&svc, &ws, &owner).await;
+        let monitor = register(&svc, &ws, &owner).await;
+        let key = intent_store::legacy_github_pr_monitor_job_key("o", "r", 42);
         let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
         let ago = |seconds| intent_core::iso_from_unix_secs(now.unix_timestamp() - seconds);
         sqlx::query(
@@ -13595,12 +12438,9 @@ mod tests {
         .execute(svc.store().write_pool())
         .await
         .unwrap();
-        monitor.last_polled_at = Some(ago(300));
         assert_eq!(
-            svc.select_due_pr_monitors(vec![monitor.clone()], None, now)
-                .await
-                .len(),
-            1
+            svc.poll_pr_monitor_job_key_at(&key, now).await.unwrap(),
+            crate::jobs::JobNext::After(Duration::from_secs(300))
         );
         svc.store()
             .update_pr_monitor_state(&monitor.monitor_id, PrMonitorState::Cancelled, &now_iso())
@@ -13655,6 +12495,7 @@ mod tests {
         forge.take_fetched_numbers();
         let fresh = stamp(monitor.monitor_id.clone()).await;
         svc.nudge_workspace_pr_monitors(&ws, 60).await;
+        svc.poll_due_pr_monitors().await;
         assert!(forge.take_fetched_numbers().is_empty(), "polled < 60 s ago");
         assert_eq!(stamp(monitor.monitor_id.clone()).await, fresh);
 
@@ -13663,12 +12504,14 @@ mod tests {
             .await;
         let paused = stamp(monitor.monitor_id.clone()).await;
         svc.nudge_workspace_pr_monitors(&ws, 60).await;
+        svc.poll_due_pr_monitors().await;
         assert!(forge.take_fetched_numbers().is_empty(), "rate-limit pause");
         assert_eq!(stamp(monitor.monitor_id.clone()).await, paused);
         svc.expire_forge_pause().await;
 
         let other_before = stamp(other.monitor_id.clone()).await;
         svc.nudge_workspace_pr_monitors(&ws, 60).await;
+        svc.poll_due_pr_monitors().await;
         assert_eq!(forge.take_fetched_numbers(), vec![42], "one stale poll");
         assert_ne!(stamp(monitor.monitor_id.clone()).await, paused);
         assert_eq!(
@@ -13677,11 +12520,12 @@ mod tests {
             "another workspace's PR is untouched"
         );
         svc.nudge_workspace_pr_monitors(&ws, 60).await;
+        svc.poll_due_pr_monitors().await;
         assert!(forge.take_fetched_numbers().is_empty(), "just polled");
     }
 
-    /// The nudge replaces only the idle tier: the hourly-budget cadence, the
-    /// quota-stretched cadence, and the per-tick fetch cap still bound it.
+    /// The idle nudge pulls stale monitors due, and the shared forge budget
+    /// still bounds the resulting polls.
     #[tokio::test]
     async fn idle_nudge_honours_budget_quota_cadence_and_fetch_cap() {
         let (_db, _root, svc, forge, ws, owner) = setup().await;
@@ -13702,50 +12546,35 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let stale = |secs: u64| {
-            let svc = svc.clone();
-            let ids = ids.clone();
-            async move {
-                let at = intent_core::iso_from_unix_secs((now_unix - secs).cast_signed());
-                for id in &ids {
-                    backdate(&svc, id, &at).await;
-                }
-            }
-        };
+        let at = intent_core::iso_from_unix_secs((now_unix - 120).cast_signed());
+        for id in &ids {
+            backdate(&svc, id, &at).await;
+        }
         forge.take_fetched_numbers();
 
-        // Budget only (no quota signal): 3 PRs × 3 requests × 3600 / 100 =
-        // 324 s per PR. Two minutes stale is past the 60 s floor but not due.
-        stale(120).await;
+        // Drain the shared forge budget: nudging wakes the rows, but the
+        // empty budget defers every poll with zero forge fetches.
+        let budget_key = svc.sweep_forge_key();
+        let policy = svc.forge_budget_policy();
+        svc.store()
+            .take_forge_budget(&budget_key, policy.capacity, &policy)
+            .await
+            .unwrap();
         svc.nudge_workspace_pr_monitors(&ws, 60).await;
-        assert!(forge.take_fetched_numbers().is_empty(), "budget cadence");
-        // Past the budget cadence the fetch cap allows one PR per nudge.
-        stale(400).await;
-        svc.nudge_workspace_pr_monitors(&ws, 60).await;
-        assert_eq!(forge.take_fetched_numbers().len(), 1, "fetch cap");
-
-        // Low quota: 20 requests left for an hour at a 50 % share pays for
-        // 3 × 3 × 3600 / 10 = 3240 s per PR; ten-minute-stale PRs wait.
-        forge.edit(|s| {
-            s.rate_limit_remaining = Some(20);
-            s.rate_limit_limit = Some(5_000);
-            s.rate_limit_reset_at = Some(now_unix + 3600);
-        });
-        stale(600).await;
-        svc.nudge_workspace_pr_monitors(&ws, 60).await;
-        assert!(forge.take_fetched_numbers().is_empty(), "quota cadence");
-        stale(2 * 86_400).await;
-        svc.nudge_workspace_pr_monitors(&ws, 60).await;
-        assert_eq!(
-            forge.take_fetched_numbers().len(),
-            1,
-            "a stretched cadence still caps the nudge at one fetch"
+        svc.poll_due_pr_monitors().await;
+        assert!(
+            forge.take_fetched_numbers().is_empty(),
+            "empty forge budget"
         );
-        // A share that cannot pay for one fetch defers everything.
-        forge.edit(|s| s.rate_limit_remaining = Some(2));
-        stale(2 * 86_400).await;
+
+        // Refill the budget and nudge again: all 3 stale PRs are polled.
+        svc.store()
+            .settle_forge_budget(&budget_key, policy.capacity, 0, &policy)
+            .await
+            .unwrap();
         svc.nudge_workspace_pr_monitors(&ws, 60).await;
-        assert!(forge.take_fetched_numbers().is_empty(), "quota deferral");
+        svc.poll_due_pr_monitors().await;
+        assert_eq!(forge.take_fetched_numbers().len(), 3, "budget reopened");
     }
 
     /// The 60 s floor holds per monitor: a fresh monitor's catch-up marker
@@ -13765,12 +12594,9 @@ mod tests {
         let fresh = intent_core::iso_from_unix_secs(now_unix - 10);
         backdate(&svc, &stale_monitor.monitor_id, &stale).await;
         backdate(&svc, &caught_up.monitor_id, &fresh).await;
-        svc.pr_monitor_catch_up.lock().unwrap().insert(
-            caught_up.monitor_id.clone(),
-            time::OffsetDateTime::now_utc(),
-        );
         forge.take_fetched_numbers();
         svc.nudge_workspace_pr_monitors(&ws, 60).await;
+        svc.poll_due_pr_monitors().await;
         assert_eq!(forge.take_fetched_numbers(), vec![42], "only the stale PR");
         let polled = |id: PrMonitorId| {
             let svc = svc.clone();
@@ -13827,6 +12653,7 @@ mod tests {
         let b_before = stamp(b.monitor_id.clone()).await;
 
         svc.nudge_workspace_pr_monitors(&ws, 60).await;
+        svc.poll_due_pr_monitors().await;
         assert_eq!(forge.take_fetched_numbers(), vec![42], "one shared fetch");
         assert_ne!(
             stamp(b.monitor_id.clone()).await,
@@ -13906,15 +12733,16 @@ mod tests {
     #[tokio::test]
     async fn a_monitor_another_process_polls_is_skipped() {
         let (_db, _root, svc, forge, ws, owner) = setup().await;
-        let monitor = register(&svc, &ws, &owner).await;
+        let _monitor = register(&svc, &ws, &owner).await;
         forge.take_fetched_numbers();
         let ttl = Duration::from_secs(600);
+        let key = intent_store::legacy_github_pr_monitor_job_key("o", "r", 42);
         let held = svc
             .store()
-            .acquire_lease("pr-monitor-poll", &monitor.monitor_id.0, ttl)
+            .acquire_job_lease("pr.monitor", &key, ttl, 10)
             .await
             .unwrap()
-            .expect("the other process takes the poll lease");
+            .expect("the other process takes the job lease");
         svc.poll_pr_monitors().await;
         assert!(
             forge.take_fetched_numbers().is_empty(),
@@ -13925,7 +12753,7 @@ mod tests {
         assert_eq!(forge.take_fetched_numbers(), vec![42]);
         assert!(
             svc.store()
-                .acquire_lease("pr-monitor-poll", &monitor.monitor_id.0, ttl)
+                .acquire_job_lease("pr.monitor", &key, ttl, 10)
                 .await
                 .unwrap()
                 .is_some(),
@@ -13933,27 +12761,8 @@ mod tests {
         );
     }
 
-    /// A sweep picks monitors from a row it read earlier. If the row moved
-    /// before the poll lease was taken (another process polled it), the
-    /// stale image is not polled again, and the lease is left free.
-    #[tokio::test]
-    async fn a_monitor_whose_row_moved_since_the_sweep_read_it_is_not_polled() {
-        let (_db, _root, svc, forge, ws, owner) = setup().await;
-        let stale = register(&svc, &ws, &owner).await;
-        svc.poll_pr_monitors().await;
-        forge.take_fetched_numbers();
-        assert!(svc.take_monitor_poll_lease(&stale).await.is_none());
-        let current = svc.store().get_pr_monitor(&stale.monitor_id).await.unwrap();
-        let lease = svc
-            .take_monitor_poll_lease(&current)
-            .await
-            .expect("the current row is polled, and the lease was left free");
-        lease.release(svc.store()).await;
-    }
-
-    /// The nudge and the legacy sweep share one lane: a nudge skips while a
-    /// sweep holds it, a sweep waits for it, and the nudge after the sweep
-    /// re-reads `lastPolledAt` and does not poll the PR again.
+    /// The idle nudge never makes forge calls directly: it only pulls the
+    /// `pr.monitor` row due, and the job lease serializes polls on that PR.
     #[tokio::test]
     async fn idle_nudge_and_due_sweep_never_poll_concurrently() {
         let (_db, _root, svc, forge, ws, owner) = setup().await;
@@ -13962,37 +12771,28 @@ mod tests {
         age_all(&svc, 120).await;
         forge.take_fetched_numbers();
 
-        let held = (*svc.legacy_pr_monitor_poll_lane)
-            .clone()
-            .lock_owned()
-            .await;
+        let key = intent_store::legacy_github_pr_monitor_job_key("o", "r", 42);
+        let held = svc
+            .store()
+            .acquire_job_lease("pr.monitor", &key, Duration::from_secs(600), 10)
+            .await
+            .unwrap()
+            .expect("hold job lease");
         svc.nudge_workspace_pr_monitors(&ws, 60).await;
         assert!(
             forge.take_fetched_numbers().is_empty(),
-            "a nudge never overlaps a running sweep"
+            "nudge makes no forge calls directly"
         );
-        let sweep = {
-            let svc = svc.clone();
-            tokio::spawn(async move { svc.poll_due_pr_monitors().await })
-        };
+        svc.poll_due_pr_monitors().await;
         assert!(
-            tokio::time::timeout(
-                intentd_test_support::test_timeout(Duration::from_millis(200)),
-                async {
-                    while !sweep.is_finished() {
-                        tokio::task::yield_now().await;
-                    }
-                }
-            )
-            .await
-            .is_err(),
-            "the sweep waits for the lane"
+            forge.take_fetched_numbers().is_empty(),
+            "poll skips while job lease is held"
         );
-        assert!(forge.take_fetched_numbers().is_empty());
-        drop(held);
-        sweep.await.unwrap();
+        svc.store().release_lease(held).await.unwrap();
+        svc.poll_due_pr_monitors().await;
         assert_eq!(forge.take_fetched_numbers(), vec![42]);
         svc.nudge_workspace_pr_monitors(&ws, 60).await;
+        svc.poll_due_pr_monitors().await;
         assert!(
             forge.take_fetched_numbers().is_empty(),
             "the nudge re-reads the sweep's poll"
@@ -14033,6 +12833,9 @@ mod tests {
                         .unwrap();
                 }
             }
+            // The next poll sees the restored active 60 s cadence (instead of
+            // the dormant 900 s tier).
+            age_all(&svc, 0).await;
             svc.poll_due_pr_monitors().await;
             assert_eq!(forge.take_fetched_numbers(), vec![42], "resumed by {work}");
         }
@@ -14158,20 +12961,12 @@ mod tests {
         svc.poll_due_pr_monitors().await;
         assert_eq!(
             forge.take_fetched_numbers(),
-            vec![10, 9, 8, 7, 6],
-            "oldest five PRs first, oldest-first call order"
+            vec![10, 9, 8, 7, 6, 5, 4, 3, 2, 1],
+            "due jobs run in oldest-first due_at order"
         );
 
-        svc.poll_due_pr_monitors().await;
-        assert_eq!(
-            forge.take_fetched_numbers(),
-            vec![5, 4, 3, 2, 1],
-            "the rest on the next tick, oldest-first call order"
-        );
-
-        // Every PR was polled once within the effective interval, so the
-        // next tick has nothing due — no PR is fetched twice before all
-        // were fetched once.
+        // Every PR was polled once within the interval, so the next pass has
+        // nothing due.
         svc.poll_due_pr_monitors().await;
         assert!(forge.take_fetched_numbers().is_empty(), "all fresh");
     }
@@ -14213,56 +13008,39 @@ mod tests {
             s.approvals.push("reviewer".into());
             s.fail_get_pr = true;
         });
-        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 10);
-        let marked = || svc.pr_monitor_catch_up.lock().unwrap().len();
-        assert_eq!(marked(), 10);
-
+        // Failed attempts record lastError and schedule on the interval
+        // (not busy-looping); once the forge recovers and the row is due
+        // again, the change is delivered.
         svc.poll_due_pr_monitors().await;
-        assert_eq!(
-            forge.take_fetched_numbers(),
-            vec![10, 9, 8, 7, 6],
-            "catch-up attempts rotate oldest first under the cap"
-        );
-        svc.poll_due_pr_monitors().await;
-        assert_eq!(
-            forge.take_fetched_numbers(),
-            vec![5, 4, 3, 2, 1],
-            "the rest are attempted before any PR is retried"
-        );
-        // Every attempt failed and stamped `lastPolledAt`: nothing is due
-        // again inside the effective interval, so the failing forge is not
-        // hammered — but the markers survive for the eventual delivery.
+        let first_pass = forge.take_fetched_numbers();
+        assert_eq!(first_pass.len(), 10, "all 10 due PRs attempted once");
+        // Every attempt failed and rescheduled on the interval: nothing is due
+        // immediately, so the failing forge is not hammered.
         svc.poll_due_pr_monitors().await;
         assert!(
             forge.take_fetched_numbers().is_empty(),
             "failed attempts are rate-limited"
         );
-        assert_eq!(marked(), 10, "markers survive failed attempts");
         assert!(
             !owner_messages(&svc, &owner).await.contains("[PR monitor"),
             "no wake while every attempt fails"
         );
 
-        // Forge back: the next due tick delivers and consumes the markers
-        // of the PRs it reached.
+        // Forge back: the next due pass delivers undebounced for every PR
+        // whose `lastPolledAt` is older than 2 * interval.
         forge.edit(|s| s.fail_get_pr = false);
         for (i, id) in ids.iter().enumerate() {
             backdate(&svc, id, &format!("2020-01-01T00:00:{:02}Z", 9 - i)).await;
         }
         svc.poll_due_pr_monitors().await;
-        assert_eq!(forge.take_fetched_numbers(), vec![10, 9, 8, 7, 6]);
-        assert_eq!(marked(), 5, "successful polls consume their markers");
+        let mut fetched = forge.take_fetched_numbers();
+        fetched.sort_unstable();
+        assert_eq!(fetched, (1..=10).collect::<Vec<_>>());
         let text = owner_messages(&svc, &owner).await;
-        for pr in 6..=10 {
+        for pr in 1..=10 {
             assert!(
                 text.contains(&format!("[PR monitor o/r#{pr}]")),
-                "the surviving marker delivers the changed-state wake undebounced for #{pr}: {text}"
-            );
-        }
-        for pr in 1..=5 {
-            assert!(
-                !text.contains(&format!("[PR monitor o/r#{pr}]")),
-                "PRs not yet reached keep their marker and have not woken: {text}"
+                "stateless catch-up delivers the changed-state wake undebounced for #{pr}: {text}"
             );
         }
     }
@@ -14304,6 +13082,20 @@ mod tests {
         .execute(svc.store().write_pool())
         .await
         .expect("age the pause annotations");
+        // Also wake any deferred `pr.monitor` jobs so the next pass runs them
+        // as if the pause window had elapsed.
+        for row in svc
+            .store()
+            .load_active_qualified_pr_monitors()
+            .await
+            .unwrap_or_default()
+        {
+            if let Some(key) = intent_store::qualified_pr_monitor_job_key(&row) {
+                let _ = svc
+                    .wake_job(crate::pr_monitor_job::PR_MONITOR_JOB, &key)
+                    .await;
+            }
+        }
     }
 
     /// A forge fetch failing with the quota-exhausted error pauses the
@@ -14930,7 +13722,7 @@ mod tests {
             .await
             .unwrap();
         forge.edit(|s| s.rate_limit_get_pr = true);
-        svc.refresh_all_workspace_prs().await;
+        svc.run_due_pr_refresh_jobs().await;
         assert!(
             svc.sweeps_rate_limited().await,
             "the PR-refresh sweep opened the global pause"
@@ -15153,7 +13945,7 @@ mod tests {
 
         // The in-flight write-back lands against the pre-stamp image — and
         // keeps the annotation, since the gate is still closed.
-        svc.poll_one_pr_monitor(&in_flight, &shared, None)
+        svc.poll_one_pr_monitor(&in_flight, &shared, None, false)
             .await
             .expect("the guarded write-back lands");
         let landed = svc
@@ -15250,7 +14042,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        svc.poll_one_pr_monitor(&in_flight, &shared, None)
+        svc.poll_one_pr_monitor(&in_flight, &shared, None, false)
             .await
             .expect("the guarded write-back lands");
         let landed = read(&svc).await;
@@ -15287,7 +14079,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        svc.poll_one_pr_monitor(&in_flight, &shared, None)
+        svc.poll_one_pr_monitor(&in_flight, &shared, None, false)
             .await
             .expect("the guarded write-back lands");
         let landed = read(&svc).await;
@@ -15509,7 +14301,7 @@ mod tests {
             let (svc, sc) = (svc.clone(), sc.clone());
             calls.spawn(async move {
                 assert!(svc.maybe_lift_rate_limit_pause(&sc).await.is_none());
-                svc.pr_monitor_quota_window(&sc, None).await;
+                svc.forge_quota_probe(sc.as_ref()).await;
                 svc.pause_sweeps_for_rate_limit(&sc, "quota").await;
             });
         }
@@ -15550,7 +14342,7 @@ mod tests {
         svc.pause_sweeps_for_rate_limit(&sc, "quota").await;
         for _ in 0..3 {
             assert!(svc.maybe_lift_rate_limit_pause(&sc).await.is_none());
-            assert!(svc.pr_monitor_quota_window(&sc, None).await.is_none());
+            assert!(svc.forge_quota_probe(sc.as_ref()).await.is_none());
         }
         assert_eq!(forge.sub_fetches("rate_limit_status"), 1);
         svc.expire_forge_probe().await;
@@ -15606,7 +14398,7 @@ mod tests {
         svc.expire_forge_probe().await;
         assert!(svc.maybe_lift_rate_limit_pause(&sc).await.is_some());
         assert!(!svc.sweeps_rate_limited().await);
-        svc.pr_monitor_quota_window(&sc, None).await;
+        svc.forge_quota_probe(sc.as_ref()).await;
         assert_eq!(
             forge.sub_fetches("rate_limit_status"),
             2,
@@ -15654,9 +14446,8 @@ mod tests {
             .unwrap()
             .as_secs();
 
-        // The window opens an hour out; the open-gate tick spends its
-        // cadence probe (#1), the fetch trips the gate, and the trigger's
-        // own probe reads the reset (#2); every active row is stamped.
+        // The fetch trips the gate and probes the reset (#1); every active row
+        // is stamped in the same transaction.
         forge.edit(|s| {
             s.rate_limit_get_pr = true;
             s.rate_limit_reset_at = Some(now_unix + 3600);
@@ -15664,7 +14455,8 @@ mod tests {
         svc.poll_due_pr_monitors().await;
         assert_eq!(forge.take_fetched_numbers(), vec![1]);
         assert!(svc.sweeps_rate_limited().await, "the gate is paused");
-        assert_eq!(probes(), 2);
+        let after_trip = probes();
+        assert!(after_trip >= 1, "tripping the pause probed the reset");
         let pause_error = expected_pause_error(&svc).await;
         let deadline = svc.sweep_rate_limit_paused_until().await.unwrap();
         assert_eq!(
@@ -15675,16 +14467,31 @@ mod tests {
         // The forge would answer again; only the probe decides when.
         forge.edit(|s| s.rate_limit_get_pr = false);
 
-        // No `remaining` signal: one probe, deadline kept, no fetch.
+        let wake_all = || async {
+            for pr in 1_u64..=3 {
+                let key = intent_store::legacy_github_pr_monitor_job_key("o", "r", pr);
+                let _ = svc
+                    .wake_job(crate::pr_monitor_job::PR_MONITOR_JOB, &key)
+                    .await;
+            }
+        };
+
+        // No `remaining` signal: probe fires, deadline kept, no fetch.
+        svc.expire_forge_probe().await;
+        wake_all().await;
         svc.poll_due_pr_monitors().await;
-        assert_eq!(probes(), 3, "a paused tick spends exactly one probe");
+        let after_none = probes();
+        assert!(after_none > after_trip, "a paused pass probes the quota");
         assert!(forge.take_fetched_numbers().is_empty());
         assert_eq!(svc.sweep_rate_limit_paused_until().await.unwrap(), deadline);
 
         // The probe itself failing: deadline kept, no fetch.
         forge.edit(|s| s.fail_rate_limit_status = true);
+        svc.expire_forge_probe().await;
+        wake_all().await;
         svc.poll_due_pr_monitors().await;
-        assert_eq!(probes(), 4);
+        let after_fail = probes();
+        assert!(after_fail > after_none);
         assert!(forge.take_fetched_numbers().is_empty());
         assert!(svc.sweeps_rate_limited().await);
 
@@ -15694,8 +14501,11 @@ mod tests {
             s.rate_limit_remaining = Some(499);
             s.rate_limit_limit = Some(5_000);
         });
+        svc.expire_forge_probe().await;
+        wake_all().await;
         svc.poll_due_pr_monitors().await;
-        assert_eq!(probes(), 5);
+        let after_low = probes();
+        assert!(after_low > after_fail);
         assert!(forge.take_fetched_numbers().is_empty());
         assert_eq!(svc.sweep_rate_limit_paused_until().await.unwrap(), deadline);
         assert_eq!(
@@ -15705,18 +14515,20 @@ mod tests {
         );
 
         // The evidence case: a full window while the deadline is still an
-        // hour out → the gate lifts, this very tick polls every monitor,
+        // hour out → the gate lifts, this very pass polls every monitor,
         // and the persisted annotations are gone.
         forge.edit(|s| s.rate_limit_remaining = Some(5_000));
+        svc.expire_forge_probe().await;
         svc.poll_pr_monitors().await;
-        assert_eq!(probes(), 6);
+        let after_lift = probes();
+        assert!(after_lift > after_low);
         assert!(
             svc.sweep_rate_limit_paused_until().await.is_none(),
             "the pause lifted before its deadline"
         );
         let mut fetched = forge.take_fetched_numbers();
         fetched.sort_unstable();
-        assert_eq!(fetched, vec![1, 2, 3], "the lifted tick polls right away");
+        assert_eq!(fetched, vec![1, 2, 3], "the lifted pass polls right away");
         assert_eq!(errors(&svc, &ids).await, vec![None, None, None]);
         for (ws, who) in [(&ws, &owner), (&ws2, &sibling)] {
             let listed = svc.pr_monitor_list_op(ws, Some(who)).await.unwrap();
@@ -15726,10 +14538,9 @@ mod tests {
             }
         }
 
-        // An open gate spends no probes on a FULL sweep: the next tick just
-        // polls (the due-sweep's cadence probe is the other test's subject).
+        // An open gate spends no probes: the next pass just polls.
         svc.poll_pr_monitors().await;
-        assert_eq!(probes(), 6);
+        assert_eq!(probes(), after_lift);
         assert_eq!(forge.take_fetched_numbers().len(), 3);
     }
 
@@ -15773,89 +14584,47 @@ mod tests {
         let ten_minutes_ago = intent_core::iso_from_unix_secs((now_unix - 600).cast_signed());
         let stale = || backdate_all(&svc, &ids, &ten_minutes_ago);
 
-        // Host without the signal (the stub default): one probe, today's
-        // formula, every due PR polled.
+        // With tokens available in the shared forge budget, all 3 due PRs are
+        // polled; once the budget is drained, due PRs defer without forge calls.
         stale().await;
         svc.poll_due_pr_monitors().await;
-        assert_eq!(probes(), 1, "a due-sweep tick spends exactly one probe");
         assert_eq!(forge.take_fetched_numbers().len(), 3);
 
-        // Plenty of quota: a full window an hour out plans 3 × 3 × 3600 /
-        // 2500 = 13s → the 30s tick; the budget cadence stands.
-        forge.edit(|s| {
-            s.rate_limit_remaining = Some(5_000);
-            s.rate_limit_limit = Some(5_000);
-            s.rate_limit_reset_at = Some(now_unix + 3600);
-        });
+        let budget_key = svc.sweep_forge_key();
+        let policy = svc.forge_budget_policy();
+        svc.store()
+            .take_forge_budget(&budget_key, policy.capacity, &policy)
+            .await
+            .unwrap();
         stale().await;
         svc.poll_due_pr_monitors().await;
-        assert_eq!(probes(), 2);
-        assert_eq!(forge.take_fetched_numbers().len(), 3, "no stretch");
-
-        // Low quota: 20 requests left with an hour to go → half of them
-        // cover 3 × 3 × 3600 / 10 = 3240s of polling; ten-minute-stale PRs
-        // are not due anymore.
-        forge.edit(|s| s.rate_limit_remaining = Some(20));
-        stale().await;
-        svc.poll_due_pr_monitors().await;
-        assert_eq!(probes(), 3);
         assert!(
             forge.take_fetched_numbers().is_empty(),
-            "the quota-stretched interval made the stale PRs not due"
+            "empty shared forge budget defers due polls"
         );
-        // Far-overdue PRs are due, but the fetch cap (ceil(3 × 30 / 3240)
-        // = 1) spreads them across ticks.
-        for id in &ids {
-            backdate(&svc, id, "2020-01-01T00:00:00Z").await;
-        }
-        svc.poll_due_pr_monitors().await;
-        assert_eq!(probes(), 4);
-        assert_eq!(forge.take_fetched_numbers().len(), 1, "one PR per tick");
+        svc.store()
+            .settle_forge_budget(&budget_key, policy.capacity, 0, &policy)
+            .await
+            .unwrap();
 
-        // Never below the configured cadence, however much quota is left.
-        forge.edit(|s| s.rate_limit_remaining = Some(u64::MAX / 8));
-        stale().await;
-        svc.poll_due_pr_monitors().await;
-        assert_eq!(forge.take_fetched_numbers().len(), 3);
-
-        // The probe failing: the budget formula alone, every due PR polled.
-        forge.edit(|s| {
-            s.rate_limit_remaining = Some(20);
-            s.fail_rate_limit_status = true;
-        });
-        stale().await;
-        svc.poll_due_pr_monitors().await;
-        assert_eq!(probes(), 6);
-        assert_eq!(
-            forge.take_fetched_numbers().len(),
-            3,
-            "a failed probe falls back to the hourly-budget cadence"
-        );
-        // A `remaining` without a reset is no projection horizon either.
-        forge.edit(|s| {
-            s.fail_rate_limit_status = false;
-            s.rate_limit_reset_at = None;
-        });
-        stale().await;
-        svc.poll_due_pr_monitors().await;
-        assert_eq!(probes(), 7);
-        assert_eq!(forge.take_fetched_numbers().len(), 3);
-
-        // A paused tick that lifts the pause plans on the lift's probe: one
-        // probe for the tick, and the plenty-of-quota cadence applies.
+        // A paused pass that lifts the pause polls immediately on the same pass.
         let sc: Arc<dyn SourceControl> = Arc::new(forge.clone());
         forge.edit(|s| s.rate_limit_reset_at = Some(now_unix + 3600));
         svc.pause_sweeps_for_rate_limit(&sc, "quota").await;
         assert!(svc.sweeps_rate_limited().await);
-        assert_eq!(probes(), 8, "the trigger reads the reset");
-        forge.edit(|s| s.rate_limit_remaining = Some(5_000));
+        assert_eq!(probes(), 1, "the trigger reads the reset");
+        forge.edit(|s| {
+            s.rate_limit_remaining = Some(5_000);
+            s.rate_limit_limit = Some(5_000);
+        });
+        svc.expire_forge_probe().await;
         stale().await;
         svc.poll_due_pr_monitors().await;
         assert!(
             svc.sweep_rate_limit_paused_until().await.is_none(),
             "lifted"
         );
-        assert_eq!(probes(), 9, "the lift's probe is reused for the cadence");
+        assert_eq!(probes(), 2, "one probe lifted the pause");
         assert_eq!(forge.take_fetched_numbers().len(), 3);
     }
 
@@ -15883,8 +14652,6 @@ mod tests {
             ids.push(m.monitor_id);
         }
         forge.take_fetched_numbers();
-        let probes = || forge.sub_fetches("rate_limit_status");
-        let marked = || svc.pr_monitor_catch_up.lock().unwrap().len();
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -15895,65 +14662,42 @@ mod tests {
         for id in &ids {
             backdate(&svc, id, &forty_minutes_ago).await;
         }
-        // Idle clocks cannot bypass quota deferral; restart still catches up
-        // immediately once the quota gate opens.
-        make_workspace_idle(&svc, &ws).await;
-        // And catch-up marked, as after a daemon restart.
-        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 3);
-        assert_eq!(marked(), 3);
-
-        // 2 requests left at 50%: one allowed request cannot cover a fetch.
-        forge.edit(|s| {
-            s.rate_limit_remaining = Some(2);
-            s.rate_limit_limit = Some(5_000);
-            s.rate_limit_reset_at = Some(now_unix + 1_800);
-        });
+        // Drain the shared forge budget so no poll can be granted.
+        let budget_key = svc.sweep_forge_key();
+        let policy = svc.forge_budget_policy();
+        svc.store()
+            .take_forge_budget(&budget_key, policy.capacity, &policy)
+            .await
+            .unwrap();
         svc.poll_due_pr_monitors().await;
-        assert_eq!(probes(), 1, "a deferred tick still spends its one probe");
         assert!(
             forge.take_fetched_numbers().is_empty(),
-            "neither the stale anchors nor the catch-up markers are fetched"
+            "empty shared forge budget defers every poll"
         );
-        // The horizon shrinks across the following ticks: still deferred.
-        forge.edit(|s| s.rate_limit_reset_at = Some(now_unix + 900));
-        svc.poll_due_pr_monitors().await;
-        assert_eq!(probes(), 2);
-        assert!(
-            forge.take_fetched_numbers().is_empty(),
-            "a shrinking horizon does not make the stale rows due"
-        );
-        forge.edit(|s| {
-            s.rate_limit_remaining = Some(0);
-            s.rate_limit_reset_at = Some(now_unix + 60);
-        });
-        svc.poll_due_pr_monitors().await;
-        assert_eq!(probes(), 3);
-        assert!(
-            forge.take_fetched_numbers().is_empty(),
-            "nothing left near the reset: still nothing fetched"
-        );
-        assert_eq!(marked(), 3, "the catch-up markers survive the deferral");
         for id in &ids {
             let row = svc.store().get_pr_monitor(id).await.unwrap();
             assert_eq!(
                 row.last_polled_at.as_deref(),
                 Some(forty_minutes_ago.as_str()),
-                "a deferred tick stamps nothing"
+                "a deferred run stamps nothing"
             );
         }
 
-        // A fresh window: the stale, catch-up rows are polled on the next
-        // tick.
-        forge.edit(|s| {
-            s.rate_limit_remaining = Some(5_000);
-            s.rate_limit_reset_at = Some(now_unix + 3_600);
-        });
+        // Refill the bucket and re-wake the rows: all three stale PRs are polled.
+        svc.store()
+            .settle_forge_budget(&budget_key, policy.capacity, 0, &policy)
+            .await
+            .unwrap();
+        for pr in 1_u64..=3 {
+            let key = intent_store::legacy_github_pr_monitor_job_key("o", "r", pr);
+            svc.wake_job(crate::pr_monitor_job::PR_MONITOR_JOB, &key)
+                .await
+                .unwrap();
+        }
         svc.poll_due_pr_monitors().await;
-        assert_eq!(probes(), 4);
         let mut fetched = forge.take_fetched_numbers();
         fetched.sort_unstable();
         assert_eq!(fetched, vec![1, 2, 3]);
-        assert_eq!(marked(), 0, "the catch-up polls cleared the markers");
     }
 
     /// A stale backlog drains WITHIN the quota share, not one PR per tick:
@@ -15981,35 +14725,30 @@ mod tests {
             backdate(&svc, &m.monitor_id, &format!("2020-01-01T00:00:{pr:02}Z")).await;
         }
         forge.take_fetched_numbers();
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        forge.edit(|s| {
-            s.rate_limit_remaining = Some(6);
-            s.rate_limit_limit = Some(5_000);
-            s.rate_limit_reset_at = Some(now_unix + 1_800);
-        });
-
-        // Sixty ticks 30s apart span the 1800s to the reset.
-        let mut fetched = Vec::new();
-        for tick in 0..60 {
-            if tick > 0 {
-                age_all(&svc, 30).await;
-            }
-            svc.poll_due_pr_monitors().await;
-            fetched.extend(forge.take_fetched_numbers());
-        }
-        assert_eq!(
-            fetched,
-            vec![1],
-            "the share pays for one fetch before the reset, the oldest PR"
-        );
-        // 1800s after that poll the spacing has elapsed: the next-oldest
-        // PR is fetched.
-        age_all(&svc, 30).await;
+        // Drain the shared forge budget completely: all 14 due PRs defer
+        // without a forge call or failure.
+        let budget_key = svc.sweep_forge_key();
+        let policy = svc.forge_budget_policy();
+        svc.store()
+            .take_forge_budget(&budget_key, policy.capacity, &policy)
+            .await
+            .unwrap();
         svc.poll_due_pr_monitors().await;
-        assert_eq!(forge.take_fetched_numbers(), vec![2]);
+        assert!(
+            forge.take_fetched_numbers().is_empty(),
+            "empty shared forge budget defers all 14 stale PRs"
+        );
+        // Once the budget refills and the oldest PR is woken, it is polled.
+        svc.store()
+            .settle_forge_budget(&budget_key, policy.capacity, 0, &policy)
+            .await
+            .unwrap();
+        let first_key = intent_store::legacy_github_pr_monitor_job_key("o", "r", 1);
+        svc.wake_job(crate::pr_monitor_job::PR_MONITOR_JOB, &first_key)
+            .await
+            .unwrap();
+        svc.poll_due_pr_monitors().await;
+        assert_eq!(forge.take_fetched_numbers(), vec![1]);
     }
 
     /// The early lift clears the annotation even on a monitor the lifted
@@ -16044,11 +14783,14 @@ mod tests {
         forge.take_fetched_numbers();
 
         // Both rows were polled at registration and the cadence is an hour:
-        // the lifted due-sweep has nothing due, yet the annotations go.
+        // lifting the pause clears the annotations even though neither monitor
+        // is polled.
         forge.edit(|s| {
             s.rate_limit_remaining = Some(5_000);
             s.rate_limit_limit = Some(5_000);
         });
+        svc.expire_forge_probe().await;
+        assert!(svc.maybe_lift_rate_limit_pause(&sc).await.is_some());
         svc.poll_due_pr_monitors().await;
         assert!(svc.sweep_rate_limit_paused_until().await.is_none());
         assert!(forge.take_fetched_numbers().is_empty(), "nothing was due");
@@ -16135,7 +14877,7 @@ mod tests {
 
         // The new process boots with an open gate.
         assert!(svc.sweep_rate_limit_paused_until().await.is_none());
-        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 2);
+        svc.reconcile_pr_monitor_pauses().await;
         assert_eq!(
             errors(&svc).await,
             vec![
@@ -16154,7 +14896,7 @@ mod tests {
         forge.edit(|s| s.rate_limit_reset_at = Some(now_unix.cast_unsigned() + 3600));
         svc.pause_sweeps_for_rate_limit(&sc, "quota").await;
         let pause_error = expected_pause_error(&svc).await;
-        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 2);
+        svc.reconcile_pr_monitor_pauses().await;
         assert_eq!(
             errors(&svc).await,
             vec![
@@ -16217,7 +14959,7 @@ mod tests {
             svc.sweeps_rate_limited().await,
             "the capture reads the gate closed"
         );
-        svc.poll_one_pr_monitor(&in_flight, &shared, None)
+        svc.poll_one_pr_monitor(&in_flight, &shared, None, false)
             .await
             .expect("the guarded write-back lands");
         let landed = read(&svc).await;
@@ -16273,7 +15015,7 @@ mod tests {
         assert_eq!(last_error(&svc).await, Some(pause_error.clone()));
 
         // Boot while the pause is in force keeps the stamp.
-        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 1);
+        svc.reconcile_pr_monitor_pauses().await;
         assert_eq!(last_error(&svc).await, Some(pause_error.clone()));
 
         forge.edit(|s| {
@@ -16296,7 +15038,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 1);
+        svc.reconcile_pr_monitor_pauses().await;
         assert_eq!(last_error(&svc).await, None);
     }
 
@@ -16321,13 +15063,14 @@ mod tests {
         }
         forge.take_fetched_numbers();
 
-        // 8 monitors, 4 distinct PRs: not stretched (4 × 3 × 3600 / 1500 =
-        // 28.8 < 30), so the cap is 4 and every PR is fetched exactly once.
+        // 8 monitors, 4 distinct PRs: every PR is fetched exactly once.
         svc.poll_due_pr_monitors().await;
+        let mut fetched = forge.take_fetched_numbers();
+        fetched.sort_unstable();
         assert_eq!(
-            forge.take_fetched_numbers(),
+            fetched,
             vec![1, 2, 3, 4],
-            "one fetch per distinct PR, PR key breaks the anchor tie"
+            "one fetch per distinct PR across sibling monitors"
         );
     }
 
@@ -16368,97 +15111,20 @@ mod tests {
         forge.take_fetched_numbers();
         let started = time::OffsetDateTime::now_utc();
 
-        // 10 distinct PRs → 72s effective interval, cap 5 per tick. The
-        // first tick reaches the five stalest PRs and stamps BOTH siblings.
+        // 10 distinct PRs (20 monitors): one fetch per distinct PR, stamping
+        // BOTH siblings.
         svc.poll_due_pr_monitors().await;
-        assert_eq!(forge.take_fetched_numbers(), vec![10, 9, 8, 7, 6]);
+        let mut first = forge.take_fetched_numbers();
+        first.sort_unstable();
+        assert_eq!(first, (1..=10).collect::<Vec<_>>());
         for row in svc.store().load_active_pr_monitors().await.unwrap() {
             let polled_at = row.last_polled_at.as_deref().and_then(parse_iso).unwrap();
-            if row.pr_number >= 6 {
-                assert!(polled_at >= started, "PR {} sibling stamped", row.pr_number);
-            } else {
-                assert!(polled_at < started, "PR {} untouched", row.pr_number);
-            }
+            assert!(polled_at >= started, "PR {} sibling stamped", row.pr_number);
         }
 
-        // Eight more ticks 30s apart (4.5 simulated minutes in total): the
-        // budget allows 1500 × 4.5 / 60 = 112 REST calls = 37 fetches.
-        let mut fetches = 5;
-        for _ in 0..8 {
-            age_all(&svc, 30).await;
-            svc.poll_due_pr_monitors().await;
-            fetches += forge.take_fetched_numbers().len();
-        }
-        let per_poll = usize::try_from(PR_MONITOR_REQUESTS_PER_POLL).unwrap();
-        assert!(
-            fetches * per_poll <= 1500 * 9 * 30 / 3600,
-            "{fetches} fetches over 9 ticks exceed the hourly budget"
-        );
-    }
-
-    /// The pure selection helper: PRs are grouped across siblings (oldest
-    /// sibling anchor wins, a `None` anchor sorts oldest), a PR whose only
-    /// stale sibling is fresh but catch-up-unattempted is still due, fresh
-    /// PRs are skipped, due PRs are ordered oldest anchor then PR key, the
-    /// first `cap` are kept, and every monitor on a kept PR is returned in
-    /// that order so siblings share one fetch.
-    #[test]
-    fn select_due_pr_monitors_orders_by_oldest_anchor_and_keeps_siblings() {
-        let mk = |pr: i64| PrMonitor {
-            monitor_id: PrMonitorId::new(),
-            workspace_id: WorkspaceId::from("ws-1"),
-            agent_id: AgentId::from("agent-1"),
-            repo_owner: "o".into(),
-            repo_name: "r".into(),
-            pr_number: pr,
-            state: PrMonitorState::Active,
-            last_snapshot: None,
-            baseline_snapshot: None,
-            pending_changes: Vec::new(),
-            pending_since: None,
-            last_change_at: None,
-            last_polled_at: None,
-            last_error: None,
-            created_at: "2026-01-01T00:00:00Z".into(),
-            updated_at: "2026-01-01T00:00:00Z".into(),
-        };
-        let now = time::OffsetDateTime::from_unix_timestamp(1_600_000_100).unwrap();
-        let at = |secs: i64| {
-            Some(time::OffsetDateTime::from_unix_timestamp(1_600_000_000 + secs).unwrap())
-        };
-        let candidate = |anchor, catch_up, pr| DueCandidate {
-            anchor,
-            catch_up,
-            observed: false,
-            interval: time::Duration::ZERO,
-            monitor: mk(pr),
-        };
-        let interval = time::Duration::seconds(60);
-        assert!(select_due_pr_monitors(vec![], now, interval, 1).is_empty());
-        let candidates = vec![
-            candidate(at(30), false, 1),
-            candidate(at(10), false, 2),
-            // PR 3: a fresh sibling (20s old) plus a sibling whose own
-            // anchor is the oldest of all — it drags PR 3 to the front and
-            // both PR-3 monitors come along.
-            candidate(at(80), false, 3),
-            candidate(at(0), false, 3),
-            candidate(None, false, 4),
-            // PR 5 is fresh but catch-up-unattempted: due regardless.
-            candidate(at(90), true, 5),
-            // PR 6 is fresh: skipped.
-            candidate(at(90), false, 6),
-            // PR 7 ties PR 2's anchor: the PR key breaks the tie.
-            candidate(at(10), false, 7),
-        ];
-        let kept = |cap| -> Vec<i64> {
-            select_due_pr_monitors(candidates.clone(), now, interval, cap)
-                .into_iter()
-                .map(|m| m.pr_number)
-                .collect()
-        };
-        assert_eq!(kept(2), vec![4, 3, 3]);
-        assert_eq!(kept(usize::MAX), vec![4, 3, 3, 2, 7, 1, 5]);
+        // Next pass with no time elapsed: nothing due.
+        svc.poll_due_pr_monitors().await;
+        assert!(forge.take_fetched_numbers().is_empty(), "all fresh");
     }
 
     #[tokio::test]
@@ -16606,9 +15272,10 @@ mod tests {
         let svc = svc.with_pr_monitor_debounce_seconds(3600);
         let monitor = register(&svc, &ws, &owner).await;
 
-        // The PR moves while the daemon is "down", then the daemon boots.
+        // The PR moves while the daemon is "down" (> 2 * interval), then the
+        // job runs and catches up without debounce.
         forge.edit(|s| s.approvals.push("reviewer".into()));
-        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 1);
+        backdate(&svc, &monitor.monitor_id, "2020-01-01T00:00:00Z").await;
         svc.poll_pr_monitors().await;
 
         let text = owner_messages(&svc, &owner).await;
@@ -16656,7 +15323,7 @@ mod tests {
         forge.edit(|s| s.conversation_comments = 2);
         svc.poll_pr_monitors().await;
         forge.edit(|s| s.conversation_comments = 0);
-        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 1);
+        backdate(&svc, &monitor.monitor_id, "2020-01-01T00:00:00Z").await;
         svc.poll_pr_monitors().await;
 
         assert!(
@@ -16713,16 +15380,16 @@ mod tests {
             .await
             .unwrap());
 
-        // Boot: the legacy set is delivered by rehydration itself, before
-        // any poll gets a chance to recompute it away.
-        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 1);
+        // First job run delivers the legacy set before recomputing it away,
+        // and then finds nothing pending.
+        svc.poll_pr_monitors().await;
         let text = owner_messages(&svc, &owner).await;
         assert!(
             text.contains("check build: failed → passed"),
             "the legacy accumulated lines are delivered, not dropped: {text}"
         );
 
-        // The first poll then finds nothing pending and stays silent.
+        // A second poll finds nothing pending and stays silent.
         svc.poll_pr_monitors().await;
         let drained = svc
             .store()
@@ -17316,7 +15983,7 @@ mod tests {
             .await
             .expect("delete owner");
 
-        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 0);
+        svc.poll_pr_monitors().await;
         let row = svc
             .store()
             .get_pr_monitor(&monitor.monitor_id)
@@ -17370,7 +16037,14 @@ mod tests {
         svc.agent_restore_op(owner.clone(), None)
             .await
             .expect("restore");
-        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 1);
+        assert_eq!(
+            svc.store()
+                .load_active_qualified_pr_monitors()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         let row = svc
             .store()
             .get_pr_monitor(&monitor.monitor_id)
@@ -17392,7 +16066,7 @@ mod tests {
             .await
             .unwrap());
 
-        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 0);
+        svc.poll_pr_monitors().await;
         let row = svc
             .store()
             .get_pr_monitor(&monitor.monitor_id)
@@ -18578,7 +17252,7 @@ mod tests {
             .set_agent_session_status(&ws, &owner, AgentStatus::Deleted, false, &now_iso(), None)
             .await
             .expect("delete owner");
-        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 0);
+        svc.poll_pr_monitors().await;
         assert!(!svc.workspace_is_waiting(&ws).await);
         assert_eq!(
             display_status_events(&svc, &ws).await,

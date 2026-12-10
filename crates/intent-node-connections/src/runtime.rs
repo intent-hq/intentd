@@ -28,6 +28,9 @@ use crate::connector::Shared;
 /// JSON-RPC "internal error", for turns the node reports as failed.
 const TURN_FAILED_CODE: i64 = -32603;
 
+/// How much longer than the adapter's own steer bound a remote steer waits.
+const STEER_LINK_MARGIN: Duration = Duration::from_secs(5);
+
 /// An agent on an exposed machine, as the agent manager drives it.
 pub struct RemoteAgentRuntime {
     agent_id: AgentId,
@@ -73,6 +76,12 @@ impl RemoteAgentRuntime {
             stopped: AtomicBool::new(false),
             session_prompt: AtomicBool::new(false),
         }
+    }
+
+    /// Record the link generation on which `Launch` was sent so reconnect
+    /// orphan detection ignores fresh launches that have not yet been sent.
+    pub(crate) fn mark_launched(&self, generation: u64) {
+        self.sink.mark_launched(generation);
     }
 
     /// The launch carries the agent's instructions in the provider session.
@@ -243,7 +252,14 @@ impl RemoteAgentRuntime {
         self.shared
             .no_stop_pending(&self.agent_id)
             .await
-            .map_err(|_| undelivered())?;
+            .map_err(|error| match error {
+                intent_core::Error::Internal(message)
+                    if message.starts_with(intent_core::node_link::NODE_STOP_TIMEOUT_CODE) =>
+                {
+                    transport(&message)
+                }
+                _ => undelivered(),
+            })?;
         link.send(&frame).await.map_err(|_| undelivered())?;
         activity.touch();
         let idle_window = prompt_idle_timeout();
@@ -291,6 +307,13 @@ async fn next_refusal(refusals: &mut tokio::sync::watch::Receiver<Option<String>
 
 fn outcome(end: TurnEnd) -> Result<PromptOutcome, AcpError> {
     if let Some(error) = end.error {
+        if error
+            .strip_prefix("node-agent-not-running: ")
+            .unwrap_or(&error)
+            .starts_with(intent_core::node_link::NODE_SHUTTING_DOWN_CODE)
+        {
+            return Err(transport(&error));
+        }
         return Err(AcpError::Rpc(JsonRpcError {
             code: TURN_FAILED_CODE,
             message: error,
@@ -340,6 +363,35 @@ impl AgentRuntime for RemoteAgentRuntime {
                 .map_err(|_| {
                     transport("node-link-unavailable: the cancel was not delivered to the node")
                 })
+        })
+    }
+
+    fn steer<'a>(
+        &'a self,
+        _session_id: &'a str,
+        prompt: Self::Prompt,
+    ) -> BoxFuture<'a, Result<bool, AcpError>> {
+        Box::pin(async move {
+            if let Some(error) = self.not_running() {
+                return Err(error);
+            }
+            let prompt = prompt
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| AcpError::Serde(e.to_string()))?;
+            // The machine answers once its adapter does; the margin covers
+            // the link round trip.
+            let wait = intent_acp::steering::STEERING_TIMEOUT + STEER_LINK_MARGIN;
+            let reply = self
+                .shared
+                .steer(&self.agent_id, prompt, wait)
+                .await
+                .map_err(|error| transport(&error.to_string()))?;
+            if let Some(error) = reply.error {
+                tracing::debug!(agent = %self.agent_id, %error, "remote steer not injected");
+            }
+            Ok(reply.injected)
         })
     }
 

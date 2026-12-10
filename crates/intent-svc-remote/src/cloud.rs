@@ -160,7 +160,7 @@ impl CloudState {
         crate::lock(&self.skipped_pauses).remove(machine_id);
     }
 
-    fn mark_disk_resumed(&self, agent_id: &str) {
+    pub(crate) fn mark_disk_resumed(&self, agent_id: &str) {
         crate::lock(&self.disk_resumed).insert(agent_id.to_owned());
     }
 

@@ -79,6 +79,7 @@ pub use mcp_server::workspace_api_docs::{
 pub use mcp_server::{
     make_workspace_host_for_bridge, HostFrameRouter, SpecialistModelOption, SpecialistModelOptions,
     WorkspaceMcpServer, MCP_PROTOCOL_VERSION, WORKSPACE_API_SYSTEM_PROMPT_HEADING,
+    WORKSPACE_MCP_SERVER_NAME,
 };
 pub use permission::{
     PermissionOutcome, PermissionPolicy, PermissionRegistry, PermissionRequestData,

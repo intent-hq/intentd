@@ -299,8 +299,7 @@ async fn lists_and_imports_a_claude_session_over_real_wss() {
         .status()
         .expect("run git init");
     assert!(init.success(), "git init failed");
-    let repo_root = repo
-        .canonicalize()
+    let repo_root = intent_core::canonicalize(&repo)
         .expect("canonical repo")
         .to_string_lossy()
         .into_owned();

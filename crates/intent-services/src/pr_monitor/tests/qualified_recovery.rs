@@ -90,7 +90,7 @@ async fn unresolved_owner_gone_recovery_cancels_without_legacy_event_disclosure(
         )
         .await
         .unwrap();
-    assert_eq!(service.rehydrate_pr_monitors().await.unwrap(), 0);
+    service.cancel_agent_pr_monitors(&owner).await;
     assert_eq!(
         service
             .store
@@ -168,7 +168,11 @@ async fn restart_preserves_unresolved_imported_pending_bytes_without_legacy_emis
     .with_event_bus(EventBus::new(store.clone()))
     .with_workspaces_root(root.path().to_path_buf())
     .with_source_control(Arc::new(forge.clone()));
-    assert_eq!(restarted.rehydrate_pr_monitors().await.unwrap(), 1);
+    let _ = restarted
+        .store()
+        .reconcile_keyed_jobs(&intent_store::PR_MONITOR_KEYED_KIND)
+        .await
+        .unwrap();
     restarted.poll_pr_monitors().await;
     assert_eq!(
         forge.fetches(),

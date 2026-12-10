@@ -52,7 +52,11 @@ async fn reregister_legacy_monitor_restores_visibility_and_polling_after_restart
     .with_event_bus(EventBus::new(store.clone()))
     .with_workspaces_root(root.path().to_path_buf())
     .with_source_control(Arc::new(forge.clone()));
-    assert_eq!(restarted.rehydrate_pr_monitors().await.unwrap(), 1);
+    let _ = restarted
+        .store()
+        .reconcile_keyed_jobs(&intent_store::PR_MONITOR_KEYED_KIND)
+        .await
+        .unwrap();
     assert_visible(&restarted, &ws, &owner, &first.monitor_id).await;
     let before = forge.fetches();
     forge.edit(|s| s.pr_state = PrState::Merged);

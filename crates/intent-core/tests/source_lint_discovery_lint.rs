@@ -96,8 +96,7 @@ const TOKEN_READER_FNS: [&str; 1] = ["tokens"];
 const TOKEN_READER_TYPES: [&str; 3] = ["Tok", "Token", "TokenKind"];
 
 fn workspace_root() -> PathBuf {
-    intentd_test_support::source_lint::workspace_root()
-        .canonicalize()
+    intent_core::canonicalize(intentd_test_support::source_lint::workspace_root())
         .expect("canonicalize workspace root")
 }
 
@@ -168,11 +167,11 @@ fn lint_target_sources(root: &Path) -> BTreeSet<PathBuf> {
         })
         .filter(|t| t["name"].as_str().is_some_and(|n| n.ends_with(LINT_SUFFIX)))
         .filter_map(|t| t["src_path"].as_str())
-        .map(|src| fs::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src)))
+        .map(|src| intent_core::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src)))
         .collect()
 }
 
-/// Whether the `check` job in the workflow text has a non-comment `run:` line
+/// Whether the `check-lint` job in the workflow text has a non-comment `run:` line
 /// invoking the lint glob.
 fn check_job_runs_glob(ci: &str) -> bool {
     let mut in_check = false;
@@ -183,7 +182,7 @@ fn check_job_runs_glob(ci: &str) -> bool {
         }
         let indent = line.len() - trimmed.len();
         if indent <= 2 {
-            in_check = indent == 2 && trimmed == "check:";
+            in_check = indent == 2 && trimmed == "check-lint:";
             continue;
         }
         if in_check
@@ -311,7 +310,7 @@ fn undiscovered_lints(root: &Path) -> Vec<String> {
         .into_iter()
         .filter(|rel| {
             let abs = root.join(rel);
-            !targets.contains(&fs::canonicalize(&abs).unwrap_or(abs))
+            !targets.contains(&intent_core::canonicalize(&abs).unwrap_or(abs))
         })
         .map(|rel| {
             format!(
@@ -325,8 +324,8 @@ fn undiscovered_lints(root: &Path) -> Vec<String> {
     let ci = fs::read_to_string(root.join(CI_WORKFLOW)).unwrap_or_default();
     if !check_job_runs_glob(&ci) {
         failures.push(format!(
-            "{CI_WORKFLOW}: no non-comment `run:` line in the `check` job runs \
-             `{CI_INVOCATION}` — the check job must select source lints by the `*_lint` \
+            "{CI_WORKFLOW}: no non-comment `run:` line in the `check-lint` job runs \
+             `{CI_INVOCATION}` — the check-lint job must select source lints by the `*_lint` \
              glob, not by hand-listing them"
         ));
     }
@@ -540,7 +539,7 @@ mod fixture {
 
     /// A throwaway workspace with one crate `a` holding `tests/x_lint.rs`
     /// (`manifest_extra` is appended to its `Cargo.toml`) and a ci.yml whose
-    /// `check` job carries the glob step.
+    /// `check-lint` job carries the glob step.
     fn fixture(dir: &Path, manifest_extra: &str) {
         fs::write(
             dir.join("Cargo.toml"),
@@ -559,7 +558,7 @@ mod fixture {
         write_ci(
             dir,
             &format!(
-                "jobs:\n  check:\n    steps:\n      - name: Source lints\n        run: {CI_INVOCATION}\n"
+                "jobs:\n  check-lint:\n    steps:\n      - name: Source lints\n        run: {CI_INVOCATION}\n"
             ),
         );
     }
@@ -625,7 +624,7 @@ mod fixture {
         fixture(tmp.path(), "");
         write_ci(
             tmp.path(),
-            "jobs:\n  check:\n    steps:\n      - name: Fixed-sleep lint\n        run: cargo test -p a --test x_lint\n",
+            "jobs:\n  check-lint:\n    steps:\n      - name: Fixed-sleep lint\n        run: cargo test -p a --test x_lint\n",
         );
         assert_single_failure_at(
             &undiscovered_lints(tmp.path()),
@@ -640,7 +639,7 @@ mod fixture {
         write_ci(
             tmp.path(),
             &format!(
-                "jobs:\n  check:\n    steps:\n      # - name: Source lints\n      #   run: {CI_INVOCATION}\n      - run: cargo fmt --check\n"
+                "jobs:\n  check-lint:\n    steps:\n      # - name: Source lints\n      #   run: {CI_INVOCATION}\n      - run: cargo fmt --check\n"
             ),
         );
         assert_single_failure_at(
@@ -656,7 +655,7 @@ mod fixture {
         write_ci(
             tmp.path(),
             &format!(
-                "jobs:\n  check:\n    steps:\n      - run: cargo fmt --check\n  build:\n    steps:\n      - name: Source lints\n        run: {CI_INVOCATION}\n"
+                "jobs:\n  check-lint:\n    steps:\n      - run: cargo fmt --check\n  build:\n    steps:\n      - name: Source lints\n        run: {CI_INVOCATION}\n"
             ),
         );
         assert_single_failure_at(

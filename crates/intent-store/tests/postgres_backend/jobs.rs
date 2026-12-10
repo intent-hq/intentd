@@ -933,6 +933,16 @@ fn the_retry_delay_doubles_from_30_s_up_to_its_cap() {
     assert_eq!(job_retry_delay(3, s(90)), s(90), "capped");
 }
 
+#[test]
+fn the_retry_delay_doubles_from_a_custom_base() {
+    let s = Duration::from_secs;
+    assert_eq!(intent_store::job_retry_delay_from(s(1), 0, HOUR), s(1));
+    assert_eq!(intent_store::job_retry_delay_from(s(1), 1, HOUR), s(1));
+    assert_eq!(intent_store::job_retry_delay_from(s(1), 2, HOUR), s(2));
+    assert_eq!(intent_store::job_retry_delay_from(s(1), 3, HOUR), s(4));
+    assert_eq!(intent_store::job_retry_delay_from(s(1), 4, s(5)), s(5));
+}
+
 /// A store of `tenant` opened as if by another process named `process`.
 async fn open_as_process(db: &TestDb, tenant: &str, process: &str) -> Store {
     Store::open_postgres_as_process(
@@ -1307,3 +1317,55 @@ async fn next_job_lease_expiry_in_reads_only_the_tenants_leases() {
     );
     other.release_lease(held).await.unwrap();
 }
+
+parity_test!(one_shot_done_with_next_keeps_row_and_reschedules, |store| {
+    let kind = "test.once-after";
+    let key = "k1";
+    store
+        .ensure_keyed_job(kind, key, Duration::ZERO, None, Some(r#"{"n":1}"#))
+        .await
+        .unwrap();
+    let lease = store
+        .acquire_job_lease(kind, key, TTL, 4)
+        .await
+        .unwrap()
+        .unwrap();
+    store.start_job(&lease, HOUR).await.unwrap().unwrap();
+    store
+        .finish_job(
+            &lease,
+            JobResult::Done {
+                next: Some(Duration::from_secs(120)),
+            },
+        )
+        .await
+        .unwrap();
+    store.release_lease(lease).await.unwrap();
+
+    let status = store
+        .job_status(kind, key)
+        .await
+        .unwrap()
+        .expect("one-shot row kept when Done carries next: Some(d)");
+    assert_eq!(status.attempt, 0, "Done resets attempt");
+    assert!(status.finished);
+    assert_about(status.due_in, Duration::from_secs(120), "rescheduled delay");
+
+    // Once due again, Done { next: None } deletes the one-shot row.
+    store.wake_job(kind, key).await.unwrap();
+    let lease2 = store
+        .acquire_job_lease(kind, key, TTL, 4)
+        .await
+        .unwrap()
+        .unwrap();
+    store.start_job(&lease2, HOUR).await.unwrap().unwrap();
+    store
+        .finish_job(&lease2, JobResult::Done { next: None })
+        .await
+        .unwrap();
+    store.release_lease(lease2).await.unwrap();
+    assert!(
+        store.job_status(kind, key).await.unwrap().is_none(),
+        "Done with next: None deletes one-shot row"
+    );
+});

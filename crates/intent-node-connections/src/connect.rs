@@ -87,6 +87,20 @@ pub enum ConnectFailure {
         data: serde_json::Value,
         lost: bool,
     },
+    /// The link stopped being wanted while the dial waited (its hello said
+    /// so, see [`unwanted_hello`]): nothing was bound and nothing failed.
+    Unwanted,
+}
+
+/// Marks a hello the caller no longer wants sent.
+const UNWANTED_HELLO: &str = "the link is no longer wanted";
+
+/// The error a hello closure returns, instead of a hello, when the link
+/// stopped being wanted while the dial waited for a route: the dial ends
+/// with [`ConnectFailure::Unwanted`] before the machine sees a bind.
+#[must_use]
+pub fn unwanted_hello() -> Error {
+    Error::Internal(UNWANTED_HELLO.into())
 }
 
 impl ConnectFailure {
@@ -116,6 +130,7 @@ impl ConnectFailure {
                 json!({ "code": MACHINE_ORCHESTRATOR }),
             ),
             Self::Local(message) => Error::Internal(format!("remote machine {name}: {message}")),
+            Self::Unwanted => Error::Internal(format!("remote machine {name}: {UNWANTED_HELLO}")),
             Self::Cloud { message, data, .. } => Error::remote_machine(true, message, data),
         }
     }
@@ -367,9 +382,10 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<LinkHello>>,
 {
-    let offer = hello()
-        .await
-        .map_err(|error| ConnectFailure::Local(error.to_string()))?;
+    let offer = hello().await.map_err(|error| match error {
+        Error::Internal(message) if message == UNWANTED_HELLO => ConnectFailure::Unwanted,
+        error => ConnectFailure::Local(error.to_string()),
+    })?;
     let dialed = match bound {
         Some(bound) => tokio::time::timeout(bound, link::dial_link(&route.endpoint, offer))
             .await

@@ -152,7 +152,13 @@ pub(crate) struct ExecutorDeps {
     pub link_traffic: Option<Arc<LinkTraffic>>,
     /// Samples the host's CPU and memory for the report's `resources`.
     pub resources: HostSample,
+    /// Reads the effective `remoteAgents.purgeIdleAfterDays` setting live
+    /// (`None` = off).
+    pub purge_idle_after_days: PurgeIdleDays,
 }
+
+/// Reads the effective idle cleanup window in days (`None` = disabled).
+pub(crate) type PurgeIdleDays = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
 
 /// Samples the whole host's CPU and memory use; `None` where the platform
 /// reports none.
@@ -228,6 +234,11 @@ pub(crate) struct ExecutorService {
     refresher: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Pushes the report when the running-agent count changes.
     load_watch: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Periodically purges idle remote agent checkouts and workspace homes.
+    idle_cleaner: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Serializes opening an unopened credential's storage with offline idle
+    /// sweeps so the exclusive storage lock never races an incoming bind.
+    credential_open: tokio::sync::Mutex<()>,
     /// The host's latest CPU and memory sample, for the report.
     resources: Mutex<Option<intent_core::node_link::HostResources>>,
     /// What the load watch last saw and pushed.
@@ -235,6 +246,9 @@ pub(crate) struct ExecutorService {
     /// Revoked backends being stopped; shutdown waits for them, so a
     /// backend taken out of `backends` is never abandoned half-stopped.
     stopping: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Latched at the start of [`Self::shutdown`] so `/node/*` refuses new
+    /// binds while existing links drain and close before `wss_stop`.
+    shutting_down: std::sync::atomic::AtomicBool,
     /// Test seam: `revoked()` signals the first sender once it has taken
     /// the backend out, then waits on the receiver before registering its
     /// stop.
@@ -283,9 +297,12 @@ impl ExecutorService {
             worker: Mutex::new(None),
             refresher: Mutex::new(None),
             load_watch: Mutex::new(None),
+            idle_cleaner: Mutex::new(None),
+            credential_open: tokio::sync::Mutex::new(()),
             resources: Mutex::new(None),
             load: Mutex::new(LoadState::default()),
             stopping: Mutex::new(Vec::new()),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             revoke_pause: Mutex::new(None),
         });
@@ -295,6 +312,9 @@ impl ExecutorService {
         // caller-binding: allow — the executor service's own load watch
         let load_watch = tokio::spawn(watch_load(Arc::downgrade(&service)));
         *lock(&service.load_watch) = Some(load_watch);
+        // caller-binding: allow — the executor service's periodic idle workspace cleanup
+        let idle_cleaner = tokio::spawn(watch_idle_workspaces(Arc::downgrade(&service)));
+        *lock(&service.idle_cleaner) = Some(idle_cleaner);
         // caller-binding: allow — one-time startup cleanup of revoked credentials' storage
         tokio::spawn({
             let service = Arc::downgrade(&service);
@@ -311,10 +331,13 @@ impl ExecutorService {
     /// work pushed before its backend's links close. Run it before the WSS
     /// listener stops, which closes those links.
     pub(crate) async fn shutdown(&self) {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let tasks: Vec<_> = [
             lock(&self.worker).take(),
             lock(&self.refresher).take(),
             lock(&self.load_watch).take(),
+            lock(&self.idle_cleaner).take(),
         ]
         .into_iter()
         .flatten()
@@ -585,16 +608,18 @@ impl ExecutorService {
 
     /// Hand an admitted connection to its backend, opening it first.
     async fn take(self: &Arc<Self>, credential: ExecutorCredential, connection: NodeConnection) {
-        let opened = lock(&self.backends).contains_key(&credential.id);
-        if !opened {
-            match self.open_backend(&credential).await {
-                Ok(backend) => {
-                    lock(&self.backends).insert(credential.id.clone(), backend);
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "executor: backend storage could not be opened");
-                    close(connection);
-                    return;
+        if !lock(&self.backends).contains_key(&credential.id) {
+            let _opening = self.credential_open.lock().await;
+            if !lock(&self.backends).contains_key(&credential.id) {
+                match self.open_backend(&credential).await {
+                    Ok(backend) => {
+                        lock(&self.backends).insert(credential.id.clone(), backend);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "executor: backend storage could not be opened");
+                        close(connection);
+                        return;
+                    }
                 }
             }
         }
@@ -802,6 +827,200 @@ impl ExecutorService {
             .await;
         }
     }
+
+    /// Run one idle cleanup pass at `now` across both opened backends (active
+    /// or recently connected) and unopened active credentials on disk (offline
+    /// peers that have not connected since daemon start). Reads
+    /// `remoteAgents.purgeIdleAfterDays` live; `None` (`0`) is a no-op.
+    pub(crate) async fn sweep_idle_workspaces(
+        &self,
+        now: std::time::SystemTime,
+    ) -> runner::IdlePurgeReport {
+        let mut report = runner::IdlePurgeReport::default();
+        let Some(days) = (self.deps.purge_idle_after_days)() else {
+            return report;
+        };
+        let window = std::time::Duration::from_secs(u64::from(days) * 86_400);
+        let Some(cutoff) = now.checked_sub(window) else {
+            return report;
+        };
+        let purged_at = intent_core::now_iso();
+
+        // 1. Opened backends (may be currently online or temporarily disconnected).
+        let opened_runners: Vec<(ExecutorCredentialId, Runner)> = lock(&self.backends)
+            .iter()
+            .map(|(id, backend)| (id.clone(), backend.runner.clone()))
+            .collect();
+        for (_cred_id, runner) in opened_runners {
+            report.merge(runner.purge_idle_agents(cutoff, &purged_at).await);
+            report.merge(runner.purge_idle_homes(cutoff, &purged_at).await);
+        }
+
+        // 2. Unopened active credentials on disk (offline peers).
+        let base = self.deps.data_dir.join(EXECUTOR_DIR);
+        let listed: Vec<String> = match std::fs::read_dir(&base) {
+            Ok(entries) => entries
+                .filter_map(std::result::Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| storage::valid_id(name))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        if !listed.is_empty() {
+            match (self.deps.active_credentials)().await {
+                Ok(active) => {
+                    for name in listed {
+                        let cred_id = ExecutorCredentialId::from(name.clone());
+                        if !active.contains(&cred_id) || lock(&self.backends).contains_key(&cred_id)
+                        {
+                            continue;
+                        }
+                        let cred_report = self
+                            .sweep_unopened_credential(
+                                &cred_id,
+                                &base.join(name),
+                                cutoff,
+                                &purged_at,
+                            )
+                            .await;
+                        report.merge(cred_report);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "executor: cannot read active credentials for idle sweep");
+                }
+            }
+        }
+
+        if !report.is_empty() {
+            tracing::info!(
+                purged_agents = report.purged_agents,
+                purged_homes = report.purged_homes,
+                skipped_push_failed = report.skipped_push_failed,
+                failed = report.failed,
+                days,
+                "executor: idle workspace cleanup complete"
+            );
+        }
+        report
+    }
+
+    async fn sweep_unopened_credential(
+        &self,
+        cred_id: &ExecutorCredentialId,
+        root: &std::path::Path,
+        cutoff: std::time::SystemTime,
+        purged_at: &str,
+    ) -> runner::IdlePurgeReport {
+        let mut report = runner::IdlePurgeReport::default();
+        let _opening = self.credential_open.lock().await;
+        if lock(&self.backends).contains_key(cred_id) {
+            return report;
+        }
+        let retained_legacy = match self.retained_legacy_bases_for(cred_id) {
+            Ok(bases) => bases,
+            Err(error) => {
+                tracing::warn!(%error, "executor: cannot read known runner work bases; skipping offline idle sweep");
+                return report;
+            }
+        };
+        let root_owned = root.to_path_buf();
+        let work_base = self.deps.work_base.clone();
+        let data_dir = self.deps.data_dir.clone();
+        let storage = match tokio::task::spawn_blocking(move || {
+            Ok::<_, anyhow::Error>(
+                Storage::open(&root_owned, None)?
+                    .with_work_base_resolver(work_base)
+                    .with_known_work_bases_dir(data_dir)
+                    .with_retained_legacy_bases(&retained_legacy),
+            )
+        })
+        .await
+        {
+            Ok(Ok(storage)) => storage,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "executor: skipping unopened credential during idle sweep");
+                return report;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "executor: offline idle sweep task failed");
+                return report;
+            }
+        };
+
+        let cache = CheckoutCache::new(
+            storage.cache_dir(),
+            NodeGit::new(storage.helper_dir(), storage.git_socket()),
+        );
+        let mut purged_any = false;
+        let mut purged_branches: Vec<String> = Vec::new();
+        let mut purged_home_worktrees: Vec<PathBuf> = Vec::new();
+
+        for agent_id in storage.agent_ids() {
+            if storage
+                .agent_last_used(&agent_id)
+                .is_none_or(|ts| ts > cutoff)
+            {
+                continue;
+            }
+            match storage.purge_idle_agent(&agent_id, purged_at) {
+                Ok(true) => {
+                    tracing::info!(agent = %agent_id, "executor: purged idle offline agent checkout");
+                    purged_any = true;
+                    purged_branches.push(intent_core::node_link::forge_agent_branch(&agent_id));
+                    report.purged_agents += 1;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(agent = %agent_id, %error, "executor: could not purge idle offline agent checkout");
+                    report.failed += 1;
+                }
+            }
+        }
+
+        for (home_id, _) in storage.home_ids() {
+            if storage
+                .home_last_used(&home_id)
+                .is_none_or(|ts| ts > cutoff)
+            {
+                continue;
+            }
+            let worktree = storage.existing_home_worktree(&home_id);
+            match storage.purge_idle_home(&home_id, purged_at) {
+                Ok(true) => {
+                    tracing::info!(home = %home_id, "executor: purged idle offline workspace home checkout");
+                    purged_any = true;
+                    purged_branches.push(intent_core::node_link::forge_home_branch(&home_id));
+                    if let Some(worktree) = worktree {
+                        purged_home_worktrees.push(worktree);
+                    }
+                    report.purged_homes += 1;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(home = %home_id, %error, "executor: could not purge idle offline workspace home");
+                    report.failed += 1;
+                }
+            }
+        }
+
+        if purged_any {
+            if let Err(error) = cache.prune().await {
+                tracing::warn!(%error, "executor: could not prune checkout caches after offline idle purge");
+            }
+            for branch in &purged_branches {
+                cache.delete_branch(branch).await;
+            }
+        }
+        drop(storage);
+        if let Some(records) = self.deps.home_records.as_ref() {
+            for worktree in purged_home_worktrees {
+                records.forget(&worktree).await;
+            }
+        }
+        report
+    }
 }
 
 /// Remove a revoked credential's storage root. Its agents' homes go
@@ -877,12 +1096,28 @@ async fn stop_backend(backend: Backend) {
     backend.helpers.abort();
 }
 
+/// Longest shutdown waits for the bound backend to acknowledge the final
+/// `node-shutting-down` exit records before closing the links.
+const SHUTDOWN_JOURNAL_ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The daemon is stopping: stop a backend's agents while its links are still
-/// up, so each one's last work is pushed to the backend, then close the
-/// links and settle their sessions. The runner closes its own admission
-/// first, so nothing is launched behind the stop (intent-hq/intent#8437).
+/// up, so each one's last work is pushed to the backend and its exit records
+/// reach head, then close the links and settle their sessions. The runner
+/// closes its own admission first, so nothing is launched behind the stop
+/// (intent-hq/intent#8437).
 async fn stop_backend_for_shutdown(backend: Backend) {
     backend.runner.shutdown().await;
+    if !backend.links.is_empty() {
+        let all_closed = async {
+            for link in &backend.links {
+                link.closed().await;
+            }
+        };
+        tokio::select! {
+            () = backend.runner.wait_acked(SHUTDOWN_JOURNAL_ACK_WAIT) => {}
+            () = all_closed => {}
+        }
+    }
     for link in &backend.links {
         link.close();
     }
@@ -936,7 +1171,7 @@ async fn serve_connections(
 
 impl ExecutorHost for ExecutorService {
     fn ready(&self) -> bool {
-        true
+        !self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn node_id(&self) -> String {
@@ -1053,9 +1288,11 @@ impl ExecutorSlot {
 }
 
 impl ExecutorHost for ExecutorSlot {
-    /// No executor host until the service is installed.
+    /// No executor host until the service is installed and not shutting down.
     fn ready(&self) -> bool {
-        self.0.get().is_some()
+        self.0
+            .get()
+            .is_some_and(|service| ExecutorHost::ready(service.as_ref()))
     }
 
     fn node_id(&self) -> String {
@@ -1348,7 +1585,7 @@ impl runner::HomeRecords for ServicesHomeRecords {
         let record = record.clone();
         let path = path.to_owned();
         Box::pin(async move {
-            let path = tokio::fs::canonicalize(&path)
+            let path = intent_core::canonicalize_async(&path)
                 .await?
                 .to_string_lossy()
                 .into_owned();
@@ -1633,6 +1870,31 @@ async fn watch_load(service: std::sync::Weak<ExecutorService>) {
     }
 }
 
+/// Delay before the first idle runner workspace sweep after daemon start, so
+/// it stays clear of the startup burst.
+const IDLE_CLEANUP_START_DELAY: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Spacing between idle runner workspace cleanup sweeps (the window is
+/// configured in days).
+const IDLE_CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Periodically purge idle remote agent checkouts and workspace homes until
+/// the executor service is dropped.
+async fn watch_idle_workspaces(service: std::sync::Weak<ExecutorService>) {
+    let start = tokio::time::Instant::now() + IDLE_CLEANUP_START_DELAY;
+    let mut tick = tokio::time::interval_at(start, IDLE_CLEANUP_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let Some(service) = service.upgrade() else {
+            return;
+        };
+        service
+            .sweep_idle_workspaces(std::time::SystemTime::now())
+            .await;
+    }
+}
+
 /// How often the cached provider report is refreshed while a backend holds
 /// an active executor credential.
 const REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -1649,6 +1911,89 @@ fn report_due(active: bool, last: Option<std::time::Instant>, now: std::time::In
     active && last.is_none_or(|at| now.saturating_duration_since(at) >= REPORT_INTERVAL)
 }
 
+struct RefreshFlight {
+    epoch: u64,
+    done: tokio::sync::watch::Receiver<Option<bool>>,
+}
+
+#[derive(Default)]
+struct RefreshState {
+    epoch: u64,
+    in_flight: Option<RefreshFlight>,
+}
+
+/// Coalesces concurrent report refreshes onto one in-flight probe while
+/// running a follow-up refresh when inputs were invalidated mid-flight or the
+/// leader was cancelled before completing.
+#[derive(Default)]
+struct RefreshCoalescer {
+    state: Mutex<RefreshState>,
+}
+
+impl RefreshCoalescer {
+    fn invalidate(&self) {
+        let mut state = lock(&self.state);
+        state.epoch = state.epoch.wrapping_add(1);
+    }
+
+    async fn run<F, Fut>(&self, work: F)
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        loop {
+            let role = {
+                let mut state = lock(&self.state);
+                let wanted_epoch = state.epoch;
+                if let Some(flight) = &state.in_flight {
+                    Err((flight.done.clone(), flight.epoch == wanted_epoch))
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    state.in_flight = Some(RefreshFlight {
+                        epoch: wanted_epoch,
+                        done: rx,
+                    });
+                    Ok(tx)
+                }
+            };
+            match role {
+                Ok(tx) => {
+                    struct Guard<'a> {
+                        state: &'a Mutex<RefreshState>,
+                        tx: tokio::sync::watch::Sender<Option<bool>>,
+                        completed: bool,
+                    }
+                    impl Drop for Guard<'_> {
+                        fn drop(&mut self) {
+                            lock(self.state).in_flight = None;
+                            let _ = self.tx.send(Some(self.completed));
+                        }
+                    }
+                    let mut guard = Guard {
+                        state: &self.state,
+                        tx,
+                        completed: false,
+                    };
+                    work().await;
+                    guard.completed = true;
+                    return;
+                }
+                Err((mut done, satisfies)) => {
+                    let finished = done
+                        .wait_for(Option::is_some)
+                        .await
+                        .ok()
+                        .and_then(|v| *v)
+                        .unwrap_or(false);
+                    if finished && satisfies {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The daemon's [`MachineReport`]: its provider capabilities (launch
 /// resolution, `models.list` and sign-in probes) and its listener's routes,
 /// cached.
@@ -1659,8 +2004,8 @@ pub(crate) struct DaemonReport {
     /// When each provider's default account last failed a launch, until a
     /// refresh's newer conclusive sign-in probe clears it.
     auth_failures: Mutex<HashMap<String, std::time::Instant>>,
-    /// Single-flights refreshes.
-    refreshing: tokio::sync::Mutex<()>,
+    /// Coalesces concurrent refreshes into one in-flight probe.
+    refreshing: RefreshCoalescer,
 }
 
 /// Report `id` as `auth-failed`, unless it cannot launch at all.
@@ -1709,23 +2054,50 @@ impl MachineReport for DaemonReport {
     fn refresh(&self) -> intent_core::BoxFuture<'_, ()> {
         Box::pin(async move {
             self.prime();
-            let _single = self.refreshing.lock().await;
-            let seen = lock(&self.auth_failures).clone();
-            let mut providers = self.services.executor_provider_capabilities(&seen).await;
-            let routes = match &self.routes {
-                Some(source) => source.machine_routes().await.ok(),
-                None => None,
-            };
-            // Failures before cache: the order `launch_auth_failed` takes.
-            let mut failures = lock(&self.auth_failures);
-            settle_auth_failures(&mut providers, &mut failures, &seen);
-            let mut cache = lock(&self.cache);
-            drop(failures);
-            cache.0 = providers;
-            if let Some(routes) = routes {
-                cache.1 = routes.hosts;
-                cache.2 = routes.tc_address;
-            }
+            self.refreshing
+                .run(|| async move {
+                    // Test seam, compiled out of release builds: a full report as
+                    // slow as a real provider's sign-in probe and model listing.
+                    if let Some(secs) = cfg!(debug_assertions)
+                        .then(|| std::env::var("INTENTD_TEST_REPORT_DELAY_SECS").ok())
+                        .flatten()
+                        .and_then(|secs| secs.parse::<u64>().ok())
+                    {
+                        // timing-guard: test-only stand-in for slow provider probes.
+                        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+                    }
+                    let seen = lock(&self.auth_failures).clone();
+                    let mut providers = self.services.executor_provider_capabilities(&seen).await;
+                    // Test seam, compiled out of release builds: `provider=model`
+                    // pairs the full report lists, as a real provider's listing would.
+                    if let Some(pairs) = cfg!(debug_assertions)
+                        .then(|| std::env::var("INTENTD_TEST_REPORT_MODELS").ok())
+                        .flatten()
+                    {
+                        for (id, model) in pairs.split(',').filter_map(|pair| pair.split_once('='))
+                        {
+                            for provider in providers.iter_mut().filter(|p| p.id == id) {
+                                provider.models.push(model.to_owned());
+                                provider.models_stale = false;
+                            }
+                        }
+                    }
+                    let routes = match &self.routes {
+                        Some(source) => source.machine_routes().await.ok(),
+                        None => None,
+                    };
+                    // Failures before cache: the order `launch_auth_failed` takes.
+                    let mut failures = lock(&self.auth_failures);
+                    settle_auth_failures(&mut providers, &mut failures, &seen);
+                    let mut cache = lock(&self.cache);
+                    drop(failures);
+                    cache.0 = providers;
+                    if let Some(routes) = routes {
+                        cache.1 = routes.hosts;
+                        cache.2 = routes.tc_address;
+                    }
+                })
+                .await;
         })
     }
 
@@ -1745,12 +2117,16 @@ impl MachineReport for DaemonReport {
         let mut cache = lock(&self.cache);
         drop(failures);
         mark_auth_failed(&mut cache.0, provider);
+        drop(cache);
+        self.refreshing.invalidate();
     }
 
     fn reconcile(&self) {
         let enabled_now = self.services.executor_provider_launch_statuses();
         let mut cache = lock(&self.cache);
         cache.0 = reconcile_providers(&cache.0, enabled_now);
+        drop(cache);
+        self.refreshing.invalidate();
     }
 
     fn disabled_providers(&self) -> Vec<String> {
@@ -2053,7 +2429,7 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
         routes: parts.routes,
         cache: Mutex::new((Vec::new(), Vec::new(), None)),
         auth_failures: Mutex::new(HashMap::new()),
-        refreshing: tokio::sync::Mutex::new(()),
+        refreshing: RefreshCoalescer::default(),
     });
     let service = match ExecutorService::start(
         ExecutorDeps {
@@ -2079,6 +2455,14 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
             executable,
             link_traffic: Some(parts.services.link_traffic().clone()),
             resources: Arc::new(intent_services::host_resources::sample_host),
+            purge_idle_after_days: {
+                let settings = parts.settings.clone();
+                Arc::new(move || {
+                    intent_services::remote_agents_purge_idle_after_days(
+                        &settings.snapshot().effective,
+                    )
+                })
+            },
             active_credentials: {
                 let store = parts.services.store().clone();
                 Arc::new(move || {

@@ -255,13 +255,13 @@ fn smallest_cap(item: &toml_edit::Item) -> Option<usize> {
 /// main root cannot be resolved.
 fn codex_trust_paths(workspace: &Path) -> Option<Vec<PathBuf>> {
     let mut paths = vec![workspace.to_owned()];
-    paths.extend(std::fs::canonicalize(workspace).ok());
+    paths.extend(intent_core::canonicalize(workspace).ok());
     let dot_git = workspace.join(".git");
     if std::fs::symlink_metadata(&dot_git).is_ok_and(|m| !m.is_dir()) {
         let text = std::fs::read_to_string(&dot_git).ok()?;
         let gitdir = workspace.join(text.trim().strip_prefix("gitdir:")?.trim());
         let common = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
-        let common = std::fs::canonicalize(gitdir.join(common.trim())).ok()?;
+        let common = intent_core::canonicalize(gitdir.join(common.trim())).ok()?;
         paths.push(common.parent()?.to_owned());
     }
     Some(paths)
@@ -276,7 +276,7 @@ fn untrusted(doc: &toml_edit::DocumentMut, paths: &[PathBuf]) -> bool {
     projects.iter().any(|(key, entry)| {
         let level = entry.get("trust_level").and_then(toml_edit::Item::as_str);
         let key = PathBuf::from(key);
-        let canonical = std::fs::canonicalize(&key).unwrap_or_else(|_| key.clone());
+        let canonical = intent_core::canonicalize(&key).unwrap_or_else(|_| key.clone());
         level == Some("untrusted")
             && paths
                 .iter()
@@ -562,7 +562,7 @@ mod tests {
             &config,
             format!(
                 "[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
-                std::fs::canonicalize(main.path()).unwrap().display()
+                intent_core::canonicalize(main.path()).unwrap().display()
             ),
         )
         .unwrap();

@@ -206,9 +206,23 @@ async fn owner_starters_do_nothing_on_a_replica() {
 
     intent_app::tenant::restore_registries(services, &Open).await;
     assert_eq!(state.refused_starts(), 1);
+    intent_app::tenant::seed_startup_jobs(services, &Open).await;
+    assert_eq!(state.refused_starts(), 2);
+    assert!(
+        services
+            .store()
+            .job_rows_exist(
+                intent_services::event_subscriptions::EVENT_SUBSCRIPTION_CATCH_UP_JOB,
+                &["sub-any"],
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "a replica never seeds event-subscription.catch-up rows"
+    );
     let background = intent_app::tenant::start_background(services, dir.path(), &Open, &Open);
     assert_eq!(background.loops_running(), 0);
-    assert_eq!(state.refused_starts(), 2);
+    assert_eq!(state.refused_starts(), 3);
     let sweeps = intent_app::tenant::start_job_runner(
         services,
         &Open,
@@ -219,10 +233,10 @@ async fn owner_starters_do_nothing_on_a_replica() {
         sweeps.is_none(),
         "a replica runs no store sweep or scan jobs"
     );
-    assert_eq!(state.refused_starts(), 3);
+    assert_eq!(state.refused_starts(), 4);
     let jobs = services.spawn_job_runner(Vec::new(), intent_services::jobs::JobLimits::default());
     assert!(jobs.is_none(), "a replica builds no job runner");
-    assert_eq!(state.refused_starts(), 4);
+    assert_eq!(state.refused_starts(), 5);
     served.shutdown().await;
 }
 
@@ -513,4 +527,61 @@ async fn a_replica_adopts_settings_without_the_owner_hooks() {
     assert_eq!(served.services().replica().unwrap().refused_starts(), 0);
     served.shutdown().await;
     owner.fence().fire("test: done");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replica_shutdown_with_stuck_write_runs_all_later_steps_and_aborts_task() {
+    let Some(pool) = pool().await else { return };
+    let run = run_id();
+    let tenant = format!("t-replica-stuck-write-{run}");
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner_store, _owner_lease) =
+        claim_as(&pool, &tenant, &format!("owner-{run}"), LONG_TTL).await;
+    let served = replica(&pool, &tenant, dir.path(), &format!("replica-{run}")).await;
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (held, mut dropped_rx) = tokio::sync::oneshot::channel::<()>();
+    let stuck = served
+        .services()
+        .spawn_store_task_for_test(async move {
+            let _held = held;
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        })
+        .expect("store_tasks open before shutdown");
+    started_rx.await.unwrap();
+
+    // fixed-deadline: allow — verifying bounded per-step replica shutdown
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        served.shutdown_with_budget(Duration::from_millis(400)),
+    )
+    .await
+    .expect("replica shutdown must complete within budget even when a write never finishes");
+
+    assert!(
+        !served.settings_follower_running(),
+        "settings follower stopped"
+    );
+    assert!(
+        matches!(
+            dropped_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ),
+        "stuck store_tasks future must be aborted and dropped before shutdown returns"
+    );
+    assert!(stuck.await.unwrap_err().is_cancelled());
+    assert!(served.services().store_tasks_closed(), "store_tasks closed");
+    assert!(
+        served.services().secret_mutations_closed(),
+        "secrets.shutdown_mutations must still run after store_tasks times out"
+    );
+    assert!(
+        served.services().terminal_tasks_closed(),
+        "terminal_tasks.drain_finite must still run after store_tasks times out"
+    );
+    assert!(
+        served.services().group_persistence_closed(),
+        "shutdown_group_persistence must still run after store_tasks times out"
+    );
 }

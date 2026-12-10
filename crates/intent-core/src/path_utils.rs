@@ -782,6 +782,120 @@ pub fn is_executable_file_for(p: &Path, is_windows: bool) -> bool {
     }
 }
 
+/// Canonicalize `path` (resolving symlinks and relative segments), returning a
+/// plain non-verbatim path (`C:\...` rather than `\\?\C:\...`) on Windows
+/// whenever that form names the same path.
+///
+/// Raw `std::fs::canonicalize`, `Path::canonicalize`, and
+/// `tokio::fs::canonicalize` are disallowed workspace-wide via `clippy.toml`
+/// because Windows verbatim prefixes break Node.js (`fs.realpathSync`) and
+/// `SQLite` WAL locking (intentd#4190, intentd#4221).
+///
+/// # Errors
+///
+/// Propagates any `std::io::Error` from canonicalizing `path` (for example,
+/// when `path` does not exist or a component is not a directory).
+pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    dunce::canonicalize(path)
+}
+
+/// Async counterpart to [`canonicalize`], running on Tokio's blocking pool so
+/// async callers do not fall back to raw `tokio::fs::canonicalize` (which
+/// returns Windows `\\?\` verbatim paths).
+///
+/// # Errors
+///
+/// Propagates any `std::io::Error` from canonicalizing `path` or if the
+/// blocking task fails to join.
+pub async fn canonicalize_async(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    let path = path.as_ref().to_path_buf();
+    tokio::task::spawn_blocking(move || canonicalize(&path))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// Strip a Windows verbatim prefix (`\\?\C:\...` -> `C:\...`) when a plain
+/// form names the same path (via `dunce::simplified`). Unchanged off Windows
+/// and for paths that require the verbatim prefix (e.g. >260 chars or reserved
+/// names).
+///
+/// Use at external boundaries when an internal containment gate intentionally
+/// kept verbatim paths for uniform `starts_with` / `strip_prefix` comparison.
+#[must_use]
+pub fn simplify_path(path: &Path) -> &Path {
+    dunce::simplified(path)
+}
+
+/// Compare two Windows `Component::Prefix` values treating verbatim disk/UNC
+/// prefixes (`\\?\C:`, `\\?\UNC\server\share`) as equivalent to their plain
+/// counterparts (`C:`, `\\server\share`).
+#[cfg(windows)]
+fn windows_prefix_matches(a: std::path::Prefix<'_>, b: std::path::Prefix<'_>) -> bool {
+    use std::path::Prefix;
+    match (a, b) {
+        (
+            Prefix::Disk(da) | Prefix::VerbatimDisk(da),
+            Prefix::Disk(db) | Prefix::VerbatimDisk(db),
+        ) => da.eq_ignore_ascii_case(&db),
+        (
+            Prefix::UNC(sa, ha) | Prefix::VerbatimUNC(sa, ha),
+            Prefix::UNC(sb, hb) | Prefix::VerbatimUNC(sb, hb),
+        ) => sa.eq_ignore_ascii_case(sb) && ha.eq_ignore_ascii_case(hb),
+        _ => a == b,
+    }
+}
+
+/// Strip `root` from `path` component-wise, tolerating Windows mixed plain
+/// (`C:\...`, `\\server\share\...`) vs. verbatim (`\\?\C:\...`,
+/// `\\?\UNC\server\share\...`) prefixes produced by [`canonicalize`].
+///
+/// `dunce::canonicalize` simplifies short paths to `C:\...` while keeping
+/// `\\?\C:\...` for descendants past `MAX_PATH` or with reserved names; plain
+/// `Path::strip_prefix` would treat `Prefix::VerbatimDisk` and `Prefix::Disk`
+/// as unequal and reject valid in-root descendants.
+///
+/// Returns `Some(relative)` (empty when `path` and `root` match) or `None`
+/// when `path` is not under `root`.
+#[must_use]
+pub fn strip_canonical_prefix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    #[cfg(not(windows))]
+    {
+        path.strip_prefix(root).ok()
+    }
+    #[cfg(windows)]
+    {
+        let mut path_comps = path.components();
+        let mut root_comps = root.components();
+        let Some(first_root) = root_comps.next() else {
+            return Some(path);
+        };
+        let first_path = path_comps.next()?;
+        let first_matches = match (first_path, first_root) {
+            (std::path::Component::Prefix(pa), std::path::Component::Prefix(pb)) => {
+                windows_prefix_matches(pa.kind(), pb.kind())
+            }
+            (a, b) => a == b,
+        };
+        if !first_matches {
+            return None;
+        }
+        for rc in root_comps {
+            if path_comps.next() != Some(rc) {
+                return None;
+            }
+        }
+        Some(path_comps.as_path())
+    }
+}
+
+/// Whether `path` equals or lies inside `root`, tolerating Windows mixed plain
+/// vs. verbatim prefixes produced by [`canonicalize`]. See
+/// [`strip_canonical_prefix`].
+#[must_use]
+pub fn canonical_path_starts_with(path: &Path, root: &Path) -> bool {
+    strip_canonical_prefix(path, root).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1334,7 +1448,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    // APFS rejects file names that are not UTF-8.
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn compatibility_regression_empty_or_non_unicode_home_uses_default() {
         use std::os::unix::ffi::OsStrExt;
         let root = unique_temp_dir("effective-codex-home");
@@ -1725,6 +1840,96 @@ mod tests {
         assert!(
             !is_executable_file_for(dir.path(), false),
             "directories never resolve"
+        );
+    }
+
+    #[test]
+    fn canonicalize_resolves_existing_paths_and_rejects_missing() {
+        let dir = unique_temp_dir("canon");
+        let nested = dir.path().join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let dotted = nested.join("..").join("sub");
+        let resolved = canonicalize(&dotted).unwrap();
+        assert_eq!(resolved, canonicalize(&nested).unwrap());
+        assert!(resolved.is_absolute());
+        assert!(
+            !resolved.to_string_lossy().starts_with(r"\\?\"),
+            "canonicalize must return a plain non-verbatim path when representable: {}",
+            resolved.display()
+        );
+        assert!(canonicalize(dir.path().join("does-not-exist")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_follows_symlinks() {
+        let dir = unique_temp_dir("canon-link");
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(canonicalize(&link).unwrap(), canonicalize(&real).unwrap());
+    }
+
+    #[tokio::test]
+    async fn canonicalize_async_matches_sync_helper() {
+        let dir = unique_temp_dir("canon-async");
+        let nested = dir.path().join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let dotted = nested.join("..").join("sub");
+        assert_eq!(
+            canonicalize_async(&dotted).await.unwrap(),
+            canonicalize(&nested).unwrap()
+        );
+        assert!(canonicalize_async(dir.path().join("missing"))
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn strip_canonical_prefix_respects_component_boundaries() {
+        let dir = unique_temp_dir("canon-prefix");
+        let root = canonicalize(dir.path()).unwrap();
+        let child = root.join("sub").join("file.txt");
+        assert_eq!(
+            strip_canonical_prefix(&child, &root),
+            Some(Path::new("sub").join("file.txt").as_path())
+        );
+        assert_eq!(strip_canonical_prefix(&root, &root), Some(Path::new("")));
+        assert!(canonical_path_starts_with(&child, &root));
+        let sibling = root.with_file_name(format!(
+            "{}-sibling",
+            root.file_name().unwrap().to_string_lossy()
+        ));
+        assert_eq!(strip_canonical_prefix(&sibling, &root), None);
+        assert!(!canonical_path_starts_with(&sibling, &root));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strip_canonical_prefix_matches_mixed_windows_verbatim_and_plain() {
+        let plain_root = Path::new(r"C:\repo");
+        let verbatim_child = Path::new(r"\\?\C:\repo\a\b\file.txt");
+        let verbatim_sibling = Path::new(r"\\?\C:\repo2\file.txt");
+        assert_eq!(
+            strip_canonical_prefix(verbatim_child, plain_root),
+            Some(Path::new(r"a\b\file.txt"))
+        );
+        assert_eq!(strip_canonical_prefix(verbatim_sibling, plain_root), None);
+        assert_eq!(
+            strip_canonical_prefix(Path::new(r"C:\repo\sub"), Path::new(r"\\?\C:\repo")),
+            Some(Path::new("sub"))
+        );
+        assert_eq!(
+            strip_canonical_prefix(
+                Path::new(r"\\?\UNC\server\share\repo\sub"),
+                Path::new(r"\\server\share\repo")
+            ),
+            Some(Path::new("sub"))
+        );
+        assert_eq!(
+            simplify_path(Path::new(r"\\?\C:\repo\sub")),
+            Path::new(r"C:\repo\sub")
         );
     }
 }

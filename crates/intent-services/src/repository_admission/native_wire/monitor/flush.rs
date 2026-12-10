@@ -1,7 +1,8 @@
-//! A native Flush hands an admitted command to the existing monitor loop.
+//! A native Flush runs an admitted command inline under the PR key's job lease.
 //! The request cannot mint daemon caller context or choose another ACP owner.
 use super::super::{unavailable, Request, RequestState, Services, NATIVE_REQUEST};
 use super::{admission, EventSource, Projection, Recipient};
+use crate::repository_admission::AdmissionError;
 use intent_core::repository_request::RepositoryMonitorEventSource;
 use intent_core::{PrMonitorId, Result, WorkspaceId};
 use intent_store::{MonitorTargetProvenance, PersistedMonitorTarget, QualifiedPrMonitor};
@@ -17,8 +18,8 @@ pub(crate) struct Command {
     reply: tokio::sync::oneshot::Sender<Result<bool>>,
 }
 impl Command {
-    /// Called only by the existing daemon-owned monitor loop. The immutable
-    /// command keeps original admission; the loop supplies no replacement owner.
+    /// Runs inline on `store_tasks` under the PR key's `job.pr.monitor` lease.
+    /// The immutable command keeps original admission and supplies no replacement owner.
     pub(crate) async fn run(self) {
         let result = self
             .original
@@ -30,7 +31,12 @@ impl Command {
                 self.check,
             )
             .await
-            .map_err(|_| unavailable());
+            .map_err(|err| match err {
+                AdmissionError::InProgress => {
+                    intent_core::Error::StoreBusy("PR monitor check is already in progress".into())
+                }
+                _ => unavailable(),
+            });
         let _ = self.reply.send(result);
     }
 }
@@ -104,13 +110,6 @@ pub(crate) async fn flush(
     };
     let source = EventSource::capture(recipient.clone())?;
     let projection = Projection::new(recipient, admissions);
-    let sender = services
-        .review_monitor_controls
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(unavailable)?;
-    let permit = sender.try_reserve().map_err(|_| unavailable())?;
     let (reply, receive) = tokio::sync::oneshot::channel();
     let mut command = Some(Command {
         original,
@@ -121,12 +120,12 @@ pub(crate) async fn flush(
         check,
         reply,
     });
-    let mut permit = Some(permit);
     projection.with_current(&mut || {
-        permit
-            .take()
-            .ok_or_else(unavailable)?
-            .send(command.take().ok_or_else(unavailable)?);
+        let cmd = command.take().ok_or_else(unavailable)?;
+        services
+            .store_tasks
+            .spawn_draining(async move { cmd.run().await })
+            .ok_or_else(unavailable)?;
         Ok(())
     })?;
     let flushed = receive.await.map_err(|_| unavailable())??;

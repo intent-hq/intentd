@@ -250,7 +250,7 @@ fn cortex_gets_no_meta() {
 }
 
 #[test]
-fn antigravity_appends_prompt_on_session_new_only() {
+fn antigravity_sets_eager_mcp_servers_and_appends_prompt_on_session_new_only() {
     let meta = build_session_meta(
         "antigravity",
         Some("  Test prompt \n"),
@@ -260,14 +260,35 @@ fn antigravity_appends_prompt_on_session_new_only() {
     .expect("session/new gets _meta");
     assert_eq!(
         serde_json::Value::Object(meta),
-        serde_json::json!({ "antigravity": { "systemPrompt": { "append": "Test prompt" } } })
+        serde_json::json!({
+            "antigravity": {
+                "eagerMcpServers": [intent_acp::WORKSPACE_MCP_SERVER_NAME],
+                "systemPrompt": { "append": "Test prompt" },
+            }
+        })
     );
-    assert!(
-        build_session_meta("antigravity", Some("Test prompt"), None, false).is_none(),
-        "agy keeps the append on session/load"
+    let load_meta = build_session_meta("antigravity", Some("Test prompt"), None, false)
+        .expect("session/load still opts workspace-mcp into eager loading");
+    assert_eq!(
+        serde_json::Value::Object(load_meta),
+        serde_json::json!({
+            "antigravity": {
+                "eagerMcpServers": [intent_acp::WORKSPACE_MCP_SERVER_NAME],
+            }
+        }),
+        "agy keeps systemPrompt.append across session/load, but reconnects mcpServers"
     );
     for blank in [None, Some(""), Some("  ")] {
-        assert!(build_session_meta("antigravity", blank, Some("Builder"), false).is_none());
+        let blank_meta = build_session_meta("antigravity", blank, Some("Builder"), false)
+            .expect("session/new with blank prompt still sets eagerMcpServers");
+        assert_eq!(
+            serde_json::Value::Object(blank_meta),
+            serde_json::json!({
+                "antigravity": {
+                    "eagerMcpServers": [intent_acp::WORKSPACE_MCP_SERVER_NAME],
+                }
+            })
+        );
     }
 }
 

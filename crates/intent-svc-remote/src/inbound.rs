@@ -12,6 +12,7 @@ use intent_transport::node_link::IncomingRequest;
 use tokio::time::Instant;
 
 use crate::rpc::HeadCalls;
+use crate::RemoteServicesExt as _;
 
 /// [`NodeInbound`] answered with the backend's [`Services`].
 pub(crate) struct ServicesInbound {
@@ -87,6 +88,26 @@ impl NodeInbound for ServicesInbound {
 
     fn homes_after_bind(&self, link: Arc<dyn LinkView>) {
         crate::homes::after_bind(self.services.clone(), link);
+    }
+
+    fn has_pending_node_resumes(&self, machine_id: &str) -> bool {
+        self.services
+            .remote_feature()
+            .is_some_and(|feature| feature.has_pending_node_resumes(machine_id))
+    }
+
+    fn clear_pending_node_resumes_for_machine(&self, machine_id: &str) {
+        if let Some(feature) = self.services.remote_feature() {
+            feature.clear_pending_node_resumes_for_machine(machine_id);
+        }
+    }
+
+    fn node_after_bind(&self, link: Arc<dyn LinkView>) {
+        let svc = self.services.clone();
+        let machine_id = link.machine_id();
+        crate::spawn_until_closed(self.services.clone(), async move {
+            svc.resume_node_interrupted_agents(&machine_id).await;
+        });
     }
 
     fn home_record<'a>(
@@ -262,6 +283,14 @@ impl NodeInbound for ServicesInbound {
             received_at_ms,
         );
         Box::pin(async {})
+    }
+
+    fn agent_steering<'a>(&'a self, agent_id: &'a AgentId, supported: bool) -> BoxFuture<'a, ()> {
+        Box::pin(self.services.remote_agent_steering(agent_id, supported))
+    }
+
+    fn agent_steering_lost(&self, agent_id: &AgentId) -> BoxFuture<'static, ()> {
+        Box::pin(self.services.remote_agent_steering_lost(agent_id))
     }
 
     fn agent_worker_exited(&self, agent_id: &AgentId) {

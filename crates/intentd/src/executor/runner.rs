@@ -29,8 +29,9 @@ use intent_acp::{
 use intent_core::node_link::{
     CheckoutOf, CheckoutRead, CheckoutReadOutcome, CheckoutReadReply, ExitFailure, FinalPush,
     ForgeFetchLaunch, ForgeLaunch, GitIdentity, JournalBody, JournalRecord, LaunchCommand,
-    LeaseBinding, MachineCapacity, SetupRetry, SetupRetryOutcome, SetupRetryReply, StopOutcome,
-    WorkerStop, WorkerStopReply, AGENT_WORKERS_PROTOCOL, SETUP_RETRY_PROTOCOL, SKILLS_PROTOCOL,
+    LeaseBinding, MachineCapacity, SetupRetry, SetupRetryOutcome, SetupRetryReply, SteerReply,
+    SteerRequest, StopOutcome, WorkerStop, WorkerStopReply, AGENT_WORKERS_PROTOCOL,
+    SETUP_RETRY_PROTOCOL, SKILLS_PROTOCOL, STEERING_PROTOCOL,
 };
 use intent_core::nodes::NodeCounter;
 use intent_core::placement::CapacityRefusal;
@@ -39,7 +40,10 @@ use intent_core::{AgentId, BoxFuture, WorkspaceId};
 use intent_nodes::journal::{Journal, JournalEntry};
 use intent_providers::ProviderConfig;
 
-use super::checkout::{Checkouts, FreshCheckout, Prepared, FINAL_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
+use super::checkout::{
+    Checkouts, FreshCheckout, Prepared, FINAL_PUSH_TIMEOUT, PLAIN_EXIT_PUSH_TIMEOUT,
+    WIP_PUSH_TIMEOUT,
+};
 use super::scripts::ScriptProcesses;
 use super::setup::{self, SetupOutput, SetupStatus, SetupView};
 use super::skills;
@@ -74,7 +78,7 @@ pub(super) mod codes {
     /// The turn failed.
     pub const TURN: &str = "node-turn-failed";
     /// The node is shutting down and starts no more agents.
-    pub const SHUTTING_DOWN: &str = "node-shutting-down";
+    pub const SHUTTING_DOWN: &str = intent_core::node_link::NODE_SHUTTING_DOWN_CODE;
 }
 
 /// How long a prompt that arrives while a cancelled turn is ending waits
@@ -197,8 +201,39 @@ pub(crate) trait MachineNodeInvite: Send + Sync {
 }
 
 /// A running home call: the binding generation of the link that asked for
-/// it, and the sender that ends it (taken once sent).
-type RunningHomeCall = (NodeCounter, Option<tokio::sync::oneshot::Sender<()>>);
+/// it, the target home id, and the sender that ends it (taken once sent: an
+/// ended call stays listed until what it started is cleaned up).
+type RunningHomeCall = (
+    NodeCounter,
+    intent_core::HomeId,
+    Option<tokio::sync::oneshot::Sender<()>>,
+);
+
+/// Summary of one idle workspace cleanup pass across agents and homes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct IdlePurgeReport {
+    pub(crate) purged_agents: usize,
+    pub(crate) purged_homes: usize,
+    pub(crate) skipped_push_failed: usize,
+    pub(crate) failed: usize,
+}
+
+impl IdlePurgeReport {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.purged_agents += other.purged_agents;
+        self.purged_homes += other.purged_homes;
+        self.skipped_push_failed += other.skipped_push_failed;
+        self.failed += other.failed;
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Minimum spacing between throttled disk writes of `last-used` for the same
+/// checkout on hot paths (prompts, home calls, file pulls).
+const TOUCH_THROTTLE: Duration = Duration::from_secs(60);
 
 /// The machine's hidden workspace records of open home checkouts and the
 /// in-process dispatch of a backend's home calls against them
@@ -322,8 +357,46 @@ pub(super) struct Runner {
     inner: Arc<Inner>,
 }
 
+/// How many recent steers the machine remembers, so a backend that resends
+/// one after a link drop gets its answer instead of a second injection.
+const REMEMBERED_STEERS: usize = 128;
+
+/// Recent steers by request id: the answer, or `None` while it runs.
+#[derive(Default)]
+struct SteerLedger {
+    answers: HashMap<intent_core::node_link::LinkId, watch::Receiver<Option<SteerReply>>>,
+    order: std::collections::VecDeque<intent_core::node_link::LinkId>,
+}
+
+/// A steer request id's place in the [`SteerLedger`].
+enum SteerClaim {
+    /// First sighting: run the steer and send its answer here.
+    First(watch::Sender<Option<SteerReply>>),
+    /// Seen before: wait here for the first answer.
+    Seen(watch::Receiver<Option<SteerReply>>),
+}
+
+impl SteerLedger {
+    fn claim(&mut self, request_id: intent_core::node_link::LinkId) -> SteerClaim {
+        if let Some(answer) = self.answers.get(&request_id) {
+            return SteerClaim::Seen(answer.clone());
+        }
+        let (tx, rx) = watch::channel(None);
+        self.answers.insert(request_id, rx);
+        self.order.push_back(request_id);
+        while self.order.len() > REMEMBERED_STEERS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.answers.remove(&oldest);
+            }
+        }
+        SteerClaim::First(tx)
+    }
+}
+
 struct Inner {
     one_shot: Option<Arc<dyn MachineOneShot>>,
+    /// Recent steers (nodeProtocol 27), so a resent steer is answered once.
+    steers: Mutex<SteerLedger>,
     node_invite: Option<Arc<dyn MachineNodeInvite>>,
     home_records: Option<Arc<dyn HomeRecords>>,
     /// Running home calls, by request id, with the binding generation of
@@ -391,6 +464,12 @@ struct Inner {
     /// The repositories whose warm template is being built: one build per
     /// repository at a time.
     warm_builds: Mutex<std::collections::HashSet<String>>,
+    /// Highest journal sequence acknowledged by the bound backend, so shutdown
+    /// can wait briefly for `Exited` records to be delivered before closing
+    /// the link.
+    acked: watch::Sender<NodeCounter>,
+    /// Throttles repeated `last-used` disk writes on hot paths (`a:<id>` or `h:<id>`).
+    last_touched: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 /// The longest a provider's first start after a link binds may take to
@@ -464,6 +543,9 @@ struct State {
     /// Every agent launched since start into another agent's checkout
     /// (nodeProtocol 13), with that checkout's owner.
     shares: HashMap<AgentId, AgentId>,
+    /// Every agent launched since start into a workspace home (nodeProtocol 19),
+    /// kept while exiting so idle home cleanup sees exiting home agents too.
+    agent_homes: HashMap<AgentId, intent_core::HomeId>,
 }
 
 impl State {
@@ -693,15 +775,23 @@ struct Agent {
     tmp: Mutex<Option<PathBuf>>,
     /// Prepended to the agent's first turn (see [`Prepared::notice`]).
     notice: Mutex<Option<String>>,
+    /// Invoked once the first turn actually takes [`Self::notice`] so an
+    /// `idle-purged` marker or home purge acknowledgement survives a crash
+    /// before the first prompt.
+    pending_purge_ack: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The machine's name, when head says the agent's last run was on
     /// another machine: its first turn's notice says so.
     new_machine: Option<String>,
     /// Head says the machine resumed from its disk since this agent last
     /// ran here: its first turn's notice says what was kept and lost.
     resumed_from_disk: bool,
+    /// Whether this launch is resuming an agent with prior history here
+    /// (`load_recorded_session` or an existing record on disk), used to gate
+    /// workspace-home purge-recreation notices so brand-new agents do not get them.
+    resuming: bool,
     /// Whether this launch still tries to load the recorded provider
-    /// session (a disk resume): once only, so the start retried after a
-    /// provider that died loading it opens a new session.
+    /// session: once only, so the start retried after a provider that died
+    /// loading it opens a new session.
     load_recorded: std::sync::atomic::AtomicBool,
     /// The provider session `_meta` head sent (nodeProtocol 21), passed on
     /// `session/new` and `session/load`.
@@ -735,10 +825,16 @@ struct Agent {
     /// Serializes the pushes of the agent's checkout, shared with its owner
     /// and every agent sharing it.
     wip: Arc<tokio::sync::Mutex<()>>,
+    /// Tracks turn-end pushes so a plain stop right after a turn does not
+    /// block `StopAck` behind a redundant exit push.
+    turn_push: Mutex<TurnPushState>,
     /// A final stop ends the agent: its exit push is bounded by
     /// [`FINAL_PUSH_TIMEOUT`] and reported in `final_push`.
     final_stop: std::sync::atomic::AtomicBool,
     final_push: Mutex<Option<FinalPush>>,
+    /// Stopped by node daemon shutdown (not a head-requested stop): journals
+    /// `node-shutting-down` so the head can resume the agent on reconnect.
+    shutdown_stop: std::sync::atomic::AtomicBool,
     stop: Mutex<Option<oneshot::Sender<()>>>,
     /// Whether the agent's exit record reached the journal.
     journaled: watch::Receiver<ExitRecord>,
@@ -1295,6 +1391,8 @@ enum Keep {
 struct Ready {
     connection: Arc<Connection>,
     session_id: String,
+    /// The adapter advertised `_session/steering` (nodeProtocol 27).
+    steering: bool,
 }
 
 /// What the agent's pump handles after every notification already
@@ -1334,6 +1432,8 @@ enum Mark {
         update: Value,
         received_at_ms: u64,
     },
+    /// nodeProtocol 27: whether the provider session takes a steer.
+    Steering { supported: bool },
     /// Fence: acknowledged once every earlier `WorkerSession` / `WorkerEvent`
     /// mark has been appended to the journal.
     WorkerFlush { ack: oneshot::Sender<()> },
@@ -1378,6 +1478,7 @@ impl Runner {
         intent_services::checkout_transfer::PieceSource::spawn_sweeper(&pulls);
         Self {
             inner: Arc::new(Inner {
+                steers: Mutex::new(SteerLedger::default()),
                 one_shot: config.one_shot,
                 node_invite: config.node_invite,
                 one_shots: Mutex::new(HashMap::new()),
@@ -1411,8 +1512,48 @@ impl Runner {
                 home_relay: std::sync::atomic::AtomicBool::new(false),
                 home_stops: tokio::sync::Mutex::new(()),
                 warm_builds: Mutex::new(std::collections::HashSet::new()),
+                acked: watch::channel(NodeCounter(0)).0,
+                last_touched: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// Record recent activity on `agent_id`'s checkout. Hot paths pass
+    /// `force: false` to throttle disk writes to once per [`TOUCH_THROTTLE`];
+    /// launch and exit pass `force: true` so the idle clock is always exact.
+    pub(super) fn touch_agent_activity(&self, agent_id: &AgentId, force: bool) {
+        let key = format!("a:{}", agent_id.0);
+        if !self.should_touch(&key, force) {
+            return;
+        }
+        self.inner
+            .checkouts
+            .touch_agent(agent_id, std::time::SystemTime::now());
+    }
+
+    /// Record recent activity on workspace home `home_id`.
+    pub(super) fn touch_home_activity(&self, home_id: &intent_core::HomeId, force: bool) {
+        let key = format!("h:{}", home_id.0);
+        if !self.should_touch(&key, force) {
+            return;
+        }
+        self.inner
+            .checkouts
+            .touch_home(home_id, std::time::SystemTime::now());
+    }
+
+    fn should_touch(&self, key: &str, force: bool) -> bool {
+        let now = std::time::Instant::now();
+        let mut map = lock(&self.inner.last_touched);
+        if !force
+            && map
+                .get(key)
+                .is_some_and(|prev| now.saturating_duration_since(*prev) < TOUCH_THROTTLE)
+        {
+            return false;
+        }
+        map.insert(key.to_owned(), now);
+        true
     }
 
     /// Run a backend's quick action (`oneShot`, nodeProtocol 18) and return
@@ -1550,6 +1691,104 @@ impl Runner {
         }
         for ack in acks {
             let _ = ack.await;
+        }
+    }
+
+    /// Re-emit every ready agent's `steering` report (nodeProtocol 27) into
+    /// its journal and wait until each is appended, so a restarted backend
+    /// knows which agents take a steer even when the original records were
+    /// already acknowledged.
+    pub(super) async fn reemit_agent_steering(&self) {
+        let agents: Vec<Arc<Agent>> = lock(&self.inner.state).agents.values().cloned().collect();
+        let mut acks = Vec::new();
+        for agent in agents {
+            let Some(ready) = agent.ready.borrow().clone() else {
+                continue;
+            };
+            let _ = agent.marks.send(Mark::Steering {
+                supported: ready.steering,
+            });
+            let (tx, rx) = oneshot::channel();
+            if agent.marks.send(Mark::WorkerFlush { ack: tx }).is_ok() {
+                acks.push(rx);
+            }
+        }
+        for ack in acks {
+            let _ = ack.await;
+        }
+    }
+
+    /// Answer a backend's `steer` frame (nodeProtocol 27). A request id seen
+    /// before is answered with its first answer, waiting for it while it
+    /// runs: a backend resends a steer whose answer a link drop lost, and
+    /// the content must reach the turn once.
+    pub(super) async fn steer(&self, steer: SteerRequest) -> SteerReply {
+        let request_id = steer.request_id;
+        let claim = lock(&self.inner.steers).claim(request_id);
+        let mut answer = match claim {
+            SteerClaim::First(tx) => {
+                let reply = self.steer_once(steer).await;
+                tx.send_replace(Some(reply.clone()));
+                return reply;
+            }
+            SteerClaim::Seen(answer) => answer,
+        };
+        let answered = answer
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|reply| reply.clone());
+        answered.unwrap_or_else(|| SteerReply {
+            request_id,
+            injected: false,
+            error: Some(format!("{}: the steer did not finish", codes::TURN)),
+        })
+    }
+
+    /// Send `_session/steering` to the agent's live provider session.
+    /// Nothing is injected when the agent is not running, its adapter does
+    /// not take a steer, or no turn is running; the backend then queues the
+    /// content.
+    async fn steer_once(&self, steer: SteerRequest) -> SteerReply {
+        let request_id = steer.request_id;
+        let refuse = |error: String| SteerReply {
+            request_id,
+            injected: false,
+            error: Some(error),
+        };
+        let agent = lock(&self.inner.state).agents.get(&steer.agent_id).cloned();
+        let Some(agent) = agent else {
+            return refuse(format!("{}: the agent is not running", codes::NOT_RUNNING));
+        };
+        let Some(ready) = agent.ready.borrow().clone() else {
+            return refuse(format!(
+                "{}: the agent is still starting",
+                codes::NOT_RUNNING
+            ));
+        };
+        if !ready.steering {
+            return refuse("the agent's provider does not take a steer".into());
+        }
+        if !*agent.busy.borrow() {
+            return refuse("no turn is running".into());
+        }
+        let Ok(prompt) = steer
+            .prompt
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return refuse(format!("{}: invalid steer content", codes::TURN));
+        };
+        agent.activity.touch();
+        match intent_acp::steering::steer(&ready.connection, &ready.session_id, &prompt).await {
+            Ok(intent_acp::steering::SteerOutcome::Injected) => SteerReply {
+                request_id,
+                injected: true,
+                error: None,
+            },
+            Ok(intent_acp::steering::SteerOutcome::PromptRequired(reason)) => refuse(reason),
+            Err(error) => refuse(agent.redactor.text(error.to_string())),
         }
     }
 
@@ -1724,7 +1963,11 @@ impl Runner {
         let checkout = match &command.owner {
             intent_core::node_link::CheckoutOwner::Agent(agent_id) => {
                 let owner = lock(&self.inner.state).checkout_owner(agent_id);
-                self.inner.checkouts.existing(&owner)
+                let existing = self.inner.checkouts.existing(&owner);
+                if existing.is_some() {
+                    self.touch_agent_activity(&owner, false);
+                }
+                existing
             }
             intent_core::node_link::CheckoutOwner::Home(home) => {
                 let home = home.clone();
@@ -1967,6 +2210,7 @@ impl Runner {
     ) -> Option<JournalEntry> {
         let forge_fetch_modules_valid = command.forge_fetch_modules_valid();
         let forge_modules_valid = command.forge_modules_valid();
+        let should_load_recorded = command.should_load_recorded_session();
         let LaunchCommand {
             agent_id,
             workspace_id,
@@ -1989,6 +2233,7 @@ impl Runner {
             git_identity,
             new_machine,
             resumed_from_disk,
+            load_recorded_session: _,
             harness_version,
             session_meta,
             warm,
@@ -2124,6 +2369,17 @@ impl Runner {
         let (journaled_tx, journaled_rx) = watch::channel(ExitRecord::Pending);
         let (marks_tx, marks_rx) = mpsc::unbounded_channel();
         let (notes_tx, notes_rx) = mpsc::unbounded_channel();
+        let had_record = self.inner.checkouts.has_agent_record(&agent_id);
+        let resuming = should_load_recorded || had_record;
+        if checkout_of.is_none() && home.is_none() {
+            self.inner
+                .checkouts
+                .record_agent_workspace(&agent_id, &workspace_id);
+        }
+        self.touch_agent_activity(checkout_of.as_ref().unwrap_or(&agent_id), true);
+        if let Some(home_ref) = &home {
+            self.touch_home_activity(&home_ref.home_id, true);
+        }
         let agent = Arc::new(Agent {
             id: agent_id.clone(),
             workspace_id: workspace_id.clone(),
@@ -2153,16 +2409,20 @@ impl Runner {
             worktree: Mutex::new(None),
             tmp: Mutex::new(None),
             notice: Mutex::new(None),
+            pending_purge_ack: Mutex::new(None),
             new_machine: new_machine.map(|machine| machine.0),
             resumed_from_disk,
-            load_recorded: std::sync::atomic::AtomicBool::new(resumed_from_disk),
+            resuming,
+            load_recorded: std::sync::atomic::AtomicBool::new(should_load_recorded),
             session_meta: session_meta.unwrap_or_default(),
             skills_catalog: Mutex::new(None),
             wip: self.push_lock(checkout_of.as_ref().unwrap_or(&agent_id)),
+            turn_push: Mutex::new(TurnPushState::default()),
             checkout_of: checkout_of.clone(),
             home,
             final_stop: std::sync::atomic::AtomicBool::new(false),
             final_push: Mutex::new(None),
+            shutdown_stop: std::sync::atomic::AtomicBool::new(false),
             stop: Mutex::new(Some(stop_tx)),
             journaled: journaled_rx,
             ready: ready_rx,
@@ -2199,6 +2459,12 @@ impl Runner {
         match checkout_of {
             Some(owner) => state.shares.insert(agent_id.clone(), owner),
             None => state.shares.remove(&agent_id),
+        };
+        match &agent.home {
+            Some(home_ref) => state
+                .agent_homes
+                .insert(agent_id.clone(), home_ref.home_id.clone()),
+            None => state.agent_homes.remove(&agent_id),
         };
         state.workspaces.insert(agent_id, workspace_id);
         drop(state);
@@ -2317,6 +2583,7 @@ impl Runner {
                             },
                         )
                     }
+                    Mark::Steering { supported } => (None, JournalBody::Steering { supported }),
                     Mark::WorkerFlush { ack } => {
                         let _ = ack.send(());
                         continue;
@@ -2460,13 +2727,20 @@ impl Runner {
                 output.line(line);
             }
         };
+        let mut home_purge_notice: Option<(String, bool)> = None;
         let prepared = if let Some(owner) = &agent.checkout_of {
             Some(self.shared_checkout(&agent.id, owner))
         } else if let Some(home) = &agent.home {
-            tokio::select! {
-                prepared = self.home_checkout_for(&agent.id, home) => Some(prepared),
+            let home_prepared = tokio::select! {
+                prepared = self.home_checkout_for(&agent.id, home, agent.resuming) => Some(prepared),
                 _ = &mut stop => None,
-            }
+            };
+            home_prepared.map(|res| {
+                res.map(|(prepared, purge_info)| {
+                    home_purge_notice = purge_info;
+                    prepared
+                })
+            })
         } else {
             let prepare = async {
                 if output.is_some() {
@@ -2591,6 +2865,7 @@ impl Runner {
                 tmp,
                 unrestored,
                 fresh,
+                idle_purged,
             })) => {
                 tracing::info!(
                     agent = %agent.id,
@@ -2638,17 +2913,39 @@ impl Runner {
                         setup::clear_pending(&cwd);
                     }
                     let forge_notice = self.forge_notice(&agent);
+                    let setup_ran = match &home_purge_notice {
+                        Some((_, home_setup_ran)) => *home_setup_ran,
+                        None => agent.setup.is_some(),
+                    };
                     let notice = super::checkout::first_turn_notice(
                         agent.new_machine.as_deref(),
                         agent.resumed_from_disk,
+                        idle_purged,
                         &unrestored,
-                        agent.setup.is_some(),
+                        setup_ran,
                     );
                     let notices = [notice, settled.notice, forge_notice]
                         .into_iter()
                         .flatten()
                         .reduce(|all, next| format!("{all}\n\n{next}"));
                     *lock(&agent.notice) = Some(first_turn_preamble(notices.as_deref()));
+                    if idle_purged {
+                        let checkouts = self.inner.checkouts.clone();
+                        let agent_id = agent.id.clone();
+                        let ack: Option<Box<dyn FnOnce() + Send>> =
+                            if let Some((purge_id, _)) = home_purge_notice {
+                                Some(Box::new(move || {
+                                    checkouts.mark_agent_seen_home_purge(&agent_id, &purge_id);
+                                }))
+                            } else if agent.checkout_of.is_none() && agent.home.is_none() {
+                                Some(Box::new(move || {
+                                    checkouts.clear_agent_idle_purge(&agent_id);
+                                }))
+                            } else {
+                                None
+                            };
+                        *lock(&agent.pending_purge_ack) = ack;
+                    }
                     let mut helper_env = self.forge_helper_env(&agent);
                     if let Some(socket) = &forge_socket {
                         helper_env.extend(Self::forge_fetch_env(&agent, socket));
@@ -2768,6 +3065,18 @@ impl Runner {
                 result
             }
         };
+        let error = if error.is_none()
+            && agent
+                .shutdown_stop
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            Some(format!(
+                "{}: the node is shutting down",
+                codes::SHUTTING_DOWN
+            ))
+        } else {
+            error
+        };
         let detail = exit_detail(exit_code, error.as_deref());
         *lock(&agent.exit_detail) = Some(detail.clone());
         // Turns still waiting for the session see it is gone.
@@ -2782,6 +3091,11 @@ impl Runner {
         }
         // Whatever the agent did is sent back before head hears it exited.
         self.push_wip(&agent, Push::Exit).await;
+        // Start the idle clock from when the agent finishes.
+        self.touch_agent_activity(agent.checkout_owner(), true);
+        if let Some(home) = &agent.home {
+            self.touch_home_activity(&home.home_id, true);
+        }
         {
             let mut state = lock(&self.inner.state);
             if state
@@ -3616,6 +3930,7 @@ impl Runner {
                     return Err(error);
                 }
             };
+            let steering = intent_acp::steering::advertised(handshake.initialize.meta.as_ref());
             let adapter_info = serde_json::to_value(&handshake.initialize.agent_info).ok();
             let adapter_name = adapter_info
                 .as_ref()
@@ -3647,8 +3962,8 @@ impl Runner {
                             recorded.session_id,
                             options,
                             Some(recorded.effort_default),
-                            adapter_name,
-                            adapter_version,
+                            (adapter_name, adapter_version),
+                            steering,
                         ));
                     }
                     Err(error) => {
@@ -3680,12 +3995,12 @@ impl Runner {
                 session.session_id.to_string(),
                 options,
                 None,
-                adapter_name,
-                adapter_version,
+                (adapter_name, adapter_version),
+                steering,
             ))
         };
         // `loaded` holds a loaded session's recorded default effort.
-        let (session, options, loaded, adapter_name, adapter_version) = tokio::select! {
+        let (session, options, loaded, (adapter_name, adapter_version), steering) = tokio::select! {
             result = setup => match result {
                 Ok(opened) => opened,
                 Err(error) => {
@@ -3859,7 +4174,15 @@ impl Runner {
         ready.send_replace(Some(Arc::new(Ready {
             connection: connection.clone(),
             session_id: session,
+            steering,
         })));
+        // After `ready`, so a steer the backend sends on this report finds
+        // the session.
+        if self.inner.head.last_protocol() >= STEERING_PROTOCOL {
+            let _ = agent.marks.send(Mark::Steering {
+                supported: steering,
+            });
+        }
         tokio::select! {
             status = child.wait() => Outcome::Exited(status.ok().and_then(|s| s.code())),
             _ = &mut *stop => Outcome::Stopped,
@@ -3926,6 +4249,10 @@ impl Runner {
                 .unwrap_or_else(|| exit_detail(None, None));
             return workspace.map(|workspace| refuse(workspace, codes::NOT_RUNNING, &detail));
         };
+        self.touch_agent_activity(agent.checkout_owner(), false);
+        if let Some(home) = &agent.home {
+            self.touch_home_activity(&home.home_id, false);
+        }
         let claimed = agent
             .busy
             .send_if_modified(|busy| !std::mem::replace(busy, true));
@@ -3972,21 +4299,36 @@ impl Runner {
             .cancelled
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let accepted = agent.cancels.load(std::sync::atomic::Ordering::SeqCst);
+        let turn_seq = {
+            let mut state = lock(&agent.turn_push);
+            state.turn_seq += 1;
+            state.turn_seq
+        };
         let runner = self.clone();
         // caller-binding: allow — node-local ACP turn; the node has no service layer
         tokio::spawn(async move {
             let (stop_reason, error) = run_turn(&agent, &turn_id, prompt, accepted).await;
-            let _ = agent.marks.send(Mark::TurnEnded {
-                turn_id,
-                stop_reason,
-                error,
-            });
+            let _guard = TurnPushGuard::enter(&agent, turn_seq);
+            // When node daemon shutdown interrupted this turn, suppress the
+            // error TurnEnded so run_agent's final WIP push and Exited
+            // (`node-shutting-down`) record end the turn on head instead.
+            if !(error.is_some()
+                && agent
+                    .shutdown_stop
+                    .load(std::sync::atomic::Ordering::SeqCst))
+            {
+                let _ = agent.marks.send(Mark::TurnEnded {
+                    turn_id,
+                    stop_reason,
+                    error,
+                });
+            }
             agent
                 .cancelled
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             agent.busy.send_replace(false);
             // The agent is idle: send its work back.
-            runner.push_wip(&agent, Push::TurnEnd).await;
+            runner.push_wip(&agent, Push::TurnEnd(turn_seq)).await;
         });
         None
     }
@@ -4004,26 +4346,143 @@ impl Runner {
         }
     }
 
+    /// Whether a plain-stop or natural-exit push can be skipped without
+    /// blocking `Exited` / `StopAck` (home-sharing agents rely on `watch_home`;
+    /// non-home agents skip when `Push::TurnEnd` already covers the latest
+    /// turn). When skipping for an in-flight `Push::TurnEnd`, transfers
+    /// shutdown ownership to that task so daemon shutdown still drains a
+    /// bounded final backup.
+    fn skip_plain_exit_push(&self, agent: &Agent, final_stop: bool, closing: bool) -> bool {
+        if final_stop || closing {
+            return false;
+        }
+        if let Some(home) = &agent.home {
+            if self.request_home_backup(home) {
+                return true;
+            }
+            // If the home was already closed by `home_stop` (not daemon
+            // shutdown), `home_stop` owns its final push.
+            return !lock(&self.inner.state).closing;
+        }
+        let mut state = lock(&agent.turn_push);
+        if state.turn_seq == 0 {
+            return false;
+        }
+        if state.pushed_seq >= state.turn_seq {
+            return true;
+        }
+        let Some(mut done) = state
+            .in_flight
+            .iter()
+            .find(|(seq, _)| *seq >= state.turn_seq)
+            .map(|(_, rx)| rx.clone())
+        else {
+            return false;
+        };
+        state.exit_deferred_seq = Some(state.turn_seq);
+        drop(state);
+        // caller-binding: allow — shutdown drain waiter for a deferred plain-stop exit push
+        let waiter = tokio::spawn(async move {
+            let _ = done.wait_for(|finished| *finished).await;
+        });
+        let mut pumps = lock(&self.inner.pumps);
+        pumps.retain(|pump| !pump.is_finished());
+        pumps.push(waiter);
+        true
+    }
+
+    /// Acquire `agent.wip`, bounding a plain exit push to `plain_deadline` and
+    /// yielding to daemon shutdown. Returns `None` when the push is skipped.
+    async fn acquire_wip_lock<'a>(
+        &self,
+        agent: &'a Agent,
+        kind: Push,
+        plain_deadline: Option<tokio::time::Instant>,
+        shutting_down: &mut watch::Receiver<bool>,
+    ) -> Option<(tokio::sync::MutexGuard<'a, ()>, bool)> {
+        match kind {
+            Push::Exit if plain_deadline.is_none() => Some((agent.wip.lock().await, false)),
+            Push::Exit => {
+                if let Ok(guard) = agent.wip.try_lock() {
+                    return Some((guard, false));
+                }
+                let deadline = plain_deadline?;
+                let raced = tokio::select! {
+                    acquired = tokio::time::timeout_at(deadline, agent.wip.lock()) => Some(acquired),
+                    Ok(_) = shutting_down.wait_for(|closing| *closing) => None,
+                };
+                match raced {
+                    Some(Ok(guard)) => Some((guard, true)),
+                    Some(Err(_)) => {
+                        tracing::warn!(agent = %agent.id, "node: plain exit WIP push skipped: an earlier push is still in flight");
+                        None
+                    }
+                    None => Some((agent.wip.lock().await, false)),
+                }
+            }
+            Push::TurnEnd(seq) => {
+                let raced = tokio::select! {
+                    serial = agent.wip.lock() => Some(serial),
+                    Ok(_) = shutting_down.wait_for(|closing| *closing) => None,
+                };
+                match raced {
+                    Some(serial) => Some((serial, false)),
+                    None if lock(&agent.turn_push).claim_deferred_exit(seq) => {
+                        Some((agent.wip.lock().await, false))
+                    }
+                    None => None,
+                }
+            }
+        }
+    }
+
     /// Push the agent's work to head, if its checkout was prepared. Failures
     /// are logged: the next push sends the same refs again.
     async fn push_wip(&self, agent: &Agent, kind: Push) {
         let Some(worktree) = lock(&agent.worktree).clone() else {
             return;
         };
+        let final_stop = agent.final_stop.load(std::sync::atomic::Ordering::SeqCst);
+        let closing = lock(&self.inner.state).closing;
+        if closing && agent.home.is_some() && !final_stop {
+            // Machine shutdown drains open home backups after agents exit.
+            return;
+        }
+        if let Push::TurnEnd(seq) = kind {
+            if closing && !lock(&agent.turn_push).claim_deferred_exit(seq) {
+                return;
+            }
+        }
+        if kind == Push::Exit && self.skip_plain_exit_push(agent, final_stop, closing) {
+            return;
+        }
         // Once the daemon is stopping, only the agent's exit push runs: a
         // turn-end push, queued or under way, gives way to it, and the exit
         // push sends everything it would have within the shutdown budget.
         let mut shutting_down = self.inner.closing_signal.subscribe();
-        let _serial = match kind {
-            Push::Exit => agent.wip.lock().await,
-            Push::TurnEnd => tokio::select! {
-                serial = agent.wip.lock() => serial,
-                Ok(_) = shutting_down.wait_for(|closing| *closing) => return,
-            },
+        let plain_deadline = (kind == Push::Exit && !final_stop && !closing)
+            .then(|| tokio::time::Instant::now() + PLAIN_EXIT_PUSH_TIMEOUT);
+        let Some((_serial, waited_for_lock)) = self
+            .acquire_wip_lock(agent, kind, plain_deadline, &mut shutting_down)
+            .await
+        else {
+            return;
         };
         let final_stop = agent.final_stop.load(std::sync::atomic::Ordering::SeqCst);
         let closing = lock(&self.inner.state).closing;
-        if closing && kind == Push::TurnEnd {
+        let deferred_exit = match kind {
+            Push::TurnEnd(seq) if closing => lock(&agent.turn_push).claim_deferred_exit(seq),
+            _ => false,
+        };
+        if closing && matches!(kind, Push::TurnEnd(_)) && !deferred_exit {
+            return;
+        }
+        if let Push::TurnEnd(seq) = kind {
+            if lock(&agent.turn_push).pushed_seq >= seq {
+                return;
+            }
+        }
+        if kind == Push::Exit && self.skip_plain_exit_push(agent, final_stop, closing) {
             return;
         }
         let owner = agent.checkout_owner();
@@ -4037,32 +4496,81 @@ impl Runner {
                 .push_wip(owner, &agent.workspace_id, worktree, timeout)
                 .await
         };
-        let pushed = if kind == Push::Exit && (final_stop || closing) {
+        let pushed = if (kind == Push::Exit && (final_stop || closing)) || deferred_exit {
             // The agent's last push here, bounded like a final stop's.
             push(FINAL_PUSH_TIMEOUT).await
         } else {
-            // Any other push gives way to shutdown: an ordinary one (up to
-            // `WIP_PUSH_TIMEOUT`), or a turn's end during a final stop's
+            // Any other push gives way to shutdown: a turn-end push (up to
+            // `WIP_PUSH_TIMEOUT`), a plain exit push (up to
+            // `PLAIN_EXIT_PUSH_TIMEOUT`), or a turn's end during a final stop's
             // script stop, would hold the lock past the shutdown budget.
             // Head's ref update is atomic: its refs are left old or whole.
-            let timeout = if final_stop {
-                FINAL_PUSH_TIMEOUT
-            } else {
-                WIP_PUSH_TIMEOUT
+            let timeout = match kind {
+                Push::Exit if waited_for_lock => {
+                    let left = plain_deadline.map_or(PLAIN_EXIT_PUSH_TIMEOUT, |deadline| {
+                        deadline.saturating_duration_since(tokio::time::Instant::now())
+                    });
+                    if left.is_zero() {
+                        tracing::warn!(agent = %agent.id, "node: plain exit WIP push skipped: budget exhausted waiting for an earlier push");
+                        return;
+                    }
+                    left
+                }
+                Push::Exit => PLAIN_EXIT_PUSH_TIMEOUT,
+                Push::TurnEnd(_) if final_stop => FINAL_PUSH_TIMEOUT,
+                Push::TurnEnd(_) => WIP_PUSH_TIMEOUT,
             };
             let raced = tokio::select! {
                 pushed = push(timeout) => Some(pushed),
                 Ok(_) = shutting_down.wait_for(|closing| *closing) => None,
             };
             match (raced, kind) {
+                (Some(Ok(())), _) => Ok(()),
+                (Some(Err(error)), Push::TurnEnd(seq))
+                    if lock(&agent.turn_push).claim_deferred_exit(seq) =>
+                {
+                    // A plain stop delegated this agent's exit backup to this
+                    // turn-end push. Retry once with the plain-exit bound (or
+                    // final bound if daemon shutdown starts) without delaying
+                    // `StopAck`, which has already gone out.
+                    tracing::warn!(
+                        agent = %agent.id,
+                        error = %format!("{error:#}"),
+                        "node: WIP push failed; retrying deferred exit backup"
+                    );
+                    if lock(&self.inner.state).closing {
+                        push(FINAL_PUSH_TIMEOUT).await
+                    } else {
+                        let retry = tokio::select! {
+                            pushed = push(PLAIN_EXIT_PUSH_TIMEOUT) => Some(pushed),
+                            Ok(_) = shutting_down.wait_for(|closing| *closing) => None,
+                        };
+                        match retry {
+                            Some(pushed) => pushed,
+                            None => push(FINAL_PUSH_TIMEOUT).await,
+                        }
+                    }
+                }
                 (Some(pushed), _) => pushed,
                 // An exit push is the last one: send it again, bounded.
                 (None, Push::Exit) => push(FINAL_PUSH_TIMEOUT).await,
-                (None, Push::TurnEnd) => return,
+                (None, Push::TurnEnd(seq)) => {
+                    if lock(&agent.turn_push).claim_deferred_exit(seq) {
+                        push(FINAL_PUSH_TIMEOUT).await
+                    } else {
+                        return;
+                    }
+                }
             }
         };
         if let Err(error) = &pushed {
             tracing::warn!(agent = %agent.id, error = %format!("{error:#}"), "node: WIP push failed");
+        } else {
+            let mut state = lock(&agent.turn_push);
+            match kind {
+                Push::TurnEnd(seq) => state.pushed_seq = state.pushed_seq.max(seq),
+                Push::Exit => state.pushed_seq = state.pushed_seq.max(state.turn_seq),
+            }
         }
         if final_stop {
             *lock(&agent.final_push) = Some(if pushed.is_ok() {
@@ -4228,6 +4736,7 @@ impl Runner {
                 tmp: self.inner.checkouts.agent_tmp(agent_id)?,
                 unrestored: Vec::new(),
                 fresh: false,
+                idle_purged: false,
             }),
             _ => Err(anyhow::anyhow!(
                 "the checkout of agent {owner} is not on this machine"
@@ -4339,9 +4848,13 @@ impl Runner {
                     || state.workspaces.contains_key(&read.agent_id));
             let owner = state.checkout_owner(&read.agent_id);
             drop((head, state));
-            on_lease
+            let found = on_lease
                 .then(|| self.inner.checkouts.existing(&owner))
-                .flatten()
+                .flatten();
+            if found.is_some() {
+                self.touch_agent_activity(&owner, false);
+            }
+            found
         };
         let answer = match worktree {
             None => Err(format!(
@@ -4442,17 +4955,29 @@ impl Runner {
     pub(super) async fn sweep_checkouts(&self, candidates: Vec<AgentId>) -> Vec<AgentId> {
         let mut swept = Vec::new();
         for agent_id in candidates {
-            {
-                let mut state = lock(&self.inner.state);
-                if state.launched.contains(&agent_id)
-                    || state.agents.contains_key(&agent_id)
-                    || state.exiting.contains_key(&agent_id)
-                    || state.finalizing.contains_key(&agent_id)
-                    || !state.live_sharers(&agent_id).is_empty()
+            let claimed = loop {
+                let notified = self.inner.swept.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 {
-                    continue;
+                    let mut state = lock(&self.inner.state);
+                    if state.launched.contains(&agent_id)
+                        || state.agents.contains_key(&agent_id)
+                        || state.exiting.contains_key(&agent_id)
+                        || state.finalizing.contains_key(&agent_id)
+                        || !state.live_sharers(&agent_id).is_empty()
+                    {
+                        break false;
+                    }
+                    if !state.sweeping.contains(&agent_id) {
+                        state.sweeping.insert(agent_id.clone());
+                        break true;
+                    }
                 }
-                state.sweeping.insert(agent_id.clone());
+                notified.await;
+            };
+            if !claimed {
+                continue;
             }
             #[cfg(test)]
             self.inner.checkouts.before_sweep_removal(&agent_id).await;
@@ -4484,6 +5009,128 @@ impl Runner {
     pub(super) async fn sweep(&self, lease_agents: &[AgentId]) -> Vec<AgentId> {
         let candidates = self.sweep_candidates(lease_agents);
         self.sweep_checkouts(candidates).await
+    }
+
+    /// Purge per-agent checkouts whose last activity is at or before `cutoff`.
+    /// Skips running/exiting/finalizing/sweeping agents, checkouts with live
+    /// sharers, and checkouts with running scripts. When the backend link is
+    /// up, pushes a safety backup first and skips the checkout if that push
+    /// fails; when offline, purges directly. Preserves `provider-session.json`
+    /// and writes an `idle-purged` marker so a resuming agent gets a notice.
+    pub(in crate::executor) async fn purge_idle_agents(
+        &self,
+        cutoff: std::time::SystemTime,
+        purged_at: &str,
+    ) -> IdlePurgeReport {
+        struct SweepGuard {
+            runner: Runner,
+            agent_id: AgentId,
+        }
+        impl Drop for SweepGuard {
+            fn drop(&mut self) {
+                lock(&self.runner.inner.state)
+                    .sweeping
+                    .remove(&self.agent_id);
+                self.runner.inner.swept.notify_waiters();
+            }
+        }
+
+        let mut report = IdlePurgeReport::default();
+        for agent_id in self.inner.checkouts.agents() {
+            if self
+                .inner
+                .checkouts
+                .agent_last_used(&agent_id)
+                .is_none_or(|ts| ts > cutoff)
+            {
+                continue;
+            }
+            if self.inner.checkouts.existing(&agent_id).is_none() {
+                continue;
+            }
+            let workspace_id = {
+                let mut state = lock(&self.inner.state);
+                if state.agents.contains_key(&agent_id)
+                    || state.exiting.contains_key(&agent_id)
+                    || state.finalizing.contains_key(&agent_id)
+                    || state.sweeping.contains(&agent_id)
+                    || state.pending_removals.contains_key(&agent_id)
+                    || !state.live_sharers(&agent_id).is_empty()
+                {
+                    continue;
+                }
+                let sharers = state.sharers(&agent_id);
+                if self.inner.scripts.has_agent(&agent_id)
+                    || sharers.iter().any(|s| self.inner.scripts.has_agent(s))
+                {
+                    continue;
+                }
+                state.sweeping.insert(agent_id.clone());
+                state.workspaces.get(&agent_id).cloned()
+            };
+            let _guard = SweepGuard {
+                runner: self.clone(),
+                agent_id: agent_id.clone(),
+            };
+            #[cfg(test)]
+            self.inner
+                .checkouts
+                .before_agent_idle_purge(&agent_id)
+                .await;
+            let serial = self.push_lock(&agent_id);
+            let _serial = serial.lock().await;
+            if self
+                .inner
+                .checkouts
+                .agent_last_used(&agent_id)
+                .is_none_or(|ts| ts > cutoff)
+            {
+                continue;
+            }
+            let Some(worktree) = self.inner.checkouts.existing(&agent_id) else {
+                continue;
+            };
+            if self.inner.head.get().is_some() {
+                let ws = workspace_id.or_else(|| self.inner.checkouts.agent_workspace(&agent_id));
+                if let Some(workspace_id) = ws {
+                    if let Err(error) = self
+                        .inner
+                        .checkouts
+                        .push_wip(&agent_id, &workspace_id, &worktree, FINAL_PUSH_TIMEOUT)
+                        .await
+                    {
+                        tracing::warn!(
+                            agent = %agent_id,
+                            error = %format!("{error:#}"),
+                            "node: skipping idle agent checkout purge because safety push failed"
+                        );
+                        report.skipped_push_failed += 1;
+                        continue;
+                    }
+                }
+            }
+            match self
+                .inner
+                .checkouts
+                .purge_idle_agent(&agent_id, purged_at)
+                .await
+            {
+                Ok(true) => {
+                    tracing::info!(agent = %agent_id, "node: purged idle agent checkout");
+                    report.purged_agents += 1;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        agent = %agent_id,
+                        error = %format!("{error:#}"),
+                        "node: could not purge idle agent checkout"
+                    );
+                    report.failed += 1;
+                }
+            }
+        }
+        report
     }
 
     /// Ask the agent's provider to cancel its running turn.
@@ -4552,6 +5199,51 @@ impl Runner {
         }
     }
 
+    /// Stop a running agent because the node daemon is shutting down, leaving
+    /// any prior head-requested stop untouched.
+    fn stop_for_shutdown(&self, agent_id: &AgentId) {
+        let agent = lock(&self.inner.state).agents.get(agent_id).cloned();
+        if let Some(agent) = agent {
+            if let Some(stop) = lock(&agent.stop).take() {
+                agent
+                    .shutdown_stop
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = stop.send(());
+            }
+        }
+    }
+
+    /// Synchronize the in-memory acknowledged sequence from the journal
+    /// (handles both monotonic ACKs and `use_lease` sequence resets).
+    pub(super) fn sync_acked(&self, seq: NodeCounter) {
+        self.inner.acked.send_if_modified(|current| {
+            if seq == *current {
+                false
+            } else {
+                *current = seq;
+                true
+            }
+        });
+    }
+
+    /// Wait up to `bound` for the bound backend to acknowledge every journal
+    /// record appended so far (used during shutdown so `node-shutting-down`
+    /// exits reach head before the link closes).
+    pub(super) async fn wait_acked(&self, bound: Duration) {
+        let Ok((target, current)) = self
+            .with_journal(|journal| Ok((journal.last_seq(), journal.acked_seq())))
+            .await
+        else {
+            return;
+        };
+        self.sync_acked(current);
+        if target.0 == 0 || current >= target {
+            return;
+        }
+        let mut acked = self.inner.acked.subscribe();
+        let _ = tokio::time::timeout(bound, acked.wait_for(|seq| *seq >= target)).await;
+    }
+
     /// End every script run, then stop every agent and wait until each
     /// one's last push is done and its queued output and exit are
     /// journaled, and until every final stop's cleanup already under way
@@ -4561,21 +5253,29 @@ impl Runner {
         let started = tokio::time::Instant::now();
         // Close admission first, under the same lock launches are admitted
         // under, so no agent can start after the stop below.
-        let running: Vec<AgentId> = {
+        let (running, running_homes): (Vec<AgentId>, HashSet<intent_core::HomeId>) = {
             let mut state = lock(&self.inner.state);
             state.closing = true;
-            state.agents.keys().cloned().collect()
+            let running = state.agents.keys().cloned().collect();
+            let running_homes = state
+                .agents
+                .values()
+                .filter_map(|agent| agent.home.as_ref().map(|home| home.home_id.clone()))
+                .collect();
+            (running, running_homes)
         };
         // An ordinary push under way gives way to each agent's last one.
         self.inner.closing_signal.send_replace(true);
         // Home checkouts stay on disk; their setup, watcher and terminals end.
-        self.close_homes();
+        // Any home with a pending backup or running agent is drained below
+        // after agents stop, within the shutdown budget.
+        let pending_home_backups = self.close_homes_for_shutdown(&running_homes);
         self.inner.terminals.close();
         // Script runs end first (bounded by their reap wait), so nothing
         // still writes to a checkout while its agent's last work is pushed.
         self.inner.scripts.stop_all().await;
         for id in running {
-            self.stop(&id);
+            self.stop_for_shutdown(&id);
         }
         let left = SHUTDOWN_WAIT.saturating_sub(started.elapsed());
         let drained = tokio::time::timeout(left, async {
@@ -4598,6 +5298,26 @@ impl Runner {
                     let _ = pump.await;
                 }
             }
+            // Drain pending home backups once sharing agents and scripts have
+            // stopped so nothing still writes to those home checkouts.
+            let mut home_pushes = Vec::with_capacity(pending_home_backups.len());
+            for home in pending_home_backups {
+                let runner = self.clone();
+                // caller-binding: allow — shutdown drain of a pending home backup
+                home_pushes.push(tokio::spawn(async move {
+                    let deadline = tokio::time::Instant::now() + FINAL_PUSH_TIMEOUT;
+                    if let Err(error) = runner.push_home_now(&home, deadline).await {
+                        tracing::warn!(
+                            home = %home.of.home_id,
+                            error = %format!("{error:#}"),
+                            "node: shutdown home backup push failed"
+                        );
+                    }
+                }));
+            }
+            for push in home_pushes {
+                let _ = push.await;
+            }
         })
         .await;
         if drained.is_err() {
@@ -4610,8 +5330,66 @@ impl Runner {
 /// push on this machine).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Push {
-    TurnEnd,
+    TurnEnd(u64),
     Exit,
+}
+
+#[derive(Default)]
+struct TurnPushState {
+    turn_seq: u64,
+    in_flight: Vec<(u64, watch::Receiver<bool>)>,
+    pushed_seq: u64,
+    exit_deferred_seq: Option<u64>,
+}
+
+impl TurnPushState {
+    /// Called by `Push::TurnEnd(seq)` when daemon shutdown fires: if a plain
+    /// stop delegated the agent's exit backup to `seq`, keep ownership so it
+    /// runs a bounded `FINAL_PUSH_TIMEOUT` push; otherwise remove `seq` from
+    /// `in_flight` under the same lock so a racing `Push::Exit` cannot still
+    /// defer to it.
+    fn claim_deferred_exit(&mut self, seq: u64) -> bool {
+        if self
+            .exit_deferred_seq
+            .is_some_and(|deferred| seq >= deferred)
+            && self.pushed_seq < seq
+        {
+            return true;
+        }
+        if let Some(pos) = self.in_flight.iter().position(|(s, _)| *s == seq) {
+            self.in_flight.remove(pos);
+        }
+        false
+    }
+}
+
+struct TurnPushGuard {
+    agent: Arc<Agent>,
+    seq: u64,
+    done: watch::Sender<bool>,
+}
+
+impl TurnPushGuard {
+    fn enter(agent: &Arc<Agent>, seq: u64) -> Self {
+        let (done, done_rx) = watch::channel(false);
+        lock(&agent.turn_push).in_flight.push((seq, done_rx));
+        Self {
+            agent: agent.clone(),
+            seq,
+            done,
+        }
+    }
+}
+
+impl Drop for TurnPushGuard {
+    fn drop(&mut self) {
+        let mut state = lock(&self.agent.turn_push);
+        if let Some(pos) = state.in_flight.iter().position(|(seq, _)| *seq == self.seq) {
+            state.in_flight.remove(pos);
+        }
+        drop(state);
+        self.done.send_replace(true);
+    }
 }
 
 /// How long a provider whose setup failed is given to exit, so an exit at
@@ -4850,9 +5628,13 @@ async fn run_turn(
         }
     }
     let notice = lock(&agent.notice).take();
-    if let Some(notice) = notice {
-        match serde_json::from_value(serde_json::json!({ "type": "text", "text": notice })) {
-            Ok(block) => blocks.insert(0, block),
+    let mut pending_purge_ack = None;
+    if let Some(notice_text) = &notice {
+        match serde_json::from_value(serde_json::json!({ "type": "text", "text": notice_text })) {
+            Ok(block) => {
+                blocks.insert(0, block);
+                pending_purge_ack = lock(&agent.pending_purge_ack).take();
+            }
             Err(error) => {
                 tracing::warn!(error = %error, "node: the checkout notice is not a prompt block");
             }
@@ -4867,14 +5649,41 @@ async fn run_turn(
     )
     .await
     {
-        Ok(outcome) => (
-            serde_json::to_value(outcome.stop_reason)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_else(|| "end_turn".to_owned()),
-            None,
-        ),
+        Ok(outcome) => {
+            if let Some(ack) = pending_purge_ack {
+                ack();
+            }
+            (
+                serde_json::to_value(outcome.stop_reason)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "end_turn".to_owned()),
+                None,
+            )
+        }
         Err(error) => {
+            if let Some(notice_text) = notice {
+                let mut slot = lock(&agent.notice);
+                if slot.is_none() {
+                    *slot = Some(notice_text);
+                }
+            }
+            if let Some(ack) = pending_purge_ack {
+                let mut slot = lock(&agent.pending_purge_ack);
+                if slot.is_none() {
+                    *slot = Some(ack);
+                }
+            }
+            if agent
+                .shutdown_stop
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return failed(format!(
+                    "{}: {}: the node is shutting down",
+                    codes::NOT_RUNNING,
+                    codes::SHUTTING_DOWN
+                ));
+            }
             agent.note_auth_failure(&error);
             failed(format!("{}: {error}", codes::TURN))
         }

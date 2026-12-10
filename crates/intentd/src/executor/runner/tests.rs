@@ -92,6 +92,9 @@ impl MachineLaunch for FixtureLaunch {
     fn policy(&self) -> PermissionPolicy {
         PermissionPolicy::AllowAll
     }
+    fn allows_homes(&self) -> bool {
+        true
+    }
 }
 
 struct Harness {
@@ -217,6 +220,7 @@ fn launch(id: &str) -> LaunchCommand {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -1329,8 +1333,8 @@ async fn wait_pushes(h: &Harness, count: usize) -> Vec<AgentId> {
 
 /// A launched agent reports `Started` (with the launched commit) once its
 /// checkout and session are ready, before any turn output; its work is
-/// pushed back after every turn and once more when it exits, before head
-/// hears of the exit.
+/// pushed back after every turn, and a plain stop right after a completed
+/// turn-end push skips the redundant exit push.
 #[tokio::test]
 async fn node_runner_reports_started_and_pushes_wip_after_turns_and_on_exit() {
     let Some(h) = harness(2, &[]) else { return };
@@ -1359,8 +1363,335 @@ async fn node_runner_reports_started_and_pushes_wip_after_turns_and_on_exit() {
     wait_for(&h.runner, "exit", exited("a1")).await;
     assert_eq!(
         h.checkouts.pushes.lock().unwrap().len(),
-        2,
-        "the exit push happens before the exit is journaled"
+        1,
+        "a plain stop after a completed turn-end push skips the redundant exit push"
+    );
+}
+
+/// Regression: a plain stop right after a turn ends (such as remote quota
+/// failover) must not block `StopWait` / `Exited` behind an in-flight
+/// `Push::TurnEnd`, nor queue a second redundant exit push behind it.
+#[tokio::test]
+async fn node_runner_plain_stop_does_not_block_on_in_flight_turn_end_push() {
+    use intent_core::node_link::StopOutcome;
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *h.checkouts.hold_push.lock().unwrap() = Some((entered_tx, release_rx));
+    h.runner.prompt(&id, "t1".into(), text("hello")).await;
+    tokio::time::timeout(wait(), entered)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Stop while Push::TurnEnd is still holding the push lock.
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&id).wait())
+        .await
+        .expect("plain stop blocked behind an in-flight turn-end push");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+    assert!(records(&h.runner).await.iter().any(exited("a1")));
+
+    release.send(()).unwrap();
+    // timing-guard: short settle window to confirm no second exit push runs
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        h.checkouts.pushes.lock().unwrap().as_slice(),
+        &[id],
+        "only the in-flight turn-end push ran"
+    );
+}
+
+/// Regression: when a plain stop delegates the agent's exit backup to an
+/// in-flight `Push::TurnEnd` and daemon shutdown then runs before that held
+/// push finishes, shutdown cancels the held push, rebounds it to a bounded
+/// `FINAL_PUSH_TIMEOUT` backup, and waits for it before returning.
+#[tokio::test]
+async fn node_runner_shutdown_completes_a_deferred_plain_stop_backup() {
+    use crate::executor::checkout::{FINAL_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
+    use intent_core::node_link::StopOutcome;
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    // Never released: only shutdown can cancel this held turn-end push.
+    let (_release, release_rx) = tokio::sync::oneshot::channel::<()>();
+    *h.checkouts.hold_push.lock().unwrap() = Some((entered_tx, release_rx));
+    h.runner.prompt(&id, "t1".into(), text("hello")).await;
+    tokio::time::timeout(wait(), entered)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Plain stop completes immediately while delegating backup to TurnEnd.
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&id).wait())
+        .await
+        .expect("plain stop blocked behind held turn-end push");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+    assert!(h.runner.running().is_empty());
+
+    // Shutdown without releasing the held push must still complete a bounded
+    // final backup before returning.
+    tokio::time::timeout(wait(), h.runner.shutdown())
+        .await
+        .expect("shutdown hung on deferred plain-stop backup");
+    assert_eq!(
+        h.checkouts.pushes.lock().unwrap().as_slice(),
+        &[id.clone(), id],
+        "shutdown ran the replacement final backup for the deferred turn-end push"
+    );
+    assert_eq!(
+        h.checkouts.push_timeouts.lock().unwrap().as_slice(),
+        &[WIP_PUSH_TIMEOUT, FINAL_PUSH_TIMEOUT]
+    );
+}
+
+/// Regression: when a plain stop delegates the agent's exit backup to a held
+/// `Push::TurnEnd` and that turn-end push subsequently fails after `StopAck`
+/// has already been sent, the turn-end task performs a bounded replacement
+/// backup (`PLAIN_EXIT_PUSH_TIMEOUT`) instead of leaving head's refs stale.
+#[tokio::test]
+async fn node_runner_failed_held_turn_end_retries_after_plain_stop() {
+    use crate::executor::checkout::{PLAIN_EXIT_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
+    use intent_core::node_link::StopOutcome;
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+
+    h.checkouts
+        .fail_pushes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (entered1_tx, entered1) = tokio::sync::oneshot::channel();
+    let (release1, release1_rx) = tokio::sync::oneshot::channel();
+    *h.checkouts.hold_push.lock().unwrap() = Some((entered1_tx, release1_rx));
+    h.runner.prompt(&id, "t1".into(), text("hello")).await;
+    tokio::time::timeout(wait(), entered1)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Plain stop completes immediately while Push::TurnEnd is still held.
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&id).wait())
+        .await
+        .expect("plain stop blocked behind held turn-end push");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+
+    // Arm a second hold so we observe the replacement push deterministically
+    // and let it succeed once the first attempt fails.
+    let (entered2_tx, entered2) = tokio::sync::oneshot::channel();
+    let (release2, release2_rx) = tokio::sync::oneshot::channel();
+    *h.checkouts.hold_push.lock().unwrap() = Some((entered2_tx, release2_rx));
+
+    // Release attempt 1; it fails because fail_pushes is still true.
+    release1.send(()).unwrap();
+    tokio::time::timeout(wait(), entered2)
+        .await
+        .expect("failed deferred turn-end push did not retry a replacement backup")
+        .unwrap();
+
+    h.checkouts
+        .fail_pushes
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    release2.send(()).unwrap();
+    let deadline = tokio::time::Instant::now() + wait();
+    while lock(&h.runner.inner.pumps)
+        .iter()
+        .any(|pump| !pump.is_finished())
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "deferred replacement backup never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        h.checkouts.pushes.lock().unwrap().as_slice(),
+        &[id.clone(), id]
+    );
+    assert_eq!(
+        h.checkouts.push_timeouts.lock().unwrap().as_slice(),
+        &[WIP_PUSH_TIMEOUT, PLAIN_EXIT_PUSH_TIMEOUT]
+    );
+}
+
+/// Regression: when a turn-end push fails, a later plain stop still pushes on
+/// exit, bounded by `PLAIN_EXIT_PUSH_TIMEOUT`.
+#[tokio::test]
+async fn node_runner_plain_stop_still_pushes_after_a_failed_turn_end_push() {
+    use crate::executor::checkout::{PLAIN_EXIT_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
+    use intent_core::node_link::StopOutcome;
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+
+    h.checkouts
+        .fail_pushes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    h.runner.prompt(&id, "t1".into(), text("hello")).await;
+    wait_for(&h.runner, "turn end", turn_ended("a1", "t1")).await;
+    wait_pushes(&h, 1).await;
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        let settled = lock(&h.runner.inner.state)
+            .agents
+            .get(&id)
+            .is_none_or(|agent| lock(&agent.turn_push).in_flight.is_empty());
+        if settled {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "failed turn-end push never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    h.checkouts
+        .fail_pushes
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&id).wait())
+        .await
+        .unwrap();
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+    assert_eq!(
+        h.checkouts.pushes.lock().unwrap().as_slice(),
+        &[id.clone(), id]
+    );
+    assert_eq!(
+        h.checkouts.push_timeouts.lock().unwrap().as_slice(),
+        &[WIP_PUSH_TIMEOUT, PLAIN_EXIT_PUSH_TIMEOUT]
+    );
+}
+
+/// Regression: a plain stop of a home-sharing agent does not block `StopWait`
+/// behind the home push lock; it schedules a background backup on the home
+/// watcher instead.
+#[tokio::test]
+async fn node_runner_plain_stop_of_home_agent_skips_blocking_home_push() {
+    use intent_core::node_link::{
+        CheckoutOf, HomeOpen, HomeOpenOutcome, HomeRef, LinkId, PreparedCheckout, StopOutcome,
+    };
+    let Some(h) = harness(1, &[]) else { return };
+    let ws = WorkspaceId::from("ws-1");
+    let home_id = intent_core::HomeId::from("home-1");
+    let home_ref = HomeRef {
+        workspace_id: ws.clone(),
+        home_id: home_id.clone(),
+    };
+    let reply = h
+        .runner
+        .home_open(HomeOpen {
+            request_id: LinkId::new_v4(),
+            workspace_id: ws.clone(),
+            home_id: home_id.clone(),
+            base_commit: "base".into(),
+            repo_key: "repo".into(),
+            checkout: PreparedCheckout {
+                submodules: Vec::new(),
+                setup: None,
+            },
+            restore: None,
+        })
+        .await;
+    assert_eq!(reply.outcome, HomeOpenOutcome::Ready, "{reply:?}");
+
+    let opened = h
+        .runner
+        .leased_home(&home_ref.workspace_id, &home_ref.home_id)
+        .expect("home opened");
+    let mut setup_done = opened.setup_done.subscribe();
+    let _ = setup_done.wait_for(|done| *done).await;
+
+    let mut cmd = launch("a1");
+    cmd.checkout_of = Some(CheckoutOf::Home(home_ref.clone()));
+    h.runner.launch(cmd).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+
+    // Hold the home push lock (simulating watch_home or another home push).
+    *lock(&opened.wip_due) = None;
+    let held = opened.pushed.lock().await;
+
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&AgentId::from("a1")).wait())
+        .await
+        .expect("home-sharing agent plain stop blocked on home push lock");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+    assert!(
+        lock(&opened.wip_due).is_some(),
+        "plain stop scheduled a background backup on the home watcher"
+    );
+    drop(held);
+}
+
+/// Regression: plain-stopping a home-sharing agent followed immediately by
+/// daemon shutdown (before the home watcher's debounce tick fires) still
+/// drains the scheduled home backup before `shutdown()` returns.
+#[tokio::test]
+async fn node_runner_shutdown_drains_a_scheduled_home_backup_after_plain_stop() {
+    use intent_core::node_link::{
+        CheckoutOf, HomeOpen, HomeOpenOutcome, HomeRef, LinkId, PreparedCheckout, StopOutcome,
+    };
+    let Some(h) = harness(1, &[]) else { return };
+    let ws = WorkspaceId::from("ws-1");
+    let home_id = intent_core::HomeId::from("home-shutdown-1");
+    let home_ref = HomeRef {
+        workspace_id: ws.clone(),
+        home_id: home_id.clone(),
+    };
+    let reply = h
+        .runner
+        .home_open(HomeOpen {
+            request_id: LinkId::new_v4(),
+            workspace_id: ws.clone(),
+            home_id: home_id.clone(),
+            base_commit: "base".into(),
+            repo_key: "repo".into(),
+            checkout: PreparedCheckout {
+                submodules: Vec::new(),
+                setup: None,
+            },
+            restore: None,
+        })
+        .await;
+    assert_eq!(reply.outcome, HomeOpenOutcome::Ready, "{reply:?}");
+
+    let opened = h
+        .runner
+        .leased_home(&home_ref.workspace_id, &home_ref.home_id)
+        .expect("home opened");
+    let mut setup_done = opened.setup_done.subscribe();
+    let _ = setup_done.wait_for(|done| *done).await;
+
+    let mut cmd = launch("a1");
+    cmd.checkout_of = Some(CheckoutOf::Home(home_ref.clone()));
+    h.runner.launch(cmd).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+
+    *lock(&opened.wip_due) = None;
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&AgentId::from("a1")).wait())
+        .await
+        .expect("home-sharing agent plain stop timed out");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+    assert!(
+        lock(&opened.wip_due).is_some(),
+        "plain stop scheduled a home backup before shutdown"
+    );
+
+    // Shut down immediately before watch_home's 2s debounce fires.
+    tokio::time::timeout(wait(), h.runner.shutdown())
+        .await
+        .expect("shutdown hung draining scheduled home backup");
+
+    let all = records(&h.runner).await;
+    assert!(
+        all.iter()
+            .any(|r| matches!(r.body, JournalBody::HomePushed { .. })),
+        "shutdown did not drain the scheduled home backup: {all:#?}"
     );
 }
 
@@ -1890,8 +2221,13 @@ async fn node_runner_without_a_profile_keeps_the_node_login_environment() {
     };
     h.runner.launch(launch("a1")).await;
     let env = agent_env(&h.storage, "a1").await;
+    // TMPDIR / TMP / TEMP are the agent's own temp folder (set on every Mac).
     for (key, value) in std::env::vars() {
-        if key != "PATH" && !key.starts_with("NODE_") && key != RUN_MARKER_ENV {
+        if key != "PATH"
+            && !key.starts_with("NODE_")
+            && key != RUN_MARKER_ENV
+            && !["TMPDIR", "TMP", "TEMP"].contains(&key.as_str())
+        {
             assert_eq!(
                 env.get(&key).and_then(Value::as_str),
                 Some(value.as_str()),
@@ -3244,12 +3580,12 @@ async fn node_runner_shutdown_skips_queued_turn_end_pushes() {
     );
 }
 
-/// An exit push already under way with the ordinary bound when the daemon
+/// An exit push already under way with the plain-exit bound when the daemon
 /// stops is cancelled and sent again with the final bound, so it ends
 /// within the shutdown budget.
 #[tokio::test]
 async fn node_runner_shutdown_rebounds_an_exit_push_in_flight() {
-    use crate::executor::checkout::{FINAL_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
+    use crate::executor::checkout::{FINAL_PUSH_TIMEOUT, PLAIN_EXIT_PUSH_TIMEOUT};
     let Some(h) = harness(1, &[]) else { return };
     let id = AgentId::from("a1");
     h.runner.launch(launch("a1")).await;
@@ -3268,7 +3604,7 @@ async fn node_runner_shutdown_rebounds_an_exit_push_in_flight() {
         .expect("shutdown waited on the ordinary exit push");
     assert_eq!(
         h.checkouts.push_timeouts.lock().unwrap().as_slice(),
-        &[WIP_PUSH_TIMEOUT, FINAL_PUSH_TIMEOUT]
+        &[PLAIN_EXIT_PUSH_TIMEOUT, FINAL_PUSH_TIMEOUT]
     );
 }
 
@@ -3451,7 +3787,7 @@ async fn node_runner_runs_setup_before_the_agent_starts() {
     let worktree = h.storage.existing_agent_dir(&AgentId::from("a1")).unwrap();
     let env = std::fs::read_to_string(worktree.join("setup-env.txt")).unwrap();
     let fields: Vec<&str> = env.trim_end().split('|').collect();
-    let here = worktree.canonicalize().unwrap();
+    let here = intent_core::canonicalize(&worktree).unwrap();
     assert_eq!(std::path::Path::new(fields[0]), here, "{env}");
     assert_eq!(std::path::Path::new(fields[1]), worktree, "{env}");
     assert!(fields[2].ends_with("/repos/repo/main"), "{env}");
@@ -4131,6 +4467,444 @@ async fn quick_actions_end_on_cancel_and_on_link_loss() {
     assert!(lock(&runner.inner.one_shots).is_empty());
 }
 
+/// Stopping running agents during node daemon shutdown journals
+/// `node-shutting-down`, while an agent already stopped by head keeps `None`.
+#[tokio::test]
+async fn node_runner_shutdown_journals_shutting_down_for_running_agents() {
+    let Some(h) = harness(2, &[]) else { return };
+    h.runner.launch(launch("a1")).await;
+    h.runner.launch(launch("a2")).await;
+    wait_for(&h.runner, "a1 started", started("a1")).await;
+    wait_for(&h.runner, "a2 started", started("a2")).await;
+
+    // Head-requested stop before shutdown keeps `error: None`.
+    h.runner.stop(&AgentId::from("a2")).wait().await;
+    // Shutdown stops `a1`, which must journal `node-shutting-down`.
+    h.runner.shutdown().await;
+
+    let all = records(&h.runner).await;
+    let a1_err = exit_error(find(&all, exited("a1"))).expect("shutdown stop carries error");
+    assert!(a1_err.starts_with(codes::SHUTTING_DOWN), "{a1_err}");
+    assert_eq!(
+        exit_error(find(&all, exited("a2"))),
+        None,
+        "head-requested stop keeps error: None"
+    );
+}
+
+/// A same-node relaunch without `resumed_from_disk` (such as after a node
+/// `intentd` update) still loads the recorded provider session via
+/// `session/load`, without prepending the cloud disk-resume notice.
+#[tokio::test]
+async fn node_runner_loads_recorded_session_on_same_node_relaunch() {
+    let sessions = tempfile::tempdir().unwrap();
+    let dir = sessions.path().to_string_lossy().into_owned();
+    let Some(h) = harness(1, &["--sessions", &dir]) else {
+        return;
+    };
+    let a1 = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    h.runner
+        .prompt(&a1, "t1".into(), text("remember apples"))
+        .await;
+    wait_for(&h.runner, "first turn end", turn_ended("a1", "t1")).await;
+    tokio::time::timeout(wait(), h.runner.stop(&a1).wait())
+        .await
+        .unwrap();
+
+    // Relaunch with `resumed_from_disk: false` (normal node restart / update).
+    h.runner.launch(launch("a1")).await;
+    h.runner
+        .prompt(&a1, "t2".into(), text("recall apples"))
+        .await;
+    let all = wait_for(&h.runner, "relaunch turn end", turn_ended("a1", "t2")).await;
+    let said = |expected: &str| {
+        all.iter().any(|r| {
+            r.turn_id.as_deref() == Some("t2")
+                && matches!(&r.body, JournalBody::Notification { notification }
+                    if notification.to_string().contains(expected))
+        })
+    };
+    assert!(said("recall apples: yes"), "{all:#?}");
+    assert!(!said("from its disk"), "{all:#?}");
+    tokio::time::timeout(wait(), h.runner.stop(&a1).wait())
+        .await
+        .unwrap();
+}
+
+/// Returning to a node from another machine (`new_machine: Some(...)`) must not
+/// load the node's stale `provider-session.json` from an earlier run.
+#[tokio::test]
+async fn node_runner_skips_recorded_session_on_new_machine_launch() {
+    let sessions = tempfile::tempdir().unwrap();
+    let dir = sessions.path().to_string_lossy().into_owned();
+    let Some(h) = harness(1, &["--sessions", &dir]) else {
+        return;
+    };
+    let a1 = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    h.runner
+        .prompt(&a1, "t1".into(), text("remember pears"))
+        .await;
+    wait_for(&h.runner, "first turn end", turn_ended("a1", "t1")).await;
+    tokio::time::timeout(wait(), h.runner.stop(&a1).wait())
+        .await
+        .unwrap();
+
+    let mut migrated = launch("a1");
+    migrated.new_machine = Some(intent_core::node_link::MachineName("Node A".into()));
+    h.runner.launch(migrated).await;
+    h.runner
+        .prompt(&a1, "t2".into(), text("recall pears"))
+        .await;
+    let all = wait_for(&h.runner, "migrated turn end", turn_ended("a1", "t2")).await;
+    assert!(
+        all.iter().any(|r| {
+            r.turn_id.as_deref() == Some("t2")
+                && matches!(&r.body, JournalBody::Notification { notification }
+                    if notification.to_string().contains("recall pears: no"))
+        }),
+        "new_machine launch must not reload stale recorded session: {all:#?}"
+    );
+    tokio::time::timeout(wait(), h.runner.stop(&a1).wait())
+        .await
+        .unwrap();
+}
+
+/// The node runner honors head's explicit `load_recorded_session` flag across
+/// Claude-shaped and non-Claude-shaped session metadata for fresh starts,
+/// same-machine relaunches, and disk resumes — without inspecting
+/// provider-specific keys.
+#[tokio::test]
+async fn node_runner_honors_explicit_load_recorded_session_for_claude_and_non_claude() {
+    let sessions = tempfile::tempdir().unwrap();
+    let dir = sessions.path().to_string_lossy().into_owned();
+    let Some(h) = harness(1, &["--sessions", &dir]) else {
+        return;
+    };
+    let obj = |v: Value| match v {
+        Value::Object(map) => map,
+        _ => unreachable!(),
+    };
+    let claude_new = json!({
+        "systemPrompt": "CLAUDE-PROMPT",
+        "claudeCode": { "options": { "disallowedTools": ["Task"] } },
+    });
+    let claude_load = json!({
+        "systemPrompt": "CLAUDE-PROMPT",
+        "claudeCode": { "options": { "disallowedTools": ["Task"] } },
+        "loaded": true,
+    });
+    let codex_new = json!({ "sessionTitle": "Codex agent" });
+    let future_new = json!({
+        "systemPrompt": "FUTURE-PROMPT",
+        "futureProvider": { "strict": true },
+    });
+
+    let cases: [(
+        &str,
+        Option<intent_core::node_link::LaunchSessionMeta>,
+        Value,
+        Value,
+    ); 3] = [
+        (
+            "claude",
+            Some(intent_core::node_link::LaunchSessionMeta {
+                new: Some(obj(claude_new.clone())),
+                load: Some(obj(claude_load.clone())),
+            }),
+            claude_new,
+            claude_load,
+        ),
+        (
+            "codex",
+            Some(intent_core::node_link::LaunchSessionMeta {
+                new: Some(obj(codex_new.clone())),
+                load: None,
+            }),
+            codex_new,
+            Value::Null,
+        ),
+        (
+            "future",
+            Some(intent_core::node_link::LaunchSessionMeta {
+                new: Some(obj(future_new.clone())),
+                load: None,
+            }),
+            future_new,
+            Value::Null,
+        ),
+    ];
+
+    let said = |all: &[JournalRecord], turn: &str, expected: &str| {
+        all.iter().any(|r| {
+            r.turn_id.as_deref() == Some(turn)
+                && matches!(&r.body, JournalBody::Notification { notification }
+                    if notification.to_string().contains(expected))
+        })
+    };
+    let opened_meta = |id: &str| {
+        let path = h
+            .storage
+            .agent_dir(&AgentId::from(id))
+            .unwrap()
+            .join("session-meta.json");
+        serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap()
+    };
+
+    for (label, meta, expected_new, expected_load) in cases {
+        let id = format!("explicit-{label}");
+        let agent = AgentId::from(id.as_str());
+
+        // 1. Fresh start (`load_recorded_session: Some(false)`).
+        let mut fresh = launch(&id);
+        fresh.load_recorded_session = Some(false);
+        fresh.session_meta = meta
+            .as_ref()
+            .map(|m| intent_core::node_link::LaunchSessionMeta {
+                new: m.new.clone(),
+                load: None,
+            });
+        h.runner.launch(fresh).await;
+        h.runner
+            .prompt(&agent, format!("{label}-t1"), text("remember mangoes"))
+            .await;
+        wait_for(
+            &h.runner,
+            "fresh turn",
+            turn_ended(&id, &format!("{label}-t1")),
+        )
+        .await;
+        assert_eq!(opened_meta(&id), expected_new, "{label} fresh meta");
+        tokio::time::timeout(wait(), h.runner.stop(&agent).wait())
+            .await
+            .unwrap();
+
+        // 2. Same-machine relaunch (`load_recorded_session: Some(true), resumed_from_disk: false`).
+        let mut relaunch = launch(&id);
+        relaunch.load_recorded_session = Some(true);
+        relaunch.resumed_from_disk = false;
+        relaunch.session_meta = meta.clone();
+        h.runner.launch(relaunch).await;
+        h.runner
+            .prompt(&agent, format!("{label}-t2a"), text("hello"))
+            .await;
+        let all = wait_for(
+            &h.runner,
+            "relaunch notice turn",
+            turn_ended(&id, &format!("{label}-t2a")),
+        )
+        .await;
+        assert!(
+            !said(&all, &format!("{label}-t2a"), "from its disk"),
+            "{label} same-machine relaunch must not emit disk-resume notice"
+        );
+        h.runner
+            .prompt(&agent, format!("{label}-t2b"), text("recall mangoes"))
+            .await;
+        let all = wait_for(
+            &h.runner,
+            "relaunch recall turn",
+            turn_ended(&id, &format!("{label}-t2b")),
+        )
+        .await;
+        assert!(
+            said(&all, &format!("{label}-t2b"), "recall mangoes: yes"),
+            "{label} same-machine relaunch must reload recorded session: {all:#?}"
+        );
+        assert_eq!(opened_meta(&id), expected_load, "{label} relaunch meta");
+        tokio::time::timeout(wait(), h.runner.stop(&agent).wait())
+            .await
+            .unwrap();
+
+        // 3. Disk resume (`load_recorded_session: Some(true), resumed_from_disk: true`).
+        let mut disk = launch(&id);
+        disk.load_recorded_session = Some(true);
+        disk.resumed_from_disk = true;
+        disk.session_meta = meta.clone();
+        h.runner.launch(disk).await;
+        h.runner
+            .prompt(&agent, format!("{label}-t3a"), text("hello"))
+            .await;
+        let all = wait_for(
+            &h.runner,
+            "disk resume notice turn",
+            turn_ended(&id, &format!("{label}-t3a")),
+        )
+        .await;
+        assert!(
+            said(&all, &format!("{label}-t3a"), "from its disk"),
+            "{label} disk resume must emit disk-resume notice"
+        );
+        h.runner
+            .prompt(&agent, format!("{label}-t3b"), text("recall mangoes"))
+            .await;
+        let all = wait_for(
+            &h.runner,
+            "disk resume recall turn",
+            turn_ended(&id, &format!("{label}-t3b")),
+        )
+        .await;
+        assert!(
+            said(&all, &format!("{label}-t3b"), "recall mangoes: yes"),
+            "{label} disk resume must reload recorded session: {all:#?}"
+        );
+        assert_eq!(opened_meta(&id), expected_load, "{label} disk resume meta");
+        tokio::time::timeout(wait(), h.runner.stop(&agent).wait())
+            .await
+            .unwrap();
+
+        // 4. Explicit fresh start (`load_recorded_session: Some(false)`) even
+        // while a recorded session exists on disk must NOT reload it.
+        let mut forced_fresh = launch(&id);
+        forced_fresh.load_recorded_session = Some(false);
+        forced_fresh.resumed_from_disk = false;
+        forced_fresh.session_meta = meta.clone();
+        h.runner.launch(forced_fresh).await;
+        h.runner
+            .prompt(&agent, format!("{label}-t4"), text("recall mangoes"))
+            .await;
+        let all = wait_for(
+            &h.runner,
+            "forced fresh turn",
+            turn_ended(&id, &format!("{label}-t4")),
+        )
+        .await;
+        assert!(
+            said(&all, &format!("{label}-t4"), "recall mangoes: no"),
+            "{label} explicit fresh launch must skip recorded session: {all:#?}"
+        );
+        assert_eq!(opened_meta(&id), expected_new, "{label} forced fresh meta");
+        tokio::time::timeout(wait(), h.runner.stop(&agent).wait())
+            .await
+            .unwrap();
+    }
+}
+
+/// Older head daemons omit `load_recorded_session` (`None`): disk resumes still
+/// reload for both Claude and non-Claude providers, same-node relaunches reload
+/// for non-Claude providers and Claude launches carrying `session_meta.load`,
+/// and pre-restart-recovery Claude launches carrying `systemPrompt` without
+/// `session_meta.load` start fresh rather than dropping the system prompt.
+#[tokio::test]
+async fn node_runner_legacy_launch_fallback_covers_claude_and_non_claude() {
+    let sessions = tempfile::tempdir().unwrap();
+    let dir = sessions.path().to_string_lossy().into_owned();
+    let Some(h) = harness(1, &["--sessions", &dir]) else {
+        return;
+    };
+    let obj = |v: Value| match v {
+        Value::Object(map) => map,
+        _ => unreachable!(),
+    };
+    let said = |all: &[JournalRecord], turn: &str, expected: &str| {
+        all.iter().any(|r| {
+            r.turn_id.as_deref() == Some(turn)
+                && matches!(&r.body, JournalBody::Notification { notification }
+                    if notification.to_string().contains(expected))
+        })
+    };
+
+    // Codex-like older head launch (`sessionTitle` only, `load: None`):
+    // reloads on both same-node relaunch and disk resume.
+    let codex_id = "legacy-codex";
+    let codex_agent = AgentId::from(codex_id);
+    let codex_meta = Some(intent_core::node_link::LaunchSessionMeta {
+        new: Some(obj(json!({ "sessionTitle": "Legacy Codex" }))),
+        load: None,
+    });
+    let mut first = launch(codex_id);
+    first.session_meta = codex_meta.clone();
+    h.runner.launch(first).await;
+    h.runner
+        .prompt(&codex_agent, "c1".into(), text("remember figs"))
+        .await;
+    wait_for(&h.runner, "codex first", turn_ended(codex_id, "c1")).await;
+    tokio::time::timeout(wait(), h.runner.stop(&codex_agent).wait())
+        .await
+        .unwrap();
+
+    let mut same_node = launch(codex_id);
+    same_node.session_meta = codex_meta.clone();
+    h.runner.launch(same_node).await;
+    h.runner
+        .prompt(&codex_agent, "c2".into(), text("recall figs"))
+        .await;
+    let all = wait_for(&h.runner, "codex relaunch", turn_ended(codex_id, "c2")).await;
+    assert!(said(&all, "c2", "recall figs: yes"), "{all:#?}");
+    tokio::time::timeout(wait(), h.runner.stop(&codex_agent).wait())
+        .await
+        .unwrap();
+
+    let mut disk_resume = launch(codex_id);
+    disk_resume.resumed_from_disk = true;
+    disk_resume.session_meta = codex_meta;
+    h.runner.launch(disk_resume).await;
+    h.runner
+        .prompt(&codex_agent, "c3".into(), text("recall figs"))
+        .await;
+    let all = wait_for(&h.runner, "codex disk", turn_ended(codex_id, "c3")).await;
+    assert!(said(&all, "c3", "recall figs: yes"), "{all:#?}");
+    tokio::time::timeout(wait(), h.runner.stop(&codex_agent).wait())
+        .await
+        .unwrap();
+
+    // Claude-like older head launch:
+    // - with `meta.load: Some(...)`, same-node relaunch reloads;
+    // - without `meta.load` (pre-restart-recovery head) and `!resumed_from_disk`,
+    //   starts fresh rather than dropping `systemPrompt`.
+    let claude_id = "legacy-claude";
+    let claude_agent = AgentId::from(claude_id);
+    let claude_new = obj(json!({ "systemPrompt": "LEGACY-PROMPT" }));
+    let claude_load = obj(json!({ "systemPrompt": "LEGACY-PROMPT", "loaded": true }));
+    let mut first = launch(claude_id);
+    first.session_meta = Some(intent_core::node_link::LaunchSessionMeta {
+        new: Some(claude_new.clone()),
+        load: None,
+    });
+    h.runner.launch(first).await;
+    h.runner
+        .prompt(&claude_agent, "l1".into(), text("remember plums"))
+        .await;
+    wait_for(&h.runner, "claude first", turn_ended(claude_id, "l1")).await;
+    tokio::time::timeout(wait(), h.runner.stop(&claude_agent).wait())
+        .await
+        .unwrap();
+
+    let mut with_load = launch(claude_id);
+    with_load.session_meta = Some(intent_core::node_link::LaunchSessionMeta {
+        new: Some(claude_new.clone()),
+        load: Some(claude_load),
+    });
+    h.runner.launch(with_load).await;
+    h.runner
+        .prompt(&claude_agent, "l2".into(), text("recall plums"))
+        .await;
+    let all = wait_for(&h.runner, "claude with load", turn_ended(claude_id, "l2")).await;
+    assert!(said(&all, "l2", "recall plums: yes"), "{all:#?}");
+    tokio::time::timeout(wait(), h.runner.stop(&claude_agent).wait())
+        .await
+        .unwrap();
+
+    let mut without_load = launch(claude_id);
+    without_load.session_meta = Some(intent_core::node_link::LaunchSessionMeta {
+        new: Some(claude_new),
+        load: None,
+    });
+    h.runner.launch(without_load).await;
+    h.runner
+        .prompt(&claude_agent, "l3".into(), text("recall plums"))
+        .await;
+    let all = wait_for(&h.runner, "claude no load", turn_ended(claude_id, "l3")).await;
+    assert!(
+        said(&all, "l3", "recall plums: no"),
+        "pre-restart-recovery launch with systemPrompt and load: None must start fresh: {all:#?}"
+    );
+    tokio::time::timeout(wait(), h.runner.stop(&claude_agent).wait())
+        .await
+        .unwrap();
+}
+
 /// intent-hq/intent#10942 + #10944: node-side worker state mirrors
 /// `Projection::ingest` invariants (session check, trimmed taskType, Codex
 /// shell-only, bounded seen tombstones so duplicate/post-terminal spawns never
@@ -4425,4 +5199,738 @@ async fn reemit_agent_workers_restores_surviving_worker_state_after_backend_rest
             && update["asyncTaskId"] == "bg-live"
     ));
     let _ = h.runner.stop(&agent_id).wait().await;
+}
+
+/// Idle cleanup of a per-agent checkout: skips active or recent checkouts,
+/// pushes when online (skipping on push failure), purges when idle and
+/// preserves `provider-session.json` + writes `idle-purged`. On resume, the
+/// checkout is recreated, setup runs again, and the agent's first turn gets a
+/// notice (surviving a pre-prompt stop, cleared once delivered).
+#[tokio::test]
+async fn idle_purge_recreates_agent_checkout_runs_setup_and_notifies_first_turn() {
+    let sessions = tempfile::tempdir().unwrap();
+    let sessions_dir = sessions.path().to_string_lossy().into_owned();
+    let Some(h) = harness(2, &["--sessions", &sessions_dir]) else {
+        return;
+    };
+    let agent_id = AgentId::from("idle-agent-1");
+    let setup_marker = "setup-ran-count";
+    let setup_cmd = intent_core::node_link::SetupCommand {
+        script: format!("printf '+' >> {setup_marker}"),
+        timeout_secs: Some(30),
+        branch_name: "main".into(),
+        source_branch: "main".into(),
+    };
+    let make_launch = |load_recorded: bool| {
+        let mut cmd = launch(&agent_id.0);
+        cmd.load_recorded_session = Some(load_recorded);
+        cmd.checkout = Some(intent_core::node_link::PreparedCheckout {
+            submodules: Vec::new(),
+            setup: Some(setup_cmd.clone()),
+        });
+        cmd
+    };
+    let echoed = |all: &[JournalRecord], turn: &str, expected: &str| {
+        all.iter().any(|r| {
+            r.turn_id.as_deref() == Some(turn)
+                && matches!(&r.body, JournalBody::Notification { notification }
+                    if notification.to_string().contains(expected))
+        })
+    };
+
+    // 1. Initial launch + turn: checkout created and setup runs once.
+    h.runner.launch(make_launch(false)).await;
+    h.runner
+        .prompt(&agent_id, "t1".into(), text("remember cedar"))
+        .await;
+    let all = wait_for(&h.runner, "t1", turn_ended(&agent_id.0, "t1")).await;
+    assert!(!echoed(&all, "t1", "automatically purged"), "{all:#?}");
+    let worktree = h.checkouts.existing(&agent_id).expect("checkout exists");
+    assert_eq!(
+        std::fs::read_to_string(worktree.join(setup_marker)).unwrap(),
+        "+"
+    );
+
+    // 2. While running, even an old `last-used` must NOT be purged.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let cutoff = old + std::time::Duration::from_secs(86_400);
+    h.checkouts.touch_agent(&agent_id, old);
+    let report = h
+        .runner
+        .purge_idle_agents(cutoff, "2026-12-10T00:00:00Z")
+        .await;
+    assert_eq!(report.purged_agents, 0, "running agent must be skipped");
+    assert!(h.checkouts.existing(&agent_id).is_some());
+
+    // 3. Stop the agent; `last-used` was refreshed on exit so recent checkout is kept.
+    tokio::time::timeout(wait(), h.runner.stop(&agent_id).wait())
+        .await
+        .unwrap();
+    let recent_report = h
+        .runner
+        .purge_idle_agents(cutoff, "2026-12-10T00:00:00Z")
+        .await;
+    assert_eq!(recent_report.purged_agents, 0, "recently exited agent kept");
+
+    // 4. Backdate `last-used` past cutoff. Simulate online link with failing push -> skip.
+    let link_dir = tempfile::tempdir().unwrap();
+    let (link, _dialed, _served) = crate::executor::test_link::bound_link(link_dir.path()).await;
+    h.runner.head_link().set(link);
+    h.checkouts.touch_agent(&agent_id, old);
+    h.checkouts
+        .fail_pushes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed_push = h
+        .runner
+        .purge_idle_agents(cutoff, "2026-12-10T00:00:00Z")
+        .await;
+    assert_eq!(failed_push.purged_agents, 0);
+    assert_eq!(failed_push.skipped_push_failed, 1);
+    assert!(h.checkouts.existing(&agent_id).is_some());
+
+    // 5. Allow pushes -> online safety push succeeds, checkout is purged,
+    //    `provider-session.json` is kept and `idle-purged` marker is written.
+    h.checkouts
+        .fail_pushes
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    h.checkouts.pushes.lock().unwrap().clear();
+    let purged = h
+        .runner
+        .purge_idle_agents(cutoff, "2026-12-10T00:00:00Z")
+        .await;
+    assert_eq!(purged.purged_agents, 1);
+    assert_eq!(purged.skipped_push_failed, 0);
+    assert_eq!(
+        h.checkouts.pushes.lock().unwrap().as_slice(),
+        std::slice::from_ref(&agent_id),
+        "online purge must push safety backup first"
+    );
+    assert!(h.checkouts.existing(&agent_id).is_none());
+    assert!(h.checkouts.has_agent_idle_purge(&agent_id));
+    assert!(
+        h.checkouts.provider_session(&agent_id).is_some(),
+        "provider-session.json must be preserved across idle purge"
+    );
+
+    // 6. Relaunch and stop BEFORE any prompt: checkout recreates & setup re-runs,
+    //    and `idle-purged` marker survives until a prompt actually receives the notice.
+    h.runner.launch(make_launch(true)).await;
+    let mut appended = h.runner.appended();
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        let all = records(&h.runner).await;
+        if all
+            .iter()
+            .filter(|r| matches!(r.body, JournalBody::Started { .. }))
+            .count()
+            >= 2
+        {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            tokio::time::timeout(remaining, appended.changed())
+                .await
+                .is_ok(),
+            "timed out waiting for started after purge; journal: {all:#?}"
+        );
+    }
+    let recreated = h.checkouts.existing(&agent_id).expect("checkout recreated");
+    assert_eq!(
+        std::fs::read_to_string(recreated.join(setup_marker)).unwrap(),
+        "+",
+        "setup script must run again on recreated checkout"
+    );
+    assert!(
+        h.checkouts.has_agent_idle_purge(&agent_id),
+        "marker must stay until first prompt consumes the notice"
+    );
+    tokio::time::timeout(wait(), h.runner.stop(&agent_id).wait())
+        .await
+        .unwrap();
+
+    // 7. Relaunch and send a prompt: provider receives the purge-and-recreate notice
+    //    (including setup re-run) on its first turn, and a follow-up recall turn
+    //    proves the preserved provider session reloaded; marker clears on t2.
+    h.runner.launch(make_launch(true)).await;
+    h.runner
+        .prompt(&agent_id, "t2".into(), text("hello after purge"))
+        .await;
+    let all = wait_for(&h.runner, "t2", turn_ended(&agent_id.0, "t2")).await;
+    assert!(
+        echoed(
+            &all,
+            "t2",
+            "automatically purged after being idle and has been recreated"
+        ),
+        "resuming agent must get idle-purge notice: {all:#?}"
+    );
+    assert!(
+        echoed(&all, "t2", "The workspace setup script ran again here"),
+        "notice must mention setup re-run: {all:#?}"
+    );
+    assert!(
+        !h.checkouts.has_agent_idle_purge(&agent_id),
+        "marker must clear once delivered"
+    );
+    h.runner
+        .prompt(&agent_id, "t2b".into(), text("recall cedar"))
+        .await;
+    let all = wait_for(&h.runner, "t2b", turn_ended(&agent_id.0, "t2b")).await;
+    assert!(
+        echoed(&all, "t2b", "recall cedar: yes"),
+        "preserved provider session should reload: {all:#?}"
+    );
+    tokio::time::timeout(wait(), h.runner.stop(&agent_id).wait())
+        .await
+        .unwrap();
+
+    // 8. Subsequent relaunch while checkout is intact must NOT repeat the notice.
+    h.runner.launch(make_launch(true)).await;
+    h.runner
+        .prompt(&agent_id, "t3".into(), text("hello again"))
+        .await;
+    let all = wait_for(&h.runner, "t3", turn_ended(&agent_id.0, "t3")).await;
+    assert!(
+        !echoed(&all, "t3", "automatically purged"),
+        "subsequent relaunch must not repeat purge notice: {all:#?}"
+    );
+    tokio::time::timeout(wait(), h.runner.stop(&agent_id).wait())
+        .await
+        .unwrap();
+}
+
+/// Idle cleanup of a workspace home: skips homes with running agents or active
+/// home calls, purges idle homes (keeping the lease), recreates and re-runs
+/// setup on `home_open`, notifies resuming agents once, and does not notify
+/// brand-new agents created after the recreation.
+#[tokio::test]
+async fn idle_purge_recreates_workspace_home_and_notifies_resuming_agents_only() {
+    let Some(h) = harness(2, &[]) else { return };
+    let ws = WorkspaceId::from("ws-home-idle");
+    let home_id = intent_core::HomeId::from("home-idle-test");
+    let home_ref = intent_core::node_link::HomeRef {
+        workspace_id: ws.clone(),
+        home_id: home_id.clone(),
+    };
+    let setup_marker = "home-setup-ran";
+    let make_open = || intent_core::node_link::HomeOpen {
+        request_id: intent_core::node_link::LinkId::new_v4(),
+        workspace_id: ws.clone(),
+        home_id: home_id.clone(),
+        base_commit: "0".repeat(40),
+        repo_key: "repo".into(),
+        checkout: intent_core::node_link::PreparedCheckout {
+            submodules: Vec::new(),
+            setup: Some(intent_core::node_link::SetupCommand {
+                script: format!("printf '+' >> {setup_marker}"),
+                timeout_secs: Some(30),
+                branch_name: "main".into(),
+                source_branch: "main".into(),
+            }),
+        },
+        restore: None,
+    };
+    let make_home_launch = |id: &str, load_recorded: bool| {
+        let mut cmd = launch(id);
+        cmd.workspace_id = ws.clone();
+        cmd.checkout_of = Some(intent_core::node_link::CheckoutOf::Home(home_ref.clone()));
+        cmd.load_recorded_session = Some(load_recorded);
+        cmd
+    };
+    let echoed = |all: &[JournalRecord], turn: &str, expected: &str| {
+        all.iter().any(|r| {
+            r.turn_id.as_deref() == Some(turn)
+                && matches!(&r.body, JournalBody::Notification { notification }
+                    if notification.to_string().contains(expected))
+        })
+    };
+
+    // 1. Open home and run a first agent inside it.
+    let opened = h.runner.home_open(make_open()).await;
+    assert_eq!(
+        opened.outcome,
+        intent_core::node_link::HomeOpenOutcome::Ready
+    );
+    wait_for(&h.runner, "initial home setup", |r| {
+        matches!(r.body, JournalBody::SetupFinished { .. })
+    })
+    .await;
+
+    let resuming_agent = AgentId::from("home-agent-1");
+    h.runner
+        .launch(make_home_launch(&resuming_agent.0, false))
+        .await;
+    h.runner
+        .prompt(&resuming_agent, "t1".into(), text("hi"))
+        .await;
+    wait_for(&h.runner, "t1", turn_ended(&resuming_agent.0, "t1")).await;
+
+    // 2. Active agent blocks idle home purge.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let cutoff = old + std::time::Duration::from_secs(86_400);
+    h.checkouts.touch_home(&home_id, old);
+    let blocked = h
+        .runner
+        .purge_idle_homes(cutoff, "2026-12-10T00:00:00Z")
+        .await;
+    assert_eq!(blocked.purged_homes, 0, "busy home with live agent kept");
+
+    tokio::time::timeout(wait(), h.runner.stop(&resuming_agent).wait())
+        .await
+        .unwrap();
+
+    // 3. In-flight home call also blocks idle home purge.
+    h.checkouts.touch_home(&home_id, old);
+    let call_id = intent_core::node_link::LinkId::new_v4();
+    let _rx = h
+        .runner
+        .begin_home_call(call_id, home_id.clone(), NodeCounter(1))
+        .expect("register home call");
+    let blocked_call = h
+        .runner
+        .purge_idle_homes(cutoff, "2026-12-10T00:00:00Z")
+        .await;
+    assert_eq!(
+        blocked_call.purged_homes, 0,
+        "in-flight home call blocks purge"
+    );
+    lock(&h.runner.inner.home_calls).remove(&call_id);
+
+    // 4. Offline idle purge removes the home checkout and writes `idle-purged`.
+    let purged = h
+        .runner
+        .purge_idle_homes(cutoff, "2026-12-10T00:00:00Z")
+        .await;
+    assert_eq!(purged.purged_homes, 1);
+    assert!(h.checkouts.existing_home(&home_id).is_none());
+    assert!(h.checkouts.read_home_idle_purge(&home_id).is_some());
+
+    // 5. Reopen home -> recreates checkout, re-runs setup, records recreation event.
+    let reopened = h.runner.home_open(make_open()).await;
+    assert_eq!(
+        reopened.outcome,
+        intent_core::node_link::HomeOpenOutcome::Ready
+    );
+    let mut appended = h.runner.appended();
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        let all = records(&h.runner).await;
+        if all
+            .iter()
+            .filter(|r| matches!(r.body, JournalBody::SetupFinished { .. }))
+            .count()
+            >= 2
+        {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            tokio::time::timeout(remaining, appended.changed())
+                .await
+                .is_ok(),
+            "timed out waiting for second home setup; journal: {all:#?}"
+        );
+    }
+    let wt = h.checkouts.existing_home(&home_id).expect("home recreated");
+    assert_eq!(std::fs::read_to_string(wt.join(setup_marker)).unwrap(), "+");
+    assert!(h.checkouts.read_home_idle_purge(&home_id).is_none());
+    assert!(h.checkouts.home_recreated_from_purge(&home_id).is_some());
+
+    // 6. Resuming agent gets the notice (with setup re-run) on its first turn.
+    h.runner
+        .launch(make_home_launch(&resuming_agent.0, true))
+        .await;
+    h.runner
+        .prompt(&resuming_agent, "t2".into(), text("resume"))
+        .await;
+    let all = wait_for(&h.runner, "t2", turn_ended(&resuming_agent.0, "t2")).await;
+    assert!(
+        echoed(
+            &all,
+            "t2",
+            "automatically purged after being idle and has been recreated"
+        ),
+        "resuming home agent must receive purge notice: {all:#?}"
+    );
+    assert!(
+        echoed(&all, "t2", "The workspace setup script ran again here"),
+        "home agent notice must mention setup re-run: {all:#?}"
+    );
+    tokio::time::timeout(wait(), h.runner.stop(&resuming_agent).wait())
+        .await
+        .unwrap();
+
+    // 7. Brand-new agent created after recreation must NOT get the purge notice.
+    let fresh_agent = AgentId::from("home-agent-new");
+    h.runner
+        .launch(make_home_launch(&fresh_agent.0, false))
+        .await;
+    h.runner
+        .prompt(&fresh_agent, "t3".into(), text("new agent"))
+        .await;
+    let all = wait_for(&h.runner, "t3", turn_ended(&fresh_agent.0, "t3")).await;
+    assert!(
+        !echoed(&all, "t3", "automatically purged"),
+        "brand-new agent in recreated home must not get purge notice: {all:#?}"
+    );
+    tokio::time::timeout(wait(), h.runner.stop(&fresh_agent).wait())
+        .await
+        .unwrap();
+}
+
+/// Regression: `purge_idle_homes` must hold `home_opens` until the checkout
+/// is deleted on disk so a concurrent `home_open` cannot reopen the old
+/// checkout and have it deleted out from under it; also verifies `home_push`
+/// succeeds cleanly on an idle-purged leased home.
+#[tokio::test]
+async fn idle_home_purge_holds_home_opens_and_home_push_handles_purged_home() {
+    let Some(h) = harness(1, &[]) else { return };
+    let ws = WorkspaceId::from("ws-home-race");
+    let home_id = intent_core::HomeId::from("home-race-1");
+    let make_open = || intent_core::node_link::HomeOpen {
+        request_id: intent_core::node_link::LinkId::new_v4(),
+        workspace_id: ws.clone(),
+        home_id: home_id.clone(),
+        base_commit: "0".repeat(40),
+        repo_key: "repo".into(),
+        checkout: intent_core::node_link::PreparedCheckout {
+            submodules: Vec::new(),
+            setup: None,
+        },
+        restore: None,
+    };
+
+    let opened = h.runner.home_open(make_open()).await;
+    assert_eq!(
+        opened.outcome,
+        intent_core::node_link::HomeOpenOutcome::Ready
+    );
+    wait_for(&h.runner, "initial home setup", |r| {
+        matches!(r.body, JournalBody::SetupFinished { .. })
+    })
+    .await;
+
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let cutoff = old + std::time::Duration::from_secs(86_400);
+    h.checkouts.touch_home(&home_id, old);
+
+    // Pause `purge_idle_homes` right after removing from `homes.open` and
+    // before deleting the checkout on disk.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *h.checkouts.hold_home_purge.lock().unwrap() = Some((entered_tx, release_rx));
+
+    let runner_for_purge = h.runner.clone();
+    let purge_task = tokio::spawn(async move {
+        runner_for_purge
+            .purge_idle_homes(cutoff, "2026-12-10T00:00:00Z")
+            .await
+    });
+    tokio::time::timeout(wait(), entered_rx)
+        .await
+        .expect("purge_idle_homes reached pause point")
+        .unwrap();
+
+    // Concurrent `home_open` must block on `home_opens` while purge is paused.
+    let runner_for_open = h.runner.clone();
+    let open_frame = make_open();
+    let mut open_task = tokio::spawn(async move { runner_for_open.home_open(open_frame).await });
+    assert!(
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(80)),
+            &mut open_task,
+        )
+        .await
+        .is_err(),
+        "home_open must wait until disk purge completes"
+    );
+
+    // Release purge -> purge finishes first, then `home_open` recreates the
+    // checkout cleanly without losing its directory on disk.
+    release_tx.send(()).unwrap();
+    let report = tokio::time::timeout(wait(), purge_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.purged_homes, 1);
+
+    let reopened = tokio::time::timeout(wait(), open_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reopened.outcome,
+        intent_core::node_link::HomeOpenOutcome::Ready
+    );
+    let worktree = h
+        .checkouts
+        .existing_home(&home_id)
+        .expect("recreated checkout must remain intact on disk");
+    assert!(worktree.is_dir());
+    assert!(
+        h.checkouts.home_recreated_from_purge(&home_id).is_some(),
+        "home_open after purge must record recreation event"
+    );
+
+    // Wait for setup to settle, backdate and purge again, then verify
+    // `home_push` succeeds on the idle-purged leased home without failing with
+    // `node-home-unknown`, while an unleased/other-workspace home still fails.
+    let mut appended = h.runner.appended();
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        let all = records(&h.runner).await;
+        if all
+            .iter()
+            .filter(|r| matches!(r.body, JournalBody::SetupFinished { .. }))
+            .count()
+            >= 2
+        {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            tokio::time::timeout(remaining, appended.changed())
+                .await
+                .is_ok(),
+            "timed out waiting for second setup"
+        );
+    }
+    h.checkouts.touch_home(&home_id, old);
+    let purged_again = h
+        .runner
+        .purge_idle_homes(cutoff, "2026-12-10T01:00:00Z")
+        .await;
+    assert_eq!(purged_again.purged_homes, 1);
+    assert!(h.checkouts.existing_home(&home_id).is_none());
+
+    let push_reply = h
+        .runner
+        .home_push(intent_core::node_link::HomePush {
+            request_id: intent_core::node_link::LinkId::new_v4(),
+            workspace_id: ws.clone(),
+            home_id: home_id.clone(),
+        })
+        .await;
+    assert_eq!(
+        push_reply.outcome,
+        intent_core::node_link::HomePushOutcome::Pushed,
+        "home_push on idle-purged leased home should succeed: {push_reply:?}"
+    );
+    assert!(
+        h.checkouts.existing_home(&home_id).is_none(),
+        "home_push on idle-purged home should not unnecessarily reopen it"
+    );
+
+    let wrong_ws_push = h
+        .runner
+        .home_push(intent_core::node_link::HomePush {
+            request_id: intent_core::node_link::LinkId::new_v4(),
+            workspace_id: WorkspaceId::from("other-ws"),
+            home_id: home_id.clone(),
+        })
+        .await;
+    assert_eq!(
+        wrong_ws_push.outcome,
+        intent_core::node_link::HomePushOutcome::Failed
+    );
+}
+
+/// Regression: `sweep_checkouts` must wait while `purge_idle_agents` holds
+/// `state.sweeping` for the same agent instead of overlapping and clearing
+/// `state.sweeping` prematurely.
+#[tokio::test]
+async fn idle_agent_purge_and_bind_sweep_do_not_overlap_on_sweeping() {
+    let Some(h) = harness(1, &[]) else { return };
+    let agent_id = AgentId::from("sweep-race-agent");
+    h.runner.launch(launch(&agent_id.0)).await;
+    h.runner.prompt(&agent_id, "t1".into(), text("hi")).await;
+    wait_for(&h.runner, "t1", turn_ended(&agent_id.0, "t1")).await;
+    tokio::time::timeout(wait(), h.runner.stop(&agent_id).wait())
+        .await
+        .unwrap();
+
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let cutoff = old + std::time::Duration::from_secs(86_400);
+    h.checkouts.touch_agent(&agent_id, old);
+    let candidates = h.runner.sweep_candidates(&[]);
+    assert_eq!(candidates, vec![agent_id.clone()]);
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *h.checkouts.hold_agent_purge.lock().unwrap() = Some((entered_tx, release_rx));
+
+    let runner_for_purge = h.runner.clone();
+    let purge_task = tokio::spawn(async move {
+        runner_for_purge
+            .purge_idle_agents(cutoff, "2026-12-10T00:00:00Z")
+            .await
+    });
+    tokio::time::timeout(wait(), entered_rx)
+        .await
+        .expect("purge_idle_agents reached pause point")
+        .unwrap();
+    assert!(lock(&h.runner.inner.state).sweeping.contains(&agent_id));
+
+    let runner_for_sweep = h.runner.clone();
+    let mut sweep_task =
+        tokio::spawn(async move { runner_for_sweep.sweep_checkouts(candidates).await });
+    assert!(
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(80)),
+            &mut sweep_task,
+        )
+        .await
+        .is_err(),
+        "sweep_checkouts must wait while purge_idle_agents holds state.sweeping"
+    );
+    assert!(
+        lock(&h.runner.inner.state).sweeping.contains(&agent_id),
+        "state.sweeping must remain held until purge_idle_agents finishes"
+    );
+
+    release_tx.send(()).unwrap();
+    let report = tokio::time::timeout(wait(), purge_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.purged_agents, 1);
+    let swept = tokio::time::timeout(wait(), sweep_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(swept, vec![agent_id.clone()]);
+    assert!(!lock(&h.runner.inner.state).sweeping.contains(&agent_id));
+}
+
+/// Regression: acknowledging the idle-purge notice must happen only after
+/// `intent_acp::session::prompt` succeeds, so a failed first turn preserves
+/// the notice across both a subsequent resume and an in-session retry.
+#[tokio::test]
+async fn idle_purge_notice_survives_failed_first_prompt_for_resume_and_retry() {
+    let Some(h) = harness(1, &[]) else { return };
+    let agent_id = AgentId::from("fail-prompt-agent");
+    let echoed = |all: &[JournalRecord], turn: &str, expected: &str| {
+        all.iter().any(|r| {
+            r.turn_id.as_deref() == Some(turn)
+                && matches!(&r.body, JournalBody::Notification { notification }
+                    if notification.to_string().contains(expected))
+        })
+    };
+
+    h.runner.launch(launch(&agent_id.0)).await;
+    h.runner
+        .prompt(&agent_id, "t1".into(), text("initial"))
+        .await;
+    wait_for(&h.runner, "t1", turn_ended(&agent_id.0, "t1")).await;
+    tokio::time::timeout(wait(), h.runner.stop(&agent_id).wait())
+        .await
+        .unwrap();
+
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let cutoff = old + std::time::Duration::from_secs(86_400);
+    h.checkouts.touch_agent(&agent_id, old);
+    let purged = h
+        .runner
+        .purge_idle_agents(cutoff, "2026-12-10T00:00:00Z")
+        .await;
+    assert_eq!(purged.purged_agents, 1);
+    assert!(h.checkouts.has_agent_idle_purge(&agent_id));
+
+    // Relaunch and trigger a failed first turn (`@fail-turn` is an unknown directive).
+    h.runner.launch(launch(&agent_id.0)).await;
+    h.runner
+        .prompt(&agent_id, "t2-fail".into(), text("@fail-turn"))
+        .await;
+    let all = wait_for(&h.runner, "t2-fail", turn_ended(&agent_id.0, "t2-fail")).await;
+    assert!(
+        all.iter().any(|r| {
+            r.turn_id.as_deref() == Some("t2-fail")
+                && matches!(
+                    &r.body,
+                    JournalBody::TurnEnded {
+                        error: Some(err),
+                        ..
+                    } if err.contains("node-turn-failed")
+                )
+        }),
+        "expected failed turn: {all:#?}"
+    );
+    assert!(
+        h.checkouts.has_agent_idle_purge(&agent_id),
+        "idle-purged marker must remain after a failed first prompt"
+    );
+
+    // Stop and resume: a failed turn in the resumed session also keeps the
+    // marker, and a succeeding retry in the same session delivers the notice
+    // and clears the marker.
+    tokio::time::timeout(wait(), h.runner.stop(&agent_id).wait())
+        .await
+        .unwrap();
+    h.runner.launch(launch(&agent_id.0)).await;
+    h.runner
+        .prompt(&agent_id, "t3-fail".into(), text("@fail-turn"))
+        .await;
+    wait_for(&h.runner, "t3-fail", turn_ended(&agent_id.0, "t3-fail")).await;
+    assert!(
+        h.checkouts.has_agent_idle_purge(&agent_id),
+        "idle-purged marker must still remain after a second failed prompt"
+    );
+
+    h.runner
+        .prompt(&agent_id, "t4-ok".into(), text("hello after failures"))
+        .await;
+    let all = wait_for(&h.runner, "t4-ok", turn_ended(&agent_id.0, "t4-ok")).await;
+    assert!(
+        echoed(
+            &all,
+            "t4-ok",
+            "automatically purged after being idle and has been recreated"
+        ),
+        "notice must be delivered on the first succeeding prompt: {all:#?}"
+    );
+    assert!(
+        !h.checkouts.has_agent_idle_purge(&agent_id),
+        "idle-purged marker must clear once prompt delivery succeeds"
+    );
+    tokio::time::timeout(wait(), h.runner.stop(&agent_id).wait())
+        .await
+        .unwrap();
+}
+
+/// A steer request id is run once: a resend after a link drop waits for and
+/// gets the first answer, and the ledger forgets the oldest ids past its
+/// bound.
+#[tokio::test]
+async fn a_resent_steer_gets_the_first_answer_without_running_again() {
+    let mut ledger = SteerLedger::default();
+    let id = intent_core::node_link::LinkId::new_v4();
+    let SteerClaim::First(first) = ledger.claim(id) else {
+        panic!("a new request id runs");
+    };
+    let SteerClaim::Seen(mut resent) = ledger.claim(id) else {
+        panic!("a resent request id never runs again");
+    };
+    let answer = SteerReply {
+        request_id: id,
+        injected: true,
+        error: None,
+    };
+    let waiter = tokio::spawn(async move {
+        resent
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|reply| reply.clone())
+    });
+    first.send_replace(Some(answer.clone()));
+    assert_eq!(waiter.await.unwrap(), Some(answer));
+
+    for _ in 0..REMEMBERED_STEERS {
+        let _ = ledger.claim(intent_core::node_link::LinkId::new_v4());
+    }
+    assert!(
+        matches!(ledger.claim(id), SteerClaim::First(_)),
+        "the oldest id is forgotten past the bound"
+    );
 }

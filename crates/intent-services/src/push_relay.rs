@@ -11,15 +11,15 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use intent_core::events::{
     AGENT_DELETED, AGENT_IDLE, AGENT_RENAMED, AGENT_STARTED, AGENT_STATUS_CHANGED,
-    SETTINGS_CHANGED, WORKSPACE_ACTIVITY_CHANGED, WORKSPACE_ATTENTION_CHANGED, WORKSPACE_CREATED,
-    WORKSPACE_DELETED, WORKSPACE_DISPLAY_STATUS_CHANGED, WORKSPACE_UPDATED,
+    PRESENCE_CHANGED, SETTINGS_CHANGED, WORKSPACE_ACTIVITY_CHANGED, WORKSPACE_ATTENTION_CHANGED,
+    WORKSPACE_CREATED, WORKSPACE_DELETED, WORKSPACE_DISPLAY_STATUS_CHANGED, WORKSPACE_UPDATED,
 };
 use intent_core::{
     AgentId, Caller, Error, HostRole, PrincipalId, Result, WorkspaceActivity, WorkspaceApi as _,
@@ -29,10 +29,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
+use crate::presence::Desk;
 use crate::{EventBus, Services, SubscriptionFilter};
 use client::{LinkCounts, RelayClient, RelayError};
 use proof::DaemonKey;
-use state::{Facts, IdleAgent, Notice, Pending, Settled, WorkspaceState};
+use state::{DesktopActivity, Facts, IdleAgent, Notice, Pending, Settled, WorkspaceState};
 
 const KEY_ACCOUNT: &str = "push.relay.daemonKey";
 const STATE_ACCOUNT: &str = "push.relay.state";
@@ -40,6 +41,15 @@ const STATE_ACCOUNT: &str = "push.relay.state";
 const MAX_WORKSPACES: usize = 500;
 const IDLE_RECHECK: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
+
+/// The per-tenant lease scope that keeps at most one push publisher running.
+pub use crate::work_leases::PUSH_PUBLISHER_LEASE_SCOPE;
+/// The lease key for [`PUSH_PUBLISHER_LEASE_SCOPE`] (one per tenant).
+pub const PUSH_PUBLISHER_LEASE_KEY: &str = "";
+/// TTL of the `push-publisher` lease (`LeaseKeeper` renews at half TTL).
+pub const PUSH_PUBLISHER_LEASE_TTL: Duration = crate::work_leases::WORK_LEASE_TTL;
+/// How often a standby push publisher retries acquiring the lease.
+pub const PUSH_PUBLISHER_LEASE_RETRY: Duration = Duration::from_secs(30);
 
 const EVENT_TYPES: &[&str] = &[
     WORKSPACE_CREATED,
@@ -54,6 +64,7 @@ const EVENT_TYPES: &[&str] = &[
     AGENT_RENAMED,
     AGENT_DELETED,
     SETTINGS_CHANGED,
+    PRESENCE_CHANGED,
 ];
 
 /// Link bookkeeping kept in the secret store next to the key.
@@ -84,8 +95,14 @@ pub(crate) struct PushRelay {
     publishing: AtomicBool,
     /// The relay's answer to the last publish.
     last_counts: std::sync::Mutex<Option<LinkCounts>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     url: std::sync::Mutex<Option<String>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    lease_ttl: std::sync::Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    lease_retry: std::sync::Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    lease_loss: std::sync::Mutex<Option<Arc<intent_store::LeaseLoss>>>,
 }
 
 /// `subject` for a principal: the relay stores it so the daemon can revoke
@@ -103,13 +120,65 @@ fn next_backoff(current: Duration) -> Duration {
 }
 
 impl Services {
-    #[cfg_attr(not(test), expect(clippy::unused_self))]
+    #[cfg_attr(not(any(test, feature = "test-hooks")), expect(clippy::unused_self))]
     fn push_relay_url(&self) -> String {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(url) = self.push_relay.url.lock().unwrap().clone() {
             return url;
         }
         client::relay_url()
+    }
+
+    #[cfg_attr(not(any(test, feature = "test-hooks")), expect(clippy::unused_self))]
+    fn push_publisher_lease_ttl(&self) -> Duration {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(ttl) = *self.push_relay.lease_ttl.lock().unwrap() {
+            return ttl;
+        }
+        PUSH_PUBLISHER_LEASE_TTL
+    }
+
+    #[cfg_attr(not(any(test, feature = "test-hooks")), expect(clippy::unused_self))]
+    fn push_publisher_lease_retry(&self) -> Duration {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(retry) = *self.push_relay.lease_retry.lock().unwrap() {
+            return retry;
+        }
+        PUSH_PUBLISHER_LEASE_RETRY
+    }
+
+    /// Test seam: route push relay requests to a local fake relay.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_push_relay_url_for_test(&self, url: impl Into<String>) {
+        *self.push_relay.url.lock().unwrap() = Some(url.into());
+    }
+
+    /// Test seam: override the `push-publisher` lease TTL and standby retry
+    /// interval so tests do not wait 30 s.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_push_publisher_lease_timing_for_test(&self, ttl: Duration, retry: Duration) {
+        *self.push_relay.lease_ttl.lock().unwrap() = Some(ttl);
+        *self.push_relay.lease_retry.lock().unwrap() = Some(retry);
+    }
+
+    /// Test seam: the [`intent_store::LeaseLoss`] for the currently held
+    /// `push-publisher` lease, if this process holds it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn push_publisher_lease_loss_for_test(&self) -> Option<Arc<intent_store::LeaseLoss>> {
+        self.push_relay.lease_loss.lock().unwrap().clone()
+    }
+
+    /// Test seam: whether this process's push publisher is currently online
+    /// and publishing.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_push_publishing_for_test(&self) -> bool {
+        self.push_relay.publishing.load(Ordering::Relaxed)
     }
 
     fn push_relay_enabled(&self) -> bool {
@@ -153,17 +222,30 @@ impl Services {
             );
         }
         let current = slot.get_or_insert_with(Persisted::default);
-        let before = current.clone();
-        let out = f(current);
-        if *current != before {
-            let text = serde_json::to_string(current)
+        let mut next = current.clone();
+        let out = f(&mut next);
+        if next != *current {
+            let text = serde_json::to_string(&next)
                 .map_err(|e| Error::Internal(format!("push relay state: {e}")))?;
-            if let Err(e) = self.secrets.store(STATE_ACCOUNT, &text).await {
-                *current = before;
-                return Err(e);
-            }
+            self.secrets.store(STATE_ACCOUNT, &text).await?;
+            *current = next;
         }
         Ok(out)
+    }
+
+    /// Whether a linked person is at a computer with Intent open.
+    async fn push_desk(&self) -> Desk {
+        let principals = self
+            .push_persisted(|p| {
+                p.principals
+                    .iter()
+                    .filter(|(subject, _)| p.links.contains(*subject))
+                    .map(|(_, id)| PrincipalId::from(id.as_str()))
+                    .collect::<HashSet<_>>()
+            })
+            .await
+            .unwrap_or_default();
+        self.presence_desk(&principals)
     }
 
     async fn push_ensure_registered(
@@ -380,9 +462,14 @@ impl Services {
     }
 
     /// Spawn the publisher. It does nothing until the relay is enabled and a
-    /// link exists.
+    /// link exists, and publishes only while holding the per-tenant
+    /// `push-publisher` lease. Refused on a replica
+    /// ([`Self::refuse_owner_start`]).
     #[must_use]
     pub fn spawn_push_publisher(&self) -> tokio::task::JoinHandle<()> {
+        if self.refuse_owner_start("spawn_push_publisher") {
+            return intent_core::spawn_daemon(async {});
+        }
         let Some(bus) = self.event_bus.clone() else {
             return intent_core::spawn_daemon(async {});
         };
@@ -391,6 +478,117 @@ impl Services {
     }
 
     async fn push_publisher_loop(&self, bus: &EventBus) {
+        let ttl = self.push_publisher_lease_ttl();
+        let retry = self.push_publisher_lease_retry();
+        loop {
+            if self.settings_tasks.is_closed() {
+                break;
+            }
+            let keeper = match intent_store::LeaseKeeper::acquire(
+                &self.store,
+                PUSH_PUBLISHER_LEASE_SCOPE,
+                PUSH_PUBLISHER_LEASE_KEY,
+                ttl,
+            )
+            .await
+            {
+                Ok(Some(keeper)) => keeper,
+                Ok(None) => {
+                    self.push_relay.publishing.store(false, Ordering::Relaxed);
+                    tracing::debug!(
+                        scope = PUSH_PUBLISHER_LEASE_SCOPE,
+                        "push publisher lease held by another process; retrying"
+                    );
+                    tokio::select! {
+                        biased;
+                        () = self.settings_tasks.closed() => break,
+                        () = tokio::time::sleep(retry) => continue,
+                    }
+                }
+                Err(e) => {
+                    self.push_relay.publishing.store(false, Ordering::Relaxed);
+                    tracing::debug!(
+                        scope = PUSH_PUBLISHER_LEASE_SCOPE,
+                        error = %e,
+                        "push publisher lease acquire failed; retrying"
+                    );
+                    tokio::select! {
+                        biased;
+                        () = self.settings_tasks.closed() => break,
+                        () = tokio::time::sleep(retry) => continue,
+                    }
+                }
+            };
+
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                let loss = Arc::new(keeper.loss_for_tests(&self.store));
+                *self.push_relay.lease_loss.lock().unwrap() = Some(loss);
+            }
+
+            let fence = keeper.fence();
+            // Clear any cached link bookkeeping and dormant flag before
+            // starting a fresh lease session so links created or revoked by a
+            // previous holder are read from the secret store and published.
+            *self.push_relay.persisted.lock().await = None;
+            self.push_relay.dormant.store(false, Ordering::Relaxed);
+            let stop = keeper
+                .guard_writes(self.run_push_publisher_under_lease(bus, &fence))
+                .await;
+
+            self.push_relay.publishing.store(false, Ordering::Relaxed);
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                *self.push_relay.lease_loss.lock().unwrap() = None;
+            }
+
+            match stop {
+                PublisherStop::Shutdown => {
+                    keeper.release(&self.store).await;
+                    break;
+                }
+                PublisherStop::LeaseLost => {
+                    tracing::info!(
+                        scope = PUSH_PUBLISHER_LEASE_SCOPE,
+                        reason = fence.reason().as_deref().unwrap_or("unknown"),
+                        "push publisher lost its lease; stepping down"
+                    );
+                    *self.push_relay.persisted.lock().await = None;
+                    drop(keeper);
+                    tokio::select! {
+                        biased;
+                        () = self.settings_tasks.closed() => break,
+                        () = tokio::time::sleep(retry) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    async fn under_push_lease<T>(
+        &self,
+        fence: &intent_store::LeaseFence,
+        fut: impl std::future::Future<Output = T>,
+    ) -> std::result::Result<T, PublisherStop> {
+        if self.settings_tasks.is_closed() {
+            return Err(PublisherStop::Shutdown);
+        }
+        if fence.is_fired() {
+            return Err(PublisherStop::LeaseLost);
+        }
+        tokio::select! {
+            biased;
+            () = self.settings_tasks.closed() => Err(PublisherStop::Shutdown),
+            () = fence.fired() => Err(PublisherStop::LeaseLost),
+            out = fut => Ok(out),
+        }
+    }
+
+    async fn run_push_publisher_under_lease(
+        &self,
+        bus: &EventBus,
+        fence: &intent_store::LeaseFence,
+    ) -> PublisherStop {
         let mut sub = bus.subscribe(SubscriptionFilter {
             event_types: EVENT_TYPES.iter().map(|t| (*t).to_string()).collect(),
             ..Default::default()
@@ -398,14 +596,32 @@ impl Services {
         let mut revocations = Some(self.principal_revocations.subscribe());
         let mut publisher = Publisher::default();
         let mut revocation_retry: Option<(Instant, Duration)> = None;
-        self.push_reconcile_links().await;
-        if !self.push_flush_revocations().await {
-            revocation_retry = Some((
-                Instant::now() + Duration::from_secs(1),
-                Duration::from_secs(1),
-            ));
+        if let Err(stop) = self
+            .under_push_lease(fence, self.push_reconcile_links())
+            .await
+        {
+            return stop;
+        }
+        match self
+            .under_push_lease(fence, self.push_flush_revocations())
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                revocation_retry = Some((
+                    Instant::now() + Duration::from_secs(1),
+                    Duration::from_secs(1),
+                ));
+            }
+            Err(stop) => return stop,
         }
         loop {
+            if self.settings_tasks.is_closed() {
+                return PublisherStop::Shutdown;
+            }
+            if fence.is_fired() {
+                return PublisherStop::LeaseLost;
+            }
             let (has_links, has_pending) = self
                 .push_persisted(|p| (!p.links.is_empty(), !p.pending_revocations.is_empty()))
                 .await
@@ -421,8 +637,12 @@ impl Services {
                 && has_links;
             if !active && publisher.online {
                 if !self.push_relay_enabled() {
-                    if let Err(e) = self.push_clear_all().await {
-                        tracing::debug!(error = %e, "push relay clear on disable failed");
+                    match self.under_push_lease(fence, self.push_clear_all()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            tracing::debug!(error = %e, "push relay clear on disable failed");
+                        }
+                        Err(stop) => return stop,
                     }
                 }
                 publisher.go_offline(Duration::ZERO);
@@ -445,14 +665,18 @@ impl Services {
             if let Some((at, _)) = revocation_retry {
                 wake = wake.min(at);
             }
+            if let Some(at) = publisher.desktop.expires_at().filter(|_| active) {
+                wake = wake.min(at);
+            }
             tokio::select! {
                 biased;
-                () = self.settings_tasks.closed() => break,
+                () = self.settings_tasks.closed() => return PublisherStop::Shutdown,
+                () = fence.fired() => return PublisherStop::LeaseLost,
                 events = sub.recv() => {
-                    let Some(events) = events else { break };
+                    let Some(events) = events else { return PublisherStop::Shutdown };
                     if active && publisher.online {
-                        for event in events {
-                            publisher.note(&event, Instant::now());
+                        for event in events.iter().filter(|e| e.event_type != PRESENCE_CHANGED) {
+                            publisher.note(event, Instant::now());
                         }
                     }
                 }
@@ -464,12 +688,27 @@ impl Services {
                 } => match revoked {
                     Ok(r) => {
                         let subject = subject_for(&r.principal_id);
-                        if !self.push_queue_revocation(subject).await.unwrap_or(false) {
-                            revocation_retry.get_or_insert((Instant::now() + Duration::from_secs(1), Duration::from_secs(1)));
+                        match self
+                            .under_push_lease(fence, self.push_queue_revocation(subject))
+                            .await
+                        {
+                            Ok(Ok(true)) => {}
+                            Ok(Ok(false) | Err(_)) => {
+                                revocation_retry.get_or_insert((
+                                    Instant::now() + Duration::from_secs(1),
+                                    Duration::from_secs(1),
+                                ));
+                            }
+                            Err(stop) => return stop,
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        self.push_reconcile_links().await;
+                        if let Err(stop) = self
+                            .under_push_lease(fence, self.push_reconcile_links())
+                            .await
+                        {
+                            return stop;
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => revocations = None,
                 },
@@ -478,12 +717,17 @@ impl Services {
             }
             if let Some((at, backoff)) = revocation_retry {
                 if Instant::now() >= at {
-                    revocation_retry = if self.push_flush_revocations().await {
-                        None
-                    } else {
-                        let backoff = next_backoff(backoff);
-                        Some((Instant::now() + backoff, backoff))
-                    };
+                    match self
+                        .under_push_lease(fence, self.push_flush_revocations())
+                        .await
+                    {
+                        Ok(true) => revocation_retry = None,
+                        Ok(false) => {
+                            let backoff = next_backoff(backoff);
+                            revocation_retry = Some((Instant::now() + backoff, backoff));
+                        }
+                        Err(stop) => return stop,
+                    }
                 }
             }
             // Re-read enabled/dormant/links after waking so disabling the relay
@@ -497,39 +741,59 @@ impl Services {
                 && has_links_now;
             if !active {
                 if publisher.online && !self.push_relay_enabled() {
-                    if let Err(e) = self.push_clear_all().await {
-                        tracing::debug!(error = %e, "push relay clear on disable failed");
+                    match self.under_push_lease(fence, self.push_clear_all()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            tracing::debug!(error = %e, "push relay clear on disable failed");
+                        }
+                        Err(stop) => return stop,
                     }
                 }
                 publisher.go_offline(Duration::ZERO);
+                publisher.desktop = DesktopActivity::default();
                 self.push_relay.publishing.store(false, Ordering::Relaxed);
                 continue;
             }
+            let desk = self.push_desk().await;
+            if publisher.desktop.observe(desk, Instant::now()) && publisher.online {
+                publisher.republish_running(Instant::now());
+            }
             if !publisher.online {
                 if publisher.next_sync.is_none_or(|at| Instant::now() >= at) {
-                    match self.push_sync_all(&mut publisher).await {
-                        Ok(()) => {
+                    match self
+                        .under_push_lease(fence, self.push_sync_all(&mut publisher))
+                        .await
+                    {
+                        Ok(Ok(())) => {
                             publisher.online = true;
                             self.push_relay.publishing.store(true, Ordering::Relaxed);
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             tracing::debug!(error = %e, "push relay full publish failed");
                             publisher.go_offline(next_backoff(publisher.backoff));
                         }
+                        Err(stop) => return stop,
                     }
                 }
                 continue;
             }
             for (workspace, idle) in publisher.pending.take_due(Instant::now()) {
-                if let Err(e) = self
-                    .push_publish_one(&mut publisher, &workspace, &idle)
+                match self
+                    .under_push_lease(
+                        fence,
+                        self.push_publish_one(&mut publisher, &workspace, &idle),
+                    )
                     .await
                 {
-                    tracing::debug!(error = %e, workspace = %workspace.0, "push relay publish failed");
-                    if e.is_transient() {
-                        publisher.go_offline(next_backoff(publisher.backoff));
-                        break;
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::debug!(error = %e, workspace = %workspace.0, "push relay publish failed");
+                        if e.is_transient() {
+                            publisher.go_offline(next_backoff(publisher.backoff));
+                            break;
+                        }
                     }
+                    Err(stop) => return stop,
                 }
             }
         }
@@ -563,6 +827,7 @@ impl Services {
                 Vec::new()
             };
             let mut state = state::build_state(ws, &agents, &now);
+            state.desktop_active = publisher.desktop.active();
             state.running = publisher.settled.running(
                 &ws.id,
                 state.running,
@@ -615,6 +880,7 @@ impl Services {
         let agents = self.agent_list(workspace.clone()).await.unwrap_or_default();
         let now = intent_core::now_iso();
         let mut next = state::build_state(&ws, &agents, &now);
+        next.desktop_active = publisher.desktop.active();
         let facts = Facts::of(&ws);
         let transition =
             state::transition_notice(publisher.facts.insert(workspace.clone(), facts), facts);
@@ -680,6 +946,14 @@ impl Services {
     }
 }
 
+/// Why a held-lease publishing session ended.
+enum PublisherStop {
+    /// The daemon/tenant is shutting down cleanly: release the lease at once.
+    Shutdown,
+    /// The `push-publisher` lease was lost: step down and retry acquire later.
+    LeaseLost,
+}
+
 /// Publisher loop state.
 #[derive(Default)]
 struct Publisher {
@@ -692,6 +966,7 @@ struct Publisher {
     /// Last published state per workspace, without its notice.
     sent: HashMap<WorkspaceId, WorkspaceState>,
     settled: Settled,
+    desktop: DesktopActivity,
 }
 
 impl Publisher {
@@ -700,6 +975,17 @@ impl Publisher {
         self.backoff = backoff;
         self.next_sync = Some(Instant::now() + backoff);
         self.pending.clear();
+    }
+
+    /// Publish every running workspace again, so the relay sees the new
+    /// `desktopActive`. Idle rows get it with their next change, and the
+    /// phone only reads it on running rows and notices.
+    fn republish_running(&mut self, now: Instant) {
+        for (workspace, state) in &self.sent {
+            if state.running {
+                self.pending.note(workspace.clone(), now, None);
+            }
+        }
     }
 
     fn note(&mut self, event: &intent_core::Event, now: Instant) {

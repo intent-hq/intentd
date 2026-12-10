@@ -210,9 +210,11 @@ fn client_config(fingerprint: &str) -> Arc<ClientConfig> {
 /// The returned guard removes the dir on drop (including on panic); set
 /// `INTENTD_TEST_KEEP_TMP` (non-empty) to keep it around for debugging.
 fn test_tempdir(prefix: &str) -> tempfile::TempDir {
+    // Canonical root: macOS temp folders sit under the /var symlink.
+    let root = intent_core::canonicalize(std::env::temp_dir()).expect("canonical temp root");
     let mut dir = tempfile::Builder::new()
         .prefix(prefix)
-        .tempdir()
+        .tempdir_in(root)
         .expect("create test tempdir");
     if std::env::var_os("INTENTD_TEST_KEEP_TMP").is_some_and(|v| !v.is_empty()) {
         dir.disable_cleanup(true);
@@ -268,11 +270,10 @@ async fn make_services(
     if let Some(cache_dir) = models_cache_dir {
         services = services.with_models_cache_dir(&cache_dir);
     }
-    // Mirror the production composition root (main.rs): the AS-3
-    // completion-delivery worker turns agent completion events
-    // (idle/failed/deleted/retired) into watcher wakes. Detached — the task
-    // ends when the bus is dropped with the harness.
-    let _completion_worker = services.spawn_completion_delivery_loop();
+    // Mirror the production composition root (main.rs): the completion job
+    // runner turns agent completion triggers (idle/failed/deleted/retired) into
+    // watcher wakes.
+    let _completion_worker = services.spawn_completion_job_runner_for_test();
     let api: Arc<dyn WorkspaceApi> = Arc::new(services);
     (api, bus, store, registry, dir)
 }
@@ -5542,7 +5543,7 @@ async fn wss_collaborator_steered_agent_runs_host_exec_with_owner_capabilities()
     let mut lines = stdout.lines();
     assert_eq!(lines.next(), Some("steered"), "{body}");
     let printed = lines.next().expect("pwd line");
-    let canonical = std::fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
+    let canonical = intent_core::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
     assert!(
         Path::new(printed) == repo || Path::new(printed) == canonical,
         "host.exec must run in the workspace checkout ({}), got {printed}",
@@ -11574,7 +11575,7 @@ async fn multi_bind_partial_failure_is_all_or_nothing() {
     }
     // Occupy a port on 127.0.0.1 (listening) while keeping ::1 on the same
     // port owned but bindable, then ask for [::1, 127.0.0.1] on it.
-    let (_blocker, _v6_guard, port) = reserve_dual_stack_port_with_v4_blocker();
+    let (_blocker, v6_guard, port) = reserve_dual_stack_port_with_v4_blocker();
 
     let (api, bus, _store, _registry, dir) = make_services(None, None).await;
     let tls = ensure_tls_certificate(dir.path()).expect("cert");
@@ -11590,6 +11591,9 @@ async fn multi_bind_partial_failure_is_all_or_nothing() {
         ..WsOptions::default()
     };
     let ws = WsApiServer::new(api, bus, &tls, &token_store, opts, None).expect("server");
+    // BSD SO_REUSEADDR never shares a bound endpoint, so on macOS the guard
+    // would fail the server's own ::1 bind: release it just before.
+    let _v6_guard = (!cfg!(target_os = "macos")).then_some(v6_guard);
     let err = ws
         .start()
         .await
@@ -15489,7 +15493,7 @@ async fn wss_git_agent_commit_rejects_registered_root_in_files_and_accepts_git_r
     let root = intent_core::WorkspaceGitRoot {
         id: intent_core::WorkspaceGitRootId::new(),
         workspace_id: WorkspaceId::from(ws_id.as_str()),
-        path: std::fs::canonicalize(&sub)
+        path: intent_core::canonicalize(&sub)
             .unwrap()
             .to_string_lossy()
             .into_owned(),
@@ -20549,7 +20553,7 @@ async fn wss_file_place_attachment_round_trip() {
 
     let ws = WorkspaceId::new();
     let dir = test_tempdir("intentd-wss-placeatt-");
-    let root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
+    let root = intent_core::canonicalize(dir.path()).expect("canonicalize root");
     let mut w = fixture_workspace(&ws);
     w.worktree_path = Some(root.to_string_lossy().into_owned());
     srv.store.insert_workspace(&w).await.expect("insert ws");
@@ -20720,7 +20724,7 @@ async fn wss_file_attachment_idempotency_key_round_trip() {
 
     let ws = WorkspaceId::new();
     let dir = test_tempdir("intentd-wss-attidem-");
-    let root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
+    let root = intent_core::canonicalize(dir.path()).expect("canonicalize root");
     let mut w = fixture_workspace(&ws);
     w.worktree_path = Some(root.to_string_lossy().into_owned());
     srv.store.insert_workspace(&w).await.expect("insert ws");
@@ -21044,7 +21048,7 @@ async fn wss_file_read_chunk_round_trip() {
 
     let ws = WorkspaceId::new();
     let dir = test_tempdir("intentd-wss-readchunk-");
-    let root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
+    let root = intent_core::canonicalize(dir.path()).expect("canonicalize root");
     let mut w = fixture_workspace(&ws);
     w.worktree_path = Some(root.to_string_lossy().into_owned());
     srv.store.insert_workspace(&w).await.expect("insert ws");
@@ -21200,7 +21204,7 @@ async fn wss_file_ops_unknown_workspace_fail_closed() {
     // rejections above are the empty-root guard, not a broken file path.
     let rooted = WorkspaceId::new();
     let dir = test_tempdir("intentd-wss-failclosed-");
-    let root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
+    let root = intent_core::canonicalize(dir.path()).expect("canonicalize root");
     std::fs::write(root.join("ok.txt"), "ok").expect("write fixture");
     let mut w = fixture_workspace(&rooted);
     w.worktree_path = Some(root.to_string_lossy().into_owned());
@@ -21231,7 +21235,7 @@ async fn wss_file_attachment_upload_round_trip() {
 
     let ws = WorkspaceId::new();
     let dir = test_tempdir("intentd-wss-attup-");
-    let root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
+    let root = intent_core::canonicalize(dir.path()).expect("canonicalize root");
     let mut w = fixture_workspace(&ws);
     w.worktree_path = Some(root.to_string_lossy().into_owned());
     srv.store.insert_workspace(&w).await.expect("insert ws");
@@ -23590,9 +23594,9 @@ async fn wss_file_ops_symlink_escape_rejected() {
     let srv = start(WsOptions::default()).await;
 
     let dir = test_tempdir("intentd-wss-symlink-ws-");
-    let root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
+    let root = intent_core::canonicalize(dir.path()).expect("canonicalize root");
     let outside = test_tempdir("intentd-wss-symlink-outside-");
-    let outside_root = std::fs::canonicalize(outside.path()).expect("canonicalize outside");
+    let outside_root = intent_core::canonicalize(outside.path()).expect("canonicalize outside");
     std::fs::write(outside_root.join("secret.txt"), "top secret").expect("write outside fixture");
     std::os::unix::fs::symlink(&outside_root, root.join("escape")).expect("plant escape symlink");
 
@@ -23661,7 +23665,7 @@ async fn wss_file_ops_symlink_escape_rejected() {
 async fn wss_file_list_and_tree_preserve_serialized_shape() {
     let srv = start(WsOptions::default()).await;
     let dir = test_tempdir("intentd-wss-file-enumeration-");
-    let root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
+    let root = intent_core::canonicalize(dir.path()).expect("canonicalize root");
     std::fs::create_dir(root.join("single")).expect("create fixture directory");
     std::fs::write(root.join("single/only.txt"), "x").expect("write fixture file");
 
@@ -23713,7 +23717,7 @@ async fn wss_file_tree_disconnect_keeps_runtime_responsive() {
     });
     let srv = start_with_control(WsOptions::default(), None, None, Some(control)).await;
     let dir = test_tempdir("intentd-wss-file-disconnect-");
-    let root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
+    let root = intent_core::canonicalize(dir.path()).expect("canonicalize root");
     let heavy = root.join("heavy");
     std::fs::create_dir(&heavy).expect("create heavy fixture directory");
     for index in 0..20_000 {

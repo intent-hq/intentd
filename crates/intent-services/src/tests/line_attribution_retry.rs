@@ -246,3 +246,153 @@ async fn a_metadata_write_during_a_recompute_does_not_drop_it() {
         ws.as_str()
     );
 }
+
+#[intent_test_macros::daemon_test]
+async fn line_attribution_debounce_flushes_promptly_on_shutdown() {
+    let (_tmp, services, bus, ws, _other_ws, id) = setup().await;
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        workspace_id: Some(ws.to_string()),
+        ..Default::default()
+    });
+    services.schedule_line_attribution_recompute(&ws, &id);
+    // fixed-deadline: allow — stays under LINE_ATTRIBUTION_DEBOUNCE (5 s)
+    tokio::time::timeout(Duration::from_secs(1), services.shutdown_store_writers())
+        .await
+        .expect("shutdown_store_writers must not wait out LINE_ATTRIBUTION_DEBOUNCE");
+
+    let snapshot = services
+        .store
+        .get_note_line_attribution(&ws, &id)
+        .await
+        .unwrap()
+        .expect("line attribution persisted during shutdown flush");
+    assert_eq!(
+        snapshot.attributions["1"].author.as_ref().unwrap().id,
+        ws.as_str()
+    );
+    let event = attribution_event(&mut sub).await;
+    assert_eq!(event["data"]["workspaceId"], ws.as_str());
+    assert_eq!(event["data"]["noteId"], id.as_str());
+}
+
+#[intent_test_macros::daemon_test]
+async fn last_activity_debounce_flushes_promptly_on_shutdown() {
+    let (_tmp, services, bus, ws, _other_ws, _id) = setup().await;
+    // Give the note a newer updated_at than the workspace's last_activity so
+    // derive_last_activity produces a change to persist and emit.
+    let newer_ts = "2099-01-01T00:00:00Z";
+    sqlx::query("UPDATE note SET updated_at = ? WHERE workspace_id = ?")
+        .bind(newer_ts)
+        .bind(ws.as_str())
+        .execute(services.store.write_pool())
+        .await
+        .unwrap();
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        workspace_id: Some(ws.to_string()),
+        ..Default::default()
+    });
+    services.schedule_last_activity_event(ws.clone());
+    // fixed-deadline: allow — stays under LAST_ACTIVITY_DEBOUNCE_MS (3 s)
+    tokio::time::timeout(Duration::from_secs(1), services.shutdown_store_writers())
+        .await
+        .expect("shutdown_store_writers must not wait out LAST_ACTIVITY_DEBOUNCE_MS");
+
+    let updated = services.store.get_workspace(&ws).await.unwrap();
+    assert_eq!(
+        updated.last_activity.as_deref(),
+        Some(newer_ts),
+        "lastActivity persisted during shutdown flush"
+    );
+    let events = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        sub.recv(),
+    )
+    .await
+    .expect("workspace:updated emitted during shutdown flush")
+    .expect("subscription open");
+    assert!(
+        events.iter().any(|e| {
+            let v = serde_json::to_value(e).unwrap();
+            v["type"] == intent_core::events::WORKSPACE_UPDATED
+                && v["data"]["changes"]["lastActivity"] == newer_ts
+        }),
+        "expected workspace:updated with lastActivity={newer_ts}, got {events:?}"
+    );
+}
+
+#[intent_test_macros::daemon_test]
+async fn idle_debounce_flushes_promptly_on_shutdown() {
+    let (_tmp, services, bus, ws, _other_ws, _id) = setup().await;
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        workspace_id: Some(ws.to_string()),
+        ..Default::default()
+    });
+    services.schedule_idle_debounce(ws.clone());
+    // fixed-deadline: allow — stays under WORKSPACE_IDLE_DEBOUNCE_MS (3 s)
+    tokio::time::timeout(Duration::from_secs(1), services.shutdown_store_writers())
+        .await
+        .expect("shutdown_store_writers must not wait out WORKSPACE_IDLE_DEBOUNCE_MS");
+
+    let events = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        sub.recv(),
+    )
+    .await
+    .expect("workspace:activityChanged emitted during shutdown flush")
+    .expect("subscription open");
+    assert!(
+        events.iter().any(|e| {
+            let v = serde_json::to_value(e).unwrap();
+            v["type"] == intent_core::events::WORKSPACE_ACTIVITY_CHANGED
+                && v["data"]["activity"] == "idle"
+        }),
+        "expected workspace:activityChanged(idle), got {events:?}"
+    );
+}
+
+#[intent_test_macros::daemon_test]
+async fn stuck_store_write_still_runs_later_shutdown_steps_within_budget_and_aborts_task() {
+    let (_tmp, services, _bus, _ws, _other_ws, _id) = setup().await;
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (held, mut dropped_rx) = tokio::sync::oneshot::channel::<()>();
+    let stuck = services
+        .spawn_store_task_for_test(async move {
+            let _held = held;
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        })
+        .expect("store_tasks open before shutdown");
+    started_rx.await.unwrap();
+
+    // fixed-deadline: allow — verifying bounded per-step shutdown under a stuck write
+    let report = tokio::time::timeout(
+        Duration::from_millis(800),
+        services.shutdown_store_writers_with_budget(Duration::from_millis(200)),
+    )
+    .await
+    .expect("budgeted store-writer shutdown must finish within its budget");
+
+    assert_eq!(report.timed_out_steps, vec!["store_tasks"]);
+    assert_eq!(report.aborted_tasks, 1);
+    assert!(
+        matches!(
+            dropped_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ),
+        "stuck store_tasks future must be aborted and dropped before shutdown returns"
+    );
+    assert!(stuck.await.unwrap_err().is_cancelled());
+    assert!(services.store_tasks_closed(), "store_tasks closed");
+    assert!(
+        services.secret_mutations_closed(),
+        "secrets.shutdown_mutations must still run after store_tasks times out"
+    );
+    assert!(
+        services.terminal_tasks_closed(),
+        "terminal_tasks.drain_finite must still run after store_tasks times out"
+    );
+    assert!(
+        services.group_persistence_closed(),
+        "shutdown_group_persistence must still run after store_tasks times out"
+    );
+}

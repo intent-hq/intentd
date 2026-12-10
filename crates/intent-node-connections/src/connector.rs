@@ -228,7 +228,7 @@ impl Default for Tuning {
             stop_resend: Backoff::new(Duration::from_secs(5), Duration::from_secs(60)),
             remove_timeout: Duration::from_secs(30),
             final_remove_timeout: Duration::from_secs(90),
-            stop_wait: Duration::from_secs(30),
+            stop_wait: Duration::from_secs(90),
             final_stop_bound: intent_core::remote_launch::FINAL_STOP_BOUND,
             legacy_push_grace: Duration::from_secs(120),
             final_stop_check: Duration::from_secs(60 * 60),
@@ -341,6 +341,11 @@ pub struct Shared {
     /// Agents that retired themselves during a turn, whose final stop
     /// waits for that turn to end: a bind leaves them running meanwhile.
     deferred_finals: Mutex<std::collections::HashSet<AgentId>>,
+    /// Retired workspace homes whose `HomeStop` waits for a self-archiving
+    /// remote agent's turn to end, keyed by `HomeId` with a generation token
+    /// so a stale cleanup never clears a newer deferral.
+    pub(crate) deferred_home_stops: Mutex<HashMap<intent_core::HomeId, u64>>,
+    next_home_stop_deferral: std::sync::atomic::AtomicU64,
     /// This connector's own handle, for tasks that must not keep it alive.
     self_ref: Mutex<std::sync::Weak<Shared>>,
     /// The protocol the current (or last) link negotiated.
@@ -365,6 +370,11 @@ pub struct Shared {
     /// disk: a `not-running` stop answer for one is final, no exit record
     /// is coming.
     lost_processes: Mutex<HashSet<AgentId>>,
+    /// The link generation on which each agent's `node-shutting-down` exit
+    /// occurred (or `generation - 1` when replayed / detected at replay end),
+    /// used to tell whether a newer link has already bound before enrollment
+    /// finished.
+    shutdown_exit_generations: Mutex<HashMap<AgentId, u64>>,
     /// When the machine last had agent activity: a prompt sent, a journal
     /// record of an agent ingested, or a home call. A cloud machine's idle
     /// pause counts from it (intent-hq/intent#9237).
@@ -393,6 +403,10 @@ pub struct Shared {
     /// lease: the link is wanted, and redialed with backoff, until a bind
     /// claims them.
     survivors_unclaimed: std::sync::atomic::AtomicBool,
+    /// Callers waiting for a link now ([`Shared::link_within`] and
+    /// [`RemoteNode::connect`]): the link is wanted while one waits, even
+    /// when its request is still queued for the dial loop.
+    link_callers: std::sync::atomic::AtomicUsize,
     /// Waiting for the machine's next capabilities report.
     capability_waiters: Mutex<Vec<oneshot::Sender<MachineCapabilities>>>,
     /// Waiting for a `skillsReply` (nodeProtocol 12), by query id.
@@ -422,6 +436,14 @@ pub struct Shared {
         HashMap<
             intent_core::node_link::LinkId,
             oneshot::Sender<intent_core::node_link::WorkerStopReply>,
+        >,
+    >,
+    /// Waiting for the machine's `steerReply`, by request id
+    /// (nodeProtocol 27).
+    steer_waiters: Mutex<
+        HashMap<
+            intent_core::node_link::LinkId,
+            oneshot::Sender<intent_core::node_link::SteerReply>,
         >,
     >,
     /// `checkoutRead`s waiting for their reply (nodeProtocol 16).
@@ -482,6 +504,24 @@ pub struct Shared {
     demand: mpsc::UnboundedSender<Option<Waiter>>,
     shutdown: watch::Sender<bool>,
 }
+
+/// How many times a steer whose answer a link drop lost is resent
+/// (nodeProtocol 28).
+const STEER_RESENDS: u32 = 2;
+
+/// Whether a steer left unanswered on a link may be resent on the next one.
+/// A link still open may answer late, and a machine below nodeProtocol 28
+/// injects every frame it gets: a resend there could repeat the content.
+fn may_resend_steer(link_closed: bool, protocol: u32, resends: u32) -> bool {
+    link_closed
+        && protocol >= intent_core::node_link::STEER_RESEND_PROTOCOL
+        && resends < STEER_RESENDS
+}
+
+/// How long past the first answer's wait a lost steer may still be resent
+/// and answered. With the 20 s first wait the whole steer stays under the
+/// app's 30 s request timeout.
+const STEER_RESEND_WINDOW: Duration = Duration::from_secs(5);
 
 impl Shared {
     /// The head's domain, when this connector has it.
@@ -589,8 +629,22 @@ impl Shared {
         let _ = self.demand.send(None);
     }
 
+    /// Counts a caller in [`Self::link_callers`] until the guard drops.
+    fn waiting_for_link(&self) -> impl Drop + '_ {
+        struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        self.link_callers
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Waiting(&self.link_callers)
+    }
+
     /// The current link, asking for one and waiting up to `grace` for it.
     pub async fn link_within(&self, grace: Duration) -> Option<NodeLink> {
+        let _waiting = self.waiting_for_link();
         let mut rx = self.link.subscribe();
         if self.current_link().is_none() {
             self.wake();
@@ -635,14 +689,17 @@ impl Shared {
             || !lock(&self.setup_retry_waiters).is_empty()
             || !lock(&self.node_invite_waiters).is_empty()
             || !lock(&self.worker_stop_waiters).is_empty()
+            || !lock(&self.steer_waiters).is_empty()
             || !lock(&self.checkout_waiters).is_empty()
             || !lock(&self.one_shot_waiters).is_empty()
             || !lock(&self.secret_waiters).is_empty()
             || !lock(&self.home_waiters).is_empty()
             || !lock(&self.home_call_waiters).is_empty()
             || self.holds_homes.load(std::sync::atomic::Ordering::SeqCst)
+            || self.has_pending_node_resumes()
             || !self.terminals.is_empty()
             || !self.home_scripts.is_empty()
+            || self.link_callers.load(std::sync::atomic::Ordering::SeqCst) > 0
             || (self
                 .survivors_unclaimed
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -662,6 +719,7 @@ impl Shared {
             || !lock(&self.setup_retry_waiters).is_empty()
             || !lock(&self.node_invite_waiters).is_empty()
             || !lock(&self.worker_stop_waiters).is_empty()
+            || !lock(&self.steer_waiters).is_empty()
             || !lock(&self.checkout_waiters).is_empty()
             || !lock(&self.one_shot_waiters).is_empty()
             || !lock(&self.secret_waiters).is_empty()
@@ -869,6 +927,7 @@ impl Shared {
             None => None,
         };
         self.agents.close(agent_id);
+        lock(&self.shutdown_exit_generations).remove(agent_id);
         if let Some(inbound) = &self.inbound {
             inbound.agent_worker_exited(agent_id);
         }
@@ -1376,11 +1435,13 @@ impl Shared {
 
     /// No launch or prompt goes out behind an unacknowledged stop of the
     /// same agent, so a resent stop can never stop a newer process. Waits up
-    /// to [`Tuning::remove_timeout`].
+    /// to [`Tuning::stop_wait`].
     ///
     /// # Errors
     ///
-    /// `node-link-unavailable` when the stop is still unacknowledged.
+    /// `node-stop-timeout` when the machine is connected but has not
+    /// acknowledged the stop in time; `node-link-unavailable` when no link is
+    /// up.
     pub async fn no_stop_pending(&self, agent_id: &AgentId) -> Result<()> {
         let deadline = Instant::now() + self.tuning.stop_wait;
         if self.stop_queued(agent_id) {
@@ -1394,9 +1455,13 @@ impl Shared {
                 .await
                 .is_empty()
         {
-            return Err(Error::Internal(format!(
-                "{}: the machine has not acknowledged this agent's earlier stop",
+            let code = if self.current_link().is_some() {
+                intent_core::node_link::NODE_STOP_TIMEOUT_CODE
+            } else {
                 link::codes::UNAVAILABLE
+            };
+            return Err(Error::Internal(format!(
+                "{code}: the machine has not acknowledged this agent's earlier stop"
             )));
         }
         self.wait_stop_exit(agent_id, deadline).await;
@@ -1469,16 +1534,138 @@ impl Shared {
         }
     }
 
+    /// Whether the machine's inbound domain has agents interrupted by a node
+    /// shutdown waiting for this machine to reconnect.
+    fn has_pending_node_resumes(&self) -> bool {
+        self.inbound
+            .as_ref()
+            .is_some_and(|inbound| inbound.has_pending_node_resumes(&self.machine_id()))
+    }
+
+    /// Record the link generation of a `node-shutting-down` exit for `agent_id`.
+    pub(crate) fn record_shutdown_exit(&self, agent_id: &AgentId, generation: u64) {
+        lock(&self.shutdown_exit_generations).insert(agent_id.clone(), generation);
+    }
+
+    /// Take the link generation of `agent_id`'s latest `node-shutting-down` exit.
+    pub fn take_shutdown_exit_generation(&self, agent_id: &AgentId) -> Option<u64> {
+        lock(&self.shutdown_exit_generations).remove(agent_id)
+    }
+
+    /// Ask the machine to add `prompt` to `agent_id`'s running turn
+    /// (nodeProtocol 27), waiting at most `wait` for its answer.
+    ///
+    /// A link that closes before the answer leaves the outcome unknown: the
+    /// machine may already have injected the content. On nodeProtocol 28 the
+    /// same request id is then resent on the next link, and the machine
+    /// answers a request id it has seen with its first answer, so the content
+    /// reaches the turn once. Resends happen only on a new link and within
+    /// [`STEER_RESEND_WINDOW`] past `wait`; a link that stays open without
+    /// answering, or a machine below 28, ends the steer with an error and the
+    /// caller queues the content.
+    pub(crate) async fn steer(
+        &self,
+        agent_id: &AgentId,
+        prompt: Vec<serde_json::Value>,
+        wait: Duration,
+    ) -> Result<intent_core::node_link::SteerReply> {
+        let request = intent_core::node_link::SteerRequest {
+            request_id: intent_core::node_link::LinkId::new_v4(),
+            agent_id: agent_id.clone(),
+            prompt,
+        };
+        let start = tokio::time::Instant::now();
+        let mut answer_by = start + wait;
+        let give_up_by = answer_by + STEER_RESEND_WINDOW;
+        // Never sent: queueing the content cannot repeat it.
+        let mut link = self
+            .current_link()
+            .ok_or_else(|| Error::Internal(link::codes::UNAVAILABLE.into()))?;
+        let mut resends = 0;
+        loop {
+            let (tx, rx) = oneshot::channel();
+            lock(&self.steer_waiters).insert(request.request_id, tx);
+            // The deadline covers the send too: a full outbound queue waits
+            // for capacity with no bound of its own.
+            let answer = tokio::time::timeout_at(answer_by, async {
+                link.send(&LinkFrame::Steer(request.clone())).await?;
+                rx.await
+                    .map_err(|_| Error::Internal(link::codes::CLOSED.into()))
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Internal(format!(
+                    "{}: the machine did not answer the steer",
+                    link::codes::TIMEOUT
+                )))
+            });
+            lock(&self.steer_waiters).remove(&request.request_id);
+            let error = match answer {
+                Ok(reply) => return Ok(reply),
+                Err(error) => error,
+            };
+            if !may_resend_steer(link.is_closed(), link.protocol(), resends) {
+                return Err(error);
+            }
+            let ended = link.binding().generation;
+            let remaining = give_up_by.saturating_duration_since(tokio::time::Instant::now());
+            let Some(next) = self
+                .link_within(remaining)
+                .await
+                .filter(|next| next.binding().generation != ended)
+                .filter(|next| next.protocol() >= intent_core::node_link::STEER_RESEND_PROTOCOL)
+                .filter(|_| tokio::time::Instant::now() < give_up_by)
+            else {
+                return Err(error);
+            };
+            tracing::debug!(agent = %agent_id, %error, "remote steer lost to a link drop; resending");
+            link = next;
+            answer_by = give_up_by;
+            resends += 1;
+        }
+    }
+
     /// End every live agent sink with `error` and notify `inbound` that each
     /// ended agent's remote worker connection is gone.
     pub(crate) fn end_all_agents(&self, error: &str) -> usize {
+        let ended = self.end_all_agent_sinks(error);
+        self.clear_steering(&ended);
+        ended.len()
+    }
+
+    /// End every live agent sink and notify `inbound` of each worker loss;
+    /// the ended agents.
+    fn end_all_agent_sinks(&self, error: &str) -> Vec<AgentId> {
         let ended = self.agents.end_all(error);
         if let Some(inbound) = &self.inbound {
             for agent_id in &ended {
                 inbound.agent_worker_exited(agent_id);
             }
         }
-        ended.len()
+        ended
+    }
+
+    /// `agents`' providers are gone with no exit record coming: drop their
+    /// steer routes (nodeProtocol 27) so they stop showing as steerable.
+    /// Each route is captured here, before any relaunch can report a new
+    /// one, so the deferred clean-up never clears a newer session's route.
+    fn clear_steering(&self, agents: &[AgentId]) {
+        let Some(inbound) = &self.inbound else {
+            return;
+        };
+        if agents.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let cleanups: Vec<_> = agents
+            .iter()
+            .map(|agent_id| inbound.agent_steering_lost(agent_id))
+            .collect();
+        // caller-binding: allow — clears the captured steer routes of agents this link ended
+        tokio::spawn(async move {
+            for cleanup in cleanups {
+                cleanup.await;
+            }
+        });
     }
 
     /// The machine started again from its disk: `agents`' processes are
@@ -1495,12 +1682,18 @@ impl Shared {
             }
         }
         self.stops_changed.send_modify(|n| *n += 1);
-        self.end_all_agents(error);
+        let mut ended = self.end_all_agent_sinks(error);
         if let Some(inbound) = &self.inbound {
             for agent_id in agents {
                 inbound.agent_worker_exited(agent_id);
             }
         }
+        for agent_id in agents {
+            if !ended.contains(agent_id) {
+                ended.push(agent_id.clone());
+            }
+        }
+        self.clear_steering(&ended);
     }
 
     /// A new process of `agent_id` is launched here: the mark of one lost
@@ -1508,6 +1701,7 @@ impl Shared {
     /// is still out, its answer settles the mark instead: a resend answered
     /// `not-running` owes no exit record (intent-hq/intent#9238).
     pub fn launching(&self, agent_id: &AgentId) {
+        lock(&self.shutdown_exit_generations).remove(agent_id);
         if self.stop_queued(agent_id) || lock(&self.stop_exits).contains_key(agent_id) {
             return;
         }
@@ -1716,7 +1910,8 @@ impl Shared {
             ConnectFailure::UpdateRequired(_) => RemoteMachineState::UpdateRequired,
             ConnectFailure::Local(_)
             | ConnectFailure::Cloud { .. }
-            | ConnectFailure::Orchestrator => return,
+            | ConnectFailure::Orchestrator
+            | ConnectFailure::Unwanted => return,
         };
         let id = self.machine_id();
         if let Err(error) = self.store.set_exposed_machine_state(&id, state).await {
@@ -1964,6 +2159,8 @@ impl RemoteNode {
             in_grace: Mutex::new(std::collections::HashSet::new()),
             settled_finals: Mutex::new(std::collections::HashSet::new()),
             deferred_finals: Mutex::new(std::collections::HashSet::new()),
+            deferred_home_stops: Mutex::new(HashMap::new()),
+            next_home_stop_deferral: std::sync::atomic::AtomicU64::new(1),
             setup_outputs: Mutex::default(),
             self_ref: Mutex::new(std::sync::Weak::new()),
             protocol: std::sync::atomic::AtomicU32::new(0),
@@ -1974,6 +2171,7 @@ impl RemoteNode {
             resending: Mutex::new(HashMap::new()),
             stop_exits: Mutex::new(HashMap::new()),
             lost_processes: Mutex::default(),
+            shutdown_exit_generations: Mutex::default(),
             last_activity: Mutex::new(Instant::now()),
             use_gate: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -1984,12 +2182,14 @@ impl RemoteNode {
             claimed: std::sync::atomic::AtomicBool::new(false),
             claim_lock: tokio::sync::Mutex::new(()),
             survivors_unclaimed: std::sync::atomic::AtomicBool::new(false),
+            link_callers: std::sync::atomic::AtomicUsize::new(0),
             capability_waiters: Mutex::new(Vec::new()),
             skills_waiters: Mutex::new(HashMap::new()),
             push_waiters: Mutex::new(HashMap::new()),
             setup_retry_waiters: Mutex::new(HashMap::new()),
             node_invite_waiters: Mutex::new(HashMap::new()),
             worker_stop_waiters: Mutex::new(HashMap::new()),
+            steer_waiters: Mutex::new(HashMap::new()),
             checkout_waiters: Mutex::new(HashMap::new()),
             one_shot_waiters: Mutex::new(HashMap::new()),
             home_waiters: Mutex::new(HashMap::new()),
@@ -2094,6 +2294,9 @@ impl RemoteNode {
     }
 
     async fn connect_raw(&self) -> std::result::Result<(), ConnectFailure> {
+        // Counted before the request is queued, so a dial already under way
+        // binds for this caller instead of ending unwanted.
+        let _waiting = self.shared.waiting_for_link();
         let (tx, rx) = oneshot::channel();
         if self.shared.demand.send(Some(tx)).is_err() {
             return Err(ConnectFailure::Local("the connector has stopped".into()));
@@ -2139,7 +2342,11 @@ impl RemoteNode {
             return true;
         }
         let running = lock(&self.shared.status).running_agents.clone();
-        if !claim(&self.shared, &running).await {
+        let link_gen = self
+            .shared
+            .current_link()
+            .map_or(0, |link| link.binding().generation.0);
+        if !claim(&self.shared, &running, link_gen).await {
             return false;
         }
         self.shared
@@ -2635,6 +2842,73 @@ impl RemoteNode {
         )
     }
 
+    /// Hold `home_id`'s `HomeStop` from going out on the link (including bind
+    /// and timer resends) until [`Self::await_turn_before_home_stop`] or
+    /// [`Self::clear_deferred_home_stop`] releases it. Returns a token for
+    /// that deferral.
+    #[must_use]
+    pub fn defer_home_stop(&self, home_id: intent_core::HomeId) -> u64 {
+        let token = self
+            .shared
+            .next_home_stop_deferral
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        lock(&self.shared.deferred_home_stops).insert(home_id, token);
+        token
+    }
+
+    /// Release any deferred `HomeStop` for `home_id` immediately (for example
+    /// on workspace delete, which interrupts all agents).
+    pub fn clear_deferred_home_stop(&self, home_id: &intent_core::HomeId) {
+        lock(&self.shared.deferred_home_stops).remove(home_id);
+    }
+
+    /// Release `home_id`'s deferral only if it still carries `token`.
+    pub fn release_deferred_home_stop(&self, home_id: &intent_core::HomeId, token: u64) {
+        self.shared.release_home_stop_deferral(home_id, token);
+    }
+
+    /// Whether `home_id`'s `HomeStop` is currently deferred for a self-archiving
+    /// agent's active turn.
+    #[must_use]
+    pub fn is_home_stop_deferred(&self, home_id: &intent_core::HomeId) -> bool {
+        self.shared.is_home_stop_deferred(home_id)
+    }
+
+    /// Wait up to `bound` for `agent_id`'s in-flight turn to end, then release
+    /// `token`'s deferral of `home_id`. Returns `true` when this deferral was
+    /// still active (so the caller should now send the stop).
+    pub async fn await_turn_before_home_stop(
+        &self,
+        home_id: &intent_core::HomeId,
+        agent_id: &AgentId,
+        token: u64,
+        bound: Duration,
+    ) -> bool {
+        struct ReleaseGuard {
+            shared: Arc<Shared>,
+            home_id: intent_core::HomeId,
+            token: u64,
+            armed: bool,
+        }
+        impl Drop for ReleaseGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.shared
+                        .release_home_stop_deferral(&self.home_id, self.token);
+                }
+            }
+        }
+        let mut guard = ReleaseGuard {
+            shared: self.shared.clone(),
+            home_id: home_id.clone(),
+            token,
+            armed: true,
+        };
+        let _ = tokio::time::timeout(bound, self.shared.agents.turns_over(agent_id)).await;
+        guard.armed = false;
+        self.shared.release_home_stop_deferral(home_id, token)
+    }
+
     /// Agents head counts as running on the machine.
     #[must_use]
     pub fn running(&self) -> usize {
@@ -2764,6 +3038,7 @@ impl RemoteNode {
         // On the link it actually goes out on, after any rebind above.
         let session_prompt = command.fit_session_meta(link.protocol());
         link.send(&LinkFrame::Launch(Box::new(command))).await?;
+        runtime.mark_launched(link.binding().generation.0);
         if session_prompt {
             runtime.set_session_prompt();
         }
@@ -2948,6 +3223,12 @@ impl RemoteNode {
         self.shared.processes_lost(agents, error);
     }
 
+    /// Take the link generation of `agent_id`'s latest `node-shutting-down` exit.
+    #[must_use]
+    pub fn take_shutdown_exit_generation(&self, agent_id: &AgentId) -> Option<u64> {
+        self.shared.take_shutdown_exit_generation(agent_id)
+    }
+
     /// Whether the machine has work now; one without any may be paused.
     #[must_use]
     pub fn busy(&self) -> bool {
@@ -3090,9 +3371,22 @@ async fn run(
                 pauses = seen.map(|seen| seen.pauses);
                 // The gate may have moved the sandbox to a new address.
                 let target = shared.target();
+                // A wake-up is only a nudge: what it was for shows in
+                // `wants_link`. A caller waiting for this dial's answer is
+                // in `waiters`.
+                let answering = !waiters.is_empty();
                 let next_hello = || {
                     let lease = lease.clone();
-                    async move { lease.next_hello(ingested).await }
+                    let shared = shared.clone();
+                    async move {
+                        // A route can answer long after the dial began (a
+                        // machine that drops connects instead of refusing
+                        // them): bind only if the link is still wanted.
+                        if !answering && !shared.wants_link() {
+                            return Err(crate::connect::unwanted_hello());
+                        }
+                        lease.next_hello(ingested).await
+                    }
                 };
                 let tuning = &shared.tuning.connect;
                 let version = version.as_deref();
@@ -3138,6 +3432,12 @@ async fn run(
             route,
         } = match connected {
             Ok(connected) => connected,
+            // Nothing bound and nothing failed: park until the link is
+            // wanted again.
+            Err(ConnectFailure::Unwanted) => {
+                retry = false;
+                continue;
+            }
             Err(failure) => {
                 tracing::warn!(machine = %target.id, failure = ?failure, "remote machine: cannot connect");
                 if let ConnectFailure::Cloud { message, data, .. } = &failure {
@@ -3173,6 +3473,9 @@ async fn run(
                     if ended > 0 {
                         tracing::info!(machine = %target.id, ended, "remote machine: revoked; its agents ended");
                     }
+                    if let Some(inbound) = &shared.inbound {
+                        inbound.clear_pending_node_resumes_for_machine(&target.id);
+                    }
                 }
                 // Only an exposed machine can become an orchestrator.
                 if matches!(failure, ConnectFailure::Orchestrator) && target.gate.is_none() {
@@ -3183,6 +3486,7 @@ async fn run(
                         target.name
                     ));
                     if let Some(inbound) = &shared.inbound {
+                        inbound.clear_pending_node_resumes_for_machine(&target.id);
                         inbound.machine_became_orchestrator(
                             target.id.clone(),
                             target.token.expose().to_owned(),
@@ -3201,6 +3505,7 @@ async fn run(
                 lock(&shared.setup_retry_waiters).clear();
                 lock(&shared.node_invite_waiters).clear();
                 lock(&shared.worker_stop_waiters).clear();
+                lock(&shared.steer_waiters).clear();
                 lock(&shared.checkout_waiters).clear();
                 lock(&shared.one_shot_waiters).clear();
                 lock(&shared.home_waiters).clear();
@@ -3276,9 +3581,15 @@ async fn run(
             // The survivors cannot be told apart, so this link is not served:
             // their journal records would have no runtime to go to, yet be
             // acknowledged.
-            (!claim(&shared, &welcome.running_agents).await).then_some(
-                "could not tell which of this backend's agents still run there (its agent records could not be read); nothing was received",
+            (!claim(
+                &shared,
+                &welcome.running_agents,
+                link.binding().generation.0,
             )
+            .await)
+                .then_some(
+                    "could not tell which of this backend's agents still run there (its agent records could not be read); nothing was received",
+                )
         };
         if let Some(refusal) = refusal {
             // Close it and bind again (with backoff); nothing was
@@ -3296,6 +3607,7 @@ async fn run(
             lock(&shared.setup_retry_waiters).clear();
             lock(&shared.node_invite_waiters).clear();
             lock(&shared.worker_stop_waiters).clear();
+            lock(&shared.steer_waiters).clear();
             lock(&shared.checkout_waiters).clear();
             lock(&shared.one_shot_waiters).clear();
             lock(&shared.home_waiters).clear();
@@ -3350,6 +3662,16 @@ async fn run(
         if let Some(hook) = &shared.tuning.before_publish.0 {
             hook(&shared);
         }
+        let link_gen = link.binding().generation.0;
+        let pre_bind_missing: Vec<(AgentId, Arc<crate::agents::AgentSink>)> = shared
+            .agents
+            .live_sinks()
+            .into_iter()
+            .filter(|(id, sink)| {
+                let launched_gen = sink.launched_generation();
+                launched_gen != 0 && launched_gen < link_gen && !welcome.running_agents.contains(id)
+            })
+            .collect();
         shared.link.send_replace(Some(link.clone()));
         // The same check as after the dial, once the link is published: a
         // pause counts before it closes the published link, so either it
@@ -3404,6 +3726,7 @@ async fn run(
             lease: &lease,
             link: &link,
             forge,
+            pre_bind_missing,
         };
         let ended = serve(
             &shared,
@@ -3434,6 +3757,7 @@ async fn run(
         lock(&shared.setup_retry_waiters).clear();
         lock(&shared.node_invite_waiters).clear();
         lock(&shared.worker_stop_waiters).clear();
+        lock(&shared.steer_waiters).clear();
         lock(&shared.checkout_waiters).clear();
         lock(&shared.one_shot_waiters).clear();
         lock(&shared.home_waiters).clear();
@@ -3490,6 +3814,10 @@ struct Served<'a> {
     link: &'a NodeLink,
     /// Changes of the GitHub token to send (nodeProtocol 15).
     forge: Option<watch::Receiver<crate::link::forge_token::Held>>,
+    /// Live sinks attached before this link bound that were absent from
+    /// `welcome.running_agents`: if still live after `ReplayComplete`, their
+    /// processes vanished on the node without journaling `Exited`.
+    pre_bind_missing: Vec<(AgentId, Arc<crate::agents::AgentSink>)>,
 }
 
 /// Ingest one link's journal, answer its requests and connect requests,
@@ -3501,6 +3829,7 @@ async fn serve(
         lease,
         link,
         mut forge,
+        mut pre_bind_missing,
     }: Served<'_>,
     ingest: &mut Ingest,
     mut events: LinkEvents,
@@ -3528,9 +3857,22 @@ async fn serve(
                 match event {
                     LinkEvent::Frame(LinkFrame::Journal(record)) => {
                         let seq = record.seq;
+                        let link_gen = link.binding().generation.0;
+                        let replaying = ingest.is_replaying();
+                        let is_exit = matches!(
+                            &record.body,
+                            JournalBody::Exited { .. }
+                        ) || matches!(
+                            &record.body,
+                            JournalBody::TurnEnded { error: Some(err), .. }
+                                if err
+                                    .strip_prefix("node-agent-not-running: ")
+                                    .unwrap_or(err)
+                                    .starts_with(intent_core::node_link::NODE_SHUTTING_DOWN_CODE)
+                        );
                         match ingest.accept(seq) {
                             Step::Ingest => {
-                                ingest_record(shared, record).await;
+                                ingest_record(shared, record, link_gen, replaying).await;
                             }
                             Step::IngestAfterLoss { lost } => {
                                 tracing::warn!(
@@ -3538,7 +3880,7 @@ async fn serve(
                                     through = lost.1 .0,
                                     "remote machine: journal records were lost on the machine"
                                 );
-                                ingest_record(shared, record).await;
+                                ingest_record(shared, record, link_gen, replaying).await;
                             }
                             Step::Skip => {}
                             Step::Resync => {
@@ -3551,14 +3893,33 @@ async fn serve(
                             }
                         }
                         *lock(&shared.ingested) = ingest.ingested();
-                        if acks.record(shared.tuning.ack_interval, shared.tuning.ack_batch) {
+                        if acks.record(shared.tuning.ack_interval, shared.tuning.ack_batch)
+                            || is_exit
+                        {
                             acks.flush(lease, link, ingest.ingested()).await;
                         }
                     }
                     LinkEvent::Frame(LinkFrame::ReplayComplete { through_seq }) => {
                         ingest.replay_complete();
                         tracing::debug!(through = through_seq.0, "remote machine: replay complete");
+                        let prev_gen = link.binding().generation.0.saturating_sub(1);
+                        for (agent_id, sink) in pre_bind_missing.drain(..) {
+                            if sink.is_live() {
+                                lock(&shared.lost_processes).insert(agent_id.clone());
+                                shared.record_shutdown_exit(&agent_id, prev_gen);
+                                sink.end(&format!(
+                                    "{}: the node restarted",
+                                    intent_core::node_link::NODE_SHUTTING_DOWN_CODE
+                                ));
+                                if let Some(inbound) = &shared.inbound {
+                                    inbound.agent_worker_exited(&agent_id);
+                                }
+                            }
+                        }
                         acks.flush(lease, link, ingest.ingested()).await;
+                        if let Some(inbound) = shared.inbound() {
+                            inbound.node_after_bind(shared.clone());
+                        }
                     }
                     LinkEvent::Frame(LinkFrame::CapabilitiesReply { capabilities }) => {
                         shared.capabilities(&capabilities);
@@ -3658,6 +4019,12 @@ async fn serve(
                     LinkEvent::Frame(LinkFrame::WorkerStopReply(reply)) => {
                         if let Some(waiter) =
                             lock(&shared.worker_stop_waiters).remove(&reply.request_id)
+                        {
+                            let _ = waiter.send(reply);
+                        }
+                    }
+                    LinkEvent::Frame(LinkFrame::SteerReply(reply)) => {
+                        if let Some(waiter) = lock(&shared.steer_waiters).remove(&reply.request_id)
                         {
                             let _ = waiter.send(reply);
                         }
@@ -3772,7 +4139,7 @@ pub async fn has_live_records(store: &Store, lease_id: &str) -> Result<bool> {
 /// Returns whether the claim succeeded: `false` when this lease's agent
 /// records could not be read, so nothing was claimed. Claims take turns
 /// (`claim_lock`), so a retried claim never attaches an agent twice.
-async fn claim(shared: &Arc<Shared>, running_agents: &[AgentId]) -> bool {
+async fn claim(shared: &Arc<Shared>, running_agents: &[AgentId], link_generation: u64) -> bool {
     let _claiming = shared.claim_lock.lock().await;
     if running_agents.is_empty() {
         return true;
@@ -3845,12 +4212,17 @@ async fn claim(shared: &Arc<Shared>, running_agents: &[AgentId]) -> bool {
         // process's exit then ends (intent-hq/intent#8457).
         if !shared.agents.is_attached(agent_id) && !shared.stop_queued(agent_id) {
             let sink = shared.agents.attach(agent_id, record.workspace_id.clone());
+            sink.mark_launched(link_generation);
             let runtime = Arc::new(RemoteAgentRuntime::new(
                 agent_id.clone(),
                 sink,
                 shared.clone(),
             ));
             lock(&shared.parked).insert(agent_id.clone(), runtime);
+        } else if shared.agents.is_attached(agent_id) {
+            shared
+                .agents
+                .mark_launched_if_unset(agent_id, link_generation);
         }
     }
     true
@@ -3918,7 +4290,12 @@ async fn serve_git(
 /// Hand one ingested record on: an agent's to its placement and sink. A
 /// home's record is acknowledged and dropped while this backend holds no
 /// homes.
-async fn ingest_record(shared: &Shared, record: intent_core::node_link::JournalRecord) {
+async fn ingest_record(
+    shared: &Shared,
+    record: intent_core::node_link::JournalRecord,
+    link_generation: u64,
+    replaying: bool,
+) {
     let Some(agent_id) = record.agent_id().cloned() else {
         if let Some(inbound) = shared.inbound() {
             inbound.home_record(shared, record).await;
@@ -3928,6 +4305,29 @@ async fn ingest_record(shared: &Shared, record: intent_core::node_link::JournalR
     shared.note_activity();
     record_placement(shared, &agent_id, &record).await;
     let exited = Shared::exited_agent(&agent_id, &record);
+    let is_node_shutdown = match &record.body {
+        JournalBody::Exited {
+            error: Some(err), ..
+        }
+        | JournalBody::TurnEnded {
+            error: Some(err), ..
+        } => err
+            .strip_prefix("node-agent-not-running: ")
+            .unwrap_or(err)
+            .starts_with(intent_core::node_link::NODE_SHUTTING_DOWN_CODE),
+        _ => false,
+    };
+    if is_node_shutdown {
+        let gen = if replaying {
+            link_generation.saturating_sub(1)
+        } else {
+            link_generation
+        };
+        lock(&shared.lost_processes).insert(agent_id.clone());
+        if shared.agents.is_attached(&agent_id) {
+            shared.record_shutdown_exit(&agent_id, gen);
+        }
+    }
     shared.agents.deliver(&agent_id, record);
     shared.stop_exit_ingested(exited);
 }
@@ -3983,9 +4383,28 @@ async fn record_placement(
             }
             return;
         }
+        JournalBody::Steering { supported } => {
+            if let Some(inbound) = shared.inbound() {
+                // A record from a machine the agent left never routes a steer.
+                let machine = shared.machine_id();
+                if crate::view::placed_on(&shared.store, &record.workspace_id, agent_id, &machine)
+                    .await
+                {
+                    inbound.agent_steering(agent_id, *supported).await;
+                }
+            }
+            return;
+        }
         JournalBody::Exited { .. } => {
             if let Some(inbound) = shared.inbound() {
                 inbound.agent_worker_exited(agent_id);
+                // A late exit from a machine the agent left keeps the live route.
+                let machine = shared.machine_id();
+                if crate::view::placed_on(&shared.store, &record.workspace_id, agent_id, &machine)
+                    .await
+                {
+                    inbound.agent_steering(agent_id, false).await;
+                }
             }
         }
         _ => {}
@@ -4046,6 +4465,9 @@ async fn record_placement(
             JournalBody::Exited {
                 error: Some(error), ..
             } => {
+                if error.starts_with(intent_core::node_link::NODE_SHUTTING_DOWN_CODE) {
+                    return;
+                }
                 let error = PlacementError::from_node_error(error);
                 Box::new(move |view| {
                     if view.effective_isolation == EffectiveIsolation::Pending {
@@ -4206,5 +4628,32 @@ mod revive_tests {
             run(|_| ConnectFailure::Revoked(Vec::new()), |_| true).await;
         assert!(!unreachable);
         assert_eq!((dials, revives), (1, 0));
+    }
+}
+
+#[cfg(test)]
+mod steer_resend_tests {
+    use super::*;
+    use intent_core::node_link::STEER_RESEND_PROTOCOL;
+
+    /// Review of intentd#4281: a lost steer is resent only after its link
+    /// closed, only to a machine that dedupes request ids, and at most
+    /// [`STEER_RESENDS`] times.
+    #[test]
+    fn a_steer_is_resent_only_after_a_close_to_a_deduping_machine() {
+        assert!(may_resend_steer(true, STEER_RESEND_PROTOCOL, 0));
+        assert!(
+            !may_resend_steer(false, STEER_RESEND_PROTOCOL, 0),
+            "a quiet open link may still answer"
+        );
+        assert!(
+            !may_resend_steer(true, STEER_RESEND_PROTOCOL - 1, 0),
+            "a protocol-27 machine injects every frame"
+        );
+        assert!(!may_resend_steer(
+            true,
+            STEER_RESEND_PROTOCOL,
+            STEER_RESENDS
+        ));
     }
 }

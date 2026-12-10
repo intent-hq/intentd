@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::auto_commit::{
     is_generation_timeout, is_meaningful_agent_name, is_normal_finish_reason, normalize_subject,
-    parse_commit_message_json,
+    parse_commit_message_json, AutoCommitJob, AUTO_COMMIT_JOB,
 };
 use crate::Services;
 
@@ -1197,31 +1197,16 @@ async fn auto_commit_attribution_survives_receiver_abort() {
         .unwrap();
     attribute_dirty_change(&svc, &ws, "agent-tail").await;
     let commit = hold(&svc, "git");
-    let task = svc.spawn_auto_commit_loop();
-    tokio::time::timeout(
-        intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
-        async {
-            while bus.subscriber_count() == 0 {
-                tokio::task::yield_now().await;
-            }
-        },
-    )
-    .await
-    .unwrap();
-    let e = idle_event(&ws, "agent-tail", "end_turn");
-    bus.publish(&intent_store::NewEvent {
-        workspace_id: e.workspace_id,
-        timestamp: e.timestamp,
-        event_type: e.event_type,
-        actor: e.actor,
-        session_id: e.session_id,
-        correlation_id: e.correlation_id,
-        parent_event_id: e.parent_event_id,
-        metadata: e.metadata,
-        data: e.data,
-    })
-    .await
-    .unwrap();
+    let limits = crate::jobs::JobLimits {
+        poll_min: std::time::Duration::from_millis(10),
+        poll_max: std::time::Duration::from_millis(50),
+        ..crate::jobs::JobLimits::default()
+    };
+    let task = svc
+        .spawn_job_runner(vec![std::sync::Arc::new(AutoCommitJob)], limits)
+        .expect("runtime host starts job runner");
+    svc.publish_agent_idle_for_test(&ws, &AgentId::from("agent-tail"))
+        .await;
     entered(&commit).await;
     assert_eq!(intent_git::history::history(&repo.dir, 5).unwrap().len(), 2);
     assert_eq!(
@@ -1309,15 +1294,10 @@ async fn agent_commit_captures_polling_caller_before_owned_handoff() {
     svc.shutdown_store_writers().await;
 }
 
-/// Captured `(level, message)` pairs for the missing-checkout tests.
-///
-/// Unix-only like its only caller: on Windows it would be dead code and
-/// fail `cargo clippy -D warnings`.
-#[cfg(unix)]
+/// Captured `(level, message)` pairs for auto-commit tests.
 #[derive(Clone, Default)]
 struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
 
-#[cfg(unix)]
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogCapture {
     fn on_event(
         &self,
@@ -1341,7 +1321,6 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogCapture {
     }
 }
 
-#[cfg(unix)]
 impl LogCapture {
     fn count(&self, level: tracing::Level, needle: &str) -> usize {
         self.0
@@ -1461,4 +1440,637 @@ async fn plain_folder_workspace_never_auto_commits() {
         repo.dir.join("change.txt").exists(),
         "the user's file is untouched"
     );
+}
+
+/// Regression: a lagged event bus must not drop an `agent:idle` auto-commit,
+/// and must not commit twice for one idle (neither replaying an already-handled
+/// idle nor re-handling a queued live copy after a replay).
+#[intent_test_macros::daemon_test]
+async fn a_lagged_bus_does_not_drop_an_auto_commit() {
+    use std::time::Duration;
+
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    use crate::periodic_shutdown_tests::{entered, hold};
+
+    const FILL_BEFORE: usize = 300;
+    const RING: usize = 512;
+    const FILL_AFTER: usize = RING * 2;
+
+    let repo = init_git_repo();
+    let (_db, svc, ws) = setup_dirty_workspace(&repo).await;
+    // Remove setup_dirty_workspace's default change.txt so each agent owns a
+    // distinct file and we can verify every agent's commit independently.
+    std::fs::remove_file(repo.dir.join("change.txt")).unwrap();
+
+    let bus = crate::events::EventBus::with_broadcast_capacity(svc.store().clone(), RING);
+    let svc = svc
+        .with_event_bus(bus.clone())
+        .with_auto_commit_cooldown_ms(60_000);
+    svc.store()
+        .set_workspace_auto_commit(&ws, true)
+        .await
+        .unwrap();
+    assert!(svc.arm_auto_commit_cooldown(&ws));
+
+    let agents = [
+        ("agent-blocker", "Blocker", "blocker.txt"),
+        ("agent-target", "Target", "target.txt"),
+        ("agent-queued", "Queued", "queued.txt"),
+        ("agent-sentinel", "Sentinel", "sentinel.txt"),
+    ];
+    for (id, name, file) in agents {
+        svc.store()
+            .insert_agent_session(&session(id, &ws, None, false, name, true))
+            .await
+            .unwrap();
+        std::fs::write(repo.dir.join(file), format!("{name} edit\n")).unwrap();
+        svc.store()
+            .upsert_tracked_change(&NewTrackedChange {
+                workspace_id: ws.clone(),
+                path: file.to_string(),
+                stage: "unstaged".to_string(),
+                status: "added".to_string(),
+                agent_id: Some(id.to_string()),
+                session_id: None,
+                turn: None,
+                commit_hash: None,
+                old_blob_sha: None,
+                new_blob_sha: None,
+                additions: 1,
+                deletions: 0,
+            })
+            .await
+            .unwrap();
+    }
+
+    let fill = |n: usize| {
+        for _ in 0..n {
+            let e = idle_event(&ws, "agent-filler", "error");
+            let _ = bus.publish_transient(&intent_store::NewEvent {
+                workspace_id: e.workspace_id,
+                timestamp: e.timestamp,
+                event_type: e.event_type,
+                actor: e.actor,
+                session_id: e.session_id,
+                correlation_id: e.correlation_id,
+                parent_event_id: e.parent_event_id,
+                metadata: e.metadata,
+                data: e.data,
+            });
+        }
+    };
+
+    let capture = LogCapture::default();
+    let _guard = crate::test_tracing::set_capture_default(
+        tracing_subscriber::registry().with(capture.clone()),
+    );
+
+    let commit_hold = hold(&svc, "git");
+    let limits = crate::jobs::JobLimits {
+        poll_min: Duration::from_millis(10),
+        poll_max: Duration::from_millis(50),
+        ..crate::jobs::JobLimits::default()
+    };
+    let task = svc
+        .spawn_job_runner(vec![std::sync::Arc::new(AutoCommitJob)], limits)
+        .expect("runtime host starts job runner");
+
+    // Park the auto-commit job runner inside blocker's commit.
+    svc.publish_agent_idle_for_test(&ws, &AgentId::from("agent-blocker"))
+        .await;
+    entered(&commit_hold).await;
+
+    // While parked: overflow the broadcast ring before and after publishing
+    // target and queued through the direct publish choke point. Because
+    // `agent_completion_triggers` writes the keyed `git.auto-commit` job row
+    // directly without depending on the event bus, no idle is dropped.
+    fill(FILL_BEFORE);
+    svc.publish_agent_idle_for_test(&ws, &AgentId::from("agent-target"))
+        .await;
+    fill(FILL_AFTER);
+    svc.publish_agent_idle_for_test(&ws, &AgentId::from("agent-queued"))
+        .await;
+    commit_hold.release();
+
+    // Wait for target's and queued's commits to land, then publish sentinel.
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            loop {
+                let commits = intent_git::history::history(&repo.dir, 10).unwrap();
+                if commits.iter().any(|c| c.message.contains("Target"))
+                    && commits.iter().any(|c| c.message.contains("Queued"))
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("lagged auto-commit for target (and queued) must land");
+
+    svc.publish_agent_idle_for_test(&ws, &AgentId::from("agent-sentinel"))
+        .await;
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            loop {
+                let commits = intent_git::history::history(&repo.dir, 10).unwrap();
+                if commits.iter().any(|c| c.message.contains("Sentinel")) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("sentinel auto-commit must land");
+
+    let commits = intent_git::history::history(&repo.dir, 10).unwrap();
+    for (_, name, _) in agents {
+        let count = commits.iter().filter(|c| c.message.contains(name)).count();
+        assert_eq!(
+            count, 1,
+            "expected exactly one commit for {name}, got {count}; history: {commits:#?}"
+        );
+    }
+
+    assert_eq!(
+        capture.count(tracing::Level::DEBUG, "auto-commit on agent idle"),
+        agents.len(),
+        "expected exactly {} auto-commits, logs: {:?}",
+        agents.len(),
+        capture.0.lock().unwrap()
+    );
+    assert_eq!(
+        capture.count(
+            tracing::Level::DEBUG,
+            "auto-commit skipped: No uncommitted changes"
+        ),
+        0,
+        "no agent idle may be re-handled after its commit; logs: {:?}",
+        capture.0.lock().unwrap()
+    );
+    assert_eq!(
+        capture.count(
+            tracing::Level::DEBUG,
+            "auto-commit skipped: Nothing to commit"
+        ),
+        0,
+        "no agent idle may be re-handled after its commit; logs: {:?}",
+        capture.0.lock().unwrap()
+    );
+
+    task.abort();
+    svc.shutdown_store_writers().await;
+}
+
+#[test]
+fn auto_commit_job_spec_is_keyed_upkeep_runtime_host() {
+    use crate::jobs::{JobClass, JobHandler, JobPlacement};
+    let spec = AutoCommitJob.spec();
+    assert_eq!(spec.kind, AUTO_COMMIT_JOB);
+    assert!(spec.keyed);
+    assert_eq!(spec.class, JobClass::Upkeep);
+    assert_eq!(spec.placement, JobPlacement::RuntimeHost);
+    assert_eq!(spec.period, None);
+}
+
+#[intent_test_macros::daemon_test]
+async fn non_host_runner_leaves_auto_commit_rows_untouched() {
+    use std::time::Duration;
+
+    let repo = init_git_repo();
+    let (_tmp, svc, ws) = setup_dirty_workspace(&repo).await;
+    let svc = svc.with_runtime_host(false);
+    svc.store()
+        .insert_agent_session(&session("agent-nh", &ws, None, false, "NoHost", true))
+        .await
+        .unwrap();
+    attribute_dirty_change(&svc, &ws, "agent-nh").await;
+    svc.store()
+        .ensure_keyed_job_add_member(AUTO_COMMIT_JOB, ws.as_str(), "agent-nh")
+        .await
+        .unwrap();
+
+    let limits = crate::jobs::JobLimits {
+        poll_min: Duration::from_millis(10),
+        poll_max: Duration::from_millis(30),
+        ..crate::jobs::JobLimits::default()
+    };
+    let runner = svc
+        .spawn_job_runner(vec![std::sync::Arc::new(AutoCommitJob)], limits)
+        .expect("non-host runner still starts");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let status = svc
+        .store()
+        .job_status(AUTO_COMMIT_JOB, ws.as_str())
+        .await
+        .unwrap()
+        .expect("git.auto-commit row must remain untouched on a non-host runner");
+    assert_eq!(status.attempt, 0);
+    assert_eq!(
+        intent_git::history::history(&repo.dir, 5).unwrap().len(),
+        1,
+        "non-host runner must never commit"
+    );
+
+    runner.abort();
+    svc.shutdown_store_writers().await;
+}
+
+#[cfg(unix)]
+#[intent_test_macros::daemon_test]
+async fn repeat_after_crash_or_retry_never_double_commits_or_calls_llm() {
+    use std::time::Duration;
+
+    let repo = init_git_repo();
+    let (_tmp, svc, ws) = setup_dirty_workspace(&repo).await;
+    let (bin_dir, bin) = fake_auggie(
+        "idempotent-repeat",
+        r#"calls="$(dirname "$0")/calls"
+n=$(cat "$calls" 2>/dev/null || echo 0)
+echo $((n+1)) > "$calls"
+cat >/dev/null
+echo '{"subject":"feat: generated once"}'"#,
+    );
+    let (_config_dir, registry) = auggie_active_registry();
+    let svc = svc
+        .with_auggie_bin(bin)
+        .with_settings_registry(registry)
+        .with_auto_commit_timeout_ms(5_000);
+    svc.store()
+        .insert_agent_session(&session("agent-idem", &ws, None, false, "Idem", true))
+        .await
+        .unwrap();
+    attribute_dirty_change(&svc, &ws, "agent-idem").await;
+
+    let limits = crate::jobs::JobLimits {
+        poll_min: Duration::from_millis(10),
+        poll_max: Duration::from_millis(30),
+        ..crate::jobs::JobLimits::default()
+    };
+    let runner = svc
+        .spawn_job_runner(vec![std::sync::Arc::new(AutoCommitJob)], limits)
+        .expect("runner");
+
+    svc.publish_agent_idle_for_test(&ws, &AgentId::from("agent-idem"))
+        .await;
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            while svc
+                .store()
+                .job_status(AUTO_COMMIT_JOB, ws.as_str())
+                .await
+                .unwrap()
+                .is_some()
+                || intent_git::history::history(&repo.dir, 5).unwrap().len() < 2
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("first auto-commit run finishes");
+    assert_eq!(intent_git::history::history(&repo.dir, 5).unwrap().len(), 2);
+    assert_eq!(fake_auggie_calls(&bin_dir), 1);
+
+    // Simulate a crash/retry/takeover re-running the same idle after commit:
+    // re-enqueue the same agent id and wait for the row to complete.
+    svc.store()
+        .ensure_keyed_job_add_member(AUTO_COMMIT_JOB, ws.as_str(), "agent-idem")
+        .await
+        .unwrap();
+    svc.wake_job(AUTO_COMMIT_JOB, ws.as_str()).await.unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            while svc
+                .store()
+                .job_status(AUTO_COMMIT_JOB, ws.as_str())
+                .await
+                .unwrap()
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("repeat auto-commit run finishes");
+
+    assert_eq!(
+        intent_git::history::history(&repo.dir, 5).unwrap().len(),
+        2,
+        "repeat run must not commit twice"
+    );
+    assert_eq!(
+        fake_auggie_calls(&bin_dir),
+        1,
+        "repeat run with no working tracked changes must skip LLM generation"
+    );
+
+    runner.abort();
+    svc.shutdown_store_writers().await;
+}
+
+#[intent_test_macros::daemon_test]
+async fn lease_loss_mid_batch_stops_before_next_agent_and_takeover_commits_once() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crate::jobs::{JobContext, JobFuture, JobHandler, JobSpec};
+    use crate::periodic_shutdown_tests::{entered, hold};
+
+    struct ObservingAutoCommit {
+        loss: Arc<Mutex<Option<Arc<intent_store::LeaseLoss>>>>,
+    }
+
+    impl JobHandler for ObservingAutoCommit {
+        fn spec(&self) -> JobSpec {
+            AutoCommitJob.spec()
+        }
+
+        fn run(&self, ctx: JobContext) -> JobFuture {
+            *self.loss.lock().unwrap() = Some(ctx.lease_loss());
+            AutoCommitJob.run(ctx)
+        }
+    }
+
+    let repo = init_git_repo();
+    let (_tmp, svc, ws) = setup_dirty_workspace(&repo).await;
+    std::fs::remove_file(repo.dir.join("change.txt")).unwrap();
+    let svc = svc.with_auto_commit_cooldown_ms(60_000);
+    assert!(svc.arm_auto_commit_cooldown(&ws));
+
+    for (id, name, file) in [
+        ("agent-1", "First", "first.txt"),
+        ("agent-2", "Second", "second.txt"),
+    ] {
+        svc.store()
+            .insert_agent_session(&session(id, &ws, None, false, name, true))
+            .await
+            .unwrap();
+        std::fs::write(repo.dir.join(file), format!("{name}\n")).unwrap();
+        svc.store()
+            .upsert_tracked_change(&NewTrackedChange {
+                workspace_id: ws.clone(),
+                path: file.to_string(),
+                stage: "unstaged".to_string(),
+                status: "added".to_string(),
+                agent_id: Some(id.to_string()),
+                session_id: None,
+                turn: None,
+                commit_hash: None,
+                old_blob_sha: None,
+                new_blob_sha: None,
+                additions: 1,
+                deletions: 0,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Seed both agents into the workspace's git.auto-commit batch.
+    svc.store()
+        .ensure_keyed_job_add_member(AUTO_COMMIT_JOB, ws.as_str(), "agent-1")
+        .await
+        .unwrap();
+    svc.store()
+        .ensure_keyed_job_add_member(AUTO_COMMIT_JOB, ws.as_str(), "agent-2")
+        .await
+        .unwrap();
+
+    let commit_hold = hold(&svc, "git");
+    let loss: Arc<Mutex<Option<Arc<intent_store::LeaseLoss>>>> = Arc::default();
+    let limits = crate::jobs::JobLimits {
+        poll_min: Duration::from_millis(10),
+        poll_max: Duration::from_millis(30),
+        ..crate::jobs::JobLimits::default()
+    };
+    let runner_a = svc
+        .spawn_job_runner(
+            vec![Arc::new(ObservingAutoCommit {
+                loss: Arc::clone(&loss),
+            })],
+            limits,
+        )
+        .expect("runner A");
+
+    // Wait until runner A has committed agent-1 and is parked before finishing.
+    entered(&commit_hold).await;
+    let lease_loss = loss
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("runner A exposes LeaseLoss");
+    // Lose runner A's lease via LeaseLoss so runner A drops the run before
+    // starting agent-2 and the lease is taken over. Wait briefly before
+    // aborting runner A so we prove LeaseLoss itself stopped agent-2.
+    let taken = lease_loss.lose().await.unwrap();
+    commit_hold.release();
+    // Wait for agent-1's already-started git_agent_commit to finish updating
+    // its tracked_changes row to "committed" before checking and aborting runner A.
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while svc
+                .store()
+                .list_tracked_changes(&ws)
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.path == "first.txt" && r.stage != "committed")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("agent-1 attribution row reaches committed");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    runner_a.abort();
+    let _ = runner_a.await;
+    svc.store().release_lease(taken).await.unwrap();
+
+    // Agent-1 committed, agent-2 has NOT committed yet.
+    let mid_commits = intent_git::history::history(&repo.dir, 10).unwrap();
+    assert_eq!(
+        mid_commits
+            .iter()
+            .filter(|c| c.message.contains("First"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        mid_commits
+            .iter()
+            .filter(|c| c.message.contains("Second"))
+            .count(),
+        0,
+        "fenced run must not start agent-2 after LeaseLoss"
+    );
+
+    // Takeover: age the job row (as required for retry backoff / stale lease)
+    // and start runner B; it must skip agent-1 (already committed) and commit
+    // agent-2 exactly once.
+    svc.store()
+        .age_job(AUTO_COMMIT_JOB, ws.as_str(), Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let runner_b = svc
+        .spawn_job_runner(vec![Arc::new(AutoCommitJob)], limits)
+        .expect("runner B");
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            loop {
+                let commits = intent_git::history::history(&repo.dir, 10).unwrap();
+                if commits.iter().any(|c| c.message.contains("Second"))
+                    && svc
+                        .store()
+                        .job_status(AUTO_COMMIT_JOB, ws.as_str())
+                        .await
+                        .unwrap()
+                        .is_none()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("takeover runner commits agent-2 and clears row");
+
+    let final_commits = intent_git::history::history(&repo.dir, 10).unwrap();
+    assert_eq!(
+        final_commits
+            .iter()
+            .filter(|c| c.message.contains("First"))
+            .count(),
+        1,
+        "takeover must not double-commit agent-1"
+    );
+    assert_eq!(
+        final_commits
+            .iter()
+            .filter(|c| c.message.contains("Second"))
+            .count(),
+        1,
+        "takeover must commit agent-2 exactly once"
+    );
+
+    runner_b.abort();
+    svc.shutdown_store_writers().await;
+}
+
+#[intent_test_macros::daemon_test]
+async fn same_agent_re_enqueued_during_run_commits_turn_2() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::periodic_shutdown_tests::{entered, hold};
+
+    let repo = init_git_repo();
+    let (_tmp, svc, ws) = setup_dirty_workspace(&repo).await;
+    std::fs::remove_file(repo.dir.join("change.txt")).unwrap();
+    let svc = svc.with_auto_commit_cooldown_ms(60_000);
+    assert!(svc.arm_auto_commit_cooldown(&ws));
+
+    svc.store()
+        .insert_agent_session(&session("agent-re", &ws, None, false, "ReEnq", true))
+        .await
+        .unwrap();
+    std::fs::write(repo.dir.join("turn1.txt"), "turn 1\n").unwrap();
+    svc.store()
+        .upsert_tracked_change(&NewTrackedChange {
+            workspace_id: ws.clone(),
+            path: "turn1.txt".to_string(),
+            stage: "unstaged".to_string(),
+            status: "added".to_string(),
+            agent_id: Some("agent-re".to_string()),
+            session_id: None,
+            turn: None,
+            commit_hash: None,
+            old_blob_sha: None,
+            new_blob_sha: None,
+            additions: 1,
+            deletions: 0,
+        })
+        .await
+        .unwrap();
+
+    let commit_hold = hold(&svc, "git");
+    let limits = crate::jobs::JobLimits {
+        poll_min: Duration::from_millis(10),
+        poll_max: Duration::from_millis(30),
+        ..crate::jobs::JobLimits::default()
+    };
+    let runner = svc
+        .spawn_job_runner(vec![Arc::new(AutoCommitJob)], limits)
+        .expect("runner");
+
+    // Turn 1 enters git commit and parks.
+    svc.publish_agent_idle_for_test(&ws, &AgentId::from("agent-re"))
+        .await;
+    entered(&commit_hold).await;
+
+    // While turn 1's commit is in flight (before remove_keyed_job_members),
+    // the same agent writes turn 2's file and goes idle again.
+    std::fs::write(repo.dir.join("turn2.txt"), "turn 2\n").unwrap();
+    svc.store()
+        .upsert_tracked_change(&NewTrackedChange {
+            workspace_id: ws.clone(),
+            path: "turn2.txt".to_string(),
+            stage: "unstaged".to_string(),
+            status: "added".to_string(),
+            agent_id: Some("agent-re".to_string()),
+            session_id: None,
+            turn: None,
+            commit_hash: None,
+            old_blob_sha: None,
+            new_blob_sha: None,
+            additions: 1,
+            deletions: 0,
+        })
+        .await
+        .unwrap();
+    svc.publish_agent_idle_for_test(&ws, &AgentId::from("agent-re"))
+        .await;
+    commit_hold.release();
+
+    // Both turn 1 and turn 2 must commit, and the job row must drain cleanly.
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            loop {
+                let commits = intent_git::history::history(&repo.dir, 10).unwrap();
+                let re_commits = commits
+                    .iter()
+                    .filter(|c| c.message.contains("ReEnq"))
+                    .count();
+                if re_commits == 2
+                    && svc
+                        .store()
+                        .job_status(AUTO_COMMIT_JOB, ws.as_str())
+                        .await
+                        .unwrap()
+                        .is_none()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("turn 2 auto-commit must not be dropped when re-enqueued during turn 1");
+
+    runner.abort();
+    svc.shutdown_store_writers().await;
 }

@@ -164,7 +164,7 @@ pub fn rpc_read_timeout() -> Duration {
 pub fn test_tempdir(prefix: &str) -> tempfile::TempDir {
     let mut dir = tempfile::Builder::new()
         .prefix(prefix)
-        .tempdir()
+        .tempdir_in(canonical_root(&std::env::temp_dir()))
         .expect("create test tempdir");
     if keep_tmp_requested() {
         dir.disable_cleanup(true);
@@ -180,13 +180,21 @@ pub fn test_tempdir(prefix: &str) -> tempfile::TempDir {
 pub fn test_tempdir_in(base: &str, prefix: &str) -> tempfile::TempDir {
     let mut dir = tempfile::Builder::new()
         .prefix(prefix)
-        .tempdir_in(base)
+        .tempdir_in(canonical_root(std::path::Path::new(base)))
         .expect("create test tempdir");
     if keep_tmp_requested() {
         dir.disable_cleanup(true);
     }
     register_for_failure_retention(dir.path());
     dir
+}
+
+/// `root` with symlinks resolved, so tests see the same paths the daemon
+/// canonicalizes (macOS temp roots sit under the `/var` and `/tmp` symlinks),
+/// without introducing a Windows `\\?\` verbatim prefix that breaks Node.js
+/// `fs.realpathSync`.
+fn canonical_root(root: &std::path::Path) -> std::path::PathBuf {
+    intent_core::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
 fn keep_tmp_requested() -> bool {
@@ -784,6 +792,60 @@ pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Pat
         .env("INTENTD_SECRETS_FILE", secrets)
         // A machine's agent checkouts stay out of the runner's home.
         .env("INTENTD_EXECUTOR_WORK_DIR", data_dir.join("w"));
+    // macOS `gh` reads its login from the Keychain, so an empty GH_CONFIG_DIR
+    // does not hide the host's GitHub account. Tagged, so a later pass (after
+    // the caller put its own `gh` shim on PATH) can undo it; a caller's own
+    // setting stays.
+    let disable = intent_core::process_policy::DISABLE_GH_CREDENTIALS_ENV;
+    let ours = cmd.get_envs().any(|(key, value)| {
+        key == std::ffi::OsStr::new(disable) && value == Some(HOST_GH_OFF.as_ref())
+    });
+    let caller_set = !ours
+        && cmd
+            .get_envs()
+            .any(|(key, _)| key == std::ffi::OsStr::new(disable));
+    if cfg!(target_os = "macos") && !caller_set {
+        if host_gh_would_run(cmd) {
+            cmd.env(disable, HOST_GH_OFF);
+        } else if ours {
+            cmd.env_remove(disable);
+        }
+    }
+}
+
+/// The value [`hermetic_fixture_identity`] gives the gh-credentials switch on
+/// macOS, so a later pass can tell its own setting from a caller's.
+const HOST_GH_OFF: &str = "macos-host-gh";
+
+/// Whether the daemon could reach a `gh` other than a test's own shim. A
+/// shim lives in a test temp folder; any other `gh` on the daemon's search
+/// path (intent-sourcecontrol's PATH and fallback folders), or none there
+/// (its login-shell probe may still find one), is the host's.
+fn host_gh_would_run(cmd: &std::process::Command) -> bool {
+    let runner = std::env::var_os("PATH").unwrap_or_default();
+    let daemon = cmd
+        .get_envs()
+        .find(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
+        .map_or_else(|| Some(runner.clone()), |(_, value)| value.map(Into::into))
+        .unwrap_or_default();
+    let mut fallback = vec![
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/bin"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        fallback.push(PathBuf::from(home).join(".local/bin"));
+    }
+    let first = std::env::split_paths(&daemon)
+        .chain(fallback)
+        .map(|dir| dir.join("gh"))
+        .find(|gh| gh.is_file());
+    let temp_roots = [std::env::temp_dir(), PathBuf::from("/tmp")]
+        .map(|root| intent_core::canonicalize(&root).unwrap_or(root));
+    first.is_none_or(|gh| {
+        let gh = intent_core::canonicalize(&gh).unwrap_or(gh);
+        !temp_roots.iter().any(|root| gh.starts_with(root))
+    })
 }
 
 /// Keep the test runner's command-scope git configuration out of `cmd`:

@@ -430,6 +430,7 @@ server.rotateToken
 settings.list
 settings.reset
 skill.list
+skill.read
 sourceControl.authStatus
 sourceControl.cancelAuth
 sourceControl.checkout.branches

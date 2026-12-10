@@ -1,6 +1,6 @@
 [package]
 name = "intent-services"
-version = "0.11.372"
+version = "0.11.413"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -15,8 +15,9 @@ repository-test-fixtures = []
 # a dev-dependency: scripts/check-test-hooks-feature.sh fails CI when the
 # production feature graph of intentd turns it on. `async-trait` lets
 # test_support's stub forge implement `SourceControl` in that build;
-# `intentd-test-support` gives its test seams the bounded `PausePoint`.
-test-hooks = ["dep:async-trait", "dep:intentd-test-support"]
+# `intentd-test-support` gives its test seams the bounded `PausePoint`;
+# intent-store's `test-support` gives `JobContext::lease_loss` its seam.
+test-hooks = ["dep:async-trait", "dep:intentd-test-support", "intent-store/test-support"]
 
 [dependencies]
 # Only for test-hooks (see [features]); a dev-dependency below as well.
@@ -99,7 +100,7 @@ zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 [target."cfg(windows)".dependencies]
 # Already in the graph (through other crates); the drive-letter form of a
 # canonical path for app.fs (§5.60 "Windows paths").
-dunce = "1.0.5"
+dunce = { workspace = true }
 windows-sys = { version = "0.61", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",

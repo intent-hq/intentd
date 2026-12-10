@@ -35,8 +35,7 @@ const EXEMPT_FILES: &[&str] = &[
 ];
 
 fn workspace_root() -> PathBuf {
-    intentd_test_support::source_lint::workspace_root()
-        .canonicalize()
+    intent_core::canonicalize(intentd_test_support::source_lint::workspace_root())
         .expect("canonicalize workspace root")
 }
 

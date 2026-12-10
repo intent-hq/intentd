@@ -89,7 +89,7 @@ async fn fixture() -> Fixture {
         scripts: ScriptProcesses::new(std::sync::Arc::new(intent_pty::PtyHost::new())),
         link,
         head,
-        checkout: checkout.canonicalize().unwrap(),
+        checkout: intent_core::canonicalize(&checkout).unwrap(),
         _served: served,
         _dir: dir,
     }

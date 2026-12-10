@@ -251,6 +251,41 @@ async fn stopped_listeners_free_the_tenant_services() {
 }
 
 #[tokio::test]
+async fn listeners_stop_is_cancel_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let (services, bus, reverse) = sqlite_tenant(dir.path()).await;
+    let connections = ClientConnections::default();
+    let listeners = start_client_listeners(
+        &config(dir.path(), true),
+        &services,
+        &bus,
+        reverse,
+        &connections,
+    )
+    .await
+    .unwrap();
+    let stop = listeners.stopper();
+    // Poll stop() once so it begins teardown, then immediately cancel the
+    // caller's future; teardown must still finish and resolve stopped().
+    {
+        let first_stop = stop.stop();
+        tokio::pin!(first_stop);
+        tokio::select! {
+            biased;
+            () = &mut first_stop => {}
+            () = std::future::ready(()) => {}
+        }
+    }
+    tokio::time::timeout(common::wait(), stop.stopped())
+        .await
+        .expect("cancelled ListenersStop::stop must still complete teardown and notify stopped()");
+    tokio::time::timeout(common::wait(), stop.stop())
+        .await
+        .expect("a subsequent ListenersStop::stop must return cleanly");
+    drop(listeners);
+}
+
+#[tokio::test]
 async fn the_insecure_dev_seat_serves_plain_ws_without_a_token() {
     let dir = tempfile::tempdir().unwrap();
     let (services, bus, reverse) = sqlite_tenant(dir.path()).await;

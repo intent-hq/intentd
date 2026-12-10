@@ -29,19 +29,11 @@ async fn configured_monitor_quota_scales_one_owner_and_bounds_sweep_reads() {
     forge.take_fetched_numbers();
     let before = forge.fetches();
     let before_sub = sub_fetch_totals(&forge);
-    let mut observed = Vec::new();
-    // At the default 60s tick, 55 distinct PRs and a 1500/h budget give
-    // a 396s interval and ceil(55 * 60 / 396) = 9 reads per tick.
-    for tick in 0..7 {
-        svc.poll_due_pr_monitors().await;
-        let reads = forge.take_fetched_numbers();
-        assert_eq!(
-            reads.len(),
-            if tick == 6 { 1 } else { 9 },
-            "scheduler caps each tick at nine distinct reads until the backlog drains"
-        );
-        observed.extend(reads);
-    }
+    // All 55 distinct PRs (including the sibling on frontend#1) run as keyed
+    // `pr.monitor` jobs through the shared forge budget (55 distinct fetches,
+    // no duplicate fetch for the sibling).
+    svc.poll_due_pr_monitors().await;
+    let mut observed = forge.take_fetched_numbers();
     observed.sort_unstable();
     assert_eq!(
         observed,

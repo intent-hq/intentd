@@ -84,16 +84,18 @@ fn is_false(value: &bool) -> bool {
 /// adds the backend's GitLab token and a GitLab `forge`
 /// ([`GITLAB_FORGE_PROTOCOL`]); 25 adds delegated node invites
 /// ([`NODE_INVITE_PROTOCOL`]); 26 adds provider background worker forwarding
-/// ([`AGENT_WORKERS_PROTOCOL`]);
+/// ([`AGENT_WORKERS_PROTOCOL`]); 27 adds steering a remote agent's running
+/// turn ([`STEERING_PROTOCOL`]); 28 adds resending a steer whose answer was
+/// lost ([`STEER_RESEND_PROTOCOL`]);
 /// each keeps everything the one before has. Neither 6 nor the single-node
 /// 5 ever shipped, and a protocol-6 peer cannot confirm a stop, so this
-/// build speaks 7 to 26: a backend never takes a stop as confirmed by a machine
+/// build speaks 7 to 28: a backend never takes a stop as confirmed by a machine
 /// that cannot acknowledge it. The
 /// prepared enrollment-based versions 2-4 in monorepo
 /// `docs/protocol/node-link.md` are a different protocol. Within a version,
 /// later additions are optional with defaults, so peers on different builds
 /// interoperate inside their common range.
-pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 26 };
+pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 28 };
 
 /// The first protocol with reads of an agent's checkout files for
 /// `ws.file.pull`: the [`LinkFrame::CheckoutRead`] /
@@ -175,6 +177,20 @@ pub const NODE_INVITE_PROTOCOL: u32 = 25;
 /// sends no `workerStop`.
 pub const AGENT_WORKERS_PROTOCOL: u32 = 26;
 
+/// The first protocol where the backend can steer a remote agent's running
+/// turn: [`JournalBody::Steering`], [`LinkFrame::Steer`] and
+/// [`LinkFrame::SteerReply`]. Below this version the machine does not report
+/// whether its adapter takes a steer, so the backend never marks the agent
+/// steerable and sends no `steer`.
+pub const STEERING_PROTOCOL: u32 = 27;
+
+/// The first protocol where the machine answers a `steer` whose `requestId`
+/// it has seen with that steer's first answer, never injecting it again, so
+/// the backend may resend a steer whose answer a link drop or timeout lost.
+/// Below this version the backend sends each steer once and queues the
+/// content when no answer arrives.
+pub const STEER_RESEND_PROTOCOL: u32 = 28;
+
 /// A home frame for a `homeId` the machine does not hold, or that is not in
 /// the bound hello's `leaseHomes`.
 pub const NODE_HOME_UNKNOWN: &str = "node-home-unknown";
@@ -183,6 +199,14 @@ pub const NODE_HOME_UNKNOWN: &str = "node-home-unknown";
 /// disk. The backend relaunches the agent and reloads its session, so a
 /// prompt redriven for this reason is expected.
 pub const DISK_RESUME_TRANSPORT_CLOSED: &str = "the machine started again from its disk";
+
+/// Machine exit code when the node daemon is shutting down (or restarted
+/// before an exit record was journaled).
+pub const NODE_SHUTTING_DOWN_CODE: &str = "node-shutting-down";
+
+/// Error code when the machine is connected but did not acknowledge an
+/// agent's earlier stop before the stop-wait budget expired.
+pub const NODE_STOP_TIMEOUT_CODE: &str = "node-stop-timeout";
 
 /// `homeOpen` on a machine that may not hold homes
 /// (`remoteAgents.allowHomes` off).
@@ -1267,21 +1291,16 @@ impl std::fmt::Display for ProtocolRange {
 /// The link frame types a backend holding an executor credential may send
 /// to the machine on `/node/link`, by their wire `type` tag: binding,
 /// liveness, agent control, journal acks, the capabilities request,
-/// responses to the machine's forwarded `workspace.call` requests, and
-/// starting and stopping script runs (protocol 8), the skills query
-/// (protocol 12), the push request (protocol 13), the agent secret
-/// frames (protocol 14), the forge token (protocol 15), checkout reads
-/// (protocol 16), quick actions (protocol 18) and the home and terminal
-/// frames (protocol 19). Nothing else is
-/// admitted
-/// from an executor credential; the machine-to-backend frames (`welcome`,
-/// `journal`, `replayComplete`, `request`, `capabilitiesReply`, `stopAck`,
-/// `scriptStarted`, `scriptOutput`, `scriptExited`, `skillsReply`, `secretReply`,
-/// `forgeTokenReply`, `checkoutReadReply`, `oneShotReply`, `homeOpenReply`,
-/// `homePushReply`, `homeStopAck`, `ptyOutput`, `ptyExited`, `homeCallReply`) and
-/// `cancelRequest` are
-/// refused. Git sessions use the
-/// separate `/node/git` connection, admitted per binding. Sorted;
+/// responses to the machine's forwarded `workspace.call` requests, starting
+/// and stopping script runs (protocol 8), the skills query (protocol 12),
+/// the push request (protocol 13), the agent secret frames (protocol 14),
+/// the forge token (protocol 15), checkout reads (protocol 16), quick
+/// actions (protocol 18), the home and terminal frames (protocol 19),
+/// setup retry (protocol 22), delegated node invites (protocol 25), and
+/// stopping provider background workers (protocol 26). Nothing else is
+/// admitted from an executor credential; machine-to-backend frames and
+/// `cancelRequest` are refused. Git sessions use the separate `/node/git`
+/// connection, admitted per binding. Sorted;
 /// [`LinkFrame::admitted_from_executor`] is the typed form.
 pub const EXECUTOR_LINK_REQUESTS: &[&str] = &[
     "ack",
@@ -1298,6 +1317,7 @@ pub const EXECUTOR_LINK_REQUESTS: &[&str] = &[
     "homePush",
     "homeStop",
     "launch",
+    "nodeInvite",
     "oneShot",
     "oneShotCancel",
     "prompt",
@@ -1315,6 +1335,7 @@ pub const EXECUTOR_LINK_REQUESTS: &[&str] = &[
     "secretPut",
     "setupRetry",
     "skills",
+    "steer",
     "stop",
     "workerStop",
 ];
@@ -1748,6 +1769,14 @@ pub struct LaunchCommand {
     /// protocol: a machine from before ignores it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub resumed_from_disk: bool,
+    /// Whether the machine should try `session/load` on its recorded provider
+    /// session before opening a new one: `Some(true)` on a disk resume or
+    /// same-machine relaunch, `Some(false)` on a first launch or new-machine
+    /// launch, and `None` from an older backend that predates the field (see
+    /// [`Self::should_load_recorded_session`]). Needs no protocol: a machine
+    /// from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_recorded_session: Option<bool>,
     /// The session's stamped harness version (`MAJOR.MINOR`): the machine
     /// builds the agent's `workspace_api` description for it. Absent (an
     /// older backend): the legacy description. Needs no protocol: a
@@ -2150,6 +2179,41 @@ impl ForgeFetchModule {
 }
 
 impl LaunchCommand {
+    /// Whether the machine should try `session/load` on its recorded provider
+    /// session before opening a new one.
+    ///
+    /// When [`Self::load_recorded_session`] is set (`Some(true)` on a disk
+    /// resume or same-machine relaunch, `Some(false)` on a first launch or
+    /// new-machine launch), it is authoritative for every provider regardless
+    /// of [`Self::session_meta`].
+    ///
+    /// When absent (`None`, an older backend that predates the field):
+    /// - a disk resume (`resumed_from_disk`) loads the recorded session;
+    /// - a move to another machine (`new_machine.is_some()`) starts fresh;
+    /// - otherwise, loads unless `session_meta.new` injects `systemPrompt`
+    ///   without a matching `session_meta.load` (a pre-restart-recovery
+    ///   backend omitted `sessionMeta.load` on non-disk-resume launches, so
+    ///   loading with `load: None` would drop the system prompt).
+    #[must_use]
+    pub fn should_load_recorded_session(&self) -> bool {
+        if let Some(explicit) = self.load_recorded_session {
+            return explicit;
+        }
+        if self.resumed_from_disk {
+            return true;
+        }
+        if self.new_machine.is_some() {
+            return false;
+        }
+        self.session_meta.as_ref().is_none_or(|meta| {
+            meta.load.is_some()
+                || meta
+                    .new
+                    .as_ref()
+                    .is_none_or(|new| !new.contains_key("systemPrompt"))
+        })
+    }
+
     /// Fit [`Self::session_meta`] to the link `protocol` the launch goes out
     /// on (dropped below [`SESSION_META_PROTOCOL`]) and say whether the
     /// provider session then holds the agent's instructions as its system
@@ -2950,6 +3014,30 @@ pub struct WorkerStopReply {
     pub error: Option<String>,
 }
 
+/// Backend to machine (nodeProtocol 27): add `prompt` (ACP content blocks) to
+/// the agent's running turn with `_session/steering`, without cancelling it.
+/// The body is closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SteerRequest {
+    pub request_id: LinkId,
+    pub agent_id: AgentId,
+    pub prompt: Vec<Value>,
+}
+
+/// Machine to backend (nodeProtocol 27): the answer to a [`SteerRequest`].
+/// `injected` is true only when the content joined the running turn; when it
+/// is false the backend sends the content as an ordinary prompt instead.
+/// `error` says why nothing was injected. The body is closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SteerReply {
+    pub request_id: LinkId,
+    pub injected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// One frame on the control/journal/RPC connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -3117,6 +3205,10 @@ pub enum LinkFrame {
     WorkerStop(WorkerStop),
     /// Machine to backend (nodeProtocol 26): the answer to a `workerStop`.
     WorkerStopReply(WorkerStopReply),
+    /// Backend to machine (nodeProtocol 27): steer the agent's running turn.
+    Steer(SteerRequest),
+    /// Machine to backend (nodeProtocol 27): the answer to a `steer`.
+    SteerReply(SteerReply),
 }
 
 /// A chunk of an agent's or (nodeProtocol 19) a home's checkout progress
@@ -3294,6 +3386,8 @@ impl LinkFrame {
             | Self::NodeInviteReply(_)
             | Self::WorkerStop(_)
             | Self::WorkerStopReply(_)
+            | Self::Steer(_)
+            | Self::SteerReply(_)
             // Input first: typing works while output floods.
             | Self::PtyOpen(_)
             | Self::PtyInput(_)
@@ -3361,6 +3455,10 @@ impl LinkFrame {
                         .is_some_and(|of| of.home().is_some()) =>
             {
                 HOME_FORGE_PROTOCOL
+            }
+            Self::Steer(_) | Self::SteerReply(_) => STEERING_PROTOCOL,
+            Self::Journal(record) if matches!(record.body, JournalBody::Steering { .. }) => {
+                STEERING_PROTOCOL
             }
             Self::WorkerStop(_) | Self::WorkerStopReply(_) => AGENT_WORKERS_PROTOCOL,
             Self::Journal(record)
@@ -3484,7 +3582,8 @@ impl LinkFrame {
             | Self::HomeCallCancel(_)
             | Self::SetupRetry(_)
             | Self::NodeInvite(_)
-            | Self::WorkerStop(_) => true,
+            | Self::WorkerStop(_)
+            | Self::Steer(_) => true,
             Self::Welcome(_)
             | Self::Journal(_)
             | Self::ReplayComplete { .. }
@@ -3511,7 +3610,8 @@ impl LinkFrame {
             | Self::HomeEvents(_)
             | Self::SetupRetryReply(_)
             | Self::NodeInviteReply(_)
-            | Self::WorkerStopReply(_) => false,
+            | Self::WorkerStopReply(_)
+            | Self::SteerReply(_) => false,
         }
     }
 
@@ -3781,6 +3881,11 @@ pub enum JournalBody {
         update: Value,
         received_at_ms: u64,
     },
+    /// nodeProtocol 27: whether the agent's provider session takes a steer
+    /// (its adapter advertised `_session/steering`). Sent after each
+    /// `started`, and again to a backend that restarted; an `exited` ends it.
+    #[serde(rename_all = "camelCase")]
+    Steering { supported: bool },
 }
 
 /// `exited.failure`: the structured form of an exit error. `data` is

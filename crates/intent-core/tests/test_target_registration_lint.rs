@@ -45,8 +45,7 @@ const GLOBAL_STATE_CALLS: [&str; 4] = [
 const GLOBAL_STATE_MARKER: &str = "// process-global: allow — ";
 
 fn workspace_root() -> PathBuf {
-    intentd_test_support::source_lint::workspace_root()
-        .canonicalize()
+    intent_core::canonicalize(intentd_test_support::source_lint::workspace_root())
         .expect("canonicalize workspace root")
 }
 
@@ -76,7 +75,7 @@ fn test_target_sources(root: &Path) -> BTreeSet<PathBuf> {
                 .is_some_and(|kinds| kinds.iter().any(|k| k == "test"))
         })
         .filter_map(|t| t["src_path"].as_str())
-        .map(|src| fs::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src)))
+        .map(|src| intent_core::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src)))
         .collect()
 }
 
@@ -93,7 +92,7 @@ fn top_level_test_files(tests: &Path) -> Vec<(String, PathBuf, String)> {
             let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
             let text =
                 fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()));
-            (stem, fs::canonicalize(&p).unwrap(), text)
+            (stem, intent_core::canonicalize(&p).unwrap(), text)
         })
         .collect();
     files.sort();
@@ -422,7 +421,7 @@ fn autotests_false_crate_with_a_forgotten_file_fails() {
         ".github/workflows/ci.yml",
         "run: cargo test --test suite_k\n",
     );
-    let found = violations(&root.canonicalize().unwrap());
+    let found = violations(&intent_core::canonicalize(root).unwrap());
     assert_eq!(found.len(), 3, "{found:?}");
     assert!(
         found[0].starts_with("crates/k/tests/two.rs is neither"),

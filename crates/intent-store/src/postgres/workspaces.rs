@@ -1441,6 +1441,16 @@ impl PgStore {
             .await
             .map_err(|e| Error::Internal(format!("revive pending notice write failed: {e}")))?;
         }
+        sqlx::query(
+            "UPDATE remote_final_stop SET repo_path = '', submodules = '[]' \
+             WHERE tenant_id = $1 AND workspace_id = $2 AND reason = $3",
+        )
+        .bind(self.tenant())
+        .bind(&id.0)
+        .bind(intent_core::remote_launch::FinalStopReason::WorkspaceRetired.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::Internal(format!("revive final-stop invalidation failed: {e}")))?;
         tx.commit().await.map_err(db)?;
         Ok(true)
     }

@@ -1343,8 +1343,9 @@ fn with_placement_error(
 
 /// What stopped a remote start when it was not the provider or its account
 /// (intent-hq/intent#8383): the node error codes in `reason` for the
-/// checkout, the machine's capacity, its shutdown or the link. `None` for
-/// an account or provider start failure, or a reason without such a code.
+/// checkout, the machine's capacity, its shutdown, a stop-ack timeout or the
+/// link. `None` for an account or provider start failure, or a reason without
+/// such a code.
 fn non_account_start_cause(reason: &str, machine: &str) -> Option<String> {
     let has = |code: &str| reason.contains(code);
     if has("node-checkout-failed") || has("node-git-") {
@@ -1355,6 +1356,10 @@ fn non_account_start_cause(reason: &str, machine: &str) -> Option<String> {
         Some(format!("{machine} has no room for another agent"))
     } else if has("node-shutting-down") {
         Some(format!("{machine} is shutting down"))
+    } else if has(intent_core::node_link::NODE_STOP_TIMEOUT_CODE) {
+        Some(format!(
+            "{machine} took too long to stop the previous provider process"
+        ))
     } else if has("node-link-") {
         Some(format!("the connection to {machine} was lost"))
     } else {

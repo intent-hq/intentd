@@ -36,6 +36,8 @@ struct FakeRuntime {
     session_prompt: AtomicBool,
     /// Prompts whose future is still alive (not returned, not dropped).
     in_flight: AtomicUsize,
+    /// Content each steer carried.
+    steers: Mutex<Vec<Vec<ContentBlock>>>,
 }
 
 /// Counts a live prompt future; an aborted worker drops it.
@@ -67,6 +69,7 @@ impl FakeRuntime {
             final_stops: AtomicUsize::new(0),
             session_prompt: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
+            steers: Mutex::new(Vec::new()),
         })
     }
 
@@ -200,6 +203,14 @@ impl AgentRuntime for FakeRuntime {
             self.cancelled.lock().unwrap().push(session_id.to_owned());
             Ok(())
         })
+    }
+    fn steer<'a>(
+        &'a self,
+        _session_id: &'a str,
+        prompt: Self::Prompt,
+    ) -> BoxFuture<'a, std::result::Result<bool, AcpError>> {
+        self.steers.lock().unwrap().push(prompt);
+        Box::pin(async { Ok(true) })
     }
     fn notifications(&self) -> Notifications {
         self.notes.clone()
@@ -748,6 +759,192 @@ async fn a_placed_agent_runs_its_turns_on_the_remote_runtime() {
     // Stopping the agent stops its remote runtime.
     assert!(mgr.stop(&id).await);
     assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+}
+
+/// A remote agent whose machine reports a steerable provider session
+/// (nodeProtocol 27) is steerable, and a steer reaches its runtime without
+/// starting a new turn. Once the machine reports it gone, a steer to the
+/// busy agent is refused, as for a local session that cannot steer.
+#[tokio::test]
+async fn a_remote_agent_is_steered_through_its_runtime() {
+    let ws = WorkspaceId::from("ws-remote-steer");
+    let id = AgentId::from("agent-remote-steer");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "start".into(),
+        None,
+        super::super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    fake.wait_prompts(1).await;
+    assert!(!mgr.services.agent_steer().steerable(&id));
+
+    mgr.services.remote_agent_steering(&id, true).await;
+    assert!(mgr.services.agent_steer().steerable(&id));
+    let steered = mgr
+        .steer_send_message(
+            id.clone(),
+            ws.clone(),
+            "also check the tests".into(),
+            None,
+            super::super::TurnOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(steered["queued"], json!(false), "{steered}");
+    let steers = fake.steers.lock().unwrap().clone();
+    assert_eq!(steers.len(), 1);
+    assert!(serde_json::to_string(&steers[0])
+        .unwrap()
+        .contains("also check the tests"));
+    assert_eq!(fake.prompts.lock().unwrap().len(), 1, "no new turn started");
+    let messages = mgr
+        .services
+        .store
+        .get_agent_messages(&id, None)
+        .await
+        .unwrap();
+    assert!(messages.iter().any(|m| m.role == "user"
+        && m.metadata
+            .as_ref()
+            .is_some_and(|meta| meta["delivery"] == json!("steer"))));
+
+    mgr.services.remote_agent_steering(&id, false).await;
+    assert!(!mgr.services.agent_steer().steerable(&id));
+    let refused = mgr
+        .steer_send_message(
+            id.clone(),
+            ws.clone(),
+            "too late".into(),
+            None,
+            super::super::TurnOptions::default(),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(Error::SteerUnsupported { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(fake.steers.lock().unwrap().len(), 1);
+
+    fake.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+}
+
+/// A stop of a remote agent clears the steer route its machine reported.
+#[tokio::test]
+async fn stopping_a_remote_agent_clears_its_steer_route() {
+    let ws = WorkspaceId::from("ws-remote-steer-stop");
+    let id = AgentId::from("agent-remote-steer-stop");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "start".into(),
+        None,
+        super::super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    fake.wait_prompts(1).await;
+    mgr.services.remote_agent_steering(&id, true).await;
+    assert!(mgr.services.agent_steer().steerable(&id));
+    fake.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+    assert!(mgr.stop(&id).await);
+    assert!(!mgr.services.agent_steer().steerable(&id));
+}
+
+/// Review of intentd#4232: a lost agent's deferred steer clean-up clears
+/// only the route it captured, never the route of a relaunch that reported
+/// in before the clean-up ran.
+#[tokio::test]
+async fn a_late_steer_cleanup_keeps_a_relaunched_agents_route() {
+    let ws = WorkspaceId::from("ws-remote-steer-late");
+    let id = AgentId::from("agent-remote-steer-late");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    mgr.ensure_started(&id, &ws).await.unwrap();
+    mgr.services.remote_agent_steering(&id, true).await;
+    assert!(mgr.services.agent_steer().steerable(&id));
+    let old_cleanup = mgr.services.remote_agent_steering_lost(&id);
+    // The relaunch reports its own route before the old clean-up runs.
+    mgr.services.remote_agent_steering(&id, true).await;
+    old_cleanup.await;
+    assert!(
+        mgr.services.agent_steer().steerable(&id),
+        "the relaunch's route survives the old clean-up"
+    );
+    // A clean-up captured now clears that route.
+    mgr.services.remote_agent_steering_lost(&id).await;
+    assert!(!mgr.services.agent_steer().steerable(&id));
+}
+
+/// Review of intentd#4232: the old clean-up clears its route, the
+/// relaunch reports a new one, then the old clean-up publishes. The last
+/// `steerable` event still says `true`, as the route does.
+#[tokio::test]
+async fn a_stale_steer_publication_never_hides_a_relaunched_route() {
+    let ws = WorkspaceId::from("ws-remote-steer-publish");
+    let id = AgentId::from("agent-remote-steer-publish");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    mgr.ensure_started(&id, &ws).await.unwrap();
+    mgr.services.remote_agent_steering(&id, true).await;
+    let old = mgr.services.agent_steer().generation(&id).unwrap();
+    let mut sub = mgr
+        .services
+        .event_bus
+        .as_ref()
+        .unwrap()
+        .subscribe(crate::events::SubscriptionFilter::default());
+    // The old clean-up's clear, then the relaunch's report, then the old
+    // clean-up's delayed publication.
+    assert!(mgr.services.agent_steer().clear(&id, old));
+    mgr.services.remote_agent_steering(&id, true).await;
+    mgr.services.publish_steerable_changed(&ws, &id).await;
+
+    let mut last = None;
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(200)),
+        sub.recv(),
+    )
+    .await
+    {
+        for ev in batch {
+            if ev.event_type == intent_core::events::AGENT_UPDATED
+                && ev.data.get("steerable").is_some()
+            {
+                last = Some(ev.data["steerable"].clone());
+            }
+        }
+    }
+    assert_eq!(
+        last,
+        Some(serde_json::json!(true)),
+        "the last steerable event matches the live route"
+    );
+    assert!(mgr.services.agent_steer().steerable(&id));
 }
 
 /// With no node to run it, a placed agent's turn fails; it never falls
@@ -1403,4 +1600,580 @@ async fn a_remote_agents_retry_after_an_empty_failed_turn_still_asks_for_names()
     let first = serde_json::to_string(&fake.prompts.lock().unwrap()[0].1).unwrap();
     assert!(first.contains("ws.workspace.setTitle"), "{first}");
     assert!(first.contains("ws.workspace.setAgentName"), "{first}");
+}
+
+/// A remote turn that fails with `node-shutting-down` before any output (such
+/// as a script-monitor wake landing while the node daemon is updating) enrolls
+/// as `node_restart`-interrupted instead of silently redriving into the
+/// shutting-down node or surfacing a terminal error. When the node reconnects,
+/// `resume_node_interrupted_agents` resumes it with the standard harness
+/// shutdown/restart continuation and tail recap.
+#[tokio::test]
+async fn pre_output_node_shutting_down_enrolls_and_resumes_on_reconnect() {
+    let ws = WorkspaceId::from("ws-node-restart-pre");
+    let id = AgentId::from("agent-node-restart-pre");
+    let fake = FakeRuntime::new();
+    *fake.exited.lock().unwrap() = Some("node-shutting-down: the node is shutting down".to_owned());
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager_in_mode(port.clone(), &id, &ws, true).await;
+    let mut sub = mgr
+        .services
+        .event_bus
+        .as_ref()
+        .unwrap()
+        .subscribe(crate::events::SubscriptionFilter::default());
+
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "run it again?".into(),
+        None,
+        super::super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    fake.wait_prompts(1).await;
+    wait_idle(&mgr, &id).await;
+
+    // Must NOT have burned a silent redrive slamming into the shutting-down node.
+    assert_eq!(
+        fake.prompts.lock().unwrap().len(),
+        1,
+        "node-shutting-down must not silently redrive before reconnect"
+    );
+    assert_eq!(port.asked.load(Ordering::SeqCst), 1);
+
+    // No terminal error status or `agent:failed` event; stream:end is interrupted.
+    let status = mgr
+        .services
+        .store
+        .get_agent_session_status(&id)
+        .await
+        .unwrap();
+    assert_ne!(status, AgentStatus::Error, "status must not be Error");
+
+    let mut saw_failed = false;
+    let mut saw_interrupted_end = false;
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(50)),
+        sub.recv(),
+    )
+    .await
+    {
+        for ev in batch {
+            if ev.event_type == intent_core::events::AGENT_FAILED {
+                saw_failed = true;
+            }
+            if ev.event_type == intent_core::events::AGENT_STREAM_END
+                && ev.data["stopReason"] == "interrupted"
+                && ev.data["interruptReason"] == "daemon_shutdown"
+            {
+                saw_interrupted_end = true;
+            }
+        }
+    }
+    assert!(!saw_failed, "node shutdown must not emit agent:failed");
+    assert!(
+        saw_interrupted_end,
+        "node shutdown must emit interrupted agent:stream:end"
+    );
+
+    let row = mgr
+        .services
+        .store
+        .get_interrupted_agent(&id)
+        .await
+        .unwrap()
+        .expect("interrupted_agent row enrolled");
+    assert_eq!(
+        row.reason.as_deref(),
+        Some(crate::agent_session::NODE_RESTART_INTERRUPTED_REASON)
+    );
+
+    // Another machine's reconnect must not resume `node-1`'s agent.
+    assert_eq!(
+        mgr.services.resume_node_interrupted_agents("node-2").await,
+        0
+    );
+    assert!(mgr
+        .services
+        .store
+        .get_interrupted_agent(&id)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Simulate `node-1` coming back online after its update.
+    *fake.exited.lock().unwrap() = None;
+    fake.alive.store(true, Ordering::SeqCst);
+    assert_eq!(
+        mgr.services.resume_node_interrupted_agents("node-1").await,
+        1
+    );
+    fake.wait_prompts(2).await;
+    fake.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+
+    assert!(
+        mgr.services
+            .store
+            .get_interrupted_agent(&id)
+            .await
+            .unwrap()
+            .is_none(),
+        "interrupted row resolved after reconnect resume"
+    );
+    let resumed_prompt = serde_json::to_string(&fake.prompts.lock().unwrap()[1].1).unwrap();
+    assert!(
+        resumed_prompt.contains("due to a harness shutdown and restart"),
+        "expected harness-interruption continuation: {resumed_prompt}"
+    );
+    assert!(
+        resumed_prompt.contains("run it again?"),
+        "expected interrupted turn tail recap: {resumed_prompt}"
+    );
+}
+
+/// A remote turn interrupted mid-stream by `node-shutting-down` preserves its
+/// partial assistant output and resumes cleanly on reconnect with the partial
+/// turn in the recap.
+#[tokio::test]
+async fn mid_turn_node_shutting_down_preserves_partial_and_resumes_on_reconnect() {
+    let ws = WorkspaceId::from("ws-node-restart-mid");
+    let id = AgentId::from("agent-node-restart-mid");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager_in_mode(port, &id, &ws, true).await;
+
+    // Seed an unrelated pending row (system_suspend) on another agent to verify
+    // `resume_node_interrupted_agents` never touches non-`node_restart` rows.
+    let other_ws = WorkspaceId::from("ws-node-restart-other");
+    let other = AgentId::from("agent-suspend-untouched");
+    seed_agent(&mgr, &other_ws, &other).await;
+    mgr.services
+        .store
+        .insert_interrupted_agent_with_reason(
+            &other,
+            &other_ws,
+            "active",
+            &now_iso(),
+            Some(crate::agent_session::InterruptReason::SystemSuspend.as_str()),
+        )
+        .await
+        .unwrap();
+
+    // Stream partial output before the node shuts down.
+    fake.stream_before_quota(
+        &super::super::remote_session_id(&id),
+        "partial progress before update",
+        None,
+    );
+    *fake.exited.lock().unwrap() = Some("node-shutting-down: the node is shutting down".to_owned());
+
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "finish the refactor".into(),
+        None,
+        super::super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    fake.wait_prompts(1).await;
+    wait_idle(&mgr, &id).await;
+
+    // Partial output is preserved tagged `daemon_shutdown`.
+    let session = mgr
+        .services
+        .store
+        .get_agent_session_with_transcript(&id)
+        .await
+        .unwrap();
+    let partial = session
+        .messages
+        .iter()
+        .find(|m| m.role == "assistant")
+        .expect("partial assistant row persisted");
+    assert!(
+        partial
+            .content
+            .to_string()
+            .contains("partial progress before update"),
+        "{partial:?}"
+    );
+    assert_eq!(
+        partial
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("interruptReason"))
+            .and_then(|v| v.as_str()),
+        Some("daemon_shutdown")
+    );
+
+    // Reconnect resumes ONLY our `node_restart` row, leaving `system_suspend` pending.
+    *fake.exited.lock().unwrap() = None;
+    fake.alive.store(true, Ordering::SeqCst);
+    assert_eq!(
+        mgr.services.resume_node_interrupted_agents("node-1").await,
+        1
+    );
+    fake.wait_prompts(2).await;
+    fake.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+
+    let resumed_prompt = serde_json::to_string(&fake.prompts.lock().unwrap()[1].1).unwrap();
+    assert!(
+        resumed_prompt.contains("due to a harness shutdown and restart"),
+        "{resumed_prompt}"
+    );
+    assert!(
+        resumed_prompt.contains("partial progress before update"),
+        "expected partial output in tail recap: {resumed_prompt}"
+    );
+    assert!(
+        mgr.services
+            .store
+            .get_interrupted_agent(&other)
+            .await
+            .unwrap()
+            .is_some(),
+        "system_suspend row must stay pending"
+    );
+}
+
+#[tokio::test]
+async fn node_shutting_down_keeps_queued_messages_parked_and_excluded_from_startup_resume() {
+    let ws = WorkspaceId::from("ws-node-restart-queued");
+    let id = AgentId::from("agent-node-restart-queued");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager_in_mode(port, &id, &ws, true).await;
+
+    let local_ws = WorkspaceId::from("ws-local-restart");
+    let local_id = AgentId::from("agent-local-restart");
+    seed_agent(&mgr, &local_ws, &local_id).await;
+
+    // Seed a normal local daemon_shutdown interrupted row alongside our remote agent.
+    mgr.services
+        .store
+        .insert_interrupted_agent_with_reason(&local_id, &local_ws, "active", &now_iso(), None)
+        .await
+        .unwrap();
+
+    // Fail the first turn mid-stream with `node-shutting-down`.
+    fake.stream_before_quota(
+        &super::super::remote_session_id(&id),
+        "partial before node update",
+        None,
+    );
+    *fake.exited.lock().unwrap() = Some("node-shutting-down: the node is shutting down".to_owned());
+
+    // Park an unrelated follow-up message in the agent's queue BEFORE the turn ends.
+    let (queued_entry, _) = mgr.services.enqueue_message(
+        &id,
+        "unrelated follow-up while node is down".to_owned(),
+        None,
+        None,
+        None,
+        None,
+        false,
+        intent_core::MessageOrigin::User,
+    );
+
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "work before update".into(),
+        None,
+        super::super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    fake.wait_prompts(1).await;
+    wait_idle(&mgr, &id).await;
+
+    // The parked follow-up must NOT have drained into the down node, and the
+    // agent must not enter Error status.
+    assert_eq!(
+        fake.prompts.lock().unwrap().len(),
+        1,
+        "queued follow-up must stay parked while node_restart is pending"
+    );
+    assert_ne!(
+        mgr.services
+            .store
+            .get_agent_session_status(&id)
+            .await
+            .unwrap(),
+        AgentStatus::Error
+    );
+    assert!(
+        mgr.services.is_message_queued(&id, &queued_entry.id),
+        "follow-up must remain queued"
+    );
+
+    // `seed_startup_agent_resume_jobs` must exclude `node_restart` rows while
+    // keeping ordinary local `daemon_shutdown` rows.
+    let seeded = mgr.services.seed_startup_agent_resume_jobs().await.unwrap();
+    assert_eq!(seeded, 1, "only the local interrupted row is seeded");
+    let job_keys = mgr
+        .services
+        .store
+        .job_rows_exist(
+            crate::agent_resume_job::AGENT_RESUME_JOB,
+            &[id.0.as_str(), local_id.0.as_str()],
+        )
+        .await
+        .unwrap();
+    assert!(
+        !job_keys.contains(&id.0),
+        "seed_startup_agent_resume_jobs must exclude node_restart rows: {job_keys:?}"
+    );
+    assert!(
+        job_keys.contains(&local_id.0),
+        "seed_startup_agent_resume_jobs must keep ordinary interrupted rows: {job_keys:?}"
+    );
+
+    // Once the node reconnects, auto-resume delivers the continuation first and
+    // then drains the parked follow-up message.
+    *fake.exited.lock().unwrap() = None;
+    fake.alive.store(true, Ordering::SeqCst);
+    assert_eq!(
+        mgr.services.resume_node_interrupted_agents("node-1").await,
+        1
+    );
+    fake.finish.add_permits(2);
+    fake.wait_prompts(3).await;
+    wait_idle(&mgr, &id).await;
+
+    let prompts = fake.prompts.lock().unwrap();
+    let second = serde_json::to_string(&prompts[1].1).unwrap();
+    let third = serde_json::to_string(&prompts[2].1).unwrap();
+    assert!(
+        second.contains("due to a harness shutdown and restart"),
+        "continuation must run before parked follow-up: {second}"
+    );
+    assert!(
+        third.contains("unrelated follow-up while node is down"),
+        "parked follow-up must drain after continuation: {third}"
+    );
+}
+
+/// Regression for PR #4197 review 6225408870: when reconnect recovery claims
+/// the `interrupted_agent` row in `SQLite` *during* worker teardown (before the
+/// worker reaches `kill_child_only` / `end_turn`, and before the continuation
+/// is admitted via `send_message`), queued follow-up work must stay parked
+/// until the continuation (with its interrupted-turn recap) is admitted.
+#[tokio::test]
+async fn node_shutting_down_overlapping_reconnect_claim_keeps_followup_behind_continuation() {
+    struct OverlapRemotePort {
+        inner: RemoteRuntimes,
+        runtime: Arc<FakeRuntime>,
+        park: Arc<crate::CompletionClassifyPark>,
+        resume_task: std::sync::Mutex<Option<tokio::task::JoinHandle<usize>>>,
+    }
+
+    impl crate::feature_ports::RemoteLaunchPort for OverlapRemotePort {
+        fn placements<'a>(
+            &'a self,
+            svc: &'a Services,
+        ) -> BoxFuture<'a, intent_core::Result<intent_core::placement::PlatformAvailability>>
+        {
+            self.inner.placements(svc)
+        }
+        fn placement_help<'a>(
+            &'a self,
+            svc: &'a Services,
+            workspace_id: &'a intent_core::WorkspaceId,
+            render: intent_core::machine_selection::PlacementHelpRenderer,
+        ) -> BoxFuture<'a, Option<String>> {
+            self.inner.placement_help(svc, workspace_id, render)
+        }
+        fn admit<'a>(
+            &'a self,
+            svc: &'a Services,
+            workspace_id: &'a WorkspaceId,
+            placement: &'a intent_core::placement::AgentPlacement,
+            needs: &'a intent_core::remote_launch::RemoteLaunchNeeds,
+        ) -> BoxFuture<'a, intent_core::Result<intent_core::remote_launch::RemotePlacementView>>
+        {
+            self.inner.admit(svc, workspace_id, placement, needs)
+        }
+        fn launch<'a>(
+            &'a self,
+            svc: &'a Services,
+            request: intent_core::remote_launch::RemoteLaunchRequest,
+        ) -> BoxFuture<'a, intent_core::Result<()>> {
+            self.inner.launch(svc, request)
+        }
+        fn runtime<'a>(
+            &'a self,
+            svc: &'a Services,
+            agent_id: &'a AgentId,
+        ) -> BoxFuture<'a, intent_core::Result<Arc<crate::feature_ports::RemoteRuntime>>> {
+            self.inner.runtime(svc, agent_id)
+        }
+
+        fn note_node_restart_interrupted<'a>(
+            &'a self,
+            svc: &'a Services,
+            _agent_id: &'a AgentId,
+        ) -> intent_core::BoxFuture<'a, Option<String>> {
+            let mut resume_svc = svc.clone();
+            let park = self.park.clone();
+            resume_svc.interrupted_resume_park = Some(park.clone());
+            let runtime = self.runtime.clone();
+            let handle_slot = &self.resume_task;
+            // Reconnect succeeds and starts resuming while this interrupted
+            // worker is still inside `run_prompt_turn` (before `kill_child_only`
+            // and `end_turn`).
+            *runtime.exited.lock().unwrap() = None;
+            runtime.alive.store(true, Ordering::SeqCst);
+            let task =
+                tokio::spawn(
+                    async move { resume_svc.resume_node_interrupted_agents("node-1").await },
+                );
+            *handle_slot.lock().unwrap() = Some(task);
+            Box::pin(async move {
+                // Wait until reconnect has atomically claimed the DB row
+                // (`get_interrupted_agent` is now `None`) and is paused right
+                // before `manager.send_message(continuation)`.
+                park.wait_reached().await;
+                None
+            })
+        }
+    }
+
+    let ws = WorkspaceId::from("ws-node-restart-overlap");
+    let id = AgentId::from("agent-node-restart-overlap");
+    let fake = FakeRuntime::new();
+    let park = crate::CompletionClassifyPark::new("node-restart overlap resume");
+    let port = Arc::new(OverlapRemotePort {
+        inner: RemoteRuntimes {
+            runtime: Some(fake.clone()),
+            asked: AtomicUsize::new(0),
+        },
+        runtime: fake.clone(),
+        park: park.clone(),
+        resume_task: std::sync::Mutex::new(None),
+    });
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let bus = EventBus::new(store.clone());
+    let services = Services::new_with_file_secrets(
+        store,
+        intent_core::FileSecretStore::with_path(tmp.path.with_extension("secrets.json")),
+    )
+    .with_event_bus(bus.clone())
+    .with_orchestrator_mode(true)
+    .with_remote_launch_port(port.clone());
+    let sink: Arc<dyn EventSink> = Arc::new(BusEventSink::new(bus));
+    let mgr = Arc::new(AgentManager::new(services, sink, 8));
+    seed_agent(&mgr, &ws, &id).await;
+    let view = remote_view();
+    mgr.services
+        .store
+        .set_agent_session_metadata_key_json(
+            &ws,
+            &id,
+            intent_core::remote_launch::REMOTE_PLACEMENT_METADATA_KEY,
+            &serde_json::to_string(&view).unwrap(),
+            &now_iso(),
+        )
+        .await
+        .unwrap();
+    mgr.services.attach_agent_manager(&mgr);
+
+    // Stream partial output before the node shuts down.
+    fake.stream_before_quota(
+        &super::super::remote_session_id(&id),
+        "partial before overlap",
+        None,
+    );
+    *fake.exited.lock().unwrap() = Some("node-shutting-down: the node is shutting down".to_owned());
+
+    // Queue an unrelated follow-up message BEFORE the interrupted turn ends.
+    let (queued_entry, _) = mgr.services.enqueue_message(
+        &id,
+        "unrelated follow-up during overlap".to_owned(),
+        None,
+        None,
+        None,
+        None,
+        false,
+        intent_core::MessageOrigin::User,
+    );
+
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "work before overlap".into(),
+        None,
+        super::super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    fake.wait_prompts(1).await;
+    // Worker finishes teardown (`kill_child_only`, `clear_worker`, `end_turn`)
+    // AFTER reconnect already claimed the DB row and paused before `send_message`.
+    wait_idle(&mgr, &id).await;
+
+    assert!(
+        mgr.services
+            .store
+            .get_interrupted_agent(&id)
+            .await
+            .unwrap()
+            .is_none(),
+        "interrupted row must already be claimed while resume is paused"
+    );
+    // Even an explicit queue drain kick while resume is paused post-claim must
+    // keep the unrelated follow-up parked.
+    mgr.clone().try_drain_queue(id.clone(), ws.clone()).await;
+    assert_eq!(
+        fake.prompts.lock().unwrap().len(),
+        1,
+        "queued follow-up must not run before continuation is admitted"
+    );
+    assert!(
+        mgr.services.is_message_queued(&id, &queued_entry.id),
+        "queued follow-up must remain parked until continuation is admitted"
+    );
+
+    // Release the paused resume task: continuation (with tail recap) runs
+    // FIRST, and only afterwards does the queued follow-up drain.
+    fake.finish.add_permits(2);
+    park.release();
+    let resume_task = port
+        .resume_task
+        .lock()
+        .unwrap()
+        .take()
+        .expect("resume task spawned");
+    assert_eq!(resume_task.await.unwrap(), 1);
+    fake.wait_prompts(3).await;
+    wait_idle(&mgr, &id).await;
+
+    let prompts = fake.prompts.lock().unwrap();
+    let second = serde_json::to_string(&prompts[1].1).unwrap();
+    let third = serde_json::to_string(&prompts[2].1).unwrap();
+    assert!(
+        second.contains("due to a harness shutdown and restart")
+            && second.contains("partial before overlap"),
+        "continuation with interrupted-turn recap must run before follow-up: {second}"
+    );
+    assert!(
+        third.contains("unrelated follow-up during overlap"),
+        "parked follow-up must run after continuation: {third}"
+    );
 }

@@ -902,3 +902,57 @@ async fn a_swapped_intent_folder_cannot_steer_the_unpack() {
         assert_eq!(code(pulled), "file-pull-outside-checkout");
     }
 }
+
+/// Regression: a short checkout holding a descendant exceeding Windows
+/// `MAX_PATH` (260 chars) must resolve directly and pack completely without
+/// mixed plain/verbatim `strip_prefix` mismatches dropping the subtree.
+#[test]
+fn short_checkout_with_long_descendant_resolves_and_packs() {
+    let staging = tempfile::tempdir().unwrap();
+    let from = tempfile::tempdir().unwrap();
+    let segments = [
+        "a".repeat(60),
+        "b".repeat(60),
+        "c".repeat(60),
+        "d".repeat(60),
+    ];
+    let file_rel = format!("{}/leaf.txt", segments.join("/"));
+    let setup_root = canonicalize_confined(from.path()).unwrap();
+    let deep_dir = segments.iter().fold(setup_root, |path, seg| path.join(seg));
+    std::fs::create_dir_all(&deep_dir).unwrap();
+    let leaf = deep_dir.join("leaf.txt");
+    std::fs::write(&leaf, b"deep payload").unwrap();
+    assert!(
+        leaf.to_string_lossy().len() > 260,
+        "fixture path must exceed Windows MAX_PATH"
+    );
+
+    let (root, canonical) = resolve_source(from.path(), &file_rel).expect("resolve long file");
+    assert!(confined(&root, &canonical));
+
+    let (pack_root, pack_dir) = resolve_source(from.path(), ".").expect("resolve checkout root");
+    let archive = staging.path().join("deep.tar");
+    let (_bytes, skipped) = pack_folder(
+        &pack_root,
+        &pack_dir,
+        &archive,
+        MAX_PULL_BYTES,
+        MAX_PULL_ENTRIES,
+    )
+    .expect("pack folder with long descendant");
+    assert_eq!(skipped, 0, "long descendant must not be skipped");
+
+    let file = std::fs::File::open(&archive).unwrap();
+    let mut tar = tar::Archive::new(file);
+    let mut found = false;
+    for entry in tar.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        if entry.path().unwrap().to_string_lossy().replace('\\', "/") == file_rel {
+            let mut body = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut body).unwrap();
+            assert_eq!(body, "deep payload");
+            found = true;
+        }
+    }
+    assert!(found, "tar archive must contain {file_rel}");
+}

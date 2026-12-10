@@ -838,10 +838,25 @@ impl TransferImportExt for Services {
                 tracing::warn!(error = %e, "post-import hook job reconcile failed");
                 0
             });
-        let pr_monitors = self.rehydrate_pr_monitors().await.unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "post-import PR monitor rehydration failed");
-            0
-        });
+        if let Err(e) = self
+            .store()
+            .reconcile_keyed_jobs(&intent_store::PR_MONITOR_KEYED_KIND)
+            .await
+        {
+            tracing::warn!(error = %e, "post-import PR monitor job reconcile failed");
+        }
+        let pr_monitors = match self.store().load_active_pr_monitors().await {
+            Ok(rows) => {
+                if !rows.is_empty() {
+                    self.notify_job_runner();
+                }
+                rows.len()
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "post-import PR monitor count failed");
+                0
+            }
+        };
         serde_json::json!({
             "hooks": hooks,
             "eventSubscriptions": event_subscriptions,
@@ -1062,11 +1077,16 @@ async fn materialize_imported_attachments(
             // and require it inside the canonical root BEFORE creating
             // anything — a symlinked escape fails the commit — and re-verify
             // the created parent afterwards (TOCTOU belt-and-braces).
+            // Keep all operands verbatim on Windows so `starts_with` matches
+            // across MAX_PATH and internal fs writes/copies work on deep
+            // attachment paths; none of these canonical paths escape.
+            #[expect(clippy::disallowed_methods)]
             let canon_root = tokio::fs::canonicalize(root)
                 .await
                 .map_err(|e| Error::Internal(format!("canonicalize workspace root failed: {e}")))?;
             let mut probe = parent.to_path_buf();
             let existing = loop {
+                #[expect(clippy::disallowed_methods)]
                 match tokio::fs::canonicalize(&probe).await {
                     Ok(canon) => break canon,
                     Err(_) => match probe.parent() {
@@ -1081,6 +1101,7 @@ async fn materialize_imported_attachments(
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|e| Error::Internal(format!("create attachments dir failed: {e}")))?;
+            #[expect(clippy::disallowed_methods)]
             let parent = tokio::fs::canonicalize(parent).await.map_err(|e| {
                 Error::Internal(format!("canonicalize attachments dir failed: {e}"))
             })?;
@@ -1414,6 +1435,16 @@ fn transform_rows(
                     let map = expect_object(&table, object)?;
                     if map.contains_key("pending_wake") {
                         map.insert("pending_wake".into(), serde_json::Value::Null);
+                    }
+                }
+            }
+            "event_subscription" => {
+                // `delivered_seq` is a source-DB event rowid/row_seq and has
+                // no meaning in the destination DB's event log; reset to 0.
+                for object in &mut objects {
+                    let map = expect_object(&table, object)?;
+                    if map.contains_key("delivered_seq") {
+                        map.insert("delivered_seq".into(), serde_json::json!(0));
                     }
                 }
             }

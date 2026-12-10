@@ -590,7 +590,7 @@ impl Discovery {
         // PR pill; hand it to the monitor sweep too, so a monitor on the
         // same PR cannot keep showing the old lifecycle until its own poll.
         if let Ok(Value::Record(pr)) = &result {
-            services.observe_pr_record(&key.repo, pr);
+            services.observe_pr_record(&key.repo, pr).await;
         }
         *entry = Some(Entry {
             started,
@@ -709,7 +709,7 @@ impl Services {
     ) -> Result<PullRequest> {
         let Some(scope) = sc.cache_scope() else {
             let pr = sc.get_pr(repo, number).await?;
-            self.observe_pr_record(repo, &pr);
+            self.observe_pr_record(repo, &pr).await;
             return Ok(pr);
         };
         let Value::Record(pr) = self

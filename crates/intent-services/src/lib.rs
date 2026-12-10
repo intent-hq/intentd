@@ -123,9 +123,10 @@ mod assistant_context;
 pub fn app_guide_help(topic: &str) -> Option<std::result::Result<String, String>> {
     assistant_context::help(topic)
 }
+pub mod agent_resume_job;
 mod attachment_upload;
 mod auggie_cli;
-mod auto_commit;
+pub mod auto_commit;
 pub mod browser_ops;
 mod bundled_cli;
 mod capability;
@@ -139,7 +140,7 @@ mod clone_ops;
 pub mod codex_diagnostics;
 mod codex_session_title;
 mod complete_ops;
-mod completion_lag;
+pub mod completion_jobs;
 #[cfg(test)]
 mod conditional_write_precedence_tests;
 mod config_watcher;
@@ -157,7 +158,7 @@ mod disk_usage;
 mod drafts;
 mod enhance_ops;
 mod event_ops;
-mod event_subscriptions;
+pub mod event_subscriptions;
 pub mod events;
 mod execution_call;
 mod executor_link;
@@ -177,6 +178,8 @@ pub mod host_exec_stream;
 mod installed_cli;
 pub mod jobs;
 mod pending_delete_sweep;
+pub mod pr_monitor_job;
+pub mod pr_refresh_job;
 pub mod replica;
 pub mod self_fence;
 pub mod settings_store_follower;
@@ -269,7 +272,6 @@ mod repository_read_policy;
 mod repository_read_source;
 
 mod agent_list_cache;
-mod automatic_pr_refresh;
 pub mod checkpoint;
 pub mod cursor_cli;
 pub mod dedupe_keys;
@@ -280,6 +282,7 @@ mod harness;
 mod history_xml;
 #[cfg(test)]
 mod human_attribution_tests;
+mod idle_pr_refresh;
 mod image_dimensions;
 mod invite_ops;
 mod issue_cache;
@@ -331,6 +334,10 @@ mod provider_return;
 pub mod provider_test_prompt;
 mod provider_version;
 mod push_relay;
+pub use push_relay::{
+    PUSH_PUBLISHER_LEASE_KEY, PUSH_PUBLISHER_LEASE_RETRY, PUSH_PUBLISHER_LEASE_SCOPE,
+    PUSH_PUBLISHER_LEASE_TTL,
+};
 mod quota_failover;
 mod rate_limit;
 pub mod repo_config;
@@ -366,6 +373,7 @@ mod waiting_reasons;
 mod workspace_branch;
 mod workspace_check_cadence;
 mod workspace_status;
+pub use delivery_tasks::{ShutdownStepBudget, StoreWritersShutdownReport};
 pub mod workspace_vocabulary;
 
 #[cfg(test)]
@@ -421,8 +429,9 @@ pub use provider_profiles::{
 };
 pub use settings::{
     agent_memory_budget_bytes, history_replay_tool_content_chars, host_total_memory_bytes,
-    max_concurrent_adapters, max_concurrent_agents, report_to_parent_debounce_seconds,
-    tool_payload_retention_days, workload_memory_ceiling, InMemorySecretStore, SecretStore,
+    max_concurrent_adapters, max_concurrent_agents, remote_agents_purge_idle_after_days,
+    report_to_parent_debounce_seconds, tool_payload_retention_days, workload_memory_ceiling,
+    InMemorySecretStore, SecretStore,
 };
 pub use settings_registry::{
     resolve_runner_work_dir, try_runner_work_dir, RunnerWorkDirChangeGuard, SettingOrigin,
@@ -449,7 +458,6 @@ pub use agent_manager::{
 // Re-export the suspend-overlap query trait (Task C) so the composition root
 // can implement it on the daemon's `SuspendTracker` and wire it via
 // [`Services::with_suspend_tracker`].
-pub use agent_ops::StartupResumeCandidates;
 pub use agent_session::SuspendOverlapQuery;
 pub use agent_subscriptions::StartupCompletionRecovery;
 pub use pending_delete_sweep::PendingDeleteSweep;
@@ -467,11 +475,12 @@ pub use events::{
 pub use intent_acp::{PermissionOutcome, PermissionPolicy, PermissionRequestData};
 pub use note_write::persist_system_new_note;
 pub(crate) use note_write::{
-    live_comment_ids, new_note_content, persist_merged_content, persist_new_note,
-    persist_note_content, persist_note_content_new_version, persist_note_content_with_children,
-    reanchor_note_comments, resolve_note_version_author, retry_metadata_conflict,
-    system_version_author, user_version_author, ContentWrite, ContentWritePolicy,
-    MergedContentWrite, ReanchorPlan, SET_CONTENT_MAX_ATTEMPTS,
+    fetch_note_peer_in_tx, live_comment_ids, new_note_content, persist_merged_content,
+    persist_new_note, persist_note_content, persist_note_content_in_tx,
+    persist_note_content_new_version_in_tx, persist_note_content_with_children,
+    reanchor_note_comments, reanchor_note_comments_in_tx, resolve_note_version_author,
+    retry_metadata_conflict, system_version_author, user_version_author, ContentWrite,
+    ContentWritePolicy, MergedContentWrite, ReanchorPlan, SET_CONTENT_MAX_ATTEMPTS,
 };
 pub use pr_ops::PrRefreshOutcome;
 #[cfg(test)]
@@ -581,20 +590,6 @@ enum InterimIdleProvenance {
     Live,
     StaleReport,
     AdvisoryPending,
-}
-
-/// Retry ownership and watch scope for one child's completion delivery.
-/// Live events cover every watch; deferred startup events cover only restored IDs.
-#[derive(Debug, Default, Clone)]
-struct CompletionDeliveryRetry {
-    generation: u64,
-    attempts: Vec<CompletionRetryAttempt>,
-}
-
-#[derive(Debug, Clone)]
-struct CompletionRetryAttempt {
-    event: Event,
-    watch_ids: Option<HashSet<String>>,
 }
 
 /// Live state of the completion delivery passes over one child
@@ -948,17 +943,16 @@ pub struct Services {
     /// to pending attempts and a schedule generation. Ownership is coalesced per CHILD, not per
     /// watch (intent-hq/intent#3728): one delivery pass processes ALL of the
     /// child's watches, so per-watch tasks would each repeat the same full
-    /// pass (quadratic attempts, synchronized bursts). A transient wake or
-    /// retirement failure keeps the durable watch armed and retries under
-    /// its stable message id without waiting for another event; scheduling
-    /// while a task is live bumps the generation, which the task re-checks
-    /// before exiting so a racing failure never loses its retry owner.
-    completion_delivery_retries: ProcessLocal<Arc<Mutex<HashMap<String, CompletionDeliveryRetry>>>>,
-    /// One bounded-backoff owner per child deferred by a pending script wake
-    /// or an unreadable outbox. Generations prevent losing a racing deferral.
-    pending_completion_retries: ProcessLocal<Arc<Mutex<HashMap<AgentId, u64>>>>,
-    /// Delegation-group ids with an active aggregated-wake retry task.
-    completion_group_delivery_retries: ProcessLocal<Arc<Mutex<HashSet<String>>>>,
+    /// Restored startup completion bookkeeping stashed by
+    /// `prepare_startup_completion_recovery` for `seed_startup_completion_jobs`.
+    startup_completion_recovery: ProcessLocal<Arc<Mutex<Option<StartupCompletionRecovery>>>>,
+    /// E2E test seam: true while `INTENTD_TEST_STARTUP_COMPLETION_GATE` is
+    /// held so `agent.resume` jobs defer until completion recovery is seeded.
+    startup_completion_gate_held: ProcessLocal<Arc<std::sync::atomic::AtomicBool>>,
+    /// E2E test seam: true while `INTENTD_TEST_STARTUP_RESUME_GATE` is held so
+    /// seeded `agent.resume` jobs remain in the store (hiding candidates from
+    /// `agent.listInterrupted`) without running until the gate opens.
+    startup_resume_gate_held: ProcessLocal<Arc<std::sync::atomic::AtomicBool>>,
     /// Per-agent consecutive-identical-terminal-failure streak (monorepo#840):
     /// `agent_id → (last error text, consecutive count)`. Incremented by the
     /// terminal-failure handler when the same error text repeats back-to-back,
@@ -1693,6 +1687,11 @@ pub struct Services {
     /// instance holds the tenant lease. Set once by
     /// [`Services::with_replica`] before any listener serves.
     replica: Option<replica::ReplicaState>,
+    /// Whether this process hosts agent runtimes and local worktrees
+    /// ([`Services::hosts_runtimes`]). [`jobs::JobPlacement::RuntimeHost`]
+    /// by default; [`jobs::JobPlacement::Any`] on a non-host pool runner
+    /// (`with_runtime_host(false)`).
+    runtime_host: jobs::JobPlacement,
     /// Wall-clock budget for one hook script run (60 s in production). Tests
     /// compress it via the `#[cfg(test)]`-only `with_hook_eval_timeout` so
     /// timeout-eviction coverage completes in milliseconds.
@@ -1720,25 +1719,12 @@ pub struct Services {
     /// / unit-test wiring, or `wakeResume` disabled) keeps today's terminal
     /// behavior for transient upstream disconnects. Shared across clones.
     suspend_tracker: Option<Arc<dyn agent_session::SuspendOverlapQuery>>,
-    /// Each monitor's last `changed` wake still waiting in its owner's
-    /// queue, so a newer wake replaces it instead of queueing behind it
-    /// ([`pr_monitor::QueuedPrMonitorWake`]). In-memory only; shared across
-    /// clones.
-    pr_monitor_queued_wakes: ProcessLocal<pr_monitor::PrMonitorQueuedWakes>,
-    /// Monitors whose next poll must deliver without waiting out the debounce
-    /// window (`ws.pr.monitor` restart catch-up). Populated by
-    /// [`Services::rehydrate_pr_monitors`] and consumed by the first poll
-    /// that acts on each entry; shared across clones.
-    pr_monitor_catch_up: ProcessLocal<pr_monitor::PrMonitorCatchUp>,
     /// What each monitored PR looked like at the monitor's last read, and
     /// which PRs another fresh read (workspace PR refresh, on-demand reads)
-    /// has since seen move, so the sweep polls them at once instead of on
-    /// its idle cadence ([`pr_monitor::ObservationFeed`]). Shared across
-    /// clones.
+    /// has since seen move, so the `pr.monitor` job wakes and polls them at
+    /// once instead of on its idle cadence ([`pr_monitor::ObservationFeed`]).
+    /// Shared across clones.
     pr_monitor_feed: ProcessLocal<Arc<Mutex<pr_monitor::ObservationFeed>>>,
-    /// Wakes the monitor loop for an immediate due-sweep when the feed marks
-    /// a PR changed. Shared across clones.
-    pr_monitor_kick: ProcessLocal<Arc<tokio::sync::Notify>>,
     /// Wakes this process's job runner for a pass now, after a write made a
     /// job due ([`Services::wake_job`], [`Services::pull_job_due`]). Another
     /// process's runner sees the row within its `poll_max`. Shared across
@@ -1751,7 +1737,6 @@ pub struct Services {
     /// read within `prCache.maxAgeSeconds` (see [`pr_monitor::PrCache`]).
     /// In-memory only; shared across clones.
     pr_cache: ProcessLocal<pr_monitor::PrCache>,
-    automatic_pr_refresh: ProcessLocal<Arc<Mutex<automatic_pr_refresh::Admission>>>,
     pr_discovery: ProcessLocal<pr_discovery::Discovery>,
     /// Agent-created PRs being listed on their git root
     /// ([`Services::spawn_link_created_prs`]), so a second report of one
@@ -1792,10 +1777,6 @@ pub struct Services {
     /// from the settings registry; values outside [floor, ceiling] are
     /// clamped at read time.
     pr_monitor_quota_share_percent: Option<u64>,
-    /// The last cadence (effective per-PR poll interval, or a quota
-    /// deferral) the monitor loop logged, so a cadence change is logged
-    /// once — never per tick. Shared across clones.
-    pr_monitor_logged_interval: ProcessLocal<Arc<Mutex<Option<pr_monitor::LoggedCadence>>>>,
     /// Explicit override for the debounce quiet window (seconds) before a
     /// changed PR's consolidated wake is delivered. `None` — the production
     /// wiring — reads `prMonitor.debounceSeconds` live from the settings
@@ -1813,20 +1794,6 @@ pub struct Services {
             Mutex<HashMap<intent_core::PrMonitorId, Arc<repository_read_source::MonitorAuthority>>>,
         >,
     >,
-    /// GitLab's configured connection has an independent, non-overlapping poll lane.
-    review_monitor_poll_lane: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
-    /// The legacy PR-monitor sweep's lane: loop ticks wait for it, an
-    /// `agent:idle` nudge skips while it is held, so the two never poll the
-    /// same monitors concurrently.
-    legacy_pr_monitor_poll_lane: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
-    /// Bounded controls consumed by the existing monitor loop, never a wake queue.
-    review_monitor_controls: ProcessLocal<
-        Arc<
-            Mutex<
-                Option<tokio::sync::mpsc::Sender<repository_native_wire::monitor::flush::Command>>,
-            >,
-        >,
-    >,
     /// Current original deliveries; never reconstructed from persisted wake metadata.
     review_monitor_deliveries: ProcessLocal<repository_read_source::MonitorDeliveries>,
     /// Explicit fixture receipt for tests that exercise the real session launcher.
@@ -1835,6 +1802,10 @@ pub struct Services {
     test_review_monitoring_recipient: bool,
     #[cfg(test)]
     test_review_monitor_write_ready: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    /// Test-only: compress how long PR-monitor Check/Flush controls wait for a
+    /// held `job.pr.monitor` lease before reporting "in progress".
+    #[cfg(test)]
+    test_pr_monitor_flush_lease_timeout: Arc<Mutex<Option<std::time::Duration>>>,
     /// Upper bound on one shared forge fetch within a PR-monitor sweep (60 s
     /// in production) — defense in depth above the client-level network
     /// timeouts, so a hung connection can never wedge the sweep loop. Tests
@@ -1862,10 +1833,13 @@ pub struct Services {
     pending_workspace_deletes: ProcessLocal<delete_grace::OwnedPendingDeletes>,
     workspace_mutations: workspace_mutations::WorkspaceMutations,
     in_flight_workspace_ids: ProcessLocal<Arc<Mutex<HashSet<WorkspaceId>>>>,
-    startup_resume_candidates: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
+    /// Agents whose queue drain is parked after a remote `node-shutting-down`
+    /// interruption until their reconnect resume continuation is actually
+    /// admitted (or the interruption is abandoned/cleared).
+    node_restart_drain_parked: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
     #[cfg(test)]
     interrupted_list_park: Option<Arc<runtime_config::SupervisePark>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     interrupted_resume_park: Option<Arc<CompletionClassifyPark>>,
     #[cfg(test)]
     workspace_delete_test_gate: tests::workspace_delete::DeleteGate,
@@ -1914,21 +1888,21 @@ pub struct Services {
 }
 
 /// Pause inserted between per-workspace iterations of the background sweeps
-/// ([`Services::refresh_all_workspace_prs`] / [`Services::scan_all_token_usage`])
+/// (the git-root maintenance job / [`Services::scan_all_token_usage`])
 /// so a single sweep never monopolizes `SQLite` pool slots: a real sleep (not a
 /// bare `yield_now`) lets queued interactive acquires win the slot between
 /// workspaces (intent-hq/monorepo#703).
 pub(crate) const SWEEP_INTER_WORKSPACE_PAUSE: std::time::Duration =
     std::time::Duration::from_millis(50);
 
-/// Upper bound on one workspace's PR refresh within the background sweep
-/// ([`Services::refresh_all_workspace_prs`]) — defense in depth above the
+/// Upper bound on one workspace's PR refresh within a background run
+/// (the `pr.refresh` job, [`pr_refresh_job`]) — defense in depth above the
 /// client-level network timeouts, mirroring the PR-monitor sweep's
 /// [`pr_monitor::PR_MONITOR_FETCH_TIMEOUT`] (intent-hq/monorepo#1988
 /// lineage), so a forge call that pends indefinitely (e.g. a TCP connection
-/// that went dark) surfaces as a logged per-workspace warning while the sweep
-/// proceeds to the next workspace, instead of permanently wedging the single
-/// serialized [`Services::spawn_pr_refresh_loop`] task for every workspace.
+/// that went dark) surfaces as a logged per-workspace warning while the
+/// run goes on to the workspace's roots, instead of holding the job lease
+/// (and a forge-class place) indefinitely.
 ///
 /// This is an *aggregate* budget over one workspace's whole refresh (the
 /// linked-PR re-fetch plus, when that PR ended, relink discovery via
@@ -2214,17 +2188,17 @@ impl Services {
             pending_delete_tasks: ProcessLocal::new("pending_delete_tasks", pending_delete_tasks),
             host_exec_runtime: ProcessLocal::new("host_exec_runtime", Arc::default()),
             provider_preparation: ProcessLocal::new("provider_preparation", Arc::default()),
-            completion_delivery_retries: ProcessLocal::new(
-                "completion_delivery_retries",
-                Arc::new(Mutex::new(HashMap::new())),
+            startup_completion_recovery: ProcessLocal::new(
+                "startup_completion_recovery",
+                Arc::new(Mutex::new(None)),
             ),
-            pending_completion_retries: ProcessLocal::new(
-                "pending_completion_retries",
-                Arc::new(Mutex::new(HashMap::new())),
+            startup_completion_gate_held: ProcessLocal::new(
+                "startup_completion_gate_held",
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ),
-            completion_group_delivery_retries: ProcessLocal::new(
-                "completion_group_delivery_retries",
-                Arc::new(Mutex::new(HashSet::new())),
+            startup_resume_gate_held: ProcessLocal::new(
+                "startup_resume_gate_held",
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ),
             agent_failure_streaks: ProcessLocal::new(
                 "agent_failure_streaks",
@@ -2599,34 +2573,19 @@ impl Services {
             node_mode: false,
             run_mode: intent_core::settings_file::DaemonMode::Regular,
             replica: None,
+            runtime_host: jobs::JobPlacement::RuntimeHost,
             hook_eval_timeout: runtime_config::HOOK_EVAL_TIMEOUT,
             hook_clock_skew: None,
             hook_store_retry_base: runtime_config::HOOK_STORE_RETRY_BASE,
             #[cfg(any(test, feature = "test-hooks"))]
             hook_store_fault: None,
             suspend_tracker: None,
-            pr_monitor_queued_wakes: ProcessLocal::new(
-                "pr_monitor_queued_wakes",
-                Arc::new(Mutex::new(HashMap::new())),
-            ),
-            pr_monitor_catch_up: ProcessLocal::new(
-                "pr_monitor_catch_up",
-                Arc::new(Mutex::new(HashMap::new())),
-            ),
             pr_monitor_feed: ProcessLocal::new(
                 "pr_monitor_feed",
                 Arc::new(Mutex::new(pr_monitor::ObservationFeed::default())),
             ),
-            pr_monitor_kick: ProcessLocal::new(
-                "pr_monitor_kick",
-                Arc::new(tokio::sync::Notify::new()),
-            ),
             job_wake: ProcessLocal::new("job_wake", Arc::new(tokio::sync::Notify::new())),
             pr_cache: ProcessLocal::new("pr_cache", Arc::new(Mutex::new(HashMap::new()))),
-            automatic_pr_refresh: ProcessLocal::new(
-                "automatic_pr_refresh",
-                Arc::new(Mutex::new(automatic_pr_refresh::Admission::default())),
-            ),
             pr_discovery: ProcessLocal::new("pr_discovery", pr_discovery::Discovery::default()),
             created_pr_retries: ProcessLocal::new("created_pr_retries", Arc::default()),
             issue_cache: ProcessLocal::new("issue_cache", Arc::new(Mutex::new(HashMap::new()))),
@@ -2635,10 +2594,6 @@ impl Services {
             pr_monitor_poll_seconds: None,
             pr_monitor_hourly_request_budget: None,
             pr_monitor_quota_share_percent: None,
-            pr_monitor_logged_interval: ProcessLocal::new(
-                "pr_monitor_logged_interval",
-                Arc::new(Mutex::new(None)),
-            ),
             pr_monitor_debounce_seconds: None,
             pr_monitors_max_per_agent: None,
             pr_monitor_registration: ProcessLocal::new("pr_monitor_registration", Arc::default()),
@@ -2646,12 +2601,6 @@ impl Services {
                 "review_monitor_authorities",
                 Arc::default(),
             ),
-            review_monitor_poll_lane: ProcessLocal::new("review_monitor_poll_lane", Arc::default()),
-            legacy_pr_monitor_poll_lane: ProcessLocal::new(
-                "legacy_pr_monitor_poll_lane",
-                Arc::default(),
-            ),
-            review_monitor_controls: ProcessLocal::new("review_monitor_controls", Arc::default()),
             review_monitor_deliveries: ProcessLocal::new(
                 "review_monitor_deliveries",
                 Arc::default(),
@@ -2660,6 +2609,8 @@ impl Services {
             test_review_monitoring_recipient: false,
             #[cfg(test)]
             test_review_monitor_write_ready: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_pr_monitor_flush_lease_timeout: Arc::new(Mutex::new(None)),
             pr_monitor_fetch_timeout: pr_monitor::PR_MONITOR_FETCH_TIMEOUT,
             pr_refresh_fetch_timeout: PR_REFRESH_FETCH_TIMEOUT,
             forge_pause_seen: ProcessLocal::new(
@@ -2672,13 +2623,13 @@ impl Services {
             ),
             workspace_mutations: workspace_mutations::WorkspaceMutations::default(),
             in_flight_workspace_ids: ProcessLocal::new("in_flight_workspace_ids", Arc::default()),
-            startup_resume_candidates: ProcessLocal::new(
-                "startup_resume_candidates",
+            node_restart_drain_parked: ProcessLocal::new(
+                "node_restart_drain_parked",
                 Arc::default(),
             ),
             #[cfg(test)]
             interrupted_list_park: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             interrupted_resume_park: None,
             #[cfg(test)]
             workspace_delete_test_gate: tests::workspace_delete::DeleteGate::default(),
@@ -2852,6 +2803,13 @@ impl Services {
         self
     }
 
+    /// Test-only: override how long PR-monitor Check/Flush controls wait for a
+    /// held `job.pr.monitor` lease before reporting "in progress".
+    #[cfg(test)]
+    pub(crate) fn set_pr_monitor_flush_lease_timeout(&self, timeout: std::time::Duration) {
+        *self.test_pr_monitor_flush_lease_timeout.lock().unwrap() = Some(timeout);
+    }
+
     /// Test-only: compress the per-workspace timeout of the PR-refresh sweep
     /// so hung-fetch coverage completes in milliseconds.
     #[cfg(test)]
@@ -2929,6 +2887,31 @@ impl Services {
     #[must_use]
     pub fn is_replica(&self) -> bool {
         self.replica.is_some()
+    }
+
+    /// Declare whether this process hosts agent runtimes and local worktrees
+    /// ([`Self::hosts_runtimes`]). Set to `false` on a non-host runner so
+    /// [`Self::spawn_job_runner`] refuses to register
+    /// [`jobs::JobPlacement::RuntimeHost`] job kinds.
+    #[must_use]
+    pub fn with_runtime_host(mut self, runtime_host: bool) -> Self {
+        self.runtime_host = if runtime_host {
+            jobs::JobPlacement::RuntimeHost
+        } else {
+            jobs::JobPlacement::Any
+        };
+        self
+    }
+
+    /// Whether this process hosts agent runtimes and local worktrees.
+    /// `false` on a replica, in node mode, or when disabled with
+    /// [`Self::with_runtime_host`].
+    #[must_use]
+    pub fn hosts_runtimes(&self) -> bool {
+        self.runtime_host == jobs::JobPlacement::RuntimeHost
+            && !self.is_replica()
+            && !self.node_mode
+            && self.run_mode != intent_core::settings_file::DaemonMode::Node
     }
 
     /// The replica's state; `None` off a replica.
@@ -4714,8 +4697,15 @@ impl Services {
             .unwrap_or(LAST_ACTIVITY_DEBOUNCE_MS);
 
         // Spawn a task that sleeps for the debounce window, then derives + emits.
+        // Shutdown (`settings_tasks.closed()`) skips the remaining wait and flushes
+        // immediately so `shutdown_store_writers()` does not block for the full
+        // debounce window while still persisting `lastActivity` and emitting.
         let Some(handle) = self.store_tasks.spawn_draining(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)).await;
+            tokio::select! {
+                biased;
+                () = this.settings_tasks.closed() => {}
+                () = tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)) => {}
+            }
 
             // Inner block so the gen-guarded self-removal below runs on every
             // exit path — an early return here must not strand this task's
@@ -5671,6 +5661,9 @@ impl Services {
         }
 
         if transitioned {
+            // The workspace's PR check interval drops to the active one.
+            self.pull_pr_refresh_on_activity(workspace_id);
+            self.pull_pr_monitors_on_activity(workspace_id);
             publish_event(
                 self.event_bus.as_ref(),
                 activity_changed_event(workspace_id, WorkspaceActivity::AgentRunning),
@@ -5750,8 +5743,15 @@ impl Services {
             .unwrap_or(WORKSPACE_IDLE_DEBOUNCE_MS);
 
         // Spawn a task that sleeps for the debounce window, then emits idle.
+        // Shutdown (`settings_tasks.closed()`) skips the remaining wait and flushes
+        // immediately so `shutdown_store_writers()` does not block for the full
+        // debounce window while still emitting idle + displayStatus updates.
         let Some(handle) = self.store_tasks.spawn_draining(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)).await;
+            tokio::select! {
+                biased;
+                () = this.settings_tasks.closed() => {}
+                () = tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)) => {}
+            }
 
             // Guard emission: verify debouncer still current AND count still zero.
             let should_emit = {
@@ -6887,24 +6887,26 @@ impl Services {
     }
 
     /// Refresh one workspace's tracked git roots' PR linkage (monorepo#2053),
-    /// run by the background PR-refresh sweep after the workspace's own PR
-    /// refresh: each root whose automatic refresh is admitted is refreshed
-    /// by its current branch against its detected repo
-    /// ([`Services::refresh_git_root_pr`]). A root whose path is gone is
-    /// skipped without a forge call. Forge work only: the local
-    /// maintenance (submodule auto-detect, prune, commit-SHA backfill) runs
-    /// as the `git.root-maintenance` job ([`git_root_maintenance`]).
+    /// in the workspace's `pr.refresh` job run after the workspace's own PR
+    /// refresh ([`pr_refresh_job`]): each of `roots` is refreshed by its
+    /// current branch against its detected repo
+    /// ([`Services::refresh_git_root_pr`]), under the run's job lease. A root
+    /// whose path is gone is skipped without a forge call. Forge work only:
+    /// the local maintenance (submodule auto-detect, prune, commit-SHA
+    /// backfill) runs as the `git.root-maintenance` job
+    /// ([`git_root_maintenance`]).
     ///
     /// Fail-soft per root: every per-root error is logged and never aborts
-    /// the sweep, so a bad root never fails the workspace refresh. A
+    /// the run, so a bad root never fails the workspace refresh. A
     /// request-budget deferral is not a per-root failure: it is counted into
-    /// the caller's per-sweep `deferrals`, which
-    /// [`pr_discovery::DeferralTally::log`] reports once per repository
-    /// (intent-hq/intent#7264). Each per-root forge refresh is bounded by
-    /// [`PR_REFRESH_FETCH_TIMEOUT`] like the workspace refresh itself.
+    /// the caller's `deferrals`, which [`pr_discovery::DeferralTally::log`]
+    /// reports once per repository (intent-hq/intent#7264). Each per-root
+    /// forge refresh is bounded by [`PR_REFRESH_FETCH_TIMEOUT`] like the
+    /// workspace refresh itself.
     async fn sweep_workspace_git_roots_tallied(
         &self,
         ws: &Workspace,
+        roots: Vec<intent_core::WorkspaceGitRoot>,
         sc: &Arc<dyn intent_sourcecontrol::SourceControl>,
         interval_secs: u64,
         deferrals: &mut pr_discovery::DeferralTally,
@@ -6912,17 +6914,6 @@ impl Services {
         if ws.is_remote || ws.archived || ws.plain_folder {
             return;
         }
-        let roots = match self.store.list_workspace_git_roots(&ws.id).await {
-            Ok(roots) => roots,
-            Err(e) => {
-                tracing::warn!(
-                    workspace = %ws.id.as_str(),
-                    error = %e,
-                    "git root sweep: listing roots failed"
-                );
-                return;
-            }
-        };
         for root in roots {
             // A forge whose quota is exhausted is skipped for the remaining
             // roots (monorepo#2961).
@@ -6939,23 +6930,13 @@ impl Services {
                     continue;
                 }
             }
-            let Some(permit) =
-                self.admit_automatic_pr_refresh(&ws.id, Some(root.id.as_str()), interval_secs)
-            else {
-                continue;
-            };
             let root_id = root.id.clone();
             let root_repo = root.repo();
-            // `None`: another process is refreshing this root now.
-            let Some(refreshed) = permit
-                .run(pr_discovery::automatically_refresh(
-                    interval_secs,
-                    self.refresh_git_root_pr(root, sc),
-                ))
-                .await
-            else {
-                continue;
-            };
+            let refreshed = pr_discovery::automatically_refresh(
+                interval_secs,
+                self.refresh_git_root_pr(root, sc),
+            )
+            .await;
             match refreshed {
                 Err(Error::RateLimited(detail)) => {
                     intent_sourcecontrol::traffic::with_caller(
@@ -6965,7 +6946,7 @@ impl Services {
                     .await;
                 }
                 // The repository's shared slot hands the same deferral to
-                // every root: summarized once per repository per sweep.
+                // every root: summarized once per repository per run.
                 Err(e) if pr_discovery::is_budget_deferral(&e) => {
                     tracing::debug!(
                         workspace = %ws.id.as_str(),
@@ -8001,213 +7982,6 @@ impl Services {
         Ok(())
     }
 
-    /// Refresh active workspaces' PR linkage: existing links are re-fetched
-    /// (persisting deltas + emitting `pr:updated`/`pr:unlinked`), and unlinked
-    /// workspaces discover a matching open PR by head ref or baseRef
-    /// (per §7.6 — `pr.head.ref == workspace.branch` OR
-    /// [`pr_ops::matches_base_ref`]), persisting the
-    /// link + emitting `pr:linked` on first match. Remote/archived workspaces and
-    /// those lacking repo/branch info are skipped. Errors are logged per
-    /// workspace and never abort the sweep.
-    ///
-    /// Forge admission follows the shared meaningful-work idle cadence and
-    /// remembers failed attempts. Frontend automatic commands use the same
-    /// reservation; local git-root maintenance runs as the `git.root-maintenance`
-    /// job ([`git_root_maintenance`]).
-    ///
-    /// The sweep operates on the workspace snapshot taken at sweep start
-    /// (`list_workspaces`); each workspace is passed into the refresh path
-    /// as-is instead of being re-read per iteration, and the sweep pauses
-    /// [`SWEEP_INTER_WORKSPACE_PAUSE`] between workspaces so it never
-    /// monopolizes `SQLite` pool slots (intent-hq/monorepo#703).
-    ///
-    /// Each per-workspace refresh is bounded by [`PR_REFRESH_FETCH_TIMEOUT`]
-    /// so a hung forge call maps into the existing log-and-continue error
-    /// path instead of wedging the loop (intent-hq/monorepo#1988 lineage).
-    async fn refresh_all_workspace_prs(&self) {
-        let services = self.clone();
-        if let Some(owner) =
-            self.store_tasks
-                .spawn_draining(intent_sourcecontrol::traffic::inherit_context(async move {
-                    services.refresh_all_workspace_prs_owned().await;
-                }))
-        {
-            if let Err(error) = owner.await {
-                tracing::error!(%error, "PR refresh sweep failed");
-            }
-        }
-    }
-
-    async fn refresh_all_workspace_prs_owned(&self) {
-        // Plain folders have no PRs or git roots (§5.1): they never enter the
-        // sweep, so it spends no forge budget or local git work on them.
-        let workspaces = match self
-            .store
-            .list_workspaces(intent_core::WorkspaceListFilter::ACTIVE)
-            .await
-        {
-            Ok(mut list) => {
-                list.retain(|ws| !ws.plain_folder);
-                list
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "pr refresh: listing workspaces failed");
-                return;
-            }
-        };
-        let ids: Vec<_> = workspaces.iter().map(|ws| ws.id.clone()).collect();
-        self.automatic_pr_refresh
-            .lock()
-            .unwrap()
-            .retain_workspaces(&ids);
-        let intervals = match self
-            .workspace_automatic_check_intervals(&ids, time::OffsetDateTime::now_utc())
-            .await
-        {
-            Ok(intervals) => intervals,
-            Err(error) => {
-                tracing::warn!(%error, "PR refresh: activity projection failed");
-                return;
-            }
-        };
-        // Resolve the SourceControl provider once per sweep to avoid spamming
-        // warnings when unconfigured and hitting keychain/gh on the blocking pool
-        // once per workspace (Copilot review comment on PR #131). Forge work
-        // is admitted per workspace/root below.
-        if workspaces.is_empty() {
-            return;
-        }
-        // An unavailable provider (no credentials / gh setup) ends the sweep:
-        // it does forge work only (local root maintenance is the
-        // `git.root-maintenance` job's).
-        let sc = match pr_ops::resolve_source_control(
-            self.source_control.clone(),
-            self.github_api_base_uri.as_deref(),
-            &self.secret_source(),
-        )
-        .await
-        {
-            Ok(sc) => sc,
-            Err(e) => {
-                tracing::warn!(error = %e, "pr refresh: source control unavailable, skipping PR refresh");
-                return;
-            }
-        };
-        // A paused tick consults the shared quota probe here: the pause
-        // lifts early once the quota has recovered (monorepo#2961).
-        intent_sourcecontrol::traffic::with_caller(
-            intent_sourcecontrol::traffic::Caller::WorkspaceRefresh,
-            self.maybe_lift_rate_limit_pause(&sc),
-        )
-        .await;
-        let mut deferrals = pr_discovery::DeferralTally::default();
-        for ws in workspaces {
-            if self.settings_tasks.is_closed() {
-                break;
-            }
-            // STAB-3 fix: refresh all workspaces (discovery + update), not just
-            // those already linked. `refresh_workspace_pr_with_sc` skips
-            // ineligible workspaces internally.
-            let ws_id = ws.id.clone();
-            let interval = intervals.get(&ws_id).copied().unwrap_or(60);
-            // Forge reads share a deadline inside the refresh. Its admitted
-            // store/event continuation remains owned after that deadline.
-            //
-            // The rate-limit gate is re-checked per workspace (not once per
-            // sweep) so a limit hit mid-sweep stops the remaining forge
-            // calls immediately instead of burning them into the exhausted
-            // quota (monorepo#2961).
-            let paused = self.sweeps_rate_limited().await;
-            let admitted = (!paused)
-                .then(|| self.admit_automatic_pr_refresh(&ws_id, None, interval))
-                .flatten()
-                .map(|permit| (&sc, permit));
-            let refreshed = match admitted {
-                // `None` from `run`: another process is refreshing it now.
-                Some((sc, permit)) => permit
-                    .run(pr_discovery::automatically_refresh(
-                        interval,
-                        self.refresh_workspace_pr_with_sc(ws.clone(), sc),
-                    ))
-                    .await
-                    .map(|refreshed| (sc, refreshed)),
-                None => None,
-            };
-            if let Some((sc, refreshed)) = refreshed {
-                match refreshed {
-                    Err(Error::RateLimited(detail)) => {
-                        intent_sourcecontrol::traffic::with_caller(
-                            intent_sourcecontrol::traffic::Caller::WorkspaceRefresh,
-                            self.pause_sweeps_for_rate_limit(sc, &detail),
-                        )
-                        .await;
-                    }
-                    Err(e) if pr_discovery::is_budget_deferral(&e) => {
-                        tracing::debug!(
-                            workspace = %ws_id.as_str(),
-                            "pr refresh: workspace refresh deferred by request budget"
-                        );
-                        deferrals.workspace(ws.repo());
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            workspace = %ws_id.as_str(),
-                            error = %e,
-                            "pr refresh: workspace refresh failed"
-                        );
-                    }
-                    Ok(_) => {}
-                }
-            }
-            // After the workspace's own refresh, refresh its tracked git
-            // roots' PRs (monorepo#2053). Fail-soft internally, per-root
-            // timeouts inside. Their local maintenance is the
-            // `git.root-maintenance` job's.
-            self.sweep_workspace_git_roots_tallied(&ws, &sc, interval, &mut deferrals)
-                .await;
-            // Release the SQLite pool slot between workspaces so queued
-            // interactive acquires win it (intent-hq/monorepo#703).
-            tokio::time::sleep(SWEEP_INTER_WORKSPACE_PAUSE).await;
-        }
-        deferrals.log(&self.pr_discovery);
-    }
-
-    /// Spawn the background PR refresh loop (§7.6): every `interval` (60 s at
-    /// the composition root) it sweeps active workspaces — discovering open PRs
-    /// by head-ref or baseRef match for unlinked workspaces (emitting
-    /// `pr:linked`) and updating linked PRs (emitting
-    /// `pr:updated`/`pr:unlinked`). The first sweep runs after one `interval`
-    /// and admits each workspace immediately after restart; thereafter the
-    /// shared idle cadence gates forge work. Each sweep pauses [`SWEEP_INTER_WORKSPACE_PAUSE`]
-    /// between workspaces so it never monopolizes `SQLite` pool slots. Missed
-    /// ticks are skipped (no pile-up). No-op-safe when source control is
-    /// unconfigured: the sweep logs and does nothing. Local git-root
-    /// maintenance is the `git.root-maintenance` job
-    /// ([`git_root_maintenance`]).
-    /// Returns the task handle so the composition root can
-    /// hold/abort it.
-    #[must_use]
-    pub fn spawn_pr_refresh_loop(
-        &self,
-        interval: std::time::Duration,
-    ) -> tokio::task::JoinHandle<()> {
-        let services = self.clone();
-        intent_core::spawn_daemon(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Consume the immediate first tick so the loop waits one interval.
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    biased;
-                    () = services.settings_tasks.closed() => break,
-                    _ = ticker.tick() => {}
-                }
-                services.refresh_all_workspace_prs().await;
-            }
-        })
-    }
-
     /// **Reconciliation** pass for one workspace's durable `tokenUsage`
     /// (§5.23 / §19.1). The end-of-turn live update in `agent_session.rs` is
     /// the primary writer; this scan exists to catch up sessions the live
@@ -8557,70 +8331,6 @@ impl Services {
         true
     }
 
-    /// Spawn the AS-3 completion-delivery worker: subscribe to the AGENT
-    /// completion event set (agent:idle / agent:failed / agent:deleted /
-    /// agent:retired) across
-    /// every workspace and, on each child completion, wake every parent holding
-    /// a completion watch for that child (the same `agent_send_message_op`
-    /// path reportToParent uses), removing the watch after delivery.
-    /// `after_all` delegation-group watches (`group_id` = Some) are left in place for
-    /// AS-4. When the broadcast ring drops events under this loop, the dropped
-    /// completions are replayed from the event log ([`completion_lag`]).
-    /// No-op-safe when no event bus is wired. Returns the task handle so the
-    /// composition root can hold it for the process lifetime.
-    pub fn spawn_completion_delivery_loop(&self) -> tokio::task::JoinHandle<()> {
-        let Some(bus) = self.event_bus.clone() else {
-            tracing::info!("completion delivery loop disabled: no event bus");
-            return intent_core::spawn_daemon(async {});
-        };
-        let services = self.clone();
-        self.delivery_tasks
-            .spawn(async move {
-                // Span every workspace (workspace_id = None) and deliver each matched
-                // event immediately (batch_window = None) so wakes are never coalesced.
-                let filter = SubscriptionFilter {
-                    event_types: completion_lag::COMPLETION_EVENT_TYPES
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect(),
-                    ..Default::default()
-                };
-                let mut sub = bus.subscribe(filter);
-                // Stamped after subscribing: a completion published before
-                // this point never reaches the subscription and belongs to
-                // startup recovery, so the replay window must not reach it.
-                let mut lag = completion_lag::CompletionLagState::new(now_iso());
-                while let Some(delivery) = sub.recv_delivery().await {
-                    match delivery {
-                        Delivery::Batch(events) => {
-                            for event in events {
-                                if lag.first_sighting(&event) {
-                                    services.handle_completion_event(&event).await;
-                                }
-                            }
-                        }
-                        // The ring dropped events at this point. Completions
-                        // are logged before broadcast: replay the ones this
-                        // loop has not handled. The lag state also skips the
-                        // live copies of replayed rows still queued behind
-                        // this marker.
-                        Delivery::Lagged(skipped) => {
-                            tracing::warn!(skipped, "completion delivery loop lagged; replaying completions from the event log");
-                            let events = services.completion_events_for_replay(&lag).await;
-                            lag.replay_read_at(now_iso());
-                            for event in events {
-                                if lag.first_replay_sighting(&event) {
-                                    services.handle_completion_event(&event).await;
-                                }
-                            }
-                        }
-                        Delivery::Fence(_) | Delivery::Monitor(_) | Delivery::HistoryChanged => {}
-                    }
-                }
-            })
-            .unwrap_or_else(|| intent_core::spawn_daemon(async {}))
-    }
-
     /// Shared one-shot command owner for the wire and agent-JS surfaces.
     #[must_use]
     pub fn host_exec_runtime(&self) -> Arc<host_exec::HostExecRuntime> {
@@ -8631,6 +8341,13 @@ impl Services {
     /// have settled and before closing the event bus or the store.
     pub fn begin_settings_shutdown(&self) {
         self.settings_tasks.close();
+    }
+
+    /// Whether [`Self::begin_settings_shutdown`] has closed the settings task
+    /// group.
+    #[must_use]
+    pub fn is_settings_shutting_down(&self) -> bool {
+        self.settings_tasks.is_closed()
     }
 
     /// Finish admitted runtime hooks before final listener teardown. Concurrent
@@ -8728,6 +8445,214 @@ impl Services {
         self.shutdown_group_persistence().await;
     }
 
+    /// Shut down every store writer in the same order as
+    /// [`Self::shutdown_store_writers`], giving each step its own budget inside
+    /// `total_budget`. If a step times out, any stuck tasks in that step are
+    /// aborted and joined, the overrun is logged, and the remaining steps still
+    /// run to completion.
+    pub async fn shutdown_store_writers_with_budget(
+        &self,
+        total_budget: std::time::Duration,
+    ) -> StoreWritersShutdownReport {
+        const TOTAL_STEPS: usize = 11;
+        let budget = ShutdownStepBudget::new(total_budget, TOTAL_STEPS);
+        let mut report = StoreWritersShutdownReport::default();
+
+        let step_budget = budget.next_step(11);
+        let aborted = self
+            .provider_preparation
+            .shutdown_with_budget(step_budget)
+            .await;
+        if aborted > 0 {
+            tracing::warn!(
+                step = "provider_preparation",
+                aborted,
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; aborted stuck tasks and continuing"
+            );
+            report.timed_out_steps.push("provider_preparation");
+            report.aborted_tasks += aborted;
+        }
+
+        let step_budget = budget.next_step(10);
+        self.begin_settings_shutdown();
+        let aborted = self
+            .settings_tasks
+            .drain_finite_with_budget(step_budget)
+            .await;
+        if aborted > 0 {
+            tracing::warn!(
+                step = "settings_tasks",
+                aborted,
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; aborted stuck tasks and continuing"
+            );
+            report.timed_out_steps.push("settings_tasks");
+            report.aborted_tasks += aborted;
+        }
+
+        let step_budget = budget.next_step(9);
+        let aborted = self
+            .pending_delete_tasks
+            .shutdown_with_budget(step_budget)
+            .await;
+        if aborted > 0 {
+            tracing::warn!(
+                step = "pending_delete_tasks",
+                aborted,
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; aborted stuck tasks and continuing"
+            );
+            report.timed_out_steps.push("pending_delete_tasks");
+            report.aborted_tasks += aborted;
+        }
+
+        let step_budget = budget.next_step(8);
+        if tokio::time::timeout(step_budget, async {
+            self.github_auth_flow.lock().await.take();
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                step = "github_auth_flow",
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; continuing"
+            );
+            report.timed_out_steps.push("github_auth_flow");
+        }
+
+        let step_budget = budget.next_step(7);
+        if tokio::time::timeout(step_budget, self.provider_auth_flow.shutdown())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                step = "provider_auth_flow",
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; continuing"
+            );
+            report.timed_out_steps.push("provider_auth_flow");
+        }
+
+        let step_budget = budget.next_step(6);
+        if tokio::time::timeout(step_budget, async {
+            let mut gitlab = self.gitlab_auth.lock().await;
+            gitlab.starting = None;
+            gitlab.flow = None;
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                step = "gitlab_auth",
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; continuing"
+            );
+            report.timed_out_steps.push("gitlab_auth");
+        }
+
+        let step_budget = budget.next_step(5);
+        if tokio::time::timeout(step_budget, self.shutdown_collaboration_flows())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                step = "collaboration_flows",
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; continuing"
+            );
+            report.timed_out_steps.push("collaboration_flows");
+        }
+
+        let step_budget = budget.next_step(4);
+        let aborted = self.store_tasks.drain_finite_with_budget(step_budget).await;
+        if aborted > 0 {
+            tracing::warn!(
+                step = "store_tasks",
+                aborted,
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; aborted stuck tasks and continuing"
+            );
+            report.timed_out_steps.push("store_tasks");
+            report.aborted_tasks += aborted;
+        }
+
+        let step_budget = budget.next_step(3);
+        let aborted = self
+            .secrets
+            .shutdown_mutations_with_budget(step_budget)
+            .await;
+        if aborted > 0 {
+            tracing::warn!(
+                step = "secrets_mutations",
+                aborted,
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; aborted stuck tasks and continuing"
+            );
+            report.timed_out_steps.push("secrets_mutations");
+            report.aborted_tasks += aborted;
+        }
+
+        let step_budget = budget.next_step(2);
+        let aborted = self
+            .terminal_tasks
+            .drain_finite_with_budget(step_budget)
+            .await;
+        if aborted > 0 {
+            tracing::warn!(
+                step = "terminal_tasks",
+                aborted,
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; aborted stuck tasks and continuing"
+            );
+            report.timed_out_steps.push("terminal_tasks");
+            report.aborted_tasks += aborted;
+        }
+
+        let step_budget = budget.next_step(1);
+        if self
+            .shutdown_group_persistence_with_budget(step_budget)
+            .await
+        {
+            tracing::warn!(
+                step = "group_persistence",
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; aborted worker and continuing"
+            );
+            report.timed_out_steps.push("group_persistence");
+            report.aborted_tasks += 1;
+        }
+
+        report
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn spawn_store_task_for_test(
+        &self,
+        future: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.store_tasks.spawn_draining(future)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn store_tasks_closed(&self) -> bool {
+        self.store_tasks.is_closed()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn secret_mutations_closed(&self) -> bool {
+        self.secrets.mutations_closed()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn terminal_tasks_closed(&self) -> bool {
+        self.terminal_tasks.is_closed()
+    }
+
     /// Stop and drain automatic delivery work without retiring its durable
     /// watches, hooks, subscriptions, or queued messages. New registrations
     /// are refused atomically with this close.
@@ -8736,12 +8661,6 @@ impl Services {
     /// Panics if an internal mutex is poisoned.
     pub async fn shutdown_agent_deliveries(&self) {
         self.delivery_tasks.shutdown().await;
-        self.completion_delivery_retries.lock().unwrap().clear();
-        self.pending_completion_retries.lock().unwrap().clear();
-        self.completion_group_delivery_retries
-            .lock()
-            .unwrap()
-            .clear();
         self.ports.runtime().clear_hook_tasks(self);
         self.event_subscriptions.lock().unwrap().clear();
     }
@@ -8749,6 +8668,7 @@ impl Services {
     /// Resolve the completed child + workspace from a completion event and fan
     /// the wake out to matching watches. A malformed event (no child id) is
     /// logged and skipped so the worker loop never panics.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) async fn handle_completion_event(&self, event: &Event) {
         let Some(child_id) = completion_event_child_id(event) else {
             tracing::warn!(
@@ -9537,8 +9457,18 @@ impl Services {
     /// this also seals the agent's open `after_all` group — the mutation
     /// removed the redrive whose terminal idle would otherwise have sealed it.
     pub async fn redeliver_completion_after_queue_mutation(&self, child_id: &AgentId) {
+        let _ = self
+            .redeliver_completion_after_queue_mutation_inner(child_id, false)
+            .await;
+    }
+
+    pub(crate) async fn redeliver_completion_after_queue_mutation_inner(
+        &self,
+        child_id: &AgentId,
+        from_job: bool,
+    ) -> crate::completion_jobs::PendingRedeliveryOutcome {
         if !self.has_interim_skipped_idle(child_id) {
-            return;
+            return crate::completion_jobs::PendingRedeliveryOutcome::default();
         }
         let waiting = self
             .agent_waiting_reasons(
@@ -9547,7 +9477,7 @@ impl Services {
             )
             .await;
         if waiting.has(WaitingKind::ReadyToSend) || waiting.has(WaitingKind::Busy) {
-            return;
+            return crate::completion_jobs::PendingRedeliveryOutcome::default();
         }
         // Soft-retire inertness: a retired session's watches settle via its
         // own terminal `agent:retired` emit, never a synthesized
@@ -9561,15 +9491,27 @@ impl Services {
         // watches. Lookup failures fall through (conservative: not retired).
         if let Ok(Some(_)) = self.store.get_agent_session_retired_at(child_id).await {
             self.take_interim_skipped_idle(child_id);
-            return;
+            return crate::completion_jobs::PendingRedeliveryOutcome::default();
         }
         // A terminal monitor can still own an undelivered notification, even
         // though it no longer appears in the active-monitor query below.
         // Check before consuming provenance OR sealing a delegating group.
         // Errors also defer: no row/event need exist to trigger recovery.
         if waiting.has(WaitingKind::PendingScriptWake) {
-            self.schedule_pending_completion_retry(child_id);
-            return;
+            if !from_job {
+                self.enqueue_completion_child_pending_job(
+                    child_id,
+                    std::time::Duration::from_millis(500),
+                )
+                .await;
+            }
+            return crate::completion_jobs::PendingRedeliveryOutcome {
+                classification: CompletionIdleClassification {
+                    pending_script_wake: true,
+                    ..CompletionIdleClassification::default()
+                },
+                synthesized_retry: None,
+            };
         }
         // Idle-visibility deferral: an idle agent still owning active
         // background hooks, active PR monitors, or live event subscriptions
@@ -9618,9 +9560,14 @@ impl Services {
                     .is_some_and(|r| !r.is_empty());
             if !completion_reported {
                 if let Some(gid) = self.seal_group_for_parent(child_id).await {
-                    Box::pin(self.try_fire_group(&gid)).await;
+                    if from_job {
+                        self.enqueue_completion_group_job(&gid, std::time::Duration::ZERO, false)
+                            .await;
+                    } else {
+                        Box::pin(self.try_fire_group(&gid)).await;
+                    }
                 }
-                return;
+                return crate::completion_jobs::PendingRedeliveryOutcome::default();
             }
         }
         // The take clears the stale-report provenance with the marker;
@@ -9629,7 +9576,7 @@ impl Services {
         // Consume the marker only after the guards pass; losing this take to
         // a concurrent mutation path means that path owns the redelivery.
         let Some(turn) = self.take_interim_skipped_idle(child_id) else {
-            return;
+            return crate::completion_jobs::PendingRedeliveryOutcome::default();
         };
         let session = match self.store.get_agent_session_summary(child_id).await {
             Ok(session) => session,
@@ -9652,9 +9599,20 @@ impl Services {
                 } else {
                     self.mark_interim_skipped_idle(child_id, None);
                 }
-                return;
+                return crate::completion_jobs::PendingRedeliveryOutcome {
+                    classification: CompletionIdleClassification {
+                        ungrouped_delivery_failed: from_job,
+                        ..CompletionIdleClassification::default()
+                    },
+                    synthesized_retry: None,
+                };
             }
         };
+        // Restore the interim marker (with its original turn fields and
+        // provenance) when `CompletionChildJob` fails to persist a synthesized
+        // retry payload after consuming the marker, unless a newer marker has
+        // already been recorded.
+        let saved_turn = turn.clone();
         // monorepo#2532 Gap B (PR #1250 review): a stale-provenance marker
         // means the persisted report predates every remaining watcher (they
         // armed AFTER the report) and no child turn ran since — dropping the
@@ -9727,6 +9685,7 @@ impl Services {
             true,
             None,
             Some(provenance),
+            from_job,
         ))
         .await;
         // Real completion: seal the agent's open after_all group and try to
@@ -9743,55 +9702,46 @@ impl Services {
         // deliver_parent_wake → send_message → try_drain_queue).
         if !classification.queue_interim {
             if let Some(gid) = self.seal_group_for_parent(child_id).await {
-                Box::pin(self.try_fire_group(&gid)).await;
+                if from_job {
+                    self.enqueue_completion_group_job(&gid, std::time::Duration::ZERO, false)
+                        .await;
+                } else {
+                    Box::pin(self.try_fire_group(&gid)).await;
+                }
             }
+        }
+        let synthesized_retry = (from_job
+            && !classification.pending_script_wake
+            && (classification.claim_contended || classification.ungrouped_delivery_failed))
+            .then_some(crate::completion_jobs::SynthesizedPendingRetry {
+                event,
+                allow_advisory: advisory_pending,
+                turn: saved_turn,
+                had_stale_report,
+            });
+        crate::completion_jobs::PendingRedeliveryOutcome {
+            classification,
+            synthesized_retry,
         }
     }
 
-    /// Retry pending-notification admission off the delivery stack. Settlement
-    /// normally retries immediately through dispatch/worker-exit; this owner
-    /// also heals query errors with no pending row and classify-to-mark races.
-    /// Duplicate requests only bump a generation, never create another worker.
-    fn schedule_pending_completion_retry(&self, child_id: &AgentId) {
-        if self.delivery_tasks.is_closed() {
+    pub(crate) fn restore_interim_skipped_idle_if_absent(
+        &self,
+        child_id: &AgentId,
+        turn: agent_session::IdleTurnFields,
+        had_stale_report: bool,
+        advisory_pending: bool,
+    ) {
+        if self.has_interim_skipped_idle(child_id) {
             return;
         }
-        {
-            let mut retries = self.pending_completion_retries.lock().unwrap();
-            let already_owned = retries.contains_key(child_id);
-            let generation = retries.entry(child_id.clone()).or_default();
-            *generation = generation.wrapping_add(1);
-            if already_owned {
-                return;
-            }
-        }
-        let services = self.clone();
-        let child = child_id.clone();
-        let task = self.delivery_tasks.spawn(async move {
-            let mut backoff = std::time::Duration::from_millis(500);
-            loop {
-                tokio::time::sleep(backoff).await;
-                let generation = services.pending_completion_retries.lock().unwrap()[&child];
-                Box::pin(services.redeliver_completion_after_queue_mutation(&child)).await;
-                {
-                    let mut retries = services.pending_completion_retries.lock().unwrap();
-                    if retries.get(&child) == Some(&generation) {
-                        retries.remove(&child);
-                        break;
-                    }
-                }
-                // The guard (or a concurrent pass) deferred again. Keep the
-                // same owner, with bounded polling and constant per-child state.
-                backoff = backoff
-                    .saturating_mul(2)
-                    .min(std::time::Duration::from_secs(5));
-            }
-        });
-        if task.is_none() {
-            self.pending_completion_retries
-                .lock()
-                .unwrap()
-                .remove(child_id);
+        self.restore_interim_marker_turn(child_id, turn);
+        if had_stale_report {
+            self.mark_interim_skipped_idle_stale_report(child_id, None);
+        } else if advisory_pending {
+            self.mark_interim_skipped_idle_advisory_pending(child_id, None);
+        } else {
+            self.mark_interim_skipped_idle(child_id, None);
         }
     }
 
@@ -9924,174 +9874,6 @@ impl Services {
         true
     }
 
-    /// Retry failed durable terminal wakes for `child_id` until its
-    /// ungrouped watches retire or a pass completes without a delivery
-    /// failure. Retry ownership is coalesced per child
-    /// (intent-hq/intent#3728): one task owns the child; a second failure
-    /// coalesces its event/scope and bumps the registry generation — the task
-    /// re-checks the generation before exiting, so a failure racing its
-    /// clean pass keeps the task alive for another pass instead of being
-    /// stranded without an owner. A pass that reports no ungrouped
-    /// delivery failure stops the polling: watches it left armed are
-    /// armed on purpose (interim deferral, dedup suppression) and the
-    /// normal event paths own their settlement. The delivery path's
-    /// stable message ids make every attempt idempotent.
-    fn schedule_completion_delivery_retry(
-        &self,
-        child_id: AgentId,
-        event: Event,
-        watch_ids: Option<&HashSet<String>>,
-    ) {
-        if self.delivery_tasks.is_closed() {
-            return;
-        }
-        {
-            let mut retries = self
-                .completion_delivery_retries
-                .lock()
-                .expect("completion delivery retries poisoned");
-            let already_owned = retries.contains_key(&child_id.0);
-            let retry = retries.entry(child_id.0.clone()).or_default();
-            retry.generation = retry.generation.wrapping_add(1);
-            // Coalesce duplicate attempts, never widen a historical boot
-            // event to live watches. A concurrent live event keeps its own
-            // payload and advisory policy under the same per-child worker.
-            if let Some(attempt) = retry.attempts.iter_mut().find(|attempt| {
-                attempt.event.id == event.id && attempt.watch_ids.is_some() == watch_ids.is_some()
-            }) {
-                if let (Some(current), Some(incoming)) = (&mut attempt.watch_ids, watch_ids) {
-                    current.extend(incoming.iter().cloned());
-                }
-            } else {
-                retry.attempts.push(CompletionRetryAttempt {
-                    event,
-                    watch_ids: watch_ids.cloned(),
-                });
-            }
-            if already_owned {
-                return;
-            }
-        }
-
-        let services = self.clone();
-        let retry_key = child_id.0.clone();
-        let task = self.delivery_tasks.spawn(async move {
-            // 500ms initial (monorepo#4183): the old 100ms start burst three
-            // attempts inside the first second on every transient failure;
-            // wakes are not latency-critical enough to justify that.
-            let mut backoff = std::time::Duration::from_millis(500);
-            let max_backoff = std::time::Duration::from_secs(5);
-            loop {
-                tokio::time::sleep(backoff).await;
-                let retry = services
-                    .completion_delivery_retries
-                    .lock()
-                    .expect("completion delivery retries poisoned")
-                    .get(&child_id.0)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut clean = true;
-                for attempt in &retry.attempts {
-                    let ungrouped_armed =
-                        services
-                            .find_watches_for_child(&child_id)
-                            .iter()
-                            .any(|watch| {
-                                watch.group_id.is_none()
-                                    && attempt
-                                        .watch_ids
-                                        .as_ref()
-                                        .is_none_or(|ids| ids.contains(&watch.id))
-                            });
-                    if ungrouped_armed {
-                        clean &= !Box::pin(services.deliver_completion_to_watches_inner(
-                            &child_id,
-                            &attempt.event,
-                            attempt.watch_ids.is_none(),
-                            true,
-                            attempt.watch_ids.as_ref(),
-                            None,
-                        ))
-                        .await
-                        .ungrouped_delivery_failed;
-                    }
-                }
-                if !clean {
-                    backoff = backoff.saturating_mul(2).min(max_backoff);
-                    continue;
-                }
-                let mut retries = services
-                    .completion_delivery_retries
-                    .lock()
-                    .expect("completion delivery retries poisoned");
-                if retries
-                    .get(&child_id.0)
-                    .map_or(retry.generation, |state| state.generation)
-                    == retry.generation
-                {
-                    retries.remove(&child_id.0);
-                    break;
-                }
-                // A racing failure bumped the generation mid-pass; run
-                // another pass so it keeps a retry owner.
-            }
-        });
-        if task.is_none() {
-            self.completion_delivery_retries
-                .lock()
-                .unwrap()
-                .remove(&retry_key);
-        }
-    }
-
-    /// Retry one failed durable aggregated wake until its group settles or is
-    /// removed. The stable group message id makes every attempt idempotent.
-    fn schedule_completion_group_delivery_retry(&self, group_id: String) {
-        if self.delivery_tasks.is_closed() {
-            return;
-        }
-        if !self
-            .completion_group_delivery_retries
-            .lock()
-            .expect("completion group delivery retries poisoned")
-            .insert(group_id.clone())
-        {
-            return;
-        }
-
-        let services = self.clone();
-        let retry_key = group_id.clone();
-        let task = self.delivery_tasks.spawn(async move {
-            // 500ms initial backoff, aligned with the per-child retry task
-            // (monorepo#4183): wakes are not latency-critical enough to
-            // justify bursting attempts inside the first second.
-            let mut backoff = std::time::Duration::from_millis(500);
-            let max_backoff = std::time::Duration::from_secs(5);
-            loop {
-                tokio::time::sleep(backoff).await;
-                if !services.has_delegation_group(&group_id) {
-                    break;
-                }
-                Box::pin(services.try_fire_group(&group_id)).await;
-                if !services.has_delegation_group(&group_id) {
-                    break;
-                }
-                backoff = backoff.saturating_mul(2).min(max_backoff);
-            }
-            services
-                .completion_group_delivery_retries
-                .lock()
-                .expect("completion group delivery retries poisoned")
-                .remove(&group_id);
-        });
-        if task.is_none() {
-            self.completion_group_delivery_retries
-                .lock()
-                .unwrap()
-                .remove(&retry_key);
-        }
-    }
-
     /// Wake every parent whose watch matches `child_id`, then drop that watch:
     /// every ungrouped watch is deliver-once-and-retire. `group_id` = Some
     /// watches defer to the AS-4 delegation-group fan-in and are left
@@ -10194,12 +9976,13 @@ impl Services {
     /// alone, because neither `hook_waiting` nor `pr_monitor_waiting`
     /// (monorepo#1483) nor agent-waiting (not in the snapshot at all) may
     /// block the parent-side seal.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) async fn deliver_completion_to_watches(
         &self,
         child_id: &AgentId,
         event: &Event,
     ) -> CompletionIdleClassification {
-        self.deliver_completion_to_watches_inner(child_id, event, true, true, None, None)
+        self.deliver_completion_to_watches_inner(child_id, event, true, true, None, None, false)
             .await
     }
 
@@ -10215,11 +9998,12 @@ impl Services {
         child_id: &AgentId,
         event: &Event,
     ) -> CompletionIdleClassification {
-        self.deliver_completion_to_watches_inner(child_id, event, true, false, None, None)
+        self.deliver_completion_to_watches_inner(child_id, event, true, false, None, None, false)
             .await
     }
 
-    async fn deliver_completion_to_watches_inner(
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn deliver_completion_to_watches_inner(
         &self,
         child_id: &AgentId,
         event: &Event,
@@ -10227,6 +10011,7 @@ impl Services {
         clear_advisory_markers: bool,
         watch_ids: Option<&HashSet<String>>,
         synthetic_provenance: Option<InterimIdleProvenance>,
+        from_job: bool,
     ) -> CompletionIdleClassification {
         // Queue- and busy-aware completion: an `agent:idle` for a child whose
         // pending message queue still holds ready-to-send entries, OR whose
@@ -10658,6 +10443,7 @@ impl Services {
         // failure below so the returned classification tells the per-child
         // retry task whether this pass genuinely needs another attempt.
         let mut ungrouped_delivery_failed = false;
+        let mut claim_contended = false;
         for watch in watches {
             let parent_ws = watch.parent_workspace_id.clone();
             // intent-hq/monorepo#3906: "Child agent" only when this watcher
@@ -10706,6 +10492,7 @@ impl Services {
                             true,
                             child_of_recipient,
                             &mut ungrouped_delivery_failed,
+                            from_job,
                         )
                         .await;
                     }
@@ -10846,7 +10633,12 @@ impl Services {
                         );
                     }
                 }
-                self.try_fire_group(&gid).await;
+                if from_job {
+                    self.enqueue_completion_group_job(&gid, std::time::Duration::ZERO, false)
+                        .await;
+                } else {
+                    self.try_fire_group(&gid).await;
+                }
                 continue;
             }
             // Interim idle (queue-/busy-/hook-/pr-monitor-/agent-waiting
@@ -10901,6 +10693,7 @@ impl Services {
                         false,
                         child_of_recipient,
                         &mut ungrouped_delivery_failed,
+                        from_job,
                     )
                     .await;
                     continue;
@@ -10995,22 +10788,25 @@ impl Services {
                 // Shared with the wake send, whose durable write guards it.
                 Ok(Some(claim)) => Arc::new(claim),
                 Ok(None) => {
-                    // Another pass or holder delivers, or crashed: retry
-                    // until it retired the watch (the retry then finds it
+                    // Another pass or holder delivers, or crashed: defer
+                    // until it retired the watch (the next run then finds it
                     // gone, the delivery marker or the stable wake id) or
                     // its claim lapsed.
                     tracing::info!(
                         child = %child_id.0,
                         parent = %watch.parent_agent_id.0,
                         watch = %watch.id,
-                        "terminal delivery claimed by another pass or holder; retry scheduled"
+                        "terminal delivery claimed by another pass or holder; retry deferred"
                     );
-                    ungrouped_delivery_failed = true;
-                    self.schedule_completion_delivery_retry(
-                        child_id.clone(),
-                        event.clone(),
-                        watch_ids,
-                    );
+                    claim_contended = true;
+                    if !from_job {
+                        self.enqueue_completion_child_live_job(
+                            child_id,
+                            std::time::Duration::from_secs(1),
+                            event,
+                        )
+                        .await;
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -11021,11 +10817,14 @@ impl Services {
                         "could not claim the watch for terminal delivery; retry scheduled"
                     );
                     ungrouped_delivery_failed = true;
-                    self.schedule_completion_delivery_retry(
-                        child_id.clone(),
-                        event.clone(),
-                        watch_ids,
-                    );
+                    if !from_job {
+                        self.enqueue_completion_child_live_job(
+                            child_id,
+                            std::time::Duration::from_secs(1),
+                            event,
+                        )
+                        .await;
+                    }
                     continue;
                 }
             };
@@ -11059,7 +10858,14 @@ impl Services {
                 );
                 self.release_delivery_claim(claim).await;
                 ungrouped_delivery_failed = true;
-                self.schedule_completion_delivery_retry(child_id.clone(), event.clone(), watch_ids);
+                if !from_job {
+                    self.enqueue_completion_child_live_job(
+                        child_id,
+                        std::time::Duration::from_secs(1),
+                        event,
+                    )
+                    .await;
+                }
                 continue;
             }
             let mut metadata = build_event_notification_metadata(&[event]);
@@ -11208,11 +11014,14 @@ impl Services {
                 }
                 self.release_delivery_claim(claim).await;
                 ungrouped_delivery_failed = true;
-                self.schedule_completion_delivery_retry(
-                    child_id.clone(),
-                    retry_event.clone(),
-                    watch_ids,
-                );
+                if !from_job {
+                    self.enqueue_completion_child_live_job(
+                        child_id,
+                        std::time::Duration::from_secs(1),
+                        &retry_event,
+                    )
+                    .await;
+                }
                 continue;
             }
             let delivered_at = now_iso();
@@ -11238,7 +11047,14 @@ impl Services {
                 );
                 self.release_delivery_claim(claim).await;
                 ungrouped_delivery_failed = true;
-                self.schedule_completion_delivery_retry(child_id.clone(), retry_event, watch_ids);
+                if !from_job {
+                    self.enqueue_completion_child_live_job(
+                        child_id,
+                        std::time::Duration::from_secs(1),
+                        &retry_event,
+                    )
+                    .await;
+                }
                 continue;
             }
             // Retirement deleted the claim's lease row with the watch:
@@ -11297,7 +11113,13 @@ impl Services {
         // slot release observes marker + empty queue + not busy and
         // synthesizes the real completion.
         if pending_script_wake {
-            self.schedule_pending_completion_retry(child_id);
+            if !from_job {
+                self.enqueue_completion_child_pending_job(
+                    child_id,
+                    std::time::Duration::from_millis(500),
+                )
+                .await;
+            }
         } else if seal_interim && !self.has_ready_to_send(child_id) {
             Box::pin(self.redeliver_completion_after_queue_mutation(child_id)).await;
         }
@@ -11326,6 +11148,8 @@ impl Services {
             hook_waiting,
             pr_monitor_waiting,
             ungrouped_delivery_failed,
+            claim_contended,
+            pending_script_wake,
         }
     }
 
@@ -11382,6 +11206,7 @@ impl Services {
         grouped: bool,
         child_of_recipient: bool,
         ungrouped_delivery_failed: &mut bool,
+        from_job: bool,
     ) -> bool {
         // Ask-only watches wait strictly for terminal settlement: no
         // advisory, and no period marker read or written on their behalf.
@@ -11546,7 +11371,14 @@ impl Services {
             );
             if !grouped {
                 *ungrouped_delivery_failed = true;
-                self.schedule_completion_delivery_retry(child_id.clone(), event.clone(), None);
+                if !from_job {
+                    self.enqueue_completion_child_live_job(
+                        child_id,
+                        std::time::Duration::from_secs(1),
+                        event,
+                    )
+                    .await;
+                }
             }
             return false;
         }
@@ -11596,8 +11428,16 @@ impl Services {
     /// complete persisted group remains restart-recoverable until the stable-id
     /// wake is durable and group/watch settlement commits atomically.
     pub(crate) async fn try_fire_group(&self, group_id: &str) {
+        let _ = self.try_fire_group_inner(group_id, false).await;
+    }
+
+    pub(crate) async fn try_fire_group_inner(
+        &self,
+        group_id: &str,
+        from_job: bool,
+    ) -> completion_jobs::GroupFireOutcome {
         let Some(group) = self.take_group_if_ready(group_id) else {
-            return;
+            return completion_jobs::GroupFireOutcome::NotReady;
         };
         // The delivery claim (a lease on the group) orders processes, as
         // for an ungrouped watch; kept until the group settles, which
@@ -11618,11 +11458,18 @@ impl Services {
                 tracing::info!(
                     parent = %group.parent_agent_id.0,
                     group = %group_id,
-                    "aggregated wake claimed by another holder; retry scheduled"
+                    "aggregated wake claimed by another holder; retry deferred"
                 );
                 self.release_group_delivery(group_id);
-                self.schedule_completion_group_delivery_retry(group_id.to_string());
-                return;
+                if !from_job {
+                    self.enqueue_completion_group_job(
+                        group_id,
+                        std::time::Duration::from_secs(1),
+                        false,
+                    )
+                    .await;
+                }
+                return completion_jobs::GroupFireOutcome::ClaimContended;
             }
             Err(e) => {
                 tracing::warn!(
@@ -11632,8 +11479,17 @@ impl Services {
                     "could not claim the group for its aggregated wake; retry scheduled"
                 );
                 self.release_group_delivery(group_id);
-                self.schedule_completion_group_delivery_retry(group_id.to_string());
-                return;
+                if !from_job {
+                    self.enqueue_completion_group_job(
+                        group_id,
+                        std::time::Duration::from_secs(1),
+                        false,
+                    )
+                    .await;
+                }
+                return completion_jobs::GroupFireOutcome::Failed(format!(
+                    "could not claim group {group_id}: {e}"
+                ));
             }
         };
         let workspace_id = &group.workspace_id;
@@ -11690,8 +11546,17 @@ impl Services {
             );
             self.release_delivery_claim(claim).await;
             self.release_group_delivery(group_id);
-            self.schedule_completion_group_delivery_retry(group_id.to_string());
-            return;
+            if !from_job {
+                self.enqueue_completion_group_job(
+                    group_id,
+                    std::time::Duration::from_secs(1),
+                    false,
+                )
+                .await;
+            }
+            return completion_jobs::GroupFireOutcome::Failed(format!(
+                "delivery claim lost before aggregated wake for group {group_id}"
+            ));
         }
         // Debounce combine, grouped mirror of the ungrouped retract in
         // `deliver_completion_to_watches`: a report parked while the child's
@@ -11765,7 +11630,7 @@ impl Services {
                 }
                 self.release_delivery_claim(claim).await;
                 self.release_group_delivery(group_id);
-                return;
+                return completion_jobs::GroupFireOutcome::DroppedGoneParent;
             }
             tracing::warn!(
                 error = %e,
@@ -11787,8 +11652,17 @@ impl Services {
             }
             self.release_delivery_claim(claim).await;
             self.release_group_delivery(group_id);
-            self.schedule_completion_group_delivery_retry(group_id.to_string());
-            return;
+            if !from_job {
+                self.enqueue_completion_group_job(
+                    group_id,
+                    std::time::Duration::from_secs(1),
+                    false,
+                )
+                .await;
+            }
+            return completion_jobs::GroupFireOutcome::Failed(format!(
+                "failed to deliver aggregated wake for group {group_id}: {e}"
+            ));
         }
         // The settlement runs on the group persistence lane, which shares
         // the claim until it acked.
@@ -11806,8 +11680,17 @@ impl Services {
             // delivering; the retry converges on the stable wake id.
             self.release_delivery_claim(claim).await;
             self.release_group_delivery(group_id);
-            self.schedule_completion_group_delivery_retry(group_id.to_string());
-            return;
+            if !from_job {
+                self.enqueue_completion_group_job(
+                    group_id,
+                    std::time::Duration::from_secs(1),
+                    false,
+                )
+                .await;
+            }
+            return completion_jobs::GroupFireOutcome::Failed(format!(
+                "group settlement failed for group {group_id}: {e}"
+            ));
         }
         // Settlement deleted the claim's lease row with the group.
         drop(claim);
@@ -11832,6 +11715,7 @@ impl Services {
         // breaks the try_fire_group → redeliver → deliver → try_fire_group
         // async-recursion cycle this edge closes.
         Box::pin(self.redeliver_completion_after_queue_mutation(&group.parent_agent_id)).await;
+        completion_jobs::GroupFireOutcome::Settled
     }
 
     /// Deliver an internal parent wake through the runtime [`AgentManager`]
@@ -12434,7 +12318,15 @@ impl Services {
         let services = self.clone();
         let key_for_task = key.clone();
         let Some(handle) = self.store_tasks.spawn_draining(async move {
-            tokio::time::sleep(LINE_ATTRIBUTION_DEBOUNCE).await;
+            // Shutdown (`settings_tasks.closed()`) skips the remaining debounce
+            // wait and flushes immediately so `shutdown_store_writers()` (and a
+            // replica's 2 s stop budget) does not block for 5 s while still
+            // persisting attribution when the store is writable.
+            tokio::select! {
+                biased;
+                () = services.settings_tasks.closed() => {}
+                () = tokio::time::sleep(LINE_ATTRIBUTION_DEBOUNCE) => {}
+            }
             let (ws, nid) = key_for_task;
             if let Err(err) = services
                 .compute_and_persist_line_attribution(&ws, &nid)
@@ -12554,28 +12446,47 @@ impl Services {
         // and no laned text writer sees the rev move under it. Released
         // before materialization, which takes each parent's lane.
         let write_lane = self.lock_note_content(workspace_id, note_id).await;
-        // Another process's write between this read and the write is
-        // re-read and retried (`retry_metadata_conflict`). A caller's
-        // `expectedVersion`, and recovery's link guard, are never retried.
+        // On Postgres `begin_note_write` locks the note row `FOR UPDATE` inside
+        // one write transaction so another process cannot interleave between
+        // read and write. A caller's `expectedVersion`, and recovery's link
+        // guard, are never retried.
         let caller_versioned = expected_version.is_some() || required_link.is_some();
         let mut attempt = 0;
         let (note, previous_status, now) = loop {
             attempt += 1;
-            let mut note = fetch_note(store, workspace_id, note_id).await?;
+            self.park_note_metadata_write(attempt).await;
+            let mut tx = store.begin_note_write(&write_lane).await?;
+            let mut note = tx.get_note().await?;
             let Some(mut task) = note.metadata.task.clone() else {
                 return Err(Error::Internal(
                     "Note is not a task. Use markAsTask() first.".to_string(),
                 ));
             };
             let previous_status = task.status;
-            if self
-                .terminal_guard_blocks(&task, &note.id, new_status, caller_agent_id.as_ref())
-                .await
+            let terminal_blocked = if task.status != new_status
+                && matches!(task.status, TaskStatus::Complete | TaskStatus::Cancelled)
             {
+                match caller_agent_id.as_ref() {
+                    None => false,
+                    Some(agent_id) if task.assigned_agent_ids.contains(agent_id) => true,
+                    Some(agent_id) => {
+                        tx.get_agent_session_task_note_id(agent_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .as_ref()
+                            == Some(&note.id)
+                    }
+                }
+            } else {
+                false
+            };
+            if terminal_blocked {
                 let word = match previous_status {
                     TaskStatus::Cancelled => "cancelled",
                     _ => "complete",
                 };
+                tx.rollback();
                 drop(write_lane);
                 self.materialize_linked_checkboxes(&note.workspace_id, &note.id)
                     .await;
@@ -12598,10 +12509,11 @@ impl Services {
                 let rev = expected_version.ok_or_else(|| {
                     Error::Internal("linked task recovery requires an observed revision".into())
                 })?;
-                let Some(new_rev) = store
-                    .update_note_metadata_if_agent_linked(&write_lane, &note, rev, agent_id)
+                let Some(new_rev) = tx
+                    .update_note_metadata_if_agent_linked(&note, rev, agent_id)
                     .await?
                 else {
+                    tx.rollback();
                     drop(write_lane);
                     // A changed note or session link is an ordinary race: no task
                     // events, checkbox materialization, or side effects may fire.
@@ -12621,15 +12533,16 @@ impl Services {
                         ),
                     });
                 };
+                tx.commit().await?;
                 note.rev = new_rev;
                 break (note, previous_status, now);
             }
-            self.park_note_metadata_write(attempt).await;
-            match store
-                .update_note_metadata_versioned(&write_lane, &note, expected_version)
+            match tx
+                .update_note_metadata_versioned(&note, expected_version)
                 .await
             {
                 Ok(new_rev) => {
+                    tx.commit().await?;
                     note.rev = new_rev;
                     break (note, previous_status, now);
                 }
@@ -15015,14 +14928,21 @@ impl Services {
         const MAX_ATTEMPTS: usize = 3;
         let write_lane = self.lock_note_content(workspace_id, note_id).await;
         for attempt in 1..=MAX_ATTEMPTS {
-            let mut note = match self.store.get_note(workspace_id, note_id).await {
+            let mut tx = match self.store.begin_note_write(&write_lane).await {
+                Ok(tx) => tx,
+                Err(e) => {
+                    tracing::warn!(note = %note_id.0, task = %task_id.0, error = %e, "materialize linked checkboxes: begin write failed");
+                    return;
+                }
+            };
+            let mut note = match tx.get_note().await {
                 Ok(note) => note,
                 Err(e) => {
                     tracing::warn!(note = %note_id.0, task = %task_id.0, error = %e, "materialize linked checkboxes: read failed");
                     return;
                 }
             };
-            let status = match self.store.get_note(workspace_id, task_id).await {
+            let status = match tx.get_note_by_id(task_id).await {
                 Ok(task) => match task.metadata.task.as_ref() {
                     Some(task) => task.status,
                     None => return,
@@ -15039,18 +14959,23 @@ impl Services {
             else {
                 return;
             };
+            let read_rev = note.rev;
             note.content = content;
             note.updated_at = now_iso();
-            match persist_note_content(
-                &self.store,
-                &write_lane,
+            match persist_note_content_in_tx(
+                &mut tx,
                 &note,
-                Some(note.rev),
+                Some(read_rev),
                 &system_version_author(),
             )
             .await
             {
-                Ok(_) => {}
+                Ok(_) => {
+                    if let Err(e) = tx.commit().await {
+                        tracing::warn!(note = %note.id.0, task = %task_id.0, attempt, error = %e, "materialize linked checkboxes: commit failed");
+                        return;
+                    }
+                }
                 Err(Error::Conflict { .. }) if attempt < MAX_ATTEMPTS => continue,
                 Err(e) => {
                     tracing::warn!(note = %note.id.0, task = %task_id.0, attempt, error = %e, "materialize linked checkboxes: update failed");
@@ -16819,17 +16744,38 @@ impl intent_store::CommittedEvents for PinHandOff {
 /// awaited under deep poll frames (`workspace.create`'s spec seed, agent
 /// delivery), and boxing here keeps every caller's await small.
 pub async fn publish_event(bus: Option<&EventBus>, event: NewEvent) {
-    let Some(bus) = bus else {
-        return;
-    };
-    if let Err(e) = boxed_await(|| bus.publish(&event)).await {
-        if bus.store().refused_by_own_fence(&e) {
-            // Expected after this process stopped serving the tenant; the
-            // bus writer and the fence's fire already logged it.
-            tracing::debug!(error = %e, "change event refused by this process's fired tenant fence");
-        } else {
-            tracing::warn!(error = %e, "failed to publish change event");
+    let _ = publish_event_returning(bus, event).await;
+}
+
+/// Publish `event` onto `bus` when wired and return the resulting [`Event`]
+/// (or a synthetic [`Event`] built from `event` when no bus is wired or the
+/// publish fails, so in-process triggers like completion delivery still fire).
+pub(crate) async fn publish_event_returning(bus: Option<&EventBus>, event: NewEvent) -> Event {
+    if let Some(bus) = bus {
+        match boxed_await(|| bus.publish(&event)).await {
+            Ok(published) => return published,
+            Err(e) => {
+                if bus.store().refused_by_own_fence(&e) {
+                    // Expected after this process stopped serving the tenant; the
+                    // bus writer and the fence's fire already logged it.
+                    tracing::debug!(error = %e, "change event refused by this process's fired tenant fence");
+                } else {
+                    tracing::warn!(error = %e, "failed to publish change event");
+                }
+            }
         }
+    }
+    Event {
+        id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: event.workspace_id,
+        timestamp: event.timestamp,
+        event_type: event.event_type,
+        actor: event.actor,
+        session_id: event.session_id,
+        correlation_id: event.correlation_id,
+        parent_event_id: event.parent_event_id,
+        metadata: event.metadata,
+        data: event.data,
     }
 }
 
@@ -16938,6 +16884,51 @@ impl Services {
         }
     }
 
+    /// Record whether a remote agent's provider session takes a steer
+    /// (nodeProtocol 27), from its machine's `steering` report, or clear it
+    /// when the provider exited.
+    #[doc(hidden)]
+    /// A remote agent's provider ended with no exit record coming: clear the
+    /// steer route it has now. The route is captured at once, so a later
+    /// relaunch's route survives the returned clean-up, however late it runs.
+    pub fn remote_agent_steering_lost(
+        &self,
+        agent_id: &AgentId,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let generation = self.agent_steer.generation(agent_id);
+        let services = self.clone();
+        let agent_id = agent_id.clone();
+        async move {
+            let Some(generation) = generation else {
+                return;
+            };
+            if !services.agent_steer.clear(&agent_id, generation) {
+                return;
+            }
+            let Ok(session) = services.store.get_agent_session_summary(&agent_id).await else {
+                return;
+            };
+            services
+                .publish_steerable_changed(&session.workspace_id, &agent_id)
+                .await;
+        }
+    }
+
+    pub async fn remote_agent_steering(&self, agent_id: &AgentId, supported: bool) {
+        let Some(manager) = self.agent_manager() else {
+            return;
+        };
+        if !supported && !self.agent_steer.steerable(agent_id) {
+            return;
+        }
+        let Ok(session) = self.store.get_agent_session_summary(agent_id).await else {
+            return;
+        };
+        manager
+            .set_remote_steer_route(agent_id, &session.workspace_id, supported)
+            .await;
+    }
+
     /// Broadcast a changed `WorkerSnapshot` as the transient
     /// `agent:workers-changed` event (§5.5b): never persisted, never a wake.
     pub(crate) fn publish_workers_snapshot(&self, snapshot: serde_json::Value) {
@@ -16992,7 +16983,7 @@ pub fn publish_event_transient(bus: Option<&EventBus>, event: &NewEvent) -> Opti
 /// segments don't cause a false miss. Includes archived rows so a pull inside
 /// an archived workspace's worktree still resolves.
 async fn find_workspace_by_worktree_path(store: &Store, repo_path: &str) -> Option<Workspace> {
-    let canon_target = std::fs::canonicalize(repo_path).ok()?;
+    let canon_target = intent_core::canonicalize(repo_path).ok()?;
     let workspaces = store
         .list_workspaces(intent_core::WorkspaceListFilter::WITH_ARCHIVED)
         .await
@@ -17000,7 +16991,7 @@ async fn find_workspace_by_worktree_path(store: &Store, repo_path: &str) -> Opti
     workspaces.into_iter().find(|ws| {
         ws.worktree_path
             .as_deref()
-            .and_then(|p| std::fs::canonicalize(p).ok())
+            .and_then(|p| intent_core::canonicalize(p).ok())
             .is_some_and(|p| p == canon_target)
     })
 }
@@ -17614,12 +17605,16 @@ pub(crate) struct CompletionIdleClassification {
     /// parent-side `after_all` seal either.
     pub(crate) pr_monitor_waiting: bool,
     /// intent-hq/intent#3728: at least one ungrouped watch's terminal wake
-    /// (or its retirement) FAILED during this pass, so the per-child retry
-    /// task must keep polling. When `false`, any watches the pass left armed
-    /// were left armed on purpose (interim deferral, dedup suppression) and
-    /// the normal event paths own their settlement — the retry task stops
-    /// instead of re-running the pass every backoff tick until retirement.
+    /// (or its retirement) FAILED during this pass, so the completion job
+    /// should retry with backoff.
     pub(crate) ungrouped_delivery_failed: bool,
+    /// At least one ungrouped watch's delivery claim was held by another
+    /// pass or process (`claim_completion_watch` returned `Ok(None)`), so the
+    /// completion job should defer with `After(1 s)`.
+    pub(crate) claim_contended: bool,
+    /// The child has an undelivered `PendingScriptWake`, so the completion job
+    /// should defer with `After(backoff)` (0.5 s doubling to 5 s).
+    pub(crate) pending_script_wake: bool,
 }
 
 /// STAB-129: the group members whose recorded terminal event was
@@ -19826,24 +19821,17 @@ impl Services {
             // agent ahead of `workspace:deleted`. Best-effort: emits when the
             // bus is wired; a `None` bus (read-only wiring) is a quiet no-op.
             for session in &sessions {
-                publish_event(
-                    bus.as_ref(),
-                    NewEvent {
-                        workspace_id: id.clone(),
-                        timestamp: now_iso(),
-                        event_type: AGENT_DELETED.to_string(),
-                        actor: system_actor(),
-                        session_id: Some(session.id.0.clone()),
-                        correlation_id: None,
-                        parent_event_id: None,
-                        metadata: None,
-                        data: serde_json::json!({
+                services
+                    .publish_agent_mutation_event(
+                        &id,
+                        &session.id,
+                        AGENT_DELETED,
+                        serde_json::json!({
                             "agentId": session.id.0,
                             "agentName": session.name,
                         }),
-                    },
-                )
-                .await;
+                    )
+                    .await;
             }
             // Deterministic cross-workspace consumption (monorepo#463): the
             // publishes above are best-effort (`None` bus, logged-and-skipped
@@ -19986,7 +19974,7 @@ impl Services {
                     services
                         .ports
                         .remote_launch()
-                        .send_home_stops(&services, &id)
+                        .send_home_stops(&services, &id, None)
                         .await;
                 }
                 Err(Error::NotFound(_)) => {
@@ -20116,6 +20104,16 @@ impl Services {
                         None => guard,
                     });
                 known_completion &= plain_guard.is_ok();
+                // Capture the repository path before filtering out plain-folder
+                // rows so `refs/intent/ws/<id>/*` are pruned for any git repo
+                // whose workspace was deleted (linked worktree, retired, or
+                // plain folder), never touching user branches or files.
+                let repo_for_ref_cleanup = ws_for_cleanup
+                    .as_ref()
+                    .filter(|w| !w.is_remote)
+                    .and_then(|w| w.repository_path.as_deref())
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from);
                 // A plain-folder row (§5.1) never reaches the checkout
                 // cleanup: its folder is `repositoryPath` and is the user's.
                 let ws_for_cleanup = ws_for_cleanup.filter(|w| !w.plain_folder);
@@ -20296,6 +20294,37 @@ impl Services {
                             }
                         }
                     }
+                }
+                if let Some(repo_dir) = repo_for_ref_cleanup.filter(|p| p.exists()) {
+                    let ws_id = id_bg.clone();
+                    let repo = repo_dir.clone();
+                    let store_for_refs = store_bg.clone();
+                    worktree_locks_bg
+                        .with_lock(&repo_dir, move || async move {
+                            // Re-check under the repo lock right before pruning:
+                            // fail closed on DB errors and never wipe refs if a
+                            // same-slug workspace was recreated during trash removal.
+                            if !matches!(
+                                store_for_refs.get_workspace(&ws_id).await,
+                                Err(Error::NotFound(_))
+                            ) {
+                                return;
+                            }
+                            let ws_id_str = ws_id.0.clone();
+                            let ws_id_for_log = ws_id.0;
+                            let res = tokio::task::spawn_blocking(move || {
+                                intent_git::node_git::delete_workspace_refs(&repo, &ws_id_str)
+                            })
+                            .await;
+                            if let Ok(Err(error)) = res {
+                                tracing::debug!(
+                                    workspace = %ws_id_for_log,
+                                    error = %error,
+                                    "workspace.delete: could not prune workspace remote refs"
+                                );
+                            }
+                        })
+                        .await;
                 }
                 // Final sweep of the daemon-owned workspace directory
                 // (`<parent>/<id>/`). The worktree cleanup's best-effort
@@ -21564,6 +21593,26 @@ impl WorkspaceApi for Services {
         agent_id: AgentId,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(self.agent_skill_list(workspace_id, agent_id))
+    }
+
+    fn skill_read(
+        &self,
+        workspace_id: WorkspaceId,
+        name: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_member(&workspace_id).await?;
+            let ws = self.store.get_workspace(&workspace_id).await?;
+            let workspace_path = crate::git_ops::worktree_path(&ws).unwrap_or_default();
+            let (skills, changed) =
+                skills::check_skills_changed(&workspace_path.to_string_lossy()).await;
+            if changed {
+                publish_event(self.event_bus.as_ref(), skills_changed_event(&workspace_id)).await;
+            }
+            tokio::task::spawn_blocking(move || skills::read_listed_skill(&skills, &name))
+                .await
+                .map_err(|e| Error::Internal(format!("skill.read task failed: {e}")))?
+        })
     }
 
     fn specialist_create(
@@ -25561,7 +25610,7 @@ impl WorkspaceApi for Services {
                     // resolves now): the data-safety guard then never depends
                     // on an alias that may later become unresolvable.
                     if let Some(target) = &plain_target {
-                        match std::fs::canonicalize(target.path()) {
+                        match intent_core::canonicalize(target.path()) {
                             Ok(canonical) => {
                                 ws.repository_path = Some(canonical.to_string_lossy().into_owned());
                             }
@@ -26654,7 +26703,7 @@ impl WorkspaceApi for Services {
             let root = if requested.is_absolute() {
                 requested
             } else {
-                match std::fs::canonicalize(&requested) {
+                match intent_core::canonicalize(&requested) {
                     Ok(p) => p,
                     Err(_) => match std::env::current_dir() {
                         Ok(cwd) => cwd.join(&requested),
@@ -27539,15 +27588,18 @@ impl WorkspaceApi for Services {
             // outside the lane could be reverted by a whole-row writer's
             // older copy or burn a laned writer's bounded retries.
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
-            let mut note = fetch_note(&store, &workspace_id, &note_id).await?;
             let mut reanchor_plan: Option<ReanchorPlan> = None;
-            // Without `expectedVersion`, another process's write of the note
-            // between the read and the write is re-read and the write run
-            // again on top (`retry_metadata_conflict`); a caller's
-            // `expectedVersion` stays a compare-and-swap.
-            let mut attempt = 1;
-            if let Some(content) = input.content.as_deref() {
+            // On Postgres `begin_note_write` locks the note row `FOR UPDATE`
+            // inside one write transaction so another process cannot
+            // interleave between read and write; a caller's `expectedVersion`
+            // stays a compare-and-swap.
+            let mut attempt = 0;
+            let mut note = if let Some(content) = input.content.as_deref() {
                 loop {
+                    attempt += 1;
+                    self.park_note_content_write(attempt).await;
+                    let mut tx = store.begin_note_write(&write_lane).await?;
+                    let mut note = tx.get_note().await?;
                     let mut expected_version = caller_expected_version;
                     if let Some(base) = input.base_content_bytes {
                         // Truncated-read write guard, after the strict
@@ -27579,17 +27631,14 @@ impl WorkspaceApi for Services {
                     // surviving-partial anchors are repaired and
                     // unrecoverable ones are stripped + flipped to orphaned.
                     let mut plan =
-                        reanchor_note_comments(&store, &workspace_id, &note_id, content.to_owned())
-                            .await?;
+                        reanchor_note_comments_in_tx(&mut tx, &note_id, content.to_owned()).await?;
                     note.content = std::mem::take(&mut plan.content);
                     note.updated_at = now_iso();
-                    self.park_note_content_write(attempt).await;
                     // FE-only `note.update`: no caller-agent context on this
                     // arm (transport router path), so the version author is
                     // the user.
-                    match persist_note_content(
-                        &store,
-                        &write_lane,
+                    match persist_note_content_in_tx(
+                        &mut tx,
                         &note,
                         expected_version,
                         &user_version_author(),
@@ -27597,8 +27646,10 @@ impl WorkspaceApi for Services {
                     .await
                     {
                         Ok(_) => {
+                            let committed = tx.get_note().await?;
+                            tx.commit().await?;
                             reanchor_plan = Some(plan);
-                            break;
+                            break committed;
                         }
                         Err(e)
                             if retry_metadata_conflict(
@@ -27607,11 +27658,7 @@ impl WorkspaceApi for Services {
                                 attempt,
                                 "note.update",
                                 &note_id,
-                            ) =>
-                        {
-                            attempt += 1;
-                            note = fetch_note(&store, &workspace_id, &note_id).await?;
-                        }
+                            ) => {}
                         // A guarded write the caller sent without
                         // `expectedVersion` that still lost the rev gate
                         // after its retries reports a base mismatch, as it
@@ -27635,16 +27682,23 @@ impl WorkspaceApi for Services {
                 }
             } else {
                 // Metadata-scoped: never rewrites the stored content, and
-                // the lane keeps any text writer out until the re-fetch.
-                apply_title_and_tags(&mut note, input.title.as_ref(), input.tags.as_ref());
-                note.updated_at = now_iso();
+                // the lane + transaction lock keep any writer out until commit.
                 loop {
+                    attempt += 1;
                     self.park_note_metadata_write(attempt).await;
-                    match store
-                        .update_note_metadata_versioned(&write_lane, &note, caller_expected_version)
+                    let mut tx = store.begin_note_write(&write_lane).await?;
+                    let mut note = tx.get_note().await?;
+                    apply_title_and_tags(&mut note, input.title.as_ref(), input.tags.as_ref());
+                    note.updated_at = now_iso();
+                    match tx
+                        .update_note_metadata_versioned(&note, caller_expected_version)
                         .await
                     {
-                        Ok(_) => break,
+                        Ok(_) => {
+                            let committed = tx.get_note().await?;
+                            tx.commit().await?;
+                            break committed;
+                        }
                         Err(e)
                             if retry_metadata_conflict(
                                 &e,
@@ -27652,25 +27706,11 @@ impl WorkspaceApi for Services {
                                 attempt,
                                 "note.update",
                                 &note_id,
-                            ) =>
-                        {
-                            attempt += 1;
-                            note = fetch_note(&store, &workspace_id, &note_id).await?;
-                            apply_title_and_tags(
-                                &mut note,
-                                input.title.as_ref(),
-                                input.tags.as_ref(),
-                            );
-                            note.updated_at = now_iso();
-                        }
+                            ) => {}
                         Err(e) => return Err(e),
                     }
                 }
-            }
-            // Return the row as committed — the bumped `rev` and the stored
-            // `updated_at` — rather than the pre-write copy
-            // (intent-hq/intent#5589).
-            note = fetch_note(&store, &workspace_id, &note_id).await?;
+            };
             if let Some(plan) = reanchor_plan {
                 plan.apply_orphaned(&store, &workspace_id).await?;
             }
@@ -28217,17 +28257,22 @@ impl WorkspaceApi for Services {
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             // The spec may be renamed: callers find it by its fixed id.
             let mut attempt = 0;
-            loop {
+            let note = loop {
                 attempt += 1;
-                let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
+                self.park_note_metadata_write(attempt).await;
+                let mut tx = store.begin_note_write(&write_lane).await?;
+                let mut note = fetch_note_peer_in_tx(&mut tx, &note_id).await?;
                 apply_title_and_tags(&mut note, title.as_ref(), tags.as_ref());
                 note.updated_at = now_iso();
-                self.park_note_metadata_write(attempt).await;
-                match store
-                    .update_note_metadata_versioned(&write_lane, &note, expected_version)
+                match tx
+                    .update_note_metadata_versioned(&note, expected_version)
                     .await
                 {
-                    Ok(_) => break,
+                    Ok(_) => {
+                        let committed = fetch_note_peer_in_tx(&mut tx, &note_id).await?;
+                        tx.commit().await?;
+                        break committed;
+                    }
                     Err(e)
                         if retry_metadata_conflict(
                             &e,
@@ -28238,10 +28283,7 @@ impl WorkspaceApi for Services {
                         ) => {}
                     Err(e) => return Err(e),
                 }
-            }
-            // Report the row as committed (intent-hq/intent#5589): the
-            // bumped `rev` and stored `updated_at`, not the pre-write copy.
-            let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
+            };
             drop(write_lane);
             publish_event(
                 bus.as_ref(),
@@ -28589,39 +28631,35 @@ impl WorkspaceApi for Services {
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
-            // The restore carries no caller version, so another process's
-            // write of the note between this read and the write is re-read
-            // and the restore applied on top (`retry_metadata_conflict`).
             let mut attempt = 0;
             let mut version = None;
             let (note, new_v, plan) = loop {
                 attempt += 1;
-                let mut note = fetch_note(&store, &workspace_id, &note_id).await?;
+                self.park_note_content_write(attempt).await;
+                let mut tx = store.begin_note_write(&write_lane).await?;
+                let mut note = tx.get_note().await?;
                 // Read once: a retry restores the same snapshot even if
                 // version pruning drops it meanwhile.
                 let version = match &version {
                     Some(version) => version,
-                    None => {
-                        version.insert(store.get_note_version(&workspace_id, &note_id, v).await?)
-                    }
+                    None => version.insert(tx.get_note_version(v).await?),
                 };
                 note.title.clone_from(&version.title);
                 // The restored text runs through the same comment-anchor pass
                 // as every other text write: a comment anchored after version
                 // `v` loses its markers and is flagged orphaned, and markers of
                 // a comment deleted since are scrubbed rather than brought back.
-                let mut plan = reanchor_note_comments(
-                    &store,
-                    &workspace_id,
-                    &note_id,
-                    version.content.clone(),
-                )
-                .await?;
+                let mut plan =
+                    reanchor_note_comments_in_tx(&mut tx, &note_id, version.content.clone())
+                        .await?;
                 note.content = std::mem::take(&mut plan.content);
                 note.updated_at = now_iso();
-                self.park_note_content_write(attempt).await;
-                match persist_note_content_new_version(&store, &write_lane, &note, &author).await {
-                    Ok(new_v) => break (note, new_v, plan),
+                match persist_note_content_new_version_in_tx(&mut tx, &note, &author).await {
+                    Ok((new_rev, new_v)) => {
+                        tx.commit().await?;
+                        note.rev = new_rev;
+                        break (note, new_v, plan);
+                    }
                     Err(e)
                         if retry_metadata_conflict(
                             &e,
@@ -30940,7 +30978,7 @@ impl WorkspaceApi for Services {
             // Canonicalize next — registration is idempotent by canonical
             // path, and the path may live anywhere on the host (no worktree
             // containment, monorepo#2053).
-            let canonical = tokio::fs::canonicalize(&requested)
+            let canonical = intent_core::canonicalize_async(&requested)
                 .await
                 .map_err(|_| Error::InvalidParams(format!("Path does not exist: {trimmed}")))?;
             // A repo root has a `.git` entry — a directory for a normal
@@ -30954,7 +30992,7 @@ impl WorkspaceApi for Services {
             // The workspace's own primary root is tracked implicitly; only
             // secondary roots are registrable.
             if let Some(primary) = git_ops::worktree_path(&ws) {
-                if let Ok(primary) = tokio::fs::canonicalize(&primary).await {
+                if let Ok(primary) = intent_core::canonicalize_async(&primary).await {
                     if primary == canonical {
                         return Err(Error::InvalidParams(
                             "The workspace's primary git root is tracked implicitly; \
@@ -31036,7 +31074,7 @@ impl WorkspaceApi for Services {
             // Canonicalize when the directory still exists so the same
             // spelling that registered the root resolves; fall back to the
             // raw path for roots whose directory is already gone.
-            let lookup = match tokio::fs::canonicalize(&requested).await {
+            let lookup = match intent_core::canonicalize_async(&requested).await {
                 Ok(p) => p.to_string_lossy().into_owned(),
                 Err(_) => trimmed.to_string(),
             };
@@ -34867,20 +34905,42 @@ impl WorkspaceApi for Services {
 
     fn agent_list_interrupted(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async {
-            // Snapshot reservations BEFORE reading pending rows: recovery may
-            // claim a row and release its reservation during the database await.
-            // Using the later set would expose that stale row as manual work.
-            let reserved = self
-                .startup_resume_candidates
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
+            let initial = self.store.list_interrupted_agents().await?;
+            if initial.is_empty() {
+                return Ok(serde_json::json!({ "agents": [] }));
+            }
+            let keys: Vec<&str> = initial.iter().map(|ia| ia.agent_id.0.as_str()).collect();
+            // Snapshot `agent.resume` reservations BEFORE the authoritative
+            // pending-row read: if a job claims and finishes during the await,
+            // either the re-read excludes it or `reserved` hides it, so a
+            // successfully resumed candidate is never exposed as manual work.
+            let mut reserved = self
+                .store
+                .job_rows_exist(crate::agent_resume_job::AGENT_RESUME_JOB, &keys)
+                .await?;
             let mut rows = self.store.list_interrupted_agents().await?;
+            // Close the concurrent-seeding window: if a new `(interrupted_agent,
+            // agent.resume)` pair landed between the initial read and the
+            // re-read (e.g., on a replica during an owner takeover), check those
+            // newly appeared keys as well.
+            let initial_set: HashSet<&str> = keys.iter().copied().collect();
+            let extra_keys: Vec<&str> = rows
+                .iter()
+                .map(|ia| ia.agent_id.0.as_str())
+                .filter(|id| !initial_set.contains(id))
+                .collect();
+            if !extra_keys.is_empty() {
+                reserved.extend(
+                    self.store
+                        .job_rows_exist(crate::agent_resume_job::AGENT_RESUME_JOB, &extra_keys)
+                        .await?,
+                );
+            }
             #[cfg(test)]
             if let Some(park) = &self.interrupted_list_park {
                 park.pause().await;
             }
-            rows.retain(|ia| !reserved.contains(&ia.agent_id));
+            rows.retain(|ia| !reserved.contains(&ia.agent_id.0));
             // Cross-workspace surface: a collaborator sees only member workspaces.
             if let Some(visible) = self.visible_workspace_ids().await? {
                 rows.retain(|ia| visible.contains(&ia.workspace_id));
@@ -39212,6 +39272,20 @@ impl Services {
             ws.activity = self.workspace_activity(&ws.id);
             return Ok((ws, None));
         }
+        // On an orchestrator, archiving retired the workspace home. Restore a
+        // home (preferring the triggering agent's machine) and re-bind its
+        // home-sharing agents before draining parked queues or returning.
+        let trigger_agent = auto_unarchive
+            .as_ref()
+            .and_then(|stamp| stamp.get("agentId"))
+            .and_then(serde_json::Value::as_str)
+            .map(AgentId::from);
+        let restored_home = if flipped || auto_unarchive.is_none() {
+            self.restore_unarchived_workspace_home(&id, &ws, trigger_agent.as_ref())
+                .await
+        } else {
+            false
+        };
         // Re-engage queues parked by the archived gates
         // (`try_drain_queue` / `deliver_wake_message`): nothing kicks a
         // background agent's drain organically, so without this a queue
@@ -39279,8 +39353,10 @@ impl Services {
         }
         publish_event(bus.as_ref(), workspace_updated_event(&ws.id, &changes)).await;
         // A revive's fresh checkout never ran setup, so nothing autoStarts.
+        // A newly restored workspace home runs its own setup and triggers
+        // `autoStart` from `SetupFinished`.
         if matches!(outcome, Some(UnarchiveOutcome::Unarchived)) {
-            self.kick_auto_start(&ws.id, false);
+            self.kick_auto_start(&ws.id, restored_home);
         }
         Ok((ws, outcome))
     }
@@ -41223,7 +41299,7 @@ pub mod metrics;
 mod node_mode_tests;
 #[cfg(test)]
 mod settings_store_tests;
-mod tracked_changes_sweep;
+pub mod tracked_changes_sweep;
 
 // Integrations & Ops modules (§19).
 pub mod attachment_idempotency_sweep;
@@ -42636,6 +42712,16 @@ impl Services {
                     .await?;
             }
             lifecycle_fence::park(lifecycle_fence::steps::ARCHIVE_BEFORE_COMMIT, id.as_str()).await;
+            // Register any self-archive `HomeStop` deferral BEFORE the DB
+            // transaction commits the `home_stop` row, so a concurrent resend
+            // worker or bind on the same machine cannot pick up and send the
+            // new stop during the commit-to-send gap. Dropping `home_stop_hold`
+            // on a refused/failed archive releases the deferral immediately.
+            let home_stop_hold = this
+                .ports
+                .remote_launch()
+                .prepare_self_archive_home_stop(&this, &id, caller_agent_id.as_ref())
+                .await;
             let guest_sweep = if automatic {
                 fence.check()?;
                 match fence
@@ -42678,7 +42764,13 @@ impl Services {
             // leave the archive half-finished. The detached tail below
             // likewise inherits none.
             intent_store::LeaseWriteGuards::default()
-                .scope(fence.guard_writes(this.ports.remote_launch().send_home_stops(&this, &id)))
+                .scope(
+                    fence.guard_writes(this.ports.remote_launch().send_home_stops(
+                        &this,
+                        &id,
+                        home_stop_hold,
+                    )),
+                )
                 .await;
             if automatic {
                 match intent_store::LeaseWriteGuards::default()

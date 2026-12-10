@@ -1129,7 +1129,7 @@ impl Default for AgentsSettings {
             tool_payload_retention_days: DEFAULT_TOOL_PAYLOAD_RETENTION_DAYS,
             resume_interrupted_on_start: ResumeInterruptedOnStart::Auto,
             permission_policy: AgentPermissionPolicy::Allow,
-            resume_prompt_enabled: true,
+            resume_prompt_enabled: false,
             resume_prompt_threshold_tokens: DEFAULT_CONTEXT_THRESHOLD_TOKENS,
             auto_compact_enabled: false,
             auto_compact_threshold_tokens: DEFAULT_CONTEXT_THRESHOLD_TOKENS,
@@ -1449,6 +1449,10 @@ impl Default for PrCacheSettings {
     }
 }
 
+/// Default `remoteAgents.purgeIdleAfterDays`: purge idle remote agent
+/// checkouts and workspace homes on a runner after 7 days (`0` disables).
+pub const DEFAULT_REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS: u32 = 7;
+
 /// `[remoteAgents]` — machine side of daemon-to-daemon remote agents
 /// (`remoteAgents.*`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1464,6 +1468,11 @@ pub struct RemoteAgentsSettings {
     /// workspace homes (`<workDir>/<8 hex of the credential>/...`). Empty or
     /// omitted uses `~/.intentd/w`; overridden by `INTENTD_EXECUTOR_WORK_DIR`.
     pub work_dir: Option<String>,
+    /// `remoteAgents.purgeIdleAfterDays` — purge remote agent checkouts and
+    /// workspace homes on this machine after this many idle days. Defaults to
+    /// [`DEFAULT_REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS`] (`7`); `0` turns
+    /// automatic cleanup off.
+    pub purge_idle_after_days: u32,
 }
 
 impl Default for RemoteAgentsSettings {
@@ -1472,6 +1481,7 @@ impl Default for RemoteAgentsSettings {
             permission: RemoteAgentPermission::default(),
             allow_homes: true,
             work_dir: None,
+            purge_idle_after_days: DEFAULT_REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS,
         }
     }
 }
@@ -1551,7 +1561,7 @@ fn normalize_for_overlap(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::{Component, PathBuf};
 
     if path.exists() {
-        if let Ok(canon) = std::fs::canonicalize(path) {
+        if let Ok(canon) = crate::canonicalize(path) {
             return canon;
         }
     }
@@ -1565,7 +1575,7 @@ fn normalize_for_overlap(path: &std::path::Path) -> std::path::PathBuf {
             other => {
                 resolved.push(other.as_os_str());
                 if resolved.exists() {
-                    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    if let Ok(canon) = crate::canonicalize(&resolved) {
                         resolved = canon;
                     }
                 }
@@ -1580,7 +1590,7 @@ fn normalize_for_overlap(path: &std::path::Path) -> std::path::PathBuf {
 pub fn path_contains(parent: &std::path::Path, child: &std::path::Path) -> bool {
     let np = normalize_for_overlap(parent);
     let nc = normalize_for_overlap(child);
-    nc.starts_with(&np)
+    crate::canonical_path_starts_with(&nc, &np)
 }
 
 /// Whether `a` and `b` are the same directory or one lies inside the other.
@@ -1588,7 +1598,7 @@ pub fn path_contains(parent: &std::path::Path, child: &std::path::Path) -> bool 
 pub fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
     let na = normalize_for_overlap(a);
     let nb = normalize_for_overlap(b);
-    na.starts_with(&nb) || nb.starts_with(&na)
+    crate::canonical_path_starts_with(&na, &nb) || crate::canonical_path_starts_with(&nb, &na)
 }
 
 /// `remoteAgents.permission` values.
@@ -2678,7 +2688,7 @@ resumeInterruptedOnStart = "auto"
 # Resume prompt -- whether the app asks before a send re-sends a large
 # conversation whose prompt cache has expired, and the minimum context size in
 # tokens for that prompt (10000-10000000).
-resumePromptEnabled = true
+resumePromptEnabled = false
 resumePromptThresholdTokens = 200000
 # Auto-compaction -- when on, the daemon compacts a large idle agent shortly
 # before its prompt cache expires (only providers with a cache of at least 30
@@ -2808,6 +2818,10 @@ idleGraceSeconds = 120
 # ~/.intentd/w; INTENTD_EXECUTOR_WORK_DIR overrides; must not overlap the local
 # workspaces directory; short space-free paths are recommended).
 # workDir = "/path/to/runner-work"
+# Purge idle runner workspaces (days) -- remove idle remote agent checkouts and
+# workspace homes on this machine after this many days (0 turns it off; a
+# resuming agent recreates the checkout from saved work and re-runs setup).
+purgeIdleAfterDays = 7
 "#;
 
 #[cfg(test)]
@@ -4309,7 +4323,7 @@ mod tests {
     #[test]
     fn resume_cost_settings_defaults_template_and_ranges() {
         let d = SettingsFile::default().agents;
-        assert!(d.resume_prompt_enabled);
+        assert!(!d.resume_prompt_enabled);
         assert!(!d.auto_compact_enabled);
         assert_eq!(d.resume_prompt_threshold_tokens, 200_000);
         assert_eq!(d.auto_compact_threshold_tokens, 200_000);
@@ -4317,11 +4331,11 @@ mod tests {
         assert_eq!(templated.agents, d);
 
         let parsed = SettingsFile::parse_str(
-            "[agents]\nresumePromptEnabled = false\nresumePromptThresholdTokens = 50000\n\
+            "[agents]\nresumePromptEnabled = true\nresumePromptThresholdTokens = 50000\n\
              autoCompactEnabled = true\nautoCompactThresholdTokens = 10000\n",
         )
         .expect("legal values parse");
-        assert!(!parsed.agents.resume_prompt_enabled);
+        assert!(parsed.agents.resume_prompt_enabled);
         assert_eq!(parsed.agents.resume_prompt_threshold_tokens, 50_000);
         assert!(parsed.agents.auto_compact_enabled);
         assert_eq!(parsed.agents.auto_compact_threshold_tokens, 10_000);
@@ -4588,6 +4602,7 @@ mod tests {
             "remoteAgents.permission",
             "remoteAgents.allowHomes",
             "remoteAgents.workDir",
+            "remoteAgents.purgeIdleAfterDays",
             "daemon.mode",
             "server.wsApi.enabled",
             "server.tunnel.enabled",
@@ -4647,6 +4662,24 @@ mod tests {
     }
 
     #[test]
+    fn remote_agents_purge_idle_after_days_defaults_to_7_and_accepts_zero() {
+        assert_eq!(
+            SettingsFile::default().remote_agents.purge_idle_after_days,
+            DEFAULT_REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS
+        );
+        assert_eq!(DEFAULT_REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS, 7);
+        let absent = SettingsFile::parse_str("[remoteAgents]\n").unwrap();
+        assert_eq!(absent.remote_agents.purge_idle_after_days, 7);
+        let off = SettingsFile::parse_str("[remoteAgents]\npurgeIdleAfterDays = 0\n").unwrap();
+        assert_eq!(off.remote_agents.purge_idle_after_days, 0);
+        let custom = SettingsFile::parse_str("[remoteAgents]\npurgeIdleAfterDays = 14\n").unwrap();
+        assert_eq!(custom.remote_agents.purge_idle_after_days, 14);
+        assert!(SettingsFile::parse_str("[remoteAgents]\npurgeIdleAfterDays = -1\n").is_err());
+        let template = SettingsFile::parse_str(DEFAULT_CONFIG_TEMPLATE).unwrap();
+        assert_eq!(template.remote_agents.purge_idle_after_days, 7);
+    }
+
+    #[test]
     fn paths_overlap_catches_equal_nested_symlinks_and_excludes_siblings() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("intent");
@@ -4674,6 +4707,33 @@ mod tests {
             );
             assert!(paths_overlap(&link, &real_sub));
         }
+    }
+
+    #[test]
+    fn paths_overlap_detects_short_root_and_long_nested_runner_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let short_root = dir.path().join("intent");
+        std::fs::create_dir_all(&short_root).unwrap();
+        let segments = [
+            "r".repeat(60),
+            "u".repeat(60),
+            "n".repeat(60),
+            "s".repeat(60),
+        ];
+        // Setup through verbatim canonicalization so creating the >260-char
+        // directory succeeds on Windows even without LongPathsEnabled.
+        #[expect(clippy::disallowed_methods)]
+        let setup_root = std::fs::canonicalize(&short_root).unwrap();
+        let long_runner = segments.iter().fold(setup_root, |path, seg| path.join(seg));
+        std::fs::create_dir_all(&long_runner).unwrap();
+        assert!(
+            long_runner.to_string_lossy().len() > 260,
+            "fixture path must exceed Windows MAX_PATH"
+        );
+        assert!(paths_overlap(&short_root, &long_runner));
+        assert!(paths_overlap(&long_runner, &short_root));
+        assert!(path_contains(&short_root, &long_runner));
+        assert!(!path_contains(&long_runner, &short_root));
     }
 
     #[test]

@@ -108,6 +108,25 @@ pub trait NodeInbound: Send + Sync + 'static {
     /// its homes again and send its pending home stops, on a task.
     fn homes_after_bind(&self, link: Arc<dyn LinkView>);
 
+    /// Whether the machine has remote agents interrupted by a node shutdown
+    /// waiting for it to reconnect so the connector keeps redialing.
+    fn has_pending_node_resumes(&self, machine_id: &str) -> bool {
+        let _ = machine_id;
+        false
+    }
+
+    /// Drop any pending node-restart resumes tracked for `machine_id` (e.g.
+    /// after credential revocation or orchestrator transition).
+    fn clear_pending_node_resumes_for_machine(&self, machine_id: &str) {
+        let _ = machine_id;
+    }
+
+    /// A link to the machine behind `link` finished replay after binding:
+    /// resume any remote agents interrupted by its prior shutdown.
+    fn node_after_bind(&self, link: Arc<dyn LinkView>) {
+        let _ = link;
+    }
+
     /// A journal record of one of the machine's homes, in order.
     fn home_record<'a>(
         &'a self,
@@ -178,6 +197,16 @@ pub trait NodeInbound: Send + Sync + 'static {
     /// A remote agent's provider exited: mark its §5.5b worker generation
     /// disconnected.
     fn agent_worker_exited(&self, agent_id: &AgentId);
+
+    /// Whether a remote agent's provider session takes a steer
+    /// (nodeProtocol 27): `true`/`false` from the machine's `steering`
+    /// record, `false` when the provider exited.
+    fn agent_steering<'a>(&'a self, agent_id: &'a AgentId, supported: bool) -> BoxFuture<'a, ()>;
+
+    /// A remote agent's provider ended with no exit record coming
+    /// (nodeProtocol 27): capture its current steer route now and return the
+    /// clean-up that clears only that route, so a relaunch keeps its own.
+    fn agent_steering_lost(&self, agent_id: &AgentId) -> BoxFuture<'static, ()>;
 
     /// The machine now runs as an orchestrator and refused `refused_token`.
     fn machine_became_orchestrator(&self, machine_id: String, refused_token: String);

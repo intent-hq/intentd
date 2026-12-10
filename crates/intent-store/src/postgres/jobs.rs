@@ -81,18 +81,19 @@ const START_SQL: &str = "UPDATE job SET attempt = attempt + 1, \
 /// that started no run (or another process's lease with the same token)
 /// records none.
 ///
-/// A periodic job's success: due $6 ms from now (its period when NULL),
-/// never later than `wake_due_at` (a wake, pull or ensure since the start;
-/// `LEAST` skips a NULL). A one-shot job matches only with `wake_due_at`
-/// set, and stays due then.
+/// A periodic job's success, or a one-shot job rescheduled via `next` (`$6`)
+/// or woken during the run (`wake_due_at`): due $6 ms from now (its period
+/// when NULL), never later than `wake_due_at` (`LEAST` skips a NULL). A
+/// one-shot job with `$6 IS NULL` matches only with `wake_due_at` set, and
+/// stays due then.
 const DONE_SQL: &str = "UPDATE job SET \
-     due_at = CASE WHEN period_ms IS NULL THEN wake_due_at \
+     due_at = CASE WHEN COALESCE($6::bigint, period_ms) IS NULL THEN wake_due_at \
        ELSE LEAST(clock_timestamp() + COALESCE($6::bigint, period_ms) * interval '1 millisecond', \
        wake_due_at) END, \
      attempt = 0, last_error = NULL, last_finished_at = clock_timestamp() \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4 \
      AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled' \
-     AND (period_ms IS NOT NULL OR wake_due_at IS NOT NULL)";
+     AND (period_ms IS NOT NULL OR $6::bigint IS NOT NULL OR wake_due_at IS NOT NULL)";
 
 /// A one-shot job's success: its row goes (unless `DONE_SQL` kept it).
 const DONE_ONCE_SQL: &str = "DELETE FROM job \
@@ -137,7 +138,10 @@ const STATUS_SQL: &str = "SELECT state, period_ms, attempt, last_error, last_tok
      GREATEST(0, CEIL(EXTRACT(EPOCH FROM (due_at - clock_timestamp())) * 1000))::bigint \
        AS due_in_ms, \
      last_started_at IS NOT NULL AS started, \
-     (last_started_at IS NOT NULL AND last_finished_at IS NOT NULL) AS finished \
+     (last_started_at IS NOT NULL AND last_finished_at IS NOT NULL) AS finished, \
+     CASE WHEN last_finished_at IS NULL THEN NULL ELSE \
+       GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - last_finished_at)) * 1000))::bigint \
+     END AS since_finished_ms \
      FROM job WHERE tenant_id = $1 AND kind = $2 AND job_key = $3";
 
 fn internal(what: &'static str) -> impl Fn(sqlx::Error) -> intent_core::Error {
@@ -331,6 +335,21 @@ impl PgStore {
         tx.commit().await.map_err(db)
     }
 
+    pub async fn job_payload(&self, kind: &str, key: &str) -> Result<Option<String>> {
+        let mut tx = self.begin().await?;
+        let payload: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT payload FROM job WHERE tenant_id = $1 AND kind = $2 AND job_key = $3",
+        )
+        .bind(self.tenant())
+        .bind(kind)
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal("read job payload"))?;
+        tx.commit().await.map_err(db)?;
+        Ok(payload.flatten())
+    }
+
     pub async fn job_status(&self, kind: &str, key: &str) -> Result<Option<JobStatus>> {
         let mut tx = self.begin().await?;
         let row = sqlx::query(STATUS_SQL)
@@ -351,6 +370,9 @@ impl PgStore {
                 last_token: token_of(r.get("last_token")),
                 started: r.get("started"),
                 finished: r.get::<Option<bool>, _>("finished").unwrap_or(false),
+                since_finished: r
+                    .get::<Option<i64>, _>("since_finished_ms")
+                    .map(from_millis),
             })
         })
         .transpose()

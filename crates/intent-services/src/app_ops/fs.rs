@@ -409,7 +409,7 @@ mod tests {
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let base = intent_core::canonicalize(dir.path()).unwrap();
         for d in ["root/sub", "outside", "home/.ssh", "data"] {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }

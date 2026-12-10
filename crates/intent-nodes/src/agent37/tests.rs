@@ -385,7 +385,9 @@ async fn a_command_runs_through_exec_with_its_env_cwd_and_quoted_args() {
         .create(&create_request("default", "us"))
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    // Canonical root: the shell's pwd resolves macOS's /var symlink.
+    let dir =
+        tempfile::tempdir_in(intent_core::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
     let mut spec = ProcessSpec::new("/bin/sh");
     spec.args = vec![
         "-c".into(),
@@ -404,7 +406,7 @@ async fn a_command_runs_through_exec_with_its_env_cwd_and_quoted_args() {
         String::from_utf8_lossy(&out.stdout),
         format!(
             "it's \"quoted\" $HOME|v a'l\"ue|{}\n",
-            dir.path().canonicalize().unwrap().display()
+            intent_core::canonicalize(dir.path()).unwrap().display()
         )
     );
     assert_eq!(String::from_utf8_lossy(&out.stderr), "oops\n");

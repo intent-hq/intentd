@@ -572,6 +572,37 @@ async fn node_mode_remote_agents_work_dir_setting_pin_and_overlap_guard() {
         got["result"]["value"],
         json!(custom_runner.to_string_lossy().as_ref())
     );
+    // `remoteAgents.purgeIdleAfterDays` defaults to 7, rejects non-whole days,
+    // and persists updates in node mode.
+    let purge_default = uds
+        .call(
+            "settings.get",
+            json!({ "path": "remoteAgents.purgeIdleAfterDays" }),
+        )
+        .await;
+    assert_ok(
+        &purge_default,
+        "get default remoteAgents.purgeIdleAfterDays",
+    );
+    assert_eq!(purge_default["result"]["value"], json!(7.0));
+    let bad_purge = uds
+        .call(
+            "settings.update",
+            json!({ "changes": [{ "path": "remoteAgents.purgeIdleAfterDays", "value": 1.5 }] }),
+        )
+        .await;
+    assert_eq!(
+        bad_purge["error"]["code"], -32602,
+        "fractional days: {bad_purge}"
+    );
+    assert_ok(
+        &uds.call(
+            "settings.update",
+            json!({ "changes": [{ "path": "remoteAgents.purgeIdleAfterDays", "value": 14 }] }),
+        )
+        .await,
+        "set remoteAgents.purgeIdleAfterDays",
+    );
     unpinned.stop(&mut uds).await;
 
     // 3. Restart without INTENTD_EXECUTOR_WORK_DIR: setting persists from
@@ -599,6 +630,18 @@ async fn node_mode_remote_agents_work_dir_setting_pin_and_overlap_guard() {
         json!(custom_runner.to_string_lossy().as_ref())
     );
     assert_eq!(got_after["result"]["origin"], json!("file"));
+    let purge_after = uds
+        .call(
+            "settings.get",
+            json!({ "path": "remoteAgents.purgeIdleAfterDays" }),
+        )
+        .await;
+    assert_ok(
+        &purge_after,
+        "get persisted remoteAgents.purgeIdleAfterDays",
+    );
+    assert_eq!(purge_after["result"]["value"], json!(14.0));
+    assert_eq!(purge_after["result"]["origin"], json!("file"));
     let status = uds.call("system.status", json!({})).await;
     assert_ok(&status, "node mode system.status");
     assert!(

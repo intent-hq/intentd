@@ -402,7 +402,8 @@ workspace rows when there is room; scroll to reach the rest.
 Starting with the desktop release that enables capture editing by default, stopping
 a screen recording from the Notch dock opens the capture editor. Click a finished
 recording tile in the dock composer to reopen it. Screenshot tiles and their **Edit**
-control open the screenshot editor. **Save changes** keeps edits with the draft;
+control open the screenshot editor, in workspace chats and Assistant chats (older versions
+offer only **Mark up**, without crop, in Assistant chats). **Save changes** keeps edits with the draft;
 **Attach** returns the capture to the composer. Neither sends the message: use the
 composer's send action when ready. Some older recordings can be played in the editor
 but cannot be edited; follow the editor's availability message.
@@ -436,9 +437,11 @@ Check the provider's official setup instructions before choosing a URL or local 
 
 A failed local server start or restart reports `error` with `lastError`. Fix its configuration and retry; the failure remains visible until the server is stopped or another start replaces it.
 
+**Skills in the sidebar.** The workspace sidebar's **Skills** section lists the project's skills first, then two collapsed groups: **Global** (skills the user installed in their home folder) and **Provider** (skills a provider syncs in, such as Claude account skills, plus the skills Intent ships). Clicking a skill opens it. Skills outside the project open read-only; to change one, edit its file in its own folder. Older versions show one flat list and cannot open skills outside the project.
+
 **Skills that need an MCP server.** New agents don't see a skill that names tools from an MCP server that isn't enabled here. They also don't see a skill whose `compatibility` field names other agent products but not Intent or the agent's provider. For Claude Code and Codex, servers set up in the provider's own config also count; for other providers, only Intent's settings do. To bring such a skill back, add or enable its server in **Connections → MCP servers**; the next new agent sees it. Existing agents keep the skills they started with. Long skill lists are shortened: descriptions are trimmed, and the last skills appear by name only. Assistant chat has no project folder, so it gets the user's global skills (`~/.agents/skills`, `~/.claude/skills`, `~/.intent/skills`), plugin skills and the built-in ones; older versions may differ.
 
-<!-- Sources: packages/intentd/crates/intent-services/src/skills.rs; packages/intentd/crates/intent-services/src/harness/v3_10.rs. -->
+<!-- Sources: packages/intentd/crates/intent-services/src/skills.rs; packages/intentd/crates/intent-services/src/harness/v3_10.rs; packages/cloudlands-fe/src/lib/components/workspace/sidebar/SkillsSection.svelte. -->
 
 <!-- Sources: packages/intentd/crates/intent-services/src/plugins.rs; packages/intentd/crates/intent-services/src/plugins/ops.rs; packages/cloudlands-fe/src/lib/components/settings/{PluginsSettings.svelte,plugins/PluginList.svelte}. -->
 
@@ -616,11 +619,15 @@ Manager starts a top-level Developer to implement it (this uses **Top-level agen
 spawning & retirement**, on by default). Maintainer keeps a steady
 pipeline of small maintenance PRs (bugs and issues, dependency and security alerts,
 CI failures and flaky tests), each reviewed and green; it never merges without the
-user's explicit permission. A new harness version
+user's explicit permission. PR Reviewer ends each review with a GitHub review: it
+approves when it finds no high-severity issues, requests changes when it finds one, and
+otherwise comments. It comments instead of approving when asked for comments only or when
+GitHub refuses self-approval. An approval is not merge permission; older versions may only
+comment. A new harness version
 applies to new sessions; existing sessions keep their captured behavior, and
 custom specialist instructions can override the defaults.
 
-<!-- Sources: packages/intentd/crates/intent-services/resources/specialists/{v3.8,v3.9,v3.10,v3.15}/; packages/intentd/crates/intent-services/src/{specialists.rs,harness/v3_8.rs,harness/v3_9.rs,harness/v3_10.rs,harness/v3_12.rs,harness/v3_15.rs}. -->
+<!-- Sources: packages/intentd/crates/intent-services/resources/specialists/{v3.8,v3.9,v3.10,v3.15,v3.23}/; packages/intentd/crates/intent-services/src/{specialists.rs,harness/v3_8.rs,harness/v3_9.rs,harness/v3_10.rs,harness/v3_12.rs,harness/v3_15.rs,harness/v3_23.rs}. -->
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/agent-feature-definitions.ts; src/lib/components/chat/secrets/SecretRequestCards.svelte; src/routes/(app)/settings/+page.svelte (Agent defaults Advanced disclosure). Daemon: packages/intentd/crates/intent-acp/src/mcp_server/bindings/secret.rs. -->
 
@@ -1042,7 +1049,7 @@ files, terminals and scripts still work. **Show output** shows the checkout and 
 output, and the X dismisses a failure. When the
 home has been offline for a minute, a banner in the workspace and a **Home unavailable**
 marker on its Home card say so: chats, notes and script logs keep working, and file, diff
-and terminal panels show the reason instead. **Wait** tries to reconnect it. **Move home…**
+and terminal panels show the reason instead until the machine reconnects. **Move home…**
 (owner and managers; also in the workspace header's menu) moves the home to a machine,
 starting from the last backup. The dialog lists each machine once, in the Settings →
 Machines order, with the agents that run on it. A cloud entry starts a new sandbox; an
@@ -1343,7 +1350,8 @@ Archived and purged workspaces keep their Home pill; deleted ones are left out.
 when at least one workspace has a parent or children. It draws those workspaces as
 board cards in sideways trees, with each parent to the left of its children;
 workspaces without a parent or children are left out. Filters and search apply, and
-the parent of a matching workspace stays visible but faded. Cards behave as on the
+the ancestors and descendants of a matching workspace stay visible but faded (older
+versions show only ancestors). Cards behave as on the
 board: click to open the preview, double-click to open the workspace. Drag the
 background or a card, or use the arrow keys, to pan.
 
@@ -1448,9 +1456,11 @@ border and tint when a provider with a known cache lifetime has an expired promp
 for a large context (the next message then re-sends the whole context at full price).
 Clicking the ring opens a popover with token usage, remaining capacity, prompt cache
 status (when the provider's cache lifetime is known), and direct **Compact** (disabled
-while a turn is running) and **Hand off** actions. When you send to a large agent whose
-prompt cache has expired, Intent also asks first:
+while a turn is running) and **Hand off** actions. When **Ask before resuming a large
+idle agent** is turned on in **Settings → Large idle agents** (off by default), sending
+to a large agent whose prompt cache has expired also asks first:
 
+- **Send anyway** (the default action) sends the message as is.
 - **Hand off** opens a dialog with a first message for a fresh agent (a summary of the
   conversation, its task, PR monitors and watches, then your draft) that you can edit,
   and a model picker that starts on the agent's current model and machine. The new
@@ -1465,9 +1475,8 @@ prompt cache has expired, Intent also asks first:
 - **Compact first** asks the agent to compact its conversation, then sends your
   message. This saves usage on later messages, not on this one. It appears only for
   providers that can compact.
-- **Send anyway** sends the message as is.
 
-In **Settings → Large idle agents** you can turn the prompt off or change the size it
+In **Settings → Large idle agents** you can turn the prompt on and change the size it
 asks from. You can also have Intent compact large idle agents automatically shortly
 before their cache expires; this is off by default and works only for providers with a
 long prompt cache. Apps without these controls send messages normally. Older versions
@@ -1636,6 +1645,18 @@ Right-click a workspace tab to **Close** it, **Close all others**, or **Close
 tabs to the right**. When any open tab belongs to an archived workspace, the menu
 also offers **Close all archived**, which closes every archived tab, including
 the clicked one. Older versions may not show it.
+
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/workspace/utils/workspace-tab-navigation.ts; src/shared/keyboard-shortcut-bindings.ts; messages/en.json. -->
+
+Use **Close Active Pane** (default **Cmd+W** on macOS, **Ctrl+W** on
+Windows/Linux) to close extra panels and stacked tabs inside a workspace until
+one open panel with one closable tab remains. On that final panel, **Cmd+W** /
+**Ctrl+W** leaves the panel intact and closes the workspace tab instead (and
+closes the window if no workspace tab remains), so reopening the workspace
+restores its last panel. Non-closable tabs stop the cascade, and already-empty
+workspaces close the workspace tab. Older versions may differ: earlier builds
+emptied the last panel before closing the workspace tab. Use **Cmd+Shift+W**
+(**Ctrl+Shift+W**) to close the workspace tab directly.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/recent-agents/RecentAgentSwitcher.svelte; src/features/recent-agents/RecentAgentCard.svelte; src/features/recent-agents/main/recent-agents.ipc.ts; src/shared/recent-agents.ts; src/shared/keyboard-shortcut-bindings.ts; src/store/renderer/slices/recent-agents/sagas/recent-agents-saga.ts. -->
 
@@ -1811,10 +1832,14 @@ Accessibility permission, **Command-Tab** also steps through windows. Older vers
 select the window under the pointer. While a browser tab is showing in the workspace, the
 button's menu also offers **Browser**, on every platform, to capture that page instead of
 the screen; with several shown, it captures the one focused last. Older versions may not
-offer it. The
+offer it. On Windows and Linux, the menu offers **Full screen** and **Region** (no
+**Window**): choose **Region**, drag a box over the area to keep, and release; press
+**Escape** or right-click to cancel. Older versions offer full screen only there. The
 screenshot editor opens after capture. Draw boxes, arrows, or freehand marks, add
 text, blur sensitive details, or crop, then choose **Save changes**. Use **Attach**
-to keep the original or the trash button to discard the capture. If macOS denies
+to keep the original or the trash button to discard the capture. To edit an attached
+image again, hover its chip and click the pencil; saving replaces the image in place
+(older versions may not offer it). If macOS denies
 capture, allow screen recording for Intent in System Settings.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/input/{SimpleRichInput,ChatScreenshotEditor}.svelte; src/features/hud/components/DockComposerCapturePicker.svelte; src/lib/components/browser/browser-page-capture.ts; src/features/hud/media-editor/screenshot/DockScreenshotEditorWindow.svelte. -->
@@ -1935,9 +1960,12 @@ contain the match.
 
 Above the composer, the watch tray shows one category for each kind that has
 items: PRs, Hooks, Scripts, Agents, Proposals, Updates, and Events, each with a
-count and a dot when something needs you. Click a category to open its list;
-click it again or press **Escape** to close it. Use the arrow keys to move between
-categories, **Up** to enter the list, and **Down** to return. In a narrow chat
+count and a dot when something needs you. Rest the pointer on a category, or click
+it, to open its list; while a list is open, pointing at another category switches to
+it. A list opened by pointing closes when the pointer leaves the tray. Click a
+category to keep its list open, then click it again or press **Escape** to close it
+(older versions may differ: they open a list only on click). Use the arrow keys to
+move between categories, **Up** to enter the list, and **Down** to return. In a narrow chat
 the categories scroll sideways. Select a row to open its details card. In a PR or
 MR card, select the title to open it in the app; **Check & send** runs a fresh
 check and sends pending updates, and the eye icon stops watching. The button that
@@ -2220,7 +2248,9 @@ For broader temporary-work cleanup and disk pressure monitoring, apps with the
 available disk space (left axis) and consumption rate (right axis), and a prioritized
 list of safe-to-delete Intent-managed directories (stale OS temp files, orphaned
 staging folders, logs, per-repo caches, untracked build artifacts in idle or archived
-workspaces, and clean archived workspaces) that you can delete manually. Each entry
+workspaces, and clean archived workspaces) that you can delete manually. The checkbox
+beside the list's search selects every entry the current filter and search show, and
+**Delete** removes only shown selected entries (older versions may lack it). Each entry
 shows its workspace name and targeted git repository when applicable (older versions may
 omit the repository). Older versions without that tab still apply configured `storage.*`
 settings in `config.toml`.
@@ -2237,6 +2267,19 @@ default branch on a new branch; the old branch still holds the earlier work (for
 CoW or Direct workspace, on the remote), and the agents are told the folder was
 purged. A CoW or Direct workspace is recreated from Intent's repository cache; if
 the cache is gone, create a new workspace instead.
+
+<!-- Sources: packages/intentd/crates/intent-core/src/settings_file.rs (DEFAULT_REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS); packages/intentd/crates/intent-services/src/settings.rs (remote_agents_purge_idle_after_days); packages/intentd/crates/intentd/src/executor.rs; packages/intentd/crates/intentd/src/executor/checkout.rs (first_turn_notice). -->
+When a machine runs remote agents for another Intent (in node mode or as a regular
+daemon with paired peers), it automatically clears idle remote agent checkouts and
+workspace homes after 7 days without activity (configure with
+`remoteAgents.purgeIdleAfterDays`, or set to `0` to turn it off). Active checkouts,
+running scripts, open terminals, and active home calls are never cleared. If the
+peer is connected, the machine pushes a safety backup first and skips the checkout
+if that push fails; idle checkouts for disconnected peers are still cleared. If an
+agent later resumes on that machine, the checkout is recreated from its saved work,
+its setup script runs again, and the agent is told on its next turn that the
+workspace was purged and recreated. Older versions did not clean up idle runner
+checkouts automatically.
 
 ## Prepare new workspaces faster with a warm script
 
@@ -2394,11 +2437,15 @@ For one queued message, use **Edit**, **Send now**, or **Remove** in the queue
 header. While editing, **Save** and **Cancel** stay beside the message. With
 several queued messages, each message has its own controls; the header offers bulk actions.
 The same controls appear on queued messages in a Notch conversation (older versions
-show Notch queued messages read-only).
+show Notch queued messages read-only). When the prompt input is blank, pressing
+**⌘Enter** (or your force-send shortcut) sends ready queued messages immediately
+in chat and Notch conversations, steering them in order if **⌘Enter steers a running
+agent** is on and the agent supports steering, or interrupting otherwise (older
+versions ignore **⌘Enter** on a blank prompt).
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/features/hud/components/DockConversationPanel.svelte; src/lib/components/chat/QueuedMessageList.svelte. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/hud/components/DockConversationPanel.svelte; src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/QueuedMessageList.svelte; src/lib/components/chat/input/SimpleRichInput.svelte. -->
 
-<!-- Sources: packages/intentd/crates/intent-services/src/agent_manager/steer.rs; packages/intentd/crates/intent-acp/src/steering.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/agent.rs (effective_priority). -->
+<!-- Sources: packages/intentd/crates/intent-services/src/agent_manager/steer.rs; packages/intentd/crates/intent-node-connections/src/runtime.rs; packages/intentd/crates/intent-acp/src/steering.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/agent.rs (effective_priority). -->
 
 While an agent is working, **Steer** adds your message to its current response
 without stopping it. The agent reads the message and keeps working; no new
@@ -2408,7 +2455,9 @@ versions may show it above the whole response). **Send
 now** still stops the current response and starts a new one. Steer shows next to
 **Send now** on a queued message and next to the send control while the agent
 works, only for agents that support it: Claude Code, Codex and Google
-Antigravity. Other agents show no Steer. A setting, **⌘Enter steers a running
+Antigravity. Other agents show no Steer. Claude Code and Codex agents on a
+remote machine show Steer too when both daemons are up to date; Antigravity
+agents on a remote machine show no Steer (older versions may differ). A setting, **⌘Enter steers a running
 agent** (off by default), makes **⌘Enter** steer instead of interrupt when the
 agent supports it. If the agent finishes before the steer arrives, the message
 is queued and sent as the next message. Claude Code can move a running command
@@ -2782,6 +2831,16 @@ Mermaid flowcharts keep their authored direction and curved connector style.
 The renderer can reflow shared branches and simple sibling groups to reduce crossings and unnecessary bends, keeping rerouted internal labels within their shared group boundaries.
 Routes and arrowheads follow node outlines, including decisions and databases.
 Wide diagrams scroll horizontally to keep text readable.
+MP4 and WebM files open in a video player. If an MP4 video track cannot be decoded,
+the macOS desktop app tries a temporary compatible preview; the original is unchanged.
+If playback or conversion is unavailable, the panel explains the failure. Use
+**Download file**, when available, to play the original in another app. Video codec
+support varies by device; a file-loading error can instead mean a missing file or
+disconnected workspace.
+Saved MP4 and WebM asset links in chat and rendered Markdown open an in-app video
+preview in their original workspace. Close the preview to return to the link;
+use the video's actions menu to download it. Invalid or unsupported saved-media
+links show an explanation rather than opening an external browser.
 Excel workbooks and other binary files
 without a preview show a binary-file notice; use **Download file** in that panel
 to save the original file on your computer, including from a remote workspace.
@@ -2789,6 +2848,8 @@ Binary files are not editable in the file panel or Files view. Delete is unavail
 when Undo cannot preserve the file's contents; the file stays unchanged.
 A missing-file or access error is different: check the path and access rather than
 assuming the file cannot be previewed.
+
+<!-- Sources: packages/cloudlands-fe/src/lib/components/editor/{FileViewer,FileVideoPreview}.svelte; packages/cloudlands-fe/src/main/utils/video-preview.ts; packages/cloudlands-fe/src/lib/components/markdown/MarkdownMediaPreview.svelte; packages/cloudlands-fe/src/lib/components/ui/VideoLightbox.svelte; packages/cloudlands-fe/src/features/navigation/link-handler.ts; packages/cloudlands-fe/src/features/file/services/download-workspace-file.ts. -->
 
 In Assistant chat, a short file link (`intent://local/file/{path}`) opens a file from the
 Assistant's own working folder (`chief-cwd` in the daemon's data folder), not from a
@@ -2829,6 +2890,17 @@ Clicking an agent or message link opens that agent in its workspace (switching w
 needed) or focuses the thread in Assistant; older versions may differ.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/utils/workspaces-link-handler.ts; packages/intentd/crates/intent-acp/src/mcp_server/bindings/mod.rs; packages/intentd/crates/intent-services/resources/agent-instructions/v3.20/common.md. -->
+
+In agent chat, highlight any snippet in the conversation to open a floating comment box
+anchored to that selection without interrupting copy or search. Start typing or click into
+the box to add a comment, then press **Enter** or click the insert button to place the
+snippet as a Markdown blockquote followed by your comment into the prompt box with focus
+at the end; press **Enter** again to send it. Pressing **Enter** or clicking the insert
+button without typing inserts the quote alone. **Shift+Enter** adds a new line inside the
+comment box, and **Escape** cancels without changing the prompt. Repeating the action
+appends another quoted comment below the existing draft. Older versions may differ.
+
+<!-- Sources: packages/cloudlands-fe/src/lib/components/chat/{ChatPanel,ChatSelectionQuotePopover}.svelte; packages/cloudlands-fe/src/lib/components/chat/chat-selection-quote.ts; packages/cloudlands-fe/src/lib/components/chat/input/{SimpleRichInput,TipTapEditor}.svelte. -->
 
 <!-- Sources: packages/cloudlands-fe/src/features/layout/tab-types/FileTabType.svelte; packages/cloudlands-fe/src/lib/components/markdown/{MarkdownViewer,MarkdownDiagram,MermaidRenderer}.svelte; packages/cloudlands-fe/src/lib/components/markdown/{mermaid-curved-routing,mermaid-compact-layout,mermaid-shape-geometry}.ts; packages/cloudlands-fe/src/lib/components/file-explorer/file-explorer-layout.svelte; packages/cloudlands-fe/src/store/renderer/slices/files/sagas/files-write-saga.ts; packages/cloudlands-fe/src/lib/client/live/live-files-client.ts; packages/cloudlands-fe/src/features/file/services/download-workspace-file.ts; packages/cloudlands-fe/src/lib/utils/workspace-file-image.ts. -->
 

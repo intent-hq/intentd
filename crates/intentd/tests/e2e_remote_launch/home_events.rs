@@ -223,7 +223,7 @@ async fn file_and_git_events_of_a_home_reach_the_orchestrators_clients() {
 
     // No event shows the machine's paths or its hidden record.
     let node_path = node_dir.to_string_lossy().into_owned();
-    let canonical = std::fs::canonicalize(&node_dir)
+    let canonical = intent_core::canonicalize(&node_dir)
         .unwrap()
         .to_string_lossy()
         .into_owned();

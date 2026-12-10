@@ -40,14 +40,11 @@ const SENSITIVE_WINDOWS: &[&str] = &[
     "AppData/Local/Microsoft/Vault",
 ];
 
-/// `std::fs::canonicalize`, in the drive-letter form on Windows (`C:\…`,
-/// not `\\?\C:\…`) whenever that form names the same path (§5.60
+/// `intent_core::canonicalize`: returns the drive-letter form on Windows
+/// (`C:\…`, not `\\?\C:\…`) whenever that form names the same path (§5.60
 /// "Windows paths").
 pub(crate) fn canonicalize(p: &Path) -> std::io::Result<PathBuf> {
-    let c = std::fs::canonicalize(p)?;
-    #[cfg(windows)]
-    let c = dunce::simplified(&c).to_path_buf();
-    Ok(c)
+    intent_core::canonicalize(p)
 }
 
 /// The form of `p` that path comparisons use: on Windows without the
@@ -468,7 +465,7 @@ mod tests {
     #[test]
     fn a_symlink_out_of_the_root_resolves_outside_it() {
         let dir = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let base = canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(base.join("root")).unwrap();
         std::fs::create_dir_all(base.join("outside")).unwrap();
         std::fs::write(base.join("outside/secret"), b"s").unwrap();

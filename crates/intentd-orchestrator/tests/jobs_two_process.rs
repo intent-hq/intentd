@@ -751,3 +751,431 @@ async fn a_handed_off_owners_job_lease_is_free_for_the_next_owner() {
     drop_database(&server, &database).await;
     server.close().await;
 }
+
+const COMPLETION_PARK_ENV: &str = "INTENTD_TEST_COMPLETION_JOB_PARK";
+
+async fn open_seed_store(pool: &PgPool) -> Store {
+    Store::open_postgres_as_process(
+        pool.clone(),
+        TenantId::new(DEFAULT_TENANT).unwrap(),
+        PostgresOptions::default(),
+        "test-seed",
+        OrchestratorOnly::for_tests(),
+    )
+    .await
+    .expect("open seed store")
+}
+
+async fn seed_completion_fixture(
+    pool: &PgPool,
+    grouped: bool,
+) -> (
+    intent_core::WorkspaceId,
+    intent_core::AgentId,
+    intent_core::AgentId,
+    String,
+) {
+    let store = open_seed_store(pool).await;
+    let ws = intent_core::WorkspaceId::from("ws-completion-e2e");
+    let now = intent_core::now_iso();
+    store
+        .insert_workspace(&intent_core::Workspace {
+            id: ws.clone(),
+            title: "Completion E2E".into(),
+            repository_name: Some("repo".into()),
+            branch: "main".into(),
+            worktree_path: Some("/tmp/ws-completion-e2e".into()),
+            status: intent_core::WorkspaceStatus::Active,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("insert workspace");
+
+    let parent = intent_core::AgentId::from("parent-1");
+    let child = intent_core::AgentId::from("child-1");
+    for (id, name, status, report, parent_id) in [
+        (
+            &parent,
+            "Parent",
+            intent_core::AgentStatus::RuntimeIdle,
+            None,
+            None,
+        ),
+        (
+            &child,
+            "Child",
+            intent_core::AgentStatus::Completed,
+            Some("child work finished".to_owned()),
+            Some(parent.clone()),
+        ),
+    ] {
+        store
+            .insert_agent_session(&intent_core::AgentSession {
+                id: id.clone(),
+                workspace_id: ws.clone(),
+                name: name.into(),
+                provider: Some("claude-code".into()),
+                status,
+                parent_agent_id: parent_id,
+                completion_report: report,
+                completion_report_timestamp: Some(now.clone()),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                ..Default::default()
+            })
+            .await
+            .expect("insert agent session");
+    }
+
+    let group_id = if grouped {
+        let gid = "group-1".to_owned();
+        store
+            .upsert_delegation_group(&intent_store::PersistedDelegationGroup {
+                group_id: gid.clone(),
+                workspace_id: ws.clone(),
+                parent_agent_id: parent.clone(),
+                await_mode: "after_all".into(),
+                expected_agent_ids: vec![child.clone()],
+                completed_agent_ids: vec![],
+                deleted_agent_ids: vec![],
+                sealed: true,
+                delivered: false,
+                event_summaries: vec![],
+                raw_events_json: vec![],
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .await
+            .expect("upsert delegation group");
+        Some(gid)
+    } else {
+        None
+    };
+
+    store
+        .upsert_completion_watch(&intent_store::PersistedCompletionWatch {
+            id: "watch-1".into(),
+            parent_workspace_id: ws.clone(),
+            child_workspace_id: ws.clone(),
+            parent_agent_id: parent.clone(),
+            parent_agent_name: "Parent".into(),
+            child_agent_id: child.clone(),
+            group_id: group_id.clone(),
+            report_delivered: false,
+            wake_on_attention: false,
+            completion_only: false,
+            created_at: now,
+        })
+        .await
+        .expect("upsert completion watch");
+
+    let expected_wake_id = match group_id {
+        Some(gid) => format!("completion-group-wake:{gid}"),
+        None => "completion-wake:watch-1".to_owned(),
+    };
+    (ws, parent, child, expected_wake_id)
+}
+
+async fn parent_message_ids(pool: &PgPool, parent: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT id FROM agent_message WHERE tenant_id = $1 AND agent_id = $2 ORDER BY seq",
+    )
+    .bind(DEFAULT_TENANT)
+    .bind(parent)
+    .fetch_all(pool)
+    .await
+    .expect("read parent messages")
+}
+
+async fn lapse_leases(pool: &PgPool, scopes: &[&str]) {
+    sqlx::query(
+        "UPDATE lease SET expires_at = clock_timestamp() - interval '1 second' \
+         WHERE tenant_id = $1 AND scope = ANY($2)",
+    )
+    .bind(DEFAULT_TENANT)
+    .bind(scopes)
+    .execute(pool)
+    .await
+    .expect("lapse leases");
+}
+
+/// Slice 4a: kill the owner mid-delivery of a `completion.child` job; a
+/// replica delivers nothing, and the new owner delivers once with the stable
+/// wake id `completion-wake:watch-1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_completion_survives_a_crash_before_delivery() {
+    let Some(base) = url() else { return };
+    let (database, url) = fresh_database(&base).await;
+    let pool = postgres::connect(&url, 4).await.expect("connect");
+    postgres::migrate(&pool).await.expect("migrate");
+    let dir = tempfile::tempdir().unwrap();
+    intentd_test_support::record_test_tempdir(dir.path());
+
+    let (_ws, parent, _child, expected_wake_id) = seed_completion_fixture(&pool, false).await;
+
+    let mut a = Orch::start(&url, dir.path(), "orch-a", &[(COMPLETION_PARK_ENV, "1")]);
+    let mut logs = LogOnPanic(vec![a.log.clone()]);
+    a.logged("completion job parked for test").await;
+    assert!(
+        parent_message_ids(&pool, &parent.0).await.is_empty(),
+        "A is parked before delivering the wake"
+    );
+
+    // Replica runs no completion job while A holds the tenant.
+    let mut replica = Orch::start(&url, dir.path(), "orch-r", &[(REPLICA_ENV, "1")]);
+    logs.0.push(replica.log.clone());
+    replica.logged("serving as a replica").await;
+    assert!(
+        parent_message_ids(&pool, &parent.0).await.is_empty(),
+        "replica delivers no completion wake"
+    );
+    replica.signal("-TERM");
+    assert_eq!(replica.exit_code().await, Some(0));
+
+    // Kill A mid-delivery and lapse its tenant + job leases so B takes over.
+    a.signal("-KILL");
+    let _ = a.exit_code().await;
+    lapse_leases(&pool, &["tenant", "job.completion.child"]).await;
+
+    let mut b = Orch::start(&url, dir.path(), "orch-b", &[(CLAIM_WAIT_ENV, "0")]);
+    logs.0.push(b.log.clone());
+    b.logged("serving the tenant").await;
+
+    let ids = tokio::time::timeout(wait(), async {
+        loop {
+            let ids = parent_message_ids(&pool, &parent.0).await;
+            let watches: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM completion_watch WHERE tenant_id = $1")
+                    .bind(DEFAULT_TENANT)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            if !ids.is_empty() && watches == 0 {
+                return ids;
+            }
+            // timing-guard: poll Postgres until B delivers the wake and retires the watch
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("B delivers the completion wake and retires the watch");
+    assert_eq!(ids, vec![expected_wake_id]);
+
+    b.signal("-TERM");
+    assert_eq!(b.exit_code().await, Some(0));
+
+    pool.close().await;
+    let server = postgres::connect(&base, 1)
+        .await
+        .expect("connect to server");
+    drop_database(&server, &database).await;
+    server.close().await;
+}
+
+/// Slice 4a: kill the owner mid-delivery of a `completion.group` job; the
+/// new owner delivers the aggregated wake once (`completion-group-wake:group-1`)
+/// and settles the group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_fires_once_across_a_takeover() {
+    let Some(base) = url() else { return };
+    let (database, url) = fresh_database(&base).await;
+    let pool = postgres::connect(&url, 4).await.expect("connect");
+    postgres::migrate(&pool).await.expect("migrate");
+    let dir = tempfile::tempdir().unwrap();
+    intentd_test_support::record_test_tempdir(dir.path());
+
+    let (_ws, parent, _child, expected_wake_id) = seed_completion_fixture(&pool, true).await;
+
+    let mut a = Orch::start(&url, dir.path(), "orch-a", &[(COMPLETION_PARK_ENV, "1")]);
+    let mut logs = LogOnPanic(vec![a.log.clone()]);
+    a.logged("completion job parked for test").await;
+    assert!(
+        parent_message_ids(&pool, &parent.0).await.is_empty(),
+        "A is parked before delivering the aggregated group wake"
+    );
+
+    a.signal("-KILL");
+    let _ = a.exit_code().await;
+    lapse_leases(
+        &pool,
+        &["tenant", "job.completion.child", "job.completion.group"],
+    )
+    .await;
+
+    let mut b = Orch::start(&url, dir.path(), "orch-b", &[(CLAIM_WAIT_ENV, "0")]);
+    logs.0.push(b.log.clone());
+    b.logged("serving the tenant").await;
+
+    let ids = tokio::time::timeout(wait(), async {
+        loop {
+            let ids = parent_message_ids(&pool, &parent.0).await;
+            let groups: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM delegation_group WHERE tenant_id = $1")
+                    .bind(DEFAULT_TENANT)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            if !ids.is_empty() && groups == 0 {
+                return ids;
+            }
+            // timing-guard: poll Postgres until B delivers the group wake and settles the group
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("B delivers the aggregated group wake and settles the group");
+    assert_eq!(ids, vec![expected_wake_id]);
+
+    b.signal("-TERM");
+    assert_eq!(b.exit_code().await, Some(0));
+
+    pool.close().await;
+    let server = postgres::connect(&base, 1)
+        .await
+        .expect("connect to server");
+    drop_database(&server, &database).await;
+    server.close().await;
+}
+
+const AGENT_RESUME_PARK_ENV: &str = "INTENTD_TEST_AGENT_RESUME_JOB_PARK";
+
+/// Slice 4e: kill the owner while its seeded `agent.resume` jobs are parked;
+/// a replica runs none and leaves the rows intact; the new owner takes over
+/// and processes every seeded `agent.resume` job to completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_interrupted_agent_resumes_once_on_takeover() {
+    let Some(base) = url() else { return };
+    let (database, url) = fresh_database(&base).await;
+    let pool = postgres::connect(&url, 4).await.expect("connect");
+    postgres::migrate(&pool).await.expect("migrate");
+    let dir = tempfile::tempdir().unwrap();
+    intentd_test_support::record_test_tempdir(dir.path());
+
+    let store = open_seed_store(&pool).await;
+    let ws = intent_core::WorkspaceId::from("ws-resume-e2e");
+    let now = intent_core::now_iso();
+    store
+        .insert_workspace(&intent_core::Workspace {
+            id: ws.clone(),
+            title: "Resume Takeover E2E".into(),
+            repository_name: Some("repo".into()),
+            branch: "main".into(),
+            worktree_path: Some("/tmp/ws-resume-e2e".into()),
+            status: intent_core::WorkspaceStatus::Active,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("insert workspace");
+
+    let agents = [
+        intent_core::AgentId::from("resume-agent-1"),
+        intent_core::AgentId::from("resume-agent-2"),
+    ];
+    for id in &agents {
+        store
+            .insert_agent_session(&intent_core::AgentSession {
+                id: id.clone(),
+                workspace_id: ws.clone(),
+                name: id.0.clone(),
+                provider: Some("claude-code".into()),
+                status: intent_core::AgentStatus::RuntimeIdle,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                ..Default::default()
+            })
+            .await
+            .expect("insert agent session");
+        store
+            .insert_interrupted_agent(id, &ws, "active", &now)
+            .await
+            .expect("insert interrupted agent");
+    }
+
+    // Owner A claims the tenant, seeds `agent.resume` rows, and parks mid-job.
+    let mut a = Orch::start(&url, dir.path(), "orch-a", &[(AGENT_RESUME_PARK_ENV, "1")]);
+    let mut logs = LogOnPanic(vec![a.log.clone()]);
+    a.logged("agent.resume job parked for test").await;
+
+    // Both `agent.resume` rows are seeded in Postgres.
+    let seeded = store
+        .job_rows_exist(
+            intent_store::AGENT_RESUME_JOB_KIND,
+            &[agents[0].0.as_str(), agents[1].0.as_str()],
+        )
+        .await
+        .expect("check seeded agent.resume rows");
+    assert_eq!(seeded.len(), 2, "both interrupted agents have job rows");
+
+    // Replica starts, runs NO `agent.resume` job, and leaves the seeded rows
+    // intact in the `job` table.
+    let mut replica = Orch::start(&url, dir.path(), "orch-r", &[(REPLICA_ENV, "1")]);
+    logs.0.push(replica.log.clone());
+    replica.logged("serving as a replica").await;
+    // timing-guard: observation window proving the replica runs no agent.resume job
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let replica_log = std::fs::read_to_string(&replica.log).unwrap_or_default();
+    assert!(
+        !replica_log.contains("resume-on-start:"),
+        "replica must never run agent.resume jobs:\n{replica_log}"
+    );
+    let still_seeded = store
+        .job_rows_exist(
+            intent_store::AGENT_RESUME_JOB_KIND,
+            &[agents[0].0.as_str(), agents[1].0.as_str()],
+        )
+        .await
+        .expect("check seeded rows while replica is up");
+    assert_eq!(
+        still_seeded.len(),
+        2,
+        "replica leaves agent.resume rows intact"
+    );
+
+    replica.signal("-TERM");
+    assert_eq!(replica.exit_code().await, Some(0));
+
+    // Kill A abruptly while parked; lapse its tenant and job leases.
+    a.signal("-KILL");
+    let _ = a.exit_code().await;
+    lapse_leases(&pool, &["tenant", "job.agent.resume"]).await;
+
+    // Owner B claims the tenant and takes over the `agent.resume` jobs.
+    let mut b = Orch::start(&url, dir.path(), "orch-b", &[(CLAIM_WAIT_ENV, "0")]);
+    logs.0.push(b.log.clone());
+    b.logged("serving the tenant").await;
+
+    // Both `agent.resume` rows are processed to completion by B (removed from
+    // `job` table).
+    tokio::time::timeout(wait(), async {
+        loop {
+            let remaining = store
+                .job_rows_exist(
+                    intent_store::AGENT_RESUME_JOB_KIND,
+                    &[agents[0].0.as_str(), agents[1].0.as_str()],
+                )
+                .await
+                .unwrap();
+            if remaining.is_empty() {
+                return;
+            }
+            // timing-guard: poll Postgres until B finishes both `agent.resume` jobs
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("B finishes all seeded agent.resume jobs on takeover");
+
+    b.signal("-TERM");
+    assert_eq!(b.exit_code().await, Some(0));
+
+    pool.close().await;
+    let server = postgres::connect(&base, 1)
+        .await
+        .expect("connect to server");
+    drop_database(&server, &database).await;
+    server.close().await;
+}

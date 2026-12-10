@@ -67,10 +67,21 @@ pub(crate) const TENANT_SCOPE: &str = "tenant";
 
 impl Lease {
     pub(crate) fn new(scope: &str, key: &str, ttl: Duration, started: Instant) -> Self {
+        Self::with_id(scope, key, uuid::Uuid::new_v4().to_string(), ttl, started)
+    }
+
+    /// [`Self::new`] with a lease id the caller chose (unique per acquire).
+    pub(crate) fn with_id(
+        scope: &str,
+        key: &str,
+        id: String,
+        ttl: Duration,
+        started: Instant,
+    ) -> Self {
         Self {
             scope: scope.to_owned(),
             key: key.to_owned(),
-            id: uuid::Uuid::new_v4().to_string(),
+            id,
             token: 0,
             ttl,
             deadline: started + ttl,
@@ -105,7 +116,7 @@ impl Lease {
         self.deadline = started + ttl;
     }
 
-    /// What kind of work is leased (for example `pr-refresh`).
+    /// What kind of work is leased (for example `job.pr.refresh`).
     #[must_use]
     pub fn scope(&self) -> &str {
         &self.scope
@@ -272,6 +283,26 @@ impl Store {
     pub async fn write_guarded_by_lease_for_tests(&self, lease: &Lease) -> Result<()> {
         dispatch!(self, backend => backend.write_guarded_by_lease_for_tests(lease).await)
     }
+
+    /// Test seam: frees `lease` and acquires its key as a new holder (a
+    /// higher token) for `lease`'s TTL in one step, so no other holder can
+    /// acquire the key in between (a standby retrying it would otherwise
+    /// race a release then an acquire). Takes the key as
+    /// [`Self::acquire_lease`] would once `lease` no longer holds it; job
+    /// scopes too, without the tenant job cap. `None` while another holder
+    /// has the key.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::acquire_lease`] and [`Self::release_lease`].
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn take_lease_for_tests(&self, lease: &Lease) -> Result<Option<Lease>> {
+        ttl_millis(lease.ttl())?;
+        let new = Lease::new(lease.scope(), lease.key(), lease.ttl(), Instant::now());
+        let token = dispatch!(self, backend => backend.lease_take_for_tests(lease, &new).await)?;
+        Ok(token.map(|token| new.acquired(token)))
+    }
 }
 
 /// Whether `scope` is a job lease's (`job_repo`): capped per tenant, so it
@@ -361,6 +392,21 @@ impl LocalLeases {
         Some(slot.token)
     }
 
+    /// Releases `old` and acquires `new`'s key under one hold of the map's
+    /// lock (`Store::take_lease_for_tests`).
+    #[cfg(any(test, feature = "test-support"))]
+    fn take(&self, old: &Lease, new: &Lease) -> Option<u64> {
+        let mut leases = self.lock();
+        let now = Instant::now();
+        if let Some(slot) = leases.get_mut(&Self::slot(old)) {
+            if Self::names(slot, old) {
+                slot.lease_id = None;
+                slot.deadline = now;
+            }
+        }
+        Self::acquire_in(&mut leases, new)
+    }
+
     fn renew(&self, lease: &Lease, ttl: Duration) -> bool {
         let mut leases = self.lock();
         let now = Instant::now();
@@ -381,6 +427,18 @@ impl LocalLeases {
         let now = Instant::now();
         if let Some(slot) = leases.get_mut(&Self::slot(lease)) {
             if Self::names(slot, lease) {
+                slot.lease_id = None;
+                slot.deadline = now;
+            }
+        }
+    }
+
+    /// Frees (`scope`, `key`) while lease `id` holds it, whatever its token.
+    pub(crate) fn release_by_id(&self, scope: &str, key: &str, id: &str) {
+        let mut leases = self.lock();
+        let now = Instant::now();
+        if let Some(slot) = leases.get_mut(&(scope.to_owned(), key.to_owned())) {
+            if slot.lease_id.as_deref() == Some(id) {
                 slot.lease_id = None;
                 slot.deadline = now;
             }
@@ -437,6 +495,18 @@ impl crate::SqliteStore {
     #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]
     pub async fn lease_release(&self, lease: &Lease) -> Result<()> {
         self.leases.release(lease);
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]
+    pub async fn lease_take_for_tests(&self, old: &Lease, new: &Lease) -> Result<Option<u64>> {
+        Ok(self.leases.take(old, new))
+    }
+
+    #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]
+    pub async fn lease_release_by_id(&self, scope: &str, key: &str, id: &str) -> Result<()> {
+        self.leases.release_by_id(scope, key, id);
         Ok(())
     }
 
@@ -673,6 +743,38 @@ mod tests {
             !renewer.join().unwrap(),
             "the lapsed job lease stays lapsed, or the tenant holds two at cap 1"
         );
+    }
+
+    /// The `LeaseLoss` seam's take frees the held lease and acquires its key
+    /// as a new holder under one hold of the lease map's lock; a lost lease
+    /// whose key another holder has takes nothing.
+    #[tokio::test]
+    async fn a_test_take_hands_the_key_to_a_new_holder_in_one_step() {
+        let (store, _dir) = paused_store().await;
+        let held = store.acquire_lease("scan", "", TTL).await.unwrap().unwrap();
+        let taken = store.take_lease_for_tests(&held).await.unwrap().unwrap();
+        assert_eq!(taken.token(), held.token() + 1);
+        assert_eq!(taken.ttl(), held.ttl());
+        assert_ne!(taken.lease_id(), held.lease_id());
+        assert!(!store.lease_is_held(&held).await.unwrap(), "lost");
+        assert!(store.lease_is_held(&taken).await.unwrap());
+        assert!(store
+            .acquire_lease("scan", "", TTL)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(
+            store.take_lease_for_tests(&held).await.unwrap().is_none(),
+            "a lost lease cannot take the key from its new holder"
+        );
+        let job = store
+            .acquire_job_lease("sweep", "k", TTL, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let job_taken = store.take_lease_for_tests(&job).await.unwrap().unwrap();
+        assert_eq!(job_taken.scope(), job.scope());
+        assert!(job_taken.token() > job.token());
     }
 
     #[tokio::test]

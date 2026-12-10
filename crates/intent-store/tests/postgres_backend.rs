@@ -58,6 +58,8 @@ mod event_append;
 mod events;
 #[path = "postgres_backend/forge_budget.rs"]
 mod forge_budget;
+#[path = "postgres_backend/guest_connections.rs"]
+mod guest_connections;
 #[path = "postgres_backend/harness.rs"]
 mod harness;
 #[path = "postgres_backend/homes.rs"]
@@ -84,8 +86,12 @@ mod nodes;
 mod notes;
 #[path = "support/postgres_schema.rs"]
 mod postgres_schema;
+#[path = "postgres_backend/pr_monitor_jobs.rs"]
+mod pr_monitor_jobs;
 #[path = "postgres_backend/pr_monitors.rs"]
 mod pr_monitors;
+#[path = "postgres_backend/pr_refresh_jobs.rs"]
+mod pr_refresh_jobs;
 #[path = "postgres_backend/presence_focus.rs"]
 mod presence_focus;
 #[path = "postgres_backend/principals.rs"]

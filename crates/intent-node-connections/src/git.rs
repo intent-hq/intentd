@@ -15,7 +15,7 @@ use intent_core::node_link::{
     ForgeFetchLaunch, HomeStopReason, HomeStopRecord, LeaseBinding, FORGE_FETCH_PROTOCOL,
     HOMES_PROTOCOL, PREPARED_CHECKOUT_PROTOCOL,
 };
-use intent_core::remote_launch::RemotePlacementView;
+use intent_core::remote_launch::{FinalStopReason, RemotePlacementView};
 use intent_core::{AgentId, BoxFuture, Error, HomeId, Result, WorkspaceId};
 use intent_git::node_git::{self, forge, AgentRemote, GitService, ModuleRefusal};
 use intent_node_link::{git_codes, ForgeServe, NodeGitAccess, ReceiveHold, FORGE_REFRESH_FAILED};
@@ -455,10 +455,13 @@ impl NodeGitAccess for HeadGitAccess {
         repository: &'a Path,
     ) -> BoxFuture<'a, Result<ReceiveHold>> {
         Box::pin(async move {
-            if !remote.is_home() {
-                return Ok(ReceiveHold::default());
-            }
             let sink = is_sink(repository).then(|| SinkCleanup(repository.to_path_buf()));
+            if !remote.is_home() {
+                return Ok(ReceiveHold {
+                    guard: sink.map(|s| Box::new(s) as Box<dyn Send>),
+                    ..ReceiveHold::default()
+                });
+            }
             let guard = home_push_slot(&WorkspaceId::from(remote.workspace_id())).await?;
             let hold = |token: Option<String>, orphaned: Option<String>| ReceiveHold {
                 token,
@@ -489,7 +492,20 @@ impl NodeGitAccess for HeadGitAccess {
                     return Ok(hold(None, Some(at)));
                 }
                 Some(_) if is_sink(repository) => return Ok(hold(None, None)),
-                Some(_) => {}
+                Some(stop) => {
+                    // An unarchive may have already assigned a new home while
+                    // this retired push was in flight: refuse overwriting the
+                    // restored home's refs so the machine retries as `moved`.
+                    if self
+                        .shared
+                        .store
+                        .get_workspace_home(&stop.workspace_id)
+                        .await?
+                        .is_some_and(|current| current.home_id != stop.home_id)
+                    {
+                        return Err(unavailable("the workspace has a new home"));
+                    }
+                }
                 None => {
                     // Switched away meanwhile: not this home's to write.
                     let (_, _, target) = self.home_checkout(binding, remote).await?;
@@ -644,6 +660,23 @@ impl NodeGitAccess for HeadGitAccess {
                     || service != GitService::ReceivePack
                 {
                     return Err(denied());
+                }
+                // A deleted workspace's refs are gone, and a revived workspace
+                // atomically clears `repo_path` on pending `WorkspaceRetired`
+                // final stops so late pushes land in a disposable sink without
+                // recreating stale refs — while a pre-retire drain or still-retired
+                // workspace keeps its real `repo_path` and preserves remote work.
+                let discard = match stop.reason {
+                    FinalStopReason::WorkspaceDeleted => true,
+                    FinalStopReason::WorkspaceRetired if stop.repo_path.is_empty() => true,
+                    _ => match self.shared.store.get_workspace(&stop.workspace_id).await {
+                        Ok(workspace) => workspace.status == intent_core::WorkspaceStatus::Deleted,
+                        Err(Error::NotFound(_)) => true,
+                        Err(error) => return Err(error),
+                    },
+                };
+                if discard {
+                    return new_sink();
                 }
                 let repo_path = match remote.module_key() {
                     Some(key) => {

@@ -2,6 +2,377 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.413] - 2026-12-10
+
+### 📚 Documentation
+
+- *(guide)* Describe hover-to-open for the condensed watch tray ([#4320](https://github.com/intent-hq/intentd/pull/4320))
+
+
+## [0.11.412] - 2026-12-10
+
+### 🐛 Bug Fixes
+
+- *(jobs)* Release a dropped run_job_now call's lease by its id ([#4315](https://github.com/intent-hq/intentd/pull/4315))
+- *(agents)* Resend a remote steer whose answer a link drop lost (nodeProtocol 28) ([#4281](https://github.com/intent-hq/intentd/pull/4281))
+
+### 🧪 Testing
+
+- *(remote)* Wait for relaunch and ack in either order ([#4317](https://github.com/intent-hq/intentd/pull/4317))
+- Prove the two-daemon replica contract end to end ([#4312](https://github.com/intent-hq/intentd/pull/4312))
+
+
+## [0.11.411] - 2026-12-10
+
+### 🐛 Bug Fixes
+
+- Reap the local runner as soon as it exits ([#4308](https://github.com/intent-hq/intentd/pull/4308))
+
+
+## [0.11.410] - 2026-12-10
+
+### 🧪 Testing
+
+- Take a lost lease in one step so a retrying standby cannot win it ([#4310](https://github.com/intent-hq/intentd/pull/4310))
+
+
+## [0.11.409] - 2026-12-10
+
+### 🐛 Bug Fixes
+
+- *(jobs)* Release a job lease a stopped take committed ([#4309](https://github.com/intent-hq/intentd/pull/4309))
+
+
+## [0.11.408] - 2026-12-10
+
+### 🚀 Features
+
+- *(executor)* Automatically purge idle remote runner workspaces ([#4301](https://github.com/intent-hq/intentd/pull/4301))
+
+### 🐛 Bug Fixes
+
+- *(orchestrator)* Count guest connections in the store across processes ([#4304](https://github.com/intent-hq/intentd/pull/4304))
+- Record a hook run's outcome in one transaction ([#4306](https://github.com/intent-hq/intentd/pull/4306))
+
+
+## [0.11.407] - 2026-12-10
+
+### 📚 Documentation
+
+- *(assistant)* Document Cmd+W closing workspace tab on last panel ([#4302](https://github.com/intent-hq/intentd/pull/4302))
+
+
+## [0.11.406] - 2026-12-10
+
+### 🐛 Bug Fixes
+
+- *(agents)* Agent help names a cloud sandbox, not an E2B sandbox ([#4297](https://github.com/intent-hq/intentd/pull/4297))
+
+
+## [0.11.405] - 2026-12-10
+
+### 📚 Documentation
+
+- Drop the removed Wait action from the home-unavailable guide ([#4289](https://github.com/intent-hq/intentd/pull/4289))
+
+
+## [0.11.404] - 2026-12-10
+
+### 🐛 Bug Fixes
+
+- Bound a replica's legacy token cache to 2 s ([#4293](https://github.com/intent-hq/intentd/pull/4293))
+
+
+## [0.11.403] - 2026-12-10
+
+### 🐛 Bug Fixes
+
+- Re-read guest event visibility per event on a replica ([#4292](https://github.com/intent-hq/intentd/pull/4292))
+- *(agents)* The runner start refusal quotes its cause without the internal-error prefix ([#4291](https://github.com/intent-hq/intentd/pull/4291))
+
+### 🧪 Testing
+
+- *(jobs)* Add JobTestClock, due-order helpers, due_at lint, and e2e map ([#4290](https://github.com/intent-hq/intentd/pull/4290))
+
+
+## [0.11.402] - 2026-12-10
+
+### 🐛 Bug Fixes
+
+- *(antigravity)* Serve compact workspace_api description and mark workspace-mcp eager ([#4278](https://github.com/intent-hq/intentd/pull/4278))
+
+
+## [0.11.401] - 2026-12-10
+
+### 📚 Documentation
+
+- Explain video preview recovery and saved-media links ([#2524](https://github.com/intent-hq/intentd/pull/2524))
+
+
+## [0.11.400] - 2026-12-09
+
+### 🚀 Features
+
+- *(push)* Mark relay rows while someone is at a computer ([#4253](https://github.com/intent-hq/intentd/pull/4253))
+- *(skills)* Add read-only skill.read for listed skills ([#4286](https://github.com/intent-hq/intentd/pull/4286))
+
+
+## [0.11.399] - 2026-12-09
+
+### 🚀 Features
+
+- *(jobs)* Move interrupted-agent startup resumes onto keyed RuntimeHost job ([#4283](https://github.com/intent-hq/intentd/pull/4283))
+
+### 🧪 Testing
+
+- *(store)* Make forge_budget refill-rate test deterministic ([#4284](https://github.com/intent-hq/intentd/pull/4284))
+
+
+## [0.11.398] - 2026-12-09
+
+### 🐛 Bug Fixes
+
+- *(agents)* The cloud Default refusal names no single cloud provider ([#4279](https://github.com/intent-hq/intentd/pull/4279))
+
+
+## [0.11.397] - 2026-12-09
+
+### 🐛 Bug Fixes
+
+- *(remote)* Clean refs on delete, reset state on revive, and overlay live runningAgents ([#4227](https://github.com/intent-hq/intentd/pull/4227))
+
+
+## [0.11.396] - 2026-12-09
+
+### 🚀 Features
+
+- *(jobs)* Move auto-commit-on-idle onto keyed RuntimeHost job ([#4276](https://github.com/intent-hq/intentd/pull/4276))
+
+
+## [0.11.395] - 2026-12-09
+
+### 🚀 Features
+
+- *(jobs)* Move idle PR refresh trigger and PR-monitor queued-wake record onto jobs ([#4274](https://github.com/intent-hq/intentd/pull/4274))
+
+
+## [0.11.394] - 2026-12-09
+
+### 🧪 Testing
+
+- *(pr-monitor)* Wait for first GitHub job lease release in qualified_isolation ([#4272](https://github.com/intent-hq/intentd/pull/4272))
+
+
+## [0.11.393] - 2026-12-09
+
+### 🐛 Bug Fixes
+
+- *(remote)* Coalesce concurrent DaemonReport refreshes ([#4265](https://github.com/intent-hq/intentd/pull/4265))
+
+
+## [0.11.392] - 2026-12-09
+
+### 🚀 Features
+
+- *(jobs)* Move completion delivery and startup recovery onto jobs ([#4261](https://github.com/intent-hq/intentd/pull/4261))
+
+
+## [0.11.391] - 2026-12-09
+
+### 🚀 Features
+
+- *(events)* Add event subscription delivered_seq and startup catch-up job ([#4263](https://github.com/intent-hq/intentd/pull/4263))
+
+
+## [0.11.390] - 2026-12-09
+
+### 🐛 Bug Fixes
+
+- *(agents)* Parallelize runner capability probes and stabilize startup report e2e ([#4264](https://github.com/intent-hq/intentd/pull/4264))
+
+
+## [0.11.389] - 2026-12-09
+
+### 🚀 Features
+
+- *(jobs)* Run tracked-changes sweep as a RuntimeHost periodic job ([#4260](https://github.com/intent-hq/intentd/pull/4260))
+
+
+## [0.11.388] - 2026-12-09
+
+### 🚀 Features
+
+- *(push)* Guard push publisher with per-tenant lease and add takeover tests ([#4262](https://github.com/intent-hq/intentd/pull/4262))
+
+
+## [0.11.387] - 2026-12-09
+
+### 🚀 Features
+
+- *(jobs)* Add placement guard, Agent class, retry_base, keyed payload helpers, and seed_startup_jobs ([#4257](https://github.com/intent-hq/intentd/pull/4257))
+
+### 📚 Documentation
+
+- *(guide)* Update chat selection quote guide for show-on-select ([#4256](https://github.com/intent-hq/intentd/pull/4256))
+
+
+## [0.11.386] - 2026-12-09
+
+### 🐛 Bug Fixes
+
+- *(agents)* A stuck local runner's refusal no longer quotes its old log ([#4254](https://github.com/intent-hq/intentd/pull/4254))
+
+
+## [0.11.385] - 2026-12-09
+
+### 🚀 Features
+
+- *(lint)* Disallow raw canonicalize via Clippy and route through dunce helper ([#4236](https://github.com/intent-hq/intentd/pull/4236))
+
+### 🔧 Refactor
+
+- *(agents)* Unify turn-end transcript finalization and stream:end builder ([#4239](https://github.com/intent-hq/intentd/pull/4239))
+
+
+## [0.11.384] - 2026-12-08
+
+### 🚀 Features
+
+- Run PR monitor flush under job lease and delete cadence planner ([#4251](https://github.com/intent-hq/intentd/pull/4251))
+
+
+## [0.11.383] - 2026-12-08
+
+### 🚀 Features
+
+- Run PR monitors as keyed jobs ([#4247](https://github.com/intent-hq/intentd/pull/4247))
+
+### 🐛 Bug Fixes
+
+- *(agents)* Stamp steer submission correlation and emit queue:processing before agent:message ([#4249](https://github.com/intent-hq/intentd/pull/4249))
+
+
+## [0.11.382] - 2026-12-08
+
+### 📚 Documentation
+
+- *(guide)* Region screenshots on Windows and Linux ([#4246](https://github.com/intent-hq/intentd/pull/4246))
+
+
+## [0.11.381] - 2026-12-08
+
+### 🚀 Features
+
+- *(transport)* Advertise chiefAttachments in hello ([#4244](https://github.com/intent-hq/intentd/pull/4244))
+
+
+## [0.11.380] - 2026-12-08
+
+### 🐛 Bug Fixes
+
+- *(shutdown)* Make task drain, listeners stop, and replica shutdown cancel-safe with per-step budgets ([#4240](https://github.com/intent-hq/intentd/pull/4240))
+- *(remote)* Reconcile plain-stop exit push with stop-ack wait and distinguish stop-ack timeout ([#4225](https://github.com/intent-hq/intentd/pull/4225))
+
+
+## [0.11.379] - 2026-12-08
+
+### 🚀 Features
+
+- *(jobs)* Run the background PR refresh as keyed pr.refresh jobs ([#4219](https://github.com/intent-hq/intentd/pull/4219))
+- *(agents)* Steer agents on remote machines over the machine link ([#4232](https://github.com/intent-hq/intentd/pull/4232))
+
+
+## [0.11.378] - 2026-12-08
+
+### 🐛 Bug Fixes
+
+- *(agents)* A batch delegate started row carries its agent's start notice ([#4238](https://github.com/intent-hq/intentd/pull/4238))
+- *(store,services)* Serialize cross-process note writes in NoteWriteTx ([#4229](https://github.com/intent-hq/intentd/pull/4229))
+- *(agents)* Isolated sub-agents place on a fresh runner and copy cloud work at create ([#4231](https://github.com/intent-hq/intentd/pull/4231))
+
+### 🔧 Refactor
+
+- *(remote)* Make recorded session reload explicit on LaunchCommand ([#4235](https://github.com/intent-hq/intentd/pull/4235))
+
+### 📚 Documentation
+
+- *(guide)* Document chat selection quote-by-typing ([#4237](https://github.com/intent-hq/intentd/pull/4237))
+
+
+## [0.11.377] - 2026-12-08
+
+### 🐛 Bug Fixes
+
+- Drain turn-end attachments on harness-wake turns ([#4230](https://github.com/intent-hq/intentd/pull/4230))
+
+
+## [0.11.376] - 2026-12-08
+
+### 🐛 Bug Fixes
+
+- *(services)* Flush debouncers on shutdown instead of sleeping out windows ([#4223](https://github.com/intent-hq/intentd/pull/4223))
+
+
+## [0.11.375] - 2026-12-08
+
+### 🐛 Bug Fixes
+
+- *(events)* Replay missed idle events on lagged bus for auto-commit and PR refresh ([#4224](https://github.com/intent-hq/intentd/pull/4224))
+
+
+## [0.11.374] - 2026-12-08
+
+### 🚀 Features
+
+- *(settings)* Default agents.resumePromptEnabled to false ([#4218](https://github.com/intent-hq/intentd/pull/4218))
+
+### 🐛 Bug Fixes
+
+- *(remote)* Defer self-archive HomeStop and restore home on unarchive ([#4220](https://github.com/intent-hq/intentd/pull/4220))
+
+### 📚 Documentation
+
+- *(guide)* Document blank Cmd+Enter queued message send ([#4214](https://github.com/intent-hq/intentd/pull/4214))
+
+
+## [0.11.373] - 2026-12-08
+
+### 🚀 Features
+
+- *(store)* Forge budget holds small takes while a list waits ([#4206](https://github.com/intent-hq/intentd/pull/4206))
+- *(specialists)* PR Reviewer submits a GitHub review verdict (harness 3.23) ([#4216](https://github.com/intent-hq/intentd/pull/4216))
+- *(services)* Run git-root maintenance as a periodic job ([#4205](https://github.com/intent-hq/intentd/pull/4205))
+- *(machines)* Add copy-only machine transfer RPCs, nodeProtocol 25, and CLI ([#4172](https://github.com/intent-hq/intentd/pull/4172))
+
+### 🐛 Bug Fixes
+
+- *(node-link)* Enforce exhaustive LinkFrame test coverage and sync EXECUTOR_LINK_REQUESTS ([#4212](https://github.com/intent-hq/intentd/pull/4212))
+- Cover remote scripts and background workers in idle detection and restart recovery ([#4198](https://github.com/intent-hq/intentd/pull/4198))
+- *(agents)* Isolated sub-agents wait for a starting local runner and get the right notice ([#4192](https://github.com/intent-hq/intentd/pull/4192))
+- Make the intentd test suite pass on macOS ([#4199](https://github.com/intent-hq/intentd/pull/4199))
+- *(remote)* Resume remote agents after a node intentd restart ([#4197](https://github.com/intent-hq/intentd/pull/4197))
+- *(tests)* Strip Windows verbatim prefix from canonical test temp dirs ([#4221](https://github.com/intent-hq/intentd/pull/4221))
+
+### 🔧 Refactor
+
+- *(executor)* Centralize replaced-link admission gate in serve_link ([#4213](https://github.com/intent-hq/intentd/pull/4213))
+
+### 📚 Documentation
+
+- *(guide)* Note queued-message controls in Notch conversations ([#4203](https://github.com/intent-hq/intentd/pull/4203))
+- *(guide)* Describe the composer's Browser screenshot option ([#4169](https://github.com/intent-hq/intentd/pull/4169))
+- *(guide)* Document condensed conversation view and watch tray ([#4200](https://github.com/intent-hq/intentd/pull/4200))
+- *(guide)* Note that Lineage view shows descendants as context ([#4209](https://github.com/intent-hq/intentd/pull/4209))
+
+### 🧪 Testing
+
+- Fire a job lease fence on demand; cover git-root maintenance lease loss ([#4215](https://github.com/intent-hq/intentd/pull/4215))
+
+### ⚙️ Miscellaneous Tasks
+
+- Parallelize check, store-postgres, coverage-all, Windows post-merge, and skip release-plz verify compiles ([#4217](https://github.com/intent-hq/intentd/pull/4217))
+
+
 ## [0.11.372] - 2026-12-07
 
 ### 🚀 Features

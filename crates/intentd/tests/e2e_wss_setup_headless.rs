@@ -422,3 +422,17 @@ async fn setup_finishes_without_terminal_client_input() {
     std::fs::write(&artifact, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
     eprintln!("Setup evidence: {}", artifact.display());
 }
+
+#[test]
+fn test_tempdir_uses_plain_non_verbatim_canonical_path() {
+    let dir = common::test_tempdir("itd-setup-plain-");
+    let path = dir.path().to_string_lossy();
+    assert!(
+        !path.starts_with(r"\\?\"),
+        "test_tempdir must not return a Windows verbatim path: {path}"
+    );
+    assert_eq!(
+        dir.path(),
+        intent_core::canonicalize(dir.path()).expect("canonicalize tempdir")
+    );
+}

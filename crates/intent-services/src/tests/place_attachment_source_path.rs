@@ -30,7 +30,7 @@ async fn fixture(tmp: &TempDb) -> Fixture {
     let store: &Store = &svc.store;
 
     let root_guard = test_tempdir("intentd-placeatt-guest-ws-");
-    let root = std::fs::canonicalize(root_guard.path()).unwrap();
+    let root = intent_core::canonicalize(root_guard.path()).unwrap();
     git2::Repository::init(&root).unwrap();
     let ws = WorkspaceId::new();
     let mut w = workspace(&ws);
@@ -38,7 +38,7 @@ async fn fixture(tmp: &TempDb) -> Fixture {
     store.insert_workspace(&w).await.unwrap();
 
     let outside_guard = test_tempdir("intentd-placeatt-guest-host-");
-    let secret = std::fs::canonicalize(outside_guard.path())
+    let secret = intent_core::canonicalize(outside_guard.path())
         .unwrap()
         .join("id_ed25519");
     std::fs::write(&secret, b"host-owner-private-key").unwrap();

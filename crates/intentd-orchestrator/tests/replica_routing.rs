@@ -236,6 +236,12 @@ async fn a_replica_socket_serves_its_methods_and_refuses_the_rest() {
         .await,
     );
     no_gate("client.hello");
+    // The status panel's poll: a replica hosts no agents, so its counts
+    // come from no agent manager.
+    id += 1;
+    let status = uds.rpc(id, "system.status", json!({})).await;
+    assert_eq!(result(&status)["busyAgents"], 0, "{status}");
+    no_gate("system.status");
     id += 1;
     result(
         &uds.rpc(
@@ -722,5 +728,276 @@ async fn a_revoked_listener_is_closed_while_pushes_keep_coming() {
     .await
     .expect("the revoked listener is closed while pushes keep coming");
     writer.abort();
+    served.shutdown().await;
+}
+
+/// `note.create` of `title` in `ws` through a replica socket client.
+async fn create_note(uds: &mut Uds, id: i64, ws: &WorkspaceId, title: &str) {
+    result(
+        &uds.rpc(
+            id,
+            "note.create",
+            json!({ "workspaceId": ws, "title": title, "content": "c" }),
+        )
+        .await,
+    );
+}
+
+/// The `note:created` titles a WSS event stream delivers, until one named
+/// `last` arrives.
+async fn note_titles_until<S>(
+    conn: &mut tokio_tungstenite::WebSocketStream<S>,
+    last: &str,
+) -> Vec<String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::StreamExt as _;
+    let mut seen = Vec::new();
+    tokio::time::timeout(common::wait(), async {
+        loop {
+            match conn.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["method"] != "events.event" {
+                        continue;
+                    }
+                    let event = &frame["params"]["event"];
+                    if event["type"] != "note:created" {
+                        continue;
+                    }
+                    let title = event["data"]["note"]["title"]
+                        .as_str()
+                        .or_else(|| event["data"]["title"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let done = title == last;
+                    seen.push(title);
+                    if done {
+                        return;
+                    }
+                }
+                None | Some(Err(_) | Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => {
+                    panic!("the stream ended before {last:?}; saw {seen:?}")
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {last:?} on the stream; saw {seen:?}"));
+    seen
+}
+
+/// A guest removed from a workspace in another process (the owner) stops
+/// receiving that workspace's events on its replica stream at once. The
+/// owner's unshare event never reaches the replica's bus, so the replica
+/// must not answer from a cached visibility verdict: it re-reads the
+/// guest's membership through the store for each event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_removed_by_the_owner_stops_getting_replica_events_at_once() {
+    let Some(pool) = pool().await else { return };
+    let run = run_id();
+    let tenant = format!("replica-unshare-{run}");
+    let (owner_store, _lease) = claim_as(&pool, &tenant, &format!("orch-a-{run}"), LONG_TTL).await;
+    let removed_from = seed_workspace(&owner_store).await;
+    let kept = seed_workspace(&owner_store).await;
+    let (guest, token) =
+        seed_credentialed(&pool, &tenant, &owner_store, &removed_from, false).await;
+    owner_store
+        .add_workspace_member(&kept, &guest, intent_core::WorkspaceRole::Collaborator)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let served = replica(&pool, &tenant, dir.path(), &format!("orch-b-{run}")).await;
+    let listeners = listen(&served, dir.path()).await;
+    let fingerprint = listeners.fingerprint().expect("TLS is on").to_owned();
+    let mut conn = wss(listeners.ws_port(), &fingerprint, Some(&token))
+        .await
+        .expect("the guest connects to the replica");
+    result(
+        &ws_rpc(
+            &mut conn,
+            1,
+            "events.subscribe",
+            json!({ "eventTypes": ["note:*"] }),
+        )
+        .await,
+    );
+
+    let mut uds = Uds::connect(listeners.socket_path()).await;
+    // The guest sees the workspace before the removal.
+    create_note(&mut uds, 1, &removed_from, "before removal").await;
+    assert_eq!(
+        note_titles_until(&mut conn, "before removal").await,
+        ["before removal"]
+    );
+
+    // The owner removes the guest; only the store says so.
+    assert!(owner_store
+        .remove_workspace_member(&removed_from, &guest)
+        .await
+        .unwrap());
+    create_note(&mut uds, 2, &removed_from, "after removal").await;
+    create_note(&mut uds, 3, &kept, "still shared").await;
+    assert_eq!(
+        note_titles_until(&mut conn, "still shared").await,
+        ["still shared"],
+        "the removed workspace's event must not reach the guest"
+    );
+    served.shutdown().await;
+}
+
+/// How long a replica may keep following a rotated legacy token: its 2 s
+/// token cache plus its 2 s credential re-check, with room for a slow host.
+fn rotation_bound() -> Duration {
+    intentd_test_support::test_timeout(Duration::from_secs(8))
+}
+
+/// The tenant's legacy owner token, as every process of the tenant reads it.
+async fn tenant_token(store: &Store) -> Option<String> {
+    use intent_services::SecretStore as _;
+    let secrets = intentd_orchestrator::secrets::TenantSecrets::new(store, keyring()).unwrap();
+    tokio::task::spawn_blocking(move || secrets.load(intent_transport::auth::TOKEN_ACCOUNT))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Rotate the tenant's legacy owner token from another process.
+async fn rotate_tenant_token(store: &Store, token: String) {
+    use intent_services::SecretStore as _;
+    let secrets = intentd_orchestrator::secrets::TenantSecrets::new(store, keyring()).unwrap();
+    tokio::task::spawn_blocking(move || {
+        secrets.store(intent_transport::auth::TOKEN_ACCOUNT, &token)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+/// A random legacy token of the real shape.
+fn fresh_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// A replica never creates the tenant's legacy owner token: on a tenant with
+/// none yet it refuses legacy-token connections and writes nothing, so it
+/// cannot race the owner's own token. Once the owner writes the token, the
+/// replica accepts it within its short cache bound ("absent" is not cached
+/// longer than a present token).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_never_creates_the_owner_token() {
+    let Some(pool) = pool().await else { return };
+    let run = run_id();
+    let tenant = format!("replica-no-token-{run}");
+    let (owner_store, _lease) = claim_as(&pool, &tenant, &format!("orch-a-{run}"), LONG_TTL).await;
+    let dir = tempfile::tempdir().unwrap();
+    let served = replica(&pool, &tenant, dir.path(), &format!("orch-b-{run}")).await;
+    let listeners = listen(&served, dir.path()).await;
+    let fingerprint = listeners.fingerprint().expect("TLS is on").to_owned();
+    assert_eq!(
+        tenant_token(&owner_store).await,
+        None,
+        "a replica listening on a tenant with no token must not create one"
+    );
+    let token = fresh_token();
+    let refused = wss(listeners.ws_port(), &fingerprint, Some(&token))
+        .await
+        .expect_err("no legacy token is accepted before the owner creates one");
+    assert_eq!(common::refused_status(&refused), Some(401), "{refused:?}");
+
+    rotate_tenant_token(&owner_store, token.clone()).await;
+    let written_at = std::time::Instant::now();
+    let accepted_after = tokio::time::timeout(rotation_bound(), async {
+        loop {
+            if wss(listeners.ws_port(), &fingerprint, Some(&token))
+                .await
+                .is_ok()
+            {
+                return written_at.elapsed();
+            }
+            // timing-guard: poll interval while the replica's token cache expires
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the owner's token connects to the replica within the bound");
+    assert_eq!(tenant_token(&owner_store).await.as_deref(), Some(&*token));
+    eprintln!("owner token created after the replica started: accepted after {accepted_after:?}");
+    served.shutdown().await;
+}
+
+/// A legacy owner token rotated in another process (the owner's
+/// `server.rotateToken`) takes effect on a replica within a few seconds:
+/// the new token connects, the old one is refused, and a connection the old
+/// token opened is closed. The owner's rotation watch is process-local, so
+/// only the replica's short token cache bounds the window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_rotated_by_the_owner_takes_effect_on_a_replica_within_seconds() {
+    let Some(pool) = pool().await else { return };
+    let run = run_id();
+    let tenant = format!("replica-rotate-{run}");
+    let (owner_store, _lease) = claim_as(&pool, &tenant, &format!("orch-a-{run}"), LONG_TTL).await;
+    let ws = seed_workspace(&owner_store).await;
+    // The owner created the tenant's token; a replica never does.
+    let old = fresh_token();
+    rotate_tenant_token(&owner_store, old.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let served = replica(&pool, &tenant, dir.path(), &format!("orch-b-{run}")).await;
+    let listeners = listen(&served, dir.path()).await;
+    let fingerprint = listeners.fingerprint().expect("TLS is on").to_owned();
+    // The old token connects (and the replica caches it), and listens.
+    let mut open = wss(listeners.ws_port(), &fingerprint, Some(&old))
+        .await
+        .expect("the old token connects before the rotation");
+    result(
+        &ws_rpc(
+            &mut open,
+            1,
+            "events.subscribe",
+            json!({ "eventTypes": ["note:*"], "workspaceId": ws }),
+        )
+        .await,
+    );
+
+    let new = fresh_token();
+    rotate_tenant_token(&owner_store, new.clone()).await;
+    let rotated_at = std::time::Instant::now();
+
+    // The open connection the old token admitted is closed within the bound.
+    tokio::time::timeout(rotation_bound(), ws_ends(&mut open))
+        .await
+        .expect("the old token's open connection is closed within the bound");
+    let closed_after = rotated_at.elapsed();
+
+    // The new token connects within the bound.
+    let accepted_after = tokio::time::timeout(rotation_bound(), async {
+        loop {
+            if wss(listeners.ws_port(), &fingerprint, Some(&new))
+                .await
+                .is_ok()
+            {
+                return rotated_at.elapsed();
+            }
+            // timing-guard: poll interval while the replica's token cache expires
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the new token connects within the bound");
+
+    // From then on the old token is refused.
+    let refused = wss(listeners.ws_port(), &fingerprint, Some(&old))
+        .await
+        .expect_err("the old token is refused after the rotation");
+    assert_eq!(common::refused_status(&refused), Some(401), "{refused:?}");
+    eprintln!(
+        "token rotation on a replica: old connection closed after {closed_after:?}, new token accepted after {accepted_after:?}"
+    );
     served.shutdown().await;
 }

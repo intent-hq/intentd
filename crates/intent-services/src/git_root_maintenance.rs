@@ -24,11 +24,12 @@
 //! prune every root as gone, so it needs gating first, and a full-run count
 //! shared by alternating processes would then belong in the job's state.
 //!
-//! The per-root PR refresh (forge work) stays in the PR refresh sweep
-//! (`Services::sweep_workspace_git_roots_tallied`), so disk and forge work
-//! are apart. Every step is fail-soft per root and idempotent, so a repeated
-//! run is harmless. One run at a time per tenant across processes (the job
-//! lease); a run whose lease was lost stops before the next workspace.
+//! The per-root PR refresh (forge work) runs in each workspace's
+//! `pr.refresh` job (`Services::sweep_workspace_git_roots_tallied`), so disk
+//! and forge work are apart. Every step is fail-soft per root and
+//! idempotent, so a repeated run is harmless. One run at a time per tenant
+//! across processes (the job lease); a run whose lease was lost stops
+//! before the next workspace.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -38,7 +39,7 @@ use intent_core::{GitRemoteUrl, Workspace, WorkspaceGitRootId, WorkspaceListFilt
 use intent_store::LeaseFence;
 use time::OffsetDateTime;
 
-use crate::jobs::{JobClass, JobContext, JobFuture, JobHandler, JobNext, JobSpec};
+use crate::jobs::{JobClass, JobContext, JobFuture, JobHandler, JobNext, JobPlacement, JobSpec};
 use crate::{
     git_ops, git_root_changed_event, now_iso, pr_ops, publish_event, Services, GIT_ROOT_UPDATED,
     SWEEP_INTER_WORKSPACE_PAUSE,
@@ -100,6 +101,7 @@ impl JobHandler for GitRootMaintenanceJob {
         JobSpec::periodic(GIT_ROOT_MAINTENANCE_JOB, self.interval)
             .with_class(JobClass::Upkeep)
             .with_first_delay(self.start_delay)
+            .with_placement(JobPlacement::RuntimeHost)
     }
 
     fn run(&self, ctx: JobContext) -> JobFuture {
@@ -292,9 +294,9 @@ impl Services {
         let gitmodules = tokio::fs::read_to_string(worktree.join(".gitmodules"))
             .await
             .unwrap_or_default();
-        let primary = tokio::fs::canonicalize(worktree).await.ok();
+        let primary = intent_core::canonicalize_async(worktree).await.ok();
         for rel in git_ops::parse_gitmodules_paths(&gitmodules) {
-            let Ok(canonical) = tokio::fs::canonicalize(worktree.join(&rel)).await else {
+            let Ok(canonical) = intent_core::canonicalize_async(worktree.join(&rel)).await else {
                 continue;
             };
             // Only initialized submodules (a nested `.git` entry) are

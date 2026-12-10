@@ -68,11 +68,12 @@ class HostedRunners(unittest.TestCase):
 
     def test_compiling_jobs_configure_managed_cache(self):
         doc = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
-        for name in ['check', 'build', 'windows', 'coverage-e2e', 'coverage-all', 'coverage-changed', 'daemon-lifecycle']:
+        for name in ['check-lint', 'check-contracts', 'build', 'windows', 'coverage-e2e', 'coverage-all', 'coverage-changed',
+                     'daemon-lifecycle', 'store-postgres-backend', 'store-postgres-orchestrator', 'store-postgres-clippy']:
             with self.subTest(job=name):
                 steps = doc['jobs'][name]['steps']
                 configure = next(i for i, step in enumerate(steps) if step.get('run') == 'python3 scripts/setup-sccache.py')
-                builds = [i for i, s in enumerate(steps) if re.search(r'\bcargo (?:check|clippy|build|test|nextest|llvm-cov)\b', s.get('run', ''))]
+                builds = [i for i, s in enumerate(steps) if re.search(r'\bcargo (?:check|clippy|build|test|nextest|llvm-cov)\b|\./scripts/coverage-(?:all|e2e)\.sh\b', s.get('run', ''))]
                 self.assertTrue(builds)
                 self.assertLess(configure, min(builds))
 

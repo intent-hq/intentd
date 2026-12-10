@@ -1,8 +1,20 @@
-//! Daemon-side auto-commit-on-idle subscriber (LNI-1, §5.6 / §9.1).
+//! Daemon-side auto-commit-on-idle job (`git.auto-commit`, LNI-1, §5.6 / §9.1).
 //!
-//! Subscribes to `agent:idle` and, for normally-finished task-linked agents,
-//! invokes [`crate::Services::git_agent_commit`] so the commit body carries the
-//! `Agent-Id:` and `Linked-Note-Id:` trailers parsed by the history fast path.
+//! Triggered directly from [`Services::agent_completion_triggers`] on
+//! `agent:idle` (no event-bus subscription, so a lagged broadcast ring cannot
+//! drop an auto-commit). Eligible normally-finished agents are unioned into
+//! the workspace's keyed `git.auto-commit` job row (`JobPlacement::RuntimeHost`,
+//! `JobClass::Upkeep`). The key is the workspace id so two commits never race
+//! on the same worktree while different workspaces run in parallel.
+//!
+//! Each run iterates the workspace's pending agent ids in order, skips any
+//! agent with no working-stage (`unstaged`/`staged`) `tracked_changes` rows
+//! before invoking LLM commit-message generation (so crash/retry/takeover
+//! repeats make no LLM call and never double-commit), invokes
+//! [`crate::Services::git_agent_commit`] so the commit body carries the
+//! `Agent-Id:` and `Linked-Note-Id:` trailers, and removes each handled agent
+//! id from the job payload with a lease-guarded store write while leaving any
+//! members added during the run (`wake_due_at` keeps the row due).
 //!
 //! Skips silently (debug-level log) when the workspace has `git.autoCommit`
 //! off (`assert_agent_commit_allowed` rejection), the worktree has no uncommitted
@@ -23,12 +35,36 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use intent_core::events::AGENT_IDLE;
-use intent_core::{AgentId, AgentSession, Error, Event, NoteId, WorkspaceApi, WorkspaceId};
+use intent_core::{AgentId, AgentSession, Error, Event, NoteId, Result, WorkspaceApi, WorkspaceId};
 use intent_git::commit::{CLEAN_TREE_ERROR, PARTIAL_MERGE_COMMIT_ERROR};
 
-use crate::events::SubscriptionFilter;
 use crate::instructions::get_instruction_with_common_for;
+use crate::jobs::{JobClass, JobContext, JobFuture, JobHandler, JobNext, JobPlacement, JobSpec};
 use crate::Services;
+
+/// Keyed job kind for auto-commit-on-idle (keyed by workspace id).
+pub const AUTO_COMMIT_JOB: &str = "git.auto-commit";
+
+/// Keyed `JobPlacement::RuntimeHost` handler for [`AUTO_COMMIT_JOB`].
+///
+/// Keyed by workspace id so commits in one worktree stay serialized under the
+/// workspace's job lease while different workspaces can commit in parallel.
+/// Only processes that host local worktrees (`JobPlacement::RuntimeHost`)
+/// register this kind; replicas run none.
+pub struct AutoCommitJob;
+
+impl JobHandler for AutoCommitJob {
+    fn spec(&self) -> JobSpec {
+        JobSpec::keyed(AUTO_COMMIT_JOB, JobClass::Upkeep).with_placement(JobPlacement::RuntimeHost)
+    }
+
+    fn run(&self, ctx: JobContext) -> JobFuture {
+        Box::pin(async move {
+            ctx.services().run_auto_commit_job(&ctx).await?;
+            Ok(JobNext::Period)
+        })
+    }
+}
 
 /// Subject-line cap for auto-commit fallback messages (TS
 /// `agent-commit.service.ts::buildCommitMessage`).
@@ -198,48 +234,118 @@ fn parse_commit_message_json(output: &str) -> Option<String> {
 }
 
 impl Services {
-    /// Spawn the LNI-1 auto-commit worker: subscribe to `agent:idle` across
-    /// every workspace and, for each normally-finished task-linked agent,
-    /// invoke [`crate::Services::git_agent_commit`] so the commit carries the
-    /// `Agent-Id:` and `Linked-Note-Id:` trailers. No-op-safe when no event
-    /// bus is wired. Returns the task handle so the composition root can hold
-    /// it for the process lifetime.
-    pub fn spawn_auto_commit_loop(&self) -> tokio::task::JoinHandle<()> {
-        let Some(bus) = self.event_bus.clone() else {
-            tracing::info!("auto-commit-on-idle loop disabled: no event bus");
-            return intent_core::spawn_daemon(async {});
+    /// Direct trigger called from [`Services::agent_completion_triggers`] on
+    /// `agent:idle`. Applies the cheap event/session checks (`finishReason`,
+    /// session existence, `skip_auto_commit`) and unions the agent id into the
+    /// workspace's keyed [`AUTO_COMMIT_JOB`] row, then wakes the job runner.
+    pub(crate) async fn trigger_auto_commit_on_agent_idle(&self, event: &Event) {
+        if event.event_type != AGENT_IDLE {
+            return;
+        }
+        let Some(agent_id_str) = event.data.get("agentId").and_then(|v| v.as_str()) else {
+            tracing::debug!("agent:idle missing agentId; skipping auto-commit");
+            return;
         };
-        let services = self.clone();
-        intent_core::spawn_daemon(async move {
-            // Span every workspace (workspace_id = None) and deliver each
-            // matched event immediately (batch_window = None) so auto-commit
-            // races no other turn-end work.
-            let filter = SubscriptionFilter {
-                event_types: vec![AGENT_IDLE.to_string()],
-                ..Default::default()
-            };
-            let mut sub = bus.subscribe(filter);
-            loop {
-                let events = tokio::select! {
-                    biased;
-                    () = services.settings_tasks.closed() => break,
-                    events = sub.recv() => events,
-                };
-                let Some(events) = events else {
-                    break;
-                };
-                for event in events {
-                    if services.settings_tasks.is_closed() {
-                        break;
-                    }
-                    services.handle_agent_idle_auto_commit(&event).await;
-                }
+        let agent_id = AgentId::from(agent_id_str);
+        let finish_reason = event.data.get("finishReason").and_then(|v| v.as_str());
+        if !is_normal_finish_reason(finish_reason) {
+            tracing::debug!(
+                agent = %agent_id.0,
+                reason = ?finish_reason,
+                "auto-commit skipped: non-normal finishReason"
+            );
+            return;
+        }
+        let session = match self.store().get_agent_session_summary(&agent_id).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!(
+                    agent = %agent_id.0,
+                    error = %e,
+                    "auto-commit skipped: session lookup failed"
+                );
+                return;
             }
-        })
+        };
+        if session.skip_auto_commit {
+            tracing::debug!(
+                agent = %agent_id.0,
+                "auto-commit skipped: session opted out via skipAutoCommit"
+            );
+            return;
+        }
+        if let Err(e) = self
+            .store()
+            .ensure_keyed_job_add_member(
+                AUTO_COMMIT_JOB,
+                session.workspace_id.as_str(),
+                &agent_id.0,
+            )
+            .await
+        {
+            if matches!(e, Error::NotOwner(_) | Error::TenantClosed(_)) {
+                tracing::debug!(
+                    agent = %agent_id.0,
+                    workspace = %session.workspace_id.0,
+                    error = %e,
+                    "git.auto-commit trigger skipped (not tenant owner)"
+                );
+            } else {
+                tracing::warn!(
+                    agent = %agent_id.0,
+                    workspace = %session.workspace_id.0,
+                    error = %e,
+                    "failed to enqueue git.auto-commit job"
+                );
+            }
+            return;
+        }
+        self.job_wake.notify_one();
     }
 
-    /// One-shot handler for a single `agent:idle` event. Logs and swallows
-    /// every error so a single malformed event never tears down the worker.
+    /// Execute one [`AUTO_COMMIT_JOB`] run for the workspace in `ctx.run().key`.
+    ///
+    /// Iterates the JSON string-array of agent ids in order, commits each
+    /// agent's attributed changes, and removes each handled member with a
+    /// lease-guarded write so concurrent additions stay on the row.
+    async fn run_auto_commit_job(&self, ctx: &JobContext) -> Result<()> {
+        let Some(raw) = ctx.run().payload.as_deref() else {
+            return Ok(());
+        };
+        let members: Vec<String> = match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    workspace = %ctx.run().key,
+                    error = %e,
+                    "git.auto-commit payload is not a JSON string array; dropping row"
+                );
+                return Ok(());
+            }
+        };
+        if members.is_empty() {
+            return Ok(());
+        }
+        let workspace_id = WorkspaceId::from(ctx.run().key.as_str());
+        for agent_id_str in &members {
+            if ctx.fence().is_fired() {
+                return Err(Error::LeaseLost("git.auto-commit lease lost".into()));
+            }
+            self.auto_commit_agent_in_workspace(
+                &workspace_id,
+                &AgentId::from(agent_id_str.as_str()),
+            )
+            .await;
+            self.store()
+                .remove_keyed_job_members(AUTO_COMMIT_JOB, &ctx.run().key, &[agent_id_str.as_str()])
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Test helper: run the per-agent auto-commit body for a single
+    /// `agent:idle` event without going through the job runner.
+    #[cfg(test)]
     pub(crate) async fn handle_agent_idle_auto_commit(&self, event: &Event) {
         if event.event_type != AGENT_IDLE {
             return;
@@ -258,8 +364,6 @@ impl Services {
             );
             return;
         }
-        // Load the idle session. A best-effort lookup: a missing session (e.g.,
-        // racing delete) is not an auto-commit error — just log and skip.
         let session = match self.store().get_agent_session_summary(&agent_id).await {
             Ok(s) => s,
             Err(e) => {
@@ -275,6 +379,43 @@ impl Services {
             tracing::debug!(
                 agent = %agent_id.0,
                 "auto-commit skipped: session opted out via skipAutoCommit"
+            );
+            return;
+        }
+        self.auto_commit_agent_in_workspace(&session.workspace_id, &agent_id)
+            .await;
+    }
+
+    /// Per-agent auto-commit body for one `(workspace_id, agent_id)` pair.
+    /// Logs and swallows every error so one agent never blocks the rest of the
+    /// workspace's batch.
+    async fn auto_commit_agent_in_workspace(&self, workspace_id: &WorkspaceId, agent_id: &AgentId) {
+        // Load the idle session. A best-effort lookup: a missing session (e.g.,
+        // racing delete) is not an auto-commit error — just log and skip.
+        let session = match self.store().get_agent_session_summary(agent_id).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!(
+                    agent = %agent_id.0,
+                    error = %e,
+                    "auto-commit skipped: session lookup failed"
+                );
+                return;
+            }
+        };
+        if session.skip_auto_commit {
+            tracing::debug!(
+                agent = %agent_id.0,
+                "auto-commit skipped: session opted out via skipAutoCommit"
+            );
+            return;
+        }
+        if session.workspace_id != *workspace_id {
+            tracing::debug!(
+                agent = %agent_id.0,
+                workspace = %workspace_id.0,
+                session_workspace = %session.workspace_id.0,
+                "auto-commit skipped: session workspace mismatch"
             );
             return;
         }
@@ -329,6 +470,37 @@ impl Services {
             .worktree_presence
             .observe(&session.workspace_id, &worktree_path)
         {
+            return;
+        }
+
+        // Skip before LLM generation when the agent has no working-stage
+        // (`unstaged` / `staged`) tracked changes, so a repeat run after a
+        // crash, retry, or takeover makes no LLM call and never double-commits.
+        let has_working_changes = match self
+            .store()
+            .list_tracked_changes(&session.workspace_id)
+            .await
+        {
+            Ok(rows) => rows.iter().any(|r| {
+                matches!(r.stage.as_str(), "unstaged" | "staged")
+                    && r.agent_id.as_deref() == Some(agent_id.as_str())
+            }),
+            Err(e) => {
+                tracing::warn!(
+                    agent = %agent_id.0,
+                    workspace = %session.workspace_id.0,
+                    error = %e,
+                    "auto-commit failed: could not list tracked changes"
+                );
+                return;
+            }
+        };
+        if !has_working_changes {
+            tracing::debug!(
+                agent = %agent_id.0,
+                workspace = %session.workspace_id.0,
+                "auto-commit skipped: no working tracked changes for agent"
+            );
             return;
         }
 

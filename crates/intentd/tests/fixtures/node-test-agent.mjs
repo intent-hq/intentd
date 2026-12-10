@@ -72,6 +72,10 @@
 // agent's environment and streams "sh-out <tag> {code, out}". "bash <tag>
 // <command>" does the same and also reports the run as a `Bash` tool_call /
 // tool_call_update, shaped as Claude Code reports its shell tool.
+// With NODE_TEST_AGENT_STEERING=1, initialize advertises
+// `_meta.steering.supported`, and `_session/steering` answers
+// `{ outcome: "injected" }`, streams "STEERED:<text>" and ends the oldest
+// "@block" turn (`promptRequired` when none is parked).
 import readline from 'node:readline';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -142,6 +146,7 @@ fs.writeFileSync('agent.pid', JSON.stringify({ agent: process.pid, child: sleepe
 
 const SESSION = 'node-test-session';
 const parked = [];
+const steering = process.env.NODE_TEST_AGENT_STEERING === '1';
 let mcpServers = [];
 
 // One workspace_api call over the bridge's newline-delimited JSON-RPC: by
@@ -273,8 +278,27 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       if (slowInitMs) await new Promise((resolve) => setTimeout(resolve, slowInitMs));
       return send({
         id: msg.id,
-        result: { protocolVersion: 1, agentCapabilities: sessionsDir ? { loadSession: true } : {} },
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: sessionsDir ? { loadSession: true } : {},
+          ...(steering ? { _meta: { steering: { supported: true } } } : {}),
+        },
       });
+    case '_session/steering': {
+      if (!steering) return send({ id: msg.id, error: { code: -32601, message: 'method not found' } });
+      const turn = parked.shift();
+      if (!turn) return send({ id: msg.id, result: { outcome: 'promptRequired', reason: 'noRunningTurn' } });
+      const steered = promptText(msg.params);
+      send({ id: msg.id, result: { outcome: 'injected' } });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: msg.params?.sessionId ?? SESSION,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `STEERED:${steered}` } },
+        },
+      });
+      return send({ id: turn.id, result: { stopReason: 'end_turn' } });
+    }
     case 'authenticate':
       return send({ id: msg.id, result: {} });
     case 'session/new':

@@ -77,13 +77,13 @@ impl CursorHostDirs {
 /// rejects them separately).
 #[must_use]
 pub fn is_grok_agent_host_path(path: &Path, grok_home: Option<&Path>) -> bool {
-    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let real = intent_core::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let named_agent_host = real
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with("agent-host"));
     let under_grok_home = grok_home.is_some_and(|g| {
-        let g = std::fs::canonicalize(g).unwrap_or_else(|_| g.to_path_buf());
+        let g = intent_core::canonicalize(g).unwrap_or_else(|_| g.to_path_buf());
         real.starts_with(g)
     });
     named_agent_host || under_grok_home

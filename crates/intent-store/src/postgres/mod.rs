@@ -62,6 +62,7 @@ pub use lease::{
     LEASE_FENCE_MARGIN, LEASE_TTL,
 };
 pub use neki_topology::{neki_topology_gap, NekiTopologyGap};
+pub(crate) use notes::PgNoteWriteTx;
 pub use secrets::{SecretKeyring, TenantSecretStore, SECRET_KEY_LEN};
 pub use tenant_config::{ConfigWrite, StoredConfig, TenantConfigStore};
 
@@ -83,6 +84,7 @@ mod events;
 mod forge_budget;
 #[cfg(test)]
 mod future_size_tests;
+mod guest_connections;
 mod homes;
 mod hook_jobs;
 mod hooks;
@@ -1813,7 +1815,9 @@ impl PgStore {
             else {
                 return Err(writer_busy(self.tenant(), started.elapsed()));
             };
-            tokio::time::sleep(pause).await;
+            if !pause.is_zero() {
+                tokio::time::sleep(pause).await;
+            }
             let left = limits.wait_budget.saturating_sub(started.elapsed());
             let mut tx = tokio::time::timeout(left, self.begin())
                 .await

@@ -179,6 +179,13 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Internal(format!("settle delegation_group delete failed: {e}")))?;
+        crate::postgres::keyed_jobs::delete_keyed_job_tx(
+            &mut tx,
+            self.tenant(),
+            crate::completion_watch_repo::COMPLETION_GROUP_JOB_KIND,
+            group_id,
+        )
+        .await?;
         self.retire_lease(&mut tx, claim).await?;
         tx.commit()
             .await
@@ -465,14 +472,21 @@ impl PgStore {
     }
 
     pub async fn delete_delegation_group(&self, group_id: &str) -> Result<()> {
-        let tx = self.begin_write().await?;
-        self.write_one(
-            tx,
-            "DELETE FROM delegation_group WHERE tenant_id = $1 AND group_id = $2",
-            &[group_id],
-            "delete delegation_group",
+        let mut tx = self.begin_write().await?;
+        sqlx::query("DELETE FROM delegation_group WHERE tenant_id = $1 AND group_id = $2")
+            .bind(self.tenant())
+            .bind(group_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("delete delegation_group failed: {e}")))?;
+        crate::postgres::keyed_jobs::delete_keyed_job_tx(
+            &mut tx,
+            self.tenant(),
+            crate::completion_watch_repo::COMPLETION_GROUP_JOB_KIND,
+            group_id,
         )
-        .await
+        .await?;
+        tx.commit().await.map_err(db)
     }
 
     pub async fn list_workspaces_with_undelivered_groups(&self) -> Result<Vec<WorkspaceId>> {

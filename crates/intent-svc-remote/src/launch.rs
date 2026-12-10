@@ -591,6 +591,90 @@ pub(crate) fn write_base_refs(
     Ok(())
 }
 
+/// Reset every remote agent in `workspace_id` after `workspace.retire` →
+/// revive creates a fresh head checkout at `base_commit_sha`: drop stale
+/// `head`/`wip`/`unapplied` refs, rewrite `base` refs to the revived commit
+/// and submodule pins, and reset each session's stored `RemotePlacementView`
+/// so the next launch starts from the revived state instead of pre-purge work.
+async fn reset_revived_workspace_agents(
+    svc: &Services,
+    workspace_id: &WorkspaceId,
+    checkout: &Path,
+    base_commit_sha: &str,
+) -> Result<()> {
+    let sessions = svc
+        .store()
+        .list_agent_session_summaries(workspace_id)
+        .await?;
+    let remote_sessions: Vec<_> = sessions
+        .into_iter()
+        .filter_map(|session| {
+            let view = RemotePlacementView::from_metadata(session.metadata.as_ref())?;
+            Some((session.id.clone(), view))
+        })
+        .collect();
+    if remote_sessions.is_empty() {
+        return Ok(());
+    }
+    let checkout_for_pins = checkout.to_path_buf();
+    let pins = blocking(move || node_git::submodule_pins(&checkout_for_pins)).await?;
+    let git = crate::git_storage(svc);
+    let mut first_error: Option<Error> = None;
+    for (agent_id, view) in remote_sessions {
+        let reset_result: Result<()> = async {
+            if view.home_checkout.is_none() && view.shared_checkout_of.is_none() {
+                let remote = AgentRemote::new(workspace_id.as_str(), agent_id.as_str())?;
+                let git_for_agent = git.clone();
+                let checkout_for_agent = checkout.to_path_buf();
+                let commit = base_commit_sha.to_owned();
+                let pins_for_agent = pins.clone();
+                blocking(move || -> Result<()> {
+                    node_git::delete_agent_work_refs(&checkout_for_agent, &remote)?;
+                    write_base_refs(
+                        git_for_agent.as_ref(),
+                        &checkout_for_agent,
+                        &remote,
+                        &commit,
+                        &pins_for_agent,
+                    )
+                })
+                .await?;
+            }
+            let new_commit = base_commit_sha.to_owned();
+            let new_pins = pins.clone();
+            if crate::view::update(svc.store(), workspace_id, &agent_id, move |current| {
+                current.base_commit = new_commit;
+                current.submodules = Some(new_pins);
+                current.setup = None;
+                current.parent_work = None;
+                current.placement_error = None;
+            })
+            .await?
+            {
+                svc.publish_agent_placement_changed(workspace_id, &agent_id)
+                    .await;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = reset_result {
+            tracing::warn!(
+                workspace = %workspace_id.as_str(),
+                agent = %agent_id.as_str(),
+                error = %error,
+                "revive: failed to reset remote agent placement state"
+            );
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Start sub-agent `agent_id` from its parent `owner`'s pushed work: its
 /// `base` is the parent's `head`, its `wip` the parent's `wip`, in the
 /// superproject and each pinned submodule (nodeProtocol 13). The parent's
@@ -653,6 +737,38 @@ async fn copy_parent_work(
     })
     .await?;
     Ok(())
+}
+
+/// [`copy_parent_work`] for a local parent's sub-agent whose sandbox has
+/// not started: the workspace checkout as it is at create, from the
+/// workspace's base so its submodule pins are copied too. Its sandbox's link
+/// keeps the copy ([`launch_linked`] skips a copied view). A parent on a
+/// machine or in a home is asked to push when the sandbox starts, as
+/// before: that push may wait longer than a create's budget.
+async fn copy_before_start(svc: &Services, request: &mut RemoteLaunchRequest) -> Result<()> {
+    let Some(from) = request
+        .view
+        .parent_work
+        .clone()
+        .filter(|work| work.workspace && work.copied.is_none())
+    else {
+        return Ok(());
+    };
+    let workspace_id = request.workspace_id.clone();
+    if request.view.base_commit.is_empty() {
+        let base = checkout_base(svc, &workspace_id).await?;
+        request.view.base_commit = base.commit;
+        request.view.submodules = Some(base.submodules);
+    }
+    let checkout = workspace_checkout(svc, &workspace_id).await?;
+    copy_parent_work(
+        svc,
+        &workspace_id,
+        (&checkout, &request.agent_id),
+        from,
+        &mut request.view,
+    )
+    .await
 }
 
 /// An agent's first prepared launch: its machine is preparing the checkout.
@@ -990,16 +1106,42 @@ impl RemoteLaunchPort for RemoteLaunch {
         Box::pin(crate::homes::open_home(svc, workspace_id))
     }
 
+    fn prepare_self_archive_home_stop<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        caller_agent_id: Option<&'a AgentId>,
+    ) -> BoxFuture<'a, Option<intent_services::feature_api::feature_ports::SelfArchiveHomeStopHold>>
+    {
+        Box::pin(crate::homes::prepare_self_archive_home_stop(
+            svc,
+            workspace_id,
+            caller_agent_id,
+        ))
+    }
+
     fn send_home_stops<'a>(
         &'a self,
         svc: &'a Services,
         workspace_id: &'a WorkspaceId,
+        hold: Option<intent_services::feature_api::feature_ports::SelfArchiveHomeStopHold>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             // An archive or delete may have ended a move calls wait on.
             crate::cloud::home::changed(svc);
-            crate::homes::send_workspace_stops(svc, workspace_id).await;
+            crate::homes::send_workspace_stops(svc, workspace_id, hold).await;
         })
+    }
+
+    fn wait_retired_home_stops<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(crate::homes::wait_retired_workspace_stops(
+            svc,
+            workspace_id,
+        ))
     }
 
     fn set_home<'a>(
@@ -1077,6 +1219,21 @@ impl RemoteLaunchPort for RemoteLaunch {
         open: intent_services::feature_api::feature_ports::HomeScriptOpen,
     ) -> BoxFuture<'a, Result<Option<intent_pty::PtyId>>> {
         Box::pin(crate::home_scripts::open(svc, workspace_id, pty, open))
+    }
+
+    fn reset_revived_workspace<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        checkout: &'a Path,
+        base_commit_sha: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(reset_revived_workspace_agents(
+            svc,
+            workspace_id,
+            checkout,
+            base_commit_sha,
+        ))
     }
 
     fn stop_home_script<'a>(
@@ -1319,13 +1476,24 @@ impl RemoteLaunchPort for RemoteLaunch {
         })
     }
 
-    fn local_runner<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<Option<String>>> {
+    fn local_runner<'a>(
+        &'a self,
+        svc: &'a Services,
+        provider: &'a str,
+        model: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async move {
             match svc.remote_feature() {
-                Some(feature) => crate::local_runner::ensure(feature, svc).await,
+                Some(feature) => {
+                    crate::local_runner::ensure(feature, svc, Some((provider, model))).await
+                }
                 None => Ok(None),
             }
         })
+    }
+
+    fn local_runner_id(&self, svc: &Services) -> Option<String> {
+        svc.remote_feature()?.local_runner.paired()
     }
 
     fn backend_parent_work<'a>(
@@ -1423,8 +1591,11 @@ impl RemoteLaunchPort for RemoteLaunch {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             // A new cloud agent: its sandbox starts after the reply, and
-            // its first turn waits for it.
+            // its first turn waits for it. A local parent's sub-agent gets
+            // its copy of the workspace now, as on a machine.
             if request.view.is_cloud() && request.view.is_unlinked() {
+                let mut request = request;
+                copy_before_start(svc, &mut request).await?;
                 crate::cloud::begin_start(
                     svc,
                     &request.workspace_id,
@@ -1448,6 +1619,9 @@ impl RemoteLaunchPort for RemoteLaunch {
             let Some(feature) = svc.remote_feature() else {
                 return;
             };
+            for agent_id in agent_ids {
+                feature.clear_pending_node_resume(agent_id);
+            }
             // One read for the whole list, so deleting a workspace of local
             // agents costs one statement, not one per agent.
             let records = match svc.store().get_remote_agents(agent_ids).await {
@@ -1685,6 +1859,18 @@ impl RemoteLaunchPort for RemoteLaunch {
             // A sub-agent sharing its parent's checkout (nodeProtocol 13)
             // gets no checkout of its own.
             let home = crate::homes::current_home_checkout(svc, &record, &view).await?;
+            if let Some(home_ref) = &home {
+                // Ensure the home checkout exists on the machine before the
+                // launch asks `home_checkout_for` for it (e.g. immediately
+                // after `workspace.create` or an auto-unarchive re-homing).
+                crate::homes::open_home_on_node(
+                    svc,
+                    &node,
+                    &record.workspace_id,
+                    &home_ref.home_id,
+                )
+                .await?;
+            }
             if home.is_none() && view.home_checkout.is_some() {
                 crate::homes::leave_moved_home(svc, &record, &mut view).await?;
             }
@@ -1823,12 +2009,16 @@ impl RemoteLaunchPort for RemoteLaunch {
             // The provider session `_meta` a local session gets (for Claude
             // Code its instructions as the system prompt and the native-tool
             // denylist), on a link that has it; below, the instructions ride
-            // the first prompt. The machine loads a recorded session only
-            // after a disk resume, so `load` rides only then: the frame
-            // carries one copy of the prompt otherwise.
+            // the first prompt. `load` rides on a disk resume or a relaunch on
+            // the same machine (so `session/load` restores the recorded
+            // provider session); first launches and moves to another machine
+            // omit it to avoid duplicating the system prompt in one frame.
+            let same_machine_relaunch =
+                view.launched_on.as_deref() == Some(record.node_id.as_str());
+            let load_recorded_session = resumed_from_disk || same_machine_relaunch;
             let session_meta = if protocol >= SESSION_META_PROTOCOL {
                 svc.remote_session_meta(agent_id).await.map(|mut meta| {
-                    if !resumed_from_disk {
+                    if !load_recorded_session {
                         meta.load = None;
                     }
                     meta
@@ -1887,6 +2077,7 @@ impl RemoteLaunchPort for RemoteLaunch {
                     git_identity,
                     new_machine,
                     resumed_from_disk,
+                    load_recorded_session: Some(load_recorded_session),
                     // Every launch, relaunches included: the machine builds
                     // the agent's `workspace_api` description for the version
                     // the local path would serve this stamp.
@@ -1957,6 +2148,57 @@ impl RemoteLaunchPort for RemoteLaunch {
         params: serde_json::Value,
     ) -> BoxFuture<'a, Result<serde_json::Value>> {
         Box::pin(crate::cloud::call(svc, method, params))
+    }
+
+    fn note_node_restart_interrupted<'a>(
+        &'a self,
+        svc: &'a Services,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let feature = svc.remote_feature()?;
+            let node_id = match svc.store().get_remote_agent(agent_id).await {
+                Ok(Some(record)) => record.node_id,
+                _ => svc
+                    .store()
+                    .get_agent_session_summary(agent_id)
+                    .await
+                    .ok()
+                    .and_then(|s| RemotePlacementView::from_metadata(s.metadata.as_ref()))
+                    .map(|v| v.node_id)?,
+            };
+            feature.note_pending_node_resume(&node_id, agent_id);
+            if let Some(node) = feature.running_node(&node_id) {
+                let shutdown_gen = node.take_shutdown_exit_generation(agent_id);
+                let current_gen = node.current_link().map(|l| l.binding().generation.0);
+                if let (Some(at), Some(now)) = (shutdown_gen, current_gen) {
+                    if now > at {
+                        return Some(node_id);
+                    }
+                }
+                if current_gen.is_none() {
+                    node.wake();
+                }
+            }
+            None
+        })
+    }
+
+    fn clear_node_restart_interrupted(&self, svc: &Services, agent_id: &AgentId) {
+        if let Some(feature) = svc.remote_feature() {
+            feature.clear_pending_node_resume(agent_id);
+        }
+    }
+
+    fn clear_node_restart_interrupted_on_machine(
+        &self,
+        svc: &Services,
+        machine_id: &str,
+        agent_id: &AgentId,
+    ) {
+        if let Some(feature) = svc.remote_feature() {
+            feature.clear_pending_node_resume_on_machine(machine_id, agent_id);
+        }
     }
 }
 

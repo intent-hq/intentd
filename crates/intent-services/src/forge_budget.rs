@@ -12,10 +12,16 @@
 //!   `prMonitor.quotaSharePercent` of the probed `remaining` until its
 //!   reset. Capacity is a tenth of the hourly rate, at least
 //!   [`FORGE_BUDGET_MIN_CAPACITY`].
-//! - **Costs.** Reserved before a run and settled after it with the run's
-//!   counted requests: a PR monitor poll [`PR_MONITOR_POLL_COST`], a
-//!   workspace refresh [`workspace_refresh_cost`], a repository list
-//!   [`REPOSITORY_LIST_COST`].
+//! - **Costs.** Reserved before a forge read and settled after it with the
+//!   read's counted requests: a PR monitor poll [`PR_MONITOR_POLL_COST`], a
+//!   PR record read [`RECORD_READ_COST`], a repository list
+//!   [`REPOSITORY_LIST_COST`]. A background PR refresh run
+//!   (`crate::pr_refresh_job`) is charged through the reads it makes.
+//! - **Lists are not starved.** A denied repository list marks the bucket
+//!   as waiting; until it is served (or its mark expires,
+//!   [`FORGE_LIST_HOLD_TTL`] after its wait), smaller takes leave its cost
+//!   in the bucket. With no list waiting, small takes have the whole
+//!   bucket.
 //! - On-demand (user) forge calls take no tokens. The probe's `remaining`
 //!   counts them, so the refill slows when users spend quota.
 //! - **Pause.** A rate-limited background call closes the bucket
@@ -52,29 +58,21 @@ pub(crate) const FORGE_BUDGET_MIN_CAPACITY: u64 = 50;
 /// the window.
 pub(crate) const FORGE_PROBE_FRESH_FOR: Duration = Duration::from_secs(5 * 60);
 
+/// How long a denied repository list's mark outlives the wait it was told.
+/// A deferred list is retried by a later sweep once its cached deferral
+/// ages out ([`crate::pr_discovery::WINDOW`]), so two windows cover a live
+/// waiter; a waiter that stopped retrying holds small takes back no longer.
+pub(crate) const FORGE_LIST_HOLD_TTL: Duration =
+    Duration::from_secs(2 * crate::pr_discovery::WINDOW.as_secs());
+
 /// One PR monitor poll: the PR read, its reviews and its comments.
 pub(crate) const PR_MONITOR_POLL_COST: u64 = crate::pr_monitor::PR_MONITOR_REQUESTS_PER_POLL;
-
-/// A workspace refresh's own reads, and those of each git root with a PR.
-pub(crate) const WORKSPACE_REFRESH_COST: u64 = 4;
-pub(crate) const ROOT_REFRESH_COST: u64 = 4;
 
 /// One background PR record read (the record, plus retry and redirect hops).
 pub(crate) const RECORD_READ_COST: u64 = 4;
 
 /// A capped repository-wide PR list (every page).
 pub(crate) const REPOSITORY_LIST_COST: u64 = crate::pr_discovery::LIST_RESERVATION as u64;
-
-/// The cost of refreshing a workspace with `roots_with_pr` git roots that
-/// carry a PR.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the PR refresh job reserves it (slice 3b)")
-)]
-pub(crate) fn workspace_refresh_cost(roots_with_pr: usize) -> u64 {
-    let roots = u64::try_from(roots_with_pr).unwrap_or(u64::MAX);
-    WORKSPACE_REFRESH_COST.saturating_add(roots.saturating_mul(ROOT_REFRESH_COST))
-}
 
 /// The bucket of a forge instance: `<provider>:<instance base URL>`, the
 /// provider and the URL's scheme and host lowercased, without a trailing
@@ -111,6 +109,8 @@ pub(crate) fn forge_budget_policy(rate_per_hour: u64, share_percent: u64) -> For
             MAX_PR_MONITOR_QUOTA_SHARE_PERCENT,
         ),
         probe_fresh_for: FORGE_PROBE_FRESH_FOR,
+        hold_min_cost: REPOSITORY_LIST_COST,
+        hold_ttl: FORGE_LIST_HOLD_TTL,
     }
 }
 
@@ -682,17 +682,29 @@ mod tests {
 
     #[test]
     fn every_job_cost_fits_the_smallest_bucket() {
-        for cost in [
-            PR_MONITOR_POLL_COST,
-            REPOSITORY_LIST_COST,
-            workspace_refresh_cost(1),
-        ] {
+        for cost in [PR_MONITOR_POLL_COST, REPOSITORY_LIST_COST, RECORD_READ_COST] {
             assert!(cost <= FORGE_BUDGET_MIN_CAPACITY, "cost {cost}");
         }
         assert_eq!(PR_MONITOR_POLL_COST, 3);
         assert_eq!(REPOSITORY_LIST_COST, 40);
-        assert_eq!(workspace_refresh_cost(0), 4);
-        assert_eq!(workspace_refresh_cost(3), 16);
+    }
+
+    // Only a repository list marks the budget as waiting; every smaller
+    // background take holds back for it, and the smallest bucket still
+    // fits a list plus the largest small take, so a held take is never
+    // denied forever while the list waits.
+    #[test]
+    fn small_background_takes_hold_back_for_a_waiting_list() {
+        let policy = forge_budget_policy(MIN_PR_MONITOR_HOURLY_REQUEST_BUDGET, 50);
+        assert_eq!(policy.hold_min_cost, REPOSITORY_LIST_COST);
+        for small in [PR_MONITOR_POLL_COST, RECORD_READ_COST] {
+            assert!(small < policy.hold_min_cost, "cost {small}");
+            assert!(
+                small + REPOSITORY_LIST_COST <= policy.capacity,
+                "cost {small}"
+            );
+        }
+        assert!(FORGE_LIST_HOLD_TTL >= 2 * crate::pr_discovery::WINDOW);
     }
 
     #[test]
@@ -727,6 +739,112 @@ mod tests {
         assert_eq!(
             (policy.rate_per_hour, policy.capacity, policy.share_percent),
             (3000, 300, 20)
+        );
+    }
+
+    /// Replaces the deleted cadence-planner quota math tests: verifies that
+    /// the shared `forge_budget` bucket slows its refill rate monotonically
+    /// as probed remaining quota drops, defers when remaining quota is zero,
+    /// clamps out-of-range share/rate settings, and falls back to the hourly
+    /// budget rate when the probe has no future reset window.
+    #[tokio::test]
+    async fn probed_remaining_quota_slows_refill_monotonically_and_clamps_settings() {
+        assert_eq!(
+            forge_budget_policy(1500, 0).share_percent,
+            MIN_PR_MONITOR_QUOTA_SHARE_PERCENT
+        );
+        assert_eq!(
+            forge_budget_policy(1500, 250).share_percent,
+            MAX_PR_MONITOR_QUOTA_SHARE_PERCENT
+        );
+        assert_eq!(
+            forge_budget_policy(0, 50).rate_per_hour,
+            MIN_PR_MONITOR_HOURLY_REQUEST_BUDGET
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("budget.db"))
+            .await
+            .unwrap();
+        let policy = forge_budget_policy(1500, 50);
+        let wait_for_probe = |key: &str, probe: Option<ForgeProbe>| {
+            let store = store.clone();
+            let key = key.to_string();
+            async move {
+                // Drain the bucket completely first so the next take returns Wait.
+                assert!(matches!(
+                    store
+                        .take_forge_budget(&key, policy.capacity, &policy)
+                        .await
+                        .unwrap(),
+                    ForgeGrant::Granted { .. }
+                ));
+                if let Some(p) = probe {
+                    store.record_forge_probe(&key, &p, &policy).await.unwrap();
+                }
+                match store
+                    .take_forge_budget(&key, PR_MONITOR_POLL_COST, &policy)
+                    .await
+                    .unwrap()
+                {
+                    ForgeGrant::Wait(wait) => wait,
+                    other => panic!("expected Wait on empty bucket, got {other:?}"),
+                }
+            }
+        };
+
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let reset_in_half_hour = now_secs + 1_800;
+        let baseline_wait = wait_for_probe("github:baseline", None).await;
+        // A probe whose reset is already in the past falls back to hourly budget alone.
+        let past_reset_wait = wait_for_probe(
+            "github:past-reset",
+            Some(ForgeProbe {
+                remaining: Some(10),
+                limit: Some(5000),
+                reset_at: Some(now_secs - 10),
+            }),
+        )
+        .await;
+        assert!(
+            past_reset_wait.abs_diff(baseline_wait) <= Duration::from_secs(1),
+            "past reset falls back to hourly rate: past={past_reset_wait:?}, baseline={baseline_wait:?}"
+        );
+
+        // Monotone non-increasing wait as remaining quota grows (0 -> 4000),
+        // and low remaining quota stretches the wait beyond the hourly budget.
+        let mut prev_wait = Duration::MAX;
+        for (idx, remaining) in [0_u64, 6, 30, 300, 4000].into_iter().enumerate() {
+            let wait = wait_for_probe(
+                &format!("github:rem-{idx}"),
+                Some(ForgeProbe {
+                    remaining: Some(remaining),
+                    limit: Some(5000),
+                    reset_at: Some(reset_in_half_hour),
+                }),
+            )
+            .await;
+            assert!(
+                wait <= prev_wait.saturating_add(Duration::from_millis(50)),
+                "remaining {remaining} waited {wait:?} > previous {prev_wait:?}"
+            );
+            prev_wait = wait;
+        }
+        let low_wait = wait_for_probe(
+            "github:low-300",
+            Some(ForgeProbe {
+                remaining: Some(300),
+                limit: Some(5000),
+                reset_at: Some(reset_in_half_hour),
+            }),
+        )
+        .await;
+        assert!(
+            low_wait > baseline_wait * 3,
+            "300 remaining / 50% / 1800s must slow refill well past hourly budget: low={low_wait:?}, baseline={baseline_wait:?}"
         );
     }
 }
