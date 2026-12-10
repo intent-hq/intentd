@@ -143,6 +143,10 @@ mod hook_repo;
 mod host_membership_repo;
 mod idempotency_repo;
 mod job_repo;
+#[cfg(any(test, feature = "test-support"))]
+mod job_test_clock;
+#[cfg(any(test, feature = "test-support"))]
+pub use job_test_clock::JobTestClock;
 mod keyed_job_repo;
 mod pr_refresh_job_repo;
 pub use forge_budget_repo::{

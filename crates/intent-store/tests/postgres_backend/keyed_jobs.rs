@@ -1555,3 +1555,299 @@ parity_test!(
         );
     }
 );
+
+parity_test!(
+    job_test_clock_advances_tokio_and_all_jobs_together,
+    |store| {
+        let kind_a = "test.clock_a";
+        let kind_b = "test.clock_b";
+        let kinds = &[kind_a, kind_b];
+        store
+            .ensure_keyed_job(kind_a, "k1", Duration::from_secs(60), Some(HOUR), None)
+            .await
+            .unwrap();
+        store
+            .ensure_keyed_job(kind_b, "k2", Duration::from_secs(120), Some(HOUR), None)
+            .await
+            .unwrap();
+        // Run and finish a third job so `last_finished_at` (`since_finished`) is set.
+        store
+            .ensure_keyed_job(kind_a, "done", Duration::ZERO, Some(HOUR), None)
+            .await
+            .unwrap();
+        let lease = store
+            .acquire_job_lease(kind_a, "done", TTL, 4)
+            .await
+            .unwrap()
+            .unwrap();
+        store.start_job(&lease, HOUR).await.unwrap().unwrap();
+        store
+            .finish_job(&lease, JobResult::Done { next: Some(HOUR) })
+            .await
+            .unwrap();
+        store.release_lease(lease).await.unwrap();
+
+        // Start a fourth job and schedule a future wake (`wake_due_at`) on it.
+        store
+            .ensure_keyed_job(kind_b, "woken", Duration::ZERO, None, None)
+            .await
+            .unwrap();
+        let wlease = store
+            .acquire_job_lease(kind_b, "woken", HOUR, 4)
+            .await
+            .unwrap()
+            .unwrap();
+        store.start_job(&wlease, HOUR).await.unwrap().unwrap();
+        assert!(store
+            .pull_job_due(kind_b, "woken", Duration::from_secs(90))
+            .await
+            .unwrap());
+
+        let clock = intent_store::JobTestClock::start(store.clone());
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(clock.advance(Duration::ZERO).await.unwrap(), 0);
+        assert!(store.due_jobs(kinds, 10).await.unwrap().is_empty());
+
+        let shifted = clock.advance(Duration::from_secs(65)).await.unwrap();
+        assert!(
+            shifted >= 4,
+            "expected at least 4 job rows shifted, got {shifted}"
+        );
+        assert_eq!(
+            tokio::time::Instant::now().saturating_duration_since(t0),
+            Duration::from_secs(65)
+        );
+        let due = store.due_jobs(kinds, 10).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!((due[0].kind.as_str(), due[0].key.as_str()), (kind_a, "k1"));
+
+        let done_status = store.job_status(kind_a, "done").await.unwrap().unwrap();
+        assert!(
+            done_status.since_finished.unwrap() >= Duration::from_secs(60),
+            "last_finished_at advanced with clock: {:?}",
+            done_status.since_finished
+        );
+
+        clock.advance(Duration::from_secs(60)).await.unwrap();
+        assert_eq!(
+            tokio::time::Instant::now().saturating_duration_since(t0),
+            Duration::from_secs(125)
+        );
+        // Finish the running woken job now that 125s passed: its `wake_due_at`
+        // (originally +90s) was shifted with the clock so the row is immediately due.
+        store
+            .finish_job(&wlease, JobResult::Done { next: None })
+            .await
+            .unwrap();
+        store.release_lease(wlease).await.unwrap();
+        let woken_status = store.job_status(kind_b, "woken").await.unwrap().unwrap();
+        assert_eq!(
+            woken_status.due_in,
+            Duration::ZERO,
+            "wake_due_at shifted with clock"
+        );
+
+        let due = store.due_jobs(kinds, 10).await.unwrap();
+        let due_keys: Vec<(&str, &str)> = due
+            .iter()
+            .map(|d| (d.kind.as_str(), d.key.as_str()))
+            .collect();
+        assert!(due_keys.contains(&(kind_a, "k1")));
+        assert!(due_keys.contains(&(kind_b, "k2")));
+        assert!(due_keys.contains(&(kind_b, "woken")));
+        drop(clock);
+    }
+);
+
+parity_test!(
+    make_job_due_before_and_in_order_override_key_sort_order,
+    |store| {
+        let kind = "test.order";
+        let kind_b = "test.order_b";
+        for key in ["aaa", "mmm", "zzz"] {
+            store
+                .ensure_keyed_job(kind, key, Duration::ZERO, Some(HOUR), None)
+                .await
+                .unwrap();
+        }
+        // Make "zzz" strictly due before "aaa" despite lexicographic key order.
+        store
+            .make_job_due_before((kind, "zzz"), (kind, "aaa"))
+            .await
+            .unwrap();
+        let due = store.due_jobs(&[kind], 10).await.unwrap();
+        let pos = |k: &str| due.iter().position(|d| d.key == k).unwrap();
+        assert!(pos("zzz") < pos("aaa"), "zzz must run before aaa: {due:?}");
+
+        // Order all three opposite to lexicographic key order.
+        store
+            .make_jobs_due_in_order(&[(kind, "zzz"), (kind, "mmm"), (kind, "aaa")])
+            .await
+            .unwrap();
+        let ordered: Vec<String> = store
+            .due_jobs(&[kind], 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.key)
+            .collect();
+        assert_eq!(ordered, vec!["zzz", "mmm", "aaa"]);
+        let fair: Vec<String> = store
+            .due_jobs_fair(&[kind], 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.key)
+            .collect();
+        assert_eq!(fair, vec!["zzz", "mmm", "aaa"]);
+
+        // Future job ordered before an earlier future job moves only `earlier`.
+        store
+            .ensure_keyed_job(kind_b, "later", Duration::from_secs(30), Some(HOUR), None)
+            .await
+            .unwrap();
+        store
+            .ensure_keyed_job(
+                kind_b,
+                "earlier",
+                Duration::from_secs(120),
+                Some(HOUR),
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .make_job_due_before((kind_b, "earlier"), (kind_b, "later"))
+            .await
+            .unwrap();
+        let later_st = store.job_status(kind_b, "later").await.unwrap().unwrap();
+        let earlier_st = store.job_status(kind_b, "earlier").await.unwrap().unwrap();
+        assert!(
+            earlier_st.due_in < later_st.due_in,
+            "earlier ({:?}) must be due before later ({:?})",
+            earlier_st.due_in,
+            later_st.due_in
+        );
+        assert!(
+            later_st.due_in > Duration::from_secs(15),
+            "later job was not pushed back: {:?}",
+            later_st.due_in
+        );
+
+        // Error cases: self-ordering, duplicates, missing rows.
+        assert!(matches!(
+            store
+                .make_job_due_before((kind, "aaa"), (kind, "aaa"))
+                .await,
+            Err(intent_core::Error::InvalidParams(_))
+        ));
+        assert!(matches!(
+            store
+                .make_jobs_due_in_order(&[(kind, "aaa"), (kind, "mmm"), (kind, "aaa")])
+                .await,
+            Err(intent_core::Error::InvalidParams(_))
+        ));
+        assert!(matches!(
+            store
+                .make_job_due_before((kind, "missing"), (kind, "aaa"))
+                .await,
+            Err(intent_core::Error::NotFound(_))
+        ));
+        assert!(matches!(
+            store
+                .make_job_due_before((kind, "aaa"), (kind, "missing"))
+                .await,
+            Err(intent_core::Error::NotFound(_))
+        ));
+    }
+);
+
+#[tokio::test(start_paused = true)]
+async fn job_test_clock_from_paused_advances_both_clocks() {
+    let dir = tempfile::tempdir().unwrap();
+    // Keep paused Tokio time from auto-advancing past sqlx's acquire timeout
+    // while SQLite opens on a blocking thread before the clock is attached.
+    let open_guard = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    let store = Store::open(&dir.path().join("store.db")).await.unwrap();
+    open_guard.abort();
+    store
+        .ensure_keyed_job(
+            "test.paused",
+            "k",
+            Duration::from_secs(30),
+            Some(HOUR),
+            None,
+        )
+        .await
+        .unwrap();
+    let clock = intent_store::JobTestClock::from_paused(store.clone());
+    let t0 = tokio::time::Instant::now();
+    clock.advance(Duration::from_secs(35)).await.unwrap();
+    assert_eq!(
+        tokio::time::Instant::now().saturating_duration_since(t0),
+        Duration::from_secs(35)
+    );
+    let due = store.due_jobs(&["test.paused"], 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].key, "k");
+}
+
+#[tokio::test]
+async fn job_test_clock_and_order_are_tenant_isolated() {
+    let Some(db) = crate::harness::test_db(false).await else {
+        return;
+    };
+    let store_a = crate::harness::open(&db, "tenant-a").await;
+    let store_b = crate::harness::open(&db, "tenant-b").await;
+    for store in [&store_a, &store_b] {
+        store
+            .ensure_keyed_job("test.iso", "first", HOUR, Some(HOUR), None)
+            .await
+            .unwrap();
+        store
+            .ensure_keyed_job("test.iso", "second", HOUR, Some(HOUR), None)
+            .await
+            .unwrap();
+    }
+    let clock_a = intent_store::JobTestClock::start(store_a.clone());
+    clock_a
+        .make_due_before(("test.iso", "second"), ("test.iso", "first"))
+        .await
+        .unwrap();
+    clock_a
+        .advance(HOUR + Duration::from_secs(5))
+        .await
+        .unwrap();
+    drop(clock_a);
+
+    let due_a: Vec<String> = store_a
+        .due_jobs(&["test.iso"], 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.key)
+        .collect();
+    assert_eq!(due_a, vec!["second", "first"]);
+    assert!(
+        store_b
+            .due_jobs(&["test.iso"], 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "tenant B's jobs must remain untouched"
+    );
+    let b_status = store_b
+        .job_status("test.iso", "first")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        b_status.due_in > Duration::from_secs(3000),
+        "tenant B's due_in must stay near HOUR, got {:?}",
+        b_status.due_in
+    );
+}

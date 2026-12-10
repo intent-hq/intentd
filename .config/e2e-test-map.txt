@@ -190,6 +190,18 @@ crates/intent-services/src/auto_retire.rs             intentd-orchestrator::job_
 # intentd-orchestrator.
 crates/intent-services/src/retire.rs                  intentd-orchestrator::lifecycle_gates
 
+# PR refresh and PR monitor jobs: the WSS PR-monitor suite (including the
+# adaptive automatic-refresh and monitor tier tests) drives both keyed jobs
+# end to end. Without these entries, changes to the job implementations ran
+# only intent-services and intent-app, and the adaptive refresh e2e failed for
+# the first time in the merge queue (intentd#4219, run 48017515067).
+crates/intent-services/src/pr_refresh_job.rs          intentd::suite_wss_repo  e2e_wss_pr_monitor::adaptive
+crates/intent-services/src/idle_pr_refresh.rs         intentd::suite_wss_repo  e2e_wss_pr_monitor::adaptive
+crates/intent-services/src/pr_monitor_job.rs          intentd::suite_wss_repo  e2e_wss_pr_monitor
+crates/intent-services/src/pr_monitor.rs              intentd::suite_wss_repo  e2e_wss_pr_monitor
+crates/intent-store/src/pr_refresh_job_repo.rs        intentd::suite_wss_repo  e2e_wss_pr_monitor::adaptive
+crates/intent-store/src/pr_monitor_job_repo.rs        intentd::suite_wss_repo  e2e_wss_pr_monitor
+
 # Source readers: tests that read another crate's source text (scan it or run
 # it). A change to that source selects only its own crate, so each reader is
 # mapped from the files it reads. changed-tests.sh keeps this section

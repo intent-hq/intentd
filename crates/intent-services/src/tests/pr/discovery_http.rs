@@ -1807,11 +1807,12 @@ async fn automatic_http_admission_and_cache_use_each_workspace_tier() {
         let svc = svc
             .with_source_control(api.sc())
             .with_pr_monitor_poll_seconds(60);
-        let clock = (time::OffsetDateTime::now_utc() - time::Duration::seconds(idle))
+        let clock = intent_store::JobTestClock::start(svc.store().clone());
+        let stamp = (time::OffsetDateTime::now_utc() - time::Duration::seconds(idle))
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap();
         sqlx::query("UPDATE workspace SET last_content_activity = ? WHERE id = ?")
-            .bind(&clock)
+            .bind(&stamp)
             .bind(&ws.0)
             .execute(svc.store().write_pool())
             .await
@@ -1827,7 +1828,10 @@ async fn automatic_http_admission_and_cache_use_each_workspace_tier() {
         // admission, and the exact active/idle interval admits fresh HTTP.
         svc.pr_discovery
             .age_entries(std::time::Duration::from_secs(interval));
-        svc.age_pr_refresh_job(&ws, interval - 10).await;
+        clock
+            .advance(std::time::Duration::from_secs(interval - 10))
+            .await
+            .unwrap();
         intent_core::with_caller(
             owner_caller(&svc).await,
             svc.pr_refresh_automatic(ws.clone()),
@@ -1835,7 +1839,10 @@ async fn automatic_http_admission_and_cache_use_each_workspace_tier() {
         .await
         .unwrap();
         assert_eq!(api.requests.lock().unwrap().len(), 2);
-        svc.age_pr_refresh_job(&ws, 10).await;
+        clock
+            .advance(std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
         intent_core::with_caller(owner_caller(&svc).await, svc.pr_refresh_automatic(ws))
             .await
             .unwrap();

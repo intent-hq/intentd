@@ -611,11 +611,7 @@ mod tests {
             assert!(!retired(&f.store, &recent.id).await, "archived 2 days");
             assert!(folder(&recent).is_dir());
 
-            sqlx::query("UPDATE job SET due_at = 0 WHERE kind = ?")
-                .bind(AUTO_RETIRE_JOB)
-                .execute(f.store.write_pool())
-                .await
-                .unwrap();
+            f.store.age_all_jobs(HOUR).await.unwrap();
             let runner = svc.spawn_job_runner(job(), fast()).expect("a runner");
             let second = finished_run(&f.store, first.last_token).await;
             runner.abort();

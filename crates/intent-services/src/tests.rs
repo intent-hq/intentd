@@ -19856,7 +19856,13 @@ pub(crate) mod pr {
         healthy.updated_at = now_iso();
         svc.store().insert_workspace(&healthy).await.expect("ws2");
         // Due jobs run in due-time order (ties by random workspace id).
-        svc.age_pr_refresh_job(&hung_id, 10).await;
+        svc.store()
+            .make_job_due_before(
+                (crate::pr_refresh_job::PR_REFRESH_JOB, hung_id.as_str()),
+                (crate::pr_refresh_job::PR_REFRESH_JOB, healthy_id.as_str()),
+            )
+            .await
+            .unwrap();
 
         svc.run_due_pr_refresh_jobs().await;
 
@@ -23273,9 +23279,11 @@ pub(crate) mod pr {
         // The next runs are still inside the pause window: zero forge
         // calls, one probe each for the early lift (no `remaining` →
         // deadline kept).
-        for id in &ids {
-            svc.age_pr_refresh_job(id, 3600).await;
-        }
+        let clock = intent_store::JobTestClock::start(svc.store().clone());
+        clock
+            .advance(std::time::Duration::from_secs(3600))
+            .await
+            .unwrap();
         assert_eq!(svc.run_due_pr_refresh_jobs().await, 2);
         assert_eq!(sc.seen_get_pr.lock().unwrap().len(), 1);
         assert_eq!(*sc.seen_reset_probes.lock().unwrap(), 4);
@@ -23322,8 +23330,12 @@ pub(crate) mod pr {
             ..Default::default()
         });
         let svc = svc.with_source_control(recovered.clone());
+        let clock = intent_store::JobTestClock::start(svc.store().clone());
         assert_eq!(svc.run_due_pr_refresh_jobs().await, 0, "not due yet");
-        svc.age_pr_refresh_job(&ws_id, 3600).await;
+        clock
+            .advance(std::time::Duration::from_secs(3600))
+            .await
+            .unwrap();
         assert_eq!(svc.run_due_pr_refresh_jobs().await, 1);
         assert_eq!(
             *recovered.seen_get_pr.lock().unwrap(),
@@ -23424,7 +23436,13 @@ pub(crate) mod pr {
         let svc = Services::new_isolated(store).with_source_control(sc.clone());
         // Due jobs run in due-time order (ties by random workspace id), so
         // make the first workspace's row due earliest.
-        svc.age_pr_refresh_job(&ids[0], 10).await;
+        svc.store()
+            .make_job_due_before(
+                (crate::pr_refresh_job::PR_REFRESH_JOB, ids[0].as_str()),
+                (crate::pr_refresh_job::PR_REFRESH_JOB, ids[1].as_str()),
+            )
+            .await
+            .unwrap();
 
         svc.run_due_pr_refresh_jobs().await;
         assert_eq!(
