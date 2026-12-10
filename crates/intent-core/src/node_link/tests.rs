@@ -97,9 +97,11 @@ fn the_daemon_to_daemon_link_speaks_protocols_7_to_16() {
     // homes, 20 run exit reasons, 21 the provider session `_meta`, 22 the
     // setup retry, 23 `forge` in a home, 24 the GitLab token and forge, 25
     // delegated node invites, 26 agent background workers, 27 steering a
-    // running turn; a protocol-7 peer still binds and runs agents.
-    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 27 });
+    // running turn, 28 resending a steer whose answer was lost; a
+    // protocol-7 peer still binds and runs agents.
+    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 28 });
     assert_eq!(STEERING_PROTOCOL, 27);
+    assert_eq!(STEER_RESEND_PROTOCOL, 28);
     assert_eq!(SETUP_RETRY_PROTOCOL, 22);
     assert_eq!(HOME_FORGE_PROTOCOL, 23);
     assert_eq!(GITLAB_FORGE_PROTOCOL, 24);

@@ -505,6 +505,24 @@ pub struct Shared {
     shutdown: watch::Sender<bool>,
 }
 
+/// How many times a steer whose answer a link drop lost is resent
+/// (nodeProtocol 28).
+const STEER_RESENDS: u32 = 2;
+
+/// Whether a steer left unanswered on a link may be resent on the next one.
+/// A link still open may answer late, and a machine below nodeProtocol 28
+/// injects every frame it gets: a resend there could repeat the content.
+fn may_resend_steer(link_closed: bool, protocol: u32, resends: u32) -> bool {
+    link_closed
+        && protocol >= intent_core::node_link::STEER_RESEND_PROTOCOL
+        && resends < STEER_RESENDS
+}
+
+/// How long past the first answer's wait a lost steer may still be resent
+/// and answered. With the 20 s first wait the whole steer stays under the
+/// app's 30 s request timeout.
+const STEER_RESEND_WINDOW: Duration = Duration::from_secs(5);
+
 impl Shared {
     /// The head's domain, when this connector has it.
     pub fn inbound(&self) -> Option<&Arc<dyn NodeInbound>> {
@@ -1535,36 +1553,76 @@ impl Shared {
     }
 
     /// Ask the machine to add `prompt` to `agent_id`'s running turn
-    /// (nodeProtocol 27) and wait at most `wait` for its answer.
+    /// (nodeProtocol 27), waiting at most `wait` for its answer.
+    ///
+    /// A link that closes before the answer leaves the outcome unknown: the
+    /// machine may already have injected the content. On nodeProtocol 28 the
+    /// same request id is then resent on the next link, and the machine
+    /// answers a request id it has seen with its first answer, so the content
+    /// reaches the turn once. Resends happen only on a new link and within
+    /// [`STEER_RESEND_WINDOW`] past `wait`; a link that stays open without
+    /// answering, or a machine below 28, ends the steer with an error and the
+    /// caller queues the content.
     pub(crate) async fn steer(
         &self,
         agent_id: &AgentId,
         prompt: Vec<serde_json::Value>,
         wait: Duration,
     ) -> Result<intent_core::node_link::SteerReply> {
-        let request_id = intent_core::node_link::LinkId::new_v4();
-        let (tx, rx) = oneshot::channel();
-        lock(&self.steer_waiters).insert(request_id, tx);
-        let reply = async {
-            self.send(&LinkFrame::Steer(intent_core::node_link::SteerRequest {
-                request_id,
-                agent_id: agent_id.clone(),
-                prompt,
-            }))
-            .await?;
-            tokio::time::timeout(wait, rx)
+        let request = intent_core::node_link::SteerRequest {
+            request_id: intent_core::node_link::LinkId::new_v4(),
+            agent_id: agent_id.clone(),
+            prompt,
+        };
+        let start = tokio::time::Instant::now();
+        let mut answer_by = start + wait;
+        let give_up_by = answer_by + STEER_RESEND_WINDOW;
+        // Never sent: queueing the content cannot repeat it.
+        let mut link = self
+            .current_link()
+            .ok_or_else(|| Error::Internal(link::codes::UNAVAILABLE.into()))?;
+        let mut resends = 0;
+        loop {
+            let (tx, rx) = oneshot::channel();
+            lock(&self.steer_waiters).insert(request.request_id, tx);
+            // The deadline covers the send too: a full outbound queue waits
+            // for capacity with no bound of its own.
+            let answer = tokio::time::timeout_at(answer_by, async {
+                link.send(&LinkFrame::Steer(request.clone())).await?;
+                rx.await
+                    .map_err(|_| Error::Internal(link::codes::CLOSED.into()))
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Internal(format!(
+                    "{}: the machine did not answer the steer",
+                    link::codes::TIMEOUT
+                )))
+            });
+            lock(&self.steer_waiters).remove(&request.request_id);
+            let error = match answer {
+                Ok(reply) => return Ok(reply),
+                Err(error) => error,
+            };
+            if !may_resend_steer(link.is_closed(), link.protocol(), resends) {
+                return Err(error);
+            }
+            let ended = link.binding().generation;
+            let remaining = give_up_by.saturating_duration_since(tokio::time::Instant::now());
+            let Some(next) = self
+                .link_within(remaining)
                 .await
-                .map_err(|_| {
-                    Error::Internal(format!(
-                        "{}: the machine did not answer the steer",
-                        link::codes::TIMEOUT
-                    ))
-                })?
-                .map_err(|_| Error::Internal(link::codes::CLOSED.into()))
+                .filter(|next| next.binding().generation != ended)
+                .filter(|next| next.protocol() >= intent_core::node_link::STEER_RESEND_PROTOCOL)
+                .filter(|_| tokio::time::Instant::now() < give_up_by)
+            else {
+                return Err(error);
+            };
+            tracing::debug!(agent = %agent_id, %error, "remote steer lost to a link drop; resending");
+            link = next;
+            answer_by = give_up_by;
+            resends += 1;
         }
-        .await;
-        lock(&self.steer_waiters).remove(&request_id);
-        reply
     }
 
     /// End every live agent sink with `error` and notify `inbound` that each
@@ -4570,5 +4628,32 @@ mod revive_tests {
             run(|_| ConnectFailure::Revoked(Vec::new()), |_| true).await;
         assert!(!unreachable);
         assert_eq!((dials, revives), (1, 0));
+    }
+}
+
+#[cfg(test)]
+mod steer_resend_tests {
+    use super::*;
+    use intent_core::node_link::STEER_RESEND_PROTOCOL;
+
+    /// Review of intentd#4281: a lost steer is resent only after its link
+    /// closed, only to a machine that dedupes request ids, and at most
+    /// [`STEER_RESENDS`] times.
+    #[test]
+    fn a_steer_is_resent_only_after_a_close_to_a_deduping_machine() {
+        assert!(may_resend_steer(true, STEER_RESEND_PROTOCOL, 0));
+        assert!(
+            !may_resend_steer(false, STEER_RESEND_PROTOCOL, 0),
+            "a quiet open link may still answer"
+        );
+        assert!(
+            !may_resend_steer(true, STEER_RESEND_PROTOCOL - 1, 0),
+            "a protocol-27 machine injects every frame"
+        );
+        assert!(!may_resend_steer(
+            true,
+            STEER_RESEND_PROTOCOL,
+            STEER_RESENDS
+        ));
     }
 }
