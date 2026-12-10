@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.408] - 2026-12-10
+
+### 🚀 Features
+
+- *(executor)* Automatically purge idle remote runner workspaces ([#4301](https://github.com/intent-hq/intentd/pull/4301))
+
+### 🐛 Bug Fixes
+
+- *(orchestrator)* Count guest connections in the store across processes ([#4304](https://github.com/intent-hq/intentd/pull/4304))
+- Record a hook run's outcome in one transaction ([#4306](https://github.com/intent-hq/intentd/pull/4306))
+
+
 ## [0.11.407] - 2026-12-10
 
 ### 📚 Documentation
