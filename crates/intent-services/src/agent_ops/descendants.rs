@@ -3,7 +3,7 @@
 //! subtree. `stop` retires the subtree (the conversations stay and the user
 //! can restore them); `delete` removes it. Both end each agent where it
 //! runs: a local provider is killed, a remote agent gets its final stop on
-//! its machine, and an E2B sandbox started for the agent is deleted.
+//! its machine, and a cloud sandbox started for the agent is deleted.
 
 use intent_core::{AgentId, Error, Result};
 use intent_store::AgentSessionSummary;
