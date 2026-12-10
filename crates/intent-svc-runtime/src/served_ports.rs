@@ -32,11 +32,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// Set by the dev app and stack sandboxes on a Vite server that proxies to
 /// the daemon's socket with full authority; a tree carrying it is never
 /// guest-shareable.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) const DAEMON_BRIDGE_ENV: &str = "INTENT_DEV_DAEMON_BRIDGE";
 
 /// Whether a NUL-separated environment block turns the daemon bridge on:
 /// any `INTENT_DEV_DAEMON_BRIDGE=` entry whose value is neither empty nor
 /// `0`.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) fn bridge_enabled(environ: &[u8]) -> bool {
     let mut prefix = DAEMON_BRIDGE_ENV.as_bytes().to_vec();
     prefix.push(b'=');
@@ -47,10 +49,7 @@ pub(crate) fn bridge_enabled(environ: &[u8]) -> bool {
 }
 
 /// One tree process's environment, as far as it could be read.
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos")),
-    expect(dead_code, reason = "no environment reader on this platform")
-)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 enum Environ {
     Read(Vec<u8>),
     /// The process exited before it could be read: it serves nothing.
@@ -59,10 +58,7 @@ enum Environ {
 }
 
 /// Whether one tree process keeps the whole tree from being shared.
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos")),
-    expect(dead_code, reason = "no environment reader on this platform")
-)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn blocks_sharing(environ: Environ) -> bool {
     match environ {
         Environ::Read(block) => bridge_enabled(&block),
@@ -701,7 +697,7 @@ mod macos {
                 mib.as_mut_ptr(),
                 2,
                 std::ptr::from_mut(&mut argmax).cast(),
-                &mut size,
+                std::ptr::from_mut(&mut size),
                 std::ptr::null_mut(),
                 0,
             )
@@ -718,7 +714,7 @@ mod macos {
                 mib.as_mut_ptr(),
                 3,
                 buf.as_mut_ptr().cast(),
-                &mut size,
+                std::ptr::from_mut(&mut size),
                 std::ptr::null_mut(),
                 0,
             )

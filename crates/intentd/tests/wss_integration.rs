@@ -20,6 +20,7 @@ mod discussion;
 mod git_commit_removal;
 #[path = "wss_integration/guest_roles.rs"]
 mod guest_roles;
+#[cfg(target_os = "linux")]
 #[path = "wss_integration/guest_service_preview.rs"]
 mod guest_service_preview;
 #[path = "wss_integration/host_roles.rs"]

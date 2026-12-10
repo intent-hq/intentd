@@ -2,7 +2,8 @@
 //! a workspace guest reaches, through `/tunnel?workspaceId=<id>`, only the
 //! ports a running service script of that workspace serves (`servedPorts`),
 //! each `OPEN` checked fresh, and loses an established stream when the port
-//! stops being served.
+//! stops being served. Linux only (declared under `cfg(target_os = "linux")`):
+//! the test reads a detached server's survival through `/proc`-backed tools.
 use super::*;
 use intent_core::WorkspaceRole;
 use intent_transport::tunnel::{Frame, NOT_SHARED};
@@ -121,7 +122,6 @@ async fn await_served_ports(srv: &Server, ws: &WorkspaceId, id: &str, want: Opti
     panic!("servedPorts never became {want:?}: {last}");
 }
 
-#[cfg(target_os = "linux")]
 #[intent_test_macros::daemon_test]
 async fn guest_service_preview_tunnel_reaches_only_served_ports() {
     let Some(node) = intent_providers::resolve_on_path("node") else {
