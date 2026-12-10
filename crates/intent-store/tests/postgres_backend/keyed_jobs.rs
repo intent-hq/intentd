@@ -403,6 +403,59 @@ parity_test!(
     }
 );
 
+// A run-now call dropped after it started a run (before the run) frees the
+// lease by the acquire's id: another handle takes the key at once, the row
+// keeps the started attempt and its retry time, and the dropped call's
+// lease records nothing more.
+parity_test!(
+    a_started_runs_lease_is_released_by_its_acquire_id,
+    |store, tenant, db| {
+        let kinds: &[&str] = &["test.run-now"];
+        let cap = JobCap { kinds, cap: 4 };
+        let other = second_handle(&store, tenant, db).await;
+        store
+            .ensure_keyed_job("test.run-now", "k", Duration::ZERO, Some(HOUR), None)
+            .await
+            .unwrap();
+        let id = JobLeaseId::new();
+        let lease = store
+            .acquire_class_job_lease_as("test.run-now", "k", TTL, cap, &id)
+            .await
+            .unwrap()
+            .expect("the key is free");
+        store
+            .start_job(&lease, HOUR)
+            .await
+            .unwrap()
+            .expect("the row is due");
+
+        store
+            .release_job_lease_by_id("test.run-now", "k", &id)
+            .await
+            .unwrap();
+        let successor = other
+            .acquire_class_job_lease("test.run-now", "k", TTL, cap)
+            .await
+            .unwrap()
+            .expect("the released key is free at once");
+        let status = other
+            .job_status("test.run-now", "k")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.attempt, 1, "the start's attempt stays");
+        assert_about(status.due_in, HOUR, "due at the started run's retry time");
+        let finished = store
+            .finish_job(&lease, JobResult::Done { next: None })
+            .await;
+        assert!(
+            matches!(finished, Err(Error::LeaseLost(_))),
+            "the released lease records nothing: {finished:?}"
+        );
+        other.release_lease(successor).await.unwrap();
+    }
+);
+
 /// A keyed kind over test resources: each `test.resource` row (an ordinary
 /// job row, standing in for a resource table) keeps a `test.keyed` row of
 /// the same key.
