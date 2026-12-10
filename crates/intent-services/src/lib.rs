@@ -20897,6 +20897,9 @@ impl WorkspaceApi for Services {
             // `script.output` `cursor: true` and positioned `script:output`
             // events (§5.8 output cursors).
             caps.insert("scriptOutputCursor".into(), serde_json::json!(1));
+            // Guest service preview: `/tunnel?workspaceId=` for workspace
+            // guests and `servedPorts` on script runtime state.
+            caps.insert("guestServicePreview".into(), serde_json::json!(1));
             // Conversation goal (§5.5): `/goal`, `agent.setGoal` and the
             // per-turn goal block.
             caps.insert("conversationGoal".into(), serde_json::json!(1));
@@ -37786,6 +37789,48 @@ impl WorkspaceApi for Services {
         principal_id: intent_core::PrincipalId,
     ) -> BoxFuture<'_, Result<intent_core::HostRole>> {
         Box::pin(async move { self.store.get_host_role(&principal_id).await })
+    }
+
+    fn guest_preview_admit(
+        &self,
+        principal_id: intent_core::PrincipalId,
+        workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.guest_preview_member(&principal_id, &workspace_id)
+                .await
+        })
+    }
+
+    fn guest_preview_port_allowed(
+        &self,
+        principal_id: intent_core::PrincipalId,
+        workspace_id: WorkspaceId,
+        port: u16,
+    ) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            match self.guest_preview_member(&principal_id, &workspace_id).await {
+                Ok(()) => {}
+                Err(Error::Forbidden(_) | Error::NotFound(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+            let workspace = match self.store.get_workspace(&workspace_id).await {
+                Ok(workspace) => workspace,
+                Err(Error::NotFound(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            if workspace.archived
+                || workspace.is_retired()
+                || workspace.status == WorkspaceStatus::Deleted
+            {
+                return Ok(false);
+            }
+            Ok(self
+                .ports
+                .runtime()
+                .script_serves_port(self, workspace_id, port)
+                .await)
+        })
     }
 
     // ========================================================================

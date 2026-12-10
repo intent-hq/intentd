@@ -210,6 +210,28 @@ impl Services {
         }
     }
 
+    /// Guest preview tunnel (`guestServicePreview: 1`): `principal_id` is a
+    /// current member of `workspace_id`, read from the durable membership
+    /// row on every call (a role cached at admission is never a grant).
+    /// The chief workspace has no guests.
+    pub(crate) async fn guest_preview_member(
+        &self,
+        principal_id: &PrincipalId,
+        workspace_id: &WorkspaceId,
+    ) -> Result<()> {
+        if workspace_id.is_chief() {
+            return Err(Error::Forbidden("not a member of this workspace".into()));
+        }
+        match self
+            .store
+            .get_workspace_member_role(workspace_id, principal_id)
+            .await?
+        {
+            Some(_) => Ok(()),
+            None => Err(Error::Forbidden("not a member of this workspace".into())),
+        }
+    }
+
     /// Host owner/member capability for creating an ordinary workspace,
     /// including on an empty host. Re-read durable membership on every call:
     /// a connection's admitted role cannot survive removal as a cached grant.

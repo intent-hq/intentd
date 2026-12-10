@@ -67,6 +67,9 @@ const AUTO_RESTART_MAX_RETRIES: u32 = 5;
 pub(crate) const AUTO_START_MONITOR_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 /// How often the streamer polls for a natural process exit (mirrors `terminal_ops`).
 const EXIT_POLL: Duration = Duration::from_millis(25);
+/// How often a running service's `servedPorts` is re-read from the host's
+/// listening sockets (`guestServicePreview: 1`).
+const SERVED_PORTS_POLL: Duration = Duration::from_secs(2);
 /// `exitCode` sentinel written whenever a run ends without an observable
 /// status: the terminal state is total — `exited` always carries a code — and
 /// `-1` (impossible for a real process) marks the code as unknown; `error`
@@ -2513,6 +2516,7 @@ impl ScriptManager {
             m.state.stopped_at = None;
             m.state.error = None;
             m.state.detected_url = None;
+            m.state.served_ports = None;
             Some(m.state.clone())
         };
         let def = m.def.clone();
@@ -2671,6 +2675,7 @@ impl ScriptManager {
                         let previous_status = m.state.status;
                         if m.state.status != ScriptStatus::Running {
                             m.state.status = ScriptStatus::Idle;
+                            m.state.served_ports = None;
                         }
                         let mut dismissed = m.state.previously_running.take().is_some();
                         if std::mem::take(&mut m.lost_at_daemon_stop) {
@@ -2909,6 +2914,7 @@ impl ScriptManager {
             m.state.restart_count = 0;
             m.stopped_by_user = false;
             m.state.status = ScriptStatus::Restarting;
+            m.state.served_ports = None;
             m.state.clone()
         };
         self.emit_state_locked(workspace_id, script_id, &state)
@@ -3297,6 +3303,7 @@ impl ScriptManager {
                 };
                 m.state.restart_count += 1;
                 m.state.status = ScriptStatus::Restarting;
+                m.state.served_ports = None;
                 m.state.restart_count
             };
             self.emit_state_for(&ws, &script_id, generation).await;
@@ -3363,6 +3370,15 @@ impl ScriptManager {
         }
         let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + EXIT_POLL, EXIT_POLL);
         poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // A service's served ports: the first read soon after launch, then
+        // every `SERVED_PORTS_POLL`. A home run's process is on another
+        // machine, so it never reports any.
+        let track_ports = detect_url && !self.home_ptys.lock().unwrap().contains(&pty_id);
+        let mut ports_poll = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_millis(250),
+            SERVED_PORTS_POLL,
+        );
+        ports_poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let ended_at = loop {
             tokio::select! {
                 biased;
@@ -3370,6 +3386,9 @@ impl ScriptManager {
                     if !matches!(self.pty.try_exit(pty_id), Ok(None)) {
                         break Instant::now();
                     }
+                }
+                _ = ports_poll.tick(), if track_ports => {
+                    self.refresh_served_ports(ws, script_id, generation, pty_id).await;
                 }
                 recv = live.recv() => match recv {
                     Ok(chunk) => {
@@ -3417,6 +3436,80 @@ impl ScriptManager {
             tracing::warn!(%error,"monitor EOF failed");
         }
         (tail.exit, ended_at)
+    }
+
+    /// Re-read which ports this run's process tree serves and, when the set
+    /// changed, store it and emit `script:state` (§5.8 "Served ports"). Only
+    /// a still-`running` entry of the same generation and PTY is updated, so
+    /// a late read can never resurrect the field after an exit.
+    async fn refresh_served_ports(
+        &self,
+        ws: &WorkspaceId,
+        script_id: &str,
+        generation: u64,
+        pty_id: PtyId,
+    ) {
+        let Some(pid) = self.pty.pid(pty_id) else {
+            return;
+        };
+        let ports = tokio::task::spawn_blocking(move || {
+            crate::served_ports::Snapshot::take().map(|snapshot| snapshot.served_by(pid))
+        })
+        .await
+        .ok()
+        .flatten()
+        .filter(|ports| !ports.is_empty());
+        let publication = self.locks.publication_lock(script_id);
+        let _publishing = publication.lock().await;
+        let state = {
+            let mut guard = self.scripts.lock().unwrap();
+            let Some(m) = guard
+                .get_mut(&(ws.clone(), script_id.to_string()))
+                .filter(|m| {
+                    m.generation == generation
+                        && m.pty_id == Some(pty_id)
+                        && m.state.status == ScriptStatus::Running
+                })
+            else {
+                return;
+            };
+            if m.state.served_ports == ports {
+                return;
+            }
+            m.state.served_ports = ports;
+            m.state.clone()
+        };
+        self.emit_state_locked(ws, script_id, &state).await;
+    }
+
+    /// Whether a running local service script of `ws` owns the socket that
+    /// accepts `127.0.0.1:<port>`, evaluated fresh against the host's
+    /// listening sockets (the guest preview tunnel's per-`OPEN` check).
+    pub(crate) async fn service_serves_port(&self, ws: &WorkspaceId, port: u16) -> bool {
+        let roots: Vec<u32> = {
+            let home = self.home_ptys.lock().unwrap().clone();
+            self.scripts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((w, _), m)| {
+                    w == ws
+                        && m.def.mode == ScriptMode::Service
+                        && m.state.status == ScriptStatus::Running
+                        && m.pty_id.is_some_and(|id| !home.contains(&id))
+                })
+                .filter_map(|(_, m)| m.pty_id.and_then(|id| self.pty.pid(id)))
+                .collect()
+        };
+        if roots.is_empty() {
+            return false;
+        }
+        tokio::task::spawn_blocking(move || {
+            crate::served_ports::Snapshot::take()
+                .is_some_and(|snapshot| roots.iter().any(|&root| snapshot.serves(root, port)))
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Scan a chunk for the first local dev-server URL; on a first hit, latch it
@@ -3550,6 +3643,7 @@ impl ScriptManager {
                     m.state.stopped_at = None;
                     m.state.error = None;
                     m.state.detected_url = None;
+                    m.state.served_ports = None;
                     m.state.previously_running = None;
                     Ok(m.state.clone())
                 }
@@ -3603,6 +3697,7 @@ impl ScriptManager {
                 .get_mut(&(ws.clone(), script_id.to_string()))
                 .filter(|m| m.generation == generation)?;
             m.state.status = ScriptStatus::Exited;
+            m.state.served_ports = None;
             let code = terminal_exit_code(exit.as_ref());
             m.state.exit_code = Some(code);
             m.state.exit_reason = exit
@@ -3715,6 +3810,7 @@ impl ScriptManager {
                 };
             } else {
                 m.state.status = ScriptStatus::Exited;
+                m.state.served_ports = None;
                 m.state.exit_code = Some(EXIT_CODE_UNOBSERVABLE);
                 m.state.error = Some(err.to_string());
                 m.state.stopped_at = Some(now_iso());

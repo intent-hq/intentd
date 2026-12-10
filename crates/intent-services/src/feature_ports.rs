@@ -301,6 +301,21 @@ impl TransferPort for UnavailableTransfer {
 /// name it backs; the remaining methods are the entry points core code
 /// (the browser-client pin, workspace creation) reaches the runtime through.
 pub trait RuntimePort: Send + Sync + 'static {
+    /// Guest preview tunnel (`guestServicePreview: 1`): whether a running
+    /// local service script of `workspace_id` owns the socket that accepts
+    /// `127.0.0.1:<port>`, evaluated fresh from the host's listening
+    /// sockets. Not an RPC and not caller-gated: the transport checks the
+    /// guest's membership first. Without the runtime, nothing is served.
+    fn script_serves_port<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: WorkspaceId,
+        port: u16,
+    ) -> BoxFuture<'a, bool> {
+        let _ = (svc, workspace_id, port);
+        Box::pin(async { false })
+    }
+
     fn script_list<'a>(
         &'a self,
         svc: &'a Services,

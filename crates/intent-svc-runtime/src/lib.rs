@@ -25,6 +25,7 @@ mod script_monitor;
 mod script_ops;
 mod script_output_cleanup;
 mod script_output_store;
+mod served_ports;
 mod setup_runner;
 mod terminal_ops;
 

@@ -1222,18 +1222,34 @@ impl WsInner {
         if path == "/tunnel" && self.api.is_replica() {
             return reject(&mut stream, 403, "Forbidden").await;
         }
-        // Members have the owner's loopback preview reach. Workspace guests
-        // remain refused; hello fields cannot alter credential-derived authority.
-        if path == "/tunnel"
-            && matches!(
-                caller.as_ref(),
-                Some(Caller::Wire {
-                    host_role: intent_core::HostRole::Guest,
-                    ..
-                })
-            )
-        {
-            return reject(&mut stream, 403, "Forbidden").await;
+        // Members have the owner's loopback preview reach and ignore
+        // `workspaceId`. A workspace guest is admitted only with
+        // `workspaceId` naming a workspace it is a current member of
+        // (`guestServicePreview: 1`); the connection stays bound to that
+        // workspace, and each `OPEN` is checked fresh. Hello fields cannot
+        // alter credential-derived authority.
+        let mut guest_workspace = None;
+        if path == "/tunnel" {
+            if let Some(Caller::Wire {
+                principal_id,
+                host_role: intent_core::HostRole::Guest,
+            }) = caller.as_ref()
+            {
+                let Some(workspace_id) = crate::auth::query_param(target, "workspaceId")
+                    .map(intent_core::WorkspaceId::from)
+                else {
+                    return reject(&mut stream, 403, "Forbidden").await;
+                };
+                if self
+                    .api
+                    .guest_preview_admit(principal_id.clone(), workspace_id.clone())
+                    .await
+                    .is_err()
+                {
+                    return reject(&mut stream, 403, "Forbidden").await;
+                }
+                guest_workspace = Some(workspace_id);
+            }
         }
         // Guest connection caps: a per-principal credential takes a
         // listener-wide seat (`sharing.maxGuestConnections`) and one of its
@@ -1307,6 +1323,7 @@ impl WsInner {
                 guest,
                 revocations,
                 admitted.and_then(|c| c.rotation),
+                guest_workspace,
             );
         } else {
             self.spawn_connection(ws, caller, guest, revocations, admitted);
@@ -1399,6 +1416,7 @@ impl WsInner {
         guest: Option<GuestAdmission>,
         revocations: Option<tokio::sync::broadcast::Receiver<intent_core::PrincipalRevocation>>,
         rotation: Option<crate::auth::LegacyRotation>,
+        guest_workspace: Option<intent_core::WorkspaceId>,
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -1415,6 +1433,22 @@ impl WsInner {
             let last_pong = last_pong.clone();
             async move {
                 let mut guest = guest;
+                // A guest connection watches its workspace's script and
+                // membership changes, so it can re-check streams it holds.
+                let binding = guest_workspace.map(|workspace_id| crate::tunnel::GuestBinding {
+                    changes: Some(this.bus.subscribe(intent_services::SubscriptionFilter {
+                        event_types: vec![
+                            intent_core::events::SCRIPT_STATE.to_string(),
+                            intent_core::events::SCRIPT_CHANGED.to_string(),
+                            intent_core::events::WORKSPACE_UPDATED.to_string(),
+                            intent_core::events::WORKSPACE_DELETED.to_string(),
+                        ],
+                        workspace_id: Some(workspace_id.to_string()),
+                        batch_window: None,
+                        ..Default::default()
+                    })),
+                    workspace_id,
+                });
                 let authority = caller
                     .filter(|c| !c.is_administrator())
                     .and_then(|c| c.principal_id().cloned())
@@ -1422,6 +1456,7 @@ impl WsInner {
                         api: this.api.clone(),
                         principal_id,
                         revocations,
+                        guest: binding,
                     });
                 let tunnel = crate::tunnel::run_tunnel_connection(
                     ws, cmd_rx, last_pong, limits, authority, rotation,

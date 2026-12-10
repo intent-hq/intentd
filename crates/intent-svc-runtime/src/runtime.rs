@@ -394,6 +394,16 @@ impl RuntimePort for RuntimeFeature {
         })
     }
 
+    fn script_serves_port<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: WorkspaceId,
+        port: u16,
+    ) -> BoxFuture<'a, bool> {
+        let mgr = svc.script_manager();
+        Box::pin(async move { mgr.service_serves_port(&workspace_id, port).await })
+    }
+
     fn script_list<'a>(
         &'a self,
         svc: &'a Services,

@@ -20,6 +20,8 @@ mod discussion;
 mod git_commit_removal;
 #[path = "wss_integration/guest_roles.rs"]
 mod guest_roles;
+#[path = "wss_integration/guest_service_preview.rs"]
+mod guest_service_preview;
 #[path = "wss_integration/host_roles.rs"]
 mod host_roles;
 #[path = "wss_integration/human_attribution.rs"]
