@@ -380,9 +380,13 @@ impl StatusControl {
         let ws = ws.as_deref();
         let tcp = port.is_some();
         // Agents run only on other machines; a local manager, if any, is
-        // counted as `intentd` counts its own.
+        // counted as `intentd` counts its own. A replica hosts no agents and
+        // its agent manager is not the tenant's, so it reports none.
         let services = self.services.upgrade();
-        let manager = services.as_ref().and_then(|s| s.agent_manager());
+        let manager = services
+            .as_ref()
+            .filter(|s| !s.is_replica())
+            .and_then(|s| s.agent_manager());
         let (cpu_percent, load_average, memory_bytes, local_ips, names, workspaces_disk) = {
             let sample = self
                 .sample
