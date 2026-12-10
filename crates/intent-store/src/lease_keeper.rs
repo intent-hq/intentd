@@ -250,7 +250,8 @@ impl LeaseKeeper {
 /// [`LeaseKeeper::loss_for_tests`].
 ///
 /// [`Self::take`] frees the lease and acquires its key as a new holder (a
-/// higher token) through the lease API, on `SQLite` and Postgres alike:
+/// higher token) in one step (`Store::take_lease_for_tests`), on `SQLite`
+/// and Postgres alike, so a standby retrying the key never wins it first:
 /// the keeper's next renewal finds it lost, and on Postgres every guarded
 /// write fails with `Error::LeaseLost` from then on. [`Self::fire`] fires
 /// the keeper's fence now, as that renewal would. [`Self::lose`] does both.
@@ -270,25 +271,20 @@ impl LeaseLoss {
     ///
     /// # Errors
     ///
-    /// As [`Store::release_lease`] and [`Store::acquire_lease`] (or
-    /// [`Store::acquire_job_lease`] for a job lease); `Error::Internal`
-    /// when another holder acquired the freed key first.
+    /// As [`Store::take_lease_for_tests`]; `Error::Internal` when another
+    /// holder has the key (the kept lease was already lost).
     pub async fn take(&self) -> intent_core::Result<Lease> {
-        let (scope, key, ttl) = (self.lease.scope(), self.lease.key(), self.lease.ttl());
-        self.store.release_lease(self.lease.identity()).await?;
-        let taken = match scope.strip_prefix(crate::JOB_LEASE_SCOPE_PREFIX) {
-            Some(kind) => {
-                self.store
-                    .acquire_job_lease(kind, key, ttl, u32::MAX)
-                    .await?
-            }
-            None => self.store.acquire_lease(scope, key, ttl).await?,
-        };
-        taken.ok_or_else(|| {
-            intent_core::Error::Internal(format!(
-                "lease {scope}/{key} was acquired by another holder before the test took it"
-            ))
-        })
+        let (scope, key) = (self.lease.scope(), self.lease.key());
+        // One step (`Store::take_lease_for_tests`): a standby retrying the
+        // key cannot acquire it between the release and the acquire.
+        self.store
+            .take_lease_for_tests(&self.lease)
+            .await?
+            .ok_or_else(|| {
+                intent_core::Error::Internal(format!(
+                    "lease {scope}/{key} was acquired by another holder before the test took it"
+                ))
+            })
     }
 
     /// Fires the keeper's fence now with `reason`, as a renewal that found

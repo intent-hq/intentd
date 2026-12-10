@@ -2468,6 +2468,8 @@ const LEASE_ONLY_USERS: &[(&str, &str)] = &[
     // A job lease freed by its acquire's id (unique per acquire), for a
     // runner cut short before its keeper learnt the token.
     ("lease_release_by_id", "Fence::LeaseRelease"),
+    // Test-support only: a release then an acquire in one transaction.
+    ("lease_take_for_tests", "Fence::LeaseOnly"),
 ];
 
 /// What one source file says about the fence: per function, the
