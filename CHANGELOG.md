@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.415] - 2026-12-10
+
+### 🚀 Features
+
+- *(assistant)* Add diff previews and guide support for editing global instructions ([#4208](https://github.com/intent-hq/intentd/pull/4208))
+
+
 ## [0.11.414] - 2026-12-10
 
 ### 🚀 Features
