@@ -82,7 +82,8 @@ Guests (Participant or Manager) can open previews of the workspace's running ser
 scripts: a `daemon.localhost` or loopback link to a port that a running service script
 of that workspace listens on opens in the workspace browser. Other ports, and ports of
 stopped services, are refused, and an open preview closes when its service stops or
-stops serving the port. Workspace owners and host members keep full reach to the host's
+stops serving the port. A service that bridges to the daemon itself, such as an app or
+stack dev sandbox, is never shared with guests. Workspace owners and host members keep full reach to the host's
 local ports. Older versions may differ: there, port forwarding needs the workspace owner
 or a host member.
 
