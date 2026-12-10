@@ -767,11 +767,17 @@ pub(crate) fn extract_token(authorization: Option<&str>, request_target: &str) -
 /// First `token` query param of a request target, percent-decoded; `None` when
 /// absent or empty (matching `URLSearchParams.get('token')` truthiness).
 fn extract_query_token(request_target: &str) -> Option<String> {
+    query_param(request_target, "token")
+}
+
+/// First `name` query param of a request target, percent-decoded; `None`
+/// when absent or empty (matching `URLSearchParams.get(name)` truthiness).
+pub(crate) fn query_param(request_target: &str, name: &str) -> Option<String> {
     let query = request_target.split_once('?')?.1;
     let query = query.split('#').next().unwrap_or(query);
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if percent_decode(key) == "token" {
+        if percent_decode(key) == name {
             let value = percent_decode(value);
             return if value.is_empty() { None } else { Some(value) };
         }

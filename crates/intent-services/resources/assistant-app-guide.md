@@ -78,6 +78,17 @@ saved scripts. They cannot edit script commands, control raw terminals, run host
 commands, change credentials, or manage sharing. Host membership retains its existing
 authority. Role downgrades apply to subsequent operations on open connections.
 
+Guests (Participant or Manager) can open previews of the workspace's running service
+scripts: a `daemon.localhost` or loopback link to a port that a running service script
+of that workspace listens on opens in the workspace browser. Other ports, and ports of
+stopped services, are refused, and an open preview closes when its service stops or
+stops serving the port. A service that bridges to the daemon itself, such as an app or
+stack dev sandbox, is never shared with guests. Workspace owners and host members keep full reach to the host's
+local ports. Older versions may differ: there, port forwarding needs the workspace owner
+or a host member.
+
+<!-- Sources: packages/intentd/crates/intent-transport/src/{ws,tunnel}.rs; packages/intentd/crates/intent-svc-runtime/src/served_ports.rs; packages/intentd/crates/intent-svc-runtime/src/script_ops.rs. -->
+
 A guest who joined a workspace by invite can leave it from the workspace sidebar's
 **…** menu → **Leave…** (at the bottom of the menu), or from **Settings →
 Collaboration** → **Leave** beside that workspace. Both ask for confirmation, remove

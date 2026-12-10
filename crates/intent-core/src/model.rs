@@ -6555,6 +6555,13 @@ pub struct ScriptRuntimeState {
     /// on the next start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_reason: Option<ExitReason>,
+    /// TCP ports a running service script's process tree serves on IPv4
+    /// loopback, ascending (`guestServicePreview: 1`, §5.8 "Served ports").
+    /// Read from listening sockets, refreshed while the service runs; omitted
+    /// for command scripts, when none are found and when not `running`. It
+    /// grants nothing: the guest tunnel re-checks ownership on every `OPEN`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_ports: Option<Vec<u16>>,
 }
 
 impl Default for ScriptRuntimeState {
@@ -6572,6 +6579,7 @@ impl Default for ScriptRuntimeState {
             previously_running: None,
             started_by: None,
             exit_reason: None,
+            served_ports: None,
         }
     }
 }

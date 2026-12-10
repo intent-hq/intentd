@@ -7096,6 +7096,34 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async { Err(Error::Forbidden("host authority unavailable".into())) })
     }
 
+    /// Transport seam (`guestServicePreview: 1`): admit a workspace guest's
+    /// `/tunnel?workspaceId=<id>` upgrade. `Ok` only while `principal_id` is
+    /// a current member of `workspace_id`; anything else (and the default)
+    /// fails closed.
+    fn guest_preview_admit(
+        &self,
+        principal_id: PrincipalId,
+        workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<()>> {
+        let _ = (principal_id, workspace_id);
+        Box::pin(async { Err(Error::Forbidden("guest service preview unavailable".into())) })
+    }
+
+    /// Transport seam (`guestServicePreview: 1`): whether a guest bound to
+    /// `workspace_id` may open `port` now. Re-read on every `OPEN`: the
+    /// principal is still a member, the workspace is not archived, and a
+    /// running service script of the workspace owns the socket that accepts
+    /// `127.0.0.1:<port>`. The default serves nothing.
+    fn guest_preview_port_allowed(
+        &self,
+        principal_id: PrincipalId,
+        workspace_id: WorkspaceId,
+        port: u16,
+    ) -> BoxFuture<'_, Result<bool>> {
+        let _ = (principal_id, workspace_id, port);
+        Box::pin(async { Ok(false) })
+    }
+
     /// `linear.authStatus`: validate the resolved Linear API key via the GraphQL
     /// `viewer` probe and report `{ authenticated, login?, scopes }`. The key is
     /// never returned. A missing/invalid key surfaces as `Internal` (PROTOCOL

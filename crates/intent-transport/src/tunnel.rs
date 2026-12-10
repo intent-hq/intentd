@@ -390,16 +390,40 @@ struct OutboundFrame {
     frame: Frame,
 }
 
-/// Drive one `/tunnel` WebSocket connection: decode inbound mux frames,
-/// spawn/feed per-stream relay tasks, drain their outbound frames to the
-/// socket, answer pings, and honour heartbeat/shutdown control commands.
-/// All remaining stream tasks are aborted when the connection ends.
+/// `OPEN_ERR` message for a port a guest connection may not reach
+/// (`guestServicePreview: 1`).
+pub const NOT_SHARED: &str = "not-shared";
+
+/// How often a guest connection re-checks its membership and the ports of
+/// its open streams even without a workspace event (a backstop for a lagged
+/// event feed).
+const GUEST_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// Workspace events arriving within this window are coalesced into one
+/// re-check.
+const GUEST_RECHECK_COALESCE: Duration = Duration::from_millis(100);
+
+/// The credential-bound principal of a non-administrator connection.
 pub(crate) struct MemberAuthority {
     pub api: Arc<dyn intent_core::WorkspaceApi>,
     pub principal_id: intent_core::PrincipalId,
     pub revocations: Option<tokio::sync::broadcast::Receiver<intent_core::PrincipalRevocation>>,
+    /// Set for a workspace guest admitted with `workspaceId`
+    /// (`guestServicePreview: 1`).
+    pub guest: Option<GuestBinding>,
 }
 
+/// A guest connection's workspace binding: every `OPEN` is checked fresh
+/// against it, and its script/membership events trigger a re-check of the
+/// streams already open.
+pub(crate) struct GuestBinding {
+    pub workspace_id: intent_core::WorkspaceId,
+    pub changes: Option<intent_services::Subscription>,
+}
+
+/// Drive one `/tunnel` WebSocket connection: decode inbound mux frames,
+/// spawn/feed per-stream relay tasks, drain their outbound frames to the
+/// socket, answer pings, and honour heartbeat/shutdown control commands.
+/// All remaining stream tasks are aborted when the connection ends.
 pub(crate) async fn run_tunnel_connection<S>(
     ws: WebSocketStream<S>,
     mut cmd_rx: mpsc::Receiver<ConnCmd>,
@@ -415,12 +439,26 @@ pub(crate) async fn run_tunnel_connection<S>(
         Incoming(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
         Outbound(OutboundFrame),
         Command(Option<ConnCmd>),
+        GuestChanged(bool),
+        GuestRecheck,
     }
 
     let (mut sink, mut stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::channel::<OutboundFrame>(OUTBOUND_QUEUE_FRAMES);
     let mut streams: HashMap<u32, StreamHandle> = HashMap::new();
     let inbound_budget = Arc::new(Semaphore::new(INBOUND_BYTES_PER_CONNECTION));
+    // Held apart from `authority` so its event arm and the revocation arm
+    // borrow different values.
+    let mut guest = authority.as_mut().and_then(|a| a.guest.take());
+    let guest_workspace = guest.as_ref().map(|g| g.workspace_id.clone());
+    let mut guest_periodic = tokio::time::interval_at(
+        Instant::now() + GUEST_RECHECK_INTERVAL,
+        GUEST_RECHECK_INTERVAL,
+    );
+    guest_periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let coalesce = tokio::time::sleep(GUEST_RECHECK_COALESCE);
+    tokio::pin!(coalesce);
+    let mut recheck_armed = false;
     loop {
         // Revocation wins over ready work. Ordinary input/output/heartbeats
         // retain fair scheduling: prioritizing a burst of input can overflow
@@ -434,10 +472,38 @@ pub(crate) async fn run_tunnel_connection<S>(
                     incoming = stream.next() => Input::Incoming(incoming),
                     Some(frame) = out_rx.recv() => Input::Outbound(frame),
                     cmd = cmd_rx.recv() => Input::Command(cmd),
+                    changed = async {
+                        guest.as_mut().and_then(|g| g.changes.as_mut()).expect("guarded").recv().await
+                    }, if guest.as_ref().is_some_and(|g| g.changes.is_some()) => Input::GuestChanged(changed.is_some()),
+                    () = &mut coalesce, if recheck_armed => Input::GuestRecheck,
+                    _ = guest_periodic.tick(), if guest.is_some() => Input::GuestRecheck,
                 }
             } => input,
         };
         match input {
+            Input::GuestChanged(live) => {
+                if !live {
+                    // The bus is gone; the periodic re-check carries on.
+                    if let Some(g) = guest.as_mut() {
+                        g.changes = None;
+                    }
+                }
+                if !recheck_armed {
+                    recheck_armed = true;
+                    coalesce
+                        .as_mut()
+                        .reset(Instant::now() + GUEST_RECHECK_COALESCE);
+                }
+            }
+            Input::GuestRecheck => {
+                recheck_armed = false;
+                let (Some(authority), Some(workspace_id)) = (&authority, &guest_workspace) else {
+                    continue;
+                };
+                if !recheck_guest_streams(authority, workspace_id, &mut sink, &mut streams).await {
+                    break;
+                }
+            }
             Input::Revoked(revoked) => {
                 if revoked.is_ok_and(|r| {
                     r.principal_id != authority.as_ref().expect("guarded").principal_id
@@ -475,7 +541,41 @@ pub(crate) async fn run_tunnel_connection<S>(
                             break;
                         }
                     };
-                    if matches!(frame, Frame::Open { .. }) {
+                    if let (Frame::Open { stream_id, port }, Some(authority), Some(workspace_id)) =
+                        (&frame, &authority, &guest_workspace)
+                    {
+                        // A guest's port is checked fresh at every `OPEN`;
+                        // a duplicate id is left to `handle_frame` to refuse.
+                        if !streams.contains_key(stream_id)
+                            && !authority
+                                .api
+                                .guest_preview_port_allowed(
+                                    authority.principal_id.clone(),
+                                    workspace_id.clone(),
+                                    *port,
+                                )
+                                .await
+                                .unwrap_or(false)
+                        {
+                            tracing::info!(
+                                stream_id,
+                                port,
+                                "tunnel OPEN refused: port not served for this guest"
+                            );
+                            let refusal = Frame::OpenErr {
+                                stream_id: *stream_id,
+                                message: NOT_SHARED.to_string(),
+                            };
+                            if sink
+                                .send(Message::Binary(refusal.encode().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    } else if matches!(frame, Frame::Open { .. }) {
                         if let Some(authority) = &authority {
                             if !authority
                                 .api
@@ -547,6 +647,70 @@ pub(crate) async fn run_tunnel_connection<S>(
         handle.abort.abort();
     }
     let _ = sink.close().await;
+}
+
+/// Re-check a guest connection after a workspace change (or on the periodic
+/// backstop): a principal no longer a member closes the connection; every
+/// open stream whose port no running service of the workspace serves any
+/// more is torn down with the final `CLOSE`. A transient failure leaves the
+/// streams for the next re-check. Returns `false` when the connection ends.
+async fn recheck_guest_streams<S>(
+    authority: &MemberAuthority,
+    workspace_id: &intent_core::WorkspaceId,
+    sink: &mut SplitSink<WebSocketStream<S>, Message>,
+    streams: &mut HashMap<u32, StreamHandle>,
+) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if matches!(
+        authority
+            .api
+            .guest_preview_admit(authority.principal_id.clone(), workspace_id.clone())
+            .await,
+        Err(intent_core::Error::Forbidden(_) | intent_core::Error::NotFound(_))
+    ) {
+        let _ = sink
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "workspace membership required".into(),
+            })))
+            .await;
+        return false;
+    }
+    let ports: std::collections::BTreeSet<u16> = streams.values().map(|s| s.port).collect();
+    for port in ports {
+        let allowed = authority
+            .api
+            .guest_preview_port_allowed(authority.principal_id.clone(), workspace_id.clone(), port)
+            .await;
+        if !matches!(allowed, Ok(false)) {
+            continue;
+        }
+        let revoked: Vec<u32> = streams
+            .iter()
+            .filter(|(_, handle)| handle.port == port)
+            .map(|(id, _)| *id)
+            .collect();
+        tracing::info!(
+            port,
+            streams = revoked.len(),
+            "closing guest tunnel streams: port no longer served"
+        );
+        for stream_id in revoked {
+            if let Some(handle) = streams.remove(&stream_id) {
+                handle.abort.abort();
+                if sink
+                    .send(Message::Binary(Frame::Close { stream_id }.encode().into()))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Handle one decoded client frame on the connection loop. Returns `false`
