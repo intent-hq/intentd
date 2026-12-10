@@ -613,6 +613,21 @@ async fn leases_held_by(pool: &PgPool, holder: &str) -> i64 {
         .expect("count the lease rows")
 }
 
+/// The job leases `holder` still holds live, as (kind, key).
+async fn live_job_leases(pool: &PgPool, holder: &str) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT substr(scope, length($3) + 1), lease_key FROM lease \
+         WHERE tenant_id = $1 AND holder = $2 AND starts_with(scope, $3) \
+         AND expires_at > clock_timestamp() ORDER BY scope, lease_key",
+    )
+    .bind(DEFAULT_TENANT)
+    .bind(holder)
+    .bind(intent_store::JOB_LEASE_SCOPE_PREFIX)
+    .fetch_all(pool)
+    .await
+    .expect("read the live job leases")
+}
+
 async fn tenant_holder(pool: &PgPool) -> Option<String> {
     sqlx::query_scalar(
         "SELECT COALESCE(holder, '') FROM lease \
@@ -1689,13 +1704,17 @@ async fn runs_until(orch: &Orch, what: &str, done: impl Fn(&[RunLine]) -> bool) 
 /// 1. A owns the tenant and runs every job that falls due; B, a replica,
 ///    runs none (no run line, no job runner, no lease) while it serves a
 ///    write that A reads back.
-/// 2. A stops with a handoff; every scheduled job row is made due at once
-///    (the rows move with the clock, not the test's sleep), and B, which
-///    claims the tenant, runs every one of them.
+/// 2. A stops with a handoff and leaves no live job lease (a run it cut
+///    short released its lease, so no job waits out a TTL); every job row,
+///    and every job A held a lease on, is made due at once (the rows move
+///    with the clock, not the test's sleep), and B, which claims the
+///    tenant, runs every one of them and each counter hook at least once.
 /// 3. No run happens twice: each run's job lease token is unique across
 ///    both logs, and each job's tokens are all A's, then all B's.
 /// 4. Each counter hook's carried state equals its run count, so no hook
-///    run was lost or applied twice across the handoff.
+///    run was lost or applied twice across the handoff. B keeps running
+///    while the checks read: a run records its count and state in one
+///    write. B then stops cleanly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[expect(clippy::too_many_lines, reason = "one scenario, four checked steps")]
 async fn the_owner_runs_the_jobs_and_its_successor_runs_every_pending_one() {
@@ -1819,6 +1838,12 @@ async fn the_owner_runs_the_jobs_and_its_successor_runs_every_pending_one() {
         "A stops cleanly:\n{}",
         a.text()
     );
+    let leased_at_handoff = live_job_leases(&pool, "orch-a").await;
+    assert!(
+        leased_at_handoff.is_empty(),
+        "A stopped cleanly but left live job leases: {leased_at_handoff:?}\n{}",
+        a.text()
+    );
     b.logged("the replica claimed the tenant: serving it as its owner")
         .await;
     // Every scheduled row falls due now: the rows move, not a sleep. B, a
@@ -1826,7 +1851,7 @@ async fn the_owner_runs_the_jobs_and_its_successor_runs_every_pending_one() {
     // write (`Store::age_all_jobs` is refused with `NotOwner`); the rows move
     // on the database clock, which is the only clock the runner compares.
     // job-due-at: allow — the tenant is owned by another orchestrator process, so the store helpers refuse this test's handle
-    let pending: Vec<(String, String)> = sqlx::query_as(
+    let mut pending: Vec<(String, String)> = sqlx::query_as(
         "UPDATE job SET due_at = clock_timestamp() WHERE tenant_id = $1 AND state = 'scheduled' \
          RETURNING kind, job_key",
     )
@@ -1834,14 +1859,27 @@ async fn the_owner_runs_the_jobs_and_its_successor_runs_every_pending_one() {
     .fetch_all(&pool)
     .await
     .expect("make every job due");
+    // A row a lease held at the handoff waits too (none should: checked
+    // above), so a lease left to lapse would show here as a late run.
+    pending.extend(leased_at_handoff);
+    pending.sort();
+    pending.dedup();
     assert!(
         pending.iter().any(|(kind, _)| kind == hook_kind),
         "the hooks are pending: {pending:?}"
     );
-    runs_until(&b, "ran every pending job", |lines| {
+    runs_until(&b, "ran every pending job and every hook", |lines| {
         pending
             .iter()
             .all(|(kind, key)| !started_of(lines, kind, key).is_empty())
+            && hooks.iter().all(|hook| {
+                lines.iter().any(|l| {
+                    !l.started
+                        && l.kind == hook_kind
+                        && l.key == hook.0
+                        && l.outcome.as_deref() == Some("ok")
+                })
+            })
     })
     .await;
     tokio::time::timeout(wait(), async {
@@ -1852,12 +1890,6 @@ async fn the_owner_runs_the_jobs_and_its_successor_runs_every_pending_one() {
     })
     .await
     .unwrap_or_else(|_| panic!("B left due jobs unrun:\n{}", b.text()));
-
-    // B keeps running the hooks on their cadence, and a run writes its
-    // count and its state separately: stop B so its in-flight runs finish
-    // before the checks read the run log and the hook rows.
-    b.signal("-TERM");
-    assert_eq!(b.exit_code().await, Some(0), "B stops cleanly:\n{}", b.text());
 
     // 3. No run twice: unique tokens, A's runs before B's for every job.
     let a_lines = run_lines(&a);
@@ -1940,6 +1972,22 @@ async fn the_owner_runs_the_jobs_and_its_successor_runs_every_pending_one() {
             "runsStartedOnB": b_lines.iter().filter(|l| l.started).count(),
             "hooks": hook_runs,
         })
+    );
+    assert!(
+        !b.text().contains("reached a process-local gate"),
+        "the successor reached owner-local state as a replica:\n{}",
+        b.text()
+    );
+    b.signal("-TERM");
+    assert_eq!(
+        b.exit_code().await,
+        Some(0),
+        "B stops cleanly:\n{}",
+        b.text()
+    );
+    assert!(
+        live_job_leases(&pool, "orch-b").await.is_empty(),
+        "B stopped cleanly but left live job leases"
     );
 
     drop(store);
