@@ -1708,7 +1708,9 @@ async fn runs_until(orch: &Orch, what: &str, done: impl Fn(&[RunLine]) -> bool) 
 ///    short released its lease, so no job waits out a TTL); every job row,
 ///    and every job A held a lease on, is made due at once (the rows move
 ///    with the clock, not the test's sleep), and B, which claims the
-///    tenant, runs every one of them and each counter hook at least once.
+///    tenant, starts every one of them after it fell due (a lease token
+///    above the row's last one at that moment) and runs each counter hook
+///    to completion again.
 /// 3. No run happens twice: each run's job lease token is unique across
 ///    both logs, and each job's tokens are all A's, then all B's.
 /// 4. Each counter hook's carried state equals its run count, so no hook
@@ -1850,34 +1852,50 @@ async fn the_owner_runs_the_jobs_and_its_successor_runs_every_pending_one() {
     // separate process, owns the tenant, so this test's store handle cannot
     // write (`Store::age_all_jobs` is refused with `NotOwner`); the rows move
     // on the database clock, which is the only clock the runner compares.
+    // Each row returns the lease token of its last start: a run of the due
+    // occurrence the UPDATE made starts after it commits (a start waits on
+    // the row lock and then sees the new due time), so its token is above
+    // that one, whereas a run B started before the UPDATE is not. Every
+    // scheduled row moves, a leased one included (none should be: checked
+    // above), so a lease left to lapse would show here as a late run.
     // job-due-at: allow — the tenant is owned by another orchestrator process, so the store helpers refuse this test's handle
-    let mut pending: Vec<(String, String)> = sqlx::query_as(
+    let pending: Vec<(String, String, i64)> = sqlx::query_as(
         "UPDATE job SET due_at = clock_timestamp() WHERE tenant_id = $1 AND state = 'scheduled' \
-         RETURNING kind, job_key",
+         RETURNING kind, job_key, COALESCE(last_token, 0)",
     )
     .bind(DEFAULT_TENANT)
     .fetch_all(&pool)
     .await
     .expect("make every job due");
-    // A row a lease held at the handoff waits too (none should: checked
-    // above), so a lease left to lapse would show here as a late run.
-    pending.extend(leased_at_handoff);
-    pending.sort();
-    pending.dedup();
-    assert!(
-        pending.iter().any(|(kind, _)| kind == hook_kind),
-        "the hooks are pending: {pending:?}"
-    );
+    for hook in &hooks {
+        assert!(
+            pending
+                .iter()
+                .any(|(kind, key, _)| kind == hook_kind && *key == hook.0),
+            "{} is pending: {pending:?}",
+            hook.0
+        );
+    }
+    let ran_since_due = |lines: &[RunLine], kind: &str, key: &str, before: i64| {
+        started_of(lines, kind, key)
+            .iter()
+            .any(|l| i64::try_from(l.token).unwrap_or(i64::MAX) > before)
+    };
     runs_until(&b, "ran every pending job and every hook", |lines| {
         pending
             .iter()
-            .all(|(kind, key)| !started_of(lines, kind, key).is_empty())
+            .all(|(kind, key, before)| ran_since_due(lines, kind, key, *before))
             && hooks.iter().all(|hook| {
+                let before = pending
+                    .iter()
+                    .find(|(kind, key, _)| kind == hook_kind && *key == hook.0)
+                    .map_or(i64::MAX, |(_, _, before)| *before);
                 lines.iter().any(|l| {
                     !l.started
                         && l.kind == hook_kind
                         && l.key == hook.0
                         && l.outcome.as_deref() == Some("ok")
+                        && i64::try_from(l.token).unwrap_or(i64::MAX) > before
                 })
             })
     })
