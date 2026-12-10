@@ -461,6 +461,14 @@ impl HomeTerminals {
         }
     }
 
+    /// Whether `home_id` has any open or pending terminal.
+    pub(super) fn has_home(&self, home_id: &intent_core::HomeId) -> bool {
+        lock(&self.shared.state)
+            .terms
+            .values()
+            .any(|term| &term.home == home_id)
+    }
+
     /// Reserve `frame`'s terminal at once, so input sent after the
     /// `ptyOpen` waits for its process; `None` for a repeated `ptyOpen` or
     /// after shutdown.

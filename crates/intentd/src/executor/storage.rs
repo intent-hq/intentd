@@ -33,6 +33,18 @@ const PULLS: &str = "pulls";
 const HOME: &str = "home";
 /// The provider session an agent last ran with, in its record.
 const PROVIDER_SESSION: &str = "provider-session.json";
+/// In an agent's record: the id of the workspace it belongs to.
+const AGENT_WORKSPACE: &str = "workspace";
+/// In an agent's or home's record: Unix epoch seconds of last activity.
+const LAST_USED: &str = "last-used";
+/// In an agent's or home's record: JSON marker written when idle cleanup
+/// purges the checkout while preserving the record for resume.
+const IDLE_PURGED: &str = "idle-purged";
+/// In a home's record: JSON metadata written when `home_open` recreates a
+/// checkout that was idle-purged, so resuming agents in that home get a notice.
+const HOME_RECREATED_PURGE: &str = "recreated-from-purge.json";
+/// In an agent's record: the latest home `purgeId` this agent has been told about.
+const SEEN_HOME_PURGE: &str = "seen-home-purge";
 /// In an agent's home: the id of the agent that owns it.
 const OWNER: &str = ".agent";
 /// In a workspace home's directory: the id of the home that owns it.
@@ -676,6 +688,111 @@ pub(super) fn remove_agent_homes_with_retained(
     removed
 }
 
+/// Marker recorded on `<record>/idle-purged` when idle cleanup removes a
+/// checkout while keeping the record for a future resume.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct IdlePurgeMarker {
+    pub(super) purge_id: String,
+    pub(super) purged_at: String,
+}
+
+/// Recorded on `<home_record>/recreated-from-purge.json` when `home_open`
+/// recreates an idle-purged workspace home, so agents resuming in that home
+/// receive one notice per purge event.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct HomePurgeRecreated {
+    pub(super) purge_id: String,
+    pub(super) purged_at: String,
+    pub(super) setup_ran: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) unrestored: Vec<String>,
+}
+
+/// Atomically write `bytes` to `path` with mode `0600`.
+fn write_atomic_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut tmp_name = path
+        .file_name()
+        .map(std::ffi::OsString::from)
+        .unwrap_or_default();
+    tmp_name.push(".tmp");
+    let scratch = path.with_file_name(tmp_name);
+    let written = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&scratch)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|()| std::fs::rename(&scratch, path));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&scratch);
+        return Err(error).with_context(|| format!("write {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Convert a `SystemTime` to whole Unix epoch seconds.
+pub(super) fn unix_secs(time: std::time::SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Read a Unix-seconds timestamp file (`last-used`).
+fn read_last_used(file: &Path) -> Option<std::time::SystemTime> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let secs: u64 = text.trim().parse().ok()?;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+}
+
+/// Return the newest filesystem modification time across existing `paths`.
+fn latest_mtime(paths: &[PathBuf]) -> Option<std::time::SystemTime> {
+    paths
+        .iter()
+        .filter_map(|p| std::fs::symlink_metadata(p).ok())
+        .filter_map(|m| m.modified().ok())
+        .max()
+}
+
+/// Remove checkout artifacts stored directly inside a legacy in-root record
+/// directory while preserving record metadata (`provider-session.json`,
+/// `workspace`, `last-used`, `idle-purged`).
+fn remove_legacy_checkout_entries(
+    record: &Path,
+    remove_home_record_file: bool,
+) -> anyhow::Result<()> {
+    for dir in [WORK, TMP, "setup-excludes"] {
+        remove_dir(&record.join(dir))?;
+    }
+    for file in [
+        "submodules.json",
+        "base-commit",
+        "setup.json",
+        "setup-pending",
+    ] {
+        match std::fs::remove_file(record.join(file)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("remove {}", record.join(file).display()))
+            }
+        }
+    }
+    if remove_home_record_file {
+        match std::fs::remove_file(record.join("record")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("remove {}", record.join("record").display()))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The ACP session an agent's provider last opened here, with the
 /// provider and model it ran: a launch after a disk resume loads it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1089,6 +1206,180 @@ impl Storage {
         Ok(())
     }
 
+    /// Record `workspace_id` in `agent_id`'s record so idle cleanup can push
+    /// a safety backup when online even after a runner restart.
+    pub(super) fn record_agent_workspace(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            valid_id(&agent_id.0),
+            "agent id is not a safe path component"
+        );
+        ensure!(
+            valid_id(&workspace_id.0),
+            "workspace id is not a safe path component"
+        );
+        let record = self.record_dir(agent_id);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&record)
+            .context("create agent directory")?;
+        write_atomic_private(&record.join(AGENT_WORKSPACE), workspace_id.0.as_bytes())
+    }
+
+    /// The workspace recorded for `agent_id`, if any.
+    pub(super) fn agent_workspace(&self, agent_id: &AgentId) -> Option<WorkspaceId> {
+        if !valid_id(&agent_id.0) {
+            return None;
+        }
+        std::fs::read_to_string(self.record_dir(agent_id).join(AGENT_WORKSPACE))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|id| valid_id(id))
+            .map(WorkspaceId::from)
+    }
+
+    /// Record `now` as `agent_id`'s latest activity time.
+    pub(super) fn touch_agent(
+        &self,
+        agent_id: &AgentId,
+        now: std::time::SystemTime,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            valid_id(&agent_id.0),
+            "agent id is not a safe path component"
+        );
+        let record = self.record_dir(agent_id);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&record)
+            .context("create agent directory")?;
+        write_atomic_private(
+            &record.join(LAST_USED),
+            unix_secs(now).to_string().as_bytes(),
+        )
+    }
+
+    /// Latest known activity time for `agent_id`: its explicit `last-used`
+    /// file, else the newest mtime across its record and checkout files.
+    pub(super) fn agent_last_used(&self, agent_id: &AgentId) -> Option<std::time::SystemTime> {
+        if !valid_id(&agent_id.0) {
+            return None;
+        }
+        let record = self.record_dir(agent_id);
+        if let Some(ts) = read_last_used(&record.join(LAST_USED)) {
+            return Some(ts);
+        }
+        let mut candidates = vec![
+            record.clone(),
+            record.join(PROVIDER_SESSION),
+            record.join(HOME),
+        ];
+        if let Some(home) = self.find_home(agent_id) {
+            candidates.push(home.join(WORK).join(".git"));
+            candidates.push(home.join(WORK));
+            candidates.push(home);
+        }
+        latest_mtime(&candidates)
+    }
+
+    /// Whether `agent_id` has prior persisted history on this runner
+    /// (`provider-session.json` or `last-used`).
+    pub(super) fn has_agent_record(&self, agent_id: &AgentId) -> bool {
+        if !valid_id(&agent_id.0) {
+            return false;
+        }
+        let record = self.record_dir(agent_id);
+        record.join(PROVIDER_SESSION).exists() || record.join(LAST_USED).exists()
+    }
+
+    /// Whether `agent_id`'s checkout was purged by idle cleanup and has not
+    /// been recreated yet.
+    pub(super) fn has_agent_idle_purge(&self, agent_id: &AgentId) -> bool {
+        valid_id(&agent_id.0) && self.record_dir(agent_id).join(IDLE_PURGED).exists()
+    }
+
+    /// Clear `agent_id`'s `idle-purged` marker after the checkout is recreated.
+    pub(super) fn clear_agent_idle_purge(&self, agent_id: &AgentId) {
+        if valid_id(&agent_id.0) {
+            let _ = std::fs::remove_file(self.record_dir(agent_id).join(IDLE_PURGED));
+        }
+    }
+
+    /// Whether `agent_id` currently holds a checkout directory on disk (as
+    /// opposed to only a record or idle-purge tombstone).
+    fn agent_has_checkout_locked(&self, agent_id: &AgentId) -> bool {
+        let record = self.record_dir(agent_id);
+        match self.find_home(agent_id) {
+            Some(home) if home != record => true,
+            Some(home) => home.join(WORK).exists() || home.join(TMP).exists(),
+            None => false,
+        }
+    }
+
+    /// Purge `agent_id`'s idle checkout directory while keeping its record
+    /// (`provider-session.json`, `workspace`, `last-used`) and writing an
+    /// `idle-purged` marker so the next launch notifies the agent. Returns
+    /// `Ok(true)` if a checkout was actually removed, `Ok(false)` if none
+    /// existed (already purged or no own checkout).
+    pub(super) fn purge_idle_agent(
+        &self,
+        agent_id: &AgentId,
+        purged_at: &str,
+    ) -> anyhow::Result<bool> {
+        ensure!(
+            valid_id(&agent_id.0),
+            "agent id is not a safe path component"
+        );
+        let _homes = self.lock_homes();
+        if !self.agent_has_checkout_locked(agent_id) {
+            return Ok(false);
+        }
+        let record = self.record_dir(agent_id);
+        let current_work = self.current_work_best_effort();
+        if let Some(home) = read_home(&record, &credential_tag(&self.root), &agent_id.0) {
+            remove_dir(&home)?;
+            if let Some(tag_dir) = home.parent() {
+                if current_work.as_deref() != Some(tag_dir) {
+                    let _ = std::fs::remove_dir(tag_dir);
+                }
+            }
+            match std::fs::remove_file(record.join(HOME)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("remove {}", record.join(HOME).display()))
+                }
+            }
+        }
+        if let Some(work) = current_work {
+            for dir in home_names(&work, agent_id) {
+                if owned_by(&dir, &agent_id.0) {
+                    remove_dir(&dir)?;
+                }
+            }
+        }
+        if record.join(WORK).exists() || record.join(TMP).exists() {
+            remove_legacy_checkout_entries(&record, false)?;
+        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&record)
+            .context("ensure agent directory for purge marker")?;
+        let marker = IdlePurgeMarker {
+            purge_id: intent_core::node_link::LinkId::new_v4().to_string(),
+            purged_at: purged_at.to_owned(),
+        };
+        write_atomic_private(&record.join(IDLE_PURGED), &serde_json::to_vec(&marker)?)?;
+        Ok(true)
+    }
+
     /// Remove `agent_id`'s home (its worktree included), then its record;
     /// a missing one is already removed.
     pub(super) fn remove_agent(&self, agent_id: &AgentId) -> anyhow::Result<()> {
@@ -1329,6 +1620,212 @@ impl Storage {
             .into_iter()
             .map(|(name, ws)| (HomeId::from(name), ws))
             .collect()
+    }
+
+    /// Record `now` as `home_id`'s latest activity time.
+    pub(super) fn touch_home(
+        &self,
+        home_id: &HomeId,
+        now: std::time::SystemTime,
+    ) -> anyhow::Result<()> {
+        ensure!(valid_id(&home_id.0), "home id is not a safe path component");
+        let record = self.home_record_dir(home_id);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&record)
+            .context("create home record directory")?;
+        write_atomic_private(
+            &record.join(LAST_USED),
+            unix_secs(now).to_string().as_bytes(),
+        )
+    }
+
+    /// Latest known activity time for `home_id`: its explicit `last-used`
+    /// file, else the newest mtime across its record and checkout files.
+    pub(super) fn home_last_used(&self, home_id: &HomeId) -> Option<std::time::SystemTime> {
+        if !valid_id(&home_id.0) {
+            return None;
+        }
+        let record = self.home_record_dir(home_id);
+        if let Some(ts) = read_last_used(&record.join(LAST_USED)) {
+            return Some(ts);
+        }
+        let mut candidates = vec![record.clone(), record.join(HOME)];
+        if let Some(home) = self.find_workspace_home(home_id) {
+            candidates.push(home.join(WORK).join(".git"));
+            candidates.push(home.join(WORK));
+            candidates.push(home);
+        }
+        latest_mtime(&candidates)
+    }
+
+    /// Read `home_id`'s `idle-purged` marker, if present.
+    pub(super) fn read_home_idle_purge(&self, home_id: &HomeId) -> Option<IdlePurgeMarker> {
+        if !valid_id(&home_id.0) {
+            return None;
+        }
+        let bytes = std::fs::read(self.home_record_dir(home_id).join(IDLE_PURGED)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Clear `home_id`'s `idle-purged` marker once recreated.
+    pub(super) fn clear_home_idle_purge(&self, home_id: &HomeId) {
+        if valid_id(&home_id.0) {
+            let _ = std::fs::remove_file(self.home_record_dir(home_id).join(IDLE_PURGED));
+        }
+    }
+
+    /// Record that `home_id` was recreated after an idle purge, so resuming
+    /// agents sharing that home receive a one-time notice.
+    pub(super) fn record_home_recreated_from_purge(
+        &self,
+        home_id: &HomeId,
+        info: &HomePurgeRecreated,
+    ) -> anyhow::Result<()> {
+        ensure!(valid_id(&home_id.0), "home id is not a safe path component");
+        let record = self.home_record_dir(home_id);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&record)
+            .context("create home record directory")?;
+        write_atomic_private(
+            &record.join(HOME_RECREATED_PURGE),
+            &serde_json::to_vec(info)?,
+        )
+    }
+
+    /// Return the latest purge-recreation event recorded for `home_id`.
+    pub(super) fn home_recreated_from_purge(&self, home_id: &HomeId) -> Option<HomePurgeRecreated> {
+        if !valid_id(&home_id.0) {
+            return None;
+        }
+        let bytes = std::fs::read(self.home_record_dir(home_id).join(HOME_RECREATED_PURGE)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// The last home `purge_id` that `agent_id` was notified about.
+    pub(super) fn agent_seen_home_purge(&self, agent_id: &AgentId) -> Option<String> {
+        if !valid_id(&agent_id.0) {
+            return None;
+        }
+        std::fs::read_to_string(self.record_dir(agent_id).join(SEEN_HOME_PURGE))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Record that `agent_id` has been notified about home `purge_id`.
+    pub(super) fn mark_agent_seen_home_purge(
+        &self,
+        agent_id: &AgentId,
+        purge_id: &str,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            valid_id(&agent_id.0),
+            "agent id is not a safe path component"
+        );
+        let record = self.record_dir(agent_id);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&record)
+            .context("create agent directory")?;
+        write_atomic_private(&record.join(SEEN_HOME_PURGE), purge_id.as_bytes())
+    }
+
+    /// Whether `home_id` currently holds a checkout directory on disk (as
+    /// opposed to only a record or idle-purge tombstone).
+    fn home_has_checkout_locked(&self, home_id: &HomeId) -> bool {
+        let record = self.home_record_dir(home_id);
+        match self.find_workspace_home(home_id) {
+            Some(home) if home != record => true,
+            Some(home) => home.join(WORK).exists() || home.join(TMP).exists(),
+            None => false,
+        }
+    }
+
+    /// Purge `home_id`'s idle checkout directory while keeping its record
+    /// (`workspace`, `last-used`) and writing an `idle-purged` marker so a
+    /// future `home_open` recreates it and notifies resuming agents. Returns
+    /// `Ok(true)` if a checkout was removed, `Ok(false)` if none existed.
+    pub(super) fn purge_idle_home(
+        &self,
+        home_id: &HomeId,
+        purged_at: &str,
+    ) -> anyhow::Result<bool> {
+        ensure!(valid_id(&home_id.0), "home id is not a safe path component");
+        let _homes = self.lock_homes();
+        if !self.home_has_checkout_locked(home_id) {
+            return Ok(false);
+        }
+        let record = self.home_record_dir(home_id);
+        let current_work = self.current_work_best_effort();
+        // Preserve `workspace` in `<record>/workspace` before deleting any
+        // legacy checkout dir that held the only copy.
+        let preserved_ws = std::fs::read_to_string(record.join(HOME_WORKSPACE))
+            .ok()
+            .filter(|id| valid_id(id.trim()))
+            .or_else(|| {
+                self.find_workspace_home(home_id).and_then(|dir| {
+                    std::fs::read_to_string(dir.join(HOME_WORKSPACE))
+                        .ok()
+                        .filter(|id| valid_id(id.trim()))
+                })
+            });
+        if let Some(pointed) = read_workspace_home(&record, &credential_tag(&self.root), &home_id.0)
+        {
+            remove_dir(&pointed)?;
+            if let Some(homes_dir) = pointed.parent() {
+                if let Some(tag_dir) = homes_dir.parent() {
+                    if current_work.as_deref() != Some(tag_dir) {
+                        let _ = std::fs::remove_dir(homes_dir);
+                        let _ = std::fs::remove_dir(tag_dir);
+                    }
+                }
+            }
+            match std::fs::remove_file(record.join(HOME)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("remove {}", record.join(HOME).display()))
+                }
+            }
+        }
+        for work in self.legacy_work_dirs() {
+            let legacy = work.join(HOMES).join(&home_id.0);
+            if std::fs::symlink_metadata(&legacy).is_ok() {
+                remove_dir(&legacy)?;
+                if current_work.as_deref() != Some(work.as_path()) {
+                    if let Some(homes_dir) = legacy.parent() {
+                        let _ = std::fs::remove_dir(homes_dir);
+                        if let Some(tag_dir) = homes_dir.parent() {
+                            let _ = std::fs::remove_dir(tag_dir);
+                        }
+                    }
+                }
+            }
+        }
+        if record.join(WORK).exists() || record.join(TMP).exists() {
+            remove_legacy_checkout_entries(&record, true)?;
+        }
+        let _ = std::fs::remove_file(record.join(HOME_RECREATED_PURGE));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&record)
+            .context("ensure home record directory for purge marker")?;
+        if let Some(ws) = preserved_ws {
+            write_atomic_private(&record.join(HOME_WORKSPACE), ws.trim().as_bytes())?;
+        }
+        let marker = IdlePurgeMarker {
+            purge_id: intent_core::node_link::LinkId::new_v4().to_string(),
+            purged_at: purged_at.to_owned(),
+        };
+        write_atomic_private(&record.join(IDLE_PURGED), &serde_json::to_vec(&marker)?)?;
+        Ok(true)
     }
 
     /// Remove `home_id`'s directory (at its pointer path or legacy path), its
@@ -2192,5 +2689,148 @@ mod tests {
             !root.join(HOMES).join("h1").exists(),
             "no home record created before workDir validation"
         );
+    }
+
+    #[test]
+    fn idle_purge_agent_preserves_provider_session_and_is_idempotent() {
+        for use_work_base in [true, false] {
+            let parent = tempfile::tempdir().unwrap();
+            let root = parent.path().join("node");
+            let work = parent.path().join("w");
+            let storage = Storage::open(&root, None)
+                .unwrap()
+                .with_work_base(use_work_base.then_some(work.as_path()));
+
+            let agent = AgentId::from("agent-idle-1");
+            let ws = WorkspaceId::from("ws-idle-1");
+            let worktree = storage.agent_dir(&agent).unwrap();
+            let tmp = storage.agent_tmp(&agent).unwrap();
+            std::fs::write(worktree.join("hello.txt"), "hi").unwrap();
+            std::fs::write(tmp.join("scratch"), "tmp").unwrap();
+            storage.record_agent_workspace(&agent, &ws).unwrap();
+            let session = ProviderSession {
+                session_id: "sess-keep".into(),
+                provider: "claude-code".into(),
+                model: Some("opus".into()),
+                effort_default: None,
+            };
+            storage.record_provider_session(&agent, &session).unwrap();
+            let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            storage.touch_agent(&agent, old).unwrap();
+            assert_eq!(storage.agent_last_used(&agent), Some(old));
+            assert!(!storage.has_agent_idle_purge(&agent));
+
+            assert!(
+                storage
+                    .purge_idle_agent(&agent, "2026-12-10T00:00:00Z")
+                    .unwrap(),
+                "first idle purge removes the checkout (use_work_base={use_work_base})"
+            );
+            assert!(!worktree.exists(), "worktree removed");
+            assert!(!tmp.exists(), "tmp removed");
+            assert_eq!(storage.existing_agent_dir(&agent), None);
+            assert!(storage.has_agent_idle_purge(&agent), "marker written");
+            assert_eq!(
+                storage.provider_session(&agent),
+                Some(session.clone()),
+                "provider-session.json preserved"
+            );
+            assert_eq!(
+                storage.agent_workspace(&agent),
+                Some(ws.clone()),
+                "workspace preserved"
+            );
+            assert!(
+                !storage
+                    .purge_idle_agent(&agent, "2026-12-10T00:00:00Z")
+                    .unwrap(),
+                "second idle purge is an idempotent no-op"
+            );
+
+            // Recreating the checkout keeps the marker until explicitly cleared.
+            let recreated = storage.agent_dir(&agent).unwrap();
+            assert!(recreated.is_dir());
+            assert!(storage.has_agent_idle_purge(&agent));
+            storage.clear_agent_idle_purge(&agent);
+            assert!(!storage.has_agent_idle_purge(&agent));
+
+            // Full removal deletes record and any tombstone completely.
+            storage
+                .purge_idle_agent(&agent, "2026-12-10T01:00:00Z")
+                .unwrap();
+            assert!(storage.has_agent_idle_purge(&agent));
+            storage.remove_agent(&agent).unwrap();
+            assert!(!root.join(AGENTS).join(&agent.0).exists());
+            assert!(storage.agent_ids().is_empty());
+        }
+    }
+
+    #[test]
+    fn idle_purge_home_preserves_workspace_and_tracks_recreation() {
+        for use_work_base in [true, false] {
+            let parent = tempfile::tempdir().unwrap();
+            let root = parent.path().join("node");
+            let work = parent.path().join("w");
+            let storage = Storage::open(&root, None)
+                .unwrap()
+                .with_work_base(use_work_base.then_some(work.as_path()));
+
+            let ws = WorkspaceId::from("ws-home-1");
+            let hid = HomeId::from("home-idle-1");
+            let dir = storage.home_dir(&ws, &hid).unwrap();
+            let wt = dir.join(WORK);
+            std::fs::create_dir_all(&wt).unwrap();
+            std::fs::write(wt.join("file.txt"), "content").unwrap();
+            let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            storage.touch_home(&hid, old).unwrap();
+            assert_eq!(storage.home_last_used(&hid), Some(old));
+
+            assert!(
+                storage
+                    .purge_idle_home(&hid, "2026-12-10T00:00:00Z")
+                    .unwrap(),
+                "first idle home purge removes checkout (use_work_base={use_work_base})"
+            );
+            assert!(!wt.exists());
+            let marker = storage
+                .read_home_idle_purge(&hid)
+                .expect("home idle-purged marker present");
+            assert_eq!(marker.purged_at, "2026-12-10T00:00:00Z");
+            assert_eq!(storage.home_ids(), vec![(hid.clone(), Some(ws.clone()))]);
+            assert!(
+                !storage
+                    .purge_idle_home(&hid, "2026-12-10T00:00:00Z")
+                    .unwrap(),
+                "second idle home purge is idempotent"
+            );
+
+            // Recording recreation + per-agent seen tracking.
+            let info = HomePurgeRecreated {
+                purge_id: marker.purge_id.clone(),
+                purged_at: marker.purged_at.clone(),
+                setup_ran: true,
+                unrestored: vec!["wip-unrestored".into()],
+            };
+            storage
+                .record_home_recreated_from_purge(&hid, &info)
+                .unwrap();
+            storage.clear_home_idle_purge(&hid);
+            assert!(storage.read_home_idle_purge(&hid).is_none());
+            assert_eq!(storage.home_recreated_from_purge(&hid), Some(info));
+
+            let agent = AgentId::from("agent-in-home");
+            assert_eq!(storage.agent_seen_home_purge(&agent), None);
+            storage
+                .mark_agent_seen_home_purge(&agent, &marker.purge_id)
+                .unwrap();
+            assert_eq!(
+                storage.agent_seen_home_purge(&agent).as_deref(),
+                Some(marker.purge_id.as_str())
+            );
+
+            // Full removal deletes the record completely.
+            storage.remove_home(&hid).unwrap();
+            assert!(!root.join(HOMES).join(&hid.0).exists());
+        }
     }
 }

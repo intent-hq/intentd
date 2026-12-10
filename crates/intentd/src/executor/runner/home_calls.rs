@@ -122,6 +122,7 @@ impl Runner {
     pub(in crate::executor) fn begin_home_call(
         &self,
         id: LinkId,
+        home_id: intent_core::HomeId,
         generation: NodeCounter,
     ) -> Option<tokio::sync::oneshot::Receiver<()>> {
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
@@ -130,10 +131,17 @@ impl Runner {
             // first keeps running and can still be cancelled.
             std::collections::hash_map::Entry::Occupied(_) => None,
             std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert((generation, Some(cancel)));
+                slot.insert((generation, home_id, Some(cancel)));
                 Some(cancelled)
             }
         }
+    }
+
+    /// Whether any home call is currently in flight for `home_id`.
+    pub(super) fn has_running_home_call(&self, home_id: &intent_core::HomeId) -> bool {
+        lock(&self.inner.home_calls)
+            .values()
+            .any(|(_, of, _)| of == home_id)
     }
 
     /// The reply to a call reusing a running call's `requestId`.
@@ -157,7 +165,7 @@ impl Runner {
     pub(in crate::executor) fn cancel_home_call(&self, id: LinkId) {
         let cancel = lock(&self.inner.home_calls)
             .get_mut(&id)
-            .and_then(|(_, cancel)| cancel.take());
+            .and_then(|(_, _, cancel)| cancel.take());
         if let Some(cancel) = cancel {
             let _ = cancel.send(());
         }
@@ -168,8 +176,8 @@ impl Runner {
     pub(in crate::executor) fn cancel_binding_home_calls(&self, generation: NodeCounter) {
         let ended: Vec<_> = lock(&self.inner.home_calls)
             .values_mut()
-            .filter(|(owner, _)| *owner == generation)
-            .filter_map(|(_, cancel)| cancel.take())
+            .filter(|(owner, _, _)| *owner == generation)
+            .filter_map(|(_, _, cancel)| cancel.take())
             .collect();
         for cancel in ended {
             let _ = cancel.send(());
@@ -255,6 +263,7 @@ impl Runner {
                 Hidden::default(),
             );
         };
+        self.touch_home_activity(&home.of.home_id, false);
         let mut hidden = Hidden {
             roots: shown_roots(&home.worktree),
             ..Hidden::default()

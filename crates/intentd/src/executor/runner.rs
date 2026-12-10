@@ -201,8 +201,39 @@ pub(crate) trait MachineNodeInvite: Send + Sync {
 }
 
 /// A running home call: the binding generation of the link that asked for
-/// it, and the sender that ends it (taken once sent).
-type RunningHomeCall = (NodeCounter, Option<tokio::sync::oneshot::Sender<()>>);
+/// it, the target home id, and the sender that ends it (taken once sent: an
+/// ended call stays listed until what it started is cleaned up).
+type RunningHomeCall = (
+    NodeCounter,
+    intent_core::HomeId,
+    Option<tokio::sync::oneshot::Sender<()>>,
+);
+
+/// Summary of one idle workspace cleanup pass across agents and homes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct IdlePurgeReport {
+    pub(crate) purged_agents: usize,
+    pub(crate) purged_homes: usize,
+    pub(crate) skipped_push_failed: usize,
+    pub(crate) failed: usize,
+}
+
+impl IdlePurgeReport {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.purged_agents += other.purged_agents;
+        self.purged_homes += other.purged_homes;
+        self.skipped_push_failed += other.skipped_push_failed;
+        self.failed += other.failed;
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Minimum spacing between throttled disk writes of `last-used` for the same
+/// checkout on hot paths (prompts, home calls, file pulls).
+const TOUCH_THROTTLE: Duration = Duration::from_secs(60);
 
 /// The machine's hidden workspace records of open home checkouts and the
 /// in-process dispatch of a backend's home calls against them
@@ -399,6 +430,8 @@ struct Inner {
     /// can wait briefly for `Exited` records to be delivered before closing
     /// the link.
     acked: watch::Sender<NodeCounter>,
+    /// Throttles repeated `last-used` disk writes on hot paths (`a:<id>` or `h:<id>`).
+    last_touched: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 /// The longest a provider's first start after a link binds may take to
@@ -472,6 +505,9 @@ struct State {
     /// Every agent launched since start into another agent's checkout
     /// (nodeProtocol 13), with that checkout's owner.
     shares: HashMap<AgentId, AgentId>,
+    /// Every agent launched since start into a workspace home (nodeProtocol 19),
+    /// kept while exiting so idle home cleanup sees exiting home agents too.
+    agent_homes: HashMap<AgentId, intent_core::HomeId>,
 }
 
 impl State {
@@ -701,12 +737,20 @@ struct Agent {
     tmp: Mutex<Option<PathBuf>>,
     /// Prepended to the agent's first turn (see [`Prepared::notice`]).
     notice: Mutex<Option<String>>,
+    /// Invoked once the first turn actually takes [`Self::notice`] so an
+    /// `idle-purged` marker or home purge acknowledgement survives a crash
+    /// before the first prompt.
+    pending_purge_ack: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The machine's name, when head says the agent's last run was on
     /// another machine: its first turn's notice says so.
     new_machine: Option<String>,
     /// Head says the machine resumed from its disk since this agent last
     /// ran here: its first turn's notice says what was kept and lost.
     resumed_from_disk: bool,
+    /// Whether this launch is resuming an agent with prior history here
+    /// (`load_recorded_session` or an existing record on disk), used to gate
+    /// workspace-home purge-recreation notices so brand-new agents do not get them.
+    resuming: bool,
     /// Whether this launch still tries to load the recorded provider
     /// session: once only, so the start retried after a provider that died
     /// loading it opens a new session.
@@ -1430,8 +1474,47 @@ impl Runner {
                 home_stops: tokio::sync::Mutex::new(()),
                 warm_builds: Mutex::new(std::collections::HashSet::new()),
                 acked: watch::channel(NodeCounter(0)).0,
+                last_touched: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// Record recent activity on `agent_id`'s checkout. Hot paths pass
+    /// `force: false` to throttle disk writes to once per [`TOUCH_THROTTLE`];
+    /// launch and exit pass `force: true` so the idle clock is always exact.
+    pub(super) fn touch_agent_activity(&self, agent_id: &AgentId, force: bool) {
+        let key = format!("a:{}", agent_id.0);
+        if !self.should_touch(&key, force) {
+            return;
+        }
+        self.inner
+            .checkouts
+            .touch_agent(agent_id, std::time::SystemTime::now());
+    }
+
+    /// Record recent activity on workspace home `home_id`.
+    pub(super) fn touch_home_activity(&self, home_id: &intent_core::HomeId, force: bool) {
+        let key = format!("h:{}", home_id.0);
+        if !self.should_touch(&key, force) {
+            return;
+        }
+        self.inner
+            .checkouts
+            .touch_home(home_id, std::time::SystemTime::now());
+    }
+
+    fn should_touch(&self, key: &str, force: bool) -> bool {
+        let now = std::time::Instant::now();
+        let mut map = lock(&self.inner.last_touched);
+        if !force
+            && map
+                .get(key)
+                .is_some_and(|prev| now.saturating_duration_since(*prev) < TOUCH_THROTTLE)
+        {
+            return false;
+        }
+        map.insert(key.to_owned(), now);
+        true
     }
 
     /// Run a backend's quick action (`oneShot`, nodeProtocol 18) and return
@@ -1814,7 +1897,11 @@ impl Runner {
         let checkout = match &command.owner {
             intent_core::node_link::CheckoutOwner::Agent(agent_id) => {
                 let owner = lock(&self.inner.state).checkout_owner(agent_id);
-                self.inner.checkouts.existing(&owner)
+                let existing = self.inner.checkouts.existing(&owner);
+                if existing.is_some() {
+                    self.touch_agent_activity(&owner, false);
+                }
+                existing
             }
             intent_core::node_link::CheckoutOwner::Home(home) => {
                 let home = home.clone();
@@ -2216,6 +2303,17 @@ impl Runner {
         let (journaled_tx, journaled_rx) = watch::channel(ExitRecord::Pending);
         let (marks_tx, marks_rx) = mpsc::unbounded_channel();
         let (notes_tx, notes_rx) = mpsc::unbounded_channel();
+        let had_record = self.inner.checkouts.has_agent_record(&agent_id);
+        let resuming = should_load_recorded || had_record;
+        if checkout_of.is_none() && home.is_none() {
+            self.inner
+                .checkouts
+                .record_agent_workspace(&agent_id, &workspace_id);
+        }
+        self.touch_agent_activity(checkout_of.as_ref().unwrap_or(&agent_id), true);
+        if let Some(home_ref) = &home {
+            self.touch_home_activity(&home_ref.home_id, true);
+        }
         let agent = Arc::new(Agent {
             id: agent_id.clone(),
             workspace_id: workspace_id.clone(),
@@ -2245,8 +2343,10 @@ impl Runner {
             worktree: Mutex::new(None),
             tmp: Mutex::new(None),
             notice: Mutex::new(None),
+            pending_purge_ack: Mutex::new(None),
             new_machine: new_machine.map(|machine| machine.0),
             resumed_from_disk,
+            resuming,
             load_recorded: std::sync::atomic::AtomicBool::new(should_load_recorded),
             session_meta: session_meta.unwrap_or_default(),
             skills_catalog: Mutex::new(None),
@@ -2293,6 +2393,12 @@ impl Runner {
         match checkout_of {
             Some(owner) => state.shares.insert(agent_id.clone(), owner),
             None => state.shares.remove(&agent_id),
+        };
+        match &agent.home {
+            Some(home_ref) => state
+                .agent_homes
+                .insert(agent_id.clone(), home_ref.home_id.clone()),
+            None => state.agent_homes.remove(&agent_id),
         };
         state.workspaces.insert(agent_id, workspace_id);
         drop(state);
@@ -2555,13 +2661,20 @@ impl Runner {
                 output.line(line);
             }
         };
+        let mut home_purge_notice: Option<(String, bool)> = None;
         let prepared = if let Some(owner) = &agent.checkout_of {
             Some(self.shared_checkout(&agent.id, owner))
         } else if let Some(home) = &agent.home {
-            tokio::select! {
-                prepared = self.home_checkout_for(&agent.id, home) => Some(prepared),
+            let home_prepared = tokio::select! {
+                prepared = self.home_checkout_for(&agent.id, home, agent.resuming) => Some(prepared),
                 _ = &mut stop => None,
-            }
+            };
+            home_prepared.map(|res| {
+                res.map(|(prepared, purge_info)| {
+                    home_purge_notice = purge_info;
+                    prepared
+                })
+            })
         } else {
             let prepare = async {
                 if output.is_some() {
@@ -2686,6 +2799,7 @@ impl Runner {
                 tmp,
                 unrestored,
                 fresh,
+                idle_purged,
             })) => {
                 tracing::info!(
                     agent = %agent.id,
@@ -2733,17 +2847,39 @@ impl Runner {
                         setup::clear_pending(&cwd);
                     }
                     let forge_notice = self.forge_notice(&agent);
+                    let setup_ran = match &home_purge_notice {
+                        Some((_, home_setup_ran)) => *home_setup_ran,
+                        None => agent.setup.is_some(),
+                    };
                     let notice = super::checkout::first_turn_notice(
                         agent.new_machine.as_deref(),
                         agent.resumed_from_disk,
+                        idle_purged,
                         &unrestored,
-                        agent.setup.is_some(),
+                        setup_ran,
                     );
                     let notices = [notice, settled.notice, forge_notice]
                         .into_iter()
                         .flatten()
                         .reduce(|all, next| format!("{all}\n\n{next}"));
                     *lock(&agent.notice) = Some(first_turn_preamble(notices.as_deref()));
+                    if idle_purged {
+                        let checkouts = self.inner.checkouts.clone();
+                        let agent_id = agent.id.clone();
+                        let ack: Option<Box<dyn FnOnce() + Send>> =
+                            if let Some((purge_id, _)) = home_purge_notice {
+                                Some(Box::new(move || {
+                                    checkouts.mark_agent_seen_home_purge(&agent_id, &purge_id);
+                                }))
+                            } else if agent.checkout_of.is_none() && agent.home.is_none() {
+                                Some(Box::new(move || {
+                                    checkouts.clear_agent_idle_purge(&agent_id);
+                                }))
+                            } else {
+                                None
+                            };
+                        *lock(&agent.pending_purge_ack) = ack;
+                    }
                     let mut helper_env = self.forge_helper_env(&agent);
                     if let Some(socket) = &forge_socket {
                         helper_env.extend(Self::forge_fetch_env(&agent, socket));
@@ -2889,6 +3025,11 @@ impl Runner {
         }
         // Whatever the agent did is sent back before head hears it exited.
         self.push_wip(&agent, Push::Exit).await;
+        // Start the idle clock from when the agent finishes.
+        self.touch_agent_activity(agent.checkout_owner(), true);
+        if let Some(home) = &agent.home {
+            self.touch_home_activity(&home.home_id, true);
+        }
         {
             let mut state = lock(&self.inner.state);
             if state
@@ -4042,6 +4183,10 @@ impl Runner {
                 .unwrap_or_else(|| exit_detail(None, None));
             return workspace.map(|workspace| refuse(workspace, codes::NOT_RUNNING, &detail));
         };
+        self.touch_agent_activity(agent.checkout_owner(), false);
+        if let Some(home) = &agent.home {
+            self.touch_home_activity(&home.home_id, false);
+        }
         let claimed = agent
             .busy
             .send_if_modified(|busy| !std::mem::replace(busy, true));
@@ -4525,6 +4670,7 @@ impl Runner {
                 tmp: self.inner.checkouts.agent_tmp(agent_id)?,
                 unrestored: Vec::new(),
                 fresh: false,
+                idle_purged: false,
             }),
             _ => Err(anyhow::anyhow!(
                 "the checkout of agent {owner} is not on this machine"
@@ -4636,9 +4782,13 @@ impl Runner {
                     || state.workspaces.contains_key(&read.agent_id));
             let owner = state.checkout_owner(&read.agent_id);
             drop((head, state));
-            on_lease
+            let found = on_lease
                 .then(|| self.inner.checkouts.existing(&owner))
-                .flatten()
+                .flatten();
+            if found.is_some() {
+                self.touch_agent_activity(&owner, false);
+            }
+            found
         };
         let answer = match worktree {
             None => Err(format!(
@@ -4781,6 +4931,123 @@ impl Runner {
     pub(super) async fn sweep(&self, lease_agents: &[AgentId]) -> Vec<AgentId> {
         let candidates = self.sweep_candidates(lease_agents);
         self.sweep_checkouts(candidates).await
+    }
+
+    /// Purge per-agent checkouts whose last activity is at or before `cutoff`.
+    /// Skips running/exiting/finalizing/sweeping agents, checkouts with live
+    /// sharers, and checkouts with running scripts. When the backend link is
+    /// up, pushes a safety backup first and skips the checkout if that push
+    /// fails; when offline, purges directly. Preserves `provider-session.json`
+    /// and writes an `idle-purged` marker so a resuming agent gets a notice.
+    pub(in crate::executor) async fn purge_idle_agents(
+        &self,
+        cutoff: std::time::SystemTime,
+        purged_at: &str,
+    ) -> IdlePurgeReport {
+        struct SweepGuard {
+            runner: Runner,
+            agent_id: AgentId,
+        }
+        impl Drop for SweepGuard {
+            fn drop(&mut self) {
+                lock(&self.runner.inner.state)
+                    .sweeping
+                    .remove(&self.agent_id);
+                self.runner.inner.swept.notify_waiters();
+            }
+        }
+
+        let mut report = IdlePurgeReport::default();
+        for agent_id in self.inner.checkouts.agents() {
+            if self
+                .inner
+                .checkouts
+                .agent_last_used(&agent_id)
+                .is_none_or(|ts| ts > cutoff)
+            {
+                continue;
+            }
+            if self.inner.checkouts.existing(&agent_id).is_none() {
+                continue;
+            }
+            let workspace_id = {
+                let mut state = lock(&self.inner.state);
+                if state.agents.contains_key(&agent_id)
+                    || state.exiting.contains_key(&agent_id)
+                    || state.finalizing.contains_key(&agent_id)
+                    || state.sweeping.contains(&agent_id)
+                    || state.pending_removals.contains_key(&agent_id)
+                    || !state.live_sharers(&agent_id).is_empty()
+                {
+                    continue;
+                }
+                let sharers = state.sharers(&agent_id);
+                if self.inner.scripts.has_agent(&agent_id)
+                    || sharers.iter().any(|s| self.inner.scripts.has_agent(s))
+                {
+                    continue;
+                }
+                state.sweeping.insert(agent_id.clone());
+                state.workspaces.get(&agent_id).cloned()
+            };
+            let _guard = SweepGuard {
+                runner: self.clone(),
+                agent_id: agent_id.clone(),
+            };
+            let serial = self.push_lock(&agent_id);
+            let _serial = serial.lock().await;
+            if self
+                .inner
+                .checkouts
+                .agent_last_used(&agent_id)
+                .is_none_or(|ts| ts > cutoff)
+            {
+                continue;
+            }
+            let Some(worktree) = self.inner.checkouts.existing(&agent_id) else {
+                continue;
+            };
+            if self.inner.head.get().is_some() {
+                let ws = workspace_id.or_else(|| self.inner.checkouts.agent_workspace(&agent_id));
+                if let Some(workspace_id) = ws {
+                    if let Err(error) = self
+                        .inner
+                        .checkouts
+                        .push_wip(&agent_id, &workspace_id, &worktree, FINAL_PUSH_TIMEOUT)
+                        .await
+                    {
+                        tracing::warn!(
+                            agent = %agent_id,
+                            error = %format!("{error:#}"),
+                            "node: skipping idle agent checkout purge because safety push failed"
+                        );
+                        report.skipped_push_failed += 1;
+                        continue;
+                    }
+                }
+            }
+            match self
+                .inner
+                .checkouts
+                .purge_idle_agent(&agent_id, purged_at)
+                .await
+            {
+                Ok(true) => {
+                    tracing::info!(agent = %agent_id, "node: purged idle agent checkout");
+                    report.purged_agents += 1;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        agent = %agent_id,
+                        error = %format!("{error:#}"),
+                        "node: could not purge idle agent checkout"
+                    );
+                    report.failed += 1;
+                }
+            }
+        }
+        report
     }
 
     /// Ask the agent's provider to cancel its running turn.
@@ -5280,7 +5547,12 @@ async fn run_turn(
     let notice = lock(&agent.notice).take();
     if let Some(notice) = notice {
         match serde_json::from_value(serde_json::json!({ "type": "text", "text": notice })) {
-            Ok(block) => blocks.insert(0, block),
+            Ok(block) => {
+                blocks.insert(0, block);
+                if let Some(ack) = lock(&agent.pending_purge_ack).take() {
+                    ack();
+                }
+            }
             Err(error) => {
                 tracing::warn!(error = %error, "node: the checkout notice is not a prompt block");
             }

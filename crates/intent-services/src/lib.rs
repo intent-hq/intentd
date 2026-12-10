@@ -429,8 +429,9 @@ pub use provider_profiles::{
 };
 pub use settings::{
     agent_memory_budget_bytes, history_replay_tool_content_chars, host_total_memory_bytes,
-    max_concurrent_adapters, max_concurrent_agents, report_to_parent_debounce_seconds,
-    tool_payload_retention_days, workload_memory_ceiling, InMemorySecretStore, SecretStore,
+    max_concurrent_adapters, max_concurrent_agents, remote_agents_purge_idle_after_days,
+    report_to_parent_debounce_seconds, tool_payload_retention_days, workload_memory_ceiling,
+    InMemorySecretStore, SecretStore,
 };
 pub use settings_registry::{
     resolve_runner_work_dir, try_runner_work_dir, RunnerWorkDirChangeGuard, SettingOrigin,

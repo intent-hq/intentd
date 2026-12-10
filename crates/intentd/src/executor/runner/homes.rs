@@ -211,7 +211,10 @@ impl Runner {
         };
         // An open home answers at once, without waiting for another open.
         match self.open_state(&home) {
-            OpenState::Open => return reply(HomeOpenOutcome::Ready, None),
+            OpenState::Open => {
+                self.touch_home_activity(&home.home_id, true);
+                return reply(HomeOpenOutcome::Ready, None);
+            }
             OpenState::OtherWorkspace => return other_workspace(),
             OpenState::Closed => {}
         }
@@ -221,7 +224,10 @@ impl Runner {
             return timed_out();
         };
         match self.open_state(&home) {
-            OpenState::Open => return reply(HomeOpenOutcome::Ready, None),
+            OpenState::Open => {
+                self.touch_home_activity(&home.home_id, true);
+                return reply(HomeOpenOutcome::Ready, None);
+            }
             OpenState::OtherWorkspace => return other_workspace(),
             OpenState::Closed => {}
         }
@@ -284,6 +290,21 @@ impl Runner {
             }
         };
         let (opened, stop) = self.insert_home(home.clone(), prepared.worktree.clone());
+        self.touch_home_activity(&home.home_id, true);
+        if prepared.idle_purged {
+            if let Some(marker) = self.inner.checkouts.read_home_idle_purge(&home.home_id) {
+                self.inner.checkouts.record_home_recreated_from_purge(
+                    &home.home_id,
+                    &crate::executor::storage::HomePurgeRecreated {
+                        purge_id: marker.purge_id,
+                        purged_at: marker.purged_at,
+                        setup_ran: frame.checkout.setup.is_some(),
+                        unrestored: prepared.unrestored,
+                    },
+                );
+            }
+            self.inner.checkouts.clear_home_idle_purge(&home.home_id);
+        }
         *lock(&opened.output) = Some(output.clone());
         self.make_home_record(&opened);
         let runner = self.clone();
@@ -327,6 +348,7 @@ impl Runner {
                 )),
             );
         };
+        self.touch_home_activity(&home.of.home_id, false);
         let deadline = tokio::time::Instant::now() + PUSH_TIMEOUT;
         // The push runs to completion on its own task, holding the home's
         // push lock through its journal append, so records keep their
@@ -522,25 +544,211 @@ impl Runner {
     /// 19): once the home is open here and its setup has finished, with the
     /// agent's own temp folder. A leased home not reopened yet after a
     /// restart is reopened first; a home this machine does not hold fails.
+    ///
+    /// Also returns `Some((purge_id, setup_ran))` when the home was recreated
+    /// after an idle purge and this resuming agent has not yet been notified.
     pub(super) async fn home_checkout_for(
         &self,
         agent_id: &intent_core::AgentId,
         home: &HomeRef,
-    ) -> anyhow::Result<crate::executor::checkout::Prepared> {
+        resuming: bool,
+    ) -> anyhow::Result<(crate::executor::checkout::Prepared, Option<(String, bool)>)> {
         if self.leased_unopened(home) {
             self.resume_leased_homes(std::slice::from_ref(home)).await;
         }
         let opened = self
             .leased_home(&home.workspace_id, &home.home_id)
             .ok_or_else(|| anyhow::anyhow!("this machine holds no home {}", home.home_id))?;
+        self.touch_home_activity(&home.home_id, true);
         let mut done = opened.setup_done.subscribe();
         let _ = done.wait_for(|done| *done).await;
-        Ok(crate::executor::checkout::Prepared {
-            worktree: opened.worktree.clone(),
-            tmp: self.inner.checkouts.agent_tmp(agent_id)?,
-            unrestored: Vec::new(),
-            fresh: false,
-        })
+        let home_purge = if resuming {
+            self.inner
+                .checkouts
+                .home_recreated_from_purge(&home.home_id)
+                .filter(|info| {
+                    self.inner
+                        .checkouts
+                        .agent_seen_home_purge(agent_id)
+                        .as_deref()
+                        != Some(info.purge_id.as_str())
+                })
+        } else {
+            None
+        };
+        let (unrestored, idle_purged, purge_notice) = match home_purge {
+            Some(info) => (info.unrestored, true, Some((info.purge_id, info.setup_ran))),
+            None => (Vec::new(), false, None),
+        };
+        Ok((
+            crate::executor::checkout::Prepared {
+                worktree: opened.worktree.clone(),
+                tmp: self.inner.checkouts.agent_tmp(agent_id)?,
+                unrestored,
+                fresh: false,
+                idle_purged,
+            },
+            purge_notice,
+        ))
+    }
+
+    /// Whether `home_id` has any active agent, terminal, script, home call, or
+    /// running setup that prevents idle purging.
+    fn home_is_busy(&self, home_id: &HomeId) -> bool {
+        if self.inner.terminals.has_home(home_id)
+            || self.inner.scripts.has_home(home_id)
+            || self.has_running_home_call(home_id)
+        {
+            return true;
+        }
+        {
+            let state = lock(&self.inner.state);
+            let active_agent = state
+                .agents
+                .values()
+                .any(|agent| agent.home.as_ref().is_some_and(|of| &of.home_id == home_id));
+            let exiting_agent = state.exiting.keys().any(|agent_id| {
+                state
+                    .agent_homes
+                    .get(agent_id)
+                    .is_some_and(|of| of == home_id)
+            });
+            if active_agent || exiting_agent {
+                return true;
+            }
+        }
+        lock(&self.inner.homes)
+            .open
+            .get(home_id)
+            .is_some_and(|opened| !*opened.setup_done.borrow())
+    }
+
+    /// Purge workspace homes on this runner whose last activity is at or before
+    /// `cutoff`. When the backend link is up (protocol >= 19), pushes a safety
+    /// backup first and skips the home if that push fails; when offline, purges
+    /// directly. Keeps `homes.lease` intact so a future `homeOpen` recreates it.
+    pub(in crate::executor) async fn purge_idle_homes(
+        &self,
+        cutoff: std::time::SystemTime,
+        purged_at: &str,
+    ) -> super::IdlePurgeReport {
+        let mut report = super::IdlePurgeReport::default();
+        for (home_id, recorded_ws) in self.inner.checkouts.homes() {
+            if self
+                .inner
+                .checkouts
+                .home_last_used(&home_id)
+                .is_none_or(|ts| ts > cutoff)
+            {
+                continue;
+            }
+            let _stopping = self.inner.home_stops.lock().await;
+            let (opened, worktree, home_ref) = {
+                let _opening = self.inner.home_opens.lock().await;
+                if self
+                    .inner
+                    .checkouts
+                    .home_last_used(&home_id)
+                    .is_none_or(|ts| ts > cutoff)
+                {
+                    continue;
+                }
+                if self.home_is_busy(&home_id) {
+                    continue;
+                }
+                let opened = lock(&self.inner.homes).open.get(&home_id).cloned();
+                let Some(worktree) = opened
+                    .as_ref()
+                    .map(|h| h.worktree.clone())
+                    .or_else(|| self.inner.checkouts.existing_home(&home_id))
+                else {
+                    continue;
+                };
+                let home_ref = opened.as_ref().map(|h| h.of.clone()).or_else(|| {
+                    recorded_ws.clone().map(|workspace_id| HomeRef {
+                        workspace_id,
+                        home_id: home_id.clone(),
+                    })
+                });
+                (opened, worktree, home_ref)
+            };
+            let online = self
+                .inner
+                .head
+                .get()
+                .is_some_and(|link| link.protocol() >= HOMES_PROTOCOL);
+            if online {
+                if let Some(home_ref) = &home_ref {
+                    let deadline = tokio::time::Instant::now() + STOP_PUSH_TIMEOUT;
+                    let pushed = if let Some(opened) = &opened {
+                        self.push_home_now(opened, deadline).await.map(drop)
+                    } else {
+                        self.inner
+                            .checkouts
+                            .push_home(home_ref, &worktree, None, STOP_PUSH_TIMEOUT)
+                            .await
+                            .map(drop)
+                    };
+                    if let Err(error) = pushed {
+                        tracing::warn!(
+                            home = %home_id,
+                            error = %format!("{error:#}"),
+                            "node: skipping idle home purge because safety push failed"
+                        );
+                        report.skipped_push_failed += 1;
+                        continue;
+                    }
+                }
+            }
+            let closed_opened = {
+                let _opening = self.inner.home_opens.lock().await;
+                if self
+                    .inner
+                    .checkouts
+                    .home_last_used(&home_id)
+                    .is_none_or(|ts| ts > cutoff)
+                    || self.home_is_busy(&home_id)
+                {
+                    continue;
+                }
+                // Remove from `open` while keeping `home_id` in `lease` so a
+                // later `homeOpen` recreates it cleanly.
+                let removed = lock(&self.inner.homes).open.remove(&home_id);
+                if let Some(opened) = &removed {
+                    lock(&opened.setup_stop).take();
+                    opened.closed.send_replace(true);
+                    lock(&opened.events_watch).take();
+                }
+                removed
+            };
+            let forget_path = closed_opened
+                .as_ref()
+                .map_or(worktree.as_path(), |h| h.worktree.as_path());
+            if let Some(records) = self.inner.home_records.as_ref() {
+                records.forget(forget_path).await;
+            }
+            match self
+                .inner
+                .checkouts
+                .purge_idle_home(&home_id, purged_at)
+                .await
+            {
+                Ok(true) => {
+                    tracing::info!(home = %home_id, "node: purged idle workspace home checkout");
+                    report.purged_homes += 1;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        home = %home_id,
+                        error = %format!("{error:#}"),
+                        "node: could not purge idle workspace home checkout"
+                    );
+                    report.failed += 1;
+                }
+            }
+        }
+        report
     }
 
     /// Start a terminal in the home checkout `frame` names; a home this
@@ -564,6 +772,9 @@ impl Runner {
             let worktree = runner
                 .leased_home(&home.workspace_id, &home.home_id)
                 .map(|opened| opened.worktree.clone());
+            if worktree.is_some() {
+                runner.touch_home_activity(&home.home_id, true);
+            }
             runner
                 .inner
                 .terminals
@@ -585,8 +796,13 @@ impl Runner {
         if self.leased_unopened(home) {
             self.resume_leased_homes(std::slice::from_ref(home)).await;
         }
-        self.leased_home(&home.workspace_id, &home.home_id)
-            .map(|opened| opened.worktree.clone())
+        let worktree = self
+            .leased_home(&home.workspace_id, &home.home_id)
+            .map(|opened| opened.worktree.clone());
+        if worktree.is_some() {
+            self.touch_home_activity(&home.home_id, true);
+        }
+        worktree
     }
 
     /// Push the home checkout for an agent sharing `home`, after its turn.

@@ -1449,6 +1449,10 @@ impl Default for PrCacheSettings {
     }
 }
 
+/// Default `remoteAgents.purgeIdleAfterDays`: purge idle remote agent
+/// checkouts and workspace homes on a runner after 7 days (`0` disables).
+pub const DEFAULT_REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS: u32 = 7;
+
 /// `[remoteAgents]` — machine side of daemon-to-daemon remote agents
 /// (`remoteAgents.*`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1464,6 +1468,11 @@ pub struct RemoteAgentsSettings {
     /// workspace homes (`<workDir>/<8 hex of the credential>/...`). Empty or
     /// omitted uses `~/.intentd/w`; overridden by `INTENTD_EXECUTOR_WORK_DIR`.
     pub work_dir: Option<String>,
+    /// `remoteAgents.purgeIdleAfterDays` — purge remote agent checkouts and
+    /// workspace homes on this machine after this many idle days. Defaults to
+    /// [`DEFAULT_REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS`] (`7`); `0` turns
+    /// automatic cleanup off.
+    pub purge_idle_after_days: u32,
 }
 
 impl Default for RemoteAgentsSettings {
@@ -1472,6 +1481,7 @@ impl Default for RemoteAgentsSettings {
             permission: RemoteAgentPermission::default(),
             allow_homes: true,
             work_dir: None,
+            purge_idle_after_days: DEFAULT_REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS,
         }
     }
 }
@@ -2808,6 +2818,10 @@ idleGraceSeconds = 120
 # ~/.intentd/w; INTENTD_EXECUTOR_WORK_DIR overrides; must not overlap the local
 # workspaces directory; short space-free paths are recommended).
 # workDir = "/path/to/runner-work"
+# Purge idle runner workspaces (days) -- remove idle remote agent checkouts and
+# workspace homes on this machine after this many days (0 turns it off; a
+# resuming agent recreates the checkout from saved work and re-runs setup).
+purgeIdleAfterDays = 7
 "#;
 
 #[cfg(test)]
@@ -4588,6 +4602,7 @@ mod tests {
             "remoteAgents.permission",
             "remoteAgents.allowHomes",
             "remoteAgents.workDir",
+            "remoteAgents.purgeIdleAfterDays",
             "daemon.mode",
             "server.wsApi.enabled",
             "server.tunnel.enabled",
@@ -4644,6 +4659,24 @@ mod tests {
         assert!(resolve_remote_agents_work_dir(Some("~/../runner"), Some(home)).is_err());
         assert!(resolve_remote_agents_work_dir(Some("/bad\0path"), Some(home)).is_err());
         assert_eq!(resolve_remote_agents_work_dir(None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn remote_agents_purge_idle_after_days_defaults_to_7_and_accepts_zero() {
+        assert_eq!(
+            SettingsFile::default().remote_agents.purge_idle_after_days,
+            DEFAULT_REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS
+        );
+        assert_eq!(DEFAULT_REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS, 7);
+        let absent = SettingsFile::parse_str("[remoteAgents]\n").unwrap();
+        assert_eq!(absent.remote_agents.purge_idle_after_days, 7);
+        let off = SettingsFile::parse_str("[remoteAgents]\npurgeIdleAfterDays = 0\n").unwrap();
+        assert_eq!(off.remote_agents.purge_idle_after_days, 0);
+        let custom = SettingsFile::parse_str("[remoteAgents]\npurgeIdleAfterDays = 14\n").unwrap();
+        assert_eq!(custom.remote_agents.purge_idle_after_days, 14);
+        assert!(SettingsFile::parse_str("[remoteAgents]\npurgeIdleAfterDays = -1\n").is_err());
+        let template = SettingsFile::parse_str(DEFAULT_CONFIG_TEMPLATE).unwrap();
+        assert_eq!(template.remote_agents.purge_idle_after_days, 7);
     }
 
     #[test]

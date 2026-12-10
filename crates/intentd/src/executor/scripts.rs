@@ -464,6 +464,22 @@ impl ScriptProcesses {
         Self::wait_reaped(waits).await;
     }
 
+    /// Whether `agent_id` has any running or pending script process.
+    pub(super) fn has_agent(&self, agent_id: &intent_core::AgentId) -> bool {
+        lock(&self.running)
+            .keys()
+            .chain(lock(&self.pending).keys())
+            .any(|(owner, _, _)| matches!(owner, CheckoutOwner::Agent(id) if id == agent_id))
+    }
+
+    /// Whether `home_id` has any running or pending script process.
+    pub(super) fn has_home(&self, home_id: &intent_core::HomeId) -> bool {
+        lock(&self.running)
+            .keys()
+            .chain(lock(&self.pending).keys())
+            .any(|(owner, _, _)| matches!(owner, CheckoutOwner::Home(h) if &h.home_id == home_id))
+    }
+
     /// How many command runs are recorded as running (each until its
     /// reaper has recorded its exit): the idle update counts them as work.
     /// Service runs never count, as local ones do not.

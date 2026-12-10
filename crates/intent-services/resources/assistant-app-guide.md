@@ -2242,6 +2242,19 @@ CoW or Direct workspace, on the remote), and the agents are told the folder was
 purged. A CoW or Direct workspace is recreated from Intent's repository cache; if
 the cache is gone, create a new workspace instead.
 
+<!-- Sources: packages/intentd/crates/intent-core/src/settings_file.rs (DEFAULT_REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS); packages/intentd/crates/intent-services/src/settings.rs (remote_agents_purge_idle_after_days); packages/intentd/crates/intentd/src/executor.rs; packages/intentd/crates/intentd/src/executor/checkout.rs (first_turn_notice). -->
+When a machine runs remote agents for another Intent (in node mode or as a regular
+daemon with paired peers), it automatically clears idle remote agent checkouts and
+workspace homes after 7 days without activity (configure with
+`remoteAgents.purgeIdleAfterDays`, or set to `0` to turn it off). Active checkouts,
+running scripts, open terminals, and active home calls are never cleared. If the
+peer is connected, the machine pushes a safety backup first and skips the checkout
+if that push fails; idle checkouts for disconnected peers are still cleared. If an
+agent later resumes on that machine, the checkout is recreated from its saved work,
+its setup script runs again, and the agent is told on its next turn that the
+workspace was purged and recreated. Older versions did not clean up idle runner
+checkouts automatically.
+
 ## Prepare new workspaces faster with a warm script
 
 <!-- Sources: packages/intentd/crates/intent-svc-runtime/src/repo_cache_upkeep.rs; packages/intentd/crates/intent-git/src/repo_cache/upkeep.rs; packages/intentd/crates/intent-core/src/settings_file.rs; packages/intentd/crates/intent-git/src/node_git/warm.rs; packages/intentd/crates/intentd/src/executor/checkout.rs. -->
