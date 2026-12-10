@@ -3032,6 +3032,15 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "remoteAgents",
             Some(""),
         ),
+        number(
+            REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS_PATH,
+            "Purge idle runner workspaces (days)",
+            "Automatically remove idle remote agent checkouts and workspace homes on this machine after this many days to reclaim disk space; a resuming agent recreates the checkout from saved work, re-runs setup, and is notified (0 = off, default 7)",
+            "remoteAgents",
+            Some(0.0),
+            None,
+            f64::from(intent_core::settings_file::DEFAULT_REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS),
+        ),
         enumerated(
             "daemon.mode",
             "Daemon mode",
@@ -3172,11 +3181,23 @@ pub(crate) const PURGE_ARCHIVED_AFTER_DAYS_PATH: &str = "workspace.purgeArchived
 /// from old clients are tolerated-and-ignored.
 pub(crate) const DEPRECATED_AUTO_RETIRE_PATH: &str = "workspace.autoRetireArchivedAfterDays";
 
+/// Settings path of the idle remote runner workspace cleanup window (PROTOCOL §5.12).
+pub(crate) const REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS_PATH: &str = "remoteAgents.purgeIdleAfterDays";
+
 /// Day-count settings that must be whole numbers.
-const WHOLE_DAY_PATHS: [&str; 2] = [
+const WHOLE_DAY_PATHS: [&str; 3] = [
     AUTO_ARCHIVE_IDLE_AFTER_DAYS_PATH,
     PURGE_ARCHIVED_AFTER_DAYS_PATH,
+    REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS_PATH,
 ];
+
+/// The effective `remoteAgents.purgeIdleAfterDays` setting: `Some(days)` when
+/// automatic idle cleanup of remote runner checkouts and workspace homes is on,
+/// `None` when `0` (off) — read live from the settings snapshot at each sweep.
+#[must_use]
+pub fn remote_agents_purge_idle_after_days(settings: &SettingsFile) -> Option<u32> {
+    Some(settings.remote_agents.purge_idle_after_days).filter(|days| *days > 0)
+}
 
 /// The effective `workspace.autoArchiveIdleAfterDays` setting: `Some(days)`
 /// when the idle auto-archive sweep is on, `None` when it is `0` (the
@@ -5157,6 +5178,7 @@ mod tests {
             "remoteAgents.permission",
             "remoteAgents.allowHomes",
             "remoteAgents.workDir",
+            "remoteAgents.purgeIdleAfterDays",
             "daemon.mode",
             "agents.permissionPolicy",
         ] {
@@ -8756,6 +8778,11 @@ mod tests {
             ("remoteAgents.permission", "remoteAgents", json!("allowAll")),
             ("remoteAgents.allowHomes", "remoteAgents", json!(true)),
             ("remoteAgents.workDir", "remoteAgents", json!("")),
+            (
+                "remoteAgents.purgeIdleAfterDays",
+                "remoteAgents",
+                json!(7.0),
+            ),
             ("daemon.mode", "daemon", json!("regular")),
         ] {
             let def = find_definition(path).unwrap_or_else(|| panic!("{path} missing"));
@@ -8952,6 +8979,39 @@ mod tests {
             matches!(pin_err, Error::InvalidParams(_))
                 && pin_err.to_string().contains("INTENTD_EXECUTOR_WORK_DIR"),
             "{pin_err:?}"
+        );
+
+        // `remoteAgents.purgeIdleAfterDays`: whole days >= 0, default 7, 0 = off.
+        let purge_path = REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS_PATH;
+        let purge_def =
+            find_definition(purge_path).expect("remoteAgents.purgeIdleAfterDays definition");
+        for bad in [json!(-1), json!(1.5), json!("7"), json!(true), Value::Null] {
+            assert!(purge_def.validate(&bad).is_err(), "{bad} must reject");
+        }
+        assert_eq!(
+            remote_agents_purge_idle_after_days(&registry.snapshot().effective),
+            Some(7)
+        );
+        svc.update(&json!([{ "path": purge_path, "value": 0 }]))
+            .await
+            .expect("disable idle runner purge");
+        assert_eq!(
+            remote_agents_purge_idle_after_days(&registry.snapshot().effective),
+            None
+        );
+        svc.update(&json!([{ "path": purge_path, "value": 14 }]))
+            .await
+            .expect("set idle runner purge to 14 days");
+        assert_eq!(
+            remote_agents_purge_idle_after_days(&registry.snapshot().effective),
+            Some(14)
+        );
+        svc.reset(purge_path)
+            .await
+            .expect("reset idle runner purge");
+        assert_eq!(
+            remote_agents_purge_idle_after_days(&registry.snapshot().effective),
+            Some(7)
         );
 
         let _ = std::fs::remove_file(&tmp);

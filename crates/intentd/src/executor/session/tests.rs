@@ -839,7 +839,11 @@ async fn replaced_link_cancel_frames_do_not_cancel_current_sessions_in_flight_wo
     let home_call_id = LinkId::new_v4();
     let mut home_call_rx = h
         .runner
-        .begin_home_call(home_call_id, new.generation)
+        .begin_home_call(
+            home_call_id,
+            intent_core::HomeId::from("home-test"),
+            new.generation,
+        )
         .expect("fresh home call id");
 
     // Stale generation and closed current link are dropped without cancelling.

@@ -716,9 +716,11 @@ async fn apply_admitted(
         FencedFrame::HomeCall(frame) => {
             // Registered under the gate before the task runs, under this link's
             // generation, so this link's end always ends it.
-            let cancelled = admitted
-                .runner()
-                .begin_home_call(frame.request_id, admitted.generation());
+            let cancelled = admitted.runner().begin_home_call(
+                frame.request_id,
+                frame.home_id.clone(),
+                admitted.generation(),
+            );
             let runner = admitted.release();
             let Some(cancelled) = cancelled else {
                 let reply = Runner::duplicate_home_call(frame.request_id);
