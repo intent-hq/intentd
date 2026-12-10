@@ -76,6 +76,9 @@
 //!   logs that at INFO once, and polls every [`JobLimits::poll_max`] until
 //!   the tenant opens again.
 //! - A lost job lease: its handler is dropped and records nothing.
+//! - A dropped [`Services::run_job_now`] call: a lease it held outside its
+//!   run is released by the acquire's lease id; one whose run was in
+//!   flight lapses by its TTL.
 //!
 //! A replica never runs jobs: [`Services::spawn_job_runner`] refuses to
 //! start there ([`Services::refuse_owner_start`]).
@@ -87,7 +90,7 @@ use std::time::Duration;
 
 use intent_core::Result;
 use intent_store::{
-    job_retry_delay_from, JobCap, JobRun, JobSeed, JobState, LeaseFence, LeaseKeeper,
+    job_retry_delay_from, JobCap, JobLeaseId, JobRun, JobSeed, JobState, LeaseFence, LeaseKeeper,
     DEFAULT_RETRY_BASE as STORE_DEFAULT_RETRY_BASE, JOB_DELAY_MAX,
 };
 
@@ -102,9 +105,9 @@ pub mod test_block;
 #[cfg(test)]
 mod tests;
 
-/// Test seam: parks [`Services::run_job_now`] for job (`kind`, `key`) after
-/// its first status read and before it takes the job lease, so a test can
-/// change the row in between. One-shot: the park is taken on arrival.
+/// Test seam: parks [`Services::run_job_now`] for job (`kind`, `key`) at a
+/// [`Stage`](run_now_park::Stage), so a test can change the row or drop the
+/// call there. One-shot: the park is taken on arrival.
 #[cfg(test)]
 pub(crate) mod run_now_park {
     use std::collections::HashMap;
@@ -112,28 +115,119 @@ pub(crate) mod run_now_park {
 
     use intentd_test_support::PausePoint;
 
-    type Parks = Mutex<HashMap<(String, String), Arc<PausePoint>>>;
+    /// Where in `run_job_now` a park waits.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) enum Stage {
+        /// After the first status read, before the job lease is taken.
+        BeforeLease,
+        /// After the job lease's acquire committed, before its keeper.
+        AfterAcquire,
+        /// After the run was started, before `run` is called.
+        BeforeRun,
+    }
+
+    type Parks = Mutex<HashMap<(Stage, String, String), Arc<PausePoint>>>;
 
     fn parks() -> &'static Parks {
         static PARKS: OnceLock<Parks> = OnceLock::new();
         PARKS.get_or_init(Parks::default)
     }
 
-    /// Parks the next `run_job_now` of (`kind`, `key`).
+    /// Parks the next `run_job_now` of (`kind`, `key`) before its lease.
     pub(crate) fn add(kind: &str, key: &str) -> Arc<PausePoint> {
-        let park = PausePoint::new(format!("run_job_now {kind} {key}"));
+        add_at(Stage::BeforeLease, kind, key)
+    }
+
+    /// Parks the next `run_job_now` of (`kind`, `key`) at `stage`.
+    pub(crate) fn add_at(stage: Stage, kind: &str, key: &str) -> Arc<PausePoint> {
+        let park = PausePoint::new(format!("run_job_now {stage:?} {kind} {key}"));
         parks()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert((kind.to_owned(), key.to_owned()), Arc::clone(&park));
+            .insert((stage, kind.to_owned(), key.to_owned()), Arc::clone(&park));
         park
     }
 
-    pub(super) fn take(kind: &str, key: &str) -> Option<Arc<PausePoint>> {
-        parks()
+    pub(super) async fn pause(stage: Stage, kind: &str, key: &str) {
+        let park = parks()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(kind.to_owned(), key.to_owned()))
+            .remove(&(stage, kind.to_owned(), key.to_owned()));
+        if let Some(park) = park {
+            park.pause().await;
+        }
+    }
+}
+
+/// The job lease a [`Services::run_job_now`] call took, by its acquire's
+/// id. Armed from before the acquire to the release, except while the run
+/// is in flight: a call dropped while armed (a client that went away, a
+/// request timeout, a shutdown) frees the lease in the background, so the
+/// job does not wait out the lease's TTL. Releasing by the acquire's id
+/// never frees another holder's lease, or a later one of the same key.
+struct HeldRunLease {
+    store: intent_store::Store,
+    kind: String,
+    key: String,
+    id: JobLeaseId,
+    armed: bool,
+}
+
+impl HeldRunLease {
+    fn new(store: &intent_store::Store, kind: &str, key: &str, id: JobLeaseId) -> Self {
+        Self {
+            store: store.clone(),
+            kind: kind.to_owned(),
+            key: key.to_owned(),
+            id,
+            armed: true,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    /// The lease was released, never taken, or is held by a run in flight.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Frees the lease now; still armed until the release returns, so a
+    /// drop during it frees the lease in the background.
+    async fn release(mut self) {
+        let released = self
+            .store
+            .release_job_lease_by_id(&self.kind, &self.key, &self.id)
+            .await;
+        self.armed = false;
+        if let Err(error) = released {
+            tracing::debug!(kind = self.kind, key = self.key, %error, "job run now: releasing the job lease failed; it lapses");
+        }
+    }
+}
+
+impl Drop for HeldRunLease {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // `spawn_daemon` needs a runtime; with none the lease lapses.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let store = self.store.clone();
+        let (kind, key, id) = (
+            std::mem::take(&mut self.kind),
+            std::mem::take(&mut self.key),
+            self.id.clone(),
+        );
+        // Daemon work: the call that held the lease is gone.
+        intent_core::spawn_daemon(async move {
+            if let Err(error) = store.release_job_lease_by_id(&kind, &key, &id).await {
+                tracing::debug!(kind, key, %error, "job run now: releasing a dropped call's job lease failed; it lapses");
+            }
+        });
     }
 }
 
@@ -616,6 +710,13 @@ impl Services {
     /// during the run, whose result is then not recorded. `keyed` says
     /// whether the run may remove the row ([`JobNext::Remove`]).
     ///
+    /// Cancel-safe for the lease: a call dropped anywhere outside its run
+    /// (from the acquire's commit to the release) frees the lease in the
+    /// background, by the acquire's id ([`HeldRunLease`]). A call dropped
+    /// while its run is in flight leaves the lease to lapse by its TTL, so
+    /// no other holder starts the job while the run may go on; the row is
+    /// due again at its retry time, as for a run that never finished.
+    ///
     /// # Errors
     ///
     /// A store error before the run; the run's own error, after it was
@@ -642,20 +743,31 @@ impl Services {
             return Ok(None);
         }
         #[cfg(test)]
-        if let Some(park) = run_now_park::take(kind, key) {
-            park.pause().await;
-        }
+        run_now_park::pause(run_now_park::Stage::BeforeLease, kind, key).await;
         let kinds = [kind];
         let cap = JobCap {
             kinds: &kinds,
             cap: JobCaps::default().get(class),
         };
-        let Some(lease) = store
-            .acquire_class_job_lease(kind, key, DEFAULT_LEASE_TTL, cap)
-            .await?
-        else {
-            return Ok(None);
+        let id = JobLeaseId::new();
+        let mut held = HeldRunLease::new(store, kind, key, id.clone());
+        let lease = match store
+            .acquire_class_job_lease_as(kind, key, DEFAULT_LEASE_TTL, cap, &id)
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                held.disarm();
+                return Ok(None);
+            }
+            Err(e) => {
+                // The acquire may have committed before it failed.
+                held.release().await;
+                return Err(e);
+            }
         };
+        #[cfg(test)]
+        run_now_park::pause(run_now_park::Stage::AfterAcquire, kind, key).await;
         let keeper = LeaseKeeper::keep(store.clone(), lease);
         let started = {
             let held = keeper.lease().await;
@@ -691,13 +803,20 @@ impl Services {
             Ok(Some(started)) => started,
             Ok(None) => {
                 keeper.release(store).await;
+                held.disarm();
                 return Ok(None);
             }
             Err(e) => {
                 keeper.release(store).await;
+                held.disarm();
                 return Err(e);
             }
         };
+        #[cfg(test)]
+        run_now_park::pause(run_now_park::Stage::BeforeRun, kind, key).await;
+        // A call dropped while its run is in flight leaves the lease to
+        // lapse: no other holder starts the job while the run may go on.
+        held.disarm();
         let ran = tokio::select! {
             biased;
             () = keeper.fired() => {
@@ -706,6 +825,7 @@ impl Services {
             }
             ran = keeper.guard_writes(run(keeper.fence())) => ran,
         };
+        held.arm();
         let rules = runner::RunRules {
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             keyed,
@@ -715,6 +835,7 @@ impl Services {
         let result = runner::result_of(ran.as_ref().map(|(next, _)| *next), &started, rules);
         runner::finish(store, &keeper, kind, result).await;
         keeper.release(store).await;
+        held.disarm();
         // The row's next due time moved: a runner sleeping on the old one
         // reads it again.
         self.job_wake.notify_one();
