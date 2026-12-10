@@ -2792,6 +2792,16 @@ Mermaid flowcharts keep their authored direction and curved connector style.
 The renderer can reflow shared branches and simple sibling groups to reduce crossings and unnecessary bends, keeping rerouted internal labels within their shared group boundaries.
 Routes and arrowheads follow node outlines, including decisions and databases.
 Wide diagrams scroll horizontally to keep text readable.
+MP4 and WebM files open in a video player. If an MP4 video track cannot be decoded,
+the macOS desktop app tries a temporary compatible preview; the original is unchanged.
+If playback or conversion is unavailable, the panel explains the failure. Use
+**Download file**, when available, to play the original in another app. Video codec
+support varies by device; a file-loading error can instead mean a missing file or
+disconnected workspace.
+Saved MP4 and WebM asset links in chat and rendered Markdown open an in-app video
+preview in their original workspace. Close the preview to return to the link;
+use the video's actions menu to download it. Invalid or unsupported saved-media
+links show an explanation rather than opening an external browser.
 Excel workbooks and other binary files
 without a preview show a binary-file notice; use **Download file** in that panel
 to save the original file on your computer, including from a remote workspace.
@@ -2799,6 +2809,8 @@ Binary files are not editable in the file panel or Files view. Delete is unavail
 when Undo cannot preserve the file's contents; the file stays unchanged.
 A missing-file or access error is different: check the path and access rather than
 assuming the file cannot be previewed.
+
+<!-- Sources: packages/cloudlands-fe/src/lib/components/editor/{FileViewer,FileVideoPreview}.svelte; packages/cloudlands-fe/src/main/utils/video-preview.ts; packages/cloudlands-fe/src/lib/components/markdown/MarkdownMediaPreview.svelte; packages/cloudlands-fe/src/lib/components/ui/VideoLightbox.svelte; packages/cloudlands-fe/src/features/navigation/link-handler.ts; packages/cloudlands-fe/src/features/file/services/download-workspace-file.ts. -->
 
 In Assistant chat, a short file link (`intent://local/file/{path}`) opens a file from the
 Assistant's own working folder (`chief-cwd` in the daemon's data folder), not from a
