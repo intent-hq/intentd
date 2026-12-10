@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.413] - 2026-12-10
+
+### 📚 Documentation
+
+- *(guide)* Describe hover-to-open for the condensed watch tray ([#4320](https://github.com/intent-hq/intentd/pull/4320))
+
+
 ## [0.11.412] - 2026-12-10
 
 ### 🐛 Bug Fixes
