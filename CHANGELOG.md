@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.426] - 2026-12-11
+
+### ⚡ Performance
+
+- *(discovery)* Cache and parallelize provider CLI probes ([#4350](https://github.com/intent-hq/intentd/pull/4350))
+
+
 ## [0.11.425] - 2026-12-11
 
 ### 🚀 Features
