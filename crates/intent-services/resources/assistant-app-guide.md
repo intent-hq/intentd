@@ -836,6 +836,8 @@ Saving a change to a profile or to a Default configuration (for example a new AP
 or account folder) clears what was learned about it, so it is no longer skipped.
 Choosing a model or profile yourself makes that the new starting point. When every
 option is out of quota, Intent still tries them, and the usual quota message appears.
+In desktop chat, the individual quota warning counts down once a minute. Hover over
+the countdown to see the local reset date and time. Older versions may differ.
 
 Switching a conversation to another profile, even with the same model, applies on
 the next message: a turn in progress finishes first, then a fresh provider session
