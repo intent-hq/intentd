@@ -84,6 +84,10 @@ fn repo_with_commit(root: &Path) -> std::path::PathBuf {
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "--quiet"]);
+    // A local agent's `ws.git.commit` needs an identity, which CI has
+    // no global one for.
+    git(&repo, &["config", "user.name", "Intent Test"]);
+    git(&repo, &["config", "user.email", "test@intent.local"]);
     std::fs::write(repo.join("README.md"), "base\n").unwrap();
     git(&repo, &["add", "README.md"]);
     git(&repo, &["commit", "--quiet", "-m", "base"]);
