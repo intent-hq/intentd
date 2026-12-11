@@ -555,7 +555,7 @@ struct Running {
     guest_seats: Option<Arc<StoreGuestSeats>>,
     /// The task applying the tenant's guest caps to the listener; `None`
     /// without a settings registry (the default caps hold).
-    guest_limits_follower: Option<tokio::task::JoinHandle<()>>,
+    guest_limits_follower: Option<AbortOnDrop>,
 }
 
 /// Guarantees [`ListenersStop::stopped`] resolves even if the teardown task
@@ -587,9 +587,7 @@ impl ListenersStop {
         else {
             return;
         };
-        if let Some(follower) = guest_limits_follower {
-            follower.abort();
-        }
+        drop(guest_limits_follower);
         let stopped = self.stopped.clone();
         tokio::spawn(async move {
             let _notify = NotifyStopped(stopped);
@@ -713,11 +711,12 @@ pub async fn start_client_listeners_with_public_hosts(
     let api: Arc<dyn WorkspaceApi> = api_services;
     // The tenant's guest connection caps (`sharing.maxGuestConnections` /
     // `sharing.maxConnectionsPerGuest`, 0 = unlimited), read at every guest
-    // upgrade as `intentd` reads its own. The follower subscribes before the
-    // cell is seeded, so no change is lost in between; it re-reads the
-    // tenant's settings on every change this process writes or its settings
-    // follower adopts (another process's write, within one poll interval).
-    // A lowered cap refuses new upgrades only: open connections stay.
+    // upgrade as `intentd` reads its own. The follower re-reads the tenant's
+    // settings on every change this process writes or its settings follower
+    // adopts (another process's write, within one poll interval). A lowered
+    // cap refuses new upgrades only: open connections stay. Until the
+    // listeners run, the follower lives only in this frame's guard, so a
+    // failed or cancelled start ends it.
     let (guest_limits, guest_limits_follower) = tenant_guest_limits(services);
     let options = WsOptions {
         bind_addresses: config.bind_addresses.clone(),
@@ -916,26 +915,39 @@ fn attach_tenant_surfaces(
     ));
 }
 
+/// Aborts the task it holds when dropped: a listener start that fails or
+/// is cancelled leaves no follower behind, and stopping the listeners ends
+/// it.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The tenant's live guest connection caps and the task that follows its
-/// settings: the defaults, unfollowed, without a settings registry.
+/// settings: the defaults, unfollowed, without a settings registry. The
+/// cell is seeded before the follower starts, and the follower stores the
+/// current values again before it waits, so every write after the seed is
+/// the follower's and none can replace a newer value with an older one.
 fn tenant_guest_limits(
     services: &Services,
-) -> (
-    intent_transport::SharedGuestLimits,
-    Option<tokio::task::JoinHandle<()>>,
-) {
+) -> (intent_transport::SharedGuestLimits, Option<AbortOnDrop>) {
     let guest_limits = intent_transport::SharedGuestLimits::new(
         intent_transport::GuestConnectionLimits::default(),
     );
     let Some(registry) = services.settings_registry() else {
         return (guest_limits, None);
     };
-    let follower = guest_limits.follow(registry.clone());
-    let sharing = &registry.snapshot().effective.sharing;
-    guest_limits.set(intent_transport::GuestConnectionLimits {
-        max_guest_connections: sharing.max_guest_connections,
-        max_connections_per_guest: sharing.max_connections_per_guest,
-    });
+    {
+        let sharing = &registry.snapshot().effective.sharing;
+        guest_limits.set(intent_transport::GuestConnectionLimits {
+            max_guest_connections: sharing.max_guest_connections,
+            max_connections_per_guest: sharing.max_connections_per_guest,
+        });
+    }
+    let follower = AbortOnDrop(guest_limits.follow_current(registry));
     (guest_limits, Some(follower))
 }
 

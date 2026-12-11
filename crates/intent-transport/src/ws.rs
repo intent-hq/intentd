@@ -155,35 +155,66 @@ impl SharedGuestLimits {
     /// change notification (`settings.update` and config.toml live-reload
     /// alike) re-reads the effective values and stores them when they differ,
     /// so a coalesced notification burst can never skip a change. The task
-    /// ends when the registry is dropped.
+    /// ends when it is aborted (it holds `registry`, so the registry's
+    /// notifications never end on their own).
     pub fn follow(
         &self,
         registry: Arc<intent_services::SettingsRegistry>,
     ) -> tokio::task::JoinHandle<()> {
+        self.spawn_follower(registry, false)
+    }
+
+    /// [`Self::follow`], storing the registry's current values first from
+    /// the follower task itself. A caller that seeded this cell from an
+    /// earlier snapshot cannot then overwrite a newer value: the follower
+    /// is the only writer from here on, and it subscribes before it reads,
+    /// so a change made at any point is applied.
+    pub fn follow_current(
+        &self,
+        registry: Arc<intent_services::SettingsRegistry>,
+    ) -> tokio::task::JoinHandle<()> {
+        self.spawn_follower(registry, true)
+    }
+
+    fn spawn_follower(
+        &self,
+        registry: Arc<intent_services::SettingsRegistry>,
+        current_first: bool,
+    ) -> tokio::task::JoinHandle<()> {
         let limits = self.clone();
         let mut rx = registry.subscribe();
         intent_core::spawn_daemon(async move {
+            if current_first {
+                limits.adopt(&registry);
+            }
             while rx.changed().await.is_ok() {
-                let sharing = &registry.snapshot().effective.sharing;
-                let next = GuestConnectionLimits {
-                    max_guest_connections: sharing.max_guest_connections,
-                    max_connections_per_guest: sharing.max_connections_per_guest,
-                };
-                let previous = limits.get();
-                if previous == next {
-                    continue;
-                }
-                limits.set(next);
-                tracing::info!(
-                    max_guest_connections = next.max_guest_connections,
-                    max_connections_per_guest = next.max_connections_per_guest,
-                    previous_max_guest_connections = previous.max_guest_connections,
-                    previous_max_connections_per_guest = previous.max_connections_per_guest,
-                    "guest connection caps updated; applies to new admissions only \
-                     (0 = unlimited)"
-                );
+                limits.adopt(&registry);
             }
         })
+    }
+
+    /// Store `registry`'s effective caps when they differ from the cell's.
+    fn adopt(&self, registry: &intent_services::SettingsRegistry) {
+        let next = {
+            let sharing = &registry.snapshot().effective.sharing;
+            GuestConnectionLimits {
+                max_guest_connections: sharing.max_guest_connections,
+                max_connections_per_guest: sharing.max_connections_per_guest,
+            }
+        };
+        let previous = self.get();
+        if previous == next {
+            return;
+        }
+        self.set(next);
+        tracing::info!(
+            max_guest_connections = next.max_guest_connections,
+            max_connections_per_guest = next.max_connections_per_guest,
+            previous_max_guest_connections = previous.max_guest_connections,
+            previous_max_connections_per_guest = previous.max_connections_per_guest,
+            "guest connection caps updated; applies to new admissions only \
+             (0 = unlimited)"
+        );
     }
 }
 
@@ -2323,6 +2354,56 @@ mod tests {
 
     fn limits(listener: u32, per_guest: u32) -> SharedGuestLimits {
         SharedGuestLimits::new(caps(listener, per_guest))
+    }
+
+    /// A registry whose config.toml sets `sharing.maxConnectionsPerGuest`.
+    fn registry_with_per_guest(
+        dir: &std::path::Path,
+        per_guest: u32,
+    ) -> std::sync::Arc<intent_services::SettingsRegistry> {
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            format!("[sharing]\nmaxConnectionsPerGuest = {per_guest}\n"),
+        )
+        .unwrap();
+        std::sync::Arc::new(intent_services::SettingsRegistry::load(path).unwrap())
+    }
+
+    /// The seed race `follow_current` closes: a cell seeded from an older
+    /// snapshot after the registry already moved on (its notification
+    /// consumed, none to come) still reaches the registry's current caps.
+    /// `follow` waits for the next change, so it keeps the stale seed.
+    #[tokio::test]
+    async fn follow_current_replaces_a_seed_older_than_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = registry_with_per_guest(dir.path(), 2);
+
+        let stale = limits(40, 4);
+        let follower = stale.follow_current(registry.clone());
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+            async {
+                while stale.get().max_connections_per_guest != 2 {
+                    tokio::task::yield_now().await;
+                }
+            },
+        )
+        .await
+        .expect("follow_current stores the registry's current caps");
+        follower.abort();
+
+        let waiting = limits(40, 4);
+        let follower = waiting.follow(registry);
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            waiting.get().max_connections_per_guest,
+            4,
+            "follow applies changes only, as intentd's boot seed expects"
+        );
+        follower.abort();
     }
 
     /// A live limits change applies to the next `admit` without touching

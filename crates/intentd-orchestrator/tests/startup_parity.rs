@@ -476,7 +476,7 @@ const STEPS: &[(&str, Step)] = &[
     ("intent_services::SharedWatchHub::new", Wired("intent_services::SharedWatchHub::new")),
     ("intent_services::WatchHealth::default", Gap("`system.status` reports no file watch coverage")),
     ("intent_transport::SharedGuestLimits::new", Wired("SharedGuestLimits::new")),
-    ("guest_limits.follow", Wired("guest_limits.follow")),
+    ("guest_limits.follow", Wired("guest_limits.follow_current")),
     ("intent_transport::InviteLinkResolver::new", Wired("InviteLinkResolver::new")),
     ("intent_transport::LoopbackAgentRpc::new", Wired("LoopbackAgentRpc::new")),
     ("host_exec_runtime.begin_shutdown", Wired("host_exec_runtime().begin_shutdown")),

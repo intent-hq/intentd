@@ -461,3 +461,82 @@ async fn the_per_guest_cap_follows_the_tenants_settings_on_every_process() {
     drop(held);
     both.stop().await;
 }
+
+/// Holders of `services`' settings registry besides the tenant itself:
+/// `Services` clones share one handle, so a listener's guest cap follower
+/// is the only lasting extra one.
+fn registry_holders(services: &Services) -> usize {
+    Arc::strong_count(&services.settings_registry().expect("a tenant has settings")) - 1
+}
+
+/// A listener start that fails (its local socket cannot bind) or is
+/// cancelled partway leaves no guest cap follower holding the tenant's
+/// settings registry; a started one holds it until its listeners stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_or_cancelled_listener_start_leaves_no_guest_cap_follower() {
+    let Some(pool) = pool().await else { return };
+    common::request_writes_from_env();
+    let run = run_id();
+    let dir = tempfile::tempdir().unwrap();
+    let owner = serve_tenant(
+        pool.clone(),
+        &format!("guest-cap-follower-{run}"),
+        &dir.path().join("a"),
+        &format!("orch-a-{run}"),
+        lease_timing::lease_timing(),
+        keyring(),
+        OrchestratorOnly::for_tests(),
+    )
+    .await
+    .expect("A serves the tenant");
+    let services = owner.services().clone();
+    let baseline = registry_holders(&services);
+
+    let mut unbindable = config(dir.path(), "unbindable");
+    unbindable.socket_path = dir.path().join(format!("{}.sock", "s".repeat(200)));
+    assert!(
+        owner.listen(&unbindable).await.is_err(),
+        "a socket path past the platform limit cannot bind"
+    );
+    common::until("the failed start's follower to end", || {
+        registry_holders(&services) == baseline
+    })
+    .await;
+
+    let cancelled = config(dir.path(), "cancelled");
+    // Boxed, so dropping it drops the start itself (a pinned local would
+    // only drop the reference).
+    let mut listen = Box::pin(owner.listen(&cancelled));
+    tokio::time::timeout(common::wait(), async {
+        while registry_holders(&services) == baseline {
+            assert!(
+                futures_util::FutureExt::now_or_never(listen.as_mut()).is_none(),
+                "the start was to be cancelled before it finished"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the start reaches its guest cap follower");
+    drop(listen);
+    common::until("the cancelled start's follower to end", || {
+        registry_holders(&services) == baseline
+    })
+    .await;
+
+    let listeners = owner
+        .listen(&config(dir.path(), "a"))
+        .await
+        .expect("A listens");
+    assert_eq!(
+        registry_holders(&services),
+        baseline + 1,
+        "the running listener's follower"
+    );
+    listeners.stop().await;
+    common::until("the stopped listener's follower to end", || {
+        registry_holders(&services) == baseline
+    })
+    .await;
+    owner.close().await;
+}
