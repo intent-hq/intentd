@@ -322,6 +322,54 @@ async fn wip_push_lands_under_the_agents_refs() {
     );
 }
 
+/// A sub-agent's push also leaves its `head` and `wip` in the machine's
+/// cache, so a parent on the same machine can merge its `head` ref (the
+/// intent1 re-test found a cloud parent with no ref to merge).
+#[tokio::test]
+async fn a_push_leaves_the_agents_refs_for_a_parent_on_the_same_machine() {
+    let fixture = Fixture::new();
+    let child = fixture.checkout("child").await;
+    let parent = fixture.worktree("parent");
+    fixture
+        .cache
+        .checkout("repo-1", &remote(OTHER), &parent)
+        .await
+        .unwrap();
+    write_file(&child, "child.txt", "from the child\n");
+    commit_all(&child, "child work");
+    write_file(&child, "dirty.txt", "not committed\n");
+    let pushed = fixture
+        .cache
+        .git()
+        .push_wip(&child, &remote(AGENT))
+        .await
+        .unwrap();
+
+    let head_ref = remote(AGENT).ref_name(AgentRef::Head);
+    assert_eq!(try_ref(&parent, &head_ref), Some(pushed.head.clone()));
+    assert_eq!(
+        try_ref(&parent, &remote(AGENT).ref_name(AgentRef::Wip)),
+        Some(pushed.wip)
+    );
+    git(
+        &parent,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "merge",
+            "--quiet",
+            &head_ref,
+        ],
+    );
+    assert_eq!(git(&parent, &["rev-parse", "HEAD"]), pushed.head);
+    assert_eq!(
+        std::fs::read_to_string(parent.join("child.txt")).unwrap(),
+        "from the child\n"
+    );
+}
+
 #[tokio::test]
 async fn pushes_outside_the_agents_prefix_are_rejected() {
     let fixture = Fixture::new();

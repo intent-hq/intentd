@@ -7757,10 +7757,25 @@ impl Services {
                 view = stored;
             }
         }
+        let parent_here = match &view.parent_work {
+            Some(work) if !work.workspace => self
+                .store
+                .get_agent_session_summary(&work.agent_id)
+                .await
+                .ok()
+                .and_then(|parent| {
+                    intent_core::remote_launch::RemotePlacementView::from_metadata(
+                        parent.metadata.as_ref(),
+                    )
+                })
+                .is_some_and(|parent| parent.node_id == view.node_id),
+            _ => false,
+        };
         if let Some(notice) = intent_core::remote_launch::sub_agent_notice(
             &view,
             workspace_id.as_str(),
             agent_id.as_str(),
+            parent_here,
         ) {
             if let Some(obj) = created.as_object_mut() {
                 obj.insert("notice".into(), json!(notice));
