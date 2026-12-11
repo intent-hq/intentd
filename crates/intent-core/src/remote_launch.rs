@@ -711,17 +711,19 @@ pub fn sub_agent_notice(
     };
     // A parent on another machine reads only its own refs there.
     let head = format!("refs/intent/ws/{workspace_id}/agents/{agent_id}/head");
+    // Its turn ends before its turn-end push lands.
+    let when = "after each `ws.git.commit`, before each report it sends and a few seconds after each of its turns";
     let back = if work.workspace {
         format!(
-            "Nothing merges its commits on its own: they reach the backend on its `head` ref, so run `git merge {head}` to take them."
+            "Nothing merges its commits on its own: they reach the backend on its `head` ref {when}, so run `git merge {head}` to take them."
         )
     } else if parent_here {
         format!(
-            "Nothing merges its commits on its own: they reach its `head` ref, also on this machine, so run `git merge {head}` in the parent's checkout to take them."
+            "Nothing merges its commits on its own: they reach its `head` ref, also on this machine, {when}, so run `git merge {head}` in the parent's checkout to take them."
         )
     } else {
         format!(
-            "Nothing merges its commits on its own: they reach the backend on its `head` ref, `{head}`, which is not on the parent's machine, so merge it in the workspace checkout."
+            "Nothing merges its commits on its own: they reach the backend on its `head` ref, `{head}`, {when}. That ref is not on the parent's machine, so merge it in the workspace checkout."
         )
     };
     Some(format!(
@@ -806,6 +808,12 @@ mod tests {
                     assert!(notice.contains("in its own checkout"), "{notice}");
                     assert!(!notice.contains("not carried"), "{notice}");
                     assert!(notice.contains(head), "{notice}");
+                    // Its turn ends before its turn-end push lands (the
+                    // intent1 re-test merged on the completion wake, too soon).
+                    assert!(
+                        notice.contains("a few seconds after each of its turns"),
+                        "{notice}"
+                    );
                     assert_eq!(
                         notice.contains(&merge),
                         workspace || parent_here,
