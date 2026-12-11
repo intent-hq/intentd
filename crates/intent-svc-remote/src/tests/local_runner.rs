@@ -317,15 +317,19 @@ async fn the_paired_runner_is_not_a_row_of_the_ordered_list() {
     };
     assert_eq!(failure.data["code"], "order-stale", "{stale:?}");
 
+    // The runner stays an exposed machine, marked so a client never offers
+    // it as a place to start on.
     let machines = backend.call("list", json!({})).await.unwrap();
-    assert!(
+    let row = |id: &str| {
         machines["machines"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| row["id"] == RUNNER),
-        "the runner stays an exposed machine: {machines}"
-    );
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("{id} is listed: {machines}"))
+    };
+    assert_eq!(row(RUNNER)["localRunner"], true, "{machines}");
+    assert!(row("studio-1").get("localRunner").is_none(), "{machines}");
 
     // What agents are told to choose from agrees with the list they can
     // confirm it against.
@@ -385,17 +389,23 @@ async fn the_first_pairing_never_announces_the_runner_as_a_row() {
     machine.accept().await.closed_by_head().await;
     assert_eq!(feature.local_runner.paired(), Some(node_id));
 
+    let mut added = None;
     let announced = tokio::time::timeout(wait(), async {
         loop {
             for event in sub.recv().await.expect("subscription open") {
                 if event.data.get("order").is_some() {
                     return event.data;
                 }
+                if event.data["machine"]["id"] == machine.id() {
+                    added = Some(event.data);
+                }
             }
         }
     })
     .await
     .expect("the add announces the list");
+    let added = added.expect("the add announces the machine first");
+    assert_eq!(added["machine"]["localRunner"], true, "{added}");
     assert_eq!(
         announced["order"].as_array().unwrap().len(),
         1,
