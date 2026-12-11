@@ -54,6 +54,7 @@ pub enum Located {
 /// When `required` and no usable binary is found, or when the
 /// `$INTENTD_NATS_SERVER` override is set but not an executable file.
 #[must_use]
+#[track_caller]
 pub fn locate(
     override_path: Option<OsString>,
     path: Option<&std::ffi::OsStr>,
