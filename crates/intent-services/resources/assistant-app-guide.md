@@ -1008,11 +1008,11 @@ or the first other row that can take it, and its commits come back on its own re
 files are separate: agents on the same computer still share its ports and dev servers. On **This
 computer** it runs in a second Intent process that the app starts; it uses the same sign-ins.
 It is part of **This computer**: it has no row in the runner list, **Start on** does not offer
-it, and to the host's owner its agents and script runs show as on the host itself, with no
-machine badge unless that process cannot be reached. Other members see **This computer
-(isolated)** as those agents' machine. Older versions may differ: they show that name to
-everyone, list it as a row or offer it in **Start on**, and removing that row is safe (the next
-isolated sub-agent adds it again). Pending frontend release (not in
+it, and to the host's owner its agents and script runs are named after the host itself. Those
+agents' rows show no machine badge unless that process cannot be reached or refused access.
+Other members see **This computer (isolated)** as those agents' machine. Older versions may
+differ: they show that name to everyone, list it as a row or offer it in **Start on**, and
+removing that row is safe (the next isolated sub-agent adds it again). Pending frontend release (not in
 current builds): below the list, the owner can turn **Use runner order** off to prefer the
 least busy runner. Reordering controls are hidden while the switch is off. An agent started without a **Start on**
 choice tries the rows from the least loaded: connected machines and the host itself are compared by
