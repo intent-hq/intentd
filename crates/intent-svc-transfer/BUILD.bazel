@@ -1,0 +1,59 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+_SRCS = glob(["src/**/*.rs"])
+
+_SHARED_DEPS = [
+    "//crates/intent-core",
+    "//crates/intent-git",
+    "//crates/intent-sourcecontrol",
+] + all_crate_deps(normal = True)
+
+rust_library(
+    name = "intent-svc-transfer",
+    srcs = _SRCS,
+    aliases = aliases(),
+    crate_name = "intent_svc_transfer",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _SHARED_DEPS + [
+        "//crates/intent-providers",
+        "//crates/intent-services",
+        "//crates/intent-store",
+    ],
+)
+
+rust_library(
+    name = "intent_svc_transfer_for_test",
+    srcs = _SRCS,
+    aliases = aliases(),
+    crate_name = "intent_svc_transfer",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _SHARED_DEPS + [
+        "//crates/intent-providers:intent_providers_test_support",
+        "//crates/intent-services:intent_services_test_hooks",
+        "//crates/intent-store:intent_store_test_support",
+    ],
+)
+
+rust_test(
+    name = "intent_svc_transfer_test",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    crate = ":intent_svc_transfer_for_test",
+    proc_macro_deps = [
+        "//crates/intent-test-macros",
+    ] + all_crate_deps(proc_macro_dev = True),
+    deps = [
+        "//crates/intentd-test-support",
+    ] + all_crate_deps(normal_dev = True),
+)

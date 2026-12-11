@@ -1,0 +1,61 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "test_fixtures",
+    srcs = glob(
+        ["tests/fixtures/**"],
+        allow_empty = True,
+    ),
+)
+
+_SRCS = glob(["src/**/*.rs"])
+
+_COMPILE_DATA = glob(["data/**"])
+
+_DEPS = [
+    "//crates/intent-core",
+] + all_crate_deps(normal = True)
+
+rust_library(
+    name = "intent-providers",
+    srcs = _SRCS,
+    aliases = aliases(),
+    compile_data = _COMPILE_DATA,
+    crate_name = "intent_providers",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _DEPS,
+)
+
+rust_library(
+    name = "intent_providers_test_support",
+    srcs = _SRCS,
+    aliases = aliases(),
+    compile_data = _COMPILE_DATA,
+    crate_features = ["test-support"],
+    crate_name = "intent_providers",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _DEPS,
+)
+
+rust_test(
+    name = "intent_providers_test",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    compile_data = [":test_fixtures"],
+    crate = ":intent-providers",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = [
+        "//crates/intentd-test-support",
+    ] + all_crate_deps(normal_dev = True),
+)

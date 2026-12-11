@@ -1,0 +1,80 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "test_fixtures",
+    srcs = glob(
+        ["tests/fixtures/**"],
+        allow_empty = True,
+    ),
+)
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    edition = "2021",
+    pkg_name = "intent-transport",
+    version = "0.11.417",
+    deps = all_crate_deps(build = True),
+)
+
+_SRCS = glob(["src/**/*.rs"])
+
+_COMPILE_DATA = glob(["src/**/fixtures/**"])
+
+_SHARED_DEPS = [
+    ":build_script",
+    "//crates/intent-core",
+    "//crates/intent-git",
+] + all_crate_deps(normal = True)
+
+rust_library(
+    name = "intent-transport",
+    srcs = _SRCS,
+    aliases = aliases(),
+    compile_data = _COMPILE_DATA,
+    crate_name = "intent_transport",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _SHARED_DEPS + [
+        "//crates/intent-node-link",
+        "//crates/intent-services",
+    ],
+)
+
+rust_library(
+    name = "intent_transport_for_test",
+    srcs = _SRCS,
+    aliases = aliases(),
+    compile_data = _COMPILE_DATA,
+    crate_features = ["repository-test-fixtures"],
+    crate_name = "intent_transport",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _SHARED_DEPS + [
+        "//crates/intent-node-link:intent_node_link_test_support",
+        "//crates/intent-services:intent_services_test_hooks",
+    ],
+)
+
+rust_test(
+    name = "intent_transport_test",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    compile_data = [":test_fixtures"],
+    crate = ":intent_transport_for_test",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = [
+        "//crates/intent-store:intent_store_test_support",
+        "//crates/intentd-test-support",
+    ] + all_crate_deps(normal_dev = True),
+)

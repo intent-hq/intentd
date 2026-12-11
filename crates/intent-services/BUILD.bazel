@@ -1,0 +1,93 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+_SRCS = glob(["src/**/*.rs"])
+
+_COMPILE_DATA = glob([
+    "resources/**",
+    "src/**/*.cjs",
+    "src/**/*.cmd",
+    "src/**/*.json",
+    "src/**/*.mjs",
+    "src/**/*.sh",
+    "src/**/*.ts",
+    "src/**/*.txt",
+])
+
+_COMMON_DEPS = [
+    "//crates/intent-context",
+    "//crates/intent-core",
+    "//crates/intent-git",
+    "//crates/intent-js",
+    "//crates/intent-linear",
+    "//crates/intent-pty",
+    "//crates/intent-search",
+    "//crates/intent-sentry",
+    "//crates/intent-sourcecontrol",
+    "//crates/intent-voice",
+] + all_crate_deps(normal = True)
+
+rust_library(
+    name = "intent-services",
+    srcs = _SRCS,
+    aliases = aliases(),
+    compile_data = _COMPILE_DATA,
+    crate_name = "intent_services",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _COMMON_DEPS + [
+        "//crates/intent-acp",
+        "//crates/intent-providers",
+        "//crates/intent-store",
+    ],
+)
+
+rust_library(
+    name = "intent_services_test_hooks",
+    srcs = _SRCS,
+    aliases = aliases(),
+    compile_data = _COMPILE_DATA,
+    crate_features = [
+        "repository-test-fixtures",
+        "test-hooks",
+    ],
+    crate_name = "intent_services",
+    edition = "2021",
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ] + all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _COMMON_DEPS + [
+        "//crates/intent-acp:intent_acp_test_hooks",
+        "//crates/intent-providers:intent_providers_test_support",
+        "//crates/intent-store:intent_store_test_support",
+        "//crates/intentd-test-support",
+    ],
+)
+
+rust_test(
+    name = "intent_services_test",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    compile_data = glob(
+        ["tests/fixtures/**"],
+        allow_empty = True,
+    ) + [
+        "//crates/intent-acp:test_fixtures",
+        "//crates/intent-core:test_fixtures",
+        "//crates/intent-providers:test_fixtures",
+        "//crates/intent-sourcecontrol:test_support_srcs",
+    ],
+    crate = ":intent_services_test_hooks",
+    proc_macro_deps = [
+        "//crates/intent-test-macros",
+    ] + all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
+)

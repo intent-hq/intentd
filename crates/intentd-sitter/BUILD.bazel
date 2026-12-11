@@ -1,0 +1,57 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    edition = "2021",
+    pkg_name = "intentd-sitter",
+    version = "0.1.55",
+    deps = all_crate_deps(build = True),
+)
+
+rust_library(
+    name = "intentd_sitter",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    aliases = aliases(),
+    crate_name = "intentd_sitter",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.55",
+    deps = [":build_script"] + all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "intentd-sitter",
+    srcs = ["src/main.rs"],
+    aliases = aliases(),
+    crate_name = "intentd_sitter",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.55",
+    deps = [
+        ":build_script",
+        ":intentd_sitter",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "intentd_sitter_test",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    crate = ":intentd_sitter",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = [
+        "//crates/intentd-test-support",
+    ] + all_crate_deps(normal_dev = True),
+)

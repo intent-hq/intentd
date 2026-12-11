@@ -1,0 +1,56 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+_SRCS = glob(["src/**/*.rs"])
+
+_COMPILE_DATA = glob(["src/**/fixtures/**"])
+
+_DEPS = [
+    "//crates/intent-core",
+] + all_crate_deps(normal = True)
+
+rust_library(
+    name = "intent-nodes",
+    srcs = _SRCS,
+    aliases = aliases(),
+    compile_data = _COMPILE_DATA,
+    crate_name = "intent_nodes",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _DEPS,
+)
+
+rust_library(
+    name = "intent_nodes_fake",
+    srcs = _SRCS,
+    aliases = aliases(),
+    compile_data = _COMPILE_DATA,
+    crate_features = [
+        "agent37-fake",
+        "northflank-fake",
+        "vercel-fake",
+    ],
+    crate_name = "intent_nodes",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _DEPS,
+)
+
+rust_test(
+    name = "intent_nodes_test",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    crate = ":intent-nodes",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = [
+        "//crates/intentd-test-support",
+    ] + all_crate_deps(normal_dev = True),
+)
