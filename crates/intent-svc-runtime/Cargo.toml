@@ -1,6 +1,6 @@
 [package]
 name = "intent-svc-runtime"
-version = "0.11.422"
+version = "0.11.423"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
