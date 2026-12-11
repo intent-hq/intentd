@@ -1887,6 +1887,10 @@ async fn job_test_clock_from_paused_advances_both_clocks() {
         }
     });
     let store = Store::open(&dir.path().join("store.db")).await.unwrap();
+    // The clock's keeper takes over from `open_guard` before the first store
+    // call: a write in between waits on SQLite with the runtime idle, and the
+    // jump to the acquire timeout fails it under load.
+    let clock = intent_store::JobTestClock::from_paused(store.clone());
     open_guard.abort();
     store
         .ensure_keyed_job(
@@ -1898,7 +1902,6 @@ async fn job_test_clock_from_paused_advances_both_clocks() {
         )
         .await
         .unwrap();
-    let clock = intent_store::JobTestClock::from_paused(store.clone());
     let t0 = tokio::time::Instant::now();
     clock.advance(Duration::from_secs(35)).await.unwrap();
     assert_eq!(
