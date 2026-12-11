@@ -1365,6 +1365,8 @@ async fn a_moved_homes_last_push_creates_only_its_orphaned_refs() {
         Some(first.wip.clone())
     );
     assert_ne!(first.head, first.wip);
+    // Only the backend keeps them: nothing would ever prune them here.
+    assert_eq!(try_ref(&worktree, &orphaned.ref_name(AgentRef::Head)), None);
     let again = fixture
         .cache
         .git

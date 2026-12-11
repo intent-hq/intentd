@@ -7768,7 +7768,7 @@ impl Services {
                         parent.metadata.as_ref(),
                     )
                 })
-                .is_some_and(|parent| parent.node_id == view.node_id),
+                .is_some_and(|parent| parent.shares_machine_with(&view)),
             _ => false,
         };
         if let Some(notice) = intent_core::remote_launch::sub_agent_notice(

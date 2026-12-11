@@ -594,6 +594,13 @@ impl RemotePlacementView {
         self.node_id.is_empty()
     }
 
+    /// Whether both agents run on the same machine now. Two agents with no
+    /// machine yet do not: their sandboxes may differ.
+    #[must_use]
+    pub fn shares_machine_with(&self, other: &Self) -> bool {
+        !self.is_unlinked() && self.node_id == other.node_id
+    }
+
     /// Read the view from a session's `metadata`, if it carries one.
     #[must_use]
     pub fn from_metadata(metadata: Option<&serde_json::Value>) -> Option<Self> {
@@ -714,7 +721,7 @@ pub fn sub_agent_notice(
         )
     } else {
         format!(
-            "Nothing merges its commits on its own: they reach the backend on its `head` ref, `{head}`, which the parent's machine cannot read, so merge it in the workspace checkout."
+            "Nothing merges its commits on its own: they reach the backend on its `head` ref, `{head}`, which is not on the parent's machine, so merge it in the workspace checkout."
         )
     };
     Some(format!(
@@ -807,6 +814,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Agents share a machine only once both are on it: a parent and a
+    /// child whose sandboxes are still starting may end up apart.
+    #[test]
+    fn agents_with_no_machine_yet_do_not_share_one() {
+        let on = |node: &str| {
+            let mut view = own_checkout_view(ParentWork {
+                agent_id: crate::AgentId::from("agent-parent"),
+                copied: None,
+                workspace: false,
+                home: None,
+            });
+            view.node_id = node.into();
+            view
+        };
+        assert!(on("sandbox-1").shares_machine_with(&on("sandbox-1")));
+        assert!(!on("sandbox-1").shares_machine_with(&on("sandbox-2")));
+        assert!(!on("").shares_machine_with(&on("")));
+        assert!(!on("sandbox-1").shares_machine_with(&on("")));
     }
 
     /// A remote parent may have saved nothing: its child's notice never

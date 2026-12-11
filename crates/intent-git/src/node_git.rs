@@ -1410,7 +1410,16 @@ impl NodeGit {
         .await?;
         // The same refs in the machine's cache, which every checkout of the
         // repository there shares: a parent on this machine can merge them.
-        for (kind, commit) in [(AgentRef::Head, &head), (AgentRef::Wip, &wip)] {
+        // A moved home's last push is for the backend only.
+        let kept = if remote.orphaned_at().is_some() {
+            Vec::new()
+        } else {
+            vec![
+                (AgentRef::Head, head.as_str()),
+                (AgentRef::Wip, wip.as_str()),
+            ]
+        };
+        for (kind, commit) in kept {
             let name = remote.ref_name(kind);
             if let Err(error) = self.git(worktree, &["update-ref", &name, commit]).await {
                 tracing::warn!(%error, %name, "node git: could not keep the pushed ref here");
