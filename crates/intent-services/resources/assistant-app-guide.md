@@ -1084,8 +1084,10 @@ them; to give it a skill, add the skill there. A **/name** it lacks still sends,
 notice in the chat.
 When the workspace has a setup script, it runs in the agent's own checkout on its machine
 before the agent starts. While an agent starts on another machine or a cloud machine, a bar
-at the top of its chat shows **Starting on <machine>…** or **Starting cloud machine…** with
-the current step, and **Show output** opens the checkout and setup output in the bar. The
+above its chat's panel header, where the workspace's home banner also shows (older versions
+show it at the top of the chat), shows **Starting on <machine>…** or **Starting cloud
+machine…** with the current step, and **Show output** opens the checkout and setup output
+in the bar. The
 bar stays hidden while the workspace's home banner already shows that machine starting. If
 setup fails, the bar shows **Setup script failed on <machine>** with the exit code or
 timeout, and the agent starts anyway; the X dismisses it. The agent can run the script
