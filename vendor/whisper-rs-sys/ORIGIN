@@ -21,6 +21,9 @@ Local changes:
   static-CRT Windows release builds.
 - build.rs picks the Windows /utf-8 flag and advapi32 by the target, not the
   build host (upstream used cfg!(target_os) in the build script).
+- build.rs forwards CMAKE_C_COMPILER_LAUNCHER and CMAKE_CXX_COMPILER_LAUNCHER
+  into CMake on non-MSVC targets so whisper.cpp object files can be cached by
+  sccache.
 - src/bindings_x86_64_pc_windows_msvc.rs is new: bindgen 0.72.1 over
   wrapper.h with the upstream builder options (edition 2021, Rust 1.88) plus
   --target=x86_64-pc-windows-msvc -fms-compatibility -fms-extensions
