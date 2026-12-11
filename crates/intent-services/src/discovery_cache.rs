@@ -59,37 +59,41 @@ struct ProbeEntry<V> {
 
 type ProbeSlot<V> = Arc<Mutex<Option<ProbeEntry<V>>>>;
 
-/// Per-path single-flighted cache for CLI `--version` probes, invalidated
+/// Per-key single-flighted cache for CLI `--version` probes, invalidated
 /// immediately when the executable's [`BinaryFingerprint`] changes and bounded
-/// by separate success and failure TTLs.
-pub(crate) struct BinaryProbeCache<V> {
-    slots: Mutex<HashMap<PathBuf, ProbeSlot<V>>>,
+/// by separate success and failure TTLs. Defaults to keying by `PathBuf`;
+/// callers whose probe output depends on launch environment (such as `dsh`)
+/// parameterize `K` to include an environment fingerprint.
+pub(crate) struct BinaryProbeCache<V, K = PathBuf> {
+    slots: Mutex<HashMap<K, ProbeSlot<V>>>,
 }
 
-impl<V: Clone> BinaryProbeCache<V> {
+impl<V: Clone, K: Eq + std::hash::Hash> BinaryProbeCache<V, K> {
     pub(crate) fn new() -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
         }
     }
 
-    fn slot(&self, path: &Path) -> ProbeSlot<V> {
+    fn slot(&self, key: K) -> ProbeSlot<V> {
         let mut slots = self
             .slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         slots
-            .entry(path.to_path_buf())
+            .entry(key)
             .or_insert_with(|| Arc::new(Mutex::new(None)))
             .clone()
     }
 
-    /// Return a cached probe result for `path` when its [`BinaryFingerprint`]
-    /// still matches and the applicable TTL has not elapsed, serializing
-    /// concurrent callers for the same path. Unreadable/missing paths bypass
-    /// the cache so an eventual install is picked up immediately.
-    pub(crate) fn get_or_probe(
+    /// Return a cached probe result for `(key, path)` when `path`'s
+    /// [`BinaryFingerprint`] still matches and the applicable TTL has not
+    /// elapsed, serializing concurrent callers for the same `key`.
+    /// Unreadable/missing paths bypass the cache so an eventual install is
+    /// picked up immediately.
+    pub(crate) fn get_or_probe_for(
         &self,
+        key: K,
         path: &Path,
         success_ttl: Option<Duration>,
         failure_ttl: Duration,
@@ -99,7 +103,7 @@ impl<V: Clone> BinaryProbeCache<V> {
         let Some(fingerprint) = binary_fingerprint(path) else {
             return probe();
         };
-        let slot = self.slot(path);
+        let slot = self.slot(key);
         let mut guard = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -122,6 +126,27 @@ impl<V: Clone> BinaryProbeCache<V> {
             value: value.clone(),
         });
         value
+    }
+}
+
+impl<V: Clone> BinaryProbeCache<V, PathBuf> {
+    /// Convenience wrapper over [`Self::get_or_probe_for`] keyed by `path`.
+    pub(crate) fn get_or_probe(
+        &self,
+        path: &Path,
+        success_ttl: Option<Duration>,
+        failure_ttl: Duration,
+        is_success: impl Fn(&V) -> bool,
+        probe: impl FnOnce() -> V,
+    ) -> V {
+        self.get_or_probe_for(
+            path.to_path_buf(),
+            path,
+            success_ttl,
+            failure_ttl,
+            is_success,
+            probe,
+        )
     }
 }
 

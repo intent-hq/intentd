@@ -21,8 +21,10 @@ const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
 const VERSION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const VERSION_FAILURE_TTL: Duration = Duration::from_secs(60);
 
-fn version_cache() -> &'static BinaryProbeCache<Option<String>> {
-    static CACHE: OnceLock<BinaryProbeCache<Option<String>>> = OnceLock::new();
+type VersionKey = (PathBuf, u64);
+
+fn version_cache() -> &'static BinaryProbeCache<Option<String>, VersionKey> {
+    static CACHE: OnceLock<BinaryProbeCache<Option<String>, VersionKey>> = OnceLock::new();
     CACHE.get_or_init(BinaryProbeCache::new)
 }
 
@@ -80,7 +82,8 @@ pub fn probe_dsh_cli_at(
         };
     };
     let env = launch_env(profile);
-    let version = version_cache().get_or_probe(
+    let version = version_cache().get_or_probe_for(
+        (path.clone(), env.version_probe_fingerprint()),
         &path,
         Some(VERSION_CACHE_TTL),
         VERSION_FAILURE_TTL,
@@ -156,6 +159,18 @@ impl DshLaunchEnv {
                 (file, stamp).hash(&mut hasher);
             }
         }
+        hasher.finish()
+    }
+
+    /// Hash of every launch environment override (`sets` and `removes`) so a
+    /// profile whose environment breaks Node/DSH startup (e.g. invalid
+    /// `NODE_OPTIONS`) cannot poison the cached `--version` result for another
+    /// or repaired profile. Values stay in memory, unlogged.
+    fn version_probe_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.sets.hash(&mut hasher);
+        self.removes.hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -666,5 +681,72 @@ mod tests {
     fn missing_binary_is_not_refused() {
         let status = probe_dsh_cli_at(None, None);
         assert_eq!(status.unavailable_reason(), None);
+    }
+
+    #[test]
+    fn version_probe_cache_is_scoped_to_launch_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.txt");
+        let version_runs = dir.path().join("version.runs");
+        std::fs::write(&good, DUMP).unwrap();
+        let script = dir.path().join("dsh");
+        write_script(
+            &script,
+            &format!(
+                "case \"$*\" in\n\
+                   --version)\n\
+                     echo x >> '{}'\n\
+                     if [ \"$NODE_EXTRA_CA_CERTS\" = /broken/ca.pem ]; then exit 1; fi\n\
+                     echo 0.2.2-rc.5 ;;\n\
+                   *--dump-config*) cat '{}' ;;\n\
+                   *) exit 2 ;;\n\
+                 esac\n",
+                version_runs.display(),
+                good.display()
+            ),
+        );
+
+        let broken = intent_acp::ProfileEnv::new(
+            "dsh@broken",
+            "fp-broken",
+            vec![(
+                "NODE_EXTRA_CA_CERTS".to_string(),
+                Some("/broken/ca.pem".to_string()),
+            )],
+        );
+        let failed = probe_dsh_cli_at(Some(script.clone()), Some(&broken));
+        assert_eq!(failed.version, None);
+        assert!(failed.unavailable_reason().is_some());
+
+        // Discovery / Default launch and a repaired profile must not inherit
+        // the broken profile's cached failure for the same binary.
+        let default_status = probe_dsh_cli_at(Some(script.clone()), None);
+        assert_eq!(default_status.version.as_deref(), Some("0.2.2-rc.5"));
+        assert_eq!(default_status.unavailable_reason(), None);
+
+        let repaired = intent_acp::ProfileEnv::new(
+            "dsh@broken",
+            "fp-repaired",
+            vec![("NODE_EXTRA_CA_CERTS".to_string(), None)],
+        );
+        let repaired_status = probe_dsh_cli_at(Some(script.clone()), Some(&repaired));
+        assert_eq!(repaired_status.version.as_deref(), Some("0.2.2-rc.5"));
+        assert_eq!(repaired_status.unavailable_reason(), None);
+
+        // Repeat under the same working environment hits the cache.
+        let count_before_repeat = std::fs::read_to_string(&version_runs)
+            .unwrap()
+            .lines()
+            .count();
+        let cached = probe_dsh_cli_at(Some(script), None);
+        assert_eq!(cached.version.as_deref(), Some("0.2.2-rc.5"));
+        let count_after_repeat = std::fs::read_to_string(&version_runs)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(
+            count_after_repeat, count_before_repeat,
+            "unchanged launch environment must reuse the cached version probe"
+        );
     }
 }
