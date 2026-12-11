@@ -103,15 +103,13 @@ fn install(pid_path: &Path, target: &str) -> Result<(), String> {
         .and_then(Path::parent)
         .ok_or("invalid sitter data directory")?;
     let paths = SitterPaths::from_data_dir(data_dir);
-    let updater = Updater::new(paths.clone()).map_err(|e| e.to_string())?;
+    let updater = Updater::new(paths).map_err(|e| e.to_string())?;
     updater
         .install_exact(target, env!("CARGO_PKG_VERSION"))
         .map_err(|e| e.to_string())?;
-    // A concurrent channel update must never be reported as installing our target.
-    if intentd_sitter::state::load(&paths.state_path)
-        .current_version
-        .as_deref()
-        != Some(target)
+    if !updater
+        .exact_install_ready(target)
+        .map_err(|e| e.to_string())?
     {
         return Err("installed version changed during the update; retry after reconnecting".into());
     }
