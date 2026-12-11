@@ -38,19 +38,21 @@
 # (y/yes/true, n/no/false), in any case.
 #
 # Before the service question it asks how the computer will be used: run
-# Intent here (the default), as a node that only runs agents for another
-# Intent, or as an orchestrator that holds the workspaces and runs every agent
-# on other machines. A node install sets daemon.mode=node and, on a first install,
-# turns the Tailcat tunnel on, restarts the daemon, then runs `intentd pair --node`
-# — on a terminal it asks whether to turn the Tailcat tunnel on, then which
-# addresses to accept connections on; without one it takes the defaults — and
-# ends with the QR
-# code and the intent://node link. An unattended node install sets the service up
-# unless told not to. An orchestrator install sets daemon.mode=orchestrator,
-# restarts the daemon and pairs like a full install, on a fresh install only:
-# a re-install never switches to or from orchestrator mode (it warns and keeps
-# the current mode). An unattended
-# orchestrator install sets the service up unless told not to. Force an answer:
+# Intent here as a host (the default), as a runner (node) that only runs
+# agents for another Intent, or as an orchestrator that holds the workspaces
+# and runs every agent on other machines. On a fresh install, node and
+# orchestrator pre-seed config.toml before the first start so the daemon boots
+# directly in that mode; a node install turns the Tailcat tunnel on and runs
+# `intentd pair --node` — on a terminal it asks whether to turn the Tailcat
+# tunnel on, then which addresses to accept connections on; without one it
+# takes the defaults — and ends with the QR code and the intent://node link.
+# On an existing install, only upgrades along runner -> orchestrator -> host
+# are allowed (node -> orchestrator, node -> full, orchestrator -> full);
+# downgrades (full -> node, orchestrator -> node, full -> orchestrator) are
+# rejected with an explanation and keep the current mode (run `intentd
+# uninstall` first to start fresh while keeping workspaces on disk). An
+# unattended node or orchestrator install sets the service up unless told not
+# to (or unless the requested transition is rejected). Force an answer:
 #
 #   INTENTD_DAEMON_MODE=full|node|orchestrator  (or --daemon-mode=<value>, on direct runs)
 #
@@ -477,7 +479,7 @@ run_pair() {
 # first_install_tunnel). A failure is a warning; the daemon is installed and
 # running either way.
 apply_pair() {
-  [ "$pair" = "yes" ] && [ "$daemon_mode" != "node" ] || return 0
+  [ "$pair" = "yes" ] && [ "$daemon_mode" != "node" ] && [ "$mode_switch_rejected" != "yes" ] || return 0
   info "pairing — the link below adds this computer to the Intent desktop app"
   if [ "$link_marker" != "yes" ] && (exec </dev/tty) 2>/dev/null; then
     "$install_dir/intentd" pair $(first_install_tunnel) </dev/tty && paired="yes"
@@ -495,13 +497,70 @@ first_install_tunnel() {
   [ "$existing_install" = "yes" ] || printf '%s' '--tunnel'
 }
 
-# The commands that finish node setup by hand, for any path that cannot.
+# Path to the daemon's config.toml: $INTENTD_CONFIG if set, else
+# <data_dir>/config.toml.
+resolve_config_path() {
+  if [ -n "${INTENTD_CONFIG:-}" ]; then
+    printf '%s' "$INTENTD_CONFIG"
+  else
+    printf '%s' "$(resolve_data_dir)/config.toml"
+  fi
+}
+
+# Read [daemon] mode from config.toml when no daemon is answering yet.
+# Prints regular, node, or orchestrator (defaults to regular when an existing
+# install has no explicit [daemon] mode).
+saved_config_daemon_mode() {
+  cfg=$(resolve_config_path)
+  if [ -r "$cfg" ]; then
+    parsed=$(awk '
+      /^[[:space:]]*\[/ {
+        in_daemon = ($0 ~ /^[[:space:]]*\[daemon\][[:space:]]*(#.*)?$/)
+        next
+      }
+      in_daemon && /^[[:space:]]*mode[[:space:]]*=/ {
+        val = $0
+        sub(/^[^=]*=[[:space:]]*/, "", val)
+        sub(/[[:space:]]*(#.*)?$/, "", val)
+        gsub(/^"|"$/, "", val)
+        print val
+        exit
+      }
+    ' "$cfg" 2>/dev/null) || parsed=""
+    case "$parsed" in
+      regular | node | orchestrator)
+        printf '%s' "$parsed"
+        return 0
+        ;;
+    esac
+  fi
+  printf 'regular'
+}
+
+# Pre-seed config.toml on a fresh install of node or orchestrator mode so the
+# daemon boots directly into that mode without needing a disallowed
+# regular -> node / regular -> orchestrator transition after startup.
+seed_initial_daemon_mode() {
+  [ "$existing_install" != "yes" ] || return 0
+  case "$daemon_mode" in
+    node | orchestrator) ;;
+    *) return 0 ;;
+  esac
+  cfg=$(resolve_config_path)
+  [ ! -e "$cfg" ] || return 0
+  mkdir -p "$(dirname "$cfg")" || fail "cannot create config directory for $cfg"
+  cat >"$cfg" <<EOF
+[daemon]
+mode = "$daemon_mode"
+EOF
+}
+
+# The commands that finish node setup by hand on a fresh install, for any path
+# that cannot.
 node_setup_hint() {
   printf '%s' "
-To finish setting up this computer as a node, once the daemon is running:
-  intentd settings daemon.mode node
+To finish setting up this computer as a runner (node) on a fresh install, once the daemon is running in node mode:
   intentd settings server.tunnel.enabled true
-  intentd restart
   intentd pair --node --tunnel"
 }
 
@@ -512,59 +571,100 @@ current_daemon_mode() {
     | sed -n 's/^[^=]*=[[:space:]]*"\{0,1\}\([a-z]*\).*$/\1/p'
 }
 
-# A re-install never switches to or from orchestrator mode: warn that the
-# current mode <current> stays, for the answer <wanted>.
-warn_mode_kept() {
-  case "$1" in
-    regular) kept_as="a full install" ;;
-    node) kept_as="a node" ;;
-    orchestrator) kept_as="an orchestrator" ;;
-    *) kept_as="${1:-another mode}" ;;
+# Explain in detail why a disallowed mode transition (<current> -> <wanted>)
+# is rejected and keep the existing mode.
+warn_mode_rejected() {
+  mode_switch_rejected="yes"
+  case "$1:$2" in
+    regular:node)
+      warn "This computer is already set up as a host (regular mode); switching from host to runner (node) mode is not allowed because you would lose access to your workspaces. A host can already run agents for other hosts (expose it in Settings → Machines). To replace this host with a runner-only install, run 'intentd uninstall' first (your workspaces on disk are kept) and re-run the installer in runner mode." ;;
+    orchestrator:node)
+      warn "This computer is already set up as an orchestrator; switching from orchestrator to runner (node) mode is not allowed because an orchestrator holds your workspaces and switching to runner mode would lose access to them. To replace this orchestrator with a runner-only install, run 'intentd uninstall' first (your workspaces on disk are kept) and re-run the installer in runner mode." ;;
+    regular:orchestrator)
+      warn "This computer is already set up as a host (regular mode); switching from host to orchestrator mode is not allowed because there may be in-flight or local agents running on this host that an orchestrator cannot run. Wait for local agent work to finish, then run 'intentd uninstall' (your workspaces on disk are kept) and install fresh in orchestrator mode, or install orchestrator mode on a fresh machine." ;;
+    *)
+      warn "This computer already has Intent installed, but its current mode could not be verified; keeping the existing mode to avoid losing workspaces or in-flight agents." ;;
   esac
-  kept_hint=""
-  [ "$2" != "orchestrator" ] \
-    || kept_hint=" To use orchestrator mode, install on a fresh machine and open your repos there."
-  warn "This computer is already set up as $kept_as; the mode can't be changed by re-installing.$kept_hint"
 }
 
-# Orchestrator: daemon.mode orchestrator and a restart, on a fresh install
-# only. Over an existing install it warns and keeps the current mode, so a
-# re-install never stops the agents a full install or node runs here.
+# Orchestrator: fresh installs boot directly in orchestrator mode (pre-seeded
+# in config.toml); an existing runner (node) is allowed to upgrade to
+# orchestrator; an existing host (regular) is rejected because it may have
+# in-flight or local agents.
 apply_orchestrator_mode() {
-  current_mode=$(current_daemon_mode)
-  [ "$current_mode" != "orchestrator" ] || return 0
-  if [ "$existing_install" = "yes" ]; then
-    warn_mode_kept "$current_mode" orchestrator
+  if [ "$existing_install" != "yes" ]; then
+    info "orchestrator mode on — add the machines that will run its agents in Settings → Machines"
     return 0
   fi
-  restart_from=$(data_dir_owner_pid "$(resolve_data_dir)")
-  if "$install_dir/intentd" settings daemon.mode orchestrator >/dev/null 2>&1 \
-    && "$install_dir/intentd" restart >/dev/null 2>&1 \
-    && await_restarted_daemon "$restart_from"; then
-    info "orchestrator mode on — add the machines that will run its agents in Settings → Machines"
-  else
-    warn "the daemon did not come back in orchestrator mode — check it with: intentd status
+  current_mode=$(current_daemon_mode)
+  case "$current_mode" in
+    orchestrator) return 0 ;;
+    node)
+      restart_from=$(data_dir_owner_pid "$(resolve_data_dir)")
+      if "$install_dir/intentd" settings daemon.mode orchestrator >/dev/null 2>&1 \
+        && "$install_dir/intentd" restart >/dev/null 2>&1 \
+        && await_restarted_daemon "$restart_from"; then
+        info "switched from runner (node) mode to orchestrator mode — add the machines that will run its agents in Settings → Machines"
+      else
+        warn "the daemon did not come back in orchestrator mode — check it with: intentd status
 To finish by hand: intentd settings daemon.mode orchestrator && intentd restart"
-  fi
+      fi
+      ;;
+    regular)
+      warn_mode_rejected regular orchestrator
+      ;;
+    *)
+      warn_mode_rejected "$current_mode" orchestrator
+      ;;
+  esac
 }
 
 # Apply the daemon-mode answer once the daemon is up (runs after
-# verify_daemon). Node: daemon.mode node and the tunnel on, a restart (the
-# mode applies at the next start; the tunnel only on a first install), then
-# the normal pairing flow — the tunnel question and the address picker on a
-# terminal, their defaults without one — which prints the QR code and the
-# intent:// link. An
-# explicit full answer switches a node back to regular; an orchestrator stays
-# one (warn_mode_kept). The unasked default
-# writes nothing. Failures are warnings that name the commands to finish by
-# hand: the binary and the service are installed either way.
+# verify_daemon). Allowed existing-install transitions follow the one-way
+# upgrade ladder: runner (node) -> orchestrator -> host (regular).
+#   - node -> full (regular): allowed (promotes runner to host)
+#   - node -> orchestrator: allowed (promotes runner to orchestrator)
+#   - orchestrator -> full (regular): allowed (promotes orchestrator to host)
+#   - regular -> node: rejected (would lose access to workspaces)
+#   - orchestrator -> node: rejected (would lose access to workspaces)
+#   - regular -> orchestrator: rejected (may have in-flight local agents)
+# Fresh installs of node or orchestrator pre-seed config.toml before starting
+# the service so the daemon boots directly in that mode. The unasked default
+# writes nothing.
 apply_daemon_mode() {
   case "$daemon_mode" in
     node)
-      if [ "$(current_daemon_mode)" = "orchestrator" ]; then
-        warn_mode_kept orchestrator node
-        return 0
+      if [ "$existing_install" = "yes" ]; then
+        current_mode=$(current_daemon_mode)
+        case "$current_mode" in
+          node) ;;
+          regular)
+            warn_mode_rejected regular node
+            return 0
+            ;;
+          orchestrator)
+            warn_mode_rejected orchestrator node
+            return 0
+            ;;
+          *)
+            warn_mode_rejected "$current_mode" node
+            return 0
+            ;;
+        esac
+      else
+        "$install_dir/intentd" settings server.tunnel.enabled true >/dev/null 2>&1 \
+          || warn "could not turn the Tailcat tunnel on — pairing will offer it"
       fi
+      info "node mode on — pair this computer with the Intent that will run agents here"
+      # The marker means a program, not a person, reads this run: no picker.
+      if [ "$link_marker" != "yes" ] && (exec </dev/tty) 2>/dev/null; then
+        "$install_dir/intentd" pair --node $(first_install_tunnel) </dev/tty \
+          || warn "pairing did not finish — run it again with: intentd pair --node --tunnel"
+      else
+        run_pair --node $(first_install_tunnel) --yes \
+          || warn "pairing did not finish — run it again with: intentd pair --node --tunnel"
+      fi
+      return 0
       ;;
     orchestrator)
       apply_orchestrator_mode
@@ -572,50 +672,27 @@ apply_daemon_mode() {
       ;;
     full)
       [ "$daemon_mode_explicit" = "yes" ] || return 0
-      case "$(current_daemon_mode)" in
-        node) ;;
-        orchestrator)
-          warn_mode_kept orchestrator full
-          return 0
-          ;;
+      current_mode=$(current_daemon_mode)
+      case "$current_mode" in
+        node | orchestrator) ;;
         *) return 0 ;;
       esac
       restart_from=$(data_dir_owner_pid "$(resolve_data_dir)")
       if "$install_dir/intentd" settings daemon.mode regular >/dev/null 2>&1 \
         && "$install_dir/intentd" restart >/dev/null 2>&1 \
         && await_restarted_daemon "$restart_from"; then
-        info "this computer runs Intent again (daemon.mode = regular)"
+        if [ "$current_mode" = "orchestrator" ]; then
+          info "switched from orchestrator mode to host (regular) mode — workspaces stay intact and agents can now run locally here too"
+        else
+          info "switched from runner (node) mode to host (regular) mode — this computer runs Intent again (daemon.mode = regular)"
+        fi
       else
-        warn "could not switch this computer back from node mode — run: intentd settings daemon.mode regular && intentd restart"
+        warn "could not switch this computer to host (regular) mode — run: intentd settings daemon.mode regular && intentd restart"
       fi
       return 0
       ;;
     *) return 0 ;;
   esac
-  restart_from=$(data_dir_owner_pid "$(resolve_data_dir)")
-  if ! "$install_dir/intentd" settings daemon.mode node >/dev/null 2>&1; then
-    warn "could not set daemon.mode=node$(node_setup_hint)"
-    return 0
-  fi
-  if [ "$existing_install" != "yes" ]; then
-    "$install_dir/intentd" settings server.tunnel.enabled true >/dev/null 2>&1 \
-      || warn "could not turn the Tailcat tunnel on — pairing will offer it"
-  fi
-  info "restarting the daemon in node mode..."
-  if ! "$install_dir/intentd" restart >/dev/null 2>&1 \
-    || ! await_restarted_daemon "$restart_from"; then
-    warn "the daemon did not come back in node mode — check it with: intentd status$(node_setup_hint)"
-    return 0
-  fi
-  info "node mode on — pair this computer with the Intent that will run agents here"
-  # The marker means a program, not a person, reads this run: no picker.
-  if [ "$link_marker" != "yes" ] && (exec </dev/tty) 2>/dev/null; then
-    "$install_dir/intentd" pair --node $(first_install_tunnel) </dev/tty \
-      || warn "pairing did not finish — run it again with: intentd pair --node --tunnel"
-  else
-    run_pair --node $(first_install_tunnel) --yes \
-      || warn "pairing did not finish — run it again with: intentd pair --node --tunnel"
-  fi
 }
 
 # Lowercase a flag/env channel value so validation is case-insensitive,
@@ -1003,12 +1080,12 @@ EOF
   elif [ "$daemon_mode" = "node" ]; then
     warn "node setup did not run because the daemon is not up yet.$(node_setup_hint)"
   elif [ "$daemon_mode" = "orchestrator" ] && [ "$existing_install" != "yes" ]; then
-    warn "orchestrator setup did not run because the daemon is not up yet — once it is: intentd settings daemon.mode orchestrator && intentd restart"
+    warn "orchestrator setup did not run because the daemon is not up yet — check it with: intentd status"
   elif [ "$pair" = "yes" ]; then
     warn "pairing did not run because the daemon is not up yet — once it is: intentd pair --tunnel"
   fi
   info "manage the service with: systemctl --user {status|stop|restart|disable} $unit_name"
-  [ "$daemon_mode" = "node" ] || [ "$paired" = "yes" ] \
+  [ "$daemon_mode" = "node" ] || [ "$paired" = "yes" ] || [ "$mode_switch_rejected" = "yes" ] \
     || info "connecting from another machine (desktop/mobile app)? Run: intentd pair"
 }
 
@@ -1096,12 +1173,12 @@ EOF
   elif [ "$daemon_mode" = "node" ]; then
     warn "node setup did not run because the daemon is not up yet.$(node_setup_hint)"
   elif [ "$daemon_mode" = "orchestrator" ] && [ "$existing_install" != "yes" ]; then
-    warn "orchestrator setup did not run because the daemon is not up yet — once it is: intentd settings daemon.mode orchestrator && intentd restart"
+    warn "orchestrator setup did not run because the daemon is not up yet — check it with: intentd status"
   elif [ "$pair" = "yes" ]; then
     warn "pairing did not run because the daemon is not up yet — once it is: intentd pair --tunnel"
   fi
   info "manage the service with: launchctl {print|bootout} gui/$uid/$label"
-  [ "$daemon_mode" = "node" ] || [ "$paired" = "yes" ] \
+  [ "$daemon_mode" = "node" ] || [ "$paired" = "yes" ] || [ "$mode_switch_rejected" = "yes" ] \
     || info "connecting from another machine (desktop/mobile app)? Run: intentd pair"
 }
 
@@ -1113,6 +1190,7 @@ main() {
   pair=""
   link_marker=""
   paired=""
+  mode_switch_rejected="no"
   for arg in "$@"; do
     case "$arg" in
       --service) service_arg="yes" ;;
@@ -1295,9 +1373,14 @@ main() {
   fi
 
   # Before anything can start a daemon that creates it: a database already in
-  # the data dir means an earlier install, which never becomes an orchestrator.
+  # the data dir means an earlier install (used to distinguish fresh installs
+  # from existing-install mode transitions).
   existing_install="no"
-  [ ! -e "$(resolve_data_dir)/intentd.db" ] || existing_install="yes"
+  existing_mode=""
+  if [ -e "$(resolve_data_dir)/intentd.db" ]; then
+    existing_install="yes"
+    existing_mode=$(saved_config_daemon_mode)
+  fi
 
   # How this computer is used: asked first, on a terminal only; no terminal
   # and no flag or env var means the recommended full install.
@@ -1333,9 +1416,9 @@ main() {
         [nN]*) service_mode="no" ;;
         *) service_mode="yes" ;;
       esac
-    elif [ "$daemon_mode" = "node" ]; then
+    elif [ "$daemon_mode" = "node" ] && { [ "$existing_install" != "yes" ] || [ "$existing_mode" = "node" ]; }; then
       service_mode="yes"
-    elif [ "$daemon_mode" = "orchestrator" ] && [ "$existing_install" != "yes" ]; then
+    elif [ "$daemon_mode" = "orchestrator" ] && { [ "$existing_install" != "yes" ] || [ "$existing_mode" = "node" ]; }; then
       service_mode="yes"
     else
       service_mode="skip"
@@ -1386,6 +1469,7 @@ main() {
         auto_resume="auto"
       fi
     fi
+    seed_initial_daemon_mode
     if [ "$os" = "Darwin" ]; then
       setup_service_macos
     else
@@ -1400,27 +1484,30 @@ main() {
   if [ "$service_mode" = "skip" ]; then
     info "skipping service setup (no interactive terminal detected). To set it up, re-run with INTENTD_INSTALL_SERVICE=1"
   fi
-  if [ "$daemon_mode" = "node" ]; then
+  if [ "$daemon_mode" = "node" ] && [ "$existing_install" = "yes" ] && [ "$existing_mode" != "node" ]; then
+    warn_mode_rejected "$existing_mode" node
+  elif [ "$daemon_mode" = "node" ]; then
     printf '%s\n' "
 Next steps for a node:
   intentd serve --node    # start the daemon in node mode in the foreground
   intentd pair --node --tunnel   # in another terminal: the QR code and intent://node link for the other Intent
 
-To keep node mode across restarts, set it once the daemon runs:
-  intentd settings daemon.mode node
-Or re-run this installer with INTENTD_INSTALL_SERVICE=1 INTENTD_DAEMON_MODE=node."
+To keep node mode across restarts on a fresh install, set [daemon] mode = \"node\"
+in $(resolve_config_path) before starting the service, or re-run this installer with:
+  INTENTD_INSTALL_SERVICE=1 INTENTD_DAEMON_MODE=node"
     return 0
   fi
-  if [ "$daemon_mode" = "orchestrator" ] && [ "$existing_install" = "yes" ]; then
-    warn "This computer already has Intent installed; the mode can't be changed by re-installing. To use orchestrator mode, install on a fresh machine and open your repos there."
+  if [ "$daemon_mode" = "orchestrator" ] && [ "$existing_install" = "yes" ] && [ "$existing_mode" = "regular" ]; then
+    warn_mode_rejected regular orchestrator
   elif [ "$daemon_mode" = "orchestrator" ]; then
     printf '%s\n' "
 Next steps for an orchestrator:
   intentd serve --orchestrator   # start the daemon in orchestrator mode in the foreground
   intentd pair    # once the daemon is running (another terminal): pairing info for the desktop app
 
-To keep orchestrator mode across restarts, set it once the daemon runs:
-  intentd settings daemon.mode orchestrator"
+To keep orchestrator mode across restarts on a fresh install, set [daemon] mode = \"orchestrator\"
+in $(resolve_config_path) before starting the service, or re-run this installer with:
+  INTENTD_INSTALL_SERVICE=1 INTENTD_DAEMON_MODE=orchestrator"
     return 0
   fi
   printf '%s\n' "

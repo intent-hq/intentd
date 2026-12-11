@@ -916,13 +916,20 @@ is the first item of a menu next to **Add cloud**; the machine rail's **Add mach
 it too), which offers **Paste an intent:// link**, **Enter connection details** (host, port and access
 token), **Install an Intent server** (a complete, independent Intent) and, when the backend can run agents on other machines,
 **Install a node**. The install cards show one command to copy and run on the other
-computer (macOS / Linux, or Windows); it installs intentd as a service and ends by printing
-an intent:// link to paste back. Run by hand in a terminal, the installer first asks how the
-computer will be used: **Run Intent here**, **Node only**, or **Orchestrator**
+computer (macOS / Linux, or Windows); the copied command preselects that card's role (host or
+runner), installs intentd as a service, and ends by printing an intent:// link to paste back.
+Run by hand in a terminal (without a preselected role), the installer first asks how the
+computer will be used: **Run Intent here** (host), **Node only** (runner), or **Orchestrator**
 (experimental, like orchestrator mode below: holds the workspaces and sends agents to
-other machines; no agents run here). Orchestrator is set
-only on a fresh install: re-installing never switches a computer to or from Orchestrator
-(it keeps its current role and says so). A
+other machines; no agents run here). Mode switches follow a one-way upgrade path
+(runner → orchestrator → host): a runner can be upgraded to an orchestrator or a host, and
+an orchestrator can be upgraded to a host; switching a host or orchestrator to runner mode
+(which would lose access to workspaces) and switching a host to orchestrator mode (which
+could strand in-flight local agents) are rejected (older versions may differ). To uninstall
+`intentd` (stopping and removing its login service, data directory, and standalone binary),
+run `intentd uninstall` (`--yes` skips confirmation, `--keep-data` preserves the data
+directory, `--dry-run` previews changes); workspaces on disk are always kept and their
+location is printed. A
 remote machine's actions include **Edit** and **Connect**, with **Test connection** inside
 its editing panel.
 Pending frontend release (not in current builds): the page stays **Settings → Machines**

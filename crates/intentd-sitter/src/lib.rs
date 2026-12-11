@@ -21,6 +21,7 @@ pub mod startup;
 pub mod state;
 pub mod supervisor;
 pub mod telemetry;
+pub mod uninstall;
 pub mod updater;
 
 #[cfg(windows)]

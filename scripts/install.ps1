@@ -1,4 +1,4 @@
-# One-line installer for the intentd sitter (Windows x86_64).
+﻿# One-line installer for the intentd sitter (Windows x86_64).
 #
 #   powershell -c "irm https://github.com/intent-hq/intentd-releases/releases/download/sitter-latest/install.ps1 | iex"
 #
@@ -33,19 +33,22 @@
 # binary. Any other owner refuses the setup and nothing is registered.
 #
 # Before the task question it asks how the computer will be used: run Intent
-# here (the default), as a node that only runs agents for another Intent, or as
-# an orchestrator that holds the workspaces and runs every agent on other
-# machines. A
-# node install sets daemon.mode=node (and, on a first install, turns the Tailcat tunnel on), restarts
-# the daemon, then runs `intentd pair --node` (on a console it asks whether to
-# turn the Tailcat tunnel on, then which addresses to accept connections on;
-# without one it takes the defaults: tunnel on and loopback only on a first
-# install, the saved choices on a re-install) and ends with the QR code and the
-# intent:// link. A non-interactive node install sets the task up unless told
-# not to. An orchestrator install sets daemon.mode=orchestrator, restarts the
-# daemon and pairs like a full install, on a fresh install only: a re-install
-# never switches to or from orchestrator mode (it warns and keeps the mode). A non-interactive
-# orchestrator install sets the task up unless told not to.
+# here as a host (the default), as a runner (node) that only runs agents for
+# another Intent, or as an orchestrator that holds the workspaces and runs
+# every agent on other machines. On a fresh install, node and orchestrator
+# pre-seed config.toml before the first start so the daemon boots directly in
+# that mode; a node install turns the Tailcat tunnel on and runs `intentd pair
+# --node` (on a console it asks whether to turn the Tailcat tunnel on, then
+# which addresses to accept connections on; without one it takes the defaults:
+# tunnel on and loopback only on a first install, the saved choices on a
+# re-install) and ends with the QR code and the intent:// link. On an existing
+# install, only upgrades along runner -> orchestrator -> host are allowed
+# (node -> orchestrator, node -> full, orchestrator -> full); downgrades
+# (full -> node, orchestrator -> node, full -> orchestrator) are rejected with
+# an explanation and keep the current mode (run `intentd uninstall` first to
+# start fresh while keeping workspaces on disk). A non-interactive node or
+# orchestrator install sets the task up unless told not to (or unless the
+# requested transition is rejected).
 # $env:INTENTD_DAEMON_MODE = 'full'|'node'|'orchestrator' (or -DaemonMode
 # <value>, on direct runs) forces an answer.
 #
@@ -157,7 +160,27 @@ if ($env:INTENTD_DATA_DIR) {
 # the data dir means an earlier install, which never becomes an orchestrator.
 # The default data dir is the one data-dir-owner-check uses.
 $existingDataDir = if ($env:INTENTD_DATA_DIR) { $env:INTENTD_DATA_DIR } else { Join-Path $env:APPDATA 'intentd\data' }
+$existingConfigPath = if ($env:INTENTD_CONFIG) { $env:INTENTD_CONFIG } else { Join-Path $existingDataDir 'config.toml' }
 $existingInstall = Test-Path -LiteralPath (Join-Path $existingDataDir 'intentd.db')
+$existingMode = ''
+if ($existingInstall) {
+    $existingMode = 'regular'
+    if (Test-Path -LiteralPath $existingConfigPath) {
+        $inDaemon = $false
+        foreach ($line in (Get-Content -LiteralPath $existingConfigPath -ErrorAction SilentlyContinue)) {
+            if ($line -match '^\s*\[') {
+                $inDaemon = $line -match '^\s*\[daemon\]\s*(#.*)?$'
+                continue
+            }
+            if ($inDaemon -and $line -match '^\s*mode\s*=\s*"?([a-z]+)"?') {
+                if (@('regular', 'node', 'orchestrator') -contains $Matches[1]) {
+                    $existingMode = $Matches[1]
+                    break
+                }
+            }
+        }
+    }
+}
 # <<< END existing-install
 
 $installDir = if ($env:INTENTD_INSTALL_DIR) {
@@ -270,7 +293,9 @@ if (-not $serviceMode) {
     if ($interactive) {
         $reply = Read-Host 'Set up intentd to start at logon and start it now? [Y/n]'
         $serviceMode = if ($reply -match '^[nN]') { 'no' } else { 'yes' }
-    } elseif ($installMode -eq 'node' -or ($installMode -eq 'orchestrator' -and -not $existingInstall)) {
+    } elseif ($installMode -eq 'node' -and (-not $existingInstall -or $existingMode -eq 'node')) {
+        $serviceMode = 'yes'
+    } elseif ($installMode -eq 'orchestrator' -and (-not $existingInstall -or $existingMode -eq 'node')) {
         $serviceMode = 'yes'
     } else {
         $serviceMode = 'skip'
@@ -485,6 +510,25 @@ if ($serviceMode -eq 'yes') {
     } else {
         $autoResume = 'auto'
     }
+    # >>> BEGIN daemon-mode-seed (extracted verbatim and executed by
+    # crates/intentd-sitter/tests/install_ps1_daemon_mode.rs; keep this block
+    # free of anything beyond $existingInstall, $installMode and
+    # $existingConfigPath)
+    # Pre-seed config.toml on a fresh install of node or orchestrator mode so
+    # the daemon boots directly into that mode without needing a disallowed
+    # regular -> node / regular -> orchestrator transition after startup.
+    # Write UTF-8 without a BOM: Windows PowerShell 5.1's `Set-Content
+    # -Encoding UTF8` emits a UTF-8 BOM that Rust's `toml` parser rejects.
+    if (-not $existingInstall -and @('node', 'orchestrator') -contains $installMode -and -not (Test-Path -LiteralPath $existingConfigPath)) {
+        $cfgDir = Split-Path -Parent $existingConfigPath
+        if ($cfgDir) { New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null }
+        [System.IO.File]::WriteAllText(
+            $existingConfigPath,
+            "[daemon]`nmode = `"$installMode`"`n",
+            (New-Object System.Text.UTF8Encoding($false))
+        )
+    }
+    # <<< END daemon-mode-seed
     # >>> BEGIN service-task-register (extracted verbatim and executed by
     # scripts/install.ps1.Tests.ps1 with the ScheduledTasks cmdlets that touch
     # the Task Scheduler service mocked; keep this block free of anything
@@ -692,14 +736,17 @@ if ($serviceMode -eq 'yes') {
     # $dest; keep this block free
     # of anything beyond $dest, $verdict, $installMode, $installModeExplicit,
     # $interactive, $pair and $existingInstall)
-    # Node: daemon.mode node and the tunnel on, a restart (the mode applies at
-    # the next start; on Windows `intentd restart` waits for the replacement),
-    # then the normal pairing flow, which prints the QR code and the link.
-    # Orchestrator: daemon.mode orchestrator and a restart, on a fresh install
-    # only. A re-install never switches to or from orchestrator mode: it warns
-    # and keeps the current mode. An explicit full answer switches a node
-    # back; the unasked default writes nothing. Failures are warnings naming the commands to
-    # finish by hand.
+    # Allowed existing-install transitions follow the one-way upgrade ladder:
+    # runner (node) -> orchestrator -> host (regular).
+    #   - node -> full (regular): allowed (promotes runner to host)
+    #   - node -> orchestrator: allowed (promotes runner to orchestrator)
+    #   - orchestrator -> full (regular): allowed (promotes orchestrator to host)
+    #   - regular -> node: rejected (would lose access to workspaces)
+    #   - orchestrator -> node: rejected (would lose access to workspaces)
+    #   - regular -> orchestrator: rejected (may have in-flight local agents)
+    # Fresh installs of node or orchestrator pre-seed config.toml before
+    # starting the task so the daemon boots directly in that mode. The unasked
+    # default writes nothing.
     # Read the whole output: Select-Object -First would stop the native
     # command early and leave $LASTEXITCODE meaningless.
     function Get-SavedDaemonMode {
@@ -707,72 +754,80 @@ if ($serviceMode -eq 'yes') {
         if ($LASTEXITCODE -eq 0 -and $text -match '=\s*"?([a-z]+)') { return $Matches[1] }
         return ''
     }
-    function Write-ModeKept([string]$Current, [string]$Wanted) {
-        $keptAs = switch ($Current) {
-            'regular' { 'a full install' }
-            'node' { 'a node' }
-            'orchestrator' { 'an orchestrator' }
-            default { if ($Current) { $Current } else { 'another mode' } }
+    $modeSwitchRejected = $false
+    function Write-ModeRejected([string]$Current, [string]$Wanted) {
+        switch ("$Current`:$Wanted") {
+            'regular:node' {
+                Write-Warning "install.ps1: This computer is already set up as a host (regular mode); switching from host to runner (node) mode is not allowed because you would lose access to your workspaces. A host can already run agents for other hosts (expose it in Settings > Machines). To replace this host with a runner-only install, run 'intentd uninstall' first (your workspaces on disk are kept) and re-run the installer in runner mode."
+            }
+            'orchestrator:node' {
+                Write-Warning "install.ps1: This computer is already set up as an orchestrator; switching from orchestrator to runner (node) mode is not allowed because an orchestrator holds your workspaces and switching to runner mode would lose access to them. To replace this orchestrator with a runner-only install, run 'intentd uninstall' first (your workspaces on disk are kept) and re-run the installer in runner mode."
+            }
+            'regular:orchestrator' {
+                Write-Warning "install.ps1: This computer is already set up as a host (regular mode); switching from host to orchestrator mode is not allowed because there may be in-flight or local agents running on this host that an orchestrator cannot run. Wait for local agent work to finish, then run 'intentd uninstall' (your workspaces on disk are kept) and install fresh in orchestrator mode, or install orchestrator mode on a fresh machine."
+            }
+            default {
+                Write-Warning 'install.ps1: This computer already has Intent installed, but its current mode could not be verified; keeping the existing mode to avoid losing workspaces or in-flight agents.'
+            }
         }
-        $hint = if ($Wanted -eq 'orchestrator') { ' To use orchestrator mode, install on a fresh machine and open your repos there.' } else { '' }
-        Write-Warning "install.ps1: This computer is already set up as $keptAs; the mode can't be changed by re-installing.$hint"
     }
-    $nodeSetupHint = "`nTo finish setting up this computer as a node, once the daemon is running:`n  intentd settings daemon.mode node`n  intentd settings server.tunnel.enabled true`n  intentd restart`n  intentd pair --node --tunnel"
+    $nodeSetupHint = "`nTo finish setting up this computer as a runner (node) on a fresh install, once the daemon is running in node mode:`n  intentd settings server.tunnel.enabled true`n  intentd pair --node --tunnel"
     if ($installMode -eq 'node' -and $verdict -ne 'up') {
         Write-Warning "install.ps1: node setup did not run because the daemon is not up yet.$nodeSetupHint"
-    } elseif ($installMode -eq 'node' -and (Get-SavedDaemonMode) -eq 'orchestrator') {
-        Write-ModeKept 'orchestrator' 'node'
     } elseif ($installMode -eq 'node') {
-        & $dest settings daemon.mode node *> $null
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "install.ps1: could not set daemon.mode=node$nodeSetupHint"
-        } else {
-            # First install only: a re-install keeps the saved tunnel.
-            if (-not $existingInstall) {
-                & $dest settings server.tunnel.enabled true *> $null
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Warning 'install.ps1: could not turn the Tailcat tunnel on - pairing will offer it'
-                }
+        $canPairNode = $true
+        if ($existingInstall) {
+            $savedMode = Get-SavedDaemonMode
+            if ($savedMode -ne 'node') {
+                $modeSwitchRejected = $true
+                Write-ModeRejected $savedMode 'node'
+                $canPairNode = $false
             }
-            Write-Host 'install.ps1: restarting the daemon in node mode...'
-            & $dest restart *> $null
+        } else {
+            & $dest settings server.tunnel.enabled true *> $null
             if ($LASTEXITCODE -ne 0) {
-                Write-Warning "install.ps1: the daemon did not come back in node mode - check it with: intentd status$nodeSetupHint"
-            } else {
-                Write-Host 'install.ps1: node mode on - pair this computer with the Intent that will run agents here'
-                $tunnelArg = @(if (-not $existingInstall) { '--tunnel' })
-                if ($interactive) { & $dest pair --node @tunnelArg } else { & $dest pair --node @tunnelArg --yes }
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Warning 'install.ps1: pairing did not finish - run it again with: intentd pair --node --tunnel'
-                }
+                Write-Warning 'install.ps1: could not turn the Tailcat tunnel on - pairing will offer it'
+            }
+        }
+        if ($canPairNode) {
+            Write-Host 'install.ps1: node mode on - pair this computer with the Intent that will run agents here'
+            $tunnelArg = @(if (-not $existingInstall) { '--tunnel' })
+            if ($interactive) { & $dest pair --node @tunnelArg } else { & $dest pair --node @tunnelArg --yes }
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning 'install.ps1: pairing did not finish - run it again with: intentd pair --node --tunnel'
             }
         }
     } elseif ($installMode -eq 'orchestrator' -and $verdict -ne 'up') {
         if (-not $existingInstall) {
-            Write-Warning 'install.ps1: orchestrator setup did not run because the daemon is not up yet - once it is: intentd settings daemon.mode orchestrator; intentd restart'
+            Write-Warning 'install.ps1: orchestrator setup did not run because the daemon is not up yet - check it with: intentd status'
         }
     } elseif ($installMode -eq 'orchestrator') {
-        $savedMode = Get-SavedDaemonMode
-        if ($savedMode -ne 'orchestrator' -and $existingInstall) {
-            Write-ModeKept $savedMode 'orchestrator'
-        } elseif ($savedMode -ne 'orchestrator') {
-            & $dest settings daemon.mode orchestrator *> $null
-            $switched = $LASTEXITCODE -eq 0
-            if ($switched) {
-                & $dest restart *> $null
+        if (-not $existingInstall) {
+            Write-Host 'install.ps1: orchestrator mode on - add the machines that will run its agents in Settings > Machines'
+        } else {
+            $savedMode = Get-SavedDaemonMode
+            if ($savedMode -eq 'orchestrator') {
+                # Already orchestrator; nothing to change.
+            } elseif ($savedMode -eq 'node') {
+                & $dest settings daemon.mode orchestrator *> $null
                 $switched = $LASTEXITCODE -eq 0
-            }
-            if ($switched) {
-                Write-Host 'install.ps1: orchestrator mode on - add the machines that will run its agents in Settings > Machines'
+                if ($switched) {
+                    & $dest restart *> $null
+                    $switched = $LASTEXITCODE -eq 0
+                }
+                if ($switched) {
+                    Write-Host 'install.ps1: switched from runner (node) mode to orchestrator mode - add the machines that will run its agents in Settings > Machines'
+                } else {
+                    Write-Warning "install.ps1: the daemon did not come back in orchestrator mode - check it with: intentd status`nTo finish by hand: intentd settings daemon.mode orchestrator; intentd restart"
+                }
             } else {
-                Write-Warning "install.ps1: the daemon did not come back in orchestrator mode - check it with: intentd status`nTo finish by hand: intentd settings daemon.mode orchestrator; intentd restart"
+                $modeSwitchRejected = $true
+                Write-ModeRejected $savedMode 'orchestrator'
             }
         }
     } elseif ($installModeExplicit -and $verdict -eq 'up') {
         $savedMode = Get-SavedDaemonMode
-        if ($savedMode -eq 'orchestrator') {
-            Write-ModeKept 'orchestrator' 'full'
-        } elseif ($savedMode -eq 'node') {
+        if (@('node', 'orchestrator') -contains $savedMode) {
             & $dest settings daemon.mode regular *> $null
             $switched = $LASTEXITCODE -eq 0
             if ($switched) {
@@ -780,15 +835,19 @@ if ($serviceMode -eq 'yes') {
                 $switched = $LASTEXITCODE -eq 0
             }
             if ($switched) {
-                Write-Host 'install.ps1: this computer runs Intent again (daemon.mode = regular)'
+                if ($savedMode -eq 'orchestrator') {
+                    Write-Host 'install.ps1: switched from orchestrator mode to host (regular) mode - workspaces stay intact and agents can now run locally here too'
+                } else {
+                    Write-Host 'install.ps1: switched from runner (node) mode to host (regular) mode - this computer runs Intent again (daemon.mode = regular)'
+                }
             } else {
-                Write-Warning 'install.ps1: could not switch this computer back from node mode - run: intentd settings daemon.mode regular; intentd restart'
+                Write-Warning 'install.ps1: could not switch this computer to host (regular) mode - run: intentd settings daemon.mode regular; intentd restart'
             }
         }
     }
     # The pair option (full and orchestrator installs): pair through the
     # tunnel, asking on a console and unattended without one.
-    if ($pair -and $installMode -ne 'node' -and $verdict -eq 'up') {
+    if ($pair -and $installMode -ne 'node' -and -not $modeSwitchRejected -and $verdict -eq 'up') {
         Write-Host 'install.ps1: pairing - the link below adds this computer to the Intent desktop app'
         # --tunnel on a first install only, so a re-install defaults to the
         # tunnel and addresses already saved on this machine.
@@ -800,7 +859,7 @@ if ($serviceMode -eq 'yes') {
     }
     # <<< END daemon-mode-apply
     Write-Host "install.ps1: manage the service with: Get-ScheduledTask/Start-ScheduledTask/Stop-ScheduledTask/Unregister-ScheduledTask -TaskName $taskName"
-    if ($installMode -ne 'node' -and -not $pair) {
+    if ($installMode -ne 'node' -and -not $pair -and -not $modeSwitchRejected) {
         Write-Host 'install.ps1: connecting from another machine (desktop/mobile app)? Run: intentd pair'
     }
 } else {
@@ -811,8 +870,17 @@ if ($serviceMode -eq 'yes') {
         Write-Host 'install.ps1: skipping service setup (non-interactive session). To set it up, re-run with $env:INTENTD_INSTALL_SERVICE = ''1'''
     }
     Write-Host ''
-    if ($installMode -eq 'orchestrator' -and $existingInstall) {
-        Write-Warning "install.ps1: This computer already has Intent installed; the mode can't be changed by re-installing. To use orchestrator mode, install on a fresh machine and open your repos there."
+    if ($installMode -eq 'node' -and $existingInstall -and $existingMode -ne 'node') {
+        if ($existingMode -eq 'orchestrator') {
+            Write-Warning "install.ps1: This computer is already set up as an orchestrator; switching from orchestrator to runner (node) mode is not allowed because an orchestrator holds your workspaces and switching to runner mode would lose access to them. To replace this orchestrator with a runner-only install, run 'intentd uninstall' first (your workspaces on disk are kept) and re-run the installer in runner mode."
+        } else {
+            Write-Warning "install.ps1: This computer is already set up as a host (regular mode); switching from host to runner (node) mode is not allowed because you would lose access to your workspaces. A host can already run agents for other hosts (expose it in Settings > Machines). To replace this host with a runner-only install, run 'intentd uninstall' first (your workspaces on disk are kept) and re-run the installer in runner mode."
+        }
+        Write-Host 'Next steps:'
+        Write-Host '  intentd serve   # start the daemon (downloads the real daemon on first run)'
+        Write-Host '  intentd pair    # once the daemon is running (another terminal): pairing info for remote clients (desktop/mobile app)'
+    } elseif ($installMode -eq 'orchestrator' -and $existingInstall -and $existingMode -eq 'regular') {
+        Write-Warning "install.ps1: This computer is already set up as a host (regular mode); switching from host to orchestrator mode is not allowed because there may be in-flight or local agents running on this host that an orchestrator cannot run. Wait for local agent work to finish, then run 'intentd uninstall' (your workspaces on disk are kept) and install fresh in orchestrator mode, or install orchestrator mode on a fresh machine."
         Write-Host 'Next steps:'
         Write-Host '  intentd serve   # start the daemon (downloads the real daemon on first run)'
         Write-Host '  intentd pair    # once the daemon is running (another terminal): pairing info for remote clients (desktop/mobile app)'
@@ -821,16 +889,15 @@ if ($serviceMode -eq 'yes') {
         Write-Host '  intentd serve --orchestrator   # start the daemon in orchestrator mode in the foreground'
         Write-Host '  intentd pair    # once the daemon is running (another terminal): pairing info for the desktop app'
         Write-Host ''
-        Write-Host 'To keep orchestrator mode across restarts, set it once the daemon runs:'
-        Write-Host '  intentd settings daemon.mode orchestrator'
+        Write-Host "To keep orchestrator mode across restarts on a fresh install, set [daemon] mode = `"orchestrator`" in $existingConfigPath before starting the service,"
+        Write-Host 'or re-run this installer with $env:INTENTD_INSTALL_SERVICE = ''1'' and $env:INTENTD_DAEMON_MODE = ''orchestrator''.'
     } elseif ($installMode -eq 'node') {
         Write-Host 'Next steps for a node:'
         Write-Host '  intentd serve --node    # start the daemon in node mode in the foreground'
         Write-Host '  intentd pair --node --tunnel   # in another terminal: the QR code and intent://node link for the other Intent'
         Write-Host ''
-        Write-Host 'To keep node mode across restarts, set it once the daemon runs:'
-        Write-Host '  intentd settings daemon.mode node'
-        Write-Host 'Or re-run this installer with $env:INTENTD_INSTALL_SERVICE = ''1'' and $env:INTENTD_DAEMON_MODE = ''node''.'
+        Write-Host "To keep node mode across restarts on a fresh install, set [daemon] mode = `"node`" in $existingConfigPath before starting the service,"
+        Write-Host 'or re-run this installer with $env:INTENTD_INSTALL_SERVICE = ''1'' and $env:INTENTD_DAEMON_MODE = ''node''.'
     } else {
         Write-Host 'Next steps:'
         Write-Host '  intentd serve   # start the daemon (downloads the real daemon on first run)'

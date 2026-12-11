@@ -1651,6 +1651,60 @@ pub enum DaemonMode {
     Orchestrator,
 }
 
+impl DaemonMode {
+    /// Parse a wire/TOML mode name (`regular`, `node`, or `orchestrator`).
+    #[must_use]
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "regular" => Some(Self::Regular),
+            "node" => Some(Self::Node),
+            "orchestrator" => Some(Self::Orchestrator),
+            _ => None,
+        }
+    }
+
+    /// Enforce the one-way daemon mode upgrade ladder:
+    /// `node` (runner) -> `orchestrator` -> `regular` (host).
+    ///
+    /// Same-mode writes are no-ops. Downgrades are rejected with a detailed
+    /// explanation so users never lose access to workspaces or strand
+    /// in-flight local agents.
+    ///
+    /// # Errors
+    ///
+    /// Returns a detailed explanation when transitioning from `self` to
+    /// `target` is disallowed.
+    pub fn check_transition_to(self, target: Self) -> std::result::Result<(), &'static str> {
+        match (self, target) {
+            (Self::Regular, Self::Regular)
+            | (Self::Node, Self::Node | Self::Orchestrator | Self::Regular)
+            | (Self::Orchestrator, Self::Orchestrator | Self::Regular) => Ok(()),
+            (Self::Regular, Self::Node) => Err(
+                "cannot switch daemon.mode from regular (host) to node (runner): a host holds \
+                 your workspaces, notes, and agent history, and switching to runner mode turns \
+                 off local orchestration so you would lose access to your workspaces. A host can \
+                 already run agents for other hosts (expose it in Settings -> Machines). To \
+                 replace this host with a runner-only install, run `intentd uninstall` first \
+                 (your workspaces on disk are kept) and reinstall in runner mode.",
+            ),
+            (Self::Orchestrator, Self::Node) => Err(
+                "cannot switch daemon.mode from orchestrator to node (runner): an orchestrator \
+                 holds your workspaces, notes, and remote agent history, and switching to runner \
+                 mode turns off orchestration so you would lose access to your workspaces. To \
+                 replace this orchestrator with a runner-only install, run `intentd uninstall` \
+                 first (your workspaces on disk are kept) and reinstall in runner mode.",
+            ),
+            (Self::Regular, Self::Orchestrator) => Err(
+                "cannot switch daemon.mode from regular (host) to orchestrator: this host may \
+                 have in-flight or local agents running on this computer, and an orchestrator \
+                 never runs agents locally. Wait for local agent work to finish, then run \
+                 `intentd uninstall` (your workspaces on disk are kept) and install fresh in \
+                 orchestrator mode, or install orchestrator mode on a fresh machine.",
+            ),
+        }
+    }
+}
+
 /// `[updates]` — idle-triggered update-check knobs (`updates.*`). The raw
 /// values are kept as parsed; consumers read them through the `effective_*`
 /// accessors, which clamp sub-floor values up to their floors (mirroring the
@@ -4742,5 +4796,34 @@ mod tests {
         let parsed: SettingsFile = toml::from_str("[daemon]\nmode = \"node\"\n").unwrap();
         assert_eq!(parsed.daemon.mode, DaemonMode::Node);
         assert!(toml::from_str::<SettingsFile>("[daemon]\nmode = \"hub\"\n").is_err());
+    }
+
+    #[test]
+    fn daemon_mode_transitions_enforce_upgrade_ladder() {
+        use DaemonMode::{Node, Orchestrator, Regular};
+        for (from, to) in [
+            (Regular, Regular),
+            (Node, Node),
+            (Orchestrator, Orchestrator),
+            (Node, Orchestrator),
+            (Node, Regular),
+            (Orchestrator, Regular),
+        ] {
+            assert!(
+                from.check_transition_to(to).is_ok(),
+                "expected {from:?} -> {to:?} to be allowed"
+            );
+        }
+        let host_to_runner = Regular.check_transition_to(Node).unwrap_err();
+        assert!(host_to_runner.contains("workspaces"));
+        assert!(host_to_runner.contains("intentd uninstall"));
+
+        let orch_to_runner = Orchestrator.check_transition_to(Node).unwrap_err();
+        assert!(orch_to_runner.contains("workspaces"));
+        assert!(orch_to_runner.contains("intentd uninstall"));
+
+        let host_to_orch = Regular.check_transition_to(Orchestrator).unwrap_err();
+        assert!(host_to_orch.contains("in-flight or local agents"));
+        assert!(host_to_orch.contains("intentd uninstall"));
     }
 }

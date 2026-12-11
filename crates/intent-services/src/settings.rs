@@ -3044,7 +3044,7 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
         enumerated(
             "daemon.mode",
             "Daemon mode",
-            "regular runs the full daemon; node turns its own orchestration off (no workspaces, local agents, hooks, scripts or monitors) and serves only the node-mode method list; orchestrator keeps workspaces and the app here but runs every agent on other machines and never starts a provider process here. Changeable only over the local socket; takes effect at the next daemon start. intentd serve --node or --orchestrator selects a mode for one run without changing this",
+            "regular runs the full daemon (host); node runs as a runner only (no workspaces, local agents, hooks, scripts or monitors) and serves only the node-mode method list; orchestrator keeps workspaces and the app here but runs every agent on other machines and never starts a provider process here. Changeable only over the local socket; takes effect at the next daemon start. Only upgrades along runner -> orchestrator -> host are allowed (node -> orchestrator, node -> regular, orchestrator -> regular); downgrades are rejected to protect workspaces and in-flight agents. intentd serve --node or --orchestrator selects a mode for one run without changing this",
             "daemon",
             &["regular", "node", "orchestrator"],
             "regular",
@@ -8810,7 +8810,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("intentd-settings-remote-{tag}.db"));
         let store = Store::open(&tmp).await.expect("open store");
         let config_path = std::env::temp_dir().join(format!("intentd-settings-remote-{tag}.toml"));
-        std::fs::write(&config_path, "").expect("write empty config");
+        std::fs::write(&config_path, "[daemon]\nmode = \"node\"\n").expect("write node config");
         let registry = SettingsRegistry::load(&config_path).expect("load registry");
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::default());
         let secrets = AsyncSecretStore::new(secrets);
@@ -8823,14 +8823,15 @@ mod tests {
         );
         assert_eq!(
             effective.daemon.mode,
-            intent_core::settings_file::DaemonMode::Regular
+            intent_core::settings_file::DaemonMode::Node
         );
         assert!(effective.remote_agents.allows_homes());
 
+        // Allowed transition: node (runner) -> orchestrator.
         svc.update(&json!([
             { "path": "remoteAgents.permission", "value": "denyAll" },
             { "path": "remoteAgents.allowHomes", "value": false },
-            { "path": "daemon.mode", "value": "node" },
+            { "path": "daemon.mode", "value": "orchestrator" },
         ]))
         .await
         .expect("update");
@@ -8842,7 +8843,7 @@ mod tests {
         );
         assert_eq!(
             effective.daemon.mode,
-            intent_core::settings_file::DaemonMode::Node
+            intent_core::settings_file::DaemonMode::Orchestrator
         );
         for path in ["remoteAgents.permission", "daemon.mode"] {
             let got = svc.get(path).await.expect("get");
@@ -8852,6 +8853,32 @@ mod tests {
                 None,
                 "TOML-backed {path} must never write a SQLite settings row"
             );
+        }
+        // Disallowed transition: orchestrator -> node (runner).
+        let err = svc
+            .update(&json!([{ "path": "daemon.mode", "value": "node" }]))
+            .await
+            .expect_err("orchestrator -> node must reject");
+        assert!(matches!(err, Error::InvalidParams(_)), "{err}");
+        assert!(err.to_string().contains("workspaces"), "{err}");
+
+        // Allowed transition: orchestrator -> regular (host).
+        svc.update(&json!([{ "path": "daemon.mode", "value": "regular" }]))
+            .await
+            .expect("orchestrator -> regular");
+        assert_eq!(
+            registry.snapshot().effective.daemon.mode,
+            intent_core::settings_file::DaemonMode::Regular
+        );
+
+        // Disallowed transitions from regular (host): -> node and -> orchestrator.
+        for (target, expected_reason) in [("node", "workspaces"), ("orchestrator", "in-flight")] {
+            let err = svc
+                .update(&json!([{ "path": "daemon.mode", "value": target }]))
+                .await
+                .expect_err("host downgrade must reject");
+            assert!(matches!(err, Error::InvalidParams(_)), "{target}: {err}");
+            assert!(err.to_string().contains(expected_reason), "{target}: {err}");
         }
         let err = svc
             .update(&json!([{ "path": "remoteAgents.permission", "value": "ask" }]))

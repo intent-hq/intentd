@@ -74,7 +74,7 @@ struct Run {
     tty: String,
     calls: Vec<String>,
     state: PathBuf,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Run {
@@ -241,6 +241,11 @@ fn run_install_on(
     }
     if let Some(mode) = prior {
         fs::write(data.join("intentd.db"), "").unwrap();
+        fs::write(
+            data.join("config.toml"),
+            format!("[daemon]\nmode = \"{mode}\"\n"),
+        )
+        .unwrap();
         fs::write(state.join("setting.daemon.mode"), mode).unwrap();
     }
     let release = build_release(root);
@@ -302,7 +307,7 @@ fn run_install_on(
         tty: fs::read_to_string(&tty_out).unwrap_or_default(),
         calls,
         state,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -350,18 +355,19 @@ fn interactive_full_install_asks_first_and_changes_nothing() {
 }
 
 #[test]
-fn interactive_node_install_restarts_then_pairs_through_the_picker() {
+fn interactive_node_install_preseeds_config_and_pairs_through_the_picker() {
     // 2 at the mode question, Enter at service and auto-resume, then the
     // listen-target picker inside `intentd pair` takes "1".
     let run = run_install(Terminal::Answers("2\n\n\n1\n"), &[], &[], None);
     assert!(run.output.status.success(), "{}", run.describe());
-    let node = run.position("settings daemon.mode node");
+    let cfg = fs::read_to_string(run.dir.path().join("data/config.toml")).unwrap();
+    assert!(cfg.contains("[daemon]\nmode = \"node\""), "{cfg}");
     let tunnel = run.position("settings server.tunnel.enabled true");
-    let restart = run.position("restart");
     let pair = run.position("pair --node --tunnel");
+    assert!(tunnel < pair, "{}", run.describe());
     assert!(
-        node < restart && tunnel < restart && restart < pair,
-        "{}",
+        !run.called("settings daemon.mode node") && !run.called("restart"),
+        "fresh node install boots directly in node mode via config.toml\n{}",
         run.describe()
     );
     assert_eq!(
@@ -373,11 +379,7 @@ fn interactive_node_install_restarts_then_pairs_through_the_picker() {
         run.describe()
     );
     let stdout = run.stdout();
-    assert!(
-        stdout.contains("restarting the daemon in node mode"),
-        "{}",
-        run.describe()
-    );
+    assert!(stdout.contains("node mode on"), "{}", run.describe());
     assert!(
         stdout.contains("intent://node?") && !stdout.contains("token="),
         "{}",
@@ -401,11 +403,8 @@ fn interactive_answer_is_asked_again_when_unrecognized() {
         "{}",
         run.describe()
     );
-    assert!(
-        run.called("settings daemon.mode node"),
-        "{}",
-        run.describe()
-    );
+    let cfg = fs::read_to_string(run.dir.path().join("data/config.toml")).unwrap();
+    assert!(cfg.contains("[daemon]\nmode = \"node\""), "{cfg}");
 }
 
 #[test]
@@ -423,9 +422,11 @@ fn scripted_node_install_sets_up_the_service_and_pairs_unattended() {
         "the service was started\n{}",
         run.describe()
     );
-    let restart = run.position("restart");
+    let cfg = fs::read_to_string(run.dir.path().join("data/config.toml")).unwrap();
+    assert!(cfg.contains("[daemon]\nmode = \"node\""), "{cfg}");
+    let tunnel = run.position("settings server.tunnel.enabled true");
     let pair = run.position("pair --node --tunnel --yes");
-    assert!(run.position("settings daemon.mode node") < restart && restart < pair);
+    assert!(tunnel < pair, "{}", run.describe());
     assert!(
         run.stdout().contains("intent://node?"),
         "{}",
@@ -807,19 +808,15 @@ fn linux_service_setup_leaves_lingering_alone_when_it_is_on() {
 }
 
 #[test]
-fn interactive_orchestrator_install_sets_the_mode_and_restarts() {
+fn interactive_orchestrator_install_preseeds_config_and_announces_mode() {
     // 3 at the mode question, Enter at service and auto-resume.
     let run = run_install(Terminal::Answers("3\n\n\n"), &[], &[], None);
     assert!(run.output.status.success(), "{}", run.describe());
-    assert_eq!(
-        mode_writes(&run),
-        ["settings daemon.mode orchestrator"],
-        "no tunnel: an orchestrator pairs like a full install\n{}",
-        run.describe()
-    );
+    let cfg = fs::read_to_string(run.dir.path().join("data/config.toml")).unwrap();
+    assert!(cfg.contains("[daemon]\nmode = \"orchestrator\""), "{cfg}");
     assert!(
-        run.position("settings daemon.mode orchestrator") < run.position("restart"),
-        "{}",
+        mode_writes(&run).is_empty() && !run.called("restart"),
+        "fresh orchestrator boots directly in orchestrator mode\n{}",
         run.describe()
     );
     assert!(
@@ -846,11 +843,10 @@ fn scripted_orchestrator_install_sets_up_the_service_and_pairs_like_a_full_insta
     );
     assert!(run.output.status.success(), "{}", run.describe());
     assert!(run.tty.is_empty(), "nothing is asked\n{}", run.describe());
-    let mode = run.position("settings daemon.mode orchestrator");
-    let restart = run.position("restart");
-    let pair = run.position("pair --yes --tunnel");
+    let cfg = fs::read_to_string(run.dir.path().join("data/config.toml")).unwrap();
+    assert!(cfg.contains("[daemon]\nmode = \"orchestrator\""), "{cfg}");
     assert!(
-        run.position("status") < mode && mode < restart && restart < pair,
+        run.position("status") < run.position("pair --yes --tunnel"),
         "{}",
         run.describe()
     );
@@ -861,27 +857,115 @@ fn scripted_orchestrator_install_sets_up_the_service_and_pairs_like_a_full_insta
     );
 }
 
-const KEPT: &str = "the mode can't be changed by re-installing.";
+#[test]
+fn a_reinstall_rejects_host_to_orchestrator_with_detailed_explanation() {
+    let run = run_install(
+        Terminal::None,
+        &["--service", "--daemon-mode=orchestrator", "--pair"],
+        &[],
+        Some("regular"),
+    );
+    assert!(run.output.status.success(), "{}", run.describe());
+    assert!(
+        mode_writes(&run).is_empty() && !run.called("restart"),
+        "host stays in regular mode\n{}",
+        run.describe()
+    );
+    assert!(
+        !run.calls.iter().any(|c| c.starts_with("pair")),
+        "rejected switch must not emit a mismatched pairing link\n{}",
+        run.describe()
+    );
+    let stderr = run.stderr();
+    assert!(
+        stderr.contains("switching from host to orchestrator mode is not allowed")
+            && stderr.contains("in-flight or local agents")
+            && stderr.contains("intentd uninstall"),
+        "{}",
+        run.describe()
+    );
+}
 
 #[test]
-fn a_reinstall_never_switches_an_existing_install_to_orchestrator() {
-    for (prior, named) in [("regular", "a full install"), ("node", "a node")] {
+fn a_reinstall_allows_runner_to_become_orchestrator() {
+    let run = run_install(
+        Terminal::None,
+        &["--service", "--daemon-mode=orchestrator", "--pair"],
+        &[],
+        Some("node"),
+    );
+    assert!(run.output.status.success(), "{}", run.describe());
+    let mode = run.position("settings daemon.mode orchestrator");
+    let restart = run.position("restart");
+    let pair = run.position("pair --yes");
+    assert!(mode < restart && restart < pair, "{}", run.describe());
+    assert!(
+        run.stdout()
+            .contains("switched from runner (node) mode to orchestrator mode"),
+        "{}",
+        run.describe()
+    );
+}
+
+#[test]
+fn a_reinstall_allows_orchestrator_to_become_host() {
+    for (args, terminal) in [
+        (&["--service", "--daemon-mode=full"][..], Terminal::None),
+        (&[][..], Terminal::Answers("1\n\n\n")),
+    ] {
+        let run = run_install(terminal, args, &[], Some("orchestrator"));
+        assert!(run.output.status.success(), "{}", run.describe());
+        assert!(
+            run.position("settings daemon.mode regular") < run.position("restart"),
+            "{}",
+            run.describe()
+        );
+        assert!(
+            run.stdout()
+                .contains("switched from orchestrator mode to host (regular) mode"),
+            "{}",
+            run.describe()
+        );
+    }
+}
+
+#[test]
+fn a_reinstall_rejects_host_or_orchestrator_to_runner() {
+    for (prior, expected) in [
+        (
+            "regular",
+            "switching from host to runner (node) mode is not allowed",
+        ),
+        (
+            "orchestrator",
+            "switching from orchestrator to runner (node) mode is not allowed",
+        ),
+    ] {
         let run = run_install(
             Terminal::None,
-            &["--service", "--daemon-mode=orchestrator"],
+            &["--service", "--daemon-mode=node"],
             &[],
             Some(prior),
         );
         assert!(run.output.status.success(), "{}", run.describe());
         assert!(
             mode_writes(&run).is_empty() && !run.called("restart"),
-            "the current mode stays\n{}",
+            "{prior} -> node must stay untouched\n{}",
             run.describe()
         );
-        let warning = format!(
-            "This computer is already set up as {named}; {KEPT} To use orchestrator mode, install on a fresh machine and open your repos there."
+        assert!(
+            !run.calls.iter().any(|c| c.starts_with("pair")),
+            "{prior} -> node must not pair as node\n{}",
+            run.describe()
         );
-        assert!(run.stderr().contains(&warning), "{}", run.describe());
+        let stderr = run.stderr();
+        assert!(
+            stderr.contains(expected)
+                && stderr.contains("workspaces")
+                && stderr.contains("intentd uninstall"),
+            "{prior}: {}",
+            run.describe()
+        );
     }
 }
 
@@ -899,37 +983,7 @@ fn a_reinstall_of_an_orchestrator_keeps_it_without_a_restart() {
         "{}",
         run.describe()
     );
-    assert!(!run.stderr().contains(KEPT), "{}", run.describe());
-}
-
-#[test]
-fn a_reinstall_never_switches_an_orchestrator_to_another_mode() {
-    for (args, terminal) in [
-        (&["--service", "--daemon-mode=full"][..], Terminal::None),
-        (&["--service", "--daemon-mode=node"][..], Terminal::None),
-        // A typed 1 on a terminal.
-        (&[][..], Terminal::Answers("1\n\n\n")),
-    ] {
-        let run = run_install(terminal, args, &[], Some("orchestrator"));
-        assert!(run.output.status.success(), "{}", run.describe());
-        assert!(
-            mode_writes(&run).is_empty() && !run.called("restart"),
-            "an orchestrator stays one\n{}",
-            run.describe()
-        );
-        assert!(
-            !run.calls.iter().any(|c| c.starts_with("pair --node")),
-            "{}",
-            run.describe()
-        );
-        assert!(
-            run.stderr().contains(&format!(
-                "This computer is already set up as an orchestrator; {KEPT}"
-            )),
-            "{}",
-            run.describe()
-        );
-    }
+    assert!(!run.stderr().contains("not allowed"), "{}", run.describe());
 }
 
 #[test]
@@ -945,7 +999,7 @@ fn an_orchestrator_without_a_service_names_its_next_steps() {
     assert!(
         stdout.contains("Next steps for an orchestrator:")
             && stdout.contains("intentd serve --orchestrator")
-            && stdout.contains("intentd settings daemon.mode orchestrator"),
+            && stdout.contains("mode = \"orchestrator\""),
         "{}",
         run.describe()
     );
@@ -957,7 +1011,7 @@ fn an_orchestrator_without_a_service_names_its_next_steps() {
 }
 
 #[test]
-fn an_orchestrator_reinstall_without_a_service_keeps_the_mode() {
+fn an_orchestrator_reinstall_without_a_service_rejects_host_to_orchestrator() {
     let run = run_install(
         Terminal::None,
         &["--daemon-mode=orchestrator", "--no-service"],
@@ -966,23 +1020,21 @@ fn an_orchestrator_reinstall_without_a_service_keeps_the_mode() {
     );
     assert!(run.output.status.success(), "{}", run.describe());
     assert!(
-        run.stderr().contains(&format!(
-            "This computer already has Intent installed; {KEPT} To use orchestrator mode, install on a fresh machine and open your repos there."
-        )),
+        run.stderr()
+            .contains("switching from host to orchestrator mode is not allowed"),
         "{}",
         run.describe()
     );
     let stdout = run.stdout();
     assert!(
-        !stdout.contains("Next steps for an orchestrator:")
-            && !stdout.contains("daemon.mode orchestrator"),
-        "no orchestrator steps for an existing install\n{}",
+        !stdout.contains("Next steps for an orchestrator:"),
+        "no orchestrator steps for a rejected host -> orchestrator\n{}",
         run.describe()
     );
 }
 
 #[test]
-fn an_unattended_orchestrator_reinstall_sets_no_service_up() {
+fn an_unattended_orchestrator_reinstall_over_host_sets_no_service_up() {
     let run = run_install(
         Terminal::None,
         &[],
@@ -995,5 +1047,10 @@ fn an_unattended_orchestrator_reinstall_sets_no_service_up() {
         "{}",
         run.describe()
     );
-    assert!(run.stderr().contains(KEPT), "{}", run.describe());
+    assert!(
+        run.stderr()
+            .contains("switching from host to orchestrator mode is not allowed"),
+        "{}",
+        run.describe()
+    );
 }

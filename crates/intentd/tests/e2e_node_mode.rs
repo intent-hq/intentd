@@ -437,38 +437,58 @@ async fn serve_node_serves_only_the_node_mode_list() {
 async fn persisted_daemon_mode_selects_node_mode_at_next_start() {
     let dir = common::test_tempdir_in("/tmp", "itd-nodeset-");
 
-    // Regular start: the setting is accepted over UDS but applies next start.
-    let mut daemon = Daemon::spawn(dir.path(), false, false);
-    let mut uds = daemon.ready().await;
-    assert_ok(
-        &uds.call("workspace.list", json!({})).await,
-        "regular workspace.list",
-    );
-    assert_eq!(reported_daemon_mode(&mut uds).await, json!("regular"));
-    assert_ok(
-        &uds.call(
-            "settings.update",
-            json!({ "changes": [{ "path": "daemon.mode", "value": "node" }] }),
-        )
-        .await,
-        "settings.update daemon.mode node",
-    );
-    assert_ok(
-        &uds.call("workspace.list", json!({})).await,
-        "still regular",
-    );
-    assert_eq!(
-        reported_daemon_mode(&mut uds).await,
-        json!("regular"),
-        "the running mode, not the saved one"
-    );
-    daemon.stop(&mut uds).await;
+    // Pre-seed config.toml in runner (node) mode, as a fresh node install does.
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[daemon]\nmode = \"node\"\n",
+    )
+    .unwrap();
 
-    // Next start (no flag) is node mode; switching back also waits a restart.
+    // Node start: promotes cleanly to orchestrator (applies on next start).
     let mut daemon = Daemon::spawn(dir.path(), false, false);
     let mut uds = daemon.ready().await;
     assert_node_mode_refusal(&uds.call("workspace.list", json!({})).await, "node start");
     assert_eq!(reported_daemon_mode(&mut uds).await, json!("node"));
+    assert_ok(
+        &uds.call(
+            "settings.update",
+            json!({ "changes": [{ "path": "daemon.mode", "value": "orchestrator" }] }),
+        )
+        .await,
+        "settings.update daemon.mode orchestrator",
+    );
+    assert_node_mode_refusal(
+        &uds.call("workspace.list", json!({})).await,
+        "still node until restart",
+    );
+    assert_eq!(
+        reported_daemon_mode(&mut uds).await,
+        json!("node"),
+        "the running mode, not the saved one"
+    );
+    daemon.stop(&mut uds).await;
+
+    // Next start is orchestrator: rejects downgrade to node, allows promotion to regular.
+    let mut daemon = Daemon::spawn(dir.path(), false, false);
+    let mut uds = daemon.ready().await;
+    assert_eq!(reported_daemon_mode(&mut uds).await, json!("orchestrator"));
+    let reply = uds
+        .call(
+            "settings.update",
+            json!({ "changes": [{ "path": "daemon.mode", "value": "node" }] }),
+        )
+        .await;
+    assert_eq!(
+        reply["error"]["code"], -32602,
+        "orchestrator -> node rejected: {reply}"
+    );
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("workspaces"),
+        "orchestrator -> node explains workspaces: {reply}"
+    );
     assert_ok(
         &uds.call(
             "settings.update",
@@ -477,18 +497,35 @@ async fn persisted_daemon_mode_selects_node_mode_at_next_start() {
         .await,
         "settings.update daemon.mode regular",
     );
-    assert_node_mode_refusal(
-        &uds.call("workspace.list", json!({})).await,
-        "until restart",
-    );
     daemon.stop(&mut uds).await;
 
+    // Next start is regular (host): rejects both -> node and -> orchestrator.
     let mut daemon = Daemon::spawn(dir.path(), false, false);
     let mut uds = daemon.ready().await;
     assert_ok(
         &uds.call("workspace.list", json!({})).await,
         "regular again",
     );
+    assert_eq!(reported_daemon_mode(&mut uds).await, json!("regular"));
+    for (target, needle) in [("node", "workspaces"), ("orchestrator", "in-flight")] {
+        let reply = uds
+            .call(
+                "settings.update",
+                json!({ "changes": [{ "path": "daemon.mode", "value": target }] }),
+            )
+            .await;
+        assert_eq!(
+            reply["error"]["code"], -32602,
+            "regular -> {target} rejected: {reply}"
+        );
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains(needle),
+            "regular -> {target} explains {needle}: {reply}"
+        );
+    }
     daemon.stop(&mut uds).await;
 }
 
