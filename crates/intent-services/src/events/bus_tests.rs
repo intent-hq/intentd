@@ -1820,3 +1820,64 @@ async fn the_fences_own_refusal_is_dropped_quietly() {
         assert_eq!(loud.len(), usize::from(!own), "own={own}: {loud:?}");
     }
 }
+
+/// A public event as another process would have published it (N4 seam).
+fn remote_event(id: &str, event_type: &str) -> Event {
+    Event {
+        id: id.into(),
+        workspace_id: WorkspaceId::from("ws-1"),
+        timestamp: "2026-01-01T00:00:00Z".into(),
+        event_type: event_type.into(),
+        actor: EventActor::default(),
+        session_id: None,
+        correlation_id: None,
+        parent_event_id: None,
+        metadata: None,
+        data: json!({}),
+    }
+}
+
+/// A remote envelope injected on the fabric reaches an ordinary subscriber
+/// with its stored seq, like a local one. A `local_origin_only` subscriber
+/// skips it and still gets this process's next event.
+#[tokio::test]
+async fn remote_envelopes_reach_subscribers_unless_local_origin_only() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let (bus, fabric) = EventBus::with_remote_seam(store);
+    let mut all = bus.subscribe(SubscriptionFilter {
+        event_types: vec!["file:*".into()],
+        ..Default::default()
+    });
+    let mut local = bus.subscribe(SubscriptionFilter {
+        event_types: vec!["file:*".into()],
+        local_origin_only: true,
+        ..Default::default()
+    });
+
+    fabric.inject_remote(remote_event("remote-1", "file:changed"), Some(41), "proc-b");
+    let local_event = bus.publish_transient(&new_event("file:changed", None, ActorType::System));
+
+    let wait = intentd_test_support::test_timeout(Duration::from_secs(5));
+    let (batch, seq) = timeout(wait, all.recv_batch_with_seq())
+        .await
+        .expect("remote delivery timed out")
+        .expect("subscription open");
+    assert_eq!(batch[0].id, "remote-1");
+    assert_eq!(seq, Some(41), "a remote durable event keeps its seq");
+    let batch = timeout(wait, all.recv())
+        .await
+        .expect("local")
+        .expect("open");
+    assert_eq!(batch[0].id, local_event.id);
+
+    let batch = timeout(wait, local.recv())
+        .await
+        .expect("local")
+        .expect("open");
+    assert_eq!(
+        batch.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec![local_event.id.as_str()],
+        "a local-origin-only subscriber must skip the remote envelope"
+    );
+}

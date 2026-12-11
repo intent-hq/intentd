@@ -31,7 +31,9 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::filter::{event_matches, SubscriptionFilter};
-use super::monitor_delivery::{BroadcastEvent, MonitorEvent, PrivateEventDelivery, Recipient};
+use super::monitor_delivery::{
+    BroadcastEvent, EnvelopeOrigin, MonitorEvent, PrivateEventDelivery, Recipient,
+};
 use crate::stack_frame::boxed_await;
 
 mod fabric;
@@ -172,6 +174,15 @@ impl EventBus {
     #[must_use]
     pub fn with_broadcast_capacity(store: Store, capacity: usize) -> Self {
         Self::with_fabric(store, Arc::new(LocalFabric::with_capacity(capacity)))
+    }
+
+    /// Test seam: a bus over a [`LocalFabric`] the test keeps, so it can
+    /// [`LocalFabric::inject_remote`] envelopes as if another process had
+    /// published them.
+    #[cfg(test)]
+    pub(crate) fn with_remote_seam(store: Store) -> (Self, LocalFabric) {
+        let fabric = LocalFabric::with_capacity(BROADCAST_CAPACITY);
+        (Self::with_fabric(store, Arc::new(fabric.clone())), fabric)
     }
 
     /// Wire a bus over `fabric` and spawn the writer task. The writer, the
@@ -495,8 +506,11 @@ impl EventBus {
         let event = unpublished(ev);
         // Broadcast on the same channel so transient/persisted events interleave
         // correctly for subscribers (ordering preserved from a single publisher).
-        self.tx
-            .publish(Arc::new(BroadcastEvent::Public(event.clone(), None)));
+        self.tx.publish(Arc::new(BroadcastEvent::Public(
+            event.clone(),
+            None,
+            EnvelopeOrigin::Local,
+        )));
         event
     }
 
@@ -675,8 +689,11 @@ fn publish_routes_specially(ev: &NewEvent) -> bool {
 impl intent_store::CommittedEvents for EventBus {
     fn committed(&self, events: &[(Event, intent_store::EventSeq)]) {
         for (event, seq) in events {
-            self.tx
-                .publish(Arc::new(BroadcastEvent::Public(event.clone(), Some(*seq))));
+            self.tx.publish(Arc::new(BroadcastEvent::Public(
+                event.clone(),
+                Some(*seq),
+                EnvelopeOrigin::Local,
+            )));
         }
     }
 }
@@ -771,6 +788,21 @@ impl Subscription {
                 | Delivery::Fence(_)
                 | Delivery::Monitor(_)
                 | Delivery::HistoryChanged => {}
+            }
+        }
+    }
+
+    /// [`Self::recv_batch_with_seq`] that also reports a lag: `Err(n)` when
+    /// the ring dropped `n` envelopes (durable ones included) at this point.
+    pub(crate) async fn recv_batch_or_lag(
+        &mut self,
+    ) -> Option<std::result::Result<(Vec<Event>, Option<intent_store::EventSeq>), u64>> {
+        loop {
+            let item = self.rx.recv().await?;
+            match item.delivery {
+                Delivery::Batch(batch) => return Some(Ok((batch, item.max_seq))),
+                Delivery::Lagged(n) => return Some(Err(n)),
+                Delivery::Fence(_) | Delivery::Monitor(_) | Delivery::HistoryChanged => {}
             }
         }
     }
@@ -986,7 +1018,11 @@ pub(crate) async fn flush_prepared<F, Fut, B>(
                 // ordering `publish_transient` documents (an agent's closing
                 // text overtook a parallel `tool_result`,
                 // intent-hq/intent#7296).
-                broadcast_tx.publish(Arc::new(BroadcastEvent::Public(evt.clone(), Some(seq))));
+                broadcast_tx.publish(Arc::new(BroadcastEvent::Public(
+                    evt.clone(),
+                    Some(seq),
+                    EnvelopeOrigin::Local,
+                )));
                 let _ = tx.send(Ok(evt));
             }
         }
@@ -1134,7 +1170,11 @@ async fn delivery_task(
                 Ok(ev) => {
                     observed += 1;
                     let (ev, seq) = match ev.as_ref() {
-                        BroadcastEvent::Public(ev, seq) => (ev, *seq),
+                        BroadcastEvent::Public(ev, seq, origin) => {
+                            // The origin process already ran this consumer's work.
+                            if filter.local_origin_only && !origin.is_local() { continue; }
+                            (ev, *seq)
+                        }
                         BroadcastEvent::HistoryChanged(agent_id) => {
                             let Some((original_agent, _owner)) = &history else { continue };
                             if agent_id != original_agent { continue; }

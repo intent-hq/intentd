@@ -500,7 +500,22 @@ impl Services {
             // `delivered_seq` at the last contiguously delivered boundary so a
             // later successful batch cannot advance past the gap.
             let mut gap_open = false;
-            while let Some((batch, max_seq)) = sub.recv_batch_with_seq().await {
+            while let Some(next) = sub.recv_batch_or_lag().await {
+                let (batch, max_seq) = match next {
+                    Ok(batch) => batch,
+                    // The ring dropped envelopes, possibly durable events this
+                    // subscription matches. Pin `delivered_seq` like a failed
+                    // delivery: the next start's catch-up replays from it.
+                    Err(skipped) => {
+                        gap_open = true;
+                        tracing::warn!(
+                            subscription = %subscription_id,
+                            skipped,
+                            "event subscription lagged; delivered_seq pinned until catch-up"
+                        );
+                        continue;
+                    }
+                };
                 if batch.is_empty() {
                     continue;
                 }
@@ -1926,6 +1941,149 @@ mod catch_up_tests {
                 .unwrap()
                 .delivered_seq,
             to_seq
+        );
+    }
+
+    async fn delivered_seq(store: &Store, id: &str) -> intent_store::EventSeq {
+        store
+            .get_event_subscription(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .delivered_seq
+    }
+
+    async fn wait_messages(store: &Store, agent: &AgentId, at_least: usize) {
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            async {
+                loop {
+                    if store.get_agent_messages(agent, None).await.unwrap().len() >= at_least {
+                        break;
+                    }
+                    // timing-guard: poll interval while waiting for a live wake
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        )
+        .await
+        .expect("live wake delivered");
+    }
+
+    /// N4: a durable event another process committed reaches this process
+    /// as a remote envelope with its seq. It wakes the subscriber and
+    /// advances `delivered_seq` like a local one.
+    #[tokio::test]
+    async fn remote_durable_event_wakes_and_advances_delivered_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).await.unwrap();
+        let (ws, subscriber) = seed_ws_and_agent(&store, "ws-remote", "agent-remote").await;
+        let (bus, fabric) = EventBus::with_remote_seam(store.clone());
+        let svc = Services::new_isolated(store.clone()).with_event_bus(bus.clone());
+        let (sub_id, _) = svc
+            .register_event_subscription(
+                &ws,
+                Some(subscriber.clone()),
+                &["note:*".into()],
+                Some(true),
+                Some(10),
+            )
+            .await;
+        // Prove the delivery task is subscribed before the injection.
+        bus.publish(&durable_event(&ws, "note:created", Some("other")))
+            .await
+            .unwrap();
+        wait_messages(&store, &subscriber, 1).await;
+
+        // The other process's commit: in the shared log, then on the fabric.
+        store
+            .insert_events(&[durable_event(&ws, "note:updated", Some("other"))])
+            .await
+            .unwrap();
+        let remote_seq = store.max_event_seq().await.unwrap();
+        let (remote, seq) = store
+            .events_after(remote_seq - 1, 1)
+            .await
+            .unwrap()
+            .pop()
+            .expect("remote row");
+        assert_eq!(seq, remote_seq);
+        fabric.inject_remote(remote, Some(remote_seq), "proc-b");
+
+        wait_messages(&store, &subscriber, 2).await;
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            async {
+                while delivered_seq(&store, &sub_id).await != remote_seq {
+                    // timing-guard: poll interval while waiting for the cursor write
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        )
+        .await
+        .expect("delivered_seq advances to the remote event's seq");
+    }
+
+    /// N4: a lag (`Delivery::Lagged`) means the ring dropped envelopes,
+    /// durable ones included. Live delivery must not advance
+    /// `delivered_seq` past them, so the next start's catch-up replays them.
+    #[tokio::test]
+    async fn lag_pins_delivered_seq_before_dropped_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).await.unwrap();
+        let (ws, subscriber) = seed_ws_and_agent(&store, "ws-lag", "agent-lag").await;
+        let bus = EventBus::new(store.clone());
+        let svc = Services::new_isolated(store.clone()).with_event_bus(bus.clone());
+        let (sub_id, _) = svc
+            .register_event_subscription(
+                &ws,
+                Some(subscriber.clone()),
+                &["note:*".into()],
+                Some(true),
+                Some(10),
+            )
+            .await;
+        bus.publish(&durable_event(&ws, "note:created", Some("other")))
+            .await
+            .unwrap();
+        wait_messages(&store, &subscriber, 1).await;
+        let before = store.max_event_seq().await.unwrap();
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            async {
+                while delivered_seq(&store, &sub_id).await != before {
+                    // timing-guard: poll interval while waiting for the cursor write
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        )
+        .await
+        .expect("delivered_seq reaches the first event");
+
+        // A durable event the lag drops: committed, but its envelope is
+        // pushed off the ring before the delivery task reads it.
+        store
+            .insert_events(&[durable_event(&ws, "note:updated", Some("other"))])
+            .await
+            .unwrap();
+        let dropped = store.max_event_seq().await.unwrap();
+        for _ in 0..(crate::events::bus::BROADCAST_CAPACITY + 8) {
+            let _ = bus.publish_transient(&durable_event(&ws, "terminal:output", None));
+        }
+        bus.publish(&durable_event(&ws, "note:deleted", Some("other")))
+            .await
+            .unwrap();
+        wait_messages(&store, &subscriber, 2).await;
+        // A later wake proves the task has handled the batch before it.
+        bus.publish(&durable_event(&ws, "note:archived", Some("other")))
+            .await
+            .unwrap();
+        wait_messages(&store, &subscriber, 3).await;
+
+        let pinned = delivered_seq(&store, &sub_id).await;
+        assert!(
+            pinned < dropped,
+            "delivered_seq {pinned} advanced past the dropped event {dropped}"
         );
     }
 }
