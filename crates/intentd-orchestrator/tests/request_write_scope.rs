@@ -1991,7 +1991,6 @@ const READ_ONLY_HANDOFFS: &[(&str, &[&str])] = &[
     ("sentry.listIssues", &["spawn_daemon"]),
     ("sentry.listProjects", &["spawn_daemon"]),
     ("settings.list", &["spawn_daemon"]),
-    ("skill.list", &["event_writer"]),
     // Stale-while-revalidate read triggers a single-flight background disk scan.
     ("storage.status", &["spawn_daemon"]),
     (
