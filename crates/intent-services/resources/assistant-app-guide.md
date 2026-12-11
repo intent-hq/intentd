@@ -918,8 +918,9 @@ is the first item of a menu next to **Add cloud**; the machine rail's **Add mach
 it too), which offers **Paste an intent:// link**, **Enter connection details** (host, port and access
 token), **Install an Intent server** (a complete, independent Intent) and, when the backend can run agents on other machines,
 **Install a node**. The install cards show one command to copy and run on the other
-computer (macOS / Linux, or Windows); it installs intentd as a service and ends by printing
-an intent:// link to paste back. Run by hand in a terminal, the installer first asks how the
+computer (macOS / Linux, or Windows); the copied command preselects that card's role (host or
+runner), installs intentd as a service, and ends by printing an intent:// link to paste back.
+Run by hand in a terminal (without a preselected role), the installer first asks how the
 computer will be used: **Run Intent here** (host), **Node only** (runner), or **Orchestrator**
 (experimental, like orchestrator mode below: holds the workspaces and sends agents to
 other machines; no agents run here). Mode switches follow a one-way upgrade path

@@ -477,3 +477,27 @@ fn the_existing_install_check_runs_before_the_task_is_registered() {
     let register = script.find(">>> BEGIN service-task-register").unwrap();
     assert!(check < register);
 }
+
+#[test]
+fn fresh_daemon_mode_seed_writes_utf8_without_bom() {
+    let Some(pwsh) = pwsh() else { return };
+    for mode in ["node", "orchestrator"] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("data").join("config.toml");
+        let body = format!(
+            "$existingInstall = $false\n$installMode = '{mode}'\n$existingConfigPath = '{}'\n{}",
+            cfg.display(),
+            ps_region("daemon-mode-seed")
+        );
+        let outcome = run(&pwsh, &body, &[], None);
+        let bytes = fs::read(&cfg).unwrap_or_else(|e| panic!("{mode}: {e}: {}", outcome.output));
+        assert!(
+            !bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+            "{mode}: config.toml must not have a UTF-8 BOM: {bytes:?}"
+        );
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            format!("[daemon]\nmode = \"{mode}\"\n")
+        );
+    }
+}

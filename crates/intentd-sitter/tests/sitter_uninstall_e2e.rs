@@ -259,3 +259,104 @@ fn homebrew_cellar_binary_is_not_deleted_directly() {
     assert!(!fx.data_dir.exists(), "user data dir is still removed");
     assert!(fx.workspaces_dir.join("my-repo.txt").exists());
 }
+
+#[test]
+fn nested_workspaces_and_runner_dirs_inside_data_dir_are_preserved() {
+    let fx = Fixture::new(None);
+    let nested_ws = fx.data_dir.join("nested").join("workspaces");
+    let nested_runner = fx.data_dir.join("runner-work");
+    let sitter_dir = fx.data_dir.join("sitter");
+    fs::create_dir_all(&nested_ws).unwrap();
+    fs::create_dir_all(&nested_runner).unwrap();
+    fs::create_dir_all(&sitter_dir).unwrap();
+    fs::write(nested_ws.join("keep.txt"), "precious-nested").unwrap();
+    fs::write(nested_runner.join("runner.txt"), "keep-nested-runner").unwrap();
+    fs::write(sitter_dir.join("state.json"), "{}").unwrap();
+    fs::write(
+        fx.data_dir.join("config.toml"),
+        format!(
+            "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"{}\"\n",
+            nested_ws.display(),
+            nested_runner.display(),
+        ),
+    )
+    .unwrap();
+
+    let output = fx.cmd(&["uninstall", "--yes"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Cleaned data directory"), "{stdout}");
+    assert!(
+        stdout.contains(&nested_ws.display().to_string()),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&nested_runner.display().to_string()),
+        "{stdout}"
+    );
+
+    // Daemon files inside data_dir are gone, while nested protected paths survive.
+    assert!(!fx.data_dir.join("intentd.db").exists());
+    assert!(!fx.data_dir.join("config.toml").exists());
+    assert!(!sitter_dir.exists());
+    assert!(!fx.unit_path.exists());
+    assert!(!fx.bin_path.exists());
+    assert_eq!(
+        fs::read_to_string(nested_ws.join("keep.txt")).unwrap(),
+        "precious-nested"
+    );
+    assert_eq!(
+        fs::read_to_string(nested_runner.join("runner.txt")).unwrap(),
+        "keep-nested-runner"
+    );
+}
+
+#[test]
+fn refuses_before_any_changes_when_data_dir_overlaps_workspaces_dir() {
+    let fx = Fixture::new(None);
+    let output = fx
+        .cmd(&["uninstall", "--yes"])
+        .env("INTENTD_WORKSPACES_DIR", &fx.data_dir)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("overlaps protected path"), "{stderr}");
+    // Nothing was touched: service, data_dir, and binary all survive.
+    assert!(fx.unit_path.exists());
+    assert!(fx.data_dir.join("intentd.db").exists());
+    assert!(fx.bin_path.exists());
+}
+
+#[test]
+fn aborts_before_deleting_data_or_binary_when_live_daemon_cannot_be_stopped() {
+    let fx = Fixture::new(None);
+    let mut child = Command::new("sleep")
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    fs::write(fx.data_dir.join("intentd.pid"), format!("{}\n", child.id())).unwrap();
+
+    let output = fx.cmd(&["uninstall", "--yes"]).output().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("still running"), "{stderr}");
+    assert!(
+        stderr.contains("Aborting before deleting data or binaries"),
+        "{stderr}"
+    );
+    assert!(
+        fx.data_dir.join("intentd.db").exists(),
+        "live daemon data dir must not be deleted"
+    );
+    assert!(
+        fx.bin_path.exists(),
+        "binary must not be deleted when telling user to re-run intentd uninstall"
+    );
+}

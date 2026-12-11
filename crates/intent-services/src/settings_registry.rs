@@ -970,9 +970,32 @@ impl SettingsRegistry {
         write: Option<&RepositorySettingsWrite>,
         auth: Option<&RepositoryWrite>,
     ) -> Result<SettingsChanged> {
+        self.apply_inner(changes, write, auth, true)
+    }
+
+    /// Roll back a previously committed TOML batch after a post-commit hook
+    /// failure, bypassing the forward-only `daemon.mode` transition guard so
+    /// restoring the prior mode never fails atomic rollback.
+    pub(crate) fn rollback_with_repository_write(
+        &self,
+        changes: &[(String, Value)],
+        write: Option<&RepositorySettingsWrite>,
+        auth: Option<&RepositoryWrite>,
+    ) -> Result<SettingsChanged> {
+        self.apply_inner(changes, write, auth, false)
+    }
+
+    fn apply_inner(
+        &self,
+        changes: &[(String, Value)],
+        write: Option<&RepositorySettingsWrite>,
+        auth: Option<&RepositoryWrite>,
+        enforce_daemon_mode_transitions: bool,
+    ) -> Result<SettingsChanged> {
         let _writer = self.lock_writer();
         let current = self.current();
-        let (mut candidate, text, snapshot) = Self::validate_changes(&current, changes)?;
+        let (mut candidate, text, snapshot) =
+            Self::validate_changes_inner(&current, changes, enforce_daemon_mode_transitions)?;
         self.before_repository_publication(&snapshot, write, auth)?;
         // The document write runs without `inner` held (see `writer`).
         let revision = self.write_document(&current, &text, false)?;
@@ -1046,6 +1069,14 @@ impl SettingsRegistry {
         inner: &Inner,
         changes: &[(String, Value)],
     ) -> Result<(Inner, String, Arc<SettingsSnapshot>)> {
+        Self::validate_changes_inner(inner, changes, true)
+    }
+
+    fn validate_changes_inner(
+        inner: &Inner,
+        changes: &[(String, Value)],
+        enforce_daemon_mode_transitions: bool,
+    ) -> Result<(Inner, String, Arc<SettingsSnapshot>)> {
         for (path, _) in changes {
             if !KNOWN_PATHS.contains(&path.as_str()) {
                 return Err(Error::InvalidParams(format!("unknown setting: {path}")));
@@ -1097,7 +1128,7 @@ impl SettingsRegistry {
         let touches_daemon_mode = changes
             .iter()
             .any(|(p, _)| p == intent_core::settings_file::DAEMON_MODE_SETTING);
-        if touches_daemon_mode {
+        if enforce_daemon_mode_transitions && touches_daemon_mode {
             inner
                 .file
                 .daemon
@@ -3121,6 +3152,30 @@ mod tests {
         // The file was not rewritten at all.
         assert_eq!(std::fs::read_to_string(&path).expect("read"), seed);
         assert_eq!(reg.generation(), 0);
+    }
+
+    #[test]
+    fn rollback_restores_daemon_mode_after_failed_mixed_batch() {
+        let (_dir, path) = temp_config(Some("[daemon]\nmode = \"node\"\n"));
+        let reg = SettingsRegistry::load(&path).expect("load");
+        reg.apply(&set("daemon.mode", json!("regular")))
+            .expect("node -> regular allowed");
+        assert_eq!(
+            reg.snapshot().effective.daemon.mode,
+            intent_core::settings_file::DaemonMode::Regular
+        );
+        // Normal apply still rejects regular -> node.
+        let err = reg
+            .apply(&set("daemon.mode", json!("node")))
+            .expect_err("regular -> node must still reject on forward apply");
+        assert!(matches!(err, Error::InvalidParams(_)), "{err}");
+        // Rollback bypasses the forward-only guard to restore prior mode.
+        reg.rollback_with_repository_write(&set("daemon.mode", json!("node")), None, None)
+            .expect("rollback must restore prior daemon.mode");
+        assert_eq!(
+            reg.snapshot().effective.daemon.mode,
+            intent_core::settings_file::DaemonMode::Node
+        );
     }
 
     #[test]

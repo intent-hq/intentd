@@ -510,14 +510,25 @@ if ($serviceMode -eq 'yes') {
     } else {
         $autoResume = 'auto'
     }
+    # >>> BEGIN daemon-mode-seed (extracted verbatim and executed by
+    # crates/intentd-sitter/tests/install_ps1_daemon_mode.rs; keep this block
+    # free of anything beyond $existingInstall, $installMode and
+    # $existingConfigPath)
     # Pre-seed config.toml on a fresh install of node or orchestrator mode so
     # the daemon boots directly into that mode without needing a disallowed
     # regular -> node / regular -> orchestrator transition after startup.
+    # Write UTF-8 without a BOM: Windows PowerShell 5.1's `Set-Content
+    # -Encoding UTF8` emits a UTF-8 BOM that Rust's `toml` parser rejects.
     if (-not $existingInstall -and @('node', 'orchestrator') -contains $installMode -and -not (Test-Path -LiteralPath $existingConfigPath)) {
         $cfgDir = Split-Path -Parent $existingConfigPath
         if ($cfgDir) { New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null }
-        Set-Content -LiteralPath $existingConfigPath -Value "[daemon]`nmode = `"$installMode`"`n" -Encoding UTF8
+        [System.IO.File]::WriteAllText(
+            $existingConfigPath,
+            "[daemon]`nmode = `"$installMode`"`n",
+            (New-Object System.Text.UTF8Encoding($false))
+        )
     }
+    # <<< END daemon-mode-seed
     # >>> BEGIN service-task-register (extracted verbatim and executed by
     # scripts/install.ps1.Tests.ps1 with the ScheduledTasks cmdlets that touch
     # the Task Scheduler service mocked; keep this block free of anything
@@ -745,7 +756,6 @@ if ($serviceMode -eq 'yes') {
     }
     $modeSwitchRejected = $false
     function Write-ModeRejected([string]$Current, [string]$Wanted) {
-        $script:modeSwitchRejected = $true
         switch ("$Current`:$Wanted") {
             'regular:node' {
                 Write-Warning "install.ps1: This computer is already set up as a host (regular mode); switching from host to runner (node) mode is not allowed because you would lose access to your workspaces. A host can already run agents for other hosts (expose it in Settings > Machines). To replace this host with a runner-only install, run 'intentd uninstall' first (your workspaces on disk are kept) and re-run the installer in runner mode."
@@ -769,6 +779,7 @@ if ($serviceMode -eq 'yes') {
         if ($existingInstall) {
             $savedMode = Get-SavedDaemonMode
             if ($savedMode -ne 'node') {
+                $modeSwitchRejected = $true
                 Write-ModeRejected $savedMode 'node'
                 $canPairNode = $false
             }
@@ -810,6 +821,7 @@ if ($serviceMode -eq 'yes') {
                     Write-Warning "install.ps1: the daemon did not come back in orchestrator mode - check it with: intentd status`nTo finish by hand: intentd settings daemon.mode orchestrator; intentd restart"
                 }
             } else {
+                $modeSwitchRejected = $true
                 Write-ModeRejected $savedMode 'orchestrator'
             }
         }

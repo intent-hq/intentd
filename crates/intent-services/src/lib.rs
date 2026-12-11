@@ -42252,7 +42252,7 @@ impl Services {
                             // (single config.toml rewrite, single change publication).
                             if !registry_restores.is_empty() {
                                 if let Some(reg) = registry {
-                                    if let Err(rollback_err) = reg.apply_with_repository_write(&registry_restores, repository_write.as_deref(), None) {
+                                    if let Err(rollback_err) = reg.rollback_with_repository_write(&registry_restores, repository_write.as_deref(), None) {
                                         tracing::error!(
                                             error = %rollback_err,
                                             "settings.update registry rollback batch failed"

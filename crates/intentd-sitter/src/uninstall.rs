@@ -3,7 +3,7 @@
 //! where they live.
 
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::paths::SitterPaths;
@@ -40,6 +40,7 @@ enum BinaryOrigin {
     Homebrew(PathBuf),
     /// Installed by a Debian/Ubuntu `.deb` package; leave binary removal to
     /// `sudo apt remove intentd`.
+    #[cfg(target_os = "linux")]
     DebPackage(PathBuf),
     /// Could not determine the executable path.
     Unknown,
@@ -54,6 +55,39 @@ struct PreservedPaths {
     external_config: Option<PathBuf>,
 }
 
+impl PreservedPaths {
+    /// All paths that must never be deleted during uninstall.
+    fn all_protected(&self) -> Vec<&Path> {
+        let mut out = Vec::new();
+        if let Some(p) = self.workspaces_dir.as_deref() {
+            out.push(p);
+        }
+        if let Some(p) = self.runner_work_dir.as_deref() {
+            out.push(p);
+        }
+        if let Some(p) = self.external_config.as_deref() {
+            out.push(p);
+        }
+        out
+    }
+}
+
+/// How `<data_dir>` should be handled so preserved paths are never deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DataDirPlan {
+    KeepFlag,
+    NotPresent,
+    RefuseUnsafe,
+    /// `<data_dir>` equals or lies inside a preserved path; refuse before any
+    /// destructive step.
+    RefuseContainedInPreserved(PathBuf),
+    /// One or more preserved paths lie strictly inside `<data_dir>`; remove
+    /// every entry in `<data_dir>` except those paths and their ancestors.
+    RemoveSelective(Vec<PathBuf>),
+    /// No preserved path overlaps `<data_dir>`; safe to remove recursively.
+    RemoveAll,
+}
+
 /// Platform service artifacts discovered ahead of uninstall.
 #[derive(Debug, Clone, Default)]
 struct ServicePlan {
@@ -62,6 +96,7 @@ struct ServicePlan {
     /// Platform-specific service name / label / task name.
     name: String,
     /// User-owned service file to delete (systemd unit or `LaunchAgent` plist).
+    #[cfg(unix)]
     unit_file: Option<PathBuf>,
     /// Whether a system-installed `.deb` user unit exists on Linux.
     #[cfg(target_os = "linux")]
@@ -78,21 +113,44 @@ struct ServicePlan {
 pub fn run(paths: &SitterPaths, options: UninstallOptions) -> i32 {
     let home = home_dir();
     let preserved = resolve_preserved_paths(paths, home.as_deref());
+    let data_plan = plan_data_dir_removal(&paths.data_dir, &preserved, home.as_deref(), options);
+
+    // Refuse unsafe or overlapping data_dir paths BEFORE any destructive
+    // action (even before touching services or prompting).
+    match &data_plan {
+        DataDirPlan::RefuseUnsafe => {
+            eprintln!(
+                "intentd uninstall: refusing to remove unsafe data directory path: {}",
+                paths.data_dir.display()
+            );
+            return 1;
+        }
+        DataDirPlan::RefuseContainedInPreserved(protected) => {
+            eprintln!(
+                "intentd uninstall: refusing to remove data directory {} because it overlaps \
+                 protected path {}; move your workspaces/runner directory or re-run with \
+                 `--keep-data`",
+                paths.data_dir.display(),
+                protected.display()
+            );
+            return 1;
+        }
+        _ => {}
+    }
+
     let service = detect_service(home.as_deref());
     let binary = detect_binary_origin();
 
-    let data_dir_exists = paths.data_dir.exists();
     let supervisor_running = supervisor::read_live_pid(&paths.pid_path).is_some();
     let daemon_running = read_live_daemon_pid(&paths.data_dir.join("intentd.pid")).is_some();
 
     if options.dry_run {
         print_plan(
             paths,
-            options,
+            &data_plan,
             &service,
             &binary,
             &preserved,
-            data_dir_exists,
             supervisor_running || daemon_running,
             true,
         );
@@ -111,11 +169,10 @@ pub fn run(paths: &SitterPaths, options: UninstallOptions) -> i32 {
         }
         print_plan(
             paths,
-            options,
+            &data_plan,
             &service,
             &binary,
             &preserved,
-            data_dir_exists,
             supervisor_running || daemon_running,
             false,
         );
@@ -126,44 +183,71 @@ pub fn run(paths: &SitterPaths, options: UninstallOptions) -> i32 {
         }
     }
 
-    let mut had_error = false;
-
     // 1. Unregister and stop background service first so the service manager
     //    does not respawn the sitter while we stop it or remove data_dir.
+    //    Treat teardown failure as a barrier: never delete data/binary if the
+    //    service could not be cleanly unregistered.
     if let Err(err) = remove_service(&service) {
-        eprintln!("intentd uninstall: warning: failed to remove login service: {err}");
-        had_error = true;
+        eprintln!(
+            "intentd uninstall: failed to remove login service: {err}\n\
+             Aborting before deleting data or binaries; fix the service error and re-run `intentd uninstall`."
+        );
+        return 1;
     }
 
     // 2. Stop any remaining running supervisor or standalone daemon owning data_dir.
+    //    Treat shutdown failure as a barrier: never unlink open DB/socket files
+    //    under a live daemon or remove the binary the user needs to re-run.
     if let Err(err) = stop_running_instances(paths) {
-        eprintln!("intentd uninstall: {err}");
-        had_error = true;
+        eprintln!(
+            "intentd uninstall: {err}\n\
+             Aborting before deleting data or binaries so the running instance is not corrupted."
+        );
+        return 1;
     }
 
-    // 3. Remove the data directory unless --keep-data was requested.
-    if options.keep_data {
-        println!(
-            "Kept data directory (--keep-data): {}",
-            paths.data_dir.display()
-        );
-    } else if paths.data_dir.exists() {
-        if !is_safe_to_remove_dir(&paths.data_dir, home.as_deref()) {
-            eprintln!(
-                "intentd uninstall: refusing to remove unsafe data directory path: {}",
+    let mut had_error = false;
+
+    // 3. Remove the data directory according to the precomputed plan.
+    match &data_plan {
+        DataDirPlan::KeepFlag => {
+            println!(
+                "Kept data directory (--keep-data): {}",
                 paths.data_dir.display()
             );
-            had_error = true;
-        } else if let Err(err) = std::fs::remove_dir_all(&paths.data_dir) {
-            eprintln!(
-                "intentd uninstall: failed to remove data directory {}: {err}",
-                paths.data_dir.display()
-            );
-            had_error = true;
-        } else {
-            println!("Removed data directory: {}", paths.data_dir.display());
-            cleanup_empty_windows_data_parent(&paths.data_dir);
         }
+        DataDirPlan::NotPresent => {}
+        DataDirPlan::RemoveAll => {
+            if paths.data_dir.exists() {
+                if let Err(err) = std::fs::remove_dir_all(&paths.data_dir) {
+                    eprintln!(
+                        "intentd uninstall: failed to remove data directory {}: {err}",
+                        paths.data_dir.display()
+                    );
+                    had_error = true;
+                } else {
+                    println!("Removed data directory: {}", paths.data_dir.display());
+                    cleanup_empty_windows_data_parent(&paths.data_dir);
+                }
+            }
+        }
+        DataDirPlan::RemoveSelective(keep_paths) => {
+            if paths.data_dir.exists() {
+                if let Err(err) = remove_dir_preserving(&paths.data_dir, keep_paths) {
+                    eprintln!(
+                        "intentd uninstall: failed to clean data directory {}: {err}",
+                        paths.data_dir.display()
+                    );
+                    had_error = true;
+                } else {
+                    println!(
+                        "Cleaned data directory {} (preserved nested workspace/runner paths)",
+                        paths.data_dir.display()
+                    );
+                }
+            }
+        }
+        DataDirPlan::RefuseUnsafe | DataDirPlan::RefuseContainedInPreserved(_) => unreachable!(),
     }
 
     // 4. Remove service log files created by the installer (best-effort).
@@ -196,6 +280,7 @@ pub fn run(paths: &SitterPaths, options: UninstallOptions) -> i32 {
                 exe.display()
             );
         }
+        #[cfg(target_os = "linux")]
         BinaryOrigin::DebPackage(exe) => {
             println!(
                 "Binary {} is managed by apt/dpkg; finish removing it with:\n  sudo apt remove intentd",
@@ -220,17 +305,115 @@ pub fn run(paths: &SitterPaths, options: UninstallOptions) -> i32 {
     i32::from(had_error)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "renders the structured pre-flight uninstall plan from already-resolved facts"
-)]
+fn plan_data_dir_removal(
+    data_dir: &Path,
+    preserved: &PreservedPaths,
+    home: Option<&Path>,
+    options: UninstallOptions,
+) -> DataDirPlan {
+    if options.keep_data {
+        return DataDirPlan::KeepFlag;
+    }
+    if !data_dir.exists() {
+        return DataDirPlan::NotPresent;
+    }
+    if !is_safe_to_remove_dir(data_dir, home) {
+        return DataDirPlan::RefuseUnsafe;
+    }
+    let norm_data = normalize_path(data_dir);
+    let mut nested_keep = Vec::new();
+    for protected in preserved.all_protected() {
+        let norm_protected = normalize_path(protected);
+        if norm_data == norm_protected || norm_data.starts_with(&norm_protected) {
+            return DataDirPlan::RefuseContainedInPreserved(protected.to_path_buf());
+        }
+        if norm_protected.starts_with(&norm_data) {
+            nested_keep.push(norm_protected);
+        }
+    }
+    if nested_keep.is_empty() {
+        DataDirPlan::RemoveAll
+    } else {
+        DataDirPlan::RemoveSelective(nested_keep)
+    }
+}
+
+/// Normalize `path` for containment checks: canonicalize the longest existing
+/// ancestor (resolving symlinks) and lexically resolve `.` / `..` on any
+/// remaining non-existent tail.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    let base = dunce::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    let mut full = base;
+    for seg in tail.into_iter().rev() {
+        full.push(seg);
+    }
+    lexical_normalize(&full)
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Remove every entry under `dir` except normalized paths in `keep` and their
+/// ancestor directories, never deleting or traversing into any kept path.
+fn remove_dir_preserving(dir: &Path, keep: &[PathBuf]) -> io::Result<()> {
+    remove_dir_preserving_inner(dir, keep)
+}
+
+fn remove_dir_preserving_inner(dir: &Path, keep: &[PathBuf]) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        let norm = normalize_path(&path);
+
+        // Exact match or inside a protected path: leave untouched.
+        if keep.iter().any(|k| norm == *k || norm.starts_with(k)) {
+            continue;
+        }
+        // Real directory that is an ancestor of a protected path: recurse and
+        // keep this container directory.
+        if meta.is_dir() && keep.iter().any(|k| k.starts_with(&norm)) {
+            remove_dir_preserving_inner(&path, keep)?;
+            continue;
+        }
+        if meta.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
 fn print_plan(
     paths: &SitterPaths,
-    options: UninstallOptions,
+    data_plan: &DataDirPlan,
     service: &ServicePlan,
     binary: &BinaryOrigin,
     preserved: &PreservedPaths,
-    data_dir_exists: bool,
     running: bool,
     dry_run: bool,
 ) {
@@ -246,21 +429,37 @@ fn print_plan(
     if running {
         println!("  - Stop the running intentd daemon/supervisor");
     }
-    if options.keep_data {
-        println!(
-            "  - Keep data directory (--keep-data): {}",
-            paths.data_dir.display()
-        );
-    } else if data_dir_exists {
-        println!(
-            "  - Remove data directory (database, settings, downloaded daemons, logs): {}",
-            paths.data_dir.display()
-        );
-    } else {
-        println!(
-            "  - Data directory not found (nothing to remove): {}",
-            paths.data_dir.display()
-        );
+    match data_plan {
+        DataDirPlan::KeepFlag => {
+            println!(
+                "  - Keep data directory (--keep-data): {}",
+                paths.data_dir.display()
+            );
+        }
+        DataDirPlan::NotPresent => {
+            println!(
+                "  - Data directory not found (nothing to remove): {}",
+                paths.data_dir.display()
+            );
+        }
+        DataDirPlan::RemoveAll => {
+            println!(
+                "  - Remove data directory (database, settings, downloaded daemons, logs): {}",
+                paths.data_dir.display()
+            );
+        }
+        DataDirPlan::RemoveSelective(keep_paths) => {
+            let kept = keep_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "  - Clean data directory {} (preserving nested: {kept})",
+                paths.data_dir.display()
+            );
+        }
+        DataDirPlan::RefuseUnsafe | DataDirPlan::RefuseContainedInPreserved(_) => {}
     }
     for log in &service.log_files {
         if log.exists() {
@@ -277,6 +476,7 @@ fn print_plan(
                 exe.display()
             );
         }
+        #[cfg(target_os = "linux")]
         BinaryOrigin::DebPackage(exe) => {
             println!(
                 "  - Leave apt/dpkg-managed binary {} (finish with `sudo apt remove intentd`)",
@@ -586,7 +786,6 @@ fn detect_service(_home: Option<&Path>) -> ServicePlan {
     ServicePlan {
         description: task_exists.then(|| format!("Scheduled Task '{name}'")),
         name,
-        unit_file: None,
         log_files,
     }
 }
@@ -776,6 +975,8 @@ fn remove_standalone_binary(exe: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn remove_standalone_binary(exe: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
     if let Some(parent) = exe.parent() {
         if let Ok(entries) = std::fs::read_dir(parent) {
             for entry in entries.flatten() {
@@ -790,12 +991,15 @@ fn remove_standalone_binary(exe: &Path) -> Result<(), String> {
     let renamed = exe.with_file_name(format!("intentd.exe.{}.uninstall.old", std::process::id()));
     std::fs::rename(exe, &renamed)
         .map_err(|err| format!("could not schedule removal of {}: {err}", exe.display()))?;
+    // Use raw_arg with `/s /c "<payload>"` so Rust's MSVC argv escaping does
+    // not turn inner quotes into `\"` (which cmd.exe does not unescape).
     let cmd = format!(
         "ping -n 2 127.0.0.1 >NUL & del /f /q \"{}\"",
         renamed.display()
     );
     let _ = Command::new(std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into()))
-        .args(["/d", "/c", &cmd])
+        .args(["/d", "/s", "/c"])
+        .raw_arg(format!("\"{cmd}\""))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -859,6 +1063,41 @@ mod tests {
         assert_eq!(
             expand_tilde("/abs/ws", Some(&home)),
             PathBuf::from("/abs/ws")
+        );
+    }
+
+    #[test]
+    fn plan_data_dir_detects_nested_and_overlapping_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let nested_ws = data.join("nested").join("workspaces");
+        std::fs::create_dir_all(&nested_ws).unwrap();
+        let opts = UninstallOptions {
+            yes: true,
+            keep_data: false,
+            dry_run: false,
+        };
+
+        let nested = PreservedPaths {
+            workspaces_dir: Some(nested_ws.clone()),
+            workspaces_source: "test",
+            runner_work_dir: None,
+            external_config: None,
+        };
+        assert_eq!(
+            plan_data_dir_removal(&data, &nested, None, opts),
+            DataDirPlan::RemoveSelective(vec![normalize_path(&nested_ws)])
+        );
+
+        let same = PreservedPaths {
+            workspaces_dir: Some(data.clone()),
+            workspaces_source: "test",
+            runner_work_dir: None,
+            external_config: None,
+        };
+        assert_eq!(
+            plan_data_dir_removal(&data, &same, None, opts),
+            DataDirPlan::RefuseContainedInPreserved(data)
         );
     }
 }
