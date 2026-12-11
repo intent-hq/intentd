@@ -2947,12 +2947,11 @@ root, **Root registered** marks that root's boundary.
 
 To watch workspace file edits as they happen, select the **Live Edits** button in
 the **Changes** or **Files** sidebar header. It opens a **Live Edits** main panel
-tab with a live edit stream on the left and a follow-latest code stage on the
-right. In **Live** mode, agent edits highlight the matched old text with an
-interactive **Find** bar and then type the new characters into the file; use
-**Replay** to play an edit again or switch to **Diff** for a static diff view.
-Use **Pause** and **Follow** to hold or resume tracking the latest edit. Older
-versions may differ.
+tab with a live edit stream on the left and a follow-latest code preview on the
+right. In **Live** mode, agent edits animate finding the old text in a **Find**
+banner and typing the replacement in the preview; select **Replay** to replay
+the animation or switch to **Diff** for a static diff view. Use **Pause** and
+**Follow** to hold or resume tracking the latest edit. Older versions may differ.
 
 ## Daemon Status
 
