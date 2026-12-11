@@ -38284,19 +38284,66 @@ impl WorkspaceApi for Services {
                 }
                 None => Vec::new(),
             };
-            let engine = if injected.is_none() && provider == intent_voice::VoiceProvider::Whisper {
-                self.require_local_whisper()?;
-                let whisper_model = self.voice_whisper_model().await;
-                voice_ops::whisper_engine(&self.whisper_models, &whisper_model)?
+            // One line per step, keyed by the client's `requestId` so the
+            // FE's `[Dictation]` lines and these can be matched. Never the
+            // audio, the transcript text or a key.
+            let request_id = parsed.request_id.as_deref().unwrap_or("-");
+            let started = std::time::Instant::now();
+            let whisper_model =
+                if injected.is_none() && provider == intent_voice::VoiceProvider::Whisper {
+                    Some(self.voice_whisper_model().await)
+                } else {
+                    None
+                };
+            tracing::info!(
+                target: "intent_voice::transcribe",
+                request_id,
+                provider = provider.as_str(),
+                model = whisper_model.as_deref().or(model.as_deref()).unwrap_or("default"),
+                mime_type = %parsed.mime_type,
+                audio_bytes = parsed.audio.len(),
+                language = language.as_deref().unwrap_or("auto"),
+                workspace_terms = workspace_terms.len(),
+                "voice.transcribe started"
+            );
+            let engine = if let Some(whisper_model) = &whisper_model {
+                self.require_local_whisper()
+                    .map_err(|e| voice_ops::log_setup_failure(request_id, provider, started, e))?;
+                voice_ops::whisper_engine(&self.whisper_models, whisper_model)
+                    .map_err(|e| voice_ops::log_setup_failure(request_id, provider, started, e))?
             } else {
-                voice_ops::resolve_engine(injected, provider, model, &self.secret_source()).await?
+                voice_ops::resolve_engine(injected, provider, model, &self.secret_source())
+                    .await
+                    .map_err(|e| voice_ops::log_setup_failure(request_id, provider, started, e))?
             };
             let request =
                 voice_ops::build_engine_request(&parsed, &vocabulary, &workspace_terms, language);
-            let transcript = engine
-                .transcribe(request)
-                .await
-                .map_err(voice_ops::map_voice_err)?;
+            let transcript = match engine.transcribe(request).await {
+                Ok(transcript) => transcript,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "intent_voice::transcribe",
+                        request_id,
+                        provider = engine.provider_name(),
+                        elapsed_ms = voice_ops::elapsed_ms(started),
+                        error_kind = voice_ops::error_kind(&e),
+                        detail = %voice_ops::log_safe_detail(&e.to_string()),
+                        "voice.transcribe failed"
+                    );
+                    return Err(voice_ops::map_voice_err(e));
+                }
+            };
+            let text_chars = transcript.text.trim().chars().count();
+            tracing::info!(
+                target: "intent_voice::transcribe",
+                request_id,
+                provider = engine.provider_name(),
+                elapsed_ms = voice_ops::elapsed_ms(started),
+                audio_duration_ms = transcript.duration_ms,
+                text_chars,
+                empty = text_chars == 0,
+                "voice.transcribe succeeded"
+            );
             Ok(serde_json::json!({
                 "text": transcript.text,
                 "provider": engine.provider_name(),

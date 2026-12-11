@@ -79,6 +79,105 @@ pub(crate) struct ParsedRequest {
     /// caller's concern (never an error there either); only a non-string
     /// value rejects with `InvalidParams`.
     pub workspace_id: Option<String>,
+    /// Client log-correlation ID (`requestId?`, PROTOCOL §5.41). Logged with
+    /// the request's daemon lines only. Tolerant: a missing, non-string or
+    /// unsafe value parses to `None`, never an error.
+    pub request_id: Option<String>,
+}
+
+/// Longest `requestId` the daemon logs.
+const MAX_REQUEST_ID_LEN: usize = 64;
+
+/// The client's `requestId` when it is a short token of `[A-Za-z0-9._:-]`.
+/// Anything else is dropped so a log line can never carry client text.
+fn parse_request_id(value: Option<&serde_json::Value>) -> Option<String> {
+    let id = value?.as_str()?.trim();
+    let safe = !id.is_empty()
+        && id.len() <= MAX_REQUEST_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
+    safe.then(|| id.to_string())
+}
+
+/// Stable, log-safe class of a voice engine failure.
+pub(crate) fn error_kind(e: &intent_voice::Error) -> &'static str {
+    match e {
+        intent_voice::Error::NotConfigured(_) => "not-configured",
+        intent_voice::Error::ModelUnavailable(_) => "model-unavailable",
+        intent_voice::Error::Config(_) => "config",
+        intent_voice::Error::Auth(_) => "auth",
+        intent_voice::Error::RateLimited(_) => "rate-limited",
+        intent_voice::Error::Api(_) => "api",
+        intent_voice::Error::Decode(_) => "decode",
+        intent_voice::Error::ModelMissing(_) => "model-missing",
+        intent_voice::Error::Unsupported(_) => "unsupported",
+        intent_voice::Error::InvalidAudio(_) => "invalid-audio",
+        intent_voice::Error::Local(_) => "local",
+    }
+}
+
+/// Milliseconds since `started`, saturating.
+pub(crate) fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Log a `voice.transcribe` that failed before reaching the provider (no
+/// key, missing Whisper model) and hand the error back unchanged.
+pub(crate) fn log_setup_failure(
+    request_id: &str,
+    provider: VoiceProvider,
+    started: std::time::Instant,
+    error: Error,
+) -> Error {
+    let error_kind = match &error {
+        Error::VoiceNotConfigured { .. } => "not-configured",
+        Error::VoiceModelMissing { .. } => "model-missing",
+        _ => "setup",
+    };
+    tracing::warn!(
+        target: "intent_voice::transcribe",
+        request_id,
+        provider = provider.as_str(),
+        elapsed_ms = elapsed_ms(started),
+        error_kind,
+        detail = %log_safe_detail(&error.to_string()),
+        "voice.transcribe failed"
+    );
+    error
+}
+
+/// Longest failure detail the daemon logs.
+const MAX_LOG_DETAIL_CHARS: usize = 200;
+
+/// A failure message safe to log: URLs (which may be signed or carry a
+/// custom base URL) are replaced and the text is bounded. Provider errors
+/// never contain the API key (the header is marked sensitive).
+pub(crate) fn log_safe_detail(message: &str) -> String {
+    let mut out = String::with_capacity(message.len().min(MAX_LOG_DETAIL_CHARS));
+    for (i, word) in message.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let lower = word.to_ascii_lowercase();
+        if let Some(start) = ["http://", "https://", "data:", "ws://", "wss://"]
+            .iter()
+            .filter_map(|scheme| lower.find(scheme))
+            .min()
+        {
+            out.push_str(&word[..start]);
+            out.push_str("<url>");
+            if word.ends_with(')') {
+                out.push(')');
+            }
+        } else {
+            out.push_str(word);
+        }
+    }
+    if out.chars().count() > MAX_LOG_DETAIL_CHARS {
+        out = out.chars().take(MAX_LOG_DETAIL_CHARS).collect::<String>() + "…";
+    }
+    out
 }
 
 /// Map a voice engine/registry error onto a domain error (→ `-32603`): a
@@ -242,6 +341,7 @@ pub(crate) fn parse_request(params: &serde_json::Value) -> Result<ParsedRequest>
         prompt,
         keyterms,
         workspace_id,
+        request_id: parse_request_id(params.get("requestId")),
     })
 }
 
@@ -399,6 +499,51 @@ mod tests {
         assert_eq!(parsed.provider_override, Some(VoiceProvider::OpenAi));
         assert_eq!(parsed.prompt.as_deref(), Some("Discussing CI."));
         assert_eq!(parsed.keyterms, vec!["Endara".to_string()]);
+    }
+
+    #[test]
+    fn request_id_keeps_safe_tokens_and_drops_the_rest() {
+        let parse = |id: serde_json::Value| {
+            parse_request(&json!({ "audio": b64(b"hi"), "requestId": id }))
+                .unwrap()
+                .request_id
+        };
+        assert_eq!(
+            parse(json!("dict-7f3a91c2b04e")).as_deref(),
+            Some("dict-7f3a91c2b04e")
+        );
+        assert_eq!(parse(json!("  a.b:c_d-1  ")).as_deref(), Some("a.b:c_d-1"));
+        assert_eq!(parse(json!("has space")), None);
+        assert_eq!(parse(json!("line\nbreak")), None);
+        assert_eq!(parse(json!("x".repeat(MAX_REQUEST_ID_LEN + 1))), None);
+        assert_eq!(parse(json!("")), None);
+        assert_eq!(parse(json!(42)), None);
+        assert_eq!(parse(json!(null)), None);
+        assert_eq!(
+            parse_request(&json!({ "audio": b64(b"hi") }))
+                .unwrap()
+                .request_id,
+            None
+        );
+    }
+
+    #[test]
+    fn log_safe_detail_drops_urls_and_bounds_length() {
+        assert_eq!(
+            log_safe_detail(
+                "voice api error: error sending request for url (https://fal.run/fal-ai/x?sig=abc)"
+            ),
+            "voice api error: error sending request for url (<url>)"
+        );
+        assert_eq!(
+            log_safe_detail("fal.ai returned 500"),
+            "fal.ai returned 500"
+        );
+        let long = "e".repeat(MAX_LOG_DETAIL_CHARS + 50);
+        assert_eq!(
+            log_safe_detail(&long).chars().count(),
+            MAX_LOG_DETAIL_CHARS + 1
+        );
     }
 
     #[test]
