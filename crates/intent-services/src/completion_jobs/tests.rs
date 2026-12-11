@@ -708,6 +708,105 @@ async fn non_host_runner_takes_no_completion_jobs() {
     assert_eq!(group_row.attempt, 0);
 }
 
+/// Regression (PR #4335 review): when `try_fire_group_inner` loses the
+/// `delegation-group` delivery claim (`Ok(None)`) for a live caller
+/// (`from_job = false`), it releases the in-memory `delivered` flag before
+/// awaiting `enqueue_completion_group_job`. Its `GroupDeliveryGuard` must be
+/// disarmed before that `.await` so a second caller that claims the group
+/// while the enqueue is suspended does not have its `delivered` flag cleared
+/// when the first call returns or is cancelled.
+#[tokio::test]
+async fn try_fire_group_contended_enqueue_does_not_clobber_later_owner_flag() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let (_tmp, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "ParentGroupContend").await;
+    let child = create_agent(&svc, &ws, "ChildGroupContend").await;
+    let group_id = "grp-contend-guard".to_owned();
+    let now = now_iso();
+    svc.store()
+        .upsert_delegation_group(&intent_store::PersistedDelegationGroup {
+            group_id: group_id.clone(),
+            workspace_id: ws.clone(),
+            parent_agent_id: parent,
+            await_mode: "after_all".to_owned(),
+            expected_agent_ids: vec![child.clone()],
+            completed_agent_ids: vec![child],
+            deleted_agent_ids: Vec::new(),
+            sealed: true,
+            delivered: false,
+            event_summaries: vec!["Child finished".to_owned()],
+            raw_events_json: Vec::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    svc.prepare_startup_completion_recovery().await;
+
+    // Hold the delegation-group lease from another claimant so
+    // `try_fire_group_inner` deterministically enters the `Ok(None)` arm.
+    let holder = svc
+        .store()
+        .claim_delegation_group_as(&group_id, Duration::from_secs(60), "other-holder")
+        .await
+        .unwrap()
+        .expect("pre-claim delegation-group lease");
+
+    // Case 1: first caller finishes returning after the enqueue await resumes.
+    let write_conn = svc.store().write_pool().acquire().await.unwrap();
+    let mut first_return = Box::pin(svc.try_fire_group_inner(&group_id, false));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        matches!(first_return.as_mut().poll(&mut cx), Poll::Pending),
+        "first caller should suspend inside enqueue_completion_group_job while write_pool is held"
+    );
+    // Second caller claims the group once the first released its flag.
+    assert!(
+        svc.take_group_if_ready(&group_id).is_some(),
+        "second caller should claim group after first called release_group_delivery"
+    );
+    assert!(
+        svc.take_group_if_ready(&group_id).is_none(),
+        "second caller now owns the in-memory delivered flag"
+    );
+    drop(write_conn);
+    let outcome = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        first_return,
+    )
+    .await
+    .expect("first caller completes after write_pool released");
+    assert_eq!(outcome, super::GroupFireOutcome::ClaimContended);
+    assert!(
+        svc.take_group_if_ready(&group_id).is_none(),
+        "returning from contended try_fire_group_inner must not clear second caller's delivered flag"
+    );
+
+    // Case 2: first caller is cancelled (dropped) while parked on enqueue.
+    svc.release_group_delivery(&group_id);
+    let write_conn = svc.store().write_pool().acquire().await.unwrap();
+    let mut first_cancel = Box::pin(svc.try_fire_group_inner(&group_id, false));
+    assert!(
+        matches!(first_cancel.as_mut().poll(&mut cx), Poll::Pending),
+        "first caller should suspend inside enqueue_completion_group_job while write_pool is held"
+    );
+    assert!(
+        svc.take_group_if_ready(&group_id).is_some(),
+        "second caller should claim group before first is cancelled"
+    );
+    drop(first_cancel);
+    drop(write_conn);
+    assert!(
+        svc.take_group_if_ready(&group_id).is_none(),
+        "cancelling contended try_fire_group_inner during enqueue must not clear second caller's delivered flag"
+    );
+
+    holder.release(svc.store()).await;
+    svc.shutdown_settings().await;
+}
+
 fn collect_non_test_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;

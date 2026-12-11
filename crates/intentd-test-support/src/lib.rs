@@ -83,7 +83,10 @@ mod timeout;
 
 pub use barrier::{Barrier, DEFAULT_HOLD_DEADLINE};
 pub use cancel_sweep::{
-    cancel_after_pending, sweep_cancel_points, CancelAfterPending, CancelOutcome, CancelSweepReport,
+    assert_boundaries_covered, cancel_after_pending, cancel_at_point, cancel_at_point_local,
+    cancel_point, sweep_cancel_points, CancelAfterPending, CancelAtPoint, CancelAtPointLocal,
+    CancelOutcome, CancelPointHandle, CancelPointId, CancelPointOutcome, CancelSweepReport,
+    CancelledAt,
 };
 pub use egress::{
     apply_test_egress, block_test_egress, test_egress_allowed, ALLOW_TEST_EGRESS_ENV,

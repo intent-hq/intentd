@@ -11562,6 +11562,7 @@ impl Services {
                     "aggregated wake claimed by another holder; retry deferred"
                 );
                 self.release_group_delivery(group_id);
+                group_guard.disarm();
                 if !from_job {
                     self.enqueue_completion_group_job(
                         group_id,
@@ -11580,6 +11581,7 @@ impl Services {
                     "could not claim the group for its aggregated wake; retry scheduled"
                 );
                 self.release_group_delivery(group_id);
+                group_guard.disarm();
                 if !from_job {
                     self.enqueue_completion_group_job(
                         group_id,

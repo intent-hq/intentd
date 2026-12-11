@@ -557,7 +557,7 @@ impl crate::SqliteStore {
         let token = self.leases.acquire(lease);
         #[cfg(any(test, feature = "test-support"))]
         if token.is_some() {
-            crate::cancel_point::maybe_yield().await;
+            crate::cancel_point::mark("store.lease_acquire.after").await;
         }
         Ok(token)
     }
@@ -573,10 +573,10 @@ impl crate::SqliteStore {
     )]
     pub async fn lease_release(&self, lease: &Lease) -> Result<()> {
         #[cfg(any(test, feature = "test-support"))]
-        crate::cancel_point::maybe_yield().await;
+        crate::cancel_point::mark("store.lease_release.before").await;
         self.leases.release(lease);
         #[cfg(any(test, feature = "test-support"))]
-        crate::cancel_point::maybe_yield().await;
+        crate::cancel_point::mark("store.lease_release.after").await;
         Ok(())
     }
 
@@ -592,10 +592,10 @@ impl crate::SqliteStore {
     )]
     pub async fn lease_release_by_id(&self, scope: &str, key: &str, id: &str) -> Result<()> {
         #[cfg(any(test, feature = "test-support"))]
-        crate::cancel_point::maybe_yield().await;
+        crate::cancel_point::mark("store.lease_release_by_id.before").await;
         self.leases.release_by_id(scope, key, id);
         #[cfg(any(test, feature = "test-support"))]
-        crate::cancel_point::maybe_yield().await;
+        crate::cancel_point::mark("store.lease_release_by_id.after").await;
         Ok(())
     }
 

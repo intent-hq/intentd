@@ -1,8 +1,18 @@
 //! Cancel-at-every-waiting-point test harness for [`JobHandler`]s.
 //!
-//! Runs a [`JobHandler`] on a real [`Services::spawn_job_runner`] and cancels
-//! the handler at its 1st, 2nd, 3rd, … `Poll::Pending` waiting point, one at a
-//! time, until an iteration runs to completion. On each cancellation:
+//! Runs a [`JobHandler`] on a real [`Services::spawn_job_runner`] in two phases:
+//!
+//! 1. **Stable boundary sweep**: cancels at every instrumented
+//!    [`intentd_test_support::cancel_point`] boundary (`1, 2, 3, …`, such as
+//!    store write commits and lease acquires/releases) until an iteration runs
+//!    to completion, regardless of timing-dependent `Poll::Pending` counts in
+//!    earlier async work, and asserts that every boundary observed on the
+//!    completed run was cancelled.
+//! 2. **Raw `Poll::Pending` sweep**: cancels at every uninstrumented
+//!    `Poll::Pending` waiting point (`1, 2, 3, …`) until completion while
+//!    observing boundaries to verify none were skipped.
+//!
+//! On each cancellation:
 //!
 //! 1. The handler's future is dropped immediately at that waiting point and
 //!    `settings_tasks` is closed (the exact production daemon-stop path), so
@@ -14,6 +24,7 @@
 //!    [`Store`] runs the job immediately (proving no leaked lease blocks
 //!    takeover) and caller-supplied recovery invariants verify the result.
 
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +34,9 @@ use std::time::Duration;
 
 use intent_core::Result;
 use intent_store::{JobSeed, JobState, JobStatus, Store};
+use intentd_test_support::{
+    assert_boundaries_covered, CancelPointHandle, CancelPointId, CancelledAt,
+};
 
 use super::{
     JobCaps, JobContext, JobFuture, JobHandler, JobLimits, JobNext, JobSpec, WantedFuture,
@@ -50,10 +64,11 @@ pub fn fast_runner_limits() -> JobLimits {
 /// Configuration for [`sweep_job_handler_cancellations`].
 #[derive(Debug, Clone, Copy)]
 pub struct JobCancelConfig {
-    /// Upper bound on waiting points before panicking as an infinite loop.
+    /// Upper bound on waiting points per phase before panicking as an infinite loop.
     pub max_points: usize,
-    /// Minimum number of waiting points the handler must hit (defaults to 1,
-    /// so a fixture that short-circuits synchronously fails loudly).
+    /// Minimum total cancelled points (stable boundaries + raw pending polls)
+    /// the handler must hit (defaults to 1, so a fixture that short-circuits
+    /// synchronously fails loudly).
     pub min_points: usize,
     /// Whether the final uncanceled run is allowed to return `Err(_)`.
     pub allow_handler_error: bool,
@@ -99,30 +114,68 @@ pub struct JobCancelCase<Ctx> {
     pub context: Ctx,
 }
 
+/// Point label passed to recovery invariant callbacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SweepPoint {
+    /// Recovery after a cancellation at a stable boundary or raw pending poll.
+    Cancelled(CancelledAt),
+    /// Check after an uncanceled completion run.
+    Uncancelled,
+}
+
+impl fmt::Display for SweepPoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled(at) => write!(f, "{at}"),
+            Self::Uncancelled => f.write_str("final"),
+        }
+    }
+}
+
 /// Summary returned by [`sweep_job_handler_cancellations`].
 #[derive(Debug)]
 pub struct JobCancelReport {
-    /// Number of waiting points (`1..=cancelled_points`) cancelled and verified.
+    /// Stable instrumented [`CancelPointId`] boundaries observed on the
+    /// completed run and verified cancelled during Phase 1.
+    pub covered_boundaries: Vec<CancelPointId>,
+    /// Number of raw `Poll::Pending` waiting points cancelled during Phase 2.
     pub cancelled_points: usize,
     /// Result of the final uncanceled run.
     pub final_result: Result<JobNext>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CancelStrategy {
+    Boundary(usize),
+    PendingPoll(usize),
+}
+
+impl fmt::Display for CancelStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Boundary(n) => write!(f, "boundary #{n}"),
+            Self::PendingPoll(n) => write!(f, "pending #{n}"),
+        }
+    }
+}
+
 #[derive(Debug)]
 enum RunAttemptOutcome {
     Cancelled {
-        pending_polls: usize,
+        cancelled_at: CancelledAt,
     },
     Finished {
         result: Result<JobNext>,
         pending_polls: usize,
+        observed_points: Vec<CancelPointId>,
     },
 }
 
 struct CancelAndClose {
     future: Option<JobFuture>,
+    handle: CancelPointHandle,
+    strategy: CancelStrategy,
     services: Services,
-    target_pending: usize,
     pending_seen: usize,
     outcome: Arc<Mutex<Option<RunAttemptOutcome>>>,
 }
@@ -146,6 +199,7 @@ impl Future for CancelAndClose {
                     Some(RunAttemptOutcome::Finished {
                         result: summary,
                         pending_polls: this.pending_seen,
+                        observed_points: this.handle.seen(),
                     });
                 // Close settings_tasks now: `run_one` is past its `select!` on
                 // this poll, so it will finish recording the result and release
@@ -155,15 +209,22 @@ impl Future for CancelAndClose {
             }
             Poll::Pending => {
                 this.pending_seen += 1;
-                if this.pending_seen >= this.target_pending {
+                let cancel_at = match this.strategy {
+                    CancelStrategy::Boundary(_) => {
+                        this.handle.triggered().map(CancelledAt::Boundary)
+                    }
+                    CancelStrategy::PendingPoll(target) if this.pending_seen >= target => {
+                        Some(CancelledAt::PendingPoll(this.pending_seen))
+                    }
+                    CancelStrategy::PendingPoll(_) => None,
+                };
+                if let Some(cancelled_at) = cancel_at {
                     // Drop the inner handler future immediately at this waiting
                     // point before closing settings_tasks so it is never polled
                     // again.
                     this.future = None;
                     *this.outcome.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(RunAttemptOutcome::Cancelled {
-                            pending_polls: this.pending_seen,
-                        });
+                        Some(RunAttemptOutcome::Cancelled { cancelled_at });
                     this.services.settings_tasks.close();
                 }
                 Poll::Pending
@@ -172,14 +233,14 @@ impl Future for CancelAndClose {
     }
 }
 
-struct CancelAtPendingHandler {
+struct CancelAtHandler {
     inner: Arc<dyn JobHandler>,
-    target_pending: usize,
+    strategy: CancelStrategy,
     outcome: Arc<Mutex<Option<RunAttemptOutcome>>>,
     started: AtomicBool,
 }
 
-impl JobHandler for CancelAtPendingHandler {
+impl JobHandler for CancelAtHandler {
     fn spec(&self) -> JobSpec {
         self.inner.spec()
     }
@@ -191,14 +252,21 @@ impl JobHandler for CancelAtPendingHandler {
     fn run(&self, ctx: JobContext) -> JobFuture {
         assert!(
             !self.started.swap(true, Ordering::SeqCst),
-            "CancelAtPendingHandler should only be invoked once per iteration"
+            "CancelAtHandler should only be invoked once per iteration"
         );
         let services = ctx.services().clone();
-        let inner_fut: JobFuture = Box::pin(intent_store::with_cancel_points(self.inner.run(ctx)));
+        let handle = match self.strategy {
+            CancelStrategy::Boundary(target) => CancelPointHandle::cancel_at(target),
+            CancelStrategy::PendingPoll(_) => CancelPointHandle::observe(),
+        };
+        let scoped_handle = handle.clone();
+        let inner = self.inner.run(ctx);
+        let inner_fut: JobFuture = Box::pin(async move { scoped_handle.run(inner).await });
         Box::pin(CancelAndClose {
             future: Some(inner_fut),
+            handle,
+            strategy: self.strategy,
             services,
-            target_pending: self.target_pending,
             pending_seen: 0,
             outcome: Arc::clone(&self.outcome),
         })
@@ -263,25 +331,250 @@ async fn make_job_due_now(store: &Store, spec: &JobSpec, key: &str) {
     }
 }
 
-/// Runs `handler` through a real [`JobRunner`] and cancels it at every waiting
-/// point (`1, 2, 3, …`) until an iteration finishes cleanly.
+struct AttemptResult<Ctx> {
+    services: Services,
+    make_successor: SuccessorFactory,
+    handler: Arc<dyn JobHandler>,
+    context: Arc<Ctx>,
+    kind: String,
+    key: String,
+    store: Store,
+    outcome: RunAttemptOutcome,
+}
+
+async fn run_one_attempt<Ctx>(
+    case: JobCancelCase<Ctx>,
+    strategy: CancelStrategy,
+) -> AttemptResult<Ctx> {
+    let context = Arc::new(case.context);
+    let spec = case.handler.spec();
+    let kind = spec.kind.clone();
+    let key = case.key.clone();
+    let store = case.services.store().clone();
+
+    make_job_due_now(&store, &spec, &key).await;
+
+    let outcome = Arc::new(Mutex::new(None));
+    let wrapped = Arc::new(CancelAtHandler {
+        inner: Arc::clone(&case.handler),
+        strategy,
+        outcome: Arc::clone(&outcome),
+        started: AtomicBool::new(false),
+    });
+    let runner = case
+        .services
+        .spawn_job_runner(vec![wrapped as Arc<dyn JobHandler>], fast_runner_limits())
+        .expect("owner spawns job runner");
+
+    tokio::time::timeout(step_wait(), runner)
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "runner did not stop for job ({kind}, {key}) at {strategy} \
+                 (check wanted() and job row scheduling)"
+            )
+        })
+        .expect("runner task did not panic");
+    tokio::time::timeout(step_wait(), case.services.shutdown_settings())
+        .await
+        .expect("settings drain completes");
+    // Drain any in-flight SQLite write-worker COMMIT/ROLLBACK queued right
+    // before cancellation so `job_status` and `check_after_cancel` read a
+    // single consistent post-cancel snapshot.
+    tokio::time::timeout(step_wait(), store.quiesce_writes_for_tests())
+        .await
+        .expect("quiesce_writes_for_tests completes")
+        .expect("quiesce_writes_for_tests succeeds");
+
+    // Allow any Drop-spawned `release_lease_by_id` task (e.g. delivery
+    // claim guards) to settle; bounded far below lease TTLs so a leaked
+    // lease fails instead of lapsing.
+    let settle_budget =
+        intentd_test_support::test_timeout(Duration::from_secs(2)).min(Duration::from_secs(5));
+    let _ = tokio::time::timeout(settle_budget, async {
+        loop {
+            if store
+                .live_leases_for_tests()
+                .await
+                .expect("live_leases_for_tests")
+                .is_empty()
+            {
+                return;
+            }
+            // timing-guard: let Drop-spawned lease release tasks finish
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+
+    let live_leases = store
+        .live_leases_for_tests()
+        .await
+        .expect("live_leases_for_tests");
+    assert!(
+        live_leases.is_empty(),
+        "job ({kind}, {key}) at {strategy} leaked live leases: {live_leases:?}"
+    );
+
+    let recorded = outcome
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .unwrap_or_else(|| {
+            panic!("job ({kind}, {key}) runner exited before invoking handler at {strategy}")
+        });
+
+    AttemptResult {
+        services: case.services,
+        make_successor: case.make_successor,
+        handler: case.handler,
+        context,
+        kind,
+        key,
+        store,
+        outcome: recorded,
+    }
+}
+
+async fn verify_cancel_and_recovery<
+    Ctx,
+    CheckCancel,
+    CheckCancelFut,
+    CheckRecovery,
+    CheckRecoveryFut,
+>(
+    attempt: AttemptResult<Ctx>,
+    cancelled_at: CancelledAt,
+    config: JobCancelConfig,
+    check_after_cancel: &mut CheckCancel,
+    check_after_recovery: &mut CheckRecovery,
+) where
+    CheckCancel: FnMut(Services, Arc<Ctx>, CancelledAt, Option<JobStatus>) -> CheckCancelFut,
+    CheckCancelFut: Future<Output = ()>,
+    CheckRecovery: FnMut(Services, Arc<Ctx>, SweepPoint) -> CheckRecoveryFut,
+    CheckRecoveryFut: Future<Output = ()>,
+{
+    let AttemptResult {
+        services,
+        make_successor,
+        handler,
+        context,
+        kind,
+        key,
+        store,
+        ..
+    } = attempt;
+
+    let status = store.job_status(&kind, &key).await.expect("job_status");
+    check_after_cancel(
+        services,
+        Arc::clone(&context),
+        cancelled_at.clone(),
+        status.clone(),
+    )
+    .await;
+
+    // Prove a fresh successor runner can take and finish the job immediately,
+    // without waiting for any lease TTL.
+    let successor = (make_successor)(store.clone()).await;
+    let row_scheduled = status
+        .as_ref()
+        .is_some_and(|s| s.state == JobState::Scheduled);
+    if row_scheduled {
+        successor
+            .wake_job(&kind, &key)
+            .await
+            .expect("wake job for successor");
+        let ran = Arc::new(AtomicBool::new(false));
+        let successor_result = Arc::new(Mutex::new(None));
+        let successor_handler = Arc::new(RunOnceSuccessorHandler {
+            inner: Arc::clone(&handler),
+            ran: Arc::clone(&ran),
+            result: Arc::clone(&successor_result),
+        });
+        let successor_runner = successor
+            .spawn_job_runner(
+                vec![successor_handler as Arc<dyn JobHandler>],
+                fast_runner_limits(),
+            )
+            .expect("successor spawns job runner");
+        tokio::time::timeout(step_wait(), successor_runner)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "successor runner did not run ({kind}, {key}) immediately after \
+                     cancel at {cancelled_at}"
+                )
+            })
+            .expect("successor runner task did not panic");
+        tokio::time::timeout(step_wait(), successor.shutdown_settings())
+            .await
+            .expect("successor settings drain completes");
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "successor runner exited without running ({kind}, {key}) after cancel at {cancelled_at}"
+        );
+        if !config.allow_handler_error {
+            let res = successor_result
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .expect("successor recorded result");
+            assert!(
+                res.is_ok(),
+                "successor run of ({kind}, {key}) failed after cancel at {cancelled_at}: {res:?}"
+            );
+        }
+        let after_leases = store
+            .live_leases_for_tests()
+            .await
+            .expect("live_leases_for_tests after successor");
+        assert!(
+            after_leases.is_empty(),
+            "successor run of ({kind}, {key}) after cancel at {cancelled_at} \
+             leaked live leases: {after_leases:?}"
+        );
+    } else {
+        // The handler itself removed the job row (e.g. atomic finish);
+        // still prove another holder can acquire the job lease right now.
+        let lease = store
+            .acquire_job_lease(&kind, &key, Duration::from_secs(60), 4)
+            .await
+            .expect("acquire_job_lease probe");
+        let lease = lease.unwrap_or_else(|| {
+            panic!("job lease ({kind}, {key}) remained unavailable after cancel at {cancelled_at}")
+        });
+        store
+            .release_lease(lease)
+            .await
+            .expect("release probe lease");
+    }
+
+    check_after_recovery(successor, context, SweepPoint::Cancelled(cancelled_at)).await;
+}
+
+/// Runs `handler` through a real [`JobRunner`] and cancels it at every stable
+/// instrumented boundary (Phase 1) and every raw `Poll::Pending` waiting point
+/// (Phase 2) until each phase finishes cleanly.
 ///
-/// After each cancel at waiting point `point`, this helper:
+/// After each cancel, this helper:
 /// 1. Asserts no live non-tenant lease remains on the store.
-/// 2. Calls `check_after_cancel(&services, &context, point, job_status)` to
-///    verify the job's saved records agree.
+/// 2. Calls `check_after_cancel(services, context, cancelled_at, job_status)`
+///    to verify the job's saved records agree.
 /// 3. Spawns a fresh successor runner on the same store, proves it can take
 ///    and run the job immediately (without waiting for any lease TTL), asserts
 ///    no live lease remains afterwards, and calls
-///    `check_after_recovery(&successor, &context, point)`.
+///    `check_after_recovery(successor, context, SweepPoint::Cancelled(at))`.
 ///
-/// On the final uncanceled iteration, it asserts no live lease remains and
-/// calls `check_after_recovery(&services, &context, 0)`.
+/// On each phase's uncanceled completion run, it verifies full coverage of
+/// every observed [`CancelPointId`] boundary and calls
+/// `check_after_recovery(services, context, SweepPoint::Uncancelled)`.
 ///
 /// # Panics
 ///
 /// Panics if any invariant fails, if a lease leaks, if a successor cannot take
-/// the job immediately, if `min_points` is not met, or if `max_points` is
+/// the job immediately, if any instrumented boundary is skipped or shifts
+/// between iterations, if `min_points` is not met, or if `max_points` is
 /// exceeded.
 pub async fn sweep_job_handler_cancellations<
     Ctx,
@@ -300,199 +593,123 @@ pub async fn sweep_job_handler_cancellations<
 where
     MkCase: FnMut(usize) -> MkCaseFut,
     MkCaseFut: Future<Output = JobCancelCase<Ctx>>,
-    CheckCancel: FnMut(Services, Arc<Ctx>, usize, Option<JobStatus>) -> CheckCancelFut,
+    CheckCancel: FnMut(Services, Arc<Ctx>, CancelledAt, Option<JobStatus>) -> CheckCancelFut,
     CheckCancelFut: Future<Output = ()>,
-    CheckRecovery: FnMut(Services, Arc<Ctx>, usize) -> CheckRecoveryFut,
+    CheckRecovery: FnMut(Services, Arc<Ctx>, SweepPoint) -> CheckRecoveryFut,
     CheckRecoveryFut: Future<Output = ()>,
 {
     assert!(config.max_points >= 1, "max_points must be at least 1");
+    let mut step_index = 1usize;
+
+    // Phase 1: sweep every stable instrumented cancel_point boundary.
+    let mut cancelled_boundaries = Vec::new();
+    let mut covered_boundaries = None;
     for target in 1..=config.max_points {
-        let case = make_case(target).await;
-        let context = Arc::new(case.context);
-        let spec = case.handler.spec();
-        let kind = spec.kind.clone();
-        let key = case.key.clone();
-        let store = case.services.store().clone();
-
-        make_job_due_now(&store, &spec, &key).await;
-
-        let outcome = Arc::new(Mutex::new(None));
-        let wrapped = Arc::new(CancelAtPendingHandler {
-            inner: Arc::clone(&case.handler),
-            target_pending: target,
-            outcome: Arc::clone(&outcome),
-            started: AtomicBool::new(false),
-        });
-        let runner = case
-            .services
-            .spawn_job_runner(vec![wrapped as Arc<dyn JobHandler>], fast_runner_limits())
-            .expect("owner spawns job runner");
-
-        tokio::time::timeout(step_wait(), runner)
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "runner did not stop for job ({kind}, {key}) at waiting point #{target} \
-                     (check wanted() and job row scheduling)"
-                )
-            })
-            .expect("runner task did not panic");
-        tokio::time::timeout(step_wait(), case.services.shutdown_settings())
-            .await
-            .expect("settings drain completes");
-
-        // Allow any Drop-spawned `release_lease_by_id` task (e.g. delivery
-        // claim guards) to settle; bounded far below lease TTLs so a leaked
-        // lease fails instead of lapsing.
-        let settle_budget =
-            intentd_test_support::test_timeout(Duration::from_secs(2)).min(Duration::from_secs(5));
-        let _ = tokio::time::timeout(settle_budget, async {
-            loop {
-                if store
-                    .live_leases_for_tests()
-                    .await
-                    .expect("live_leases_for_tests")
-                    .is_empty()
-                {
-                    return;
+        let case = make_case(step_index).await;
+        step_index += 1;
+        let attempt = run_one_attempt(case, CancelStrategy::Boundary(target)).await;
+        match attempt.outcome {
+            RunAttemptOutcome::Cancelled { ref cancelled_at } => {
+                let cancelled_at = cancelled_at.clone();
+                if let CancelledAt::Boundary(ref point) = cancelled_at {
+                    cancelled_boundaries.push(point.clone());
                 }
-                // timing-guard: let Drop-spawned lease release tasks finish
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
-
-        let live_leases = store
-            .live_leases_for_tests()
-            .await
-            .expect("live_leases_for_tests");
-        assert!(
-            live_leases.is_empty(),
-            "job ({kind}, {key}) at waiting point #{target} leaked live leases: {live_leases:?}"
-        );
-
-        let recorded = outcome
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .unwrap_or_else(|| {
-                panic!("job ({kind}, {key}) runner exited before invoking handler at #{target}")
-            });
-
-        match recorded {
-            RunAttemptOutcome::Cancelled { pending_polls } => {
-                let status = store.job_status(&kind, &key).await.expect("job_status");
-                check_after_cancel(
-                    case.services.clone(),
-                    Arc::clone(&context),
-                    pending_polls,
-                    status.clone(),
+                verify_cancel_and_recovery(
+                    attempt,
+                    cancelled_at,
+                    config,
+                    &mut check_after_cancel,
+                    &mut check_after_recovery,
                 )
                 .await;
-
-                // Prove a fresh successor runner can take and finish the job
-                // immediately, without waiting for any lease TTL.
-                let successor = (case.make_successor)(store.clone()).await;
-                let row_scheduled = status
-                    .as_ref()
-                    .is_some_and(|s| s.state == JobState::Scheduled);
-                if row_scheduled {
-                    successor
-                        .wake_job(&kind, &key)
-                        .await
-                        .expect("wake job for successor");
-                    let ran = Arc::new(AtomicBool::new(false));
-                    let successor_result = Arc::new(Mutex::new(None));
-                    let successor_handler = Arc::new(RunOnceSuccessorHandler {
-                        inner: Arc::clone(&case.handler),
-                        ran: Arc::clone(&ran),
-                        result: Arc::clone(&successor_result),
-                    });
-                    let successor_runner = successor
-                        .spawn_job_runner(
-                            vec![successor_handler as Arc<dyn JobHandler>],
-                            fast_runner_limits(),
-                        )
-                        .expect("successor spawns job runner");
-                    tokio::time::timeout(step_wait(), successor_runner)
-                        .await
-                        .unwrap_or_else(|_| {
-                            panic!(
-                                "successor runner did not run ({kind}, {key}) immediately after \
-                                 cancel at waiting point #{pending_polls}"
-                            )
-                        })
-                        .expect("successor runner task did not panic");
-                    tokio::time::timeout(step_wait(), successor.shutdown_settings())
-                        .await
-                        .expect("successor settings drain completes");
-                    assert!(
-                        ran.load(Ordering::SeqCst),
-                        "successor runner exited without running ({kind}, {key}) after cancel at \
-                         #{pending_polls}"
-                    );
-                    if !config.allow_handler_error {
-                        let res = successor_result
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .take()
-                            .expect("successor recorded result");
-                        assert!(
-                            res.is_ok(),
-                            "successor run of ({kind}, {key}) failed after cancel at \
-                             #{pending_polls}: {res:?}"
-                        );
-                    }
-                    let after_leases = store
-                        .live_leases_for_tests()
-                        .await
-                        .expect("live_leases_for_tests after successor");
-                    assert!(
-                        after_leases.is_empty(),
-                        "successor run of ({kind}, {key}) after cancel at #{pending_polls} \
-                         leaked live leases: {after_leases:?}"
-                    );
-                } else {
-                    // The handler itself removed the job row (e.g. atomic finish);
-                    // still prove another holder can acquire the job lease right now.
-                    let lease = store
-                        .acquire_job_lease(&kind, &key, Duration::from_secs(60), 4)
-                        .await
-                        .expect("acquire_job_lease probe");
-                    let lease = lease.unwrap_or_else(|| {
-                        panic!(
-                            "job lease ({kind}, {key}) remained unavailable after cancel at \
-                             #{pending_polls}"
-                        )
-                    });
-                    store
-                        .release_lease(lease)
-                        .await
-                        .expect("release probe lease");
-                }
-
-                check_after_recovery(successor, Arc::clone(&context), pending_polls).await;
             }
             RunAttemptOutcome::Finished {
                 result,
-                pending_polls,
+                observed_points,
+                ..
             } => {
                 if !config.allow_handler_error {
                     assert!(
                         result.is_ok(),
-                        "final uncanceled run of ({kind}, {key}) failed: {result:?}"
+                        "uncanceled boundary-sweep run of ({}, {}) failed: {result:?}",
+                        attempt.kind,
+                        attempt.key
                     );
                 }
-                check_after_recovery(case.services.clone(), Arc::clone(&context), 0).await;
+                assert_boundaries_covered(
+                    &format!("job ({}, {})", attempt.kind, attempt.key),
+                    &cancelled_boundaries,
+                    &observed_points,
+                );
+                check_after_recovery(attempt.services, attempt.context, SweepPoint::Uncancelled)
+                    .await;
+                covered_boundaries = Some(observed_points);
+                break;
+            }
+        }
+    }
+    let covered_boundaries = covered_boundaries.unwrap_or_else(|| {
+        panic!(
+            "stable boundary sweep exceeded max_points ({}) without the job finishing",
+            config.max_points
+        )
+    });
+
+    // Phase 2: sweep every raw Poll::Pending waiting point, verifying that
+    // every observed boundary was already covered in Phase 1.
+    for target in 1..=config.max_points {
+        let case = make_case(step_index).await;
+        step_index += 1;
+        let attempt = run_one_attempt(case, CancelStrategy::PendingPoll(target)).await;
+        match attempt.outcome {
+            RunAttemptOutcome::Cancelled { ref cancelled_at } => {
+                let cancelled_at = cancelled_at.clone();
+                verify_cancel_and_recovery(
+                    attempt,
+                    cancelled_at,
+                    config,
+                    &mut check_after_cancel,
+                    &mut check_after_recovery,
+                )
+                .await;
+            }
+            RunAttemptOutcome::Finished {
+                result,
+                pending_polls,
+                observed_points,
+            } => {
+                if !config.allow_handler_error {
+                    assert!(
+                        result.is_ok(),
+                        "final uncanceled run of ({}, {}) failed: {result:?}",
+                        attempt.kind,
+                        attempt.key
+                    );
+                }
+                assert_boundaries_covered(
+                    &format!(
+                        "job ({}, {}) (raw-pending verification)",
+                        attempt.kind, attempt.key
+                    ),
+                    &covered_boundaries,
+                    &observed_points,
+                );
+                check_after_recovery(attempt.services, attempt.context, SweepPoint::Uncancelled)
+                    .await;
                 let cancelled_points = target - 1;
+                let total_cancelled = covered_boundaries.len() + cancelled_points;
                 assert!(
-                    cancelled_points >= config.min_points,
-                    "job ({kind}, {key}) completed with only {pending_polls} waiting points \
-                     (cancelled {cancelled_points}, required min_points={}); make sure the \
-                     fixture exercises real async work",
+                    total_cancelled >= config.min_points,
+                    "job ({}, {}) completed with {} stable boundaries and {pending_polls} raw \
+                     pending polls (total cancelled {total_cancelled}, required min_points={}); \
+                     make sure the fixture exercises real async work",
+                    attempt.kind,
+                    attempt.key,
+                    covered_boundaries.len(),
                     config.min_points
                 );
                 return JobCancelReport {
+                    covered_boundaries,
                     cancelled_points,
                     final_result: result,
                 };

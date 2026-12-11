@@ -1363,14 +1363,23 @@ mod run_now_drop {
 /// (intentd#4309) and [`Services::run_job_now`] (intentd#4315).
 mod cancel_safety {
     use super::{fast, handlers, periodic, services, until, wait, Behavior, Probe, HOUR};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
     use intent_store::{JobSeed, JobState};
-    use intentd_test_support::{cancel_after_pending, test_timeout, CancelOutcome};
+    use intentd_test_support::{
+        assert_boundaries_covered, cancel_after_pending, cancel_at_point_local, cancel_point,
+        test_timeout, CancelOutcome, CancelPointHandle, CancelPointId, CancelPointOutcome,
+        CancelledAt,
+    };
 
-    use crate::jobs::{JobClass, JobNext, JobSpec, DEFAULT_LEASE_TTL};
+    use crate::jobs::cancel_harness::{
+        sweep_job_handler_cancellations, sync_successor, JobCancelCase, JobCancelConfig,
+    };
+    use crate::jobs::{
+        JobClass, JobContext, JobFuture, JobHandler, JobNext, JobSpec, DEFAULT_LEASE_TTL,
+    };
     use crate::Services;
 
     /// Waits briefly for a dropped `HeldRunLease`'s background release task to
@@ -1401,22 +1410,59 @@ mod cancel_safety {
         }
     }
 
-    /// Cancelling `JobRunner::pass()` at every waiting point (`seed`,
-    /// `due_jobs_fair`, `acquire_class_job_lease_as`, `start_job`,
-    /// `spawn_draining`, `next_job_due_in`) followed by `shut_down()` must
-    /// leave zero live leases and let a successor runner run the job at once.
+    async fn verify_runner_pass_takeover(services: &Services, kind: &str, label: &str) {
+        services
+            .store()
+            .quiesce_writes_for_tests()
+            .await
+            .expect("quiesce_writes_for_tests");
+        let successor = Services::new_isolated(services.store().clone());
+        if let Some(status) = successor.store().job_status(kind, "").await.unwrap() {
+            assert_eq!(
+                status.state,
+                JobState::Scheduled,
+                "job row remained scheduled after cancel at {label}"
+            );
+            if !status.due_in.is_zero() {
+                successor.wake_job(kind, "").await.unwrap();
+            }
+        }
+        let succ_probe = Probe::new(periodic(kind), Behavior::Succeed(JobNext::Period));
+        let succ_runner = successor
+            .spawn_job_runner(handlers(&[&succ_probe]), fast())
+            .unwrap();
+        until("successor runs job at once", || succ_probe.runs() >= 1).await;
+        successor.shutdown_settings().await;
+        tokio::time::timeout(wait(), succ_runner)
+            .await
+            .expect("successor runner stops")
+            .unwrap();
+        let after = successor.store().live_leases_for_tests().await.unwrap();
+        assert!(
+            after.is_empty(),
+            "successor leaked leases after cancel at {label}: {after:?}"
+        );
+    }
+
+    /// Cancelling `JobRunner::pass()` at every stable store boundary and every
+    /// raw `Poll::Pending` waiting point (`seed`, `due_jobs_fair`,
+    /// `acquire_class_job_lease_as`, `start_job`, `spawn_draining`,
+    /// `next_job_due_in`) followed by `shut_down()` must leave zero live leases
+    /// and let a successor runner run the job at once (intentd#4309).
     #[tokio::test]
     async fn runner_pass_cancel_at_every_waiting_point_leaves_no_lease() {
         const KIND: &str = "test.take-cancel";
-        let mut cancelled_points = 0usize;
+
+        // Phase 1: stable instrumented store boundaries.
+        let mut cancelled_boundaries = Vec::new();
+        let mut covered_boundaries = None;
         for target in 1..=256 {
             let (_dir, services) = services().await;
             let probe = Probe::new(periodic(KIND), Behavior::Succeed(JobNext::Period));
             let mut runner =
                 crate::jobs::runner::JobRunner::new(services.clone(), handlers(&[&probe]), fast());
 
-            let outcome =
-                cancel_after_pending(intent_store::with_cancel_points(runner.pass()), target).await;
+            let outcome = cancel_at_point_local(runner.pass(), target).await;
 
             runner.shut_down().await;
             services.shutdown_settings().await;
@@ -1424,43 +1470,70 @@ mod cancel_safety {
             let live = services.store().live_leases_for_tests().await.unwrap();
             assert!(
                 live.is_empty(),
-                "runner pass cancelled at waiting point #{target} leaked live leases: {live:?}"
+                "runner pass cancelled at boundary #{target} leaked live leases: {live:?}"
+            );
+
+            match outcome {
+                CancelPointOutcome::Cancelled { point } => {
+                    let label = point.to_string();
+                    cancelled_boundaries.push(point);
+                    verify_runner_pass_takeover(&services, KIND, &label).await;
+                }
+                CancelPointOutcome::Finished {
+                    observed_points, ..
+                } => {
+                    assert_boundaries_covered(
+                        "runner.pass()",
+                        &cancelled_boundaries,
+                        &observed_points,
+                    );
+                    assert!(
+                        observed_points
+                            .iter()
+                            .any(|p| p.label == "store.class_job_lease_acquire.after"),
+                        "runner.pass() must exercise class job lease acquire boundary: {observed_points:?}"
+                    );
+                    covered_boundaries = Some(observed_points);
+                    break;
+                }
+            }
+        }
+        let covered_boundaries = covered_boundaries
+            .expect("runner_pass boundary sweep did not finish within 256 points");
+
+        // Phase 2: raw Poll::Pending sweep.
+        for target in 1..=256 {
+            let (_dir, services) = services().await;
+            let probe = Probe::new(periodic(KIND), Behavior::Succeed(JobNext::Period));
+            let mut runner =
+                crate::jobs::runner::JobRunner::new(services.clone(), handlers(&[&probe]), fast());
+
+            let handle = CancelPointHandle::observe();
+            let outcome = cancel_after_pending(handle.run(runner.pass()), target).await;
+
+            runner.shut_down().await;
+            services.shutdown_settings().await;
+
+            let live = services.store().live_leases_for_tests().await.unwrap();
+            assert!(
+                live.is_empty(),
+                "runner pass cancelled at pending #{target} leaked live leases: {live:?}"
             );
 
             match outcome {
                 CancelOutcome::Cancelled { pending_polls } => {
-                    cancelled_points = pending_polls;
-                    let successor = Services::new_isolated(services.store().clone());
-                    if let Some(status) = successor.store().job_status(KIND, "").await.unwrap() {
-                        assert_eq!(
-                            status.state,
-                            JobState::Scheduled,
-                            "job row remained scheduled after cancel at #{pending_polls}"
-                        );
-                        if !status.due_in.is_zero() {
-                            successor.wake_job(KIND, "").await.unwrap();
-                        }
-                    }
-                    let succ_probe = Probe::new(periodic(KIND), Behavior::Succeed(JobNext::Period));
-                    let succ_runner = successor
-                        .spawn_job_runner(handlers(&[&succ_probe]), fast())
-                        .unwrap();
-                    until("successor runs job at once", || succ_probe.runs() >= 1).await;
-                    successor.shutdown_settings().await;
-                    tokio::time::timeout(wait(), succ_runner)
-                        .await
-                        .expect("successor runner stops")
-                        .unwrap();
-                    let after = successor.store().live_leases_for_tests().await.unwrap();
-                    assert!(
-                        after.is_empty(),
-                        "successor leaked leases after cancel at #{pending_polls}: {after:?}"
-                    );
+                    verify_runner_pass_takeover(
+                        &services,
+                        KIND,
+                        &format!("pending #{pending_polls}"),
+                    )
+                    .await;
                 }
                 CancelOutcome::Finished { .. } => {
-                    assert!(
-                        cancelled_points >= 1,
-                        "runner pass should have hit at least one waiting point"
+                    assert_boundaries_covered(
+                        "runner.pass() (raw-pending verification)",
+                        &covered_boundaries,
+                        &handle.seen(),
                     );
                     return;
                 }
@@ -1471,13 +1544,14 @@ mod cancel_safety {
 
     /// Cancelling `JobRunner::pass()` on the one-shot past-`max_attempts` path
     /// (which takes a lease, starts the job, records `Dead`, and releases the
-    /// lease inside `take`) must leave zero live leases at every waiting point.
+    /// lease inside `take`) must leave zero live leases at every boundary and
+    /// waiting point.
     #[tokio::test]
     async fn runner_take_dead_job_cancel_at_every_waiting_point_leaves_no_lease() {
         const KIND: &str = "test.take-dead-cancel";
-        let mut cancelled_points = 0usize;
-        for target in 1..=256 {
-            let (_dir, services) = services().await;
+
+        async fn seed_dead_candidate() -> (tempfile::TempDir, Services, Arc<Probe>) {
+            let (dir, services) = services().await;
             let store = services.store();
             store
                 .ensure_job(&JobSeed {
@@ -1505,36 +1579,109 @@ mod cancel_safety {
                 JobSpec::one_shot(KIND, "").with_max_attempts(1),
                 Behavior::Succeed(JobNext::Period),
             );
+            (dir, services, probe)
+        }
+
+        // Phase 1: stable instrumented store boundaries.
+        let mut cancelled_boundaries = Vec::new();
+        let mut covered_boundaries = None;
+        for target in 1..=256 {
+            let (_dir, services, probe) = seed_dead_candidate().await;
+            let store = services.store();
             let mut runner =
                 crate::jobs::runner::JobRunner::new(services.clone(), handlers(&[&probe]), fast());
 
-            let outcome =
-                cancel_after_pending(intent_store::with_cancel_points(runner.pass()), target).await;
+            let outcome = cancel_at_point_local(runner.pass(), target).await;
 
             runner.shut_down().await;
             services.shutdown_settings().await;
+            store
+                .quiesce_writes_for_tests()
+                .await
+                .expect("quiesce_writes_for_tests");
 
             let live = store.live_leases_for_tests().await.unwrap();
             assert!(
                 live.is_empty(),
-                "dead-job take cancelled at waiting point #{target} leaked live leases: {live:?}"
+                "dead-job take cancelled at boundary #{target} leaked live leases: {live:?}"
+            );
+            assert_eq!(probe.runs(), 0, "past-max-attempts job never runs handler");
+
+            match outcome {
+                CancelPointOutcome::Cancelled { point } => {
+                    let status = store.job_status(KIND, "").await.unwrap().unwrap();
+                    assert!(
+                        matches!(status.state, JobState::Scheduled | JobState::Dead),
+                        "unexpected state {:?} after cancel at {point}",
+                        status.state
+                    );
+                    cancelled_boundaries.push(point);
+                }
+                CancelPointOutcome::Finished {
+                    observed_points, ..
+                } => {
+                    let status = store.job_status(KIND, "").await.unwrap().unwrap();
+                    assert_eq!(status.state, JobState::Dead);
+                    assert_boundaries_covered(
+                        "runner.pass() dead-job",
+                        &cancelled_boundaries,
+                        &observed_points,
+                    );
+                    assert!(
+                        observed_points
+                            .iter()
+                            .any(|p| p.label == "store.lease_release.before"),
+                        "dead-job take must exercise lease_release boundary: {observed_points:?}"
+                    );
+                    covered_boundaries = Some(observed_points);
+                    break;
+                }
+            }
+        }
+        let covered_boundaries = covered_boundaries
+            .expect("runner_take_dead_job boundary sweep did not finish within 256 points");
+
+        // Phase 2: raw Poll::Pending sweep.
+        for target in 1..=256 {
+            let (_dir, services, probe) = seed_dead_candidate().await;
+            let store = services.store();
+            let mut runner =
+                crate::jobs::runner::JobRunner::new(services.clone(), handlers(&[&probe]), fast());
+
+            let handle = CancelPointHandle::observe();
+            let outcome = cancel_after_pending(handle.run(runner.pass()), target).await;
+
+            runner.shut_down().await;
+            services.shutdown_settings().await;
+            store
+                .quiesce_writes_for_tests()
+                .await
+                .expect("quiesce_writes_for_tests");
+
+            let live = store.live_leases_for_tests().await.unwrap();
+            assert!(
+                live.is_empty(),
+                "dead-job take cancelled at pending #{target} leaked live leases: {live:?}"
             );
             assert_eq!(probe.runs(), 0, "past-max-attempts job never runs handler");
 
             match outcome {
                 CancelOutcome::Cancelled { pending_polls } => {
-                    cancelled_points = pending_polls;
                     let status = store.job_status(KIND, "").await.unwrap().unwrap();
                     assert!(
                         matches!(status.state, JobState::Scheduled | JobState::Dead),
-                        "unexpected state {:?} after cancel at #{pending_polls}",
+                        "unexpected state {:?} after cancel at pending #{pending_polls}",
                         status.state
                     );
                 }
                 CancelOutcome::Finished { .. } => {
                     let status = store.job_status(KIND, "").await.unwrap().unwrap();
                     assert_eq!(status.state, JobState::Dead);
-                    assert!(cancelled_points >= 1);
+                    assert_boundaries_covered(
+                        "runner.pass() dead-job (raw-pending verification)",
+                        &covered_boundaries,
+                        &handle.seen(),
+                    );
                     return;
                 }
             }
@@ -1542,15 +1689,59 @@ mod cancel_safety {
         panic!("runner_take_dead_job_cancel did not finish within 256 points");
     }
 
-    /// Cancelling `Services::run_job_now` at every waiting point outside its
-    /// `run` closure (`job_status`, `acquire_class_job_lease_as`, re-check,
-    /// `pull_job_due`, `start_job`, `finish`, `release`) must leave zero live
-    /// leases and let another runner run the job at once (intentd#4315).
+    async fn verify_run_job_now_takeover(services: &Services, kind: &str, key: &str, label: &str) {
+        services
+            .store()
+            .quiesce_writes_for_tests()
+            .await
+            .expect("quiesce_writes_for_tests");
+        wait_no_live_leases(services, &format!("run_job_now cancel at {label}")).await;
+        let status = services
+            .store()
+            .job_status(kind, key)
+            .await
+            .unwrap()
+            .expect("periodic keyed row remains");
+        assert_eq!(status.state, JobState::Scheduled);
+
+        // Another runner can take and run it at once.
+        let successor = Services::new_isolated(services.store().clone());
+        let ran = successor
+            .run_job_now(
+                kind,
+                key,
+                JobClass::Upkeep,
+                true,
+                |_| true,
+                |_| std::future::ready(Ok((JobNext::Period, ()))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ran,
+            Some(()),
+            "successor could not run job at once after cancel at {label}"
+        );
+        let after = successor.store().live_leases_for_tests().await.unwrap();
+        assert!(
+            after.is_empty(),
+            "successor leaked leases after cancel at {label}: {after:?}"
+        );
+    }
+
+    /// Cancelling `Services::run_job_now` at every stable store boundary and
+    /// waiting point outside its `run` closure (`job_status`,
+    /// `acquire_class_job_lease_as`, re-check, `pull_job_due`, `start_job`,
+    /// `finish`, `release`) must leave zero live leases and let another runner
+    /// run the job at once (intentd#4315).
     #[tokio::test]
     async fn run_job_now_cancel_at_every_waiting_point_leaves_no_lease() {
         const KIND: &str = "test.run-now-cancel";
         const KEY: &str = "k1";
-        let mut cancelled_points = 0usize;
+
+        // Phase 1: stable instrumented store boundaries.
+        let mut cancelled_boundaries = Vec::new();
+        let mut covered_boundaries = None;
         for target in 1..=256 {
             let (_dir, services) = services().await;
             // Seed due in the future so `ready` accepts it and `pull_job_due`
@@ -1561,8 +1752,72 @@ mod cancel_safety {
                 .await
                 .unwrap();
 
+            let outcome = cancel_at_point_local(
+                services.run_job_now(
+                    KIND,
+                    KEY,
+                    JobClass::Upkeep,
+                    true,
+                    |_| true,
+                    |_| std::future::ready(Ok((JobNext::Period, ()))),
+                ),
+                target,
+            )
+            .await;
+
+            match outcome {
+                CancelPointOutcome::Cancelled { point } => {
+                    let label = point.to_string();
+                    cancelled_boundaries.push(point);
+                    verify_run_job_now_takeover(&services, KIND, KEY, &label).await;
+                }
+                CancelPointOutcome::Finished {
+                    output,
+                    observed_points,
+                } => {
+                    assert_eq!(output.unwrap(), Some(()));
+                    let live = services.store().live_leases_for_tests().await.unwrap();
+                    assert!(
+                        live.is_empty(),
+                        "finished run_job_now leaked leases: {live:?}"
+                    );
+                    assert_boundaries_covered(
+                        "run_job_now",
+                        &cancelled_boundaries,
+                        &observed_points,
+                    );
+                    assert!(
+                        observed_points
+                            .iter()
+                            .any(|p| p.label == "store.class_job_lease_acquire.after"),
+                        "run_job_now must exercise class job lease acquire boundary: {observed_points:?}"
+                    );
+                    assert!(
+                        observed_points
+                            .iter()
+                            .any(|p| p.label == "store.lease_release.before"),
+                        "run_job_now must exercise lease release boundary: {observed_points:?}"
+                    );
+                    covered_boundaries = Some(observed_points);
+                    break;
+                }
+            }
+        }
+        let covered_boundaries = covered_boundaries
+            .expect("run_job_now boundary sweep did not finish within 256 points");
+
+        // Phase 2: raw Poll::Pending sweep.
+        for target in 1..=256 {
+            let (_dir, services) = services().await;
+            services
+                .store()
+                .ensure_keyed_job(KIND, KEY, Duration::from_secs(60), Some(HOUR), None)
+                .await
+                .unwrap();
+
+            let handle = CancelPointHandle::observe();
             let outcome = cancel_after_pending(
-                intent_store::with_cancel_points(services.run_job_now(
+                handle.run(services.run_job_now(
                     KIND,
                     KEY,
                     JobClass::Upkeep,
@@ -1576,43 +1831,13 @@ mod cancel_safety {
 
             match outcome {
                 CancelOutcome::Cancelled { pending_polls } => {
-                    cancelled_points = pending_polls;
-                    wait_no_live_leases(
+                    verify_run_job_now_takeover(
                         &services,
-                        &format!("run_job_now cancel at waiting point #{pending_polls}"),
+                        KIND,
+                        KEY,
+                        &format!("pending #{pending_polls}"),
                     )
                     .await;
-                    let status = services
-                        .store()
-                        .job_status(KIND, KEY)
-                        .await
-                        .unwrap()
-                        .expect("periodic keyed row remains");
-                    assert_eq!(status.state, JobState::Scheduled);
-
-                    // Another runner can take and run it at once.
-                    let successor = Services::new_isolated(services.store().clone());
-                    let ran = successor
-                        .run_job_now(
-                            KIND,
-                            KEY,
-                            JobClass::Upkeep,
-                            true,
-                            |_| true,
-                            |_| std::future::ready(Ok((JobNext::Period, ()))),
-                        )
-                        .await
-                        .unwrap();
-                    assert_eq!(
-                        ran,
-                        Some(()),
-                        "successor could not run job at once after cancel at #{pending_polls}"
-                    );
-                    let after = successor.store().live_leases_for_tests().await.unwrap();
-                    assert!(
-                        after.is_empty(),
-                        "successor leaked leases after cancel at #{pending_polls}: {after:?}"
-                    );
                 }
                 CancelOutcome::Finished { output, .. } => {
                     assert_eq!(output.unwrap(), Some(()));
@@ -1621,9 +1846,10 @@ mod cancel_safety {
                         live.is_empty(),
                         "finished run_job_now leaked leases: {live:?}"
                     );
-                    assert!(
-                        cancelled_points >= 1,
-                        "run_job_now should have hit at least one waiting point"
+                    assert_boundaries_covered(
+                        "run_job_now (raw-pending verification)",
+                        &covered_boundaries,
+                        &handle.seen(),
                     );
                     return;
                 }
@@ -1633,13 +1859,97 @@ mod cancel_safety {
     }
 
     /// Cancelling `Services::run_job_now` across a multi-await `run` closure:
-    /// every waiting point outside `run` releases the lease immediately, while
-    /// a drop while `run` is in flight intentionally leaves the lease to lapse.
+    /// every boundary and waiting point outside `run` releases the lease
+    /// immediately, while a drop while `run` is in flight intentionally leaves
+    /// the lease to lapse.
     #[tokio::test]
     async fn run_job_now_with_async_run_preserves_in_flight_lease_contract() {
         const KIND: &str = "test.run-now-async";
         const KEY: &str = "k1";
 
+        // Phase 1: stable instrumented boundaries.
+        let mut saw_outside_boundary = 0usize;
+        let mut saw_in_flight_boundary = 0usize;
+        let mut cancelled_boundaries = Vec::new();
+        let mut covered_boundaries = None;
+        for target in 1..=256 {
+            let (_dir, services) = services().await;
+            services
+                .store()
+                .ensure_keyed_job(KIND, KEY, Duration::ZERO, Some(HOUR), None)
+                .await
+                .unwrap();
+            let in_flight = Arc::new(AtomicBool::new(false));
+            let in_flight_run = Arc::clone(&in_flight);
+
+            let outcome = cancel_at_point_local(
+                services.run_job_now(
+                    KIND,
+                    KEY,
+                    JobClass::Upkeep,
+                    true,
+                    |_| true,
+                    move |_| async move {
+                        in_flight_run.store(true, Ordering::SeqCst);
+                        cancel_point("test.in_flight_run").await;
+                        tokio::task::yield_now().await;
+                        in_flight_run.store(false, Ordering::SeqCst);
+                        Ok((JobNext::Period, ()))
+                    },
+                ),
+                target,
+            )
+            .await;
+
+            match outcome {
+                CancelPointOutcome::Cancelled { point } => {
+                    if in_flight.load(Ordering::SeqCst) {
+                        saw_in_flight_boundary += 1;
+                        for _ in 0..10 {
+                            tokio::task::yield_now().await;
+                        }
+                        let live = services.store().live_leases_for_tests().await.unwrap();
+                        assert_eq!(
+                            live,
+                            vec![(format!("job.{KIND}"), KEY.to_owned())],
+                            "in-flight run drop at {point} must keep its lease"
+                        );
+                    } else {
+                        saw_outside_boundary += 1;
+                        wait_no_live_leases(
+                            &services,
+                            &format!("run_job_now outside-run cancel at {point}"),
+                        )
+                        .await;
+                    }
+                    cancelled_boundaries.push(point);
+                }
+                CancelPointOutcome::Finished {
+                    output,
+                    observed_points,
+                } => {
+                    assert_eq!(output.unwrap(), Some(()));
+                    let live = services.store().live_leases_for_tests().await.unwrap();
+                    assert!(live.is_empty());
+                    assert_boundaries_covered(
+                        "run_job_now_with_async_run",
+                        &cancelled_boundaries,
+                        &observed_points,
+                    );
+                    assert!(
+                        saw_outside_boundary >= 1,
+                        "must test boundaries outside run"
+                    );
+                    assert!(saw_in_flight_boundary >= 1, "must test boundary inside run");
+                    covered_boundaries = Some(observed_points);
+                    break;
+                }
+            }
+        }
+        let covered_boundaries = covered_boundaries
+            .expect("run_job_now_with_async_run boundary sweep did not finish within 256 points");
+
+        // Phase 2: raw Poll::Pending sweep.
         let mut saw_outside = 0usize;
         let mut saw_in_flight = 0usize;
         for target in 1..=256 {
@@ -1652,8 +1962,9 @@ mod cancel_safety {
             let in_flight = Arc::new(AtomicBool::new(false));
             let in_flight_run = Arc::clone(&in_flight);
 
+            let handle = CancelPointHandle::observe();
             let outcome = cancel_after_pending(
-                intent_store::with_cancel_points(services.run_job_now(
+                handle.run(services.run_job_now(
                     KIND,
                     KEY,
                     JobClass::Upkeep,
@@ -1661,6 +1972,7 @@ mod cancel_safety {
                     |_| true,
                     move |_| async move {
                         in_flight_run.store(true, Ordering::SeqCst);
+                        cancel_point("test.in_flight_run").await;
                         tokio::task::yield_now().await;
                         tokio::task::yield_now().await;
                         in_flight_run.store(false, Ordering::SeqCst);
@@ -1698,6 +2010,11 @@ mod cancel_safety {
                     assert_eq!(output.unwrap(), Some(()));
                     let live = services.store().live_leases_for_tests().await.unwrap();
                     assert!(live.is_empty());
+                    assert_boundaries_covered(
+                        "run_job_now_with_async_run (raw-pending verification)",
+                        &covered_boundaries,
+                        &handle.seen(),
+                    );
                     assert!(saw_outside >= 1, "must test awaits outside run");
                     assert!(saw_in_flight >= 1, "must test awaits inside run");
                     return;
@@ -1705,5 +2022,90 @@ mod cancel_safety {
             }
         }
         panic!("run_job_now_with_async_run did not finish within 256 points");
+    }
+
+    struct VariableEarlyWaitJob {
+        early_pends: usize,
+        stage: Arc<AtomicUsize>,
+    }
+
+    impl JobHandler for VariableEarlyWaitJob {
+        fn spec(&self) -> JobSpec {
+            JobSpec::periodic("test.variable-early-wait", HOUR)
+        }
+
+        fn run(&self, _ctx: JobContext) -> JobFuture {
+            let early_pends = self.early_pends;
+            let stage = Arc::clone(&self.stage);
+            Box::pin(async move {
+                for _ in 0..early_pends {
+                    tokio::task::yield_now().await;
+                }
+                stage.store(1, Ordering::SeqCst);
+                cancel_point("handler.commit_boundary").await;
+                stage.store(2, Ordering::SeqCst);
+                Ok(JobNext::Period)
+            })
+        }
+    }
+
+    /// Regression (PR #4335 review): even when an early async wait varies its
+    /// `Poll::Pending` count between fresh iterations (3 pending polls on early
+    /// runs, dropping to 1 on later runs), `sweep_job_handler_cancellations`
+    /// must still deterministically cancel at a later instrumented boundary
+    /// instead of finishing early on a faster run.
+    #[tokio::test]
+    async fn handler_sweep_covers_late_boundary_when_early_pending_count_varies() {
+        let cancelled_at_commit = Arc::new(AtomicBool::new(false));
+        let report = sweep_job_handler_cancellations(
+            JobCancelConfig::default(),
+            |step_index| async move {
+                let (dir, services) = services().await;
+                let early_pends = if step_index <= 2 { 3 } else { 1 };
+                let stage = Arc::new(AtomicUsize::new(0));
+                let handler = Arc::new(VariableEarlyWaitJob {
+                    early_pends,
+                    stage: Arc::clone(&stage),
+                });
+                JobCancelCase {
+                    services,
+                    make_successor: sync_successor(Services::new_isolated),
+                    handler,
+                    key: String::new(),
+                    context: (dir, stage),
+                }
+            },
+            |_services, ctx, cancelled_at, _status| {
+                let flag = Arc::clone(&cancelled_at_commit);
+                async move {
+                    if matches!(
+                        &cancelled_at,
+                        CancelledAt::Boundary(point) if point.label == "handler.commit_boundary"
+                    ) {
+                        assert_eq!(
+                            ctx.1.load(Ordering::SeqCst),
+                            1,
+                            "must drop right at handler.commit_boundary before stage 2"
+                        );
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+            },
+            |_services, _ctx, _point| async {},
+        )
+        .await;
+
+        assert!(
+            cancelled_at_commit.load(Ordering::SeqCst),
+            "sweep_job_handler_cancellations must cancel at handler.commit_boundary despite \
+             variable early Poll::Pending counts"
+        );
+        assert_eq!(
+            report.covered_boundaries,
+            vec![CancelPointId {
+                ordinal: 1,
+                label: "handler.commit_boundary",
+            }]
+        );
     }
 }

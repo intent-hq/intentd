@@ -678,7 +678,7 @@ impl crate::SqliteStore {
                 .acquire_capped_by(lease, |scope| scopes.iter().any(|s| s == scope), cap);
         #[cfg(any(test, feature = "test-support"))]
         if token.is_some() {
-            crate::cancel_point::maybe_yield().await;
+            crate::cancel_point::mark("store.class_job_lease_acquire.after").await;
         }
         Ok(token)
     }

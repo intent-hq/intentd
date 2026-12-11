@@ -16,9 +16,10 @@
 //! `<Type>` appears inside a `#[tokio::test]` function in
 //! `crates/intent-app/tests/job_cancel_safety.rs` whose body calls
 //! `sweep_job_handler_cancellations`. Also verifies `jobs/tests.rs` has
-//! `#[tokio::test]` functions calling `cancel_after_pending` on both
-//! `runner.pass()` and `run_job_now`. No opt-out marker: every registered job
-//! handler must be cancel-safe.
+//! `#[tokio::test]` functions calling both `cancel_at_point_local` (or
+//! `cancel_at_point`) and `cancel_after_pending` on both `runner.pass()` and
+//! `run_job_now`. No opt-out marker: every registered job handler must be
+//! cancel-safe.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -226,8 +227,13 @@ fn runner_take_and_run_job_now_have_cancel_safety_sweeps() {
     let src = fs::read_to_string(&jobs_tests).expect("read jobs/tests.rs");
     let bodies = tokio_test_bodies(&src);
 
+    let has_boundary_sweep = |body: &[Token]| {
+        body_calls(body, "cancel_at_point_local") || body_calls(body, "cancel_at_point")
+    };
+
     let has_runner_pass_sweep = bodies.iter().any(|(_, body)| {
-        body_calls(body, "cancel_after_pending")
+        has_boundary_sweep(body)
+            && body_calls(body, "cancel_after_pending")
             && body
                 .windows(3)
                 .any(|w| w[0].text == "runner" && w[1].text == "." && w[2].text == "pass")
@@ -235,16 +241,18 @@ fn runner_take_and_run_job_now_have_cancel_safety_sweeps() {
     assert!(
         has_runner_pass_sweep,
         "crates/intent-services/src/jobs/tests.rs must keep a #[tokio::test] sweeping \
-         cancel_after_pending over runner.pass() (intentd#4309)"
+         both cancel_at_point[_local] and cancel_after_pending over runner.pass() (intentd#4309)"
     );
 
     let has_run_job_now_sweep = bodies.iter().any(|(_, body)| {
-        body_calls(body, "cancel_after_pending") && body_calls(body, "run_job_now")
+        has_boundary_sweep(body)
+            && body_calls(body, "cancel_after_pending")
+            && body_calls(body, "run_job_now")
     });
     assert!(
         has_run_job_now_sweep,
         "crates/intent-services/src/jobs/tests.rs must keep a #[tokio::test] sweeping \
-         cancel_after_pending over run_job_now (intentd#4315)"
+         both cancel_at_point[_local] and cancel_after_pending over run_job_now (intentd#4315)"
     );
 }
 
