@@ -14,9 +14,10 @@ pub(crate) const ORIGIN_HEADER: &str = "Intent-Origin";
 /// The subject of `tenant`'s envelopes. Hex keeps any tenant id one valid
 /// NATS token; `v1` is the envelope version.
 pub(crate) fn subject(tenant: &str) -> String {
+    use std::fmt::Write as _;
     let mut subject = String::from("intentd.ev.v1.t_");
     for byte in tenant.as_bytes() {
-        subject.push_str(&format!("{byte:02x}"));
+        let _ = write!(subject, "{byte:02x}");
     }
     subject
 }
@@ -104,7 +105,7 @@ pub(crate) fn decode(payload: &[u8]) -> Option<(Head, RemoteBody)> {
         (Kind::Transient, _) => None,
     };
     let body = match serde_json::from_slice::<WithEvent>(payload) {
-        Ok(WithEvent { event: Some(event) }) => RemoteBody::Event(event, link),
+        Ok(WithEvent { event: Some(event) }) => RemoteBody::Event(Box::new(event), link),
         Ok(WithEvent { event: None }) | Err(_) => match link {
             Some(link) if link.prev.is_some() => RemoteBody::Reference(link),
             _ => RemoteBody::Undecodable,

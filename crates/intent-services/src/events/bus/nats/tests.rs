@@ -142,7 +142,7 @@ async fn nats_fabric_fence_boundary_tracks_publishes() {
     let fabric = start(Arc::new(FakeLog::default()), &link, &tenant())
         .await
         .unwrap();
-    contract::fence_boundary_tracks_publishes(Arc::new(fabric));
+    contract::fence_boundary_tracks_publishes(&fabric);
 }
 
 /// Two processes on one NATS server see each other's durable events in seq

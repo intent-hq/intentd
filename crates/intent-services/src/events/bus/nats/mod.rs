@@ -2,7 +2,7 @@
 //! serving a tenant sees the tenant's events, whichever process published
 //! them (monorepo `docs/ARCHITECTURE.md`, design note N0).
 //!
-//! Core NATS, not JetStream: Postgres stays the only durable log. One
+//! Core NATS, not `JetStream`: Postgres stays the only durable log. One
 //! connection per process ([`NatsLink`]), shared by every tenant bus, with
 //! one subscription per tenant on [`wire::subject`]. Each tenant's bus is a
 //! [`SequencedFabric`]: this process's envelopes go on the local ring first

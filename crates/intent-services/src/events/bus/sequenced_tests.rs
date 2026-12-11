@@ -53,7 +53,11 @@ fn hub(
             let BroadcastEvent::Public(event, link, _) = out.envelope.as_ref() else {
                 panic!("only public envelopes leave a process");
             };
-            to.receive(&origin, out.oseq, RemoteBody::Event(event.clone(), *link));
+            to.receive(
+                &origin,
+                out.oseq,
+                RemoteBody::Event(Box::new(event.clone()), *link),
+            );
         }
     })
 }
@@ -91,7 +95,7 @@ async fn sequenced_fabric_cursor_counts_prior_publishes_and_preserves_order() {
 #[tokio::test]
 async fn sequenced_fabric_fence_boundary_tracks_publishes() {
     let (fabric, _outbound) = fabric(&Arc::new(FakeLog::default())).await;
-    contract::fence_boundary_tracks_publishes(Arc::new(fabric));
+    contract::fence_boundary_tracks_publishes(&fabric);
 }
 
 /// Two processes over one log see each other's durable events in seq

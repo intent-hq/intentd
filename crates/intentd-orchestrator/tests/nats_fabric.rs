@@ -19,6 +19,8 @@ use intentd_test_support::nats::NatsServer;
 
 const WAIT: Duration = Duration::from_secs(30);
 const KIND: &str = "note:updated";
+/// Events each process publishes in the two-process test.
+const EACH: usize = 25;
 
 async fn pool() -> Option<PgPool> {
     let Ok(url) = std::env::var("INTENT_STORE_TEST_PG_URL") else {
@@ -133,7 +135,6 @@ async fn two_buses_on_one_nats_server_see_each_others_durable_events_in_seq_orde
     let mut sub_a = bus_a.subscribe(SubscriptionFilter::default());
     let mut sub_b = bus_b.subscribe(SubscriptionFilter::default());
 
-    const EACH: usize = 25;
     let writers = [("a", bus_a.clone()), ("b", bus_b.clone())].map(|(name, bus)| {
         let ws = ws.clone();
         tokio::spawn(async move {

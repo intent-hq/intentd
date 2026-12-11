@@ -88,17 +88,17 @@ fn event(id: &str) -> Event {
     }
 }
 
-fn link(seq: EventSeq, prev: EventSeq) -> Option<EventLink> {
-    Some(EventLink {
+fn link(seq: EventSeq, prev: EventSeq) -> EventLink {
+    EventLink {
         seq,
         prev: Some(prev),
-    })
+    }
 }
 
 fn local_durable(id: &str, seq: EventSeq, prev: EventSeq) -> Arc<BroadcastEvent> {
     Arc::new(BroadcastEvent::Public(
         event(id),
-        link(seq, prev),
+        Some(link(seq, prev)),
         EnvelopeOrigin::Local,
     ))
 }
@@ -112,11 +112,11 @@ fn local_transient(id: &str) -> Arc<BroadcastEvent> {
 }
 
 fn durable(id: &str, seq: EventSeq, prev: EventSeq) -> RemoteBody {
-    RemoteBody::Event(event(id), link(seq, prev))
+    RemoteBody::Event(Box::new(event(id)), Some(link(seq, prev)))
 }
 
 fn transient(id: &str) -> RemoteBody {
-    RemoteBody::Event(event(id), None)
+    RemoteBody::Event(Box::new(event(id)), None)
 }
 
 fn origin(name: &str) -> Arc<str> {
@@ -197,7 +197,7 @@ async fn missing_prev_is_repaired_from_the_log_after_the_grace_time() {
     );
     assert_eq!(seq.due(Instant::now()), None);
     assert_eq!(seq.next_wake(), Some(Instant::now() + GAP_GRACE));
-    tokio::time::advance(GAP_GRACE - Duration::from_millis(1)).await;
+    tokio::time::advance(GAP_GRACE.checked_sub(Duration::from_millis(1)).unwrap()).await;
     assert_eq!(seq.due(Instant::now()), None, "the grace time is not over");
     tokio::time::advance(Duration::from_millis(1)).await;
     assert_eq!(
@@ -373,7 +373,7 @@ async fn a_reference_is_read_from_the_log_at_once() {
     seq.remote(
         &origin("b"),
         1,
-        RemoteBody::Reference(link(11, 10).unwrap()),
+        RemoteBody::Reference(link(11, 10)),
         &ring,
         Instant::now(),
     );

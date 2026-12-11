@@ -101,7 +101,7 @@ pub fn request_writes_from_env(raw: Option<&str>) -> Result<bool, String> {
 /// ([`nats_from_env`]).
 pub const NATS_URL_ENV: &str = "INTENTD_NATS_URL";
 
-/// Optional path to the `.creds` file (JWT and NKey) for [`NATS_URL_ENV`].
+/// Optional path to the `.creds` file (JWT and `NKey`) for [`NATS_URL_ENV`].
 pub const NATS_CREDS_ENV: &str = "INTENTD_NATS_CREDS";
 
 /// The NATS config from [`NATS_URL_ENV`] and [`NATS_CREDS_ENV`]'s values:

@@ -83,7 +83,7 @@ pub(crate) trait Ring {
 /// A remote envelope as the transport decoded it.
 pub(crate) enum RemoteBody {
     /// An event with its chain link (`None` when transient).
-    Event(Event, Option<EventLink>),
+    Event(Box<Event>, Option<EventLink>),
     /// A durable event too large for the transport: its row is in the log.
     Reference(EventLink),
     /// A message the transport could not decode: counted as lost.
@@ -354,7 +354,7 @@ impl Sequencer {
         }
         queue.push_back(match body {
             RemoteBody::Event(event, link) => Entry::Envelope(Arc::new(BroadcastEvent::Public(
-                event,
+                *event,
                 link,
                 EnvelopeOrigin::Remote(Arc::clone(origin)),
             ))),
@@ -499,12 +499,13 @@ impl Sequencer {
             self.cursor = Some(self.cursor.map_or(seq, |cursor| cursor.max(seq)));
             self.drain(ring, now);
         }
-        if reached || last == Some(upto) || exhausted || last.is_none() {
-            self.cursor = Some(self.cursor.map_or(upto, |cursor| cursor.max(upto)));
-            self.drain(ring, now);
-            LogProgress::Done
-        } else {
-            LogProgress::More(last.expect("a page row"))
+        match last {
+            Some(last) if !reached && last != upto && !exhausted => LogProgress::More(last),
+            _ => {
+                self.cursor = Some(self.cursor.map_or(upto, |cursor| cursor.max(upto)));
+                self.drain(ring, now);
+                LogProgress::Done
+            }
         }
     }
 
@@ -562,10 +563,7 @@ impl Sequencer {
             let mut moved = false;
             let sources: Vec<Source> = self.queues.keys().cloned().collect();
             for source in sources {
-                loop {
-                    let Some(queue) = self.queues.get_mut(&source) else {
-                        break;
-                    };
+                while let Some(queue) = self.queues.get_mut(&source) {
                     let Some(head) = queue.front() else { break };
                     match step(head, self.cursor) {
                         Step::Place => {

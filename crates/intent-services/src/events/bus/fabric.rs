@@ -268,7 +268,7 @@ pub(crate) mod contract {
 
     /// A fence captured through the trait object resolves against the same
     /// cursor the fabric advances on publish.
-    pub(crate) fn fence_boundary_tracks_publishes(fabric: Arc<dyn EventFabric>) {
+    pub(crate) fn fence_boundary_tracks_publishes(fabric: &dyn EventFabric) {
         let (_rx, _cursor, fence, mut controls) = fabric.receiver();
         fabric.publish(event("a"));
         fabric.publish(event("b"));
@@ -293,6 +293,6 @@ mod tests {
 
     #[test]
     fn local_fabric_fence_boundary_tracks_publishes() {
-        contract::fence_boundary_tracks_publishes(Arc::new(LocalFabric::with_capacity(8)));
+        contract::fence_boundary_tracks_publishes(&LocalFabric::with_capacity(8));
     }
 }
