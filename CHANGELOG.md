@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.421] - 2026-12-11
+
+### 🚀 Features
+
+- *(orchestrator)* Replicas report the owner's agent counts ([#4346](https://github.com/intent-hq/intentd/pull/4346))
+- Add intentd uninstall and enforce daemon.mode transition guards ([#4336](https://github.com/intent-hq/intentd/pull/4336))
+
+
 ## [0.11.420] - 2026-12-11
 
 ### 🔧 Refactor
