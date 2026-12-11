@@ -132,7 +132,7 @@ pub trait MachineAgents: Send + Sync {
     fn push_wip<'a>(
         &'a self,
         id: &'a AgentId,
-        wait: Duration,
+        wait: Option<Duration>,
     ) -> BoxFuture<'a, Result<PushWipResult>>;
     fn checkout_read(
         &self,
@@ -368,7 +368,7 @@ impl MachineAgents for RemoteNode {
     fn push_wip<'a>(
         &'a self,
         id: &'a AgentId,
-        wait: Duration,
+        wait: Option<Duration>,
     ) -> BoxFuture<'a, Result<PushWipResult>> {
         Box::pin(RemoteNode::push_wip(self, id, wait))
     }

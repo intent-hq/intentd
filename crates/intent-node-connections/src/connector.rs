@@ -2503,13 +2503,18 @@ impl RemoteNode {
     }
 
     /// Ask the machine to push `agent_id`'s checkout now (`pushWip`,
-    /// nodeProtocol 13) and wait up to `wait` for its answer.
+    /// nodeProtocol 13) and wait for its answer: up to `wait` when given,
+    /// else until it answers or the link drops.
     ///
     /// # Errors
     ///
     /// As [`RemoteNode::connect`]; `node-link-timeout` when the machine
-    /// does not answer in time.
-    pub async fn push_wip(&self, agent_id: &AgentId, wait: Duration) -> Result<PushWipResult> {
+    /// does not answer within `wait`; `node-link-closed` when the link drops.
+    pub async fn push_wip(
+        &self,
+        agent_id: &AgentId,
+        wait: Option<Duration>,
+    ) -> Result<PushWipResult> {
         let request_id = intent_core::node_link::LinkId::new_v4();
         let (tx, rx) = oneshot::channel();
         lock(&self.shared.push_waiters).insert(request_id, tx);
@@ -2521,15 +2526,16 @@ impl RemoteNode {
                     agent_id: agent_id.clone(),
                 }))
                 .await?;
-            tokio::time::timeout(wait, rx)
-                .await
-                .map_err(|_| {
+            let reply = match wait {
+                Some(wait) => tokio::time::timeout(wait, rx).await.map_err(|_| {
                     Error::Internal(format!(
                         "{}: the machine did not answer the push request",
                         link::codes::TIMEOUT
                     ))
-                })?
-                .map_err(|_| Error::Internal(link::codes::CLOSED.into()))
+                })?,
+                None => rx.await,
+            };
+            reply.map_err(|_| Error::Internal(link::codes::CLOSED.into()))
         }
         .await;
         lock(&self.shared.push_waiters).remove(&request_id);

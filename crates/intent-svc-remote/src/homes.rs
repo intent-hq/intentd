@@ -277,7 +277,7 @@ pub(crate) async fn leave_moved_home(
     let (base, pins) = crate::launch::blocking(move || {
         let git = git.as_ref();
         clear_wip(git, &checkout, &agent, &pins)?;
-        let copied = crate::launch::copy_work(git, &checkout, &home, &agent, pins.clone())?;
+        let copied = crate::launch::copy_work(git, &checkout, &home, Some(&agent), pins.clone())?;
         let (base, pins) = copied.unwrap_or_else(|| {
             tracing::warn!(
                 "the moved home has no saved head; the agent starts from the workspace's checkout"

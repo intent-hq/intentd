@@ -1003,9 +1003,10 @@ otherwise it goes to the first row that can take it, by the order or by **Least 
 Naming a machine always starts it there. Older versions may differ: they kept a remote agent's
 sub-agents on its machine even when it was full. An agent can ask for an **isolated** sub-agent when
 parallel sub-agents would edit the same files or run colliding builds: it gets
-its own checkout, started from a copy of the parent's work, on the parent's machine or sandbox
-or the first other row that can take it, and its commits come back on its own refs. Only the
-files are separate: agents on the same computer still share its ports and dev servers. On **This
+its own checkout, started from the parent's commits, on the parent's machine or sandbox or the
+first other row that can take it, and its commits come back on its own refs. The parent's
+uncommitted changes are not copied, so it commits what the sub-agent needs first; older versions
+may differ (they copied them too). Only the files are separate: agents on the same computer still share its ports and dev servers. On **This
 computer** it runs in a second Intent process that the app starts; it uses the same sign-ins.
 Its agents show **This computer (isolated)** as their machine, but it is part of **This
 computer**: it has no row in the runner list, and **Start on** does not offer it. Older versions

@@ -6948,8 +6948,7 @@ impl Services {
                 .filter(|parent| plan.isolated && Self::created_by_local_parent(Some(parent)))
             {
                 // A local parent works in the workspace checkout: its
-                // isolated child starts from that checkout's commit and
-                // uncommitted changes.
+                // isolated child starts from that checkout's commit.
                 view.parent_work = Some(intent_core::remote_launch::ParentWork {
                     agent_id: parent.clone(),
                     copied: None,

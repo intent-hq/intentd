@@ -698,16 +698,16 @@ pub fn sub_agent_notice(
     let short = view.base_commit.get(..12).unwrap_or(&view.base_commit);
     let start = match work.copied {
         Some(ParentWorkCopy::Pushed) => format!(
-            "starts from its parent's work: commit {short} with the parent's uncommitted changes, saved when the agent was created"
+            "starts from its parent's commits: commit {short}, saved when its checkout was set up"
         ),
         Some(ParentWorkCopy::LastPush) => format!(
-            "starts from its parent's last saved work: commit {short} with the uncommitted changes the parent's machine last pushed (it could not push again now)"
+            "starts from its parent's last pushed commit {short} (the parent's machine could not push now)"
         ),
-        // A copy not taken yet: the create takes it before it returns,
+        // A copy not taken yet: the create reads it before it returns,
         // also for a cloud sandbox that starts after.
-        None if work.workspace => "starts from its parent's work: the parent's commit and uncommitted changes".to_owned(),
-        // Not copied yet, or the parent had saved nothing.
-        None => "starts from its parent's last saved work, or the workspace's last commit if the parent has saved none".to_owned(),
+        None if work.workspace => "starts from its parent's last commit".to_owned(),
+        // Not copied yet, or the parent had pushed nothing.
+        None => "starts from its parent's last pushed commit, or the workspace's last commit if the parent has pushed none".to_owned(),
     };
     // A parent on another machine reads only its own refs there.
     let head = format!("refs/intent/ws/{workspace_id}/agents/{agent_id}/head");
@@ -728,7 +728,37 @@ pub fn sub_agent_notice(
         )
     };
     Some(format!(
-        "The agent runs on execution node \"{node_name}\" in its own checkout and {start}. Later work of either agent is not shared. {back}"
+        "The agent runs on execution node \"{node_name}\" in its own checkout and {start}. {NOT_COPIED} Later work of either agent is not shared. {back}"
+    ))
+}
+
+/// What a sub-agent's notice says about uncommitted changes: only commits
+/// are copied, so the parent commits first.
+const NOT_COPIED: &str =
+    "Uncommitted changes are not copied: commit what a sub-agent needs before you create it.";
+
+/// A sub-agent's own note on where its checkout starts, for its
+/// instructions: only for one in a checkout of its own that starts from its
+/// parent's commits, else `None`.
+#[must_use]
+pub fn child_start_note(
+    view: &RemotePlacementView,
+    workspace_id: &str,
+    agent_id: &str,
+) -> Option<String> {
+    if view.home_checkout.is_some() || view.shared_checkout_of.is_some() {
+        return None;
+    }
+    let work = view.parent_work.as_ref()?;
+    let at = match work.copied {
+        Some(_) => format!(
+            " (commit {})",
+            view.base_commit.get(..12).unwrap_or(&view.base_commit)
+        ),
+        None => String::new(),
+    };
+    Some(format!(
+        "You work in a checkout of your own. It starts from your parent's commits{at}; your parent's uncommitted changes are not in it. Your commits reach your parent on `refs/intent/ws/{workspace_id}/agents/{agent_id}/head` after each `ws.git.commit`, before each `ws.agent.reportToParent` and at the end of each turn."
     ))
 }
 
@@ -771,7 +801,10 @@ mod tests {
         });
         let notice = sub_agent_notice(&view, "ws-1", "agent-child", false).expect("a notice");
         assert!(notice.contains("in its own checkout"), "{notice}");
-        assert!(notice.contains("uncommitted changes"), "{notice}");
+        assert!(
+            notice.contains("Uncommitted changes are not copied"),
+            "{notice}"
+        );
         assert!(!notice.contains("not carried"), "{notice}");
         assert!(
             notice.contains("git merge refs/intent/ws/ws-1/agents/agent-child/head"),
@@ -823,6 +856,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A sub-agent starts from its parent's commits only, wherever either
+    /// runs: every notice says so and tells the parent to commit first; the
+    /// child's own note says the same (user decision, 2026-12-11).
+    #[test]
+    fn only_commits_are_copied_and_both_agents_are_told() {
+        for copied in [
+            None,
+            Some(ParentWorkCopy::Pushed),
+            Some(ParentWorkCopy::LastPush),
+        ] {
+            for (workspace, home) in [
+                (true, None),
+                (false, None),
+                (false, Some(crate::HomeId::from("home-1"))),
+            ] {
+                let view = own_checkout_view(ParentWork {
+                    agent_id: crate::AgentId::from("agent-parent"),
+                    copied,
+                    workspace,
+                    home,
+                });
+                let notice =
+                    sub_agent_notice(&view, "ws-1", "agent-child", false).expect("a notice");
+                assert!(
+                    notice.contains("Uncommitted changes are not copied")
+                        && notice.contains("commit what a sub-agent needs"),
+                    "{copied:?}: {notice}"
+                );
+                assert!(
+                    !notice.contains("with the parent's uncommitted"),
+                    "{notice}"
+                );
+                let note = child_start_note(&view, "ws-1", "agent-child").expect("a note");
+                assert!(note.contains("checkout of your own"), "{note}");
+                assert!(note.contains("uncommitted changes are not in it"), "{note}");
+                assert!(
+                    note.contains("refs/intent/ws/ws-1/agents/agent-child/head"),
+                    "{note}"
+                );
+                assert_eq!(
+                    note.contains("5ce732947ed4"),
+                    copied.is_some(),
+                    "a copied commit is named: {note}"
+                );
+            }
+        }
+    }
+
+    /// Only a sub-agent in a checkout of its own gets the note: one in its
+    /// parent's checkout or the home's sees their changes as they happen.
+    #[test]
+    fn a_child_in_a_shared_checkout_gets_no_start_note() {
+        let work = ParentWork {
+            agent_id: crate::AgentId::from("agent-parent"),
+            copied: None,
+            workspace: false,
+            home: None,
+        };
+        let mut shared = own_checkout_view(work.clone());
+        shared.shared_checkout_of = Some(crate::AgentId::from("agent-parent"));
+        assert_eq!(child_start_note(&shared, "ws-1", "agent-child"), None);
+        let mut home = own_checkout_view(work);
+        home.home_checkout = Some(crate::HomeId::from("home-1"));
+        assert_eq!(child_start_note(&home, "ws-1", "agent-child"), None);
+        let mut top = own_checkout_view(ParentWork {
+            agent_id: crate::AgentId::from("x"),
+            copied: None,
+            workspace: false,
+            home: None,
+        });
+        top.parent_work = None;
+        assert_eq!(child_start_note(&top, "ws-1", "agent-child"), None);
     }
 
     /// Agents share a machine only once both are on it: a parent and a
