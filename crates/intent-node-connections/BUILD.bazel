@@ -7,13 +7,10 @@ exports_files(["Cargo.toml"])
 
 _SRCS = glob(["src/**/*.rs"])
 
-_DEPS = [
-    "//crates/intent-acp",
+_SHARED_DEPS = [
     "//crates/intent-core",
     "//crates/intent-git",
-    "//crates/intent-node-link",
     "//crates/intent-pty",
-    "//crates/intent-store",
 ] + all_crate_deps(normal = True)
 
 rust_library(
@@ -24,7 +21,11 @@ rust_library(
     edition = "2021",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     version = "0.11.417",
-    deps = _DEPS,
+    deps = _SHARED_DEPS + [
+        "//crates/intent-acp",
+        "//crates/intent-node-link",
+        "//crates/intent-store",
+    ],
 )
 
 rust_library(
@@ -36,7 +37,10 @@ rust_library(
     edition = "2021",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     version = "0.11.417",
-    deps = _DEPS + [
+    deps = _SHARED_DEPS + [
+        "//crates/intent-acp:intent_acp_test_hooks",
+        "//crates/intent-node-link:intent_node_link_test_support",
+        "//crates/intent-store:intent_store_test_support",
         "//crates/intentd-test-support",
     ],
 )

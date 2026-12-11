@@ -5,21 +5,42 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
+_SRCS = glob(["src/**/*.rs"])
+
+_SHARED_DEPS = [
+    "//crates/intent-core",
+] + all_crate_deps(normal = True)
+
 rust_library(
     name = "intent-app",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = _SRCS,
     aliases = aliases(),
     crate_name = "intent_app",
     edition = "2021",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     version = "0.11.417",
-    deps = [
-        "//crates/intent-core",
+    deps = _SHARED_DEPS + [
         "//crates/intent-services",
         "//crates/intent-svc-remote",
         "//crates/intent-svc-runtime",
         "//crates/intent-svc-transfer",
-    ] + all_crate_deps(normal = True),
+    ],
+)
+
+rust_library(
+    name = "intent_app_for_test",
+    srcs = _SRCS,
+    aliases = aliases(),
+    crate_name = "intent_app",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _SHARED_DEPS + [
+        "//crates/intent-services:intent_services_test_hooks",
+        "//crates/intent-svc-remote:intent_svc_remote_for_test",
+        "//crates/intent-svc-runtime:intent_svc_runtime_for_test",
+        "//crates/intent-svc-transfer:intent_svc_transfer_for_test",
+    ],
 )
 
 rust_test(
@@ -28,14 +49,14 @@ rust_test(
         normal_dev = True,
         proc_macro_dev = True,
     ),
-    crate = ":intent-app",
+    crate = ":intent_app_for_test",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     deps = [
         "//crates/intent-linear",
         "//crates/intent-sentry",
         "//crates/intent-sourcecontrol",
-        "//crates/intent-store",
-        "//crates/intent-transport",
+        "//crates/intent-store:intent_store_test_support",
+        "//crates/intent-transport:intent_transport_for_test",
         "//crates/intentd-test-support",
     ] + all_crate_deps(normal_dev = True),
 )

@@ -13,6 +13,7 @@ bazel_dep(name = "platforms", version = "1.1.0")
 # apple_support MUST come before rules_cc for proper toolchain selection on macOS
 bazel_dep(name = "apple_support", version = "2.12.0")
 bazel_dep(name = "rules_cc", version = "0.2.28")
+bazel_dep(name = "rules_foreign_cc", version = "0.16.0")
 bazel_dep(name = "rules_rust", version = "0.75.0")
 
 ###############################################################################
@@ -103,6 +104,7 @@ crate.from_cargo(
 )
 crate.annotation(
     build_script_env = {
+        "CMAKE": "$${pwd}/$(CMAKE)",
         "GGML_AVX": "ON",
         "GGML_AVX2": "ON",
         "GGML_BMI2": "ON",
@@ -112,7 +114,21 @@ crate.annotation(
         "GGML_SSE42": "ON",
         "WHISPER_DONT_GENERATE_BINDINGS": "1",
     },
+    build_script_toolchains = [
+        "@rules_foreign_cc//toolchains:current_cmake_toolchain",
+    ],
     crate = "whisper-rs-sys",
+    repositories = ["crates"],
+)
+# openssl-src locates its bundled openssl/ tree via compile-time
+# env!("CARGO_MANIFEST_DIR"), which points at the gone compile sandbox when
+# openssl-sys's build script runs. Stage openssl/** into build-script runfiles
+# via data_glob and resolve it alongside runtime CARGO_MANIFEST_DIR.
+crate.annotation(
+    crate = "openssl-src",
+    data_glob = ["openssl/**"],
+    patch_args = ["-p1"],
+    patches = ["//bazel/patches:openssl-src-runtime-dir.patch"],
     repositories = ["crates"],
 )
 # rquickjs-core enables relative-path's `std` feature via a weak optional

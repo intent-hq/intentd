@@ -5,18 +5,41 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
+_SRCS = glob(["src/**/*.rs"])
+
+_COMPILE_DATA = glob(["src/**/fixtures/**"])
+
+_DEPS = [
+    "//crates/intent-core",
+] + all_crate_deps(normal = True)
+
 rust_library(
     name = "intent-nodes",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = _SRCS,
     aliases = aliases(),
-    compile_data = glob(["src/**/fixtures/**"]),
+    compile_data = _COMPILE_DATA,
     crate_name = "intent_nodes",
     edition = "2021",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     version = "0.11.417",
-    deps = [
-        "//crates/intent-core",
-    ] + all_crate_deps(normal = True),
+    deps = _DEPS,
+)
+
+rust_library(
+    name = "intent_nodes_fake",
+    srcs = _SRCS,
+    aliases = aliases(),
+    compile_data = _COMPILE_DATA,
+    crate_features = [
+        "agent37-fake",
+        "northflank-fake",
+        "vercel-fake",
+    ],
+    crate_name = "intent_nodes",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _DEPS,
 )
 
 rust_test(

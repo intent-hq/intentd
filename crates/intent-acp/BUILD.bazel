@@ -20,11 +20,10 @@ _COMPILE_DATA = glob([
     "src/**/*.md",
 ])
 
-_DEPS = [
+_SHARED_DEPS = [
     "//crates/intent-core",
     "//crates/intent-git",
     "//crates/intent-js",
-    "//crates/intent-providers",
 ] + all_crate_deps(normal = True)
 
 rust_library(
@@ -36,7 +35,9 @@ rust_library(
     edition = "2021",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     version = "0.11.417",
-    deps = _DEPS,
+    deps = _SHARED_DEPS + [
+        "//crates/intent-providers",
+    ],
 )
 
 rust_library(
@@ -49,7 +50,9 @@ rust_library(
     edition = "2021",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     version = "0.11.417",
-    deps = _DEPS,
+    deps = _SHARED_DEPS + [
+        "//crates/intent-providers:intent_providers_test_support",
+    ],
 )
 
 rust_test(

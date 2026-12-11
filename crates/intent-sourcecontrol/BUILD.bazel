@@ -5,6 +5,17 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
+filegroup(
+    name = "test_support_srcs",
+    srcs = glob(
+        [
+            "tests/fixtures/**",
+            "tests/support/**",
+        ],
+        allow_empty = True,
+    ),
+)
+
 rust_library(
     name = "intent-sourcecontrol",
     srcs = glob(["src/**/*.rs"]),

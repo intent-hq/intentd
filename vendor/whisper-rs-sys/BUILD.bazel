@@ -79,6 +79,7 @@ rust_library(
 cargo_build_script(
     name = "_bs",
     build_script_env = {
+        "CMAKE": "$${pwd}/$(CMAKE)",
         "GGML_AVX": "ON",
         "GGML_AVX2": "ON",
         "GGML_BMI2": "ON",
@@ -152,6 +153,7 @@ cargo_build_script(
         "noclippy",
         "norustfmt",
     ],
+    toolchains = ["@@rules_foreign_cc+//toolchains:current_cmake_toolchain"],
     version = "0.15.0",
     visibility = ["//visibility:private"],
 )

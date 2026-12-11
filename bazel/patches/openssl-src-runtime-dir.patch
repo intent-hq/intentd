@@ -1,0 +1,27 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -6,7 +6,21 @@
+ use std::process::Command;
+ 
+ pub fn source_dir() -> PathBuf {
+-    Path::new(env!("CARGO_MANIFEST_DIR")).join("openssl")
++    let compile_manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
++    let direct = compile_manifest.join("openssl");
++    if direct.is_dir() {
++        return direct;
++    }
++    if let (Some(repo_name), Some(runtime_manifest)) = (
++        compile_manifest.file_name(),
++        env::var_os("CARGO_MANIFEST_DIR"),
++    ) {
++        if let Some(runfiles_root) = Path::new(&runtime_manifest).parent() {
++            let staged = runfiles_root.join(repo_name).join("openssl");
++            if staged.is_dir() {
++                return staged;
++            }
++        }
++    }
++    direct
+ }
+ 
+ pub fn version() -> &'static str {

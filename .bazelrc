@@ -17,9 +17,15 @@ build --experimental_disk_cache_gc_max_size=10G
 
 # Linux (x86_64 and aarch64)
 build:linux --disk_cache=~/.cache/bazel-disk-cache
+# rules_cc defaults to ld.gold when present, which fails to link large aarch64
+# Rust test binaries ("Stub is too far away") and is deprecated by rustc.
+build:linux --linkopt=-fuse-ld=bfd
 
 # macOS (aarch64)
 build:macos --disk_cache=~/Library/Caches/bazel-disk-cache
+# macOS 27 dyld rejects proc-macro dylibs stripped with -Cstrip=debuginfo
+# ("mis-aligned LINKEDIT string pool", rust-lang/rust#157750).
+build:macos --@rules_rust//rust/settings:extra_exec_rustc_flag=-Cstrip=none
 
 # Windows (x86_64 MSVC)
 build:windows --disk_cache=~/.cache/bazel-disk-cache

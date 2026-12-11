@@ -5,28 +5,53 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
+_SRCS = glob(["src/**/*.rs"])
+
+_SHARED_DEPS = [
+    "//crates/intent-context",
+    "//crates/intent-core",
+    "//crates/intent-git",
+    "//crates/intent-pty",
+    "//crates/intentd-sitter:intentd_sitter",
+] + all_crate_deps(normal = True)
+
 rust_binary(
     name = "intentd",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = _SRCS,
     aliases = aliases(),
     crate_name = "intentd",
     edition = "2021",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     version = "0.11.417",
-    deps = [
+    deps = _SHARED_DEPS + [
         "//crates/intent-acp",
         "//crates/intent-app",
-        "//crates/intent-context",
-        "//crates/intent-core",
-        "//crates/intent-git",
         "//crates/intent-nodes",
         "//crates/intent-providers",
-        "//crates/intent-pty",
         "//crates/intent-services",
         "//crates/intent-store",
         "//crates/intent-transport",
-        "//crates/intentd-sitter:intentd_sitter",
-    ] + all_crate_deps(normal = True),
+    ],
+)
+
+rust_binary(
+    name = "intentd_for_test",
+    srcs = _SRCS,
+    aliases = aliases(),
+    crate_name = "intentd",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    visibility = ["//visibility:private"],
+    deps = _SHARED_DEPS + [
+        "//crates/intent-acp:intent_acp_test_hooks",
+        "//crates/intent-app:intent_app_for_test",
+        "//crates/intent-nodes:intent_nodes_fake",
+        "//crates/intent-providers:intent_providers_test_support",
+        "//crates/intent-services:intent_services_test_hooks",
+        "//crates/intent-store:intent_store_test_support",
+        "//crates/intent-transport:intent_transport_for_test",
+    ],
 )
 
 rust_test(
@@ -35,7 +60,7 @@ rust_test(
         normal_dev = True,
         proc_macro_dev = True,
     ),
-    crate = ":intentd",
+    crate = ":intentd_for_test",
     proc_macro_deps = [
         "//crates/intent-test-macros",
     ] + all_crate_deps(proc_macro_dev = True),

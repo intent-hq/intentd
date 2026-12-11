@@ -19,13 +19,11 @@ _COMPILE_DATA = glob([
 ])
 
 _COMMON_DEPS = [
-    "//crates/intent-acp",
     "//crates/intent-context",
     "//crates/intent-core",
     "//crates/intent-git",
     "//crates/intent-js",
     "//crates/intent-linear",
-    "//crates/intent-providers",
     "//crates/intent-pty",
     "//crates/intent-search",
     "//crates/intent-sentry",
@@ -43,6 +41,8 @@ rust_library(
     proc_macro_deps = all_crate_deps(proc_macro = True),
     version = "0.11.417",
     deps = _COMMON_DEPS + [
+        "//crates/intent-acp",
+        "//crates/intent-providers",
         "//crates/intent-store",
     ],
 )
@@ -58,12 +58,15 @@ rust_library(
     ],
     crate_name = "intent_services",
     edition = "2021",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ] + all_crate_deps(proc_macro = True),
     version = "0.11.417",
     deps = _COMMON_DEPS + [
+        "//crates/intent-acp:intent_acp_test_hooks",
+        "//crates/intent-providers:intent_providers_test_support",
         "//crates/intent-store:intent_store_test_support",
         "//crates/intentd-test-support",
-        "@crates//:async-trait",
     ],
 )
 
@@ -80,6 +83,7 @@ rust_test(
         "//crates/intent-acp:test_fixtures",
         "//crates/intent-core:test_fixtures",
         "//crates/intent-providers:test_fixtures",
+        "//crates/intent-sourcecontrol:test_support_srcs",
     ],
     crate = ":intent_services_test_hooks",
     proc_macro_deps = [

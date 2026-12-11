@@ -23,22 +23,45 @@ cargo_build_script(
     deps = all_crate_deps(build = True),
 )
 
+_SRCS = glob(["src/**/*.rs"])
+
+_COMPILE_DATA = glob(["src/**/fixtures/**"])
+
+_SHARED_DEPS = [
+    ":build_script",
+    "//crates/intent-core",
+    "//crates/intent-git",
+] + all_crate_deps(normal = True)
+
 rust_library(
     name = "intent-transport",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = _SRCS,
     aliases = aliases(),
-    compile_data = glob(["src/**/fixtures/**"]),
+    compile_data = _COMPILE_DATA,
     crate_name = "intent_transport",
     edition = "2021",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     version = "0.11.417",
-    deps = [
-        ":build_script",
-        "//crates/intent-core",
-        "//crates/intent-git",
+    deps = _SHARED_DEPS + [
         "//crates/intent-node-link",
         "//crates/intent-services",
-    ] + all_crate_deps(normal = True),
+    ],
+)
+
+rust_library(
+    name = "intent_transport_for_test",
+    srcs = _SRCS,
+    aliases = aliases(),
+    compile_data = _COMPILE_DATA,
+    crate_features = ["repository-test-fixtures"],
+    crate_name = "intent_transport",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _SHARED_DEPS + [
+        "//crates/intent-node-link:intent_node_link_test_support",
+        "//crates/intent-services:intent_services_test_hooks",
+    ],
 )
 
 rust_test(
@@ -48,10 +71,10 @@ rust_test(
         proc_macro_dev = True,
     ),
     compile_data = [":test_fixtures"],
-    crate = ":intent-transport",
+    crate = ":intent_transport_for_test",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     deps = [
-        "//crates/intent-store",
+        "//crates/intent-store:intent_store_test_support",
         "//crates/intentd-test-support",
     ] + all_crate_deps(normal_dev = True),
 )

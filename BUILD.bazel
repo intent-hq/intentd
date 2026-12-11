@@ -14,9 +14,3 @@ alias(
     name = "intentd-sitter",
     actual = "//crates/intentd-sitter",
 )
-
-alias(
-    name = "intentd-orchestrator",
-    actual = "//crates/intentd-orchestrator",
-    tags = ["manual"],
-)
