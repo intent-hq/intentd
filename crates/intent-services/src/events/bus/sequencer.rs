@@ -584,9 +584,21 @@ impl Sequencer {
     }
 
     /// A repair hit [`REPAIR_CAP`]: place one [`BroadcastEvent::Lost`]
-    /// marker and move the cursor to the log's `head`.
+    /// marker and move the cursor to the log's `head`. The marker covers
+    /// other processes' events only: this process's waiting events up to
+    /// the head (and whatever queues behind them) are placed from memory
+    /// right after it, so a subscriber of local events only, which skips
+    /// the marker, loses nothing.
     pub(crate) fn jump(&mut self, head: EventSeq, ring: &impl Ring, now: Instant) {
         self.place(Entry::Envelope(Arc::new(BroadcastEvent::Lost(1))), ring);
+        while let Some(queue) = self.queues.get_mut(&Source::Local) {
+            let Some(entry) = queue.front() else { break };
+            if entry.chained().is_some_and(|(seq, _)| seq > head) {
+                break;
+            }
+            let entry = queue.pop_front().expect("head");
+            self.place(entry, ring);
+        }
         self.cursor = Some(self.cursor.map_or(head, |cursor| cursor.max(head)));
         self.drain(ring, now);
     }

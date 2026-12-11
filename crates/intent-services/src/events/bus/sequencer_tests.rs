@@ -425,6 +425,29 @@ async fn a_jump_places_one_lost_marker_and_moves_the_cursor() {
     assert_eq!(seq.cursor(), Some(99));
 }
 
+/// A repair past its cap skips the remote rows, but never this process's
+/// own waiting events: they are placed from memory after the marker, and a
+/// fence behind them completes after them (intentd#4368 review). A
+/// subscriber of local events only (which skips the marker) still gets
+/// every local event.
+#[tokio::test(start_paused = true)]
+async fn a_jump_keeps_this_processs_waiting_events() {
+    let ring = TestRing::default();
+    let mut seq = started(0, &ring);
+    let now = Instant::now();
+    let (tx, mut controls) = mpsc::channel(4);
+    seq.local(local_durable("mine", 10_002, 10_001), &ring, now);
+    seq.local(local_transient("mine-delta"), &ring, now);
+    let _receipt = seq.fence(&tx, &ring).unwrap();
+    assert!(controls.try_recv().is_err(), "the fence waits behind mine");
+    seq.remote(&origin("b"), 1, durable("b90", 90, 80), &ring, now);
+    seq.jump(10_002, &ring, now);
+    assert_eq!(ring.seen(), ["LOST(1)", "mine", "mine-delta"]);
+    assert_eq!(controls.try_recv().unwrap().boundary, 3, "after mine");
+    assert_eq!(seq.cursor(), Some(10_002));
+    assert_eq!(seq.waiting(), 0, "b90 is below the head");
+}
+
 /// While disconnected, the log is polled; a poll places only what the
 /// previous poll saw, so a local event is never placed from the log ahead
 /// of its publisher.

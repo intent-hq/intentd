@@ -570,7 +570,9 @@ impl Store {
     pub async fn local_writers_settled(&self) -> Result<()> {
         match &self.backend {
             #[cfg(feature = "postgres")]
-            crate::Backend::Postgres(store) => store.local_writers_settled().await,
+            crate::Backend::Postgres(store) => {
+                crate::postgres::boxed_call(|| store.local_writers_settled()).await
+            }
             crate::Backend::Sqlite(_) => Ok(()),
         }
     }

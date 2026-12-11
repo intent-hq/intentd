@@ -8,7 +8,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use super::super::fabric::{contract, EventFabric};
 use super::super::sequencer::{
-    Outbound, RemoteBody, GAP_GRACE, POLL_INTERVAL, TAIL_CHECK_INTERVAL,
+    Outbound, RemoteBody, GAP_GRACE, POLL_INTERVAL, REPAIR_CAP, TAIL_CHECK_INTERVAL,
 };
 use super::testing::{event, FakeLog};
 use super::*;
@@ -249,6 +249,44 @@ async fn a_last_event_of_a_disconnected_publisher_reaches_a_connected_receiver()
     tokio::time::sleep(TAIL_CHECK_INTERVAL * 2).await;
     settle().await;
     assert_eq!(drain(&mut b_rx), ["a2@log"]);
+}
+
+/// A repair past its cap jumps over the other processes' rows, but this
+/// process's own waiting event still reaches a subscriber of local events
+/// only, which skips the loss marker (intentd#4368 review).
+#[tokio::test]
+async fn a_repair_past_its_cap_still_delivers_local_events_to_a_local_only_subscriber() {
+    let log = Arc::new(FakeLog::default());
+    let (tx, _out) = mpsc::channel(64);
+    // Room for every log copy, so the ring itself never lags.
+    let fabric = SequencedFabric::new(32_768, tx, true);
+    fabric.start(log.clone(), "tenant-a".into()).await.unwrap();
+    let dir = crate::test_support::test_tempdir("intentd-cap-");
+    let store = intent_store::Store::open(&dir.path().join("bus.db"))
+        .await
+        .unwrap();
+    let bus = crate::events::EventBus::with_fabric(store, Arc::new(fabric.clone()));
+    let mut local = bus.subscribe(crate::events::SubscriptionFilter {
+        local_origin_only: true,
+        ..Default::default()
+    });
+    // Other processes' rows the transport never delivered, more than one
+    // repair reads, then this process's event right after them.
+    let rows = u64::try_from(REPAIR_CAP).unwrap() + 1;
+    for seq in 1..=rows {
+        log.commit(&format!("r{seq}"), seq);
+    }
+    let mine = log.commit("mine", rows + 1);
+    fabric.publish(durable("mine", mine));
+    let wait = intentd_test_support::test_timeout(Duration::from_secs(30));
+    let delivery = tokio::time::timeout(wait, local.recv_delivery())
+        .await
+        .expect("delivery")
+        .expect("open");
+    let crate::events::Delivery::Batch(batch) = delivery else {
+        panic!("expected the local event first");
+    };
+    assert_eq!(batch[0].id, "mine");
 }
 
 /// A fence requested while a local durable event waits for a missing
