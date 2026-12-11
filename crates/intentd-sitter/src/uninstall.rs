@@ -828,7 +828,10 @@ fn remove_service(service: &ServicePlan) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn remove_service(service: &ServicePlan) -> Result<(), String> {
-    let uid = nix::unistd::geteuid();
+    // SAFETY: POSIX `geteuid` has no preconditions and always succeeds.
+    // Calling `nix::libc::geteuid` avoids requiring `nix`'s `user` feature in
+    // standalone `-p intentd-sitter` builds.
+    let uid = unsafe { nix::libc::geteuid() };
     let domain_target = format!("gui/{uid}/{}", service.name);
     let booted_out = Command::new("launchctl")
         .args(["bootout", &domain_target])
