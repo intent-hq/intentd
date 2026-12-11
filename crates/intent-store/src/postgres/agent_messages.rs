@@ -109,7 +109,7 @@ fn internal(context: &str) -> impl Fn(sqlx::Error) -> Error + '_ {
     move |e| Error::Internal(format!("{context}: {e}"))
 }
 
-fn map_message_row(row: &PgRow) -> Result<AgentMessage> {
+pub(super) fn map_message_row(row: &PgRow) -> Result<AgentMessage> {
     let content: serde_json::Value = serde_json::from_str(&col::<String>(row, "content")?)
         .map_err(|e| Error::Internal(format!("decode message content failed: {e}")))?;
     let metadata: Option<serde_json::Value> = match col::<Option<String>>(row, "metadata")? {
@@ -272,8 +272,44 @@ pub(super) async fn insert_message_row(
     .bind(usage.0)
     .bind(usage.1)
     .execute(&mut **tx)
-    .await
-    .map(|_| ())
+    .await?;
+
+    let content_val = crate::timeline_meta_repo::parse_stored_json(content_json);
+    let metadata_val = crate::timeline_meta_repo::parse_optional_json(metadata_json);
+    let agent_id_typed = AgentId(agent_id.to_string());
+    let mut meta = intent_core::condensed_timeline::classify_message_for_timeline(
+        &agent_id_typed,
+        seq,
+        id,
+        role,
+        &content_val,
+        metadata_val.as_ref(),
+        created_at,
+        None,
+    );
+    if matches!(
+        meta.entry_kind,
+        intent_core::condensed_timeline::TimelineEntryKind::AutoAgent
+            | intent_core::condensed_timeline::TimelineEntryKind::AutoChief
+    ) && meta.from_agent_id.is_some()
+    {
+        let parent_agent_id: Option<String> = sqlx::query_scalar(
+            "SELECT parent_agent_id FROM agent_session WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant)
+        .bind(agent_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .flatten();
+        if parent_agent_id.is_some() && parent_agent_id == meta.from_agent_id {
+            meta.entry_kind = intent_core::condensed_timeline::TimelineEntryKind::ParentRequest;
+            meta.flags = 0;
+            meta.sender_kind = None;
+            meta.sender_label = None;
+            meta.preview_text = None;
+        }
+    }
+    super::timeline_meta::upsert_timeline_meta_pg_tx(tx, tenant, &meta, &content_val).await
 }
 
 /// Overwrite the session's preview columns after a batch write.

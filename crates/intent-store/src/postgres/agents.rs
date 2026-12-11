@@ -4543,6 +4543,7 @@ async fn delete_session_rows(
     cleanup_scope: bool,
 ) -> Result<u64> {
     for sql in [
+        "DELETE FROM agent_message_timeline_meta WHERE tenant_id = $1 AND agent_id = $2",
         "DELETE FROM agent_message_payload WHERE tenant_id = $1 AND agent_id = $2",
         "DELETE FROM agent_message WHERE tenant_id = $1 AND agent_id = $2",
         "DELETE FROM agent_queue WHERE tenant_id = $1 AND agent_id = $2",

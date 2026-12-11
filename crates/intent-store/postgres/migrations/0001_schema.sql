@@ -327,6 +327,28 @@ CREATE TABLE IF NOT EXISTS agent_message_payload (
     PRIMARY KEY (tenant_id, message_id, block_ordinal, kind)
 );
 
+-- sqlite: 0223_agent_message_timeline_meta.sql
+CREATE TABLE IF NOT EXISTS agent_message_timeline_meta (
+    tenant_id text NOT NULL,
+    agent_id text NOT NULL,
+    seq bigint NOT NULL,
+    message_id text NOT NULL,
+    classifier_version integer NOT NULL,
+    role integer NOT NULL,
+    entry_kind integer NOT NULL,
+    flags integer NOT NULL,
+    from_agent_id text,
+    sender_kind integer,
+    sender_label text,
+    preview_text text,
+    created_at text NOT NULL,
+    tool_count integer NOT NULL DEFAULT 0,
+    thinking_count integer NOT NULL DEFAULT 0,
+    duration_ms bigint,
+    row_seq bigint NOT NULL,
+    PRIMARY KEY (tenant_id, agent_id, seq)
+);
+
 CREATE TABLE IF NOT EXISTS agent_metrics (
     tenant_id text NOT NULL,
     agent_id text NOT NULL,
@@ -2158,6 +2180,7 @@ CREATE INDEX IF NOT EXISTS idx_agent_message_usage ON agent_message (tenant_id, 
 CREATE INDEX IF NOT EXISTS idx_agent_message_agent_role_seq ON agent_message (tenant_id, agent_id, role, seq DESC);
 CREATE INDEX IF NOT EXISTS agent_message_search_tsv ON agent_message USING gin (search_tsv);
 CREATE INDEX IF NOT EXISTS idx_agent_message_payload_agent ON agent_message_payload (tenant_id, agent_id);
+CREATE INDEX IF NOT EXISTS idx_agent_message_timeline_requests ON agent_message_timeline_meta (tenant_id, agent_id, seq) WHERE entry_kind IN (1, 2);
 CREATE INDEX IF NOT EXISTS idx_agent_metrics_agent ON agent_metrics (tenant_id, agent_id);
 CREATE INDEX IF NOT EXISTS idx_agent_queue_agent ON agent_queue (tenant_id, agent_id, position);
 CREATE INDEX IF NOT EXISTS idx_agent_queue_admission_agent ON agent_queue_admission (tenant_id, agent_id);
@@ -2293,6 +2316,7 @@ ALTER TABLE agent_dismissal_notice DROP CONSTRAINT IF EXISTS agent_dismissal_not
 ALTER TABLE agent_flipped_completion DROP CONSTRAINT IF EXISTS agent_flipped_completion_agent_id_fkey, ADD CONSTRAINT agent_flipped_completion_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE agent_message DROP CONSTRAINT IF EXISTS agent_message_agent_id_fkey, ADD CONSTRAINT agent_message_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE agent_message_payload DROP CONSTRAINT IF EXISTS agent_message_payload_agent_id_fkey, ADD CONSTRAINT agent_message_payload_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
+ALTER TABLE agent_message_timeline_meta DROP CONSTRAINT IF EXISTS agent_message_timeline_meta_agent_id_fkey, ADD CONSTRAINT agent_message_timeline_meta_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE agent_metrics DROP CONSTRAINT IF EXISTS agent_metrics_workspace_id_fkey, ADD CONSTRAINT agent_metrics_workspace_id_fkey FOREIGN KEY (tenant_id, workspace_id) REFERENCES workspace (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE agent_queue DROP CONSTRAINT IF EXISTS agent_queue_agent_id_fkey, ADD CONSTRAINT agent_queue_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE agent_queue_admission DROP CONSTRAINT IF EXISTS agent_queue_admission_agent_id_fkey, ADD CONSTRAINT agent_queue_admission_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
@@ -2394,6 +2418,24 @@ END
 $$;
 CREATE OR REPLACE TRIGGER agent_message_payload_after_message_delete AFTER DELETE ON agent_message
     FOR EACH ROW EXECUTE FUNCTION trg_agent_message_payload_after_message_delete();
+
+CREATE OR REPLACE FUNCTION trg_agent_message_timeline_meta_after_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM agent_message_timeline_meta WHERE agent_id = old.agent_id AND seq = old.seq AND agent_message_timeline_meta.tenant_id = old.tenant_id;
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER agent_message_timeline_meta_after_delete AFTER DELETE ON agent_message
+    FOR EACH ROW EXECUTE FUNCTION trg_agent_message_timeline_meta_after_delete();
+
+CREATE OR REPLACE FUNCTION trg_agent_message_timeline_meta_after_update() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM agent_message_timeline_meta WHERE ((agent_id = old.agent_id AND seq = old.seq) OR (agent_id = new.agent_id AND seq = new.seq)) AND agent_message_timeline_meta.tenant_id = new.tenant_id;
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER agent_message_timeline_meta_after_update AFTER UPDATE OF id, agent_id, seq, role, content, metadata ON agent_message
+    FOR EACH ROW EXECUTE FUNCTION trg_agent_message_timeline_meta_after_update();
 
 CREATE OR REPLACE FUNCTION trg_agent_message_payload_agent_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -3861,6 +3903,10 @@ CREATE OR REPLACE TRIGGER row_seq_save AFTER INSERT ON agent_message
 CREATE OR REPLACE TRIGGER row_seq_from_tenant_counter BEFORE INSERT ON agent_message_payload
     FOR EACH ROW EXECUTE FUNCTION trg_row_seq_from_tenant_counter();
 CREATE OR REPLACE TRIGGER row_seq_save AFTER INSERT ON agent_message_payload
+    FOR EACH STATEMENT EXECUTE FUNCTION trg_row_seq_save();
+CREATE OR REPLACE TRIGGER row_seq_from_tenant_counter BEFORE INSERT ON agent_message_timeline_meta
+    FOR EACH ROW EXECUTE FUNCTION trg_row_seq_from_tenant_counter();
+CREATE OR REPLACE TRIGGER row_seq_save AFTER INSERT ON agent_message_timeline_meta
     FOR EACH STATEMENT EXECUTE FUNCTION trg_row_seq_save();
 CREATE OR REPLACE TRIGGER row_seq_from_tenant_counter BEFORE INSERT ON agent_metrics
     FOR EACH ROW EXECUTE FUNCTION trg_row_seq_from_tenant_counter();

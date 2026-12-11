@@ -3267,7 +3267,10 @@ impl crate::SqliteStore {
             let mut human_messages = 0_i64;
             let mut agent_messages = 0_i64;
             let mut last_message_id: Option<String> = None;
-            for (idx, (role, _, metadata, created_at)) in owned_messages.iter().enumerate() {
+            for (idx, (role, msg_content, metadata, created_at)) in
+                owned_messages.iter().enumerate()
+            {
+                let seq = i64::try_from(idx).unwrap_or(i64::MAX);
                 let PreparedContent {
                     content_json,
                     payload_rows,
@@ -3292,7 +3295,7 @@ impl crate::SqliteStore {
                 sqlx::query(sqlx::AssertSqlSafe(insert_sql.as_str()))
                     .bind(&id)
                     .bind(&s.id.0)
-                    .bind(i64::try_from(idx).unwrap_or(i64::MAX))
+                    .bind(seq)
                     .bind(role)
                     .bind(content_json)
                     .bind(metadata_json.as_deref())
@@ -3303,6 +3306,22 @@ impl crate::SqliteStore {
                     .await
                     .map_err(|e| Error::Internal(format!("append agent message failed: {e}")))?;
                 insert_payload_rows(&mut tx, &id, &s.id.0, payload_rows).await?;
+                let timeline_meta = intent_core::condensed_timeline::classify_message_for_timeline(
+                    &s.id,
+                    seq,
+                    &id,
+                    role,
+                    msg_content,
+                    metadata.as_ref(),
+                    created_at,
+                    s.parent_agent_id.as_ref().map(|p| p.0.as_str()),
+                );
+                crate::timeline_meta_repo::upsert_timeline_meta_sqlite_tx(
+                    &mut tx,
+                    &timeline_meta,
+                    msg_content,
+                )
+                .await?;
             }
             if human_messages != 0 || agent_messages != 0 {
                 sqlx::query(
@@ -8033,7 +8052,8 @@ impl crate::SqliteStore {
         // or a user send) can never compute the same value and lose a row to
         // the `UNIQUE(agent_id, seq)` check.
         let row = sqlx::query(
-            "SELECT COALESCE(NULLIF(resolved_model,''), NULLIF(model,''), 'unknown') AS model \
+            "SELECT COALESCE(NULLIF(resolved_model,''), NULLIF(model,''), 'unknown') AS model, \
+                    parent_agent_id \
              FROM agent_session WHERE id = ?",
         )
         .bind(&agent_id.0)
@@ -8041,6 +8061,17 @@ impl crate::SqliteStore {
         .await
         .map_err(|e| Error::Internal(format!("message provenance read failed: {e}")))?;
         let usage_model = row.get::<String, _>("model");
+        let parent_agent_id = row.get::<Option<String>, _>("parent_agent_id");
+        let timeline_meta_template = intent_core::condensed_timeline::classify_message_for_timeline(
+            agent_id,
+            0,
+            id,
+            role,
+            content,
+            metadata,
+            created_at,
+            parent_agent_id.as_deref(),
+        );
         let metadata_json = match metadata {
             Some(m) => Some(
                 serde_json::to_string(m)
@@ -8126,13 +8157,24 @@ impl crate::SqliteStore {
              VALUES (?,?,(SELECT COALESCE(MAX(seq), -1) + 1 FROM agent_message WHERE agent_id = ?),\
              ?,?,?,?,?,?) RETURNING seq"
         );
-        let seq = if preview_update.is_none()
-            && payload_rows.is_empty()
-            && stale_keys.is_empty()
-            && payload_moves.is_empty()
-            && origin == UsageMessageOrigin::Excluded
-        {
-            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str()))
+        let pool = self.write_pool();
+        // A user/assistant append is by construction the session's
+        // newest message of any role, so `last_message_role` (0070),
+        // `last_message_id` (0088), and `last_tool_use_preview`
+        // (0098) are overwritten unconditionally alongside the
+        // preview.
+        let update_sql = preview_update.as_ref().map(|(column, _)| {
+            format!(
+                "UPDATE agent_session SET {column} = ?, last_message_role = ?, \
+                 last_message_id = ?, last_tool_use_preview = ? WHERE id = ?"
+            )
+        });
+        let seq = crate::with_write_txn_retry(|| async {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| Error::Internal(format!("append agent message begin failed: {e}")))?;
+            let seq = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(id)
                 .bind(&agent_id.0)
                 .bind(&agent_id.0)
@@ -8142,112 +8184,87 @@ impl crate::SqliteStore {
                 .bind(created_at)
                 .bind(&usage_model)
                 .bind(origin.as_db())
-                .fetch_one(self.write_pool())
+                .fetch_one(&mut *tx)
                 .await
-                .map_err(|e| Error::Internal(format!("append agent message failed: {e}")))?
-        } else {
-            let pool = self.write_pool();
-            // A user/assistant append is by construction the session's
-            // newest message of any role, so `last_message_role` (0070),
-            // `last_message_id` (0088), and `last_tool_use_preview`
-            // (0098) are overwritten unconditionally alongside the
-            // preview.
-            let update_sql = preview_update.as_ref().map(|(column, _)| {
-                format!(
-                    "UPDATE agent_session SET {column} = ?, last_message_role = ?, \
-                     last_message_id = ?, last_tool_use_preview = ? WHERE id = ?"
+                .map_err(|e| Error::Internal(format!("append agent message failed: {e}")))?;
+            let mut timeline_meta = timeline_meta_template.clone();
+            timeline_meta.seq = seq;
+            crate::timeline_meta_repo::upsert_timeline_meta_sqlite_tx(
+                &mut tx,
+                &timeline_meta,
+                content,
+            )
+            .await?;
+            for (old, new) in &payload_moves {
+                sqlx::query(
+                    "UPDATE agent_message_payload SET block_ordinal = ? \
+                     WHERE message_id = ? AND block_ordinal = ?",
                 )
-            });
-            crate::with_write_txn_retry(|| async {
-                let mut tx = pool.begin().await.map_err(|e| {
-                    Error::Internal(format!("append agent message begin failed: {e}"))
+                .bind(new)
+                .bind(id)
+                .bind(old)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Internal(format!("move prestaged payload failed: {e}")))?;
+            }
+            insert_payload_rows(&mut tx, id, &agent_id.0, &payload_rows).await?;
+            for (ordinal, kind) in &stale_keys {
+                sqlx::query(
+                    "DELETE FROM agent_message_payload \
+                     WHERE message_id = ? AND block_ordinal = ? AND kind = ?",
+                )
+                .bind(id)
+                .bind(ordinal)
+                .bind(kind)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    Error::Internal(format!("delete stale prestaged payload failed: {e}"))
                 })?;
-                let seq = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str()))
-                    .bind(id)
-                    .bind(&agent_id.0)
-                    .bind(&agent_id.0)
+            }
+            if let (Some((_, value)), Some(update_sql)) = (&preview_update, &update_sql) {
+                sqlx::query(sqlx::AssertSqlSafe(update_sql.as_str()))
+                    .bind(value.as_str())
                     .bind(role)
-                    .bind(&content_json)
-                    .bind(metadata_json.as_deref())
-                    .bind(created_at)
-                    .bind(&usage_model)
-                    .bind(origin.as_db())
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|e| Error::Internal(format!("append agent message failed: {e}")))?;
-                for (old, new) in &payload_moves {
-                    sqlx::query(
-                        "UPDATE agent_message_payload SET block_ordinal = ? \
-                         WHERE message_id = ? AND block_ordinal = ?",
-                    )
-                    .bind(new)
                     .bind(id)
-                    .bind(old)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| Error::Internal(format!("move prestaged payload failed: {e}")))?;
-                }
-                insert_payload_rows(&mut tx, id, &agent_id.0, &payload_rows).await?;
-                for (ordinal, kind) in &stale_keys {
-                    sqlx::query(
-                        "DELETE FROM agent_message_payload \
-                         WHERE message_id = ? AND block_ordinal = ? AND kind = ?",
-                    )
-                    .bind(id)
-                    .bind(ordinal)
-                    .bind(kind)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| {
-                        Error::Internal(format!("delete stale prestaged payload failed: {e}"))
-                    })?;
-                }
-                if let (Some((_, value)), Some(update_sql)) = (&preview_update, &update_sql) {
-                    sqlx::query(sqlx::AssertSqlSafe(update_sql.as_str()))
-                        .bind(value.as_str())
-                        .bind(role)
-                        .bind(id)
-                        .bind(last_tool_use.as_deref())
-                        .bind(&agent_id.0)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| {
-                            Error::Internal(format!("update session message preview failed: {e}"))
-                        })?;
-                }
-                if matches!(
-                    origin,
-                    UsageMessageOrigin::Human | UsageMessageOrigin::Agent
-                ) {
-                    let (human, agent) = match origin {
-                        UsageMessageOrigin::Human => (1_i64, 0_i64),
-                        UsageMessageOrigin::Agent => (0_i64, 1_i64),
-                        UsageMessageOrigin::Excluded => (0_i64, 0_i64),
-                    };
-                    sqlx::query(
-                        "INSERT INTO agent_usage_cell \
-                         (agent_id, model, human_messages, agent_messages) VALUES (?, ?, ?, ?) \
-                         ON CONFLICT(agent_id, model) DO UPDATE SET \
-                         human_messages=human_messages+excluded.human_messages, \
-                         agent_messages=agent_messages+excluded.agent_messages",
-                    )
+                    .bind(last_tool_use.as_deref())
                     .bind(&agent_id.0)
-                    .bind(&usage_model)
-                    .bind(human)
-                    .bind(agent)
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| {
-                        Error::Internal(format!("update usage message cell failed: {e}"))
+                        Error::Internal(format!("update session message preview failed: {e}"))
                     })?;
-                }
-                tx.commit().await.map_err(|e| {
-                    Error::Internal(format!("append agent message commit failed: {e}"))
-                })?;
-                Ok(seq)
-            })
-            .await?
-        };
+            }
+            if matches!(
+                origin,
+                UsageMessageOrigin::Human | UsageMessageOrigin::Agent
+            ) {
+                let (human, agent) = match origin {
+                    UsageMessageOrigin::Human => (1_i64, 0_i64),
+                    UsageMessageOrigin::Agent => (0_i64, 1_i64),
+                    UsageMessageOrigin::Excluded => (0_i64, 0_i64),
+                };
+                sqlx::query(
+                    "INSERT INTO agent_usage_cell \
+                     (agent_id, model, human_messages, agent_messages) VALUES (?, ?, ?, ?) \
+                     ON CONFLICT(agent_id, model) DO UPDATE SET \
+                     human_messages=human_messages+excluded.human_messages, \
+                     agent_messages=agent_messages+excluded.agent_messages",
+                )
+                .bind(&agent_id.0)
+                .bind(&usage_model)
+                .bind(human)
+                .bind(agent)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Internal(format!("update usage message cell failed: {e}")))?;
+            }
+            tx.commit()
+                .await
+                .map_err(|e| Error::Internal(format!("append agent message commit failed: {e}")))?;
+            Ok(seq)
+        })
+        .await?;
         Ok(AgentMessage {
             id: id.to_string(),
             agent_id: agent_id.clone(),
@@ -9145,14 +9162,17 @@ impl crate::SqliteStore {
             // Cascade sweeps the old rows' agent_message_payload side rows;
             // the 0108 AFTER DELETE trigger resolves the session through the
             // denormalized agent_id, so conversation_bytes stays balanced.
-            let usage_model: String = sqlx::query(
-                "SELECT COALESCE(NULLIF(resolved_model,''), NULLIF(model,''), 'unknown') AS model FROM agent_session WHERE id=?",
+            let session_row = sqlx::query(
+                "SELECT COALESCE(NULLIF(resolved_model,''), NULLIF(model,''), 'unknown') AS model, \
+                        parent_agent_id \
+                 FROM agent_session WHERE id=?",
             )
             .bind(&agent_id.0)
             .fetch_one(&mut *tx)
             .await
-            .map_err(|e| Error::Internal(format!("replace provenance read failed: {e}")))?
-            .get("model");
+            .map_err(|e| Error::Internal(format!("replace provenance read failed: {e}")))?;
+            let usage_model: String = session_row.get("model");
+            let parent_agent_id: Option<String> = session_row.get("parent_agent_id");
             let existing_rows = sqlx::query(
                 "SELECT role, content, metadata, created_at, usage_model, usage_origin \
                  FROM agent_message WHERE agent_id=? ORDER BY seq",
@@ -9308,6 +9328,22 @@ impl crate::SqliteStore {
                         Error::Internal(format!("replace agent messages insert failed: {e}"))
                     })?;
                 insert_payload_rows(&mut tx, &id, &agent_id.0, payload_rows).await?;
+                let timeline_meta = intent_core::condensed_timeline::classify_message_for_timeline(
+                    &agent_id,
+                    seq,
+                    &id,
+                    role,
+                    content,
+                    metadata.as_ref(),
+                    created_at,
+                    parent_agent_id.as_deref(),
+                );
+                crate::timeline_meta_repo::upsert_timeline_meta_sqlite_tx(
+                    &mut tx,
+                    &timeline_meta,
+                    content,
+                )
+                .await?;
                 inserted.push(AgentMessage {
                     id,
                     agent_id: agent_id.clone(),
@@ -9760,7 +9796,7 @@ fn user_message_index_metadata_sql() -> String {
     )
 }
 
-fn map_message_row(row: &SqliteRow) -> Result<AgentMessage> {
+pub(crate) fn map_message_row(row: &SqliteRow) -> Result<AgentMessage> {
     let content: serde_json::Value = serde_json::from_str(&col::<String>(row, "content")?)
         .map_err(|e| Error::Internal(format!("decode message content failed: {e}")))?;
     let metadata: Option<serde_json::Value> = match col::<Option<String>>(row, "metadata")? {

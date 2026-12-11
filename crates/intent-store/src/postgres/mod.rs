@@ -117,6 +117,7 @@ mod system_notice;
 mod task_projection;
 mod tenant_config;
 mod tenant_registry;
+mod timeline_meta;
 mod usage_metrics;
 mod workspaces;
 

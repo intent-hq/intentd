@@ -433,6 +433,11 @@ pub(crate) const TRANSFER_EXCLUDED_TABLES: &[(&str, &str)] = &[
          the FTS index",
     ),
     (
+        "agent_message_timeline_meta",
+        "derived condensed-timeline classification index over `agent_message` (0223); \
+         rebuilt lazily per agent on first condensed read on the target",
+    ),
+    (
         "workspace_git_root",
         "registered git roots point at machine-local canonical paths (often outside \
          the workspace checkout) that do not exist on the target host; the sweep \
