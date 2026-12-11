@@ -68,7 +68,7 @@ class HostedRunners(unittest.TestCase):
 
     def test_compiling_jobs_configure_managed_cache(self):
         doc = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
-        for name in ['check-lint', 'check-contracts', 'build', 'windows', 'coverage-e2e', 'coverage-all', 'coverage-changed',
+        for name in ['check-lint', 'check-contracts', 'build', 'windows', 'coverage-build', 'coverage-changed',
                      'daemon-lifecycle', 'store-postgres-backend', 'store-postgres-orchestrator', 'store-postgres-clippy']:
             with self.subTest(job=name):
                 steps = doc['jobs'][name]['steps']
