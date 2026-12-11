@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.423] - 2026-12-11
+
+### 🐛 Bug Fixes
+
+- *(remote)* Leave the local runner out of runner transfers ([#4344](https://github.com/intent-hq/intentd/pull/4344))
+
+
 ## [0.11.422] - 2026-12-11
 
 ### 🐛 Bug Fixes
