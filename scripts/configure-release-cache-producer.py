@@ -89,10 +89,24 @@ def timed_build(step):
     return step
 
 
+def deps_cache_step(action, flavor, target, profile):
+    label = "Restore" if action == "restore" else "Save"
+    return {
+        'name': f'{label} prebuilt Cargo dependencies',
+        'shell': 'bash',
+        'env': deepcopy(CACHE_ENV),
+        'run': (f'python3 -I -B scripts/cargo-deps-cache.py {action}'
+                f' --flavor {flavor} --target "{target}" --profile {profile}'),
+    }
+
+
 def cache_steps(flavor, target, runner, builds):
+    profile = 'dist' if flavor == 'daemon-dist' else 'release'
     return [
         {'name': 'Configure the self-hosted compiler cache', 'shell': 'bash', 'env': deepcopy(CACHE_ENV), 'run': CACHE_RUN},
+        deps_cache_step('restore', flavor, target, profile),
         *[timed_build(step) for step in builds],
+        deps_cache_step('save', flavor, target, profile),
         {'name': 'Report compiler cache statistics', 'shell': 'bash',
          'run': STATS_RUN},
     ]
@@ -131,7 +145,8 @@ def generate():
     sitter_source = yaml.safe_load((ROOT / '.github/workflows/release-sitter.yml').read_text())['jobs']['build']
     source_steps = sitter_source['steps']
     build_start = next(i for i, step in enumerate(source_steps) if step.get('name') == 'Build (cargo)')
-    sitter_setup = [step for step in source_steps[:build_start] if step.get('run') != CACHE_RUN]
+    sitter_setup = [step for step in source_steps[:build_start]
+                    if step.get('run') != CACHE_RUN and 'cargo-deps-cache.py' not in str(step.get('run', ''))]
     sitter_strategy = deepcopy(sitter_source['strategy'])
     sitter_strategy['matrix']['include'] = [row for row in sitter_strategy['matrix']['include']
                                             if row['target'] != 'x86_64-apple-darwin']
@@ -143,6 +158,7 @@ def generate():
         'on': {
             'push': {'branches': ['main'], 'paths': [
                 'Cargo.lock', '**/Cargo.toml', *NATIVE_PATHS,
+                'scripts/cargo-deps-cache.py',
                 '.github/workflows/release-cache.yml',
                 '.github/workflows/release-sitter.yml', 'scripts/*release*cache*.py', 'scripts/optional-intel-release.py',
             ]},

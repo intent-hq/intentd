@@ -52,7 +52,11 @@ fi
 stderr_log=$(mktemp)
 trap 'rm -f "$stderr_log"' EXIT
 status=0
-"$CARGO" llvm-cov report --failure-mode=all "$@" 2>"$stderr_log" || status=$?
+ARCHIVE_ARGS=()
+if [ -n "${COVERAGE_ARCHIVE_FILE:-}" ]; then
+    ARCHIVE_ARGS=(--nextest-archive-file "$COVERAGE_ARCHIVE_FILE")
+fi
+"$CARGO" llvm-cov report "${ARCHIVE_ARGS[@]}" --failure-mode=all "$@" 2>"$stderr_log" || status=$?
 cat "$stderr_log" >&2
 
 dropped=$(grep -cE '^warning: .*\.profraw: ' "$stderr_log" || true)

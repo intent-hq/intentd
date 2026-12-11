@@ -27,6 +27,7 @@ name: Warm release Rust caches
     - scripts/build-intent-passkey.sh
     - scripts/apt-foreign-arch.sh
     - vendor/**
+    - scripts/cargo-deps-cache.py
     - .github/workflows/release-cache.yml
     - .github/workflows/release-sitter.yml
     - scripts/*release*cache*.py
@@ -253,12 +254,28 @@ jobs:
         INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
         INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
       run: python3 scripts/setup-sccache.py
+    - name: Restore prebuilt Cargo dependencies
+      shell: bash
+      env:
+        INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+        INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+        INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+      run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor daemon-dist --target "${{ join(matrix.targets,
+        ' ') }}" --profile dist
     - name: Build cache inputs
       shell: bash
       run: |
         start=$SECONDS
         dist build --output-format=json ${{ matrix.dist_args }} > cache-build-manifest.json
         echo "Build duration: $((SECONDS - start)) seconds" >> "$GITHUB_STEP_SUMMARY"
+    - name: Save prebuilt Cargo dependencies
+      shell: bash
+      env:
+        INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+        INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+        INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+      run: python3 -I -B scripts/cargo-deps-cache.py save --flavor daemon-dist --target "${{ join(matrix.targets,
+        ' ') }}" --profile dist
     - name: Report compiler cache statistics
       shell: bash
       run: |
@@ -317,6 +334,14 @@ jobs:
         INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
         INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
       run: python3 scripts/setup-sccache.py
+    - name: Restore prebuilt Cargo dependencies
+      shell: bash
+      env:
+        INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+        INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+        INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+      run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor sitter-release --target "${{ matrix.target
+        }}" --profile release
     - name: Build (cargo)
       if: ${{ !matrix.zigbuild }}
       shell: bash
@@ -331,6 +356,14 @@ jobs:
         start=$SECONDS
         cargo zigbuild --release -p intentd-sitter --target "$TARGET"
         echo "Build duration: $((SECONDS - start)) seconds" >> "$GITHUB_STEP_SUMMARY"
+    - name: Save prebuilt Cargo dependencies
+      shell: bash
+      env:
+        INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+        INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+        INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+      run: python3 -I -B scripts/cargo-deps-cache.py save --flavor sitter-release --target "${{ matrix.target }}"
+        --profile release
     - name: Report compiler cache statistics
       shell: bash
       run: |
