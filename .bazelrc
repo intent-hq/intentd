@@ -12,13 +12,17 @@ build --@rules_rust//rust/settings:pipelined_compilation=True
 build:clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
 build:clippy --output_groups=+clippy_checks
 
+# Shared disk cache across git worktrees (automatically GC'd at 10G).
+build --experimental_disk_cache_gc_max_size=10G
+
 # Linux (x86_64 and aarch64)
-build:linux --experimental_disk_cache_gc_max_size=10G
+build:linux --disk_cache=~/.cache/bazel-disk-cache
 
 # macOS (aarch64)
-build:macos --experimental_disk_cache_gc_max_size=10G
+build:macos --disk_cache=~/Library/Caches/bazel-disk-cache
 
 # Windows (x86_64 MSVC)
+build:windows --disk_cache=~/.cache/bazel-disk-cache
 build:windows --enable_runfiles
 
 # Optional local overrides (disk/remote cache, auth, extra flags).
