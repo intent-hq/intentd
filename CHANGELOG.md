@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.427] - 2026-12-11
+
+### 🚀 Features
+
+- *(events)* Local-origin filter for owner bus consumers ([#4357](https://github.com/intent-hq/intentd/pull/4357))
+
+
 ## [0.11.426] - 2026-12-11
 
 ### ⚡ Performance
