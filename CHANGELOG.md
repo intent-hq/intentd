@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.417] - 2026-12-11
+
+### 🚀 Features
+
+- *(voice)* Log voice.transcribe steps with a client request ID ([#4323](https://github.com/intent-hq/intentd/pull/4323))
+
+
 ## [0.11.416] - 2026-12-11
 
 ### 🚀 Features
