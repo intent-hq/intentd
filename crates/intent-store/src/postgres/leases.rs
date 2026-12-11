@@ -236,6 +236,21 @@ impl PgStore {
         tx.commit().await.map_err(db)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn live_leases_for_tests(&self) -> Result<Vec<(String, String)>> {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT scope, lease_key FROM lease \
+             WHERE tenant_id = $1 AND scope <> $2 \
+             AND lease_id IS NOT NULL AND expires_at > clock_timestamp() \
+             ORDER BY scope, lease_key",
+        )
+        .bind(self.tenant())
+        .bind(TENANT_SCOPE)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)
+    }
+
     /// Releases `old` and acquires `new`'s key in one writer transaction:
     /// the tenant writer lock (which every acquire takes) and the release's
     /// row lock hold off every other acquire of the key until the commit,

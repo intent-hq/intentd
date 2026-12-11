@@ -128,6 +128,8 @@ use store_pool::StorePool;
 pub use store_pool::{StorePool, StorePoolOptions};
 mod delete_grace_repo;
 pub use delete_grace_repo::DeleteGrace;
+#[cfg(any(test, feature = "test-support"))]
+mod cancel_point;
 mod diffs_repo;
 mod discussion_activity_repo;
 mod discussion_agent_repo;
@@ -144,6 +146,8 @@ mod hook_job_repo;
 mod hook_repo;
 mod host_membership_repo;
 mod idempotency_repo;
+#[cfg(any(test, feature = "test-support"))]
+pub use cancel_point::with_cancel_points;
 mod job_repo;
 #[cfg(any(test, feature = "test-support"))]
 mod job_test_clock;
@@ -472,7 +476,10 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
-    with_busy_retry(f, BUSY_RETRY_DEADLINE).await
+    let res = with_busy_retry(f, BUSY_RETRY_DEADLINE).await;
+    #[cfg(any(test, feature = "test-support"))]
+    crate::cancel_point::maybe_yield().await;
+    res
 }
 
 /// Retry helper for single-shot idempotent reads that may hit transient

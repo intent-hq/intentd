@@ -157,6 +157,28 @@ impl Store {
         .await
     }
 
+    /// [`Self::claim_completion_watch`] under a caller-chosen lease `id`, so a
+    /// cancelled delivery can free the lease via [`Self::release_lease_by_id`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::claim_completion_watch`].
+    pub async fn claim_completion_watch_as(
+        &self,
+        watch_id: &str,
+        ttl: Duration,
+        id: &str,
+    ) -> Result<Option<LeaseKeeper>> {
+        Box::pin(LeaseKeeper::acquire_as(
+            self,
+            COMPLETION_WATCH_LEASE_SCOPE,
+            watch_id,
+            ttl,
+            id,
+        ))
+        .await
+    }
+
     /// [`Store::claim_completion_watch`] for a delegation group's aggregate
     /// wake (`delegation-group`, `group_id`); settle with
     /// [`Store::settle_delegation_group_after_delivery`].
@@ -175,6 +197,28 @@ impl Store {
             DELEGATION_GROUP_LEASE_SCOPE,
             group_id,
             ttl,
+        ))
+        .await
+    }
+
+    /// [`Self::claim_delegation_group`] under a caller-chosen lease `id`, so a
+    /// cancelled delivery can free the lease via [`Self::release_lease_by_id`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::claim_delegation_group`].
+    pub async fn claim_delegation_group_as(
+        &self,
+        group_id: &str,
+        ttl: Duration,
+        id: &str,
+    ) -> Result<Option<LeaseKeeper>> {
+        Box::pin(LeaseKeeper::acquire_as(
+            self,
+            DELEGATION_GROUP_LEASE_SCOPE,
+            group_id,
+            ttl,
+            id,
         ))
         .await
     }

@@ -69,6 +69,7 @@
 //! (intent-hq/intent#4284).
 
 mod barrier;
+mod cancel_sweep;
 mod egress;
 #[cfg(unix)]
 mod guarded_child;
@@ -81,6 +82,9 @@ mod tempdir_record;
 mod timeout;
 
 pub use barrier::{Barrier, DEFAULT_HOLD_DEADLINE};
+pub use cancel_sweep::{
+    cancel_after_pending, sweep_cancel_points, CancelAfterPending, CancelOutcome, CancelSweepReport,
+};
 pub use egress::{
     apply_test_egress, block_test_egress, test_egress_allowed, ALLOW_TEST_EGRESS_ENV,
     TEST_EGRESS_ENV, TEST_NPM_ENV,

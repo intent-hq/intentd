@@ -202,6 +202,28 @@ crates/intent-services/src/pr_monitor.rs              intentd::suite_wss_repo  e
 crates/intent-store/src/pr_refresh_job_repo.rs        intentd::suite_wss_repo  e2e_wss_pr_monitor::adaptive
 crates/intent-store/src/pr_monitor_job_repo.rs        intentd::suite_wss_repo  e2e_wss_pr_monitor
 
+# Job cancel-safety suite: exercises every registered JobHandler under cancel
+# injection at every waiting point. Map the job runner, hook manager, and job
+# handler sources so PR CI runs the cancel-safety suite on changes to them.
+crates/intent-services/src/jobs.rs                    intent-app::job_cancel_safety
+crates/intent-services/src/jobs/*                     intent-app::job_cancel_safety
+crates/intent-services/src/agent_resume_job.rs        intent-app::job_cancel_safety
+crates/intent-services/src/attachment_idempotency_sweep.rs intent-app::job_cancel_safety
+crates/intent-services/src/auto_archive.rs            intent-app::job_cancel_safety
+crates/intent-services/src/auto_commit.rs             intent-app::job_cancel_safety
+crates/intent-services/src/auto_retire.rs             intent-app::job_cancel_safety
+crates/intent-services/src/completion_jobs.rs         intent-app::job_cancel_safety
+crates/intent-services/src/event_subscriptions.rs     intent-app::job_cancel_safety
+crates/intent-services/src/git_root_maintenance.rs    intent-app::job_cancel_safety
+crates/intent-services/src/pr_monitor_job.rs          intent-app::job_cancel_safety
+crates/intent-services/src/pr_refresh_job.rs          intent-app::job_cancel_safety
+crates/intent-services/src/primary_identity_refresh.rs intent-app::job_cancel_safety
+crates/intent-services/src/retention.rs               intent-app::job_cancel_safety
+crates/intent-services/src/token_usage_scan.rs        intent-app::job_cancel_safety
+crates/intent-services/src/tracked_changes_sweep.rs   intent-app::job_cancel_safety
+crates/intent-svc-runtime/src/hook_jobs.rs            intent-app::job_cancel_safety
+crates/intent-svc-runtime/src/hook_manager.rs         intent-app::job_cancel_safety
+
 # Source readers: tests that read another crate's source text (scan it or run
 # it). A change to that source selects only its own crate, so each reader is
 # mapped from the files it reads. changed-tests.sh keeps this section

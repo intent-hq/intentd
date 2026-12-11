@@ -9238,7 +9238,89 @@ impl Services {
             Err(shared) => drop(shared),
         }
     }
+}
 
+/// Drop guard for a completion-watch or delegation-group delivery claim lease.
+/// Armed from before the acquire until explicit release or atomic settlement,
+/// so a cancelled delivery (e.g. daemon shutdown dropping a `completion.child`
+/// or `completion.group` job mid-await) frees the lease by its acquire id
+/// instead of blocking the successor for `DELIVERY_CLAIM_TTL`.
+struct HeldDeliveryClaim {
+    store: Store,
+    scope: &'static str,
+    key: String,
+    id: String,
+    armed: bool,
+}
+
+impl HeldDeliveryClaim {
+    fn new(store: &Store, scope: &'static str, key: &str) -> Self {
+        Self {
+            store: store.clone(),
+            scope,
+            key: key.to_owned(),
+            id: uuid::Uuid::new_v4().to_string(),
+            armed: true,
+        }
+    }
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HeldDeliveryClaim {
+    fn drop(&mut self) {
+        if !self.armed || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let store = self.store.clone();
+        let scope = self.scope;
+        let key = std::mem::take(&mut self.key);
+        let id = std::mem::take(&mut self.id);
+        intent_core::spawn_daemon(async move {
+            if let Err(error) = store.release_lease_by_id(scope, &key, &id).await {
+                tracing::debug!(scope, key, %error, "releasing a dropped delivery claim failed; it lapses");
+            }
+        });
+    }
+}
+
+/// Drop guard that clears the in-memory `delivering` flag of a delegation group
+/// if `try_fire_group_inner` is dropped before `finalize_group_delivery`.
+struct GroupDeliveryGuard {
+    services: Services,
+    group_id: String,
+    armed: bool,
+}
+
+impl GroupDeliveryGuard {
+    fn new(services: &Services, group_id: &str) -> Self {
+        Self {
+            services: services.clone(),
+            group_id: group_id.to_owned(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for GroupDeliveryGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.services.release_group_delivery(&self.group_id);
+        }
+    }
+}
+
+impl Services {
     /// The flipped-completion triggers of `child_id` for the calling
     /// delivery pass: the store take is destructive, so exactly one pass
     /// takes them and publishes the set in the child's in-flight entry,
@@ -10780,14 +10862,20 @@ impl Services {
             // (renewed) until the watch retires, which fences on it, or a
             // failed delivery below releases it for the retry. A holder that
             // crashed leaves it to lapse after its TTL.
+            let mut claim_guard = HeldDeliveryClaim::new(
+                &self.store,
+                intent_store::COMPLETION_WATCH_LEASE_SCOPE,
+                &watch.id,
+            );
             let claim = match self
                 .store
-                .claim_completion_watch(&watch.id, DELIVERY_CLAIM_TTL)
+                .claim_completion_watch_as(&watch.id, DELIVERY_CLAIM_TTL, claim_guard.id())
                 .await
             {
                 // Shared with the wake send, whose durable write guards it.
                 Ok(Some(claim)) => Arc::new(claim),
                 Ok(None) => {
+                    claim_guard.disarm();
                     // Another pass or holder delivers, or crashed: defer
                     // until it retired the watch (the next run then finds it
                     // gone, the delivery marker or the stable wake id) or
@@ -10839,6 +10927,7 @@ impl Services {
                     "watch already removed, skipping terminal delivery"
                 );
                 self.release_delivery_claim(claim).await;
+                claim_guard.disarm();
                 continue;
             }
             // Test seam: park in the claim→send window so a test can run a
@@ -10857,6 +10946,7 @@ impl Services {
                     "delivery claim lost before the terminal wake; retry scheduled"
                 );
                 self.release_delivery_claim(claim).await;
+                claim_guard.disarm();
                 ungrouped_delivery_failed = true;
                 if !from_job {
                     self.enqueue_completion_child_live_job(
@@ -10987,6 +11077,7 @@ impl Services {
                             .await;
                     }
                     self.release_delivery_claim(claim).await;
+                    claim_guard.disarm();
                     continue;
                 }
                 // A lost claim (`LeaseLost`) wrote nothing either: the
@@ -11013,6 +11104,7 @@ impl Services {
                         .await;
                 }
                 self.release_delivery_claim(claim).await;
+                claim_guard.disarm();
                 ungrouped_delivery_failed = true;
                 if !from_job {
                     self.enqueue_completion_child_live_job(
@@ -11046,6 +11138,7 @@ impl Services {
                     "terminal wake is durable but watch retirement failed; stable-id retry remains armed"
                 );
                 self.release_delivery_claim(claim).await;
+                claim_guard.disarm();
                 ungrouped_delivery_failed = true;
                 if !from_job {
                     self.enqueue_completion_child_live_job(
@@ -11059,6 +11152,7 @@ impl Services {
             }
             // Retirement deleted the claim's lease row with the watch:
             // nothing is left to release.
+            claim_guard.disarm();
             drop(claim);
             self.remove_watch_after_delivery_commit(&watch.id);
             // A genuine completion/failure/deletion wake delivered — the
@@ -11439,19 +11533,26 @@ impl Services {
         let Some(group) = self.take_group_if_ready(group_id) else {
             return completion_jobs::GroupFireOutcome::NotReady;
         };
+        let mut group_guard = GroupDeliveryGuard::new(self, group_id);
         // The delivery claim (a lease on the group) orders processes, as
         // for an ungrouped watch; kept until the group settles, which
         // fences on it, or a failed delivery below releases it for the
         // retry.
+        let mut claim_guard = HeldDeliveryClaim::new(
+            &self.store,
+            intent_store::DELEGATION_GROUP_LEASE_SCOPE,
+            group_id,
+        );
         let claim = match self
             .store
-            .claim_delegation_group(group_id, DELIVERY_CLAIM_TTL)
+            .claim_delegation_group_as(group_id, DELIVERY_CLAIM_TTL, claim_guard.id())
             .await
         {
             // Shared with the wake send and the settlement lane, which both
             // guard it.
             Ok(Some(claim)) => Arc::new(claim),
             Ok(None) => {
+                claim_guard.disarm();
                 // Another holder delivers, or crashed: retry until it
                 // settled the group (the retry's send then finds the stable
                 // wake id) or its claim lapsed.
@@ -11545,7 +11646,9 @@ impl Services {
                 "delivery claim lost before the aggregated wake; retry scheduled"
             );
             self.release_delivery_claim(claim).await;
+            claim_guard.disarm();
             self.release_group_delivery(group_id);
+            group_guard.disarm();
             if !from_job {
                 self.enqueue_completion_group_job(
                     group_id,
@@ -11629,7 +11732,9 @@ impl Services {
                         .await;
                 }
                 self.release_delivery_claim(claim).await;
+                claim_guard.disarm();
                 self.release_group_delivery(group_id);
+                group_guard.disarm();
                 return completion_jobs::GroupFireOutcome::DroppedGoneParent;
             }
             tracing::warn!(
@@ -11651,7 +11756,9 @@ impl Services {
                     .await;
             }
             self.release_delivery_claim(claim).await;
+            claim_guard.disarm();
             self.release_group_delivery(group_id);
+            group_guard.disarm();
             if !from_job {
                 self.enqueue_completion_group_job(
                     group_id,
@@ -11679,7 +11786,9 @@ impl Services {
             // Also a lost claim (`LeaseLost`): another holder may be
             // delivering; the retry converges on the stable wake id.
             self.release_delivery_claim(claim).await;
+            claim_guard.disarm();
             self.release_group_delivery(group_id);
+            group_guard.disarm();
             if !from_job {
                 self.enqueue_completion_group_job(
                     group_id,
@@ -11693,8 +11802,10 @@ impl Services {
             ));
         }
         // Settlement deleted the claim's lease row with the group.
+        claim_guard.disarm();
         drop(claim);
         let retained = self.finalize_group_delivery(group_id, &failed_children);
+        group_guard.disarm();
         if retained > 0 {
             tracing::info!(
                 parent = %group.parent_agent_id.0,

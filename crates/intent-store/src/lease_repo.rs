@@ -222,13 +222,52 @@ impl Store {
         key: &str,
         ttl: Duration,
     ) -> Result<Option<Lease>> {
+        self.acquire_lease_as(scope, key, ttl, &uuid::Uuid::new_v4().to_string())
+            .await
+    }
+
+    /// [`Self::acquire_lease`] under a caller-chosen lease `id` (unique per
+    /// acquire), so a caller cut short between commit and keeper creation can
+    /// free it with [`Self::release_lease_by_id`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::acquire_lease`].
+    pub async fn acquire_lease_as(
+        &self,
+        scope: &str,
+        key: &str,
+        ttl: Duration,
+        id: &str,
+    ) -> Result<Option<Lease>> {
         validate(scope, ttl)?;
-        let mut lease = Lease::new(scope, key, ttl, Instant::now());
+        let mut lease = Lease::with_id(scope, key, id.to_owned(), ttl, Instant::now());
         let token = dispatch!(self, backend => backend.lease_acquire(&lease).await)?;
         Ok(token.map(|token| {
             lease.token = token;
             lease
         }))
+    }
+
+    /// Frees (`scope`, `key`) while lease `id` holds it, whatever its token.
+    /// A no-op when that acquire committed nothing or another holder now owns
+    /// the key.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::release_lease`].
+    pub async fn release_lease_by_id(&self, scope: &str, key: &str, id: &str) -> Result<()> {
+        if scope.is_empty() {
+            return Err(Error::InvalidParams(
+                "a lease needs a non-empty scope".to_owned(),
+            ));
+        }
+        if scope == TENANT_SCOPE {
+            return Err(Error::InvalidParams(
+                "the tenant lease cannot be released through release_lease_by_id".to_owned(),
+            ));
+        }
+        dispatch!(self, backend => backend.lease_release_by_id(scope, key, id).await)
     }
 
     /// Renews `lease` for `ttl` from now. `false` means it was lost
@@ -302,6 +341,19 @@ impl Store {
         let new = Lease::new(lease.scope(), lease.key(), lease.ttl(), Instant::now());
         let token = dispatch!(self, backend => backend.lease_take_for_tests(lease, &new).await)?;
         Ok(token.map(|token| new.acquired(token)))
+    }
+
+    /// Test seam: every live non-tenant lease `(scope, key)` currently held on
+    /// this store, sorted by `(scope, key)`. Used by cancel-safety tests to
+    /// assert that no lease leaked after a job or runner was cancelled.
+    ///
+    /// # Errors
+    ///
+    /// `Error::StoreBusy` or `Error::Internal` if the database read fails.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn live_leases_for_tests(&self) -> Result<Vec<(String, String)>> {
+        dispatch!(self, backend => backend.live_leases_for_tests().await)
     }
 }
 
@@ -478,13 +530,36 @@ impl LocalLeases {
             .get(&Self::slot(lease))
             .is_some_and(|slot| Self::names(slot, lease) && slot.deadline > now)
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn live_non_tenant(&self) -> Vec<(String, String)> {
+        let leases = self.lock();
+        let now = Instant::now();
+        let mut live: Vec<(String, String)> = leases
+            .iter()
+            .filter(|((scope, _), slot)| {
+                scope != TENANT_SCOPE && slot.lease_id.is_some() && slot.deadline > now
+            })
+            .map(|((scope, key), _)| (scope.clone(), key.clone()))
+            .collect();
+        live.sort();
+        live
+    }
 }
 
 impl crate::SqliteStore {
     // One process per database file: the leases live in this process.
-    #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(clippy::unused_async, reason = "mirrors the Postgres lease")
+    )]
     pub async fn lease_acquire(&self, lease: &Lease) -> Result<Option<u64>> {
-        Ok(self.leases.acquire(lease))
+        let token = self.leases.acquire(lease);
+        #[cfg(any(test, feature = "test-support"))]
+        if token.is_some() {
+            crate::cancel_point::maybe_yield().await;
+        }
+        Ok(token)
     }
 
     #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]
@@ -492,9 +567,16 @@ impl crate::SqliteStore {
         Ok(self.leases.renew(lease, ttl))
     }
 
-    #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(clippy::unused_async, reason = "mirrors the Postgres lease")
+    )]
     pub async fn lease_release(&self, lease: &Lease) -> Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::cancel_point::maybe_yield().await;
         self.leases.release(lease);
+        #[cfg(any(test, feature = "test-support"))]
+        crate::cancel_point::maybe_yield().await;
         Ok(())
     }
 
@@ -504,10 +586,23 @@ impl crate::SqliteStore {
         Ok(self.leases.take(old, new))
     }
 
-    #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(clippy::unused_async, reason = "mirrors the Postgres lease")
+    )]
     pub async fn lease_release_by_id(&self, scope: &str, key: &str, id: &str) -> Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::cancel_point::maybe_yield().await;
         self.leases.release_by_id(scope, key, id);
+        #[cfg(any(test, feature = "test-support"))]
+        crate::cancel_point::maybe_yield().await;
         Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]
+    pub async fn live_leases_for_tests(&self) -> Result<Vec<(String, String)>> {
+        Ok(self.leases.live_non_tenant())
     }
 
     #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]

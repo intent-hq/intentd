@@ -110,7 +110,11 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
             rust_files(&path, out);
         } else if path.extension().is_some_and(|ext| ext == "rs") {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name != "tests.rs" && name != "keyed_tests.rs" && name != "test_block.rs" {
+            if name != "tests.rs"
+                && name != "keyed_tests.rs"
+                && name != "test_block.rs"
+                && name != "cancel_harness.rs"
+            {
                 out.push(path);
             }
         }
