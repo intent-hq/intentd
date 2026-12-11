@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.420] - 2026-12-11
+
+### 🔧 Refactor
+
+- *(remote)* Read the local runner id once per machine list ([#4342](https://github.com/intent-hq/intentd/pull/4342))
+
+
 ## [0.11.419] - 2026-12-11
 
 ### 🚀 Features
