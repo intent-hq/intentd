@@ -138,6 +138,7 @@ impl LocalFabric {
     }
 
     /// The raw cursor: envelopes sent so far.
+    #[cfg(any(test, feature = "nats"))]
     pub(super) fn tail(&self) -> u128 {
         *self.tail.lock().expect("raw bus cursor")
     }
