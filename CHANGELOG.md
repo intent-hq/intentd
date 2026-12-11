@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.424] - 2026-12-11
+
+### 🧪 Testing
+
+- *(jobs)* Add cancel-at-every-waiting-point harness and fix delivery claim leaks ([#4335](https://github.com/intent-hq/intentd/pull/4335))
+
+
 ## [0.11.423] - 2026-12-11
 
 ### 🐛 Bug Fixes
