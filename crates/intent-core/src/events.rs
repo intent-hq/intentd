@@ -970,7 +970,7 @@ pub fn is_known_event_type(event_type: &str) -> bool {
 ///
 /// Owner-only by design (never listed): `terminal:*` (raw PTY bytes),
 /// `host:exec:*` (host command output), `script:*` (host process output /
-/// state), `browser:*` (the owner's tabs), `hook:run-*` (hook code and carried state),
+/// state), `hook:run-*` (hook code and carried state),
 /// `agent:permission:*` (separately admitted for current workspace managers),
 /// `workspace:transfer:*` and `git:clone:*` (host paths / transfer
 /// progress), `gitRoot:*` (host paths), `test:*` / `build:*` (host process
@@ -1011,6 +1011,9 @@ pub const COLLABORATOR_EVENT_TYPES: &[(&str, &str)] = &[
     (AGENT_UPDATED, "Agent lifecycle: agent row fields changed."),
     (AGENT_USER_MESSAGE_SENT, "Agent stream: a human message reached an agent; conversation content."),
     (AGENT_WORKERS_CHANGED, "Agent lifecycle: provider-reported background worker snapshot (§5.5b); task labels (a shell label may be its command line, already visible in the transcript) and states, no output or output paths. Same projection agent.workers.list serves."),
+    (BROWSER_TAB_CLOSED, "Browser tab registry (guestBrowserTabs: 1): a tab of a member workspace closed; { tab } with the URL, title and host client id browser.listTabs already shows the guest."),
+    (BROWSER_TAB_OPENED, "Browser tab registry (guestBrowserTabs: 1): a tab of a member workspace opened; { tab }, the browser.listTabs row."),
+    (BROWSER_TAB_UPDATED, "Browser tab registry (guestBrowserTabs: 1): a tab of a member workspace changed; { tab, changes }, the browser.listTabs row and its field-wise diff."),
     (CHANGES_AGENT_LOCKS, "Changes: which agent holds which file lock; workspace-relative paths."),
     (CHANGES_GIT_STATUS, "Changes: working-tree status counters of the workspace repo."),
     (CHANGES_METRICS_CHANGED, "Changes: line-count metrics of tracked changes."),
@@ -1119,9 +1122,6 @@ pub fn is_collaborator_event_type(event_type: &str) -> bool {
 pub const MEMBER_EVENT_TYPES: &[&str] = &[
     AGENT_PERMISSION_REQUEST,
     AGENT_PERMISSION_RESOLVED,
-    BROWSER_TAB_CLOSED,
-    BROWSER_TAB_OPENED,
-    BROWSER_TAB_UPDATED,
     BUILD_COMPLETED,
     BUILD_STARTED,
     CLOUD_MACHINE_CHANGED,

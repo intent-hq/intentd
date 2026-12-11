@@ -291,12 +291,14 @@ impl Services {
 
     /// Guest browser tabs (`guestBrowserTabs: 1`): whether a guest may send
     /// another client's tab in `workspace_id` to `url`. Only `http` / `https`
-    /// qualify. A loopback host (`localhost`, `*.localhost`, a loopback or
-    /// unspecified IP in any spelling the URL parser accepts) is allowed only
-    /// on a port a running service script of the workspace serves to guests
-    /// (the guest preview rule: membership, live workspace, socket owned by
-    /// the service tree, daemon-bridge services excluded); any other host is
-    /// allowed. Everything else is `Forbidden` (`-32003`).
+    /// qualify. A loopback host (`localhost`, `*.localhost`, a loopback IP in
+    /// any spelling the URL parser accepts) is allowed only on a port a
+    /// running service script of the workspace serves to guests (the guest
+    /// preview rule: membership, live workspace, socket owned by the service
+    /// tree, daemon-bridge services excluded). Private and local addresses
+    /// ([`navigation_host_class`]) are refused, so a guest cannot point the
+    /// host's browser into its network; any other host is allowed. Refusals
+    /// are `Forbidden` (`-32003`).
     #[expect(
         clippy::missing_errors_doc,
         reason = "internal doc-hidden feature API, not a public library API"
@@ -319,23 +321,13 @@ impl Services {
         if !matches!(parsed.scheme(), "http" | "https") {
             return refuse(&format!("{}: URLs are not allowed", parsed.scheme()));
         }
-        let loopback = match parsed.host() {
+        match parsed.host().as_ref().map(navigation_host_class) {
             None => return refuse("the URL has no host"),
-            Some(url::Host::Domain(domain)) => {
-                let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-                domain == "localhost" || domain.ends_with(".localhost")
+            Some(NavigationHost::Public) => return Ok(()),
+            Some(NavigationHost::Private(what)) => {
+                return refuse(&format!("{what} addresses are not allowed"))
             }
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
-            Some(url::Host::Ipv6(ip)) => {
-                ip.is_loopback()
-                    || ip.is_unspecified()
-                    || ip
-                        .to_ipv4_mapped()
-                        .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
-            }
-        };
-        if !loopback {
-            return Ok(());
+            Some(NavigationHost::Loopback) => {}
         }
         let Some(port) = parsed.port_or_known_default() else {
             return refuse("the loopback URL has no port");
@@ -2209,5 +2201,142 @@ mod tests {
             Some(WorkspaceRole::Collaborator),
             "the refusal writes nothing"
         );
+    }
+}
+
+/// Where a guest may send another client's browser tab
+/// ([`Services::require_guest_navigation_url`]).
+#[derive(Debug, PartialEq, Eq)]
+enum NavigationHost {
+    /// Allowed.
+    Public,
+    /// Allowed only on a port a workspace service serves to guests.
+    Loopback,
+    /// Refused: a private or local address of the named kind.
+    Private(&'static str),
+}
+
+/// Classify a parsed URL host. Domains: `localhost` / `*.localhost` are
+/// loopback; a single label and `.local`, `.lan`, `.internal`, `.home.arpa`
+/// are local. IPv4: `127/8` is loopback; `0/8`, `10/8`, `172.16/12`,
+/// `192.168/16`, `169.254/16` and `100.64/10` are private. IPv6: `::1` is
+/// loopback; `::`, `fc00::/7` and `fe80::/10` are private, and an
+/// IPv4-mapped address is classified as its IPv4 form.
+fn navigation_host_class(host: &url::Host<&str>) -> NavigationHost {
+    match *host {
+        url::Host::Domain(domain) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            if domain == "localhost" || domain.ends_with(".localhost") {
+                NavigationHost::Loopback
+            } else if !domain.contains('.') {
+                NavigationHost::Private("single-label host")
+            } else if [".local", ".lan", ".internal", ".home.arpa"]
+                .iter()
+                .any(|suffix| domain.ends_with(suffix))
+            {
+                NavigationHost::Private("local network host")
+            } else {
+                NavigationHost::Public
+            }
+        }
+        url::Host::Ipv4(ip) => ipv4_class(ip),
+        url::Host::Ipv6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return ipv4_class(v4);
+            }
+            let first = ip.segments()[0];
+            if ip.is_loopback() {
+                NavigationHost::Loopback
+            } else if ip.is_unspecified() {
+                NavigationHost::Private("unspecified")
+            } else if first & 0xfe00 == 0xfc00 {
+                NavigationHost::Private("unique local IPv6")
+            } else if first & 0xffc0 == 0xfe80 {
+                NavigationHost::Private("link-local IPv6")
+            } else {
+                NavigationHost::Public
+            }
+        }
+    }
+}
+
+fn ipv4_class(ip: std::net::Ipv4Addr) -> NavigationHost {
+    let [a, b, ..] = ip.octets();
+    if a == 127 {
+        NavigationHost::Loopback
+    } else if a == 0 {
+        NavigationHost::Private("unspecified")
+    } else if a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168) {
+        NavigationHost::Private("private IPv4")
+    } else if a == 169 && b == 254 {
+        NavigationHost::Private("link-local IPv4")
+    } else if a == 100 && (64..=127).contains(&b) {
+        NavigationHost::Private("shared IPv4")
+    } else {
+        NavigationHost::Public
+    }
+}
+
+#[cfg(test)]
+mod navigation_host_tests {
+    use super::{navigation_host_class, NavigationHost};
+
+    fn class(url: &str) -> NavigationHost {
+        navigation_host_class(&url::Url::parse(url).unwrap().host().unwrap())
+    }
+
+    #[test]
+    fn classifies_guest_navigation_hosts() {
+        for url in [
+            "http://localhost:1/",
+            "http://app.localhost/",
+            "http://127.0.0.1/",
+            "http://0x7f.1/",
+            "http://2130706433/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+        ] {
+            assert_eq!(class(url), NavigationHost::Loopback, "{url}");
+        }
+        for url in [
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://172.31.255.255/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/",
+            "http://100.64.0.1/",
+            "http://100.127.255.255/",
+            "http://0.0.0.0/",
+            "http://0.1.2.3/",
+            "http://[::]/",
+            "http://[fc00::1]/",
+            "http://[fd12:3456::1]/",
+            "http://[fe80::1]/",
+            "http://[febf::1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://[::ffff:192.168.0.1]/",
+            "http://[::ffff:169.254.0.1]/",
+            "http://printer.local/",
+            "http://nas.lan/",
+            "http://svc.internal/",
+            "http://router.home.arpa/",
+            "http://intranet/",
+            "http://intranet./",
+            "http://Printer.LOCAL./",
+        ] {
+            assert!(matches!(class(url), NavigationHost::Private(_)), "{url}");
+        }
+        for url in [
+            "https://example.com/",
+            "http://8.8.8.8/",
+            "http://172.32.0.1/",
+            "http://100.128.0.1/",
+            "http://192.169.0.1/",
+            "http://[2001:db8::1]/",
+            "http://[fec0::1]/",
+            "https://local.example.com/",
+        ] {
+            assert_eq!(class(url), NavigationHost::Public, "{url}");
+        }
     }
 }

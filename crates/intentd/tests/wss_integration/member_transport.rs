@@ -338,9 +338,14 @@ async fn member_transport_durable_event_scope_and_guest_controls() {
         .collect(),
         "{got}"
     );
+    // A guest member reads the shared tab events too (guestBrowserTabs: 1),
+    // never the execution or owner-only ones.
     assert_eq!(
         types(&guest.call("event.query", json!({"workspaceId":ws})).await),
-        [NOTE_UPDATED.to_string()].into_iter().collect()
+        [BROWSER_TAB_UPDATED, NOTE_UPDATED]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
     );
     srv.store
         .remove_host_member(&member.principal.id)

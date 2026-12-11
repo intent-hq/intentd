@@ -176,6 +176,55 @@ async fn guest_browser_tabs_list_shared_and_write_only_their_own() {
         .await;
     assert_error(&refused, "listTabs in a non-member workspace");
 
+    // Events: browser:tab-* reach the guest for its member workspace only.
+    // The non-member update is published first, so the first tab event the
+    // guest sees must be the member workspace's.
+    let subscribed = guest
+        .call("events.subscribe", json!({"eventTypes":["browser:*"]}))
+        .await;
+    assert!(subscribed.get("error").is_none(), "{subscribed}");
+    for (id, workspace, url) in [
+        ("owner-private", &other, "http://localhost:5173/private"),
+        ("owner-tab", &ws, "http://localhost:5173/v2"),
+    ] {
+        let reply = host
+            .call(
+                "browser.upsertTab",
+                json!({"workspaceId":workspace,"tab":tab(id, workspace, url)}),
+            )
+            .await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let event = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(15)),
+        async {
+            loop {
+                match guest.ws.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        let frame: Value = serde_json::from_str(&text).unwrap();
+                        if frame["method"] == "events.event" {
+                            return frame["params"]["event"].clone();
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = guest.ws.send(Message::Pong(p)).await;
+                    }
+                    Some(Ok(_)) => {}
+                    other => panic!("guest connection: {other:?}"),
+                }
+            }
+        },
+    )
+    .await
+    .expect("the guest sees the member workspace's tab event");
+    assert_eq!(event["type"], "browser:tab-updated", "{event}");
+    assert_eq!(event["workspaceId"], ws.0, "{event}");
+    assert_eq!(event["data"]["tab"]["tabId"], "owner-tab", "{event}");
+    assert_eq!(
+        event["data"]["tab"]["url"], "http://localhost:5173/v2",
+        "{event}"
+    );
+
     // Upsert: its own tab in the member workspace, as its own client, never
     // agent-claimed; not another client's row, not a non-member workspace.
     let opened = guest
@@ -236,6 +285,8 @@ async fn guest_browser_tabs_list_shared_and_write_only_their_own() {
         format!("http://app.localhost:{unserved}/"),
         format!("http://[::1]:{unserved}/"),
         "http://localhost/".to_string(),
+        "http://192.168.1.10/admin".to_string(),
+        "http://printer.local/".to_string(),
         "file:///etc/passwd".to_string(),
         "javascript:alert(1)".to_string(),
         "intent://local/note/spec".to_string(),
@@ -269,13 +320,46 @@ async fn guest_browser_tabs_list_shared_and_write_only_their_own() {
         .await;
     assert_error(&removed, "removeTab of the owner's row");
 
+    // Guest-hosted tabs are never routed (§5.45): a guest's hello is never a
+    // browser client, so the owner's navigate or unforced close of the
+    // guest's tab is the offline-host -32603; a forced close tombstones the
+    // row, and the guest's next syncTabs gets it in `drop`.
+    for (method, params) in [
+        (
+            "browser.navigateTab",
+            json!({"tabId":"guest-tab","url":"https://example.com/other"}),
+        ),
+        ("browser.closeTab", json!({"tabId":"guest-tab"})),
+    ] {
+        let reply = wss_call(
+            srv.port,
+            srv.cfg.clone(),
+            &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
+        )
+        .await;
+        assert_eq!(reply["error"]["code"], -32603, "{method}: {reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("is not connected")),
+            "{method}: {reply}"
+        );
+    }
+    owner(
+        &srv,
+        "browser.closeTab",
+        json!({"tabId":"guest-tab","force":true}),
+    )
+    .await;
+
     // Sync: the snapshot reconciles only the guest's own rows. The owner's
-    // id and a non-member workspace's row come back as `drop`; the guest's
-    // tab missing from the snapshot is closed; the owner's rows stay.
+    // id, the guest's force-closed tab and a non-member workspace's row come
+    // back as `drop`; the owner's rows stay.
     let synced = guest
         .call(
             "browser.syncTabs",
             json!({"tabs":[
+                tab("guest-tab", &ws, "https://example.com/"),
                 tab("guest-tab-2", &ws, "https://example.com/2"),
                 tab("owner-tab", &ws, "https://evil.example/"),
                 tab("guest-outside", &other, "https://example.com/"),
@@ -290,7 +374,11 @@ async fn guest_browser_tabs_list_shared_and_write_only_their_own() {
         .map(|v| v.as_str().unwrap())
         .collect();
     dropped.sort_unstable();
-    assert_eq!(dropped, vec!["guest-outside", "owner-tab"], "{synced}");
+    assert_eq!(
+        dropped,
+        vec!["guest-outside", "guest-tab", "owner-tab"],
+        "{synced}"
+    );
     let listed = owner(&srv, "browser.listTabs", json!({"workspaceId":ws})).await;
     assert_eq!(
         tab_ids(&listed),
@@ -298,7 +386,7 @@ async fn guest_browser_tabs_list_shared_and_write_only_their_own() {
         "{listed}"
     );
     assert_eq!(
-        listed["result"]["tabs"][0]["url"], "http://localhost:5173/",
+        listed["result"]["tabs"][0]["url"], "http://localhost:5173/v2",
         "{listed}"
     );
     let listed = owner(&srv, "browser.listTabs", json!({"workspaceId":other})).await;
