@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.430] - 2026-12-11
+
+### 🚀 Features
+
+- *(skills)* Install the intent-app skill only while labs.intentApps is on ([#4366](https://github.com/intent-hq/intentd/pull/4366))
+
+
 ## [0.11.429] - 2026-12-11
 
 ### 🐛 Bug Fixes
