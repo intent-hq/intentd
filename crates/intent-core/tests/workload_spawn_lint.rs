@@ -171,6 +171,10 @@ const SITES: &[(&str, Class)] = &[
         Internal("the sitter starting the daemon"),
     ),
     (
+        "crates/intentd-sitter/src/uninstall.rs",
+        Internal("the sitter uninstalling its login service, daemon, and binary"),
+    ),
+    (
         "crates/intentd/src/command_evidence.rs",
         Internal("an evidence run, already inside its caller's box"),
     ),

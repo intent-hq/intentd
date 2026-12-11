@@ -42043,6 +42043,25 @@ impl Services {
                 ));
             }
         }
+        // Pre-flight daemon.mode transition guard against the live running
+        // mode (SettingsRegistry::validate also checks the persisted mode).
+        if let Some(entries) = changes.as_array() {
+            for entry in entries {
+                if entry.get("path").and_then(|v| v.as_str())
+                    == Some(intent_core::settings_file::DAEMON_MODE_SETTING)
+                {
+                    if let Some(target) = entry
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .and_then(intent_core::settings_file::DaemonMode::from_wire)
+                    {
+                        WorkspaceApi::daemon_mode(self)
+                            .check_transition_to(target)
+                            .map_err(|msg| Error::InvalidParams(msg.to_string()))?;
+                    }
+                }
+            }
+        }
         // Reject malformed/pinned mixed batches before any secret write.
         self.settings_service().validate_update(&changes)?;
         let repository_write =

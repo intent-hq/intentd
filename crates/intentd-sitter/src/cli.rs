@@ -23,11 +23,12 @@ const HELP: &str = "intentd — installed daemon launcher (Windows, macOS, Linux
 Usage: intentd [--sitter-channel <stable|beta|alpha>] <COMMAND>
 
 Lifecycle commands:
-  start [OPTIONS]  Start in the background and wait for readiness
-  serve [OPTIONS]  Supervise the daemon in the foreground
-  status           Print live daemon status
-  stop             Stop the daemon and confirm exit; already stopped succeeds
-  restart          Restart a supervised daemon, or start if stopped
+  start [OPTIONS]      Start in the background and wait for readiness
+  serve [OPTIONS]      Supervise the daemon in the foreground
+  status               Print live daemon status
+  stop                 Stop the daemon and confirm exit; already stopped succeeds
+  restart              Restart a supervised daemon, or start if stopped
+  uninstall [OPTIONS]  Stop and remove intentd (keeps workspaces on disk)
 
 Launcher commands:
   sitter channel [stable|beta|alpha] [--redownload]  Show or set the channel pin
@@ -38,7 +39,8 @@ Launcher options:
   --sitter-version            Print the launcher version
   -h, --help                  Print this help without installing or starting anything
 
-Use intentd start --help or intentd restart --help for lifecycle details.
+Use intentd start --help, intentd restart --help, or intentd uninstall --help
+for lifecycle details.
 Other daemon commands include call, doctor, settings, token, and pair.
 After installation, intentd help lists all daemon commands, and
 intentd help <COMMAND> describes their options. --version is the daemon version.
@@ -83,6 +85,26 @@ No service or Scheduled Task is installed or enabled. Takes no launch options;
 use intentd stop followed by intentd start [OPTIONS] to change launch options.
 
   -h, --help  Print this help without installing, starting, or restarting anything";
+
+const UNINSTALL_HELP: &str = "Uninstall intentd on Windows, macOS, and Linux.
+
+Usage: intentd uninstall [OPTIONS]
+
+Stops intentd, unregisters its login service (systemd user unit, macOS
+LaunchAgent, or Windows Scheduled Task), removes the intentd data directory
+(database, config, downloaded daemon binaries, and logs), and removes the
+standalone intentd binary.
+
+Workspaces on disk are ALWAYS kept and never deleted. The command prints the
+exact path to your workspaces (and runner checkouts, if present) before and
+after uninstalling. Package-manager installs (Homebrew, .deb) stop the service
+and remove user data, then print the package-manager command to finish.
+
+Options:
+  -y, --yes    Skip the confirmation prompt (required when stdin is not a TTY)
+  --keep-data  Keep the intentd data directory (only stop/remove service and binary)
+  --dry-run    Show what would be removed and what workspaces are kept, without changing anything
+  -h, --help   Print this help without stopping or removing anything";
 
 /// Release channel the sitter tracks. Serialized lowercase to match the
 /// `stable.json` / `beta.json` / `alpha.json` channel-manifest naming.
@@ -147,6 +169,10 @@ pub enum CliError {
     UnexpectedRestartArg(String),
     #[error("unexpected argument {0:?} to `intentd update` (it takes only --check)")]
     UnexpectedUpdateArg(String),
+    #[error(
+        "unexpected argument {0:?} to `intentd uninstall` (supported: -y, --yes, --keep-data, --dry-run)"
+    )]
+    UnexpectedUninstallArg(String),
 }
 
 /// Intercepted sitter-owned subcommand, recognized when `sitter` (or bare
@@ -175,6 +201,17 @@ pub enum SitterCommand {
     Update {
         /// Dry-run: report installed vs latest without installing anything.
         check: bool,
+    },
+    /// `intentd uninstall [-y|--yes] [--keep-data] [--dry-run]` — stop and
+    /// remove intentd, its login service, and its data dir while keeping
+    /// workspaces on disk.
+    Uninstall {
+        /// Skip the interactive confirmation prompt.
+        yes: bool,
+        /// Preserve the intentd data directory.
+        keep_data: bool,
+        /// Show the uninstall plan without modifying anything.
+        dry_run: bool,
     },
 }
 
@@ -248,6 +285,16 @@ impl SitterArgs {
                     && matches!(self.passthrough[1].to_str(), Some("--help" | "-h")) =>
             {
                 Some(RESTART_HELP)
+            }
+            "uninstall"
+                if self
+                    .passthrough
+                    .iter()
+                    .skip(1)
+                    .take_while(|arg| *arg != "--")
+                    .any(|arg| arg == "--help" || arg == "-h") =>
+            {
+                Some(UNINSTALL_HELP)
             }
             _ => None,
         }
@@ -358,6 +405,28 @@ impl SitterArgs {
                     }
                 }
                 Some(Ok(SitterCommand::Update { check }))
+            }
+            Some("uninstall") => {
+                let mut yes = false;
+                let mut keep_data = false;
+                let mut dry_run = false;
+                for arg in &self.passthrough[1..] {
+                    match arg.to_str() {
+                        Some("-y" | "--yes") => yes = true,
+                        Some("--keep-data") => keep_data = true,
+                        Some("--dry-run") => dry_run = true,
+                        _ => {
+                            return Some(Err(CliError::UnexpectedUninstallArg(
+                                arg.to_string_lossy().into_owned(),
+                            )));
+                        }
+                    }
+                }
+                Some(Ok(SitterCommand::Uninstall {
+                    yes,
+                    keep_data,
+                    dry_run,
+                }))
             }
             _ => None,
         }
@@ -757,6 +826,45 @@ mod tests {
             args.passthrough,
             vec![OsString::from("--"), OsString::from("update")]
         );
+    }
+
+    #[test]
+    fn uninstall_flags_and_errors() {
+        assert_eq!(
+            sitter_cmd(&["uninstall"]),
+            Some(Ok(SitterCommand::Uninstall {
+                yes: false,
+                keep_data: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            sitter_cmd(&["uninstall", "-y", "--keep-data", "--dry-run"]),
+            Some(Ok(SitterCommand::Uninstall {
+                yes: true,
+                keep_data: true,
+                dry_run: true,
+            }))
+        );
+        assert_eq!(
+            sitter_cmd(&["uninstall", "--yes"]),
+            Some(Ok(SitterCommand::Uninstall {
+                yes: true,
+                keep_data: false,
+                dry_run: false,
+            }))
+        );
+        assert_eq!(
+            sitter_cmd(&["uninstall", "--force"]),
+            Some(Err(CliError::UnexpectedUninstallArg("--force".to_string())))
+        );
+        assert_eq!(sitter_cmd(&["--", "uninstall"]), None);
+        assert_eq!(sitter_cmd(&["serve", "uninstall"]), None);
+        assert!(parse(&["uninstall", "--help"], None)
+            .unwrap()
+            .help()
+            .is_some());
+        assert!(parse(&["uninstall", "-h"], None).unwrap().help().is_some());
     }
 
     #[test]

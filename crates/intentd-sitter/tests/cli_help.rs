@@ -13,6 +13,8 @@ fn lifecycle_help_is_available_without_installation_or_state_changes() {
         (vec!["start", "-h"], "Usage: intentd start"),
         (vec!["restart", "--help"], "Usage: intentd restart"),
         (vec!["restart", "-h"], "Usage: intentd restart"),
+        (vec!["uninstall", "--help"], "Usage: intentd uninstall"),
+        (vec!["uninstall", "-h"], "Usage: intentd uninstall"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_intentd-sitter"))
             .args(&args)
@@ -44,6 +46,7 @@ fn root_help_lists_lifecycle_and_start_help_lists_serve_options() {
                 "status",
                 "stop",
                 "restart",
+                "uninstall",
                 "serve",
                 "--sitter-channel",
                 "intentd help",

@@ -183,16 +183,13 @@ fn the_choice_folds_spellings_and_the_parameter_beats_the_env_var() {
 }
 
 #[test]
-fn a_node_install_sets_the_mode_and_tunnel_restarts_then_pairs_unattended() {
+fn a_node_install_enables_tunnel_and_pairs_unattended() {
     let Some(pwsh) = pwsh() else { return };
     let outcome = apply(&pwsh, "node", true, "up", None);
     assert_eq!(
         outcome.calls,
         [
-            "settings daemon.mode",
-            "settings daemon.mode node",
             "settings server.tunnel.enabled true",
-            "restart",
             "pair --node --tunnel --yes",
         ],
         "{}",
@@ -206,22 +203,21 @@ fn a_node_install_sets_the_mode_and_tunnel_restarts_then_pairs_unattended() {
 }
 
 #[test]
-fn a_failed_restart_names_the_commands_and_skips_pairing() {
+fn a_failed_orchestrator_upgrade_restart_names_the_commands() {
     let Some(pwsh) = pwsh() else { return };
     let dir_env = [("FAKE_FAIL_ON", "restart")];
     let body = format!(
-        "$installMode = 'node'\n$installModeExplicit = $true\n$verdict = 'up'\n$interactive = $false\n{}",
+        "$installMode = 'orchestrator'\n$installModeExplicit = $true\n$verdict = 'up'\n$interactive = $false\n$pair = $false\n$existingInstall = $true\n{}",
         ps_region("daemon-mode-apply")
     );
-    let outcome = run(&pwsh, &body, &dir_env, None);
+    let outcome = run(&pwsh, &body, &dir_env, Some("node"));
     assert!(
-        !outcome.calls.iter().any(|c| c.starts_with("pair")),
-        "{:?}",
-        outcome.calls
-    );
-    assert!(
-        outcome.output.contains("did not come back in node mode")
-            && outcome.output.contains("intentd pair --node --tunnel"),
+        outcome
+            .output
+            .contains("did not come back in orchestrator mode")
+            && outcome
+                .output
+                .contains("intentd settings daemon.mode orchestrator"),
         "{}",
         outcome.output
     );
@@ -316,20 +312,10 @@ fn the_pair_option_on_a_console_asks_through_intentd_pair() {
 }
 
 #[test]
-fn a_fresh_orchestrator_install_sets_the_mode_restarts_then_pairs_like_a_full_install() {
+fn a_fresh_orchestrator_install_announces_mode_and_pairs_like_a_full_install() {
     let Some(pwsh) = pwsh() else { return };
     let outcome = apply_with_pair(&pwsh, "orchestrator", true, "up", None, true);
-    assert_eq!(
-        outcome.calls,
-        [
-            "settings daemon.mode",
-            "settings daemon.mode orchestrator",
-            "restart",
-            "pair --yes --tunnel",
-        ],
-        "{}",
-        outcome.output
-    );
+    assert_eq!(outcome.calls, ["pair --yes --tunnel"], "{}", outcome.output);
     assert!(
         outcome.output.contains("orchestrator mode on")
             && outcome.output.contains("intent://pair?"),
@@ -339,24 +325,44 @@ fn a_fresh_orchestrator_install_sets_the_mode_restarts_then_pairs_like_a_full_in
 }
 
 #[test]
-fn a_reinstall_never_switches_an_existing_install_to_orchestrator() {
+fn a_reinstall_rejects_host_to_orchestrator_and_allows_runner_to_orchestrator() {
     let Some(pwsh) = pwsh() else { return };
-    for (saved, named) in [("regular", "a full install"), ("node", "a node")] {
-        let outcome = apply(&pwsh, "orchestrator", true, "up", Some(saved));
-        assert_eq!(
-            outcome.calls,
-            ["settings daemon.mode"],
-            "{}",
-            outcome.output
-        );
-        assert!(
-            outcome.output.contains(&format!(
-                "This computer is already set up as {named}; the mode can't be changed by re-installing. To use orchestrator mode, install on a fresh machine and open your repos there."
-            )),
-            "{}",
-            outcome.output
-        );
-    }
+    let rejected = apply_with_pair(&pwsh, "orchestrator", true, "up", Some("regular"), true);
+    assert_eq!(
+        rejected.calls,
+        ["settings daemon.mode"],
+        "{}",
+        rejected.output
+    );
+    assert!(
+        rejected
+            .output
+            .contains("switching from host to orchestrator mode is not allowed")
+            && rejected.output.contains("in-flight or local agents")
+            && rejected.output.contains("intentd uninstall"),
+        "{}",
+        rejected.output
+    );
+
+    let upgraded = apply(&pwsh, "orchestrator", true, "up", Some("node"));
+    assert_eq!(
+        upgraded.calls,
+        [
+            "settings daemon.mode",
+            "settings daemon.mode orchestrator",
+            "restart",
+        ],
+        "{}",
+        upgraded.output
+    );
+    assert!(
+        upgraded
+            .output
+            .contains("switched from runner (node) mode to orchestrator mode"),
+        "{}",
+        upgraded.output
+    );
+
     let already = apply(&pwsh, "orchestrator", true, "up", Some("orchestrator"));
     assert_eq!(
         already.calls,
@@ -365,29 +371,57 @@ fn a_reinstall_never_switches_an_existing_install_to_orchestrator() {
         already.output
     );
     assert!(
-        !already.output.contains("can't be changed"),
+        !already.output.contains("not allowed"),
         "{}",
         already.output
     );
 }
 
 #[test]
-fn a_reinstall_never_switches_an_orchestrator_to_another_mode() {
+fn a_reinstall_allows_orchestrator_to_host_and_rejects_host_or_orchestrator_to_runner() {
     let Some(pwsh) = pwsh() else { return };
-    for mode in ["full", "node"] {
-        let outcome = apply(&pwsh, mode, true, "up", Some("orchestrator"));
+    let promoted = apply(&pwsh, "full", true, "up", Some("orchestrator"));
+    assert_eq!(
+        promoted.calls,
+        [
+            "settings daemon.mode",
+            "settings daemon.mode regular",
+            "restart",
+        ],
+        "{}",
+        promoted.output
+    );
+    assert!(
+        promoted
+            .output
+            .contains("switched from orchestrator mode to host (regular) mode"),
+        "{}",
+        promoted.output
+    );
+
+    for (saved, needle) in [
+        (
+            "regular",
+            "switching from host to runner (node) mode is not allowed",
+        ),
+        (
+            "orchestrator",
+            "switching from orchestrator to runner (node) mode is not allowed",
+        ),
+    ] {
+        let rejected = apply(&pwsh, "node", true, "up", Some(saved));
         assert_eq!(
-            outcome.calls,
+            rejected.calls,
             ["settings daemon.mode"],
-            "{mode}: {}",
-            outcome.output
+            "{saved}: {}",
+            rejected.output
         );
         assert!(
-            outcome.output.contains(
-                "This computer is already set up as an orchestrator; the mode can't be changed by re-installing."
-            ),
-            "{mode}: {}",
-            outcome.output
+            rejected.output.contains(needle)
+                && rejected.output.contains("workspaces")
+                && rejected.output.contains("intentd uninstall"),
+            "{saved}: {}",
+            rejected.output
         );
     }
 }

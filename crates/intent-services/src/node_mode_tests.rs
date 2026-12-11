@@ -119,44 +119,131 @@ async fn regular_mode_keeps_every_setting() {
     assert!(got.is_ok(), "{got:?}");
 }
 
+async fn services_with_mode(
+    dir: &tempfile::TempDir,
+    mode: intent_core::settings_file::DaemonMode,
+    tcp: Option<bool>,
+) -> (Arc<Services>, Arc<SettingsRegistry>) {
+    use intent_core::settings_file::DaemonMode;
+    let config_path = dir.path().join("config.toml");
+    let wire = match mode {
+        DaemonMode::Regular => "regular",
+        DaemonMode::Node => "node",
+        DaemonMode::Orchestrator => "orchestrator",
+    };
+    std::fs::write(&config_path, format!("[daemon]\nmode = \"{wire}\"\n")).unwrap();
+    let store = Store::open(&dir.path().join("state.db")).await.unwrap();
+    let registry = Arc::new(SettingsRegistry::load(config_path).unwrap());
+    let services = Arc::new(
+        Services::new(store)
+            .with_settings_registry(registry.clone())
+            .with_secret_store(Arc::new(InMemorySecretStore::default()))
+            .with_node_mode(mode == DaemonMode::Node)
+            .with_orchestrator_mode(mode == DaemonMode::Orchestrator),
+    );
+    if let Some(tcp) = tcp {
+        services.attach_server_control(Arc::new(Transport { tcp }));
+    }
+    (services, registry)
+}
+
 #[tokio::test]
 async fn daemon_mode_changes_only_over_the_local_socket() {
-    for (node_mode, tcp, allowed) in [
-        (false, Some(false), true),
-        (true, Some(false), true),
-        (false, Some(true), false),
-        (true, Some(true), false),
-        (false, None, false),
+    use intent_core::settings_file::DaemonMode;
+    for (initial, target, tcp, allowed) in [
+        (DaemonMode::Node, "orchestrator", Some(false), true),
+        (DaemonMode::Node, "regular", Some(false), true),
+        (DaemonMode::Orchestrator, "regular", Some(false), true),
+        (DaemonMode::Node, "regular", Some(true), false),
+        (DaemonMode::Orchestrator, "regular", Some(true), false),
+        (DaemonMode::Regular, "regular", Some(true), false),
+        (DaemonMode::Node, "regular", None, false),
     ] {
         let dir = crate::test_support::test_tempdir("node-mode-daemon-mode");
-        let (svc, registry) = services(&dir, node_mode, tcp).await;
+        let (svc, registry) = services_with_mode(&dir, initial, tcp).await;
         let s = svc.clone();
+        let target_str = target.to_string();
         let result = as_daemon(async move {
-            s.settings_update(json!([{ "path": "daemon.mode", "value": "node" }]))
+            s.settings_update(json!([{ "path": "daemon.mode", "value": target_str }]))
                 .await
         })
         .await;
         let mode = registry.snapshot().effective.daemon.mode;
         if allowed {
-            assert!(result.is_ok(), "{node_mode} {tcp:?}: {result:?}");
-            assert_eq!(mode, intent_core::settings_file::DaemonMode::Node);
+            assert!(
+                result.is_ok(),
+                "{initial:?} -> {target} {tcp:?}: {result:?}"
+            );
+            assert_eq!(mode, DaemonMode::from_wire(target).unwrap());
         } else {
             assert!(
                 matches!(result, Err(Error::Forbidden(_))),
-                "{node_mode} {tcp:?}: {result:?}"
+                "{initial:?} -> {target} {tcp:?}: {result:?}"
             );
-            assert_eq!(mode, intent_core::settings_file::DaemonMode::Regular);
+            assert_eq!(mode, initial);
         }
         let s = svc.clone();
         let reset = as_daemon(async move { s.settings_reset("daemon.mode".into()).await }).await;
         assert_eq!(
             reset.is_ok(),
             allowed,
-            "reset {node_mode} {tcp:?}: {reset:?}"
+            "reset {initial:?} {tcp:?}: {reset:?}"
         );
         let s = svc.clone();
         let read = as_daemon(async move { s.settings_get("daemon.mode".into()).await }).await;
         assert!(read.is_ok(), "reads stay open: {read:?}");
+    }
+}
+
+#[tokio::test]
+async fn daemon_mode_transition_guards_enforce_upgrade_ladder() {
+    use intent_core::settings_file::DaemonMode;
+    for (from, to, expected_ok, reason_needle) in [
+        (DaemonMode::Regular, "regular", true, ""),
+        (DaemonMode::Node, "node", true, ""),
+        (DaemonMode::Orchestrator, "orchestrator", true, ""),
+        (DaemonMode::Node, "orchestrator", true, ""),
+        (DaemonMode::Node, "regular", true, ""),
+        (DaemonMode::Orchestrator, "regular", true, ""),
+        (DaemonMode::Regular, "node", false, "workspaces"),
+        (DaemonMode::Orchestrator, "node", false, "workspaces"),
+        (
+            DaemonMode::Regular,
+            "orchestrator",
+            false,
+            "in-flight or local agents",
+        ),
+    ] {
+        let dir = crate::test_support::test_tempdir("daemon-mode-transition");
+        let (svc, registry) = services_with_mode(&dir, from, Some(false)).await;
+        let s = svc.clone();
+        let target = to.to_string();
+        let result = as_daemon(async move {
+            s.settings_update(json!([{ "path": "daemon.mode", "value": target }]))
+                .await
+        })
+        .await;
+        if expected_ok {
+            assert!(result.is_ok(), "{from:?} -> {to}: {result:?}");
+            assert_eq!(
+                registry.snapshot().effective.daemon.mode,
+                DaemonMode::from_wire(to).unwrap()
+            );
+        } else {
+            let err = result.expect_err(&format!("{from:?} -> {to} must be rejected"));
+            assert!(
+                matches!(err, Error::InvalidParams(_)),
+                "{from:?} -> {to}: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains(reason_needle), "{from:?} -> {to}: {msg}");
+            assert!(msg.contains("intentd uninstall"), "{from:?} -> {to}: {msg}");
+            assert_eq!(
+                registry.snapshot().effective.daemon.mode,
+                from,
+                "rejected transition must leave saved mode unchanged"
+            );
+        }
     }
 }
 

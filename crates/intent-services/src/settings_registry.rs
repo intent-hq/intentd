@@ -1094,6 +1094,17 @@ impl SettingsRegistry {
             other => other,
         })?;
         let snapshot = Arc::new(build_snapshot(&candidate)?);
+        let touches_daemon_mode = changes
+            .iter()
+            .any(|(p, _)| p == intent_core::settings_file::DAEMON_MODE_SETTING);
+        if touches_daemon_mode {
+            inner
+                .file
+                .daemon
+                .mode
+                .check_transition_to(snapshot.effective.daemon.mode)
+                .map_err(|msg| Error::InvalidParams(msg.to_string()))?;
+        }
         let touches_runner_work_dir = changes.iter().any(|(p, _)| p == "remoteAgents.workDir");
         let touches_worktrees_location = changes
             .iter()

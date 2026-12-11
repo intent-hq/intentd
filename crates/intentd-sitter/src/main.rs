@@ -140,6 +140,18 @@ fn run_sitter_command(
         SitterCommand::Restart => run_restart(args, paths),
         SitterCommand::Start => intentd_sitter::startup::run(args, paths),
         SitterCommand::Update { check } => run_update_command(check, args, paths, sources),
+        SitterCommand::Uninstall {
+            yes,
+            keep_data,
+            dry_run,
+        } => intentd_sitter::uninstall::run(
+            paths,
+            intentd_sitter::uninstall::UninstallOptions {
+                yes,
+                keep_data,
+                dry_run,
+            },
+        ),
     }
 }
 
