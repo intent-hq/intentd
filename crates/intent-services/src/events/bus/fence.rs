@@ -3,6 +3,31 @@ use super::{Delivery, Event, QueuedDelivery};
 use std::sync::{Mutex, Weak};
 use tokio::sync::{mpsc, oneshot};
 
+/// Where a fence captures its boundary: the fabric's total order.
+pub(super) trait FenceSource: Send + Sync {
+    /// Queue a fence request on `tx` whose boundary counts every envelope
+    /// this process put in the fabric's order before it.
+    ///
+    /// # Errors
+    /// When the subscription's bounded control queue is full or closed.
+    fn fence(&self, tx: &mpsc::Sender<FenceRequest>)
+        -> Result<oneshot::Receiver<()>, &'static str>;
+}
+
+/// A ring whose raw cursor is its whole order ([`super::LocalFabric`]).
+impl FenceSource for Mutex<u128> {
+    fn fence(
+        &self,
+        tx: &mpsc::Sender<FenceRequest>,
+    ) -> Result<oneshot::Receiver<()>, &'static str> {
+        let boundary = *self.lock().expect("raw bus cursor");
+        let (ack, receipt) = oneshot::channel();
+        tx.try_send(FenceRequest { boundary, ack })
+            .map_err(|_| "fence queue unavailable")?;
+        Ok(receipt)
+    }
+}
+
 pub(crate) struct FenceRequest {
     pub(super) boundary: u128,
     pub(super) ack: oneshot::Sender<()>,
@@ -13,34 +38,32 @@ pub(crate) struct FenceRequest {
 /// its ordered `Delivery::Fence`, never just because the raw worker caught up.
 #[derive(Clone)]
 pub struct FenceHandle {
-    tail: Weak<Mutex<u128>>,
+    source: Weak<dyn FenceSource>,
     tx: mpsc::Sender<FenceRequest>,
 }
 
 impl FenceHandle {
-    /// A handle over a fabric's raw cursor and one subscription's control queue.
-    pub(super) fn new(tail: Weak<Mutex<u128>>, tx: mpsc::Sender<FenceRequest>) -> Self {
-        Self { tail, tx }
+    /// A handle over a fabric's order and one subscription's control queue.
+    pub(super) fn new(source: Weak<dyn FenceSource>, tx: mpsc::Sender<FenceRequest>) -> Self {
+        Self { source, tx }
     }
 
-    /// Capture the current raw tail and request an in-band receipt.
+    /// Request an in-band receipt after every envelope this process put in
+    /// the fabric's order so far. On a networked fabric, a fence requested
+    /// while local envelopes wait for a missing remote event is queued
+    /// behind them; it never waits for remote events still in flight.
     ///
     /// # Errors
     /// Fails if the source/subscription closed or its bounded control queue is full.
     ///
     /// # Panics
-    /// Panics if the raw publication cursor lock is poisoned.
+    /// Panics if the fabric's lock is poisoned.
     pub fn request(&self) -> Result<oneshot::Receiver<()>, &'static str> {
         // Fences this process's ring only: accepted owner-local state for
         // stage C (`request_scope`).
         intent_core::request_scope::accepted_owner_local("event_fanout");
-        let tail = self.tail.upgrade().ok_or("source closed")?;
-        let boundary = *tail.lock().expect("raw bus cursor");
-        let (ack, receipt) = oneshot::channel();
-        self.tx
-            .try_send(FenceRequest { boundary, ack })
-            .map_err(|_| "fence queue unavailable")?;
-        Ok(receipt)
+        let source = self.source.upgrade().ok_or("source closed")?;
+        source.fence(&self.tx)
     }
 }
 

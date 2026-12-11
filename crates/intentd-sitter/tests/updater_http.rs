@@ -168,6 +168,24 @@ fn paths_in(dir: &Path) -> SitterPaths {
     SitterPaths::from_data_dir(dir)
 }
 
+fn preinstall_complete(paths: &SitterPaths, version: &str, channel: Channel) {
+    preinstall(paths, version, channel);
+    let libexec = paths.versions_dir.join(version).join("libexec");
+    fs::create_dir_all(&libexec).unwrap();
+    let tailcat = libexec.join(if cfg!(windows) {
+        "tailcat.exe"
+    } else {
+        "tailcat"
+    });
+    fs::write(&tailcat, b"sidecar").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tailcat, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(libexec.join("tailcat.LICENSE"), b"license").unwrap();
+}
+
 fn preinstall(paths: &SitterPaths, version: &str, channel: Channel) {
     let bin = paths.daemon_binary(version);
     fs::create_dir_all(bin.parent().unwrap()).unwrap();
@@ -796,11 +814,17 @@ fn exact_install_uses_fixed_release_and_preserves_channel() {
         fs::read(paths.daemon_binary("1.2.0")).unwrap(),
         b"fixed release daemon"
     );
-    assert!(updater.install_exact("1.1.0", "1.0.0").is_err());
+    assert_eq!(
+        updater.install_exact("1.1.0", "1.0.0").unwrap(),
+        UpdateOutcome::AlreadyCurrent {
+            version: "1.2.0".into(),
+        }
+    );
     assert_eq!(
         state::load(&paths.state_path).current_version.as_deref(),
         Some("1.2.0")
     );
+    assert!(!paths.daemon_binary("1.1.0").exists());
 }
 
 #[test]
@@ -856,9 +880,14 @@ fn exact_install_accepts_comparison_versions_with_build_metadata() {
         assert!(updater
             .install_exact("1.1.0", "1.2.0+running.build")
             .is_err());
-        assert!(updater
-            .install_exact("1.1.0", "1.0.0+running.build")
-            .is_err());
+        assert_eq!(
+            updater
+                .install_exact("1.1.0", "1.0.0+running.build")
+                .unwrap(),
+            UpdateOutcome::AlreadyCurrent {
+                version: "1.2.0".into(),
+            }
+        );
     }
 }
 
@@ -930,20 +959,22 @@ fn exact_install_rejects_concurrent_newer_state_even_with_missing_binary() {
 }
 
 #[test]
-fn exact_install_reports_a_concurrent_newer_winner_without_downgrading() {
+fn exact_install_preserves_a_complete_concurrent_newer_winner_without_downgrading() {
     let dir = tempfile::tempdir().unwrap();
     let paths = paths_in(dir.path());
     preinstall(&paths, "1.0.0", Channel::Stable);
     let winner = paths.clone();
     let base = serve_release_with_archive_hook("1.2.0", b"losing exact version", move || {
         let _lock = state::lock(&winner.state_path).unwrap();
-        preinstall(&winner, "1.3.0", Channel::Stable);
+        preinstall_complete(&winner, "1.3.0", Channel::Stable);
     });
     let updater = Updater::with_base_url(paths.clone(), base).unwrap();
-    assert!(matches!(
-        updater.install_exact("1.2.0", "1.0.0"),
-        Err(UpdateError::ExactVersion(_))
-    ));
+    assert_eq!(
+        updater.install_exact("1.2.0", "1.0.0").unwrap(),
+        UpdateOutcome::AlreadyCurrent {
+            version: "1.3.0".into(),
+        }
+    );
     assert_eq!(
         state::load(&paths.state_path).current_version.as_deref(),
         Some("1.3.0")

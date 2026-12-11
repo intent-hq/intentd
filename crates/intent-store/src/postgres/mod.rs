@@ -2107,6 +2107,20 @@ impl PgStore {
         let tx: WriteTx = self.begin_owner_write().await?;
         tx.rollback().await.map_err(db)
     }
+
+    /// See [`crate::Store::local_writers_settled`].
+    pub(crate) async fn local_writers_settled(&self) -> Result<()> {
+        let started = Instant::now();
+        let permit = tokio::time::timeout(
+            self.options.writer.wait_budget,
+            self.writer_slot.permit.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| writer_busy(self.tenant(), started.elapsed()))?
+        .map_err(db)?;
+        drop(permit);
+        Ok(())
+    }
 }
 
 impl crate::Store {

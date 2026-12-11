@@ -21,7 +21,9 @@ path = "src/main.rs"
 required-features = ["postgres"]
 
 [features]
-postgres = ["intent-store/postgres"]
+# Also the NATS event fabric (`INTENTD_NATS_URL`): intent-services' `nats`
+# feature rides this one, so the desktop daemon never links the NATS client.
+postgres = ["intent-store/postgres", "intent-services/nats"]
 
 [dependencies]
 base64 = { workspace = true }

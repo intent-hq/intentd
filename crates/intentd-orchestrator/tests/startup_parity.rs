@@ -114,6 +114,10 @@ const STEPS: &[(&str, Step)] = &[
     ("services.node_mode", Plumbing),
     ("services.orchestrator_mode", Plumbing),
     (
+        "intent_services::skills::follow_settings",
+        Refused("the bundled intent-app skill is for agents on the daemon's own host; an orchestrator runs no agents itself, and its tenants' settings are not process-wide"),
+    ),
+    (
         "services.configure_local_runner",
         Refused("a local runner is a second intentd on a desktop's computer; an orchestrator runs no agents itself"),
     ),

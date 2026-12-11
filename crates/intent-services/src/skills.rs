@@ -12,12 +12,13 @@
 //! 8. `<workspace>/.intent/skills` (p8, app-owned)
 //!
 //! Below every tier: enabled plugins' skills, then the skills intentd ships
-//! (the `intent-app` kit, written to `<user dir>/bundled-skills/`).
+//! (the `intent-app` kit, written to `<user dir>/bundled-skills/` only while
+//! `labs.intentApps` is on, and removed while it is off).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::SystemTime;
 
 const SKILL_FILENAME: &str = "SKILL.md";
@@ -98,6 +99,8 @@ struct PathFingerprint {
 
 #[derive(Debug, Clone)]
 struct CachePayload {
+    /// The `labs.intentApps` value this scan used: a flip rescans.
+    intent_apps: bool,
     skills: Vec<SkillMetadata>,
     fingerprints: Vec<PathFingerprint>,
     watch_directories: Vec<PathBuf>,
@@ -391,7 +394,8 @@ async fn load_skills_payload_with_home(
                 if let Some(lock) = &entry.load_promise {
                     (Some(lock.clone()), false, Vec::new())
                 } else {
-                    (None, !entry.dirty, entry.payload.fingerprints.clone())
+                    let current = !entry.dirty && entry.payload.intent_apps == intent_apps_lab();
+                    (None, current, entry.payload.fingerprints.clone())
                 }
             } else {
                 (None, false, Vec::new())
@@ -434,6 +438,7 @@ async fn load_skills_payload_with_home(
                 cache_key.clone(),
                 CacheEntry {
                     payload: old_payload.clone().unwrap_or_else(|| CachePayload {
+                        intent_apps: false,
                         skills: Vec::new(),
                         fingerprints: Vec::new(),
                         watch_directories: Vec::new(),
@@ -566,6 +571,7 @@ fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>
                 .map(|home| crate::plugins::PluginPaths::new(home.join(".intent")))
         })
         .or_else(crate::plugins::PluginPaths::user);
+    let intent_apps = intent_apps_lab();
     // Unit tests list only the skills they write.
     let bundled_root = plugin_paths
         .as_ref()
@@ -646,13 +652,15 @@ fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>
         );
     }
 
-    if let Some(root) = bundled_root {
-        add_bundled_skills(
+    match bundled_root {
+        Some(root) if intent_apps => add_bundled_skills(
             &root,
             &mut discovered_by_name,
             &mut observed_paths,
             &mut scan_state,
-        );
+        ),
+        Some(root) => remove_bundled_skill(&root),
+        None => {}
     }
 
     let mut skills: Vec<SkillMetadata> = discovered_by_name
@@ -672,6 +680,7 @@ fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>
     let mut watch_directories: Vec<_> = scan_state.watch_directories.into_iter().collect();
     watch_directories.sort();
     CachePayload {
+        intent_apps,
         skills,
         fingerprints,
         watch_directories,
@@ -915,16 +924,36 @@ fn add_plugin_skills(
     }
 }
 
+/// The daemon's settings, read for `labs.intentApps` on every scan.
+static SETTINGS: RwLock<Option<Weak<crate::SettingsRegistry>>> = RwLock::new(None);
+
+/// Read `labs.intentApps` from `registry` from now on. Until this is
+/// called (and after the registry drops) the setting reads as off.
+pub fn follow_settings(registry: &Arc<crate::SettingsRegistry>) {
+    *SETTINGS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(registry));
+}
+
+fn intent_apps_lab() -> bool {
+    SETTINGS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .is_some_and(|registry| registry.snapshot().effective.labs.intent_apps)
+}
+
 /// The marker file holding the written kit's [`intent_acp::intent_app_kit::skill_version`].
 const BUNDLED_VERSION_FILE: &str = ".intent-bundled-version";
 
 /// Serializes [`write_bundled_skill`] across concurrent scans.
 static BUNDLED_WRITE: Mutex<()> = Mutex::new(());
 
-/// The skills intentd ships: the `intent-app` kit (vendored from
-/// intent-hq/intent-apps), written under `root` when missing or out of date
-/// and listed below every directory tier and plugin, so a user's own
-/// `intent-app` skill wins.
+/// The skills intentd ships while `labs.intentApps` is on: the `intent-app`
+/// kit (vendored from intent-hq/intent-apps), written under `root` when
+/// missing or out of date and listed below every directory tier and plugin,
+/// so a user's own `intent-app` skill wins.
 fn add_bundled_skills(
     root: &Path,
     discovered_by_name: &mut BTreeMap<String, DiscoveredSkill>,
@@ -949,6 +978,23 @@ fn add_bundled_skills(
             },
             precedence: 0,
         });
+}
+
+/// Delete the kit a scan wrote while `labs.intentApps` was on.
+fn remove_bundled_skill(root: &Path) {
+    let dir = root.join(intent_acp::intent_app_kit::SKILL_NAME);
+    if !dir.exists() {
+        return;
+    }
+    let _guard = BUNDLED_WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match std::fs::remove_dir_all(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(dir = %dir.display(), error = %e, "could not remove the bundled intent-app skill");
+        }
+        _ => {}
+    }
 }
 
 /// Write the kit to `dir` unless its marker already names this build's

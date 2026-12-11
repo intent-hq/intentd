@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.431] - 2026-12-11
+
+### 📚 Documentation
+
+- *(guide)* Update agent more menu settings description ([#4367](https://github.com/intent-hq/intentd/pull/4367))
+
+
+## [0.11.430] - 2026-12-11
+
+### 🚀 Features
+
+- *(skills)* Install the intent-app skill only while labs.intentApps is on ([#4366](https://github.com/intent-hq/intentd/pull/4366))
+
+
+## [0.11.429] - 2026-12-11
+
+### 🐛 Bug Fixes
+
+- *(sitter)* Activate already-staged newer version on exact update ([#4362](https://github.com/intent-hq/intentd/pull/4362))
+
+
 ## [0.11.428] - 2026-12-11
 
 ### 🚀 Features

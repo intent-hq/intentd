@@ -101,6 +101,7 @@ pub struct SettingsFile {
     pub updates: UpdatesSettings,
     pub remote_agents: RemoteAgentsSettings,
     pub daemon: DaemonSettings,
+    pub labs: LabsSettings,
 }
 
 /// `[providers]` — agent-provider selection (`providers.*`).
@@ -309,6 +310,16 @@ impl Default for NotificationsSettings {
 pub struct RtkSettings {
     /// `rtk.enabled` — enable RTK compressed CLI output mode in agent prompts.
     pub enabled: bool,
+}
+
+/// `[labs]` — daemon-side mirrors of the desktop app's Labs switches
+/// (`labs.*`). The desktop app writes them when its switch changes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct LabsSettings {
+    /// `labs.intentApps` — Intent apps are on in Labs: the daemon installs
+    /// and lists the bundled `intent-app` skill only while this is on.
+    pub intent_apps: bool,
 }
 
 /// `[push]` — the push relay that keeps iOS Live Activities and alerts current

@@ -94,6 +94,64 @@ pub fn request_writes_from_env(raw: Option<&str>) -> Result<bool, String> {
     }
 }
 
+/// The NATS servers every tenant bus of this process joins, so clients on
+/// any process see all of a tenant's events (a comma-separated list of
+/// `nats://` or `tls://` URLs; `tls://` for any server off loopback). Unset
+/// or blank: each process sees only its own events. Read once at start
+/// ([`nats_from_env`]).
+pub const NATS_URL_ENV: &str = "INTENTD_NATS_URL";
+
+/// Optional path to the `.creds` file (JWT and `NKey`) for [`NATS_URL_ENV`].
+pub const NATS_CREDS_ENV: &str = "INTENTD_NATS_CREDS";
+
+/// The NATS config from [`NATS_URL_ENV`] and [`NATS_CREDS_ENV`]'s values:
+/// `None` when the URL is unset or blank.
+///
+/// # Errors
+/// When a server is invalid or off loopback without `tls://`, or when
+/// credentials are set without a URL.
+#[cfg(feature = "postgres")]
+pub fn nats_from_env(
+    url: Option<&str>,
+    creds: Option<&str>,
+) -> Result<Option<intent_services::events::NatsConfig>, String> {
+    let config = intent_services::events::NatsConfig::parse(url.unwrap_or_default(), creds)
+        .map_err(|e| format!("{NATS_URL_ENV}: {e}"))?;
+    if config.is_none() && creds.is_some_and(|creds| !creds.trim().is_empty()) {
+        return Err(format!(
+            "{NATS_CREDS_ENV} is set, but {NATS_URL_ENV} is not"
+        ));
+    }
+    Ok(config)
+}
+
+/// The process's NATS connection, set once at start ([`install_nats`]).
+#[cfg(feature = "postgres")]
+static NATS: std::sync::OnceLock<intent_services::events::NatsLink> = std::sync::OnceLock::new();
+
+/// Join every tenant bus this process opens from now on to `link`.
+///
+/// # Errors
+/// When a link is already installed.
+#[cfg(feature = "postgres")]
+pub fn install_nats(link: intent_services::events::NatsLink) -> Result<(), String> {
+    NATS.set(link)
+        .map_err(|_| "a NATS connection is already installed".to_owned())
+}
+
+/// `tenant`'s event bus: on the process's NATS connection when one is
+/// installed, else in-process only.
+#[cfg(feature = "postgres")]
+pub(crate) async fn tenant_bus(
+    store: &intent_store::Store,
+    tenant: &str,
+) -> intent_core::Result<intent_services::EventBus> {
+    match NATS.get() {
+        Some(link) => intent_services::EventBus::with_nats(store.clone(), link, tenant).await,
+        None => Ok(intent_services::EventBus::new(store.clone())),
+    }
+}
+
 /// Set to `1` (or `true`) to serve a tenant whose lease another instance
 /// holds as a **replica** (`serve::serve_replica`) instead of waiting for
 /// that lease: the process claims nothing, starts none of the tenant's
@@ -378,6 +436,28 @@ mod tests {
         }
         let error = request_writes_from_env(Some("yes")).unwrap_err();
         assert!(error.contains(REQUEST_WRITES_ENV), "{error}");
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn the_nats_switch_is_off_by_default_and_checks_its_values() {
+        assert_eq!(nats_from_env(None, None), Ok(None));
+        assert_eq!(nats_from_env(Some(" "), None), Ok(None));
+        assert!(nats_from_env(Some("nats://127.0.0.1:4222"), None)
+            .unwrap()
+            .is_some());
+        assert!(
+            nats_from_env(Some("tls://nats.svc:4222"), Some("/run/o.creds"))
+                .unwrap()
+                .is_some()
+        );
+        let off_loopback = nats_from_env(Some("nats://nats.svc:4222"), None).unwrap_err();
+        assert!(
+            off_loopback.contains(NATS_URL_ENV) && off_loopback.contains("tls://"),
+            "{off_loopback}"
+        );
+        let creds_only = nats_from_env(None, Some("/run/o.creds")).unwrap_err();
+        assert!(creds_only.contains(NATS_CREDS_ENV), "{creds_only}");
     }
 
     #[test]

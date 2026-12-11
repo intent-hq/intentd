@@ -551,6 +551,32 @@ impl Store {
         dispatch!(self, backend => backend.insert_events_linked(events).await)
     }
 
+    /// Wait until every writer of this store's tenant in this process that
+    /// held the Postgres writer slot when this was called has released it.
+    /// A write that appends events hands them off ([`CommittedEvents`])
+    /// before it releases the slot, so after this returns every event this
+    /// process committed earlier has been handed off. Returns at once on
+    /// `SQLite`, whose events are not handed off.
+    ///
+    /// # Errors
+    /// When the slot is not free within the writer wait budget.
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(
+            clippy::unused_async,
+            reason = "only the Postgres backend waits; callers await either way"
+        )
+    )]
+    pub async fn local_writers_settled(&self) -> Result<()> {
+        match &self.backend {
+            #[cfg(feature = "postgres")]
+            crate::Backend::Postgres(store) => {
+                crate::postgres::boxed_call(|| store.local_writers_settled()).await
+            }
+            crate::Backend::Sqlite(_) => Ok(()),
+        }
+    }
+
     /// Up to `limit` events with a seq strictly greater than `after`, in seq
     /// (commit) order, each with its seq: the backfill read for a consumer
     /// that last saw `after`. `after = 0` reads from the start of the log; a

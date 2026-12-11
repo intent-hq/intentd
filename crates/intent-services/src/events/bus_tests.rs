@@ -474,13 +474,15 @@ async fn idle_publish_resolves_without_batch_window_delay() {
     let writer = tokio::spawn(super::bus::writer_loop(
         move |events: std::sync::Arc<[NewEvent]>| {
             let base = insert_count.fetch_add(events.len(), std::sync::atomic::Ordering::SeqCst);
-            let stored: Vec<(Event, intent_store::EventSeq)> = events
+            let stored: Vec<(Event, intent_store::EventLink)> = events
                 .iter()
                 .enumerate()
                 .map(|(i, ev)| {
                     (
                         stored_event(&format!("evt-{}", base + i), ev),
-                        (base + i + 1) as intent_store::EventSeq,
+                        intent_store::EventLink::unchained(
+                            (base + i + 1) as intent_store::EventSeq,
+                        ),
                     )
                 })
                 .collect();
@@ -675,13 +677,15 @@ async fn queued_publishes_are_persisted_in_full_batches() {
             let mut seen = seen.lock().expect("batches lock");
             let base: usize = seen.iter().sum();
             seen.push(events.len());
-            let stored: Vec<(Event, intent_store::EventSeq)> = events
+            let stored: Vec<(Event, intent_store::EventLink)> = events
                 .iter()
                 .enumerate()
                 .map(|(i, ev)| {
                     (
                         stored_event(&format!("evt-{}", base + i), ev),
-                        (base + i + 1) as intent_store::EventSeq,
+                        intent_store::EventLink::unchained(
+                            (base + i + 1) as intent_store::EventSeq,
+                        ),
                     )
                 })
                 .collect();
@@ -1020,7 +1024,7 @@ async fn transient_batch_insert_failure_retries_and_delivers() {
                 if fail {
                     Err(transient_error())
                 } else {
-                    Ok(vec![(stored, 1)])
+                    Ok(vec![(stored, intent_store::EventLink::unchained(1))])
                 }
             }
         },
@@ -1119,7 +1123,7 @@ async fn sustained_pool_starvation_beyond_three_attempts_still_delivers() {
                     tokio::time::sleep(WRITE_POOL_ACQUIRE_TIMEOUT).await;
                     Err(transient_error())
                 } else {
-                    Ok(vec![(stored, 1)])
+                    Ok(vec![(stored, intent_store::EventLink::unchained(1))])
                 }
             }
         },
@@ -1632,7 +1636,10 @@ async fn persisted_event_is_broadcast_before_its_publisher_wakes() {
     let mut publishers = Vec::new();
     for (idx, id) in ["evt-1", "evt-2"].into_iter().enumerate() {
         let ev = new_event("agent:tool:call", Some("agent-1"), ActorType::Agent);
-        stored.push((stored_event(id, &ev), (idx + 1) as intent_store::EventSeq));
+        stored.push((
+            stored_event(id, &ev),
+            intent_store::EventLink::unchained((idx + 1) as intent_store::EventSeq),
+        ));
         let (otx, mut orx) = tokio::sync::oneshot::channel::<intent_core::Result<Event>>();
         let probe = std::sync::Arc::new(WakeProbe {
             brx: std::sync::Mutex::new(btx.subscribe()),
