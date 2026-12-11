@@ -328,12 +328,14 @@ async fn check_machine_prepares(
 /// machine).
 const MACHINE_SECRET_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How long the backend waits for a parent's machine to push before a
-/// sub-agent on another machine starts from the parent's last push.
-const PARENT_PUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(75);
+/// A safety cap on the wait for a parent's machine to push before its
+/// sub-agent starts from the parent's last push: a push ends long before,
+/// and a link that drops ends the wait at once. Only a machine that stays
+/// connected and never answers reaches it.
+const PARENT_PUSH_CAP: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Ask `owner`'s machine to push its checkout now (`pushWip`, nodeProtocol
-/// 13); whether it did.
+/// 13); whether it did, within [`PARENT_PUSH_CAP`].
 async fn push_parent_now(svc: &Services, owner: &AgentId) -> bool {
     let Some(feature) = svc.remote_feature() else {
         return false;
@@ -356,7 +358,7 @@ async fn push_parent_now(svc: &Services, owner: &AgentId) -> bool {
         Ok(protocol) if protocol >= SHARED_CHECKOUT_PROTOCOL => {}
         _ => return false,
     }
-    match node.push_wip(owner, PARENT_PUSH_WAIT).await {
+    match node.push_wip(owner, Some(PARENT_PUSH_CAP)).await {
         Ok(reply) if reply.outcome == FinalPush::Pushed => true,
         Ok(reply) => {
             tracing::info!(agent = %owner, outcome = ?reply.outcome, error = ?reply.error, "remote launch: the parent's machine did not push its work now");
@@ -394,25 +396,27 @@ async fn push_home_now(
     }
 }
 
-/// Copy `from`'s saved work to `to` in head's repositories: `from`'s
-/// `wip` (when it is not its `head`) becomes `to`'s, also in each of
-/// `pins`' submodules. Returns `from`'s `head` and the pins moved to its
-/// module heads, or `None` when `from` has no `head`. `to`'s `base` refs are
-/// left to the caller.
+/// `from`'s saved work in head's repositories: its `head`, and `pins` moved
+/// to its module heads, or `None` when `from` has no `head`. With `wip_to`,
+/// `from`'s `wip` (when it is not its `head`) becomes that agent's, also in
+/// each submodule; a sub-agent gets none, as it starts from commits only.
+/// The `base` refs are left to the caller.
 pub(crate) fn copy_work(
     git: &dyn GitStorage,
     checkout: &Path,
     from: &AgentRemote,
-    to: &AgentRemote,
+    wip_to: Option<&AgentRemote>,
     pins: Vec<SubmodulePin>,
 ) -> Result<Option<(String, Vec<SubmodulePin>)>> {
     let Some(head) = node_git::read_agent_ref(git, checkout, from, AgentRef::Head)? else {
         return Ok(None);
     };
-    if let Some(wip) =
-        node_git::read_agent_ref(git, checkout, from, AgentRef::Wip)?.filter(|wip| *wip != head)
-    {
-        node_git::write_agent_ref(git, checkout, to, AgentRef::Wip, wip)?;
+    if let Some(to) = wip_to {
+        if let Some(wip) =
+            node_git::read_agent_ref(git, checkout, from, AgentRef::Wip)?.filter(|wip| *wip != head)
+        {
+            node_git::write_agent_ref(git, checkout, to, AgentRef::Wip, wip)?;
+        }
     }
     let mut copied_pins = Vec::with_capacity(pins.len());
     for mut pin in pins {
@@ -429,12 +433,20 @@ pub(crate) fn copy_work(
             node_git::read_agent_ref(git, &module.worktree, &from_module, AgentRef::Head)?
         {
             pin.commit = module_head.to_string();
-            if let Some(wip) =
-                node_git::read_agent_ref(git, &module.worktree, &from_module, AgentRef::Wip)?
-                    .filter(|wip| *wip != module_head)
-            {
-                let to_module = to.with_module(&pin.module_key)?;
-                node_git::write_agent_ref(git, &module.worktree, &to_module, AgentRef::Wip, wip)?;
+            if let Some(to) = wip_to {
+                if let Some(wip) =
+                    node_git::read_agent_ref(git, &module.worktree, &from_module, AgentRef::Wip)?
+                        .filter(|wip| *wip != module_head)
+                {
+                    let to_module = to.with_module(&pin.module_key)?;
+                    node_git::write_agent_ref(
+                        git,
+                        &module.worktree,
+                        &to_module,
+                        AgentRef::Wip,
+                        wip,
+                    )?;
+                }
             }
         }
         copied_pins.push(pin);
@@ -445,27 +457,20 @@ pub(crate) fn copy_work(
 /// Longest a workspace copy may take, all its repositories together.
 const COPY_GIT_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Start `to` from the workspace checkout as it is now: its `wip` ref is a
-/// commit of every change since `HEAD` (tracked and untracked, ignored files
-/// left out), as a machine's push makes it, and so is each checked-out
-/// submodule's of `pins`. Returns `HEAD`, the base, and the pins moved to
-/// their submodules' `HEAD`. No checkout or index is changed.
+/// The workspace checkout's commits now: its `HEAD`, and `pins` moved to
+/// each checked-out submodule's `HEAD`. Its uncommitted changes are not
+/// copied. No checkout or index is changed.
 pub(crate) async fn copy_workspace_work(
-    git: Arc<dyn GitStorage>,
     checkout: &Path,
-    to: &AgentRemote,
     pins: Vec<SubmodulePin>,
 ) -> Result<(String, Vec<SubmodulePin>)> {
     let deadline = tokio::time::Instant::now() + COPY_GIT_WAIT;
-    let head = snapshot(git.clone(), checkout, to.clone(), deadline).await?;
+    let head = head_commit(checkout, deadline).await?;
     let mut copied = Vec::with_capacity(pins.len());
     for mut pin in pins {
         match node_git::module_repository(checkout, &pin.path, &pin.module_key) {
-            Ok(module) => {
-                let to_module = to.with_module(&pin.module_key)?;
-                pin.commit = snapshot(git.clone(), &module.worktree, to_module, deadline).await?;
-            }
-            // A submodule that is not checked out has no work to copy.
+            Ok(module) => pin.commit = head_commit(&module.worktree, deadline).await?,
+            // A submodule that is not checked out keeps the pinned commit.
             Err(node_git::ModuleRefusal::Unavailable(_)) => {}
             Err(refusal) => {
                 return Err(Error::Internal(format!(
@@ -479,99 +484,31 @@ pub(crate) async fn copy_workspace_work(
     Ok((head, copied))
 }
 
-/// [`copy_workspace_work`] in one repository: its `HEAD`.
-async fn snapshot(
-    git: Arc<dyn GitStorage>,
-    checkout: &Path,
-    to: AgentRemote,
-    deadline: tokio::time::Instant,
-) -> Result<String> {
-    let index = std::env::temp_dir().join(format!("intent-wip-{}.index", uuid::Uuid::new_v4()));
-    let copied = snapshot_into(git, checkout, to, &index, deadline).await;
-    let _ = std::fs::remove_file(&index);
-    copied
-}
-
-async fn snapshot_into(
-    git: Arc<dyn GitStorage>,
-    checkout: &Path,
-    to: AgentRemote,
-    index: &Path,
-    deadline: tokio::time::Instant,
-) -> Result<String> {
-    let run = |args: Vec<&str>, with_index: bool| {
-        let mut command = tokio::process::Command::new("git");
-        command
-            .arg("-C")
-            .arg(checkout)
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true);
-        if with_index {
-            command.env("GIT_INDEX_FILE", index);
-        }
-        let what = args.first().copied().unwrap_or_default().to_owned();
-        async move {
-            let output = tokio::time::timeout_at(deadline, command.output())
-                .await
-                .map_err(|_| {
-                    Error::Internal(format!(
-                        "remote launch: workspace copy: git {what}: the copy took over {}s",
-                        COPY_GIT_WAIT.as_secs()
-                    ))
-                })?
-                .map_err(|e| Error::Internal(format!("remote launch: workspace copy: {e}")))?;
-            if !output.status.success() {
-                return Err(Error::Internal(format!(
-                    "remote launch: workspace copy: git {what} failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )));
-            }
-            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        }
-    };
-    let head = run(vec!["rev-parse", "--verify", "HEAD"], false).await?;
-    let head_tree = run(vec!["rev-parse", "HEAD^{tree}"], false).await?;
-    // A copy of the checkout's index keeps its file stat data, so `add`
-    // reads only changed files; without one the index starts from `HEAD`.
-    let own_index = run(
-        vec!["rev-parse", "--path-format=absolute", "--git-path", "index"],
-        false,
-    )
-    .await
-    .ok()
-    .filter(|path| std::fs::copy(path, index).is_ok());
-    if own_index.is_none() {
-        run(vec!["read-tree", "HEAD"], true).await?;
+/// [`copy_workspace_work`] in one repository: its `HEAD` commit.
+async fn head_commit(checkout: &Path, deadline: tokio::time::Instant) -> Result<String> {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .arg("-C")
+        .arg(checkout)
+        .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout_at(deadline, command.output())
+        .await
+        .map_err(|_| {
+            Error::Internal(format!(
+                "remote launch: workspace copy: the copy took over {}s",
+                COPY_GIT_WAIT.as_secs()
+            ))
+        })?
+        .map_err(|e| Error::Internal(format!("remote launch: workspace copy: {e}")))?;
+    if !output.status.success() {
+        return Err(Error::Internal(format!(
+            "remote launch: workspace copy: git rev-parse failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
     }
-    run(vec!["add", "--all"], true).await?;
-    let tree = run(vec!["write-tree"], true).await?;
-    if tree != head_tree {
-        let wip = run(
-            vec![
-                "-c",
-                "user.name=Intent",
-                "-c",
-                "user.email=noreply@intent.local",
-                "commit-tree",
-                &tree,
-                "-p",
-                &head,
-                "-m",
-                "WIP workspace",
-            ],
-            false,
-        )
-        .await?;
-        let wip = git2::Oid::from_str(&wip)
-            .map_err(|_| Error::Internal("remote launch: workspace copy: bad commit".into()))?;
-        let checkout = checkout.to_path_buf();
-        blocking(move || {
-            node_git::write_agent_ref(git.as_ref(), &checkout, &to, AgentRef::Wip, wip)
-        })
-        .await?;
-    }
-    Ok(head)
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 /// Point `remote`'s `base` refs at `commit` and at each of `pins`.
@@ -675,12 +612,12 @@ async fn reset_revived_workspace_agents(
     Ok(())
 }
 
-/// Start sub-agent `agent_id` from its parent `owner`'s pushed work: its
-/// `base` is the parent's `head`, its `wip` the parent's `wip`, in the
-/// superproject and each pinned submodule (nodeProtocol 13). The parent's
-/// machine is asked to push first; for a parent in the home checkout, the
-/// home is, and its `home/*` refs are copied. Without a parent `head` the
-/// view is left as admitted (the workspace's last commit).
+/// Start sub-agent `agent_id` from its parent `owner`'s pushed commits: its
+/// `base` is the parent's `head`, in the superproject and each pinned
+/// submodule (nodeProtocol 13); the parent's uncommitted changes are not
+/// copied. The parent's machine is asked to push first; for a parent in the
+/// home checkout, the home is, and its `home/head` is copied. Without a
+/// parent `head` the view is left as admitted (the workspace's last commit).
 async fn copy_parent_work(
     svc: &Services,
     workspace_id: &WorkspaceId,
@@ -694,24 +631,23 @@ async fn copy_parent_work(
         home,
         ..
     } = work;
-    let child = AgentRemote::new(workspace_id.as_str(), agent_id.as_str())?;
     let pins = view.pins().to_vec();
     let checkout = checkout.to_path_buf();
     let git = crate::git_storage(svc);
     let (pushed, copied) = if from_workspace {
-        let copied = copy_workspace_work(git, &checkout, &child, pins).await?;
+        let copied = copy_workspace_work(&checkout, pins).await?;
         (true, Some(copied))
     } else if let Some(home_id) = &home {
         let pushed = push_home_now(svc, workspace_id, home_id).await;
         let from = AgentRemote::home(workspace_id.as_str(), home_id.as_str())?;
         let copied =
-            blocking(move || copy_work(git.as_ref(), &checkout, &from, &child, pins)).await?;
+            blocking(move || copy_work(git.as_ref(), &checkout, &from, None, pins)).await?;
         (pushed, copied)
     } else {
         let pushed = push_parent_now(svc, &owner).await;
         let parent = AgentRemote::new(workspace_id.as_str(), owner.as_str())?;
         let copied =
-            blocking(move || copy_work(git.as_ref(), &checkout, &parent, &child, pins)).await?;
+            blocking(move || copy_work(git.as_ref(), &checkout, &parent, None, pins)).await?;
         (pushed, copied)
     };
     let Some((head, pins)) = copied else {
@@ -740,7 +676,7 @@ async fn copy_parent_work(
 }
 
 /// [`copy_parent_work`] for a local parent's sub-agent whose sandbox has
-/// not started: the workspace checkout as it is at create, from the
+/// not started: the workspace checkout's commits at create, from the
 /// workspace's base so its submodule pins are copied too. Its sandbox's link
 /// keeps the copy ([`launch_linked`] skips a copied view). A parent on a
 /// machine or in a home is asked to push when the sandbox starts, as

@@ -1,6 +1,6 @@
 //! Sub-agents of remote agents start from the parent's work
 //! (nodeProtocol 13): on the parent's machine they share its checkout, on
-//! another machine they start from its head and wip, pushed at creation,
+//! another machine they start from its commits, pushed at creation,
 //! and retiring the parent ends them there. Isolated sub-agents
 //! (`isolated: true`) never share a checkout.
 //! Head runs with the bound-caller assertion armed, so every frame the
@@ -84,6 +84,10 @@ fn repo_with_commit(root: &Path) -> std::path::PathBuf {
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "--quiet"]);
+    // A local agent's `ws.git.commit` needs an identity, which CI has
+    // no global one for.
+    git(&repo, &["config", "user.name", "Intent Test"]);
+    git(&repo, &["config", "user.email", "test@intent.local"]);
     std::fs::write(repo.join("README.md"), "base\n").unwrap();
     git(&repo, &["add", "README.md"]);
     git(&repo, &["commit", "--quiet", "-m", "base"]);
@@ -191,8 +195,8 @@ async fn a_remote_agents_sub_agent_on_its_machine_shares_its_checkout() {
 }
 
 /// A remote parent's sub-agent on another machine starts from the
-/// parent's commit and uncommitted changes, pushed at its creation
-/// (mid-turn, before the parent's own turn-end push), in its own checkout.
+/// parent's commits, pushed at its creation (mid-turn, before the parent's
+/// own turn-end push), in its own checkout; uncommitted changes stay out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_remote_agents_sub_agent_on_another_machine_starts_from_its_work() {
     if intent_providers::resolve_on_path("node").is_none()
@@ -251,9 +255,9 @@ async fn a_remote_agents_sub_agent_on_another_machine_starts_from_its_work() {
     };
     let parent_id = parent["agent"]["id"].as_str().unwrap().to_owned();
 
-    let far_prompt = r#"wsapi const p = await ws.file.read("parent.txt"); const i = await ws.workspace.info(); return JSON.stringify({ marker: "far-1", p, path: i.path });"#;
+    let far_prompt = r#"wsapi const r = async (f) => { try { return await ws.file.read(f); } catch (e) { return "missing:" + f; } }; const c = await r("committed.txt"); const p = await r("parent.txt"); const i = await ws.workspace.info(); return JSON.stringify({ marker: "far-1", c, p, path: i.path });"#;
     let code = format!(
-        r#"wsapi await ws.file.write("parent.txt", "from parent"); const i = await ws.workspace.info(); const c = await ws.agent.create("Far", {far_prompt:?}, {{ provider: "mock", model: "default", placement: {{ target: "remote", nodeId: {far_id:?} }} }}); return JSON.stringify({{ marker: "parent-1", path: i.path, c }});"#,
+        r#"wsapi await ws.file.write("committed.txt", "from commit"); await ws.git.commit("parent commit", {{ files: ["committed.txt"], userRequested: true }}); await ws.file.write("parent.txt", "from parent"); const i = await ws.workspace.info(); const c = await ws.agent.create("Far", {far_prompt:?}, {{ provider: "mock", model: "default", placement: {{ target: "remote", nodeId: {far_id:?} }} }}); return JSON.stringify({{ marker: "parent-1", path: i.path, c }});"#,
         far_id = far.daemon_id,
     );
     let reply = wsapi_turn(
@@ -268,7 +272,9 @@ async fn a_remote_agents_sub_agent_on_another_machine_starts_from_its_work() {
     let made = wsapi_value(&reply);
     let parent_path = made["path"].as_str().unwrap().to_owned();
     assert!(
-        made["c"].to_string().contains("parent's work"),
+        made["c"]
+            .to_string()
+            .contains("Uncommitted changes are not copied"),
         "the notice says what the child starts from: {made}"
     );
     let child_id = agent_named(&mut rpc_ws, &ws_id, "Far", 60).await;
@@ -277,8 +283,8 @@ async fn a_remote_agents_sub_agent_on_another_machine_starts_from_its_work() {
     let seen: Value = serde_json::from_str(&seen).unwrap();
     let text = seen.to_string();
     assert!(
-        text.contains("from parent"),
-        "the child starts with the parent's uncommitted edit: {text}"
+        text.contains("from commit") && text.contains("missing:parent.txt"),
+        "the child starts from the parent's commit, without its uncommitted edit: {text}"
     );
     assert!(
         !text.contains(&parent_path),
@@ -300,12 +306,11 @@ async fn a_remote_agents_sub_agent_on_another_machine_starts_from_its_work() {
         try_rev(&repo, &format!("{parent_refs}/head")),
         "the child's base is the parent's head"
     );
-    shows(
-        &repo,
-        &format!("{child_refs}/wip:parent.txt"),
-        "from parent",
-    )
-    .await;
+    assert_eq!(
+        try_rev(&repo, &format!("{child_refs}/wip:parent.txt")),
+        None,
+        "the parent's uncommitted edit is not copied"
+    );
 
     // Retiring the parent retires the child too: its final stop on the
     // other machine removes its checkout there.
@@ -610,8 +615,8 @@ async fn a_remote_sub_agent_that_retires_itself_finishes_its_turn() {
 
 /// `isolated: true` on a remote parent's sub-agent: it still runs on the
 /// parent's machine, but in its own checkout. It starts from the parent's
-/// commit and uncommitted changes, its edits never reach the parent's
-/// checkout, and its work comes back on its own refs.
+/// commits (not its uncommitted changes), its edits never reach the
+/// parent's checkout, and its work comes back on its own refs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_remote_agents_isolated_sub_agent_gets_its_own_checkout_on_its_machine() {
     if intent_providers::resolve_on_path("node").is_none()
@@ -647,9 +652,9 @@ async fn a_remote_agents_isolated_sub_agent_gets_its_own_checkout_on_its_machine
     let parent = create_remote(&mut rpc_ws, &ws_id, "Parent", 10).await;
     let parent_id = parent["agent"]["id"].as_str().unwrap().to_owned();
 
-    let child_prompt = r#"wsapi const p = await ws.file.read("parent.txt"); await ws.file.write("child.txt", "from child"); const i = await ws.workspace.info(); return JSON.stringify({ marker: "iso-1", p, path: i.path });"#;
+    let child_prompt = r#"wsapi const r = async (f) => { try { return await ws.file.read(f); } catch (e) { return "missing:" + f; } }; const c = await r("committed.txt"); const p = await r("parent.txt"); await ws.file.write("child.txt", "from child"); const i = await ws.workspace.info(); return JSON.stringify({ marker: "iso-1", c, p, path: i.path });"#;
     let code = format!(
-        r#"wsapi await ws.file.write("parent.txt", "from parent"); const i = await ws.workspace.info(); const c = await ws.agent.create("Child", {child_prompt:?}, {{ provider: "mock", model: "default", isolated: true }}); return JSON.stringify({{ marker: "parent-1", path: i.path, c }});"#
+        r#"wsapi await ws.file.write("committed.txt", "from commit"); await ws.git.commit("parent commit", {{ files: ["committed.txt"], userRequested: true }}); await ws.file.write("parent.txt", "from parent"); const i = await ws.workspace.info(); const c = await ws.agent.create("Child", {child_prompt:?}, {{ provider: "mock", model: "default", isolated: true }}); await ws.agent.create("Raw", "echo-raw", {{ provider: "mock", model: "default", isolated: true }}); return JSON.stringify({{ marker: "parent-1", path: i.path, c }});"#
     );
     let reply = wsapi_turn(
         &mut rpc_ws,
@@ -672,8 +677,8 @@ async fn a_remote_agents_isolated_sub_agent_gets_its_own_checkout_on_its_machine
     let seen: Value = serde_json::from_str(&seen).unwrap();
     let text = seen.to_string();
     assert!(
-        text.contains("from parent"),
-        "the child starts with the parent's uncommitted edit: {text}"
+        text.contains("from commit") && text.contains("missing:parent.txt"),
+        "the child starts from the parent's commit, without its uncommitted edit: {text}"
     );
     assert!(
         !text.contains(&parent_path),
@@ -704,12 +709,22 @@ async fn a_remote_agents_isolated_sub_agent_gets_its_own_checkout_on_its_machine
         "the child's base is the parent's head"
     );
     shows(&repo, &format!("{child_refs}/wip:child.txt"), "from child").await;
+
+    // Its instructions say where its checkout starts.
+    let raw_id = agent_named(&mut rpc_ws, &ws_id, "Raw", 400).await;
+    let seen = reply_containing(&mut rpc_ws, (&ws_id, &raw_id), "raw: ", 500).await;
+    assert!(
+        seen.contains("## Parent's work")
+            && seen.contains("your parent's uncommitted changes are not in it")
+            && seen.contains(&format!("refs/intent/ws/{ws_id}/agents/{raw_id}/head")),
+        "the child's instructions say it starts from the parent's commits: {seen}"
+    );
 }
 
 /// An isolated sub-agent of a parent in the workspace's home checkout gets
-/// its own checkout on the home's machine, started from the home's work as
-/// it is when the sub-agent starts (the home pushes it first), not only the
-/// home's last backed-up commit.
+/// its own checkout on the home's machine, started from the home's commits
+/// as they are when the sub-agent starts (the home pushes them first), not
+/// only the home's last backup, and without its uncommitted changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_home_agents_isolated_sub_agent_starts_from_the_homes_work() {
     if intent_providers::resolve_on_path("node").is_none()
@@ -785,9 +800,9 @@ async fn a_home_agents_isolated_sub_agent_starts_from_the_homes_work() {
     .await;
     let parent_id = parent["agent"]["id"].as_str().unwrap().to_owned();
 
-    let child_prompt = r#"wsapi const p = await ws.file.read("parent.txt"); const i = await ws.workspace.info(); return JSON.stringify({ marker: "home-iso-1", p, path: i.path });"#;
+    let child_prompt = r#"wsapi const r = async (f) => { try { return await ws.file.read(f); } catch (e) { return "missing:" + f; } }; const c = await r("committed.txt"); const p = await r("parent.txt"); const i = await ws.workspace.info(); return JSON.stringify({ marker: "home-iso-1", c, p, path: i.path });"#;
     let code = format!(
-        r#"wsapi await ws.file.write("parent.txt", "from home parent"); const i = await ws.workspace.info(); const c = await ws.agent.create("Child", {child_prompt:?}, {{ provider: "mock", model: "default", isolated: true }}); return JSON.stringify({{ marker: "home-parent-1", path: i.path, c }});"#
+        r#"wsapi await ws.file.write("committed.txt", "from commit"); await ws.git.commit("parent commit", {{ files: ["committed.txt"], userRequested: true }}); await ws.file.write("parent.txt", "from home parent"); const i = await ws.workspace.info(); const c = await ws.agent.create("Child", {child_prompt:?}, {{ provider: "mock", model: "default", isolated: true }}); return JSON.stringify({{ marker: "home-parent-1", path: i.path, c }});"#
     );
     let reply = wsapi_turn(
         &mut rpc_ws,
@@ -813,8 +828,9 @@ async fn a_home_agents_isolated_sub_agent_starts_from_the_homes_work() {
             .unwrap_or_else(|| panic!("the child's reply has text: {seen}")),
     );
     assert!(
-        seen["p"].to_string().contains("from home parent"),
-        "the child starts with the home's uncommitted edit: {seen}"
+        seen["c"].to_string().contains("from commit")
+            && seen["p"].to_string().contains("missing:parent.txt"),
+        "the child starts from the home's commit, without its uncommitted edit: {seen}"
     );
     let child_path = intent_core::canonicalize(Path::new(seen["path"].as_str().unwrap())).unwrap();
     assert_ne!(
@@ -844,9 +860,9 @@ async fn a_home_agents_isolated_sub_agent_starts_from_the_homes_work() {
 
 /// A local parent's isolated sub-agents run on this computer's local
 /// runner, a second intentd the backend starts and pairs on first use: each
-/// in its own checkout there, started from the workspace's commit and
-/// uncommitted changes, which stay in the workspace as they were. Both use
-/// the same runner.
+/// in its own checkout there, started from the workspace's commit; its
+/// uncommitted changes stay in the workspace, not copied. Both use the same
+/// runner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_agents_isolated_sub_agents_run_on_the_local_runner() {
     if intent_providers::resolve_on_path("node").is_none()
@@ -894,11 +910,11 @@ async fn a_local_agents_isolated_sub_agents_run_on_the_local_runner() {
 
     let child_prompt = |marker: &str| {
         format!(
-            r#"wsapi const p = await ws.file.read("parent.txt"); const i = await ws.workspace.info(); return JSON.stringify({{ marker: "{marker}", p, path: i.path }});"#
+            r#"wsapi const r = async (f) => {{ try {{ return await ws.file.read(f); }} catch (e) {{ return "missing:" + f; }} }}; const c = await r("committed.txt"); const p = await r("parent.txt"); const i = await ws.workspace.info(); return JSON.stringify({{ marker: "{marker}", c, p, path: i.path }});"#
         )
     };
     let code = format!(
-        r#"wsapi await ws.file.write("parent.txt", "from parent"); const i = await ws.workspace.info(); const a = await ws.agent.create("First", {first:?}, {{ provider: "mock", model: "default", isolated: true }}); const b = await ws.agent.create("Second", {second:?}, {{ provider: "mock", model: "default", isolated: true }}); return JSON.stringify({{ marker: "parent-1", path: i.path, a, b }});"#,
+        r#"wsapi await ws.file.write("committed.txt", "from commit"); await ws.git.commit("parent commit", {{ files: ["committed.txt"], userRequested: true }}); await ws.file.write("parent.txt", "from parent"); const i = await ws.workspace.info(); const a = await ws.agent.create("First", {first:?}, {{ provider: "mock", model: "default", isolated: true }}); const b = await ws.agent.create("Second", {second:?}, {{ provider: "mock", model: "default", isolated: true }}); return JSON.stringify({{ marker: "parent-1", path: i.path, a, b }});"#,
         first = child_prompt("first-1"),
         second = child_prompt("second-1"),
     );
@@ -926,8 +942,8 @@ async fn a_local_agents_isolated_sub_agents_run_on_the_local_runner() {
         let seen: Value = serde_json::from_str(&seen).unwrap();
         let text = seen.to_string();
         assert!(
-            text.contains("from parent"),
-            "{name} starts with the workspace's uncommitted edit: {text}"
+            text.contains("from commit") && text.contains("missing:parent.txt"),
+            "{name} starts from the workspace's commit, without its uncommitted edit: {text}"
         );
         let child = ok(
             &mut rpc_ws,

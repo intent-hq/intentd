@@ -169,16 +169,16 @@ async fn a_sandbox_agents_sub_agents_share_its_sandbox_or_start_their_own() {
     );
 
     // One sub-agent with no placement, one with `target: "e2b"`, created
-    // mid-turn after an uncommitted edit.
-    let read =
-        r#"const p = await ws.file.read("parent.txt"); const i = await ws.workspace.info();"#;
+    // mid-turn after a commit and an uncommitted edit.
+    let read = r#"const r = async (f) => { try { return await ws.file.read(f); } catch (e) { return "missing:" + f; } }; const c = await r("committed.txt"); const p = await r("parent.txt"); const i = await ws.workspace.info();"#;
     let shared_prompt = format!(
-        r#"wsapi {read} return JSON.stringify({{ marker: "shared-1", p, path: i.path }});"#
+        r#"wsapi {read} return JSON.stringify({{ marker: "shared-1", c, p, path: i.path }});"#
     );
-    let fresh_prompt =
-        format!(r#"wsapi {read} return JSON.stringify({{ marker: "fresh-1", p, path: i.path }});"#);
+    let fresh_prompt = format!(
+        r#"wsapi {read} return JSON.stringify({{ marker: "fresh-1", c, p, path: i.path }});"#
+    );
     let code = format!(
-        r#"wsapi await ws.file.write("parent.txt", "from parent"); const i = await ws.workspace.info(); const s = await ws.agent.create("Shared", {shared_prompt:?}, {{ provider: {keyed_ref:?}, model: "default" }}); const f = await ws.agent.create("Fresh", {fresh_prompt:?}, {{ provider: {keyed_ref:?}, model: "default", placement: {{ target: "e2b" }} }}); return JSON.stringify({{ marker: "parent-1", path: i.path }});"#
+        r#"wsapi await ws.file.write("committed.txt", "from commit"); await ws.git.commit("parent commit", {{ files: ["committed.txt"], userRequested: true }}); await ws.file.write("parent.txt", "from parent"); const i = await ws.workspace.info(); const s = await ws.agent.create("Shared", {shared_prompt:?}, {{ provider: {keyed_ref:?}, model: "default" }}); const f = await ws.agent.create("Fresh", {fresh_prompt:?}, {{ provider: {keyed_ref:?}, model: "default", placement: {{ target: "e2b" }} }}); return JSON.stringify({{ marker: "parent-1", path: i.path }});"#
     );
     let made = wsapi_turn(
         &mut rpc_ws,
@@ -203,7 +203,7 @@ async fn a_sandbox_agents_sub_agents_share_its_sandbox_or_start_their_own() {
     assert!(seen.contains(&parent_path), "shares the checkout: {seen}");
 
     // `target: "e2b"`: a new sandbox the child owns, credited to the member,
-    // starting from the parent's uncommitted work in its own checkout.
+    // starting from the parent's commits in its own checkout.
     let fresh = agent_until(&mut rpc_ws, (&ws_id, &fresh_id), 500, |a| {
         a.get("nodeId").is_some()
     })
@@ -222,8 +222,8 @@ async fn a_sandbox_agents_sub_agents_share_its_sandbox_or_start_their_own() {
     );
     let seen = reply_containing(&mut rpc_ws, (&ws_id, &fresh_id), "fresh-1", 700).await;
     assert!(
-        seen.contains("from parent"),
-        "starts from the parent's work: {seen}"
+        seen.contains("from commit") && seen.contains("missing:parent.txt"),
+        "starts from the parent's commit, without its uncommitted edit: {seen}"
     );
     assert!(!seen.contains(&parent_path), "its own checkout: {seen}");
 
@@ -264,9 +264,10 @@ async fn a_sandbox_agents_sub_agents_share_its_sandbox_or_start_their_own() {
 }
 
 /// A local parent's isolated sub-agent on a new sandbox starts from the
-/// parent's work as it was when the sub-agent was created, not when its
-/// sandbox came up: an edit the parent makes right after the create stays
-/// out (the intent1 re-test saw a later commit and stash leak in).
+/// parent's commit as it was when the sub-agent was created, not when its
+/// sandbox came up: a commit the parent makes right after the create stays
+/// out (the intent1 re-test saw a later commit and stash leak in), and so
+/// does its uncommitted edit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_local_parents_cloud_child_starts_from_its_work_at_create() {
     let fixture = format!(
@@ -306,9 +307,16 @@ async fn a_local_parents_cloud_child_starts_from_its_work_at_create() {
     let parent_id = parent["agent"]["id"].as_str().unwrap().to_owned();
     assert!(parent["agent"]["nodeId"].is_null(), "{parent}");
 
-    let child_prompt = r#"wsapi const p = await ws.file.read("parent.txt"); return JSON.stringify({ marker: "child-1", p });"#;
+    let child_prompt = r#"wsapi const r = async (f) => { try { return await ws.file.read(f); } catch (e) { return "missing:" + f; } }; const c = await r("committed.txt"); const p = await r("parent.txt"); return JSON.stringify({ marker: "child-1", c, p });"#;
+    let commit = |text: &str| {
+        format!(
+            r#"await ws.file.write("committed.txt", "{text}"); await ws.git.commit("{text}", {{ files: ["committed.txt"], userRequested: true }});"#
+        )
+    };
     let code = format!(
-        r#"wsapi await ws.file.write("parent.txt", "at create"); const c = await ws.agent.create("Cloud child", {child_prompt:?}, {{ provider: {keyed_ref:?}, model: "default", isolated: true, placement: {{ target: "e2b" }} }}); await ws.file.write("parent.txt", "after create"); return JSON.stringify({{ marker: "parent-1", c }});"#
+        r#"wsapi {at} await ws.file.write("parent.txt", "uncommitted"); const c = await ws.agent.create("Cloud child", {child_prompt:?}, {{ provider: {keyed_ref:?}, model: "default", isolated: true, placement: {{ target: "e2b" }} }}); {after} return JSON.stringify({{ marker: "parent-1", c }});"#,
+        at = commit("at create"),
+        after = commit("after create"),
     );
     let reply = wsapi_turn(
         &mut backend.rpc_ws,
@@ -323,18 +331,18 @@ async fn a_local_parents_cloud_child_starts_from_its_work_at_create() {
     assert!(
         made["c"]
             .to_string()
-            .contains("saved when the agent was created"),
-        "the notice says the copy is taken at create: {made}"
+            .contains("Uncommitted changes are not copied"),
+        "the notice says only commits are copied: {made}"
     );
 
     let child_id = agent_named(&mut backend.rpc_ws, &ws_id, "Cloud child", 100).await;
     let seen = reply_containing(&mut backend.rpc_ws, (&ws_id, &child_id), "child-1", 200).await;
     assert!(
-        seen.contains("at create"),
-        "starts from the parent's work at create: {seen}"
+        seen.contains("at create") && seen.contains("missing:parent.txt"),
+        "starts from the parent's commit at create, without its uncommitted edit: {seen}"
     );
     assert!(
         !seen.contains("after create"),
-        "the parent's later edit stays out: {seen}"
+        "the parent's later commit stays out: {seen}"
     );
 }

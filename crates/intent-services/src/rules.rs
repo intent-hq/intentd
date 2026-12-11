@@ -889,6 +889,21 @@ async fn assemble_system_prompt_layers(
                     work.notice(session.workspace_id.as_str())
                 ),
             ));
+        } else if let Some(note) = intent_core::remote_launch::RemotePlacementView::from_metadata(
+            session.metadata.as_ref(),
+        )
+        .and_then(|view| {
+            intent_core::remote_launch::child_start_note(
+                &view,
+                session.workspace_id.as_str(),
+                session.id.as_str(),
+            )
+        }) {
+            // A sub-agent in a checkout of its own: where it starts.
+            parts.push((
+                LayerTag::intent("parent-work", "Parent's work"),
+                format!("## Parent's work\n\n{note}"),
+            ));
         }
     }
     // Specialist role section (reference layer 4.8: after specialization
