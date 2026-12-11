@@ -268,7 +268,7 @@ def make_archive(target_dir: Path, rel_paths: list[Path], dest: Path, use_zstd: 
         try:
             list_file.write_bytes(b"\0".join(p.as_posix().encode("utf-8") for p in rel_paths) + b"\0")
             tar_proc = subprocess.Popen(
-                ["tar", "--null", "-T", str(list_file), "-cf", "-", "-C", str(target_dir)],
+                ["tar", "-cf", "-", "-C", str(target_dir), "--null", "-T", str(list_file)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -319,7 +319,7 @@ def extract_archive(archive_path: Path, target_dir: Path, use_zstd: bool) -> Non
             if line:
                 validate_tar_member(line)
         zstd_ext = subprocess.Popen(["zstd", "-dc", str(archive_path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        tar_ext = subprocess.Popen(["tar", "-xf", "-", "-C", str(target_dir)], stdin=zstd_ext.stdout, stderr=subprocess.PIPE)
+        tar_ext = subprocess.Popen(["tar", "-C", str(target_dir), "-xf", "-"], stdin=zstd_ext.stdout, stderr=subprocess.PIPE)
         assert zstd_ext.stdout is not None
         zstd_ext.stdout.close()
         _, tar_err = tar_ext.communicate()
