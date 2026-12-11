@@ -673,11 +673,12 @@ async fn pair(
         ));
     };
     let fingerprint = text(&minted["machine"]["fingerprint"]).unwrap_or(fingerprint);
-    crate::methods::add_machine(
+    adopt(
         feature,
         svc,
+        dir,
         AddParams {
-            machine_id: machine_id.clone(),
+            machine_id,
             name: NAME.into(),
             hosts: vec!["127.0.0.1".into()],
             port,
@@ -686,14 +687,36 @@ async fn pair(
             credential_id,
             token,
         },
-        None,
     )
-    .await?;
-    let saved = serde_json::to_vec(&Saved {
+    .await
+}
+
+/// Add the minted runner as a machine. Its id is saved first, so the list
+/// the add announces already leaves the runner out; an add that saved no
+/// row puts the saved id back as it was.
+pub(crate) async fn adopt(
+    feature: &RemoteFeature,
+    svc: &Services,
+    dir: &Path,
+    params: AddParams,
+) -> Result<String> {
+    let machine_id = params.machine_id.clone();
+    let saved = dir.join(SAVED);
+    let before = std::fs::read(&saved).ok();
+    let now = serde_json::to_vec(&Saved {
         node_id: machine_id.clone(),
     })
     .map_err(|e| Error::Internal(e.to_string()))?;
-    std::fs::write(dir.join(SAVED), saved).map_err(io("save its machine id"))?;
+    std::fs::write(&saved, now).map_err(io("save its machine id"))?;
+    if let Err(error) = crate::methods::add_machine(feature, svc, params, None).await {
+        if matches!(svc.store().get_exposed_machine(&machine_id).await, Ok(None)) {
+            let _ = match before {
+                Some(before) => std::fs::write(&saved, before),
+                None => std::fs::remove_file(&saved),
+            };
+        }
+        return Err(error);
+    }
     Ok(machine_id)
 }
 
