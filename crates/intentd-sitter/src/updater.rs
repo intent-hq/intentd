@@ -126,11 +126,15 @@ pub struct Updater {
 
 impl Updater {
     /// Install a fixed release, retaining the configured channel. Both the
-    /// running and installed versions are downgrade floors. No channel
-    /// manifest or caller-supplied URL participates in this operation.
+    /// running and installed versions are downgrade floors; when a complete
+    /// installation newer than `target` is already staged on disk, preserve it
+    /// and return [`UpdateOutcome::AlreadyCurrent`] so the caller can restart
+    /// into it without downgrading. No channel manifest or caller-supplied URL
+    /// participates in this operation.
     ///
     /// # Errors
-    /// Returns an error for an invalid target, downgrade, or failed verification/install.
+    /// Returns an error for an invalid target, downgrade, incomplete newer
+    /// installation, or failed verification/install.
     pub fn install_exact(&self, target: &str, running: &str) -> Result<UpdateOutcome, UpdateError> {
         let version = validate_exact_version(target)?;
         let running = semver::Version::parse(running)
@@ -146,9 +150,14 @@ impl Updater {
                 UpdateError::ExactVersion(format!("invalid installed version: {e}"))
             })?;
             if version.cmp_precedence(&current_version).is_lt() {
-                return Err(UpdateError::ExactVersion(
-                    "a newer version is already installed".into(),
-                ));
+                if self.installation_complete(current) {
+                    return Ok(UpdateOutcome::AlreadyCurrent {
+                        version: current.into(),
+                    });
+                }
+                return Err(UpdateError::ExactVersion(format!(
+                    "a newer version (v{current}) is already recorded, but its installation is incomplete"
+                )));
             }
             if current == target && self.installation_complete(current) {
                 return Ok(UpdateOutcome::AlreadyCurrent {
@@ -166,9 +175,15 @@ impl Updater {
             self.download_and_install(target, installed.channel, &entry, &tmp_dir, false, true);
         let _ = fs::remove_dir_all(&tmp_dir);
         match result? {
-            UpdateOutcome::AlreadyCurrent { version } if version != target => Err(
-                UpdateError::ExactVersion("a concurrent update installed a newer version".into()),
-            ),
+            UpdateOutcome::AlreadyCurrent { version } if version != target => {
+                if self.installation_complete(&version) {
+                    Ok(UpdateOutcome::AlreadyCurrent { version })
+                } else {
+                    Err(UpdateError::ExactVersion(format!(
+                        "a concurrent update recorded a newer version (v{version}), but its installation is incomplete"
+                    )))
+                }
+            }
             outcome => Ok(outcome),
         }
     }
@@ -746,11 +761,29 @@ impl Updater {
         Ok(())
     }
 
+    /// True when `state.json` currently points at a complete installation whose
+    /// version is at least `target` by semver precedence.
+    ///
+    /// # Errors
+    /// Returns an error when `target` or the persisted `current_version` is invalid.
+    pub fn exact_install_ready(&self, target: &str) -> Result<bool, UpdateError> {
+        let target_version = validate_exact_version(target)?;
+        let Some(current) = state::load(&self.paths.state_path).current_version else {
+            return Ok(false);
+        };
+        let current_version = semver::Version::parse(&current)
+            .map_err(|e| UpdateError::ExactVersion(format!("invalid installed version: {e}")))?;
+        Ok(!current_version.cmp_precedence(&target_version).is_lt()
+            && self.installation_complete(&current))
+    }
+
     fn installation_complete(&self, version: &str) -> bool {
         let bin = self.paths.daemon_binary(version);
         bin.is_file()
             && (!bundles_tailcat(version)
-                || tailcat_payload_complete(&bin.parent().unwrap().join("libexec")))
+                || bin
+                    .parent()
+                    .is_some_and(|dir| tailcat_payload_complete(&dir.join("libexec"))))
     }
 
     /// Restore only the missing payload, without unlinking a running daemon

@@ -2007,16 +2007,18 @@ async fn wss_exact_update_validates_reports_failure_and_restarts_without_channel
     .unwrap();
     std::fs::write(libexec.join("tailcat.LICENSE"), b"license fixture").unwrap();
     std::fs::write(binary, b"already verified/staged release fixture").unwrap();
+    // Requesting a target older than the complete staged version restarts into
+    // the already-staged 100.0.0 without downgrading state.json or fetching.
     let r = wss_rpc(
         &mut ws,
         87,
         "system.requestUpdate",
-        json!({"targetVersion":"100.0.0"}),
+        json!({"targetVersion":"98.0.0"}),
     )
     .await;
     assert_eq!(
         r,
-        json!({"jsonrpc":"2.0", "id":87, "result":{"ok":true,"targetVersion":"100.0.0"}})
+        json!({"jsonrpc":"2.0", "id":87, "result":{"ok":true,"targetVersion":"98.0.0"}})
     );
     let exit = tokio::time::timeout(
         intentd_test_support::test_timeout(Duration::from_secs(10)),
@@ -2036,6 +2038,13 @@ async fn wss_exact_update_validates_reports_failure_and_restarts_without_channel
         exit.signal(),
         Some(libc::SIGHUP),
         "exact install must only restart, never SIGUSR1 channel check"
+    );
+    assert_eq!(
+        intentd_sitter::state::load(&paths.state_path)
+            .current_version
+            .as_deref(),
+        Some("100.0.0"),
+        "already-staged newer version must be preserved"
     );
 }
 
