@@ -56,6 +56,8 @@ mod discussions;
 mod dismissal_notices;
 #[path = "postgres_backend/event_append.rs"]
 mod event_append;
+#[path = "postgres_backend/event_chain.rs"]
+mod event_chain;
 #[path = "postgres_backend/events.rs"]
 mod events;
 #[path = "postgres_backend/forge_budget.rs"]

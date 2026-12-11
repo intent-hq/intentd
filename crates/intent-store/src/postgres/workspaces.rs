@@ -1246,6 +1246,7 @@ impl PgStore {
             .await?
             .into_iter()
             .next()
+            .map(|(event, link)| (event, link.seq))
             .ok_or_else(|| Error::Internal("browser pin: no appended event".into()))
     }
 

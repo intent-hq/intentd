@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use intent_core::Event;
-use intent_store::{CommittedEvents, EventSeq, NewEvent};
+use intent_store::{CommittedEvents, EventLink, NewEvent};
 
 use crate::events::bus::AppendStamp;
 use crate::events::EventBus;
@@ -57,7 +57,7 @@ impl TxEventPlan {
     #[must_use]
     pub fn hand_off_after<F>(&self, before: F) -> Arc<dyn CommittedEvents>
     where
-        F: Fn(&[(Event, EventSeq)]) + Send + Sync + 'static,
+        F: Fn(&[(Event, EventLink)]) + Send + Sync + 'static,
     {
         Arc::new(BeforeHandOff {
             before,
@@ -71,8 +71,8 @@ struct BeforeHandOff<F> {
     bus: EventBus,
 }
 
-impl<F: Fn(&[(Event, EventSeq)]) + Send + Sync> CommittedEvents for BeforeHandOff<F> {
-    fn committed(&self, events: &[(Event, EventSeq)]) {
+impl<F: Fn(&[(Event, EventLink)]) + Send + Sync> CommittedEvents for BeforeHandOff<F> {
+    fn committed(&self, events: &[(Event, EventLink)]) {
         (self.before)(events);
         CommittedEvents::committed(&self.bus, events);
     }

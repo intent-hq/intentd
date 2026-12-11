@@ -6051,11 +6051,11 @@ async fn an_unfinished_event_tx_rolls_back_and_frees_the_write_connection() {
 struct HandOffs(std::sync::Mutex<Vec<Vec<crate::EventSeq>>>);
 
 impl crate::CommittedEvents for HandOffs {
-    fn committed(&self, events: &[(intent_core::Event, crate::EventSeq)]) {
+    fn committed(&self, events: &[(intent_core::Event, crate::EventLink)]) {
         self.0
             .lock()
             .unwrap()
-            .push(events.iter().map(|(_, seq)| *seq).collect());
+            .push(events.iter().map(|(_, link)| link.seq).collect());
     }
 }
 

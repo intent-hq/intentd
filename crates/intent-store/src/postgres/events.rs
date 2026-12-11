@@ -19,8 +19,8 @@ use super::agent_messages::nul_free;
 use super::{db, PgStore};
 use crate::enum_to_db;
 use crate::event_repo::{
-    escape_like, persisted_event, prefix_upper_bound, seq_from_db, seq_to_db, EventQuery, EventSeq,
-    NewEvent, EPHEMERAL_EVENT_TYPES, EPHEMERAL_TYPE_PREFIXES, EVENT_COLUMNS,
+    escape_like, persisted_event, prefix_upper_bound, seq_from_db, seq_to_db, EventLink,
+    EventQuery, EventSeq, NewEvent, EPHEMERAL_EVENT_TYPES, EPHEMERAL_TYPE_PREFIXES, EVENT_COLUMNS,
     RETENTION_DELETE_CHUNK,
 };
 use crate::event_subscription_repo::PersistedEventSubscription;
@@ -160,19 +160,20 @@ fn decode_subscription_row(row: &PgRow) -> Result<PersistedEventSubscription> {
 }
 
 /// Insert one event of `tenant` in the writer transaction `tx`, minting its
-/// id; returns the persisted event and its seq (the row's `row_seq`, taken
-/// under the writer lock `tx` holds).
+/// id; returns the persisted event and its link (the row's `row_seq`, taken
+/// under the writer lock `tx` holds, and the `prev_seq` the event-chain
+/// trigger set).
 pub(super) async fn insert_event_on(
     tx: &mut super::WriteTx,
     tenant: &str,
     ev: &NewEvent,
-) -> Result<(Event, EventSeq)> {
+) -> Result<(Event, EventLink)> {
     let enc = encode(ev)?;
     let sql = format!(
         "INSERT INTO event (tenant_id, {EVENT_COLUMNS}) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING row_seq"
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING row_seq, prev_seq"
     );
-    let row_seq: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
+    let (row_seq, prev_seq): (i64, Option<i64>) = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant)
         .bind(&enc.id)
         .bind(&ev.workspace_id.0)
@@ -187,7 +188,28 @@ pub(super) async fn insert_event_on(
         .fetch_one(&mut **tx)
         .await
         .map_err(|e| Error::Internal(format!("insert event failed: {e}")))?;
-    Ok((persisted_event(ev, enc.id), seq_from_db(row_seq)?))
+    Ok((
+        persisted_event(ev, enc.id),
+        link_from_db(row_seq, prev_seq)?,
+    ))
+}
+
+/// The link of a row inserted with `row_seq` and `prev_seq`. The chain
+/// trigger sets `prev_seq` on every insert, so a NULL is a broken schema.
+fn link_from_db(row_seq: i64, prev_seq: Option<i64>) -> Result<EventLink> {
+    let prev = prev_seq
+        .ok_or_else(|| Error::Internal(format!("event {row_seq} inserted without a prev_seq")))?;
+    let seq = seq_from_db(row_seq)?;
+    // 0 is the head before the tenant's first event.
+    match EventSeq::try_from(prev) {
+        Ok(prev) if prev < seq => Ok(EventLink {
+            seq,
+            prev: Some(prev),
+        }),
+        _ => Err(Error::Internal(format!(
+            "event {row_seq} has prev_seq {prev} out of range"
+        ))),
+    }
 }
 
 impl PgStore {
@@ -197,9 +219,9 @@ impl PgStore {
 
     pub async fn insert_event_seq(&self, ev: &NewEvent) -> Result<(Event, EventSeq)> {
         let mut tx = self.begin_write().await?;
-        let inserted = insert_event_on(&mut tx, self.tenant(), ev).await?;
+        let (event, link) = insert_event_on(&mut tx, self.tenant(), ev).await?;
         tx.commit().await.map_err(db)?;
-        Ok(inserted)
+        Ok((event, link.seq))
     }
 
     pub async fn insert_events(&self, events: &[NewEvent]) -> Result<Vec<Event>> {
@@ -211,10 +233,23 @@ impl PgStore {
             .collect())
     }
 
-    /// The `row_seq` trigger numbers the rows in `ORDER BY u.ord` order, so
-    /// seqs follow the input; `RETURNING` order is unspecified, so they are
-    /// paired back up by id.
     pub async fn insert_events_seq(&self, events: &[NewEvent]) -> Result<Vec<(Event, EventSeq)>> {
+        Ok(self
+            .insert_events_linked(events)
+            .await?
+            .into_iter()
+            .map(|(ev, link)| (ev, link.seq))
+            .collect())
+    }
+
+    /// The `row_seq` trigger numbers the rows in `ORDER BY u.ord` order, so
+    /// seqs follow the input, and the event-chain trigger links each row
+    /// to the one before; `RETURNING` order is unspecified, so they are
+    /// paired back up by id.
+    pub async fn insert_events_linked(
+        &self,
+        events: &[NewEvent],
+    ) -> Result<Vec<(Event, EventLink)>> {
         if events.is_empty() {
             return Ok(Vec::new());
         }
@@ -235,7 +270,7 @@ impl PgStore {
                  AS u(id, workspace_id, timestamp, event_type, actor, session_id, \
                      correlation_id, parent_event_id, metadata_json, data_json, ord) \
              ORDER BY u.ord \
-             RETURNING id, row_seq",
+             RETURNING id, row_seq, prev_seq",
         )
         .bind(self.tenant())
         .bind(encoded.iter().map(|e| e.id.as_str()).collect::<Vec<_>>())
@@ -264,21 +299,21 @@ impl PgStore {
         tx.commit()
             .await
             .map_err(|e| Error::Internal(format!("commit failed: {e}")))?;
-        let mut seqs = std::collections::HashMap::with_capacity(rows.len());
+        let mut links = std::collections::HashMap::with_capacity(rows.len());
         for row in &rows {
-            seqs.insert(
+            links.insert(
                 col::<String>(row, "id")?,
-                seq_from_db(col::<i64>(row, "row_seq")?)?,
+                link_from_db(col(row, "row_seq")?, col(row, "prev_seq")?)?,
             );
         }
         events
             .iter()
             .zip(encoded)
             .map(|(ev, enc)| {
-                let seq = seqs.get(&enc.id).copied().ok_or_else(|| {
+                let link = links.get(&enc.id).copied().ok_or_else(|| {
                     Error::Internal(format!("insert events: no row_seq returned for {}", enc.id))
                 })?;
-                Ok((persisted_event(ev, enc.id), seq))
+                Ok((persisted_event(ev, enc.id), link))
             })
             .collect()
     }

@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 
 use intent_core::{Error, Result, SchemaMismatch};
 
-use crate::event_repo::{CommittedEvents, EventSeq, NewEvent};
+use crate::event_repo::{CommittedEvents, EventLink, EventSeq, NewEvent};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, Postgres};
 use sqlx::Transaction;
 
@@ -1168,7 +1168,7 @@ pub(crate) struct WriteTx {
     /// The tenant the lock was taken for, which appended events belong to.
     tenant: TenantId,
     /// Events appended in this transaction, in seq order.
-    appended: Vec<(intent_core::Event, EventSeq)>,
+    appended: Vec<(intent_core::Event, EventLink)>,
 }
 
 impl WriteTx {
@@ -1193,9 +1193,9 @@ impl WriteTx {
     /// off by [`Self::commit_handing_off`] only if the transaction commits.
     pub(crate) async fn append_event(&mut self, ev: &NewEvent) -> Result<EventSeq> {
         let tenant = self.tenant.clone();
-        let (event, seq) = events::insert_event_on(self, tenant.as_str(), ev).await?;
-        self.appended.push((event, seq));
-        Ok(seq)
+        let (event, link) = events::insert_event_on(self, tenant.as_str(), ev).await?;
+        self.appended.push((event, link));
+        Ok(link.seq)
     }
 
     /// Commit, then hand the appended events to `after_commit` in seq order
@@ -1211,7 +1211,7 @@ impl WriteTx {
     pub(crate) async fn commit_handing_off(
         self,
         after_commit: Arc<dyn CommittedEvents>,
-    ) -> Result<Vec<(intent_core::Event, EventSeq)>> {
+    ) -> Result<Vec<(intent_core::Event, EventLink)>> {
         let Self {
             tx,
             _slot: slot,
