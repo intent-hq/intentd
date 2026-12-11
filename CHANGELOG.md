@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.419] - 2026-12-11
+
+### 🚀 Features
+
+- *(remote)* Mark the local runner's machine row ([#4334](https://github.com/intent-hq/intentd/pull/4334))
+
+### 🐛 Bug Fixes
+
+- *(orchestrator)* Guest connection caps follow the tenant's sharing settings ([#4329](https://github.com/intent-hq/intentd/pull/4329))
+
+### 📚 Documentation
+
+- *(guide)* Say the agent setup bar shows above the panel header ([#4332](https://github.com/intent-hq/intentd/pull/4332))
+
+
 ## [0.11.418] - 2026-12-11
 
 ### 📚 Documentation
