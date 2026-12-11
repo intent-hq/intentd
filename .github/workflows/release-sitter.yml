@@ -475,10 +475,13 @@ jobs:
       - name: Render formula
         run: ./scripts/render-sitter-homebrew-formula.sh "$VERSION" artifacts intentd.rb tap/Formula/intentd.rb
       - name: Style-check rendered formula (advisory)
+        continue-on-error: true
         run: |
-          export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
-          # Recent GitHub-hosted Ubuntu images may not ship Linuxbrew; this
-          # check is advisory, so skip rather than fail when brew is absent.
+          export PATH="$PATH:/home/linuxbrew/.linuxbrew/bin"
+          # Recent GitHub-hosted Ubuntu images may not ship Linuxbrew, and
+          # WarpBuild images may ship it under a read-only prefix; this check is
+          # advisory, so warn and skip rather than fail when brew is absent or
+          # cannot create a scratch tap.
           if ! command -v brew >/dev/null 2>&1; then
             echo "::warning::brew not installed on this runner; skipping advisory formula style check"
             exit 0
@@ -486,8 +489,14 @@ jobs:
           # brew style only accepts formulas inside a tap; stage the rendered
           # file in a scratch tap (mirroring where it ships: Formula/ in the
           # real tap) so formula cops apply instead of bare Ruby-file cops.
-          brew tap-new --no-git scratch/sitter
-          cp intentd.rb "$(brew --repository scratch/sitter)/Formula/intentd.rb"
+          if ! brew tap-new --no-git scratch/sitter; then
+            echo "::warning::brew could not create scratch tap (e.g. read-only Homebrew prefix); skipping advisory formula style check"
+            exit 0
+          fi
+          if ! tap_repo="$(brew --repository scratch/sitter)" || [ -z "$tap_repo" ] || ! cp intentd.rb "$tap_repo/Formula/intentd.rb"; then
+            echo "::warning::could not stage intentd.rb into scratch tap; skipping advisory formula style check"
+            exit 0
+          fi
           brew style --formula scratch/sitter/intentd \
             || echo "::warning::brew style reported offenses on intentd.rb (non-blocking)"
       - name: Commit and push formula
