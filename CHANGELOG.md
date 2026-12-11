@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.431] - 2026-12-11
+
+### 📚 Documentation
+
+- *(guide)* Update agent more menu settings description ([#4367](https://github.com/intent-hq/intentd/pull/4367))
+
+
 ## [0.11.430] - 2026-12-11
 
 ### 🚀 Features
