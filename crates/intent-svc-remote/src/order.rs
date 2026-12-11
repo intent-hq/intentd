@@ -55,11 +55,17 @@ async fn rows(svc: &Services) -> Result<MachineOrderRows> {
     } else {
         None
     };
+    // The local runner is where "This computer" runs isolated agents, not
+    // a place of its own: it has no row.
+    let runner = svc
+        .remote_feature()
+        .and_then(|feature| feature.local_runner.paired());
     let machines = svc
         .store()
         .list_exposed_machines()
         .await?
         .into_iter()
+        .filter(|row| runner.as_deref() != Some(row.id.as_str()))
         .map(|row| (row.id, row.name))
         .collect();
     let entries = crate::cloud::entry_names(svc).await?;

@@ -1,6 +1,7 @@
 //! The local runner (nodes.md "Local runners"): a second intentd on this
 //! computer in node mode, with its own data folder under the backend's, listening on
-//! loopback only and paired once as an ordinary exposed machine. An agent
+//! loopback only and paired once as an exposed machine that has no row in
+//! the ordered machine list (it is part of "This computer"). An agent
 //! that asks for its own checkout (`isolated: true`) where it would run on
 //! "This computer" runs there: as on any machine, each agent gets its own
 //! checkout. It runs as this computer's user, so sign-ins kept in the

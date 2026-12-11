@@ -1492,10 +1492,6 @@ impl RemoteLaunchPort for RemoteLaunch {
         })
     }
 
-    fn local_runner_id(&self, svc: &Services) -> Option<String> {
-        svc.remote_feature()?.local_runner.paired()
-    }
-
     fn backend_parent_work<'a>(
         &'a self,
         svc: &'a Services,

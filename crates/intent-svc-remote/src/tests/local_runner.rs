@@ -244,3 +244,86 @@ async fn a_killed_runner_is_reaped() {
         assert!(!exists(pid), "the killed runner {pid} is still a process");
     }
 }
+
+/// The runner is where "This computer" runs isolated agents, not a place
+/// of its own: the ordered list does not name it, a reorder is whole
+/// without it, and it stays an exposed machine for the agents that run on it.
+#[tokio::test]
+async fn the_paired_runner_is_not_a_row_of_the_ordered_list() {
+    let backend = Backend::new().await;
+    runner_row(&backend, false).await;
+    let mut other = backend
+        .store()
+        .get_exposed_machine(RUNNER)
+        .await
+        .unwrap()
+        .unwrap();
+    other.id = "studio-1".into();
+    other.name = "Mac Studio".into();
+    other.credential_id = ExecutorCredentialId::new();
+    backend.store().save_exposed_machine(&other).await.unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let runner_dir = data.path().join(crate::local_runner::DIR);
+    std::fs::create_dir_all(&runner_dir).unwrap();
+    std::fs::write(
+        runner_dir.join("runner.json"),
+        json!({ "nodeId": RUNNER }).to_string(),
+    )
+    .unwrap();
+    let feature = backend.services.remote_feature().unwrap();
+    feature.local_runner.configure(data.path());
+
+    let studio = json!({ "kind": "machine", "nodeId": "studio-1" });
+    let runner = json!({ "kind": "machine", "nodeId": RUNNER });
+    let local = json!({ "kind": "local" });
+    let keys = |list: &Value| -> Vec<Value> {
+        list["order"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let mut key = row.clone();
+                key.as_object_mut().unwrap().remove("name");
+                key
+            })
+            .collect()
+    };
+
+    let listed = backend.call("order", json!({})).await.unwrap();
+    assert_eq!(keys(&listed), [local.clone(), studio.clone()], "{listed}");
+    let walk = crate::order::walk_order(&backend.services).await.unwrap();
+    assert_eq!(
+        walk.len(),
+        2,
+        "the walk has no row for the runner: {walk:?}"
+    );
+
+    let moved = backend
+        .call("setOrder", json!({ "order": [studio, local] }))
+        .await
+        .unwrap();
+    assert_eq!(keys(&moved).len(), 2, "{moved}");
+    assert_eq!(moved["order"][0]["nodeId"], "studio-1", "{moved}");
+
+    let stale = backend
+        .call(
+            "setOrder",
+            json!({ "order": [{ "kind": "local" }, { "kind": "machine", "nodeId": "studio-1" }, runner] }),
+        )
+        .await
+        .unwrap_err();
+    let intent_core::Error::RemoteMachine(failure) = &stale else {
+        panic!("expected order-stale, got {stale:?}");
+    };
+    assert_eq!(failure.data["code"], "order-stale", "{stale:?}");
+
+    let machines = backend.call("list", json!({})).await.unwrap();
+    assert!(
+        machines["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == RUNNER),
+        "the runner stays an exposed machine: {machines}"
+    );
+}
