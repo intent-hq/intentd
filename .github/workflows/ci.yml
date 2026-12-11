@@ -805,6 +805,10 @@ jobs:
           INTENTD_ASSERT_BOUND_CALLER: "1"
           INTENT_REQUIRE_CLAUDE_ADAPTER_CONTRACT: "1"
         run: "./scripts/ci-killed-rustc-retry.sh cargo test -p intent-services --lib claude_adapter_contract::"
+      # The next step also compiles the NATS event fabric (`nats` feature,
+      # orchestrator only) and runs its tests (events::bus::nats::) against a
+      # real nats-server: they fail there, not skip, without one.
+      - uses: ./.github/actions/nats-server
       # intent-services with the Postgres store compiled in (on a SQLite store:
       # no database). Postgres futures are far larger than SQLite ones, and one
       # held inline grows every Store future and every debug poll frame above
@@ -817,7 +821,7 @@ jobs:
         env:
           INTENTD_ASSERT_BOUND_CALLER: '1'
         run: >-
-          ./scripts/ci-killed-rustc-retry.sh cargo test -p intent-services --features intent-store/postgres --lib --
+          ./scripts/ci-killed-rustc-retry.sh cargo test -p intent-services --features intent-store/postgres,nats --lib --
           future_size
           reduced_stack
           agent_manager::tests::second_pre_output_transport_failure_takes_terminal_path
@@ -827,6 +831,7 @@ jobs:
           repository_read_source::tests::polling::qualified_scheduler_
           pr_monitor::tests::qualified_and_legacy_
           pr_monitor::tests::qualified_isolation::
+          events::bus::nats::
       # CI is the guard against host-dependent tests: a test that relies on
       # an installed provider CLI passes locally and fails here only while
       # runners have none. Fail loudly if a runner image starts shipping one.
@@ -3272,6 +3277,9 @@ jobs:
           tools: nextest
       - name: Fetch locked crates (retries crates.io network errors)
         run: python3 -I -B scripts/fetch-locked-crates.py
+      # tests/nats_fabric.rs: two processes' buses on one NATS server. The
+      # NATS tests fail here, not skip, without nats-server.
+      - uses: ./.github/actions/nats-server
       # The orchestrator binary (crates/intentd-orchestrator, never shipped)
       # builds only with its `postgres` feature: tests, two real tenants in
       # one process among them.

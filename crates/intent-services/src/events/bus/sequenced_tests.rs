@@ -1,0 +1,225 @@
+//! [`SequencedFabric`] with its driver: the fabric contract, and two fabrics
+//! joined by an in-process hub over one fake log.
+use std::sync::Arc;
+use std::time::Duration;
+
+use intent_store::EventLink;
+use tokio::sync::{broadcast, mpsc};
+
+use super::super::fabric::{contract, EventFabric};
+use super::super::sequencer::{Outbound, RemoteBody, GAP_GRACE, POLL_INTERVAL};
+use super::testing::{event, FakeLog};
+use super::*;
+use crate::events::monitor_delivery::{BroadcastEvent, EnvelopeOrigin};
+
+fn durable(id: &str, link: EventLink) -> Arc<BroadcastEvent> {
+    Arc::new(BroadcastEvent::Public(
+        event(id),
+        Some(link),
+        EnvelopeOrigin::Local,
+    ))
+}
+
+fn transient(id: &str) -> Arc<BroadcastEvent> {
+    Arc::new(BroadcastEvent::Public(
+        event(id),
+        None,
+        EnvelopeOrigin::Local,
+    ))
+}
+
+/// A started fabric and its outbound queue.
+async fn fabric(log: &Arc<FakeLog>) -> (SequencedFabric, mpsc::Receiver<Outbound>) {
+    let (tx, rx) = mpsc::channel(64);
+    let fabric = SequencedFabric::new(64, tx, true);
+    fabric.start(log.clone()).await.unwrap();
+    (fabric, rx)
+}
+
+/// Forward `from`'s outbound envelopes to `to` as process `origin`,
+/// skipping those `drop` picks.
+fn hub(
+    mut from: mpsc::Receiver<Outbound>,
+    to: SequencedFabric,
+    origin: &str,
+    drop: impl Fn(&Outbound) -> bool + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let origin: Arc<str> = origin.into();
+    tokio::spawn(async move {
+        while let Some(out) = from.recv().await {
+            if drop(&out) {
+                continue;
+            }
+            let BroadcastEvent::Public(event, link, _) = out.envelope.as_ref() else {
+                panic!("only public envelopes leave a process");
+            };
+            to.receive(&origin, out.oseq, RemoteBody::Event(event.clone(), *link));
+        }
+    })
+}
+
+/// What a receiver saw, as `id@origin` (`LOST(n)` for a marker).
+fn drain(rx: &mut broadcast::Receiver<Arc<BroadcastEvent>>) -> Vec<String> {
+    let mut seen = Vec::new();
+    while let Ok(envelope) = rx.try_recv() {
+        seen.push(match envelope.as_ref() {
+            BroadcastEvent::Public(event, _, EnvelopeOrigin::Local) => event.id.clone(),
+            BroadcastEvent::Public(event, _, EnvelopeOrigin::Remote(origin)) => {
+                format!("{}@{origin}", event.id)
+            }
+            BroadcastEvent::Lost(n) => format!("LOST({n})"),
+            BroadcastEvent::HistoryChanged(agent) => format!("history:{agent}"),
+            BroadcastEvent::Monitor(_) => "monitor".into(),
+        });
+    }
+    seen
+}
+
+/// Let spawned tasks (the hub, the driver) run.
+async fn settle() {
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn sequenced_fabric_cursor_counts_prior_publishes_and_preserves_order() {
+    let (fabric, _outbound) = fabric(&Arc::new(FakeLog::default())).await;
+    contract::cursor_counts_prior_publishes_and_preserves_order(Arc::new(fabric)).await;
+}
+
+#[tokio::test]
+async fn sequenced_fabric_fence_boundary_tracks_publishes() {
+    let (fabric, _outbound) = fabric(&Arc::new(FakeLog::default())).await;
+    contract::fence_boundary_tracks_publishes(Arc::new(fabric));
+}
+
+/// Two processes over one log see each other's durable events in seq
+/// order, each its own as local.
+#[tokio::test(start_paused = true)]
+async fn two_fabrics_see_each_others_durable_events_in_seq_order() {
+    let log = Arc::new(FakeLog::default());
+    let (a, a_out) = fabric(&log).await;
+    let (b, b_out) = fabric(&log).await;
+    let _ab = hub(a_out, b.clone(), "proc-a", |_| false);
+    let _ba = hub(b_out, a.clone(), "proc-b", |_| false);
+    let (mut a_rx, ..) = a.receiver();
+    let (mut b_rx, ..) = b.receiver();
+
+    let a1 = log.commit("a1", 3);
+    let b1 = log.commit("b1", 5);
+    let a2 = log.commit("a2", 8);
+    // B publishes first: its event waits for a1 on A, and on B too.
+    b.publish(durable("b1", b1));
+    a.publish(durable("a1", a1));
+    a.publish(transient("a-delta"));
+    a.publish(durable("a2", a2));
+    settle().await;
+    assert_eq!(drain(&mut a_rx), ["a1", "a-delta", "b1@proc-b", "a2"]);
+    assert_eq!(
+        drain(&mut b_rx),
+        ["a1@proc-a", "b1", "a-delta@proc-a", "a2@proc-a"]
+    );
+}
+
+/// A message the transport dropped is filled from the log after the grace
+/// time; a lost transient becomes one lost marker.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_message_is_filled_from_the_log() {
+    let log = Arc::new(FakeLog::default());
+    let (a, a_out) = fabric(&log).await;
+    let (b, _b_out) = fabric(&log).await;
+    // The transport loses oseq 1 (a durable) and 3 (a transient).
+    let _ab = hub(a_out, b.clone(), "proc-a", |out| {
+        out.oseq == 1 || out.oseq == 3
+    });
+    let (mut b_rx, ..) = b.receiver();
+    let a1 = log.commit("a1", 2);
+    let a2 = log.commit("a2", 4);
+    a.publish(durable("a1", a1));
+    a.publish(durable("a2", a2));
+    a.publish(transient("lost-delta"));
+    a.publish(transient("delta"));
+    settle().await;
+    assert!(drain(&mut b_rx).is_empty(), "a2 waits for a1");
+    tokio::time::sleep(GAP_GRACE).await;
+    settle().await;
+    assert_eq!(
+        drain(&mut b_rx),
+        ["a1@log", "a2@proc-a", "LOST(1)", "delta@proc-a"]
+    );
+}
+
+/// While the transport is down, the log is polled; the reconnect places
+/// one lost marker and nothing twice.
+#[tokio::test(start_paused = true)]
+async fn a_disconnected_fabric_polls_the_log_and_reconnects_with_one_lost_marker() {
+    let log = Arc::new(FakeLog::default());
+    let (a, _a_out) = fabric(&log).await;
+    let (mut a_rx, ..) = a.receiver();
+    a.set_connected(false);
+    settle().await;
+    log.commit("remote-1", 4);
+    tokio::time::sleep(POLL_INTERVAL * 2).await;
+    settle().await;
+    assert_eq!(drain(&mut a_rx), ["remote-1@log"]);
+    log.commit("remote-2", 6);
+    a.set_connected(true);
+    tokio::time::sleep(POLL_INTERVAL * 3).await;
+    settle().await;
+    assert_eq!(drain(&mut a_rx), ["LOST(1)", "remote-2@log"]);
+    tokio::time::sleep(POLL_INTERVAL * 4).await;
+    settle().await;
+    assert!(
+        drain(&mut a_rx).is_empty(),
+        "no duplicate after the reconnect"
+    );
+}
+
+/// A fence requested while a local durable event waits for a missing
+/// remote one completes only after it.
+#[tokio::test(start_paused = true)]
+async fn a_fence_waits_behind_a_local_event_that_waits_for_the_log() {
+    let log = Arc::new(FakeLog::default());
+    let (a, _a_out) = fabric(&log).await;
+    let (_rx, _cursor, fence, mut controls) = a.receiver();
+    log.commit("remote", 2);
+    let mine = log.commit("mine", 3);
+    a.publish(durable("mine", mine));
+    let _receipt = fence.request().expect("fence queued");
+    assert!(controls.try_recv().is_err(), "the fence waits behind mine");
+    tokio::time::sleep(GAP_GRACE).await;
+    settle().await;
+    assert_eq!(controls.try_recv().expect("fence").boundary, 2);
+}
+
+/// Local-only lanes stay on this process; a full outbound queue drops the
+/// envelope but spends its number, so receivers see the gap.
+#[tokio::test(start_paused = true)]
+async fn local_only_lanes_stay_local_and_overflow_spends_the_oseq() {
+    let log = Arc::new(FakeLog::default());
+    let (tx, mut out) = mpsc::channel(1);
+    let a = SequencedFabric::new(64, tx, true);
+    a.start(log.clone()).await.unwrap();
+    a.publish(Arc::new(BroadcastEvent::HistoryChanged("agent-1".into())));
+    a.publish(transient("first"));
+    a.publish(transient("overflow"));
+    assert_eq!(a.dropped_outbound(), 1);
+    let first = out.try_recv().unwrap();
+    assert_eq!((first.oseq, first.envelope.id.as_str()), (1, "first"));
+    assert!(out.try_recv().is_err());
+    a.publish(transient("third"));
+    assert_eq!(out.try_recv().unwrap().oseq, 3);
+}
+
+/// The driver stops with the last fabric clone.
+#[tokio::test(start_paused = true)]
+async fn the_driver_stops_with_the_fabric() {
+    let log = Arc::new(FakeLog::default());
+    let (a, _out) = fabric(&log).await;
+    let weak = Arc::downgrade(&a.core);
+    drop(a);
+    settle().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(weak.upgrade().is_none());
+}

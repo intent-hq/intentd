@@ -18,6 +18,8 @@ pub(crate) mod specialists_watcher;
 pub mod watcher;
 
 pub use bus::{AppendStamp, Delivery, EventBus, FenceHandle, Subscription};
+#[cfg(feature = "nats")]
+pub use bus::{NatsConfig, NatsLink};
 pub use filter::{event_type_matches, SubscriptionFilter};
 pub(crate) use filter::{
     is_agent_restricted_event_type, resolve_event_types, resolve_event_types_for_agent,

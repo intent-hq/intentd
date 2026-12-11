@@ -33,6 +33,7 @@ use std::process::ExitCode;
 
 use std::sync::Arc;
 
+use intent_services::events::NatsLink;
 use intent_store::postgres::SecretKeyring;
 use intentd_orchestrator::process::{ceiling_from_env, WORKLOAD_MEMORY_ENV};
 use intentd_orchestrator::secrets::{keyring_from_env, KEY_ENV};
@@ -40,10 +41,10 @@ use intentd_orchestrator::serve::{
     serve_replica, try_serve_tenant, LeaseTiming, Reclaim, ServedReplica, ServedTenant, Serving,
 };
 use intentd_orchestrator::{
-    claim_wait_from_env, handoff_from_env, instance_id, is_fatal, replica_from_env,
-    request_writes_from_env, tenants_from_env, wait_for_lease, StopMode, CLAIM_POLL,
-    CLAIM_WAIT_ENV, DEFAULT_TENANT, FENCE_OVERRAN_EXIT, HANDOFF_ENV, INSTANCE_ENV,
-    POSTGRES_URL_ENV, REPLICA_ENV, REQUEST_WRITES_ENV, TENANTS_ENV,
+    claim_wait_from_env, handoff_from_env, install_nats, instance_id, is_fatal, nats_from_env,
+    replica_from_env, request_writes_from_env, tenants_from_env, wait_for_lease, StopMode,
+    CLAIM_POLL, CLAIM_WAIT_ENV, DEFAULT_TENANT, FENCE_OVERRAN_EXIT, HANDOFF_ENV, INSTANCE_ENV,
+    NATS_CREDS_ENV, NATS_URL_ENV, POSTGRES_URL_ENV, REPLICA_ENV, REQUEST_WRITES_ENV, TENANTS_ENV,
 };
 
 /// Connections the shared pool keeps; each tenant writes through it.
@@ -219,6 +220,16 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
             "{REPLICA_ENV} is on: a tenant whose lease another instance holds is served as a replica"
         );
     }
+    // Read once, before anything connects: a bad value claims nothing.
+    let nats = nats_from_env(
+        std::env::var(NATS_URL_ENV).ok().as_deref(),
+        std::env::var(NATS_CREDS_ENV).ok().as_deref(),
+    )?;
+    if nats.is_none() && replica {
+        tracing::warn!(
+            "{NATS_URL_ENV} is unset: a replica's clients see only this process's events"
+        );
+    }
     // Read once, before anything connects: a stop then knows what it does.
     let mode = handoff_from_env(std::env::var(HANDOFF_ENV).ok().as_deref())?;
     if mode == StopMode::Handoff {
@@ -242,6 +253,25 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
             return Ok(ExitCode::SUCCESS);
         }
     };
+    // One NATS connection for every tenant bus, before any tenant opens.
+    // NATS down at start is not fatal: the buses run degraded and the
+    // client keeps retrying.
+    if let Some(nats) = nats {
+        let link = tokio::select! {
+            link = NatsLink::connect(&nats, &instance) => {
+                link.map_err(|e| format!("NATS: {e}"))?
+            }
+            () = &mut shutdown => {
+                tracing::info!("stopped before connecting");
+                return Ok(ExitCode::SUCCESS);
+            }
+        };
+        tracing::info!(
+            origin = link.origin(),
+            "{NATS_URL_ENV} is set: tenant events go through NATS"
+        );
+        install_nats(link)?;
+    }
 
     // Every tenant's report is watched from the moment it opens, startup
     // included: an overrun fence exits at once, whatever the other tenants

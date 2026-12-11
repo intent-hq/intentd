@@ -1023,7 +1023,7 @@ else:
 NAMED_TEST_STEPS = {
     ("check-contracts", "Real import and public session contract"): 1,
     ("check-contracts", "Real Claude adapter utility-session contract"): 1,
-    ("check-contracts", "Stack guards with the Postgres store compiled in"): 9,
+    ("check-contracts", "Stack guards with the Postgres store compiled in"): 10,
     ("check-lint", "Source lints"): 1,
     ("gitlab-fixtures", "GitLab auth, invitations and checkout over real sockets with explicit test transports"): 5,
     ("check-contracts", "No provider CLIs on the runner"): 1,

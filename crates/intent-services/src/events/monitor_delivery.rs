@@ -8,12 +8,21 @@ use intent_core::repository_request::{
 use intent_core::{review_monitor::ReviewMonitorBinding, Event, Result};
 
 pub(crate) enum BroadcastEvent {
-    /// A public event, its stored seq (`None` when transient) and the process
-    /// that published it.
-    Public(Event, Option<intent_store::EventSeq>, EnvelopeOrigin),
+    /// A public event, its stored seq and chain link (`None` when
+    /// transient) and the process that published it.
+    Public(Event, Option<intent_store::EventLink>, EnvelopeOrigin),
     Monitor(MonitorEvent),
     // Routing identity only; no message, binding, or private content.
     HistoryChanged(String),
+    /// Local-only marker a networked fabric places where it lost `n`
+    /// envelopes from another process (a transient gap, a NATS reconnect,
+    /// a repair past its cap). Every subscription turns it into
+    /// [`crate::events::Delivery::Lagged`]; it never leaves the process.
+    #[cfg_attr(
+        not(any(test, feature = "nats")),
+        expect(dead_code, reason = "placed only by the NATS fabric (`nats` feature)")
+    )]
+    Lost(u64),
 }
 
 // Public-event writer tests inspect fields on ordinary broadcasts. A private
@@ -23,7 +32,7 @@ impl std::ops::Deref for BroadcastEvent {
     fn deref(&self) -> &Event {
         match self {
             Self::Public(event, _, _) => event,
-            Self::Monitor(_) | Self::HistoryChanged(_) => {
+            Self::Monitor(_) | Self::HistoryChanged(_) | Self::Lost(_) => {
                 panic!("private monitor event has no public projection")
             }
         }
@@ -43,10 +52,10 @@ pub(crate) enum EnvelopeOrigin {
     Local,
     /// Received from the process with this origin id.
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "nats")),
         expect(
             dead_code,
-            reason = "constructed by the networked fabric (N3) and the LocalFabric test seam"
+            reason = "constructed by the NATS fabric (`nats` feature) and the LocalFabric test seam"
         )
     )]
     Remote(Arc<str>),
