@@ -221,11 +221,10 @@ fn host_name() -> String {
 }
 
 async fn list(feature: &RemoteFeature, svc: &Services) -> Result<Value> {
+    let rows = svc.store().list_exposed_machines().await?;
+    // Read after the rows: pairing saves the runner's id before its row.
     let runner = crate::order::local_runner_id(svc);
-    let machines: Vec<Value> = svc
-        .store()
-        .list_exposed_machines()
-        .await?
+    let machines: Vec<Value> = rows
         .iter()
         .map(|row| {
             let live = feature.running_node(&row.id);
