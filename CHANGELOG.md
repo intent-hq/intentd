@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.416] - 2026-12-11
+
+### 🚀 Features
+
+- *(remote)* Keep the local runner out of the ordered machine list ([#4326](https://github.com/intent-hq/intentd/pull/4326))
+
+### 🐛 Bug Fixes
+
+- A parent on the same machine can merge its isolated child's head ([#4328](https://github.com/intent-hq/intentd/pull/4328))
+
+### 📚 Documentation
+
+- *(guide)* Describe the condensed conversation as the default ([#4327](https://github.com/intent-hq/intentd/pull/4327))
+
+
 ## [0.11.415] - 2026-12-10
 
 ### 🚀 Features
