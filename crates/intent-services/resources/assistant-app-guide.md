@@ -370,14 +370,15 @@ In test builds with **Full width**, open **Settings → Appearance → Full widt
 It uses the full panel width for messages, the composer, and status content and is
 on by default. Turn it off to center that content within an **800 px** limit.
 Narrower panels still use the available width, and aurora still covers the full
-panel. The chat pane's **More** menu also offers **Full width** and **Chat aurora**
-beside **Font**. These shortcuts change the same Appearance preferences for all chats
-on this device. There are no switches for collapsing tool activity or intermediate
-output: every chat folds each request's work behind one **Worked for** row and groups
-automatic updates below it (older versions may differ: they offered **Collapse tool
-activity** and **Collapse intermediate output** here and in Appearance).
+panel. App-wide chat appearance settings (**Font**, **Full width**, and **Chat
+aurora**) live in **Settings → Appearance** (older versions may also show them in
+the chat pane's **More** menu). There are no switches for collapsing tool activity
+or intermediate output: every chat folds each request's work behind one **Worked
+for** row and groups automatic updates below it (older versions may differ: they
+offered **Collapse tool activity** and **Collapse intermediate output** here and in
+Appearance).
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte; src/lib/components/chat/ChatContentLane.svelte; src/features/layout/tab-types/AgentViewSettingsDropdown.svelte. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte; src/lib/components/chat/ChatContentLane.svelte. -->
 
 When asked about **Collapse tool activity** on iOS, describe it as test-build
 behavior pending its mobile release. In an agent chat, use **More (…) → Collapse
@@ -1428,9 +1429,10 @@ agent menu above the chat; Home remembers that choice for the workspace until th
 restarts, the account or connection changes, or Home is reset.
 
 The conversation header's **More** menu groups **Rename**, **Copy conversation**,
-**Tasks**, and **Prompts** under **Conversation**. **Settings** contains **Font**
-and per-agent **Notifications**; lifecycle actions appear under **Agent** when
-available. The footer shows specialist and harness metadata when present; select
+**Tasks**, and **Prompts** under **Conversation**. **Settings** contains per-agent
+controls (**Ask before using tools**, **Desktop control** when available, and
+**Notifications**; older versions may also show app-wide **Font**, **Full width**,
+and **Chat aurora** here); lifecycle actions appear under **Agent** when available. The footer shows specialist and harness metadata when present; select
 the harness version for details. **Move Panel** opens the pane movement submenu.
 In companion test builds with direct movement controls, the **Move Panel** arrows
 appear directly in panel menus; choose an available arrow to move the panel.
