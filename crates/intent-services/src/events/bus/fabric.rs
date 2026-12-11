@@ -135,6 +135,29 @@ impl From<broadcast::Sender<Arc<BroadcastEvent>>> for LocalFabric {
     }
 }
 
+/// Test seam for consumers of remote events: put an envelope on this ring as
+/// a networked fabric would after receiving it from process `origin`. It
+/// goes through [`EventFabric::publish`], so order, cursor and fences count
+/// it like any other envelope.
+#[cfg(test)]
+impl LocalFabric {
+    pub(crate) fn inject_remote(
+        &self,
+        event: intent_core::Event,
+        seq: Option<intent_store::EventSeq>,
+        origin: &str,
+    ) {
+        EventFabric::publish(
+            self,
+            Arc::new(BroadcastEvent::Public(
+                event,
+                seq,
+                crate::events::monitor_delivery::EnvelopeOrigin::Remote(origin.into()),
+            )),
+        );
+    }
+}
+
 /// Test-only: a raw send through the sender skips the tail counter that
 /// fences rely on.
 #[cfg(test)]
@@ -190,6 +213,7 @@ mod tests {
                 data: serde_json::json!({}),
             },
             None,
+            crate::events::monitor_delivery::EnvelopeOrigin::Local,
         ))
     }
 

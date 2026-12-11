@@ -103,7 +103,11 @@ mod tests {
             metadata: None,
             data: serde_json::json!({}),
         };
-        raw.send(Arc::new(BroadcastEvent::Public(event, None)));
+        raw.send(Arc::new(BroadcastEvent::Public(
+            event,
+            None,
+            crate::events::monitor_delivery::EnvelopeOrigin::Local,
+        )));
         assert!(worker
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))

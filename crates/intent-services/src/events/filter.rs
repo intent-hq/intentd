@@ -127,6 +127,13 @@ pub struct SubscriptionFilter {
     /// collaborator alike), which keeps `note:presence` on the lease-gated
     /// note channel. The channel forwarders leave this `false`.
     pub exclude_channel_only: bool,
+    /// When set, only envelopes this process published match: an event a
+    /// networked fabric received from another process is skipped. Internal
+    /// and never on the wire. For owner consumers whose work the origin
+    /// process already did (the git-status refresher: the process whose
+    /// watcher saw a `file:*` change runs that refresh). Applied by the
+    /// bus's delivery task, which alone sees an envelope's origin.
+    pub local_origin_only: bool,
 }
 
 impl SubscriptionFilter {

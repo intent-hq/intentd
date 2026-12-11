@@ -8,7 +8,9 @@ use intent_core::repository_request::{
 use intent_core::{review_monitor::ReviewMonitorBinding, Event, Result};
 
 pub(crate) enum BroadcastEvent {
-    Public(Event, Option<intent_store::EventSeq>),
+    /// A public event, its stored seq (`None` when transient) and the process
+    /// that published it.
+    Public(Event, Option<intent_store::EventSeq>, EnvelopeOrigin),
     Monitor(MonitorEvent),
     // Routing identity only; no message, binding, or private content.
     HistoryChanged(String),
@@ -20,11 +22,40 @@ impl std::ops::Deref for BroadcastEvent {
     type Target = Event;
     fn deref(&self) -> &Event {
         match self {
-            Self::Public(event, _) => event,
+            Self::Public(event, _, _) => event,
             Self::Monitor(_) | Self::HistoryChanged(_) => {
                 panic!("private monitor event has no public projection")
             }
         }
+    }
+}
+
+/// Which process put a public envelope on the fabric. Internal: never on the
+/// wire and never shown to a subscriber. Every envelope this process
+/// publishes is [`Self::Local`]; a networked fabric marks the envelopes it
+/// receives from another process [`Self::Remote`] with that process's id, so
+/// a consumer that must act only on its own process's work
+/// ([`crate::events::SubscriptionFilter::local_origin_only`]) can skip them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum EnvelopeOrigin {
+    /// Published by this process.
+    #[default]
+    Local,
+    /// Received from the process with this origin id.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "constructed by the networked fabric (N3) and the LocalFabric test seam"
+        )
+    )]
+    Remote(Arc<str>),
+}
+
+impl EnvelopeOrigin {
+    /// Whether this process published the envelope.
+    pub(crate) const fn is_local(&self) -> bool {
+        matches!(self, Self::Local)
     }
 }
 

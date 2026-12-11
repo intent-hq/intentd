@@ -43,6 +43,7 @@ async fn agent_stream_chunks_are_transient() {
         collaborator_only: false,
         member_execution_events: false,
         exclude_channel_only: false,
+        local_origin_only: false,
     });
     let received: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
     let recv_clone = Arc::clone(&received);

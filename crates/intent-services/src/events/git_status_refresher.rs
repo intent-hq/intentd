@@ -114,6 +114,9 @@ impl GitStatusRefresher {
                 FILE_CHANGED.to_string(),
                 FILE_DELETED.to_string(),
             ],
+            // A `file:*` event another process published was refreshed by
+            // that process, which publishes its own `changes:git-status`.
+            local_origin_only: true,
             ..SubscriptionFilter::default()
         });
         Self::start_inner(bus, services, status_cache, presence, Some(sub))
@@ -683,6 +686,68 @@ mod tests {
             "vanished checkout published a status: {batch:?}"
         );
         assert_eq!(batch[0].workspace_id, ws_present.id);
+    }
+
+    /// N4: a `file:*` event another process published (a remote envelope on
+    /// the fabric) was refreshed by that process, which publishes its own
+    /// `changes:git-status`. The refresher must not scan again and publish a
+    /// duplicate; this process's own `file:*` events still refresh.
+    #[tokio::test]
+    async fn remote_file_event_triggers_no_git_status_refresh() {
+        let db = TempDb::new();
+        let store = Store::open(&db.path).await.expect("open store");
+        let (bus, fabric) = EventBus::with_remote_seam(store);
+        let mut sub = bus.subscribe(SubscriptionFilter {
+            event_types: vec![CHANGES_GIT_STATUS.to_string()],
+            ..SubscriptionFilter::default()
+        });
+        let remote_root = TempDir::new("remote");
+        let local_root = TempDir::new("local");
+        let ws_remote = test_workspace("ws-remote-origin", &remote_root.path);
+        let ws_local = test_workspace("ws-local-origin", &local_root.path);
+        let api: Arc<dyn WorkspaceApi> =
+            Arc::new(FakeApi::new(vec![ws_remote.clone(), ws_local.clone()]));
+        let _refresher =
+            GitStatusRefresher::start(bus.clone(), api, Arc::new(GitStatusCache::new()));
+
+        let new = file_event(&ws_remote.id, "src/remote.rs");
+        let remote = Event {
+            id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: new.workspace_id,
+            timestamp: new.timestamp,
+            event_type: new.event_type,
+            actor: new.actor,
+            session_id: None,
+            correlation_id: None,
+            parent_event_id: None,
+            metadata: None,
+            data: new.data,
+        };
+        fabric.inject_remote(remote, None, "proc-b");
+        bus.publish(&file_event(&ws_local.id, "src/local.rs"))
+            .await
+            .expect("publish local file event");
+
+        // Every status up to and including the local one, then a quiet
+        // period: none may be for the remote event's workspace.
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + crate::events::LIVENESS;
+        while !seen.iter().any(|ev: &Event| ev.workspace_id == ws_local.id) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let batch = timeout(remaining, sub.recv())
+                .await
+                .expect("a local file event must still refresh")
+                .expect("subscription open");
+            seen.extend(batch);
+        }
+        let quiet = DEBOUNCE + Duration::from_secs(2);
+        if let Ok(Some(batch)) = timeout(quiet, sub.recv()).await {
+            seen.extend(batch);
+        }
+        assert!(
+            seen.iter().all(|ev| ev.workspace_id != ws_remote.id),
+            "a remote file event must not trigger a refresh here, got {seen:?}"
+        );
     }
 
     #[tokio::test]
