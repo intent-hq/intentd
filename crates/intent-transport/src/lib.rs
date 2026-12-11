@@ -55,8 +55,21 @@ pub use ws::{
 /// daemon binary version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Source commit embedded at build time, when the build environment can identify it.
-pub const BUILD_COMMIT: Option<&str> = option_env!("INTENTD_EMBEDDED_BUILD_COMMIT");
+static EMBEDDED_BUILD_COMMIT: std::sync::OnceLock<Option<&'static str>> =
+    std::sync::OnceLock::new();
+
+/// Register the binary's build-time source commit once at startup so
+/// `intent-transport` does not need a git-watching `build.rs` (which
+/// otherwise invalidates this crate on every commit).
+pub fn init_build_commit(commit: Option<&'static str>) {
+    let _ = EMBEDDED_BUILD_COMMIT.set(commit);
+}
+
+/// Source commit embedded in the running binary at build time, when available.
+#[must_use]
+pub fn build_commit() -> Option<&'static str> {
+    EMBEDDED_BUILD_COMMIT.get().copied().flatten()
+}
 
 /// Test-only process-global env setup. Runs before `main()` — and therefore
 /// before any test threads exist, making `set_var` race-free. Node children

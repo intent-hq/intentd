@@ -594,7 +594,7 @@ async fn wss_client_hello_and_drafts_round_trip() {
         env!("CARGO_PKG_VERSION"),
         "client.hello exposes the daemon package version"
     );
-    match intent_transport::BUILD_COMMIT {
+    match intent_transport::build_commit() {
         Some(build_commit) => assert_eq!(
             sess[0]["result"]["server"]["buildCommit"], build_commit,
             "client.hello exposes the daemon build commit when available"

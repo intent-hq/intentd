@@ -108,6 +108,7 @@ const _: () = assert!(
 );
 
 fn main() -> ExitCode {
+    intent_transport::init_build_commit(option_env!("INTENTD_EMBEDDED_BUILD_COMMIT"));
     // The PTY workload shim: a contained terminal runs as
     // `/proc/self/exe cgroup-exec …`, which joins its cgroup and execs.
     if let Some(code) = intent_core::workload::dispatch_shim() {
