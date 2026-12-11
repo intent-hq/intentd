@@ -273,6 +273,27 @@ class ArtifactFilterAndRoundTripTests(unittest.TestCase):
             combined = out.getvalue() + err.getvalue()
             self.assertNotIn("super-secret-token", combined)
 
+    def test_restore_normalizes_vendor_mtimes_even_on_cache_miss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_fixture_repo(Path(tmp))
+            called = []
+            orig = cache.normalize_vendor_mtimes
+            try:
+                cache.normalize_vendor_mtimes = lambda r: called.append(r)
+                with FakeWebDav() as dav:
+                    env = {
+                        "INTENT_SCCACHE_ENDPOINT": dav.url,
+                        "INTENT_SCCACHE_TOKEN": dav.token,
+                    }
+                    args = cache.parse_args(["restore", "--flavor", "check-lint"])
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(cache.cmd_restore(repo, args, env), 0)
+                    self.assertIn("miss for ", out.getvalue())
+                    self.assertEqual(called, [repo])
+            finally:
+                cache.normalize_vendor_mtimes = orig
+
 
 if __name__ == "__main__":
     unittest.main()

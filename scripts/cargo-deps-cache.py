@@ -469,6 +469,14 @@ def cmd_restore(repo_root: Path, args: argparse.Namespace, env: dict[str, str]) 
     candidates.append((f"{prefix}/{key}.tar.gz", False))
 
     started = time.monotonic()
+    # Normalize vendor/ mtimes on BOTH cache hits and misses so the producer
+    # build records the same deterministic git-commit timestamps that every
+    # consumer restore sets before invoking Cargo (prevents whisper-rs-sys
+    # fingerprint mismatches across runners).
+    try:
+        normalize_vendor_mtimes(repo_root)
+    except Exception:
+        pass
     try:
         with tempfile.TemporaryDirectory(dir=env.get("RUNNER_TEMP") or None, prefix="cargo-deps-restore-") as tmp:
             for rel_url, use_zstd in candidates:
@@ -477,7 +485,6 @@ def cmd_restore(repo_root: Path, args: argparse.Namespace, env: dict[str, str]) 
                     continue
                 size_mb = archive_path.stat().st_size / (1024 * 1024)
                 extract_archive(archive_path, target_dir, use_zstd)
-                normalize_vendor_mtimes(repo_root)
                 elapsed = time.monotonic() - started
                 notice(f"restored {key} ({size_mb:.1f} MiB in {elapsed:.1f}s)")
                 return 0
