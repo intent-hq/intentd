@@ -16,6 +16,18 @@ bazel_dep(name = "rules_cc", version = "0.2.28")
 bazel_dep(name = "rules_foreign_cc", version = "0.16.0")
 bazel_dep(name = "rules_rust", version = "0.75.0")
 
+# Windows fixes for rules_rust 0.75.0: path+file:/// parsing and backslash
+# escaping in cargo-bazel (bootstrapped on Windows only), pure-Starlark file
+# tracking in local_crate_mirror (avoiding System32\find.exe), quoted LDFLAGS
+# for CMake/Ninja, short symlink working dirs for MSVC MAX_PATH, and compacted
+# -Ldependency= dirs in process_wrapper to stay under the 32,767-char PATH cap.
+single_version_override(
+    module_name = "rules_rust",
+    patch_strip = 1,
+    patches = ["//bazel/patches:rules-rust-windows.patch"],
+    version = "0.75.0",
+)
+
 ###############################################################################
 # C/C++ Toolchains (macOS arm64 via apple_support; Linux x86_64/arm64 & Windows
 # x86_64 MSVC via rules_cc)
@@ -131,6 +143,15 @@ crate.annotation(
     data_glob = ["openssl/**"],
     patch_args = ["-p1"],
     patches = ["//bazel/patches:openssl-src-runtime-dir.patch"],
+    repositories = ["crates"],
+)
+# On unsandboxed Windows actions, octocrab's build.rs runs `cargo metadata` on
+# its own Cargo.toml and walks up to the root workspace Cargo.toml unless marked
+# as a standalone workspace.
+crate.annotation(
+    crate = "octocrab",
+    patch_args = ["-p1"],
+    patches = ["//bazel/patches:octocrab-workspace.patch"],
     repositories = ["crates"],
 )
 # rquickjs-core enables relative-path's `std` feature via a weak optional

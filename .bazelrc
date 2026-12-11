@@ -4,10 +4,6 @@ common --repo_env=DO_NOT_TRACK=1
 # Automatically select build:linux, build:macos, or build:windows based on the host OS.
 common --enable_platform_specific_config
 
-# Pipelined compilation emits rmeta early so downstream crates start compiling
-# while upstream codegen finishes.
-build --@rules_rust//rust/settings:pipelined_compilation=True
-
 # Clippy aspect: `bazel build --config=clippy //crates/...`
 build:clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
 build:clippy --output_groups=+clippy_checks
@@ -17,12 +13,17 @@ build --experimental_disk_cache_gc_max_size=10G
 
 # Linux (x86_64 and aarch64)
 build:linux --disk_cache=~/.cache/bazel-disk-cache
+# Pipelined compilation emits rmeta early so downstream crates start compiling
+# while upstream codegen finishes (disabled on Windows where unsandboxed rlib
+# actions collide with read-only rmeta outputs in the shared execroot).
+build:linux --@rules_rust//rust/settings:pipelined_compilation=True
 # rules_cc defaults to ld.gold when present, which fails to link large aarch64
 # Rust test binaries ("Stub is too far away") and is deprecated by rustc.
 build:linux --linkopt=-fuse-ld=bfd
 
 # macOS (aarch64)
 build:macos --disk_cache=~/Library/Caches/bazel-disk-cache
+build:macos --@rules_rust//rust/settings:pipelined_compilation=True
 # macOS 27 dyld rejects proc-macro dylibs stripped with -Cstrip=debuginfo
 # ("mis-aligned LINKEDIT string pool", rust-lang/rust#157750).
 build:macos --@rules_rust//rust/settings:extra_exec_rustc_flag=-Cstrip=none
@@ -30,6 +31,10 @@ build:macos --@rules_rust//rust/settings:extra_exec_rustc_flag=-Cstrip=none
 # Windows (x86_64 MSVC)
 build:windows --disk_cache=~/.cache/bazel-disk-cache
 build:windows --enable_runfiles
+# Use Visual Studio's bundled Ninja instead of the MSBuild/VS generator, which
+# deadlocks inside cargo_build_script_runner when compiling whisper-rs-sys.
+build:windows --action_env=CMAKE_GENERATOR=Ninja
+build:windows --host_action_env=CMAKE_GENERATOR=Ninja
 
 # Optional local overrides (disk/remote cache, auth, extra flags).
 try-import %workspace%/.user.bazelrc
