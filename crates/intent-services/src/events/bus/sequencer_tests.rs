@@ -39,7 +39,7 @@ impl TestRing {
                     format!("{}@{origin}", event.id)
                 }
                 BroadcastEvent::Lost(n) => format!("LOST({n})"),
-                BroadcastEvent::HistoryChanged(agent) => format!("history:{agent}"),
+                BroadcastEvent::HistoryChanged(agent) => format!("history({agent})"),
                 BroadcastEvent::Monitor(_) => "monitor".into(),
             })
             .collect()
@@ -343,7 +343,7 @@ async fn local_only_lanes_never_reach_the_outbound_queue() {
     assert_eq!((first.oseq, second.oseq), (1, 2));
     assert_eq!(
         ring.seen(),
-        ["history:agent-1", "LOST(1)", "relayed@b", "t1", "d11"]
+        ["history(agent-1)", "LOST(1)", "relayed@b", "t1", "d11"]
     );
 }
 

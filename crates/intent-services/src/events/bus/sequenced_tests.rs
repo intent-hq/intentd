@@ -72,7 +72,7 @@ fn drain(rx: &mut broadcast::Receiver<Arc<BroadcastEvent>>) -> Vec<String> {
                 format!("{}@{origin}", event.id)
             }
             BroadcastEvent::Lost(n) => format!("LOST({n})"),
-            BroadcastEvent::HistoryChanged(agent) => format!("history:{agent}"),
+            BroadcastEvent::HistoryChanged(agent) => format!("history({agent})"),
             BroadcastEvent::Monitor(_) => "monitor".into(),
         });
     }
