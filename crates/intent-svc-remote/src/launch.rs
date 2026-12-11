@@ -328,9 +328,14 @@ async fn check_machine_prepares(
 /// machine).
 const MACHINE_SECRET_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A safety cap on the wait for a parent's machine to push before its
+/// sub-agent starts from the parent's last push: a push ends long before,
+/// and a link that drops ends the wait at once. Only a machine that stays
+/// connected and never answers reaches it.
+const PARENT_PUSH_CAP: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Ask `owner`'s machine to push its checkout now (`pushWip`, nodeProtocol
-/// 13); whether it did. No time limit of the backend's own: the machine
-/// answers when its push ends, and a link that drops ends the wait.
+/// 13); whether it did, within [`PARENT_PUSH_CAP`].
 async fn push_parent_now(svc: &Services, owner: &AgentId) -> bool {
     let Some(feature) = svc.remote_feature() else {
         return false;
@@ -353,7 +358,7 @@ async fn push_parent_now(svc: &Services, owner: &AgentId) -> bool {
         Ok(protocol) if protocol >= SHARED_CHECKOUT_PROTOCOL => {}
         _ => return false,
     }
-    match node.push_wip(owner, None).await {
+    match node.push_wip(owner, Some(PARENT_PUSH_CAP)).await {
         Ok(reply) if reply.outcome == FinalPush::Pushed => true,
         Ok(reply) => {
             tracing::info!(agent = %owner, outcome = ?reply.outcome, error = ?reply.error, "remote launch: the parent's machine did not push its work now");

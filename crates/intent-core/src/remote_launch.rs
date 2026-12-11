@@ -758,7 +758,7 @@ pub fn child_start_note(
         None => String::new(),
     };
     Some(format!(
-        "You work in a checkout of your own. It starts from your parent's commits{at}; your parent's uncommitted changes are not in it. Your commits reach your parent on `refs/intent/ws/{workspace_id}/agents/{agent_id}/head` after each `ws.git.commit`, before each `ws.agent.reportToParent` and at the end of each turn."
+        "You work in a checkout of your own. It starts from your parent's commits{at}; your parent's uncommitted changes are not in it. Your commits reach the backend on `refs/intent/ws/{workspace_id}/agents/{agent_id}/head`, where your parent merges them, after each `ws.git.commit`, before each `ws.agent.reportToParent` and at the end of each turn."
     ))
 }
 
