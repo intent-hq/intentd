@@ -130,6 +130,8 @@ use store_pool::StorePool;
 pub use store_pool::{StorePool, StorePoolOptions};
 mod delete_grace_repo;
 pub use delete_grace_repo::DeleteGrace;
+#[cfg(any(test, feature = "test-support"))]
+mod cancel_point;
 mod diffs_repo;
 mod discussion_activity_repo;
 mod discussion_agent_repo;
@@ -474,7 +476,10 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
-    with_busy_retry(f, BUSY_RETRY_DEADLINE).await
+    let res = with_busy_retry(f, BUSY_RETRY_DEADLINE).await;
+    #[cfg(any(test, feature = "test-support"))]
+    crate::cancel_point::mark("store.write_txn.after").await;
+    res
 }
 
 /// Retry helper for single-shot idempotent reads that may hit transient
@@ -696,6 +701,28 @@ impl Store {
             Backend::Sqlite(_) => Ok(()),
             #[cfg(feature = "postgres")]
             Backend::Postgres(store) => postgres::boxed_call(|| store.probe_owner_write()).await,
+        }
+    }
+
+    /// Test-only: drain any in-flight `SQLite` write-worker command (for
+    /// example a `COMMIT` or `ROLLBACK` queued right before a cancelled future
+    /// was dropped) so subsequent reads observe a single consistent snapshot.
+    /// No-op on Postgres.
+    ///
+    /// # Errors
+    /// Returns `Error::Internal` if the write-pool probe fails.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn quiesce_writes_for_tests(&self) -> Result<()> {
+        match &self.backend {
+            Backend::Sqlite(sqlite) => {
+                sqlx::query("SELECT 1")
+                    .execute(sqlite.write_pool())
+                    .await
+                    .map_err(|e| Error::Internal(format!("quiesce writes failed: {e}")))?;
+                Ok(())
+            }
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(_) => Ok(()),
         }
     }
 

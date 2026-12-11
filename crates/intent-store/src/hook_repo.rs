@@ -682,6 +682,8 @@ impl crate::SqliteStore {
                 hook_id.0
             )));
         }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::cancel_point::mark("store.hook_update_state.after").await;
         Ok(())
     }
 
@@ -698,6 +700,8 @@ impl crate::SqliteStore {
                 hook_id.0
             )));
         }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::cancel_point::mark("store.hook_expire.after").await;
         Ok(())
     }
 
@@ -726,6 +730,8 @@ impl crate::SqliteStore {
                 hook_id.0
             )));
         }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::cancel_point::mark("store.hook_update_run.after").await;
         Ok(())
     }
 
@@ -746,6 +752,8 @@ impl crate::SqliteStore {
                 hook_id.0
             )));
         }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::cancel_point::mark("store.hook_record_dispatch.after").await;
         Ok(())
     }
 
@@ -834,6 +842,8 @@ impl crate::SqliteStore {
                 hook_id.0
             )));
         }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::cancel_point::mark("store.hook_update_last_state.after").await;
         Ok(())
     }
 

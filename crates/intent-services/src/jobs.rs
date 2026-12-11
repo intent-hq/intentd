@@ -96,6 +96,8 @@ use intent_store::{
 
 use crate::Services;
 
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod cancel_harness;
 #[cfg(test)]
 mod keyed_tests;
 pub mod reconcile;

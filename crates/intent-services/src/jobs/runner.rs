@@ -13,7 +13,7 @@ use super::{job_retry_after_from, JobClass, JobContext, JobHandler, JobLimits, J
 use crate::Services;
 
 /// What a pass found.
-enum Pass {
+pub(super) enum Pass {
     /// Sleep this long before the next pass.
     Sleep(Duration),
     /// The tenant is not open: take nothing until it is.
@@ -248,7 +248,7 @@ impl JobRunner {
     /// runs up to the grace; the runs still going then are aborted and keep
     /// their leases until they lapse, so no successor runs their jobs while
     /// a handler here may still be running.
-    async fn shut_down(mut self) {
+    pub(super) async fn shut_down(mut self) {
         self.stop.send_replace(true);
         let grace = self.limits.stop_grace;
         let pending = self.pending.take();
@@ -280,7 +280,7 @@ impl JobRunner {
         // Dropping `self.runs` aborts whatever is left.
     }
 
-    async fn pass(&mut self) -> Pass {
+    pub(super) async fn pass(&mut self) -> Pass {
         self.runs.0.retain(|run| !run.is_finished());
         match self.pass_inner().await {
             Pass::NotOpen => {

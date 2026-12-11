@@ -113,6 +113,24 @@ impl LeaseKeeper {
             .map(|lease| Self::keep(store.clone(), lease)))
     }
 
+    /// [`Self::acquire`] under a caller-chosen lease `id` (unique per acquire).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::acquire_lease_as`].
+    pub async fn acquire_as(
+        store: &Store,
+        scope: &str,
+        key: &str,
+        ttl: Duration,
+        id: &str,
+    ) -> intent_core::Result<Option<Self>> {
+        Ok(store
+            .acquire_lease_as(scope, key, ttl, id)
+            .await?
+            .map(|lease| Self::keep(store.clone(), lease)))
+    }
+
     /// Keeps `lease`, renewing it for its TTL at each half TTL.
     #[must_use]
     pub fn keep(store: Store, lease: Lease) -> Self {

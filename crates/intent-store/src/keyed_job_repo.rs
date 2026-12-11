@@ -663,16 +663,24 @@ pub(crate) async fn delete_keyed_job_tx(
 }
 
 impl crate::SqliteStore {
-    #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(clippy::unused_async, reason = "mirrors the Postgres lease")
+    )]
     pub async fn class_job_lease_acquire(
         &self,
         lease: &Lease,
         scopes: &[String],
         cap: u32,
     ) -> Result<Option<u64>> {
-        Ok(self
-            .leases
-            .acquire_capped_by(lease, |scope| scopes.iter().any(|s| s == scope), cap))
+        let token =
+            self.leases
+                .acquire_capped_by(lease, |scope| scopes.iter().any(|s| s == scope), cap);
+        #[cfg(any(test, feature = "test-support"))]
+        if token.is_some() {
+            crate::cancel_point::mark("store.class_job_lease_acquire.after").await;
+        }
+        Ok(token)
     }
 
     pub async fn wake_job(&self, kind: &str, key: &str) -> Result<bool> {
