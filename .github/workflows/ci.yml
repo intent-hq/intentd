@@ -2071,6 +2071,8 @@ jobs:
       - uses: ./.github/actions/cargo-tools
         with:
           tools: cargo-llvm-cov nextest
+      # The NATS fixture tests fail here, not skip, without nats-server.
+      - uses: ./.github/actions/nats-server
       - name: Acquire the shared transfer selection contract
         uses: ./.github/actions/transfer-selection-fixtures
       - name: Verify bounded coverage profile pooling
@@ -2346,6 +2348,9 @@ jobs:
         if: steps.select.outputs.has_selection == 'true'
         with:
           tools: cargo-llvm-cov nextest
+      # The NATS fixture tests fail here, not skip, without nats-server.
+      - uses: ./.github/actions/nats-server
+        if: steps.select.outputs.has_selection == 'true'
       - name: Acquire the shared transfer selection contract
         if: steps.select.outputs.has_selection == 'true'
         uses: ./.github/actions/transfer-selection-fixtures
@@ -2752,6 +2757,7 @@ jobs:
           python3 -I -B scripts/test-release-plz-rerun.py
           python3 -B scripts/test-setup-sccache.py
           python3 -I -B scripts/test-download-retry.py
+          python3 -I -B scripts/test-install-nats-server.py
           python3 -I -B scripts/test-coverage-storage.py
           python3 -B scripts/test-hosted-runners.py
           python3 -B scripts/test-configure-runner-routing.py

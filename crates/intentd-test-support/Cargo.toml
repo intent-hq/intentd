@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
-description = "Workspace-internal test support for the intentd e2e suites (process-group child guard, release-file barrier, bounded pause points); never published"
+description = "Workspace-internal test support for the intentd e2e suites (process-group child guard, release-file barrier, bounded pause points, NATS server fixture); never published"
 # A dev-dependency, or an optional dependency behind a crate's `test-hooks`
 # feature (never in intentd's production graph). Not `publish = false`:
 # release-plz packages the whole workspace to compute versions, and Cargo
@@ -19,6 +19,8 @@ tokio = { workspace = true }
 
 [target."cfg(unix)".dependencies]
 nix = { workspace = true }
+# nats::NatsServer: each test server's ports file and log folder.
+tempfile = "3"
 
 [dev-dependencies]
 dunce = { workspace = true }

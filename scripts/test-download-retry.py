@@ -404,6 +404,7 @@ PYTHON_DOWNLOADERS = {
     'scripts/provider_cli_metadata.py': 'download_retry.retrying(',
     'scripts/ensure-cmake.py': 'download_retry.retrying(',
     'scripts/local-whisper-proof.py': 'download_retry.retrying(',
+    'scripts/install-nats-server.py': 'download_retry.retrying(',
     # Local/offline-first corpus check with its own two-attempt loop.
     'scripts/check-provider-error-corpus.py': 'for attempt in range(2):',
 }

@@ -42,6 +42,11 @@
 //!   the stretch below nextest's kill ([`NEXTEST_KILL`]), and [`TestBudget`]
 //!   bounds a whole test, so a stalled wait reports its step;
 //!   [`uncapped_test_timeout`] is the marked opt-out (`shared_budget_lint`).
+//! - [`nats::NatsServer`] (unix only): a real `nats-server` on a random
+//!   loopback port for one test, skipped with a message when the binary is
+//!   missing (failing under `INTENTD_REQUIRE_NATS=1`, as on CI), and
+//!   [`nats::FaultProxy`], a TCP proxy that cuts, refuses, pauses, delays or
+//!   slowly reads the connections in front of it.
 //! - [`block_test_egress`] / [`apply_test_egress`]: route a test binary and
 //!   the daemons it spawns through a dead local proxy, so a forgotten fake
 //!   forge server fails at once instead of reaching GitHub or GitLab.
@@ -74,6 +79,8 @@ mod egress;
 #[cfg(unix)]
 mod guarded_child;
 mod link_protocol;
+#[cfg(unix)]
+pub mod nats;
 mod pause_point;
 #[cfg(unix)]
 mod process_group;

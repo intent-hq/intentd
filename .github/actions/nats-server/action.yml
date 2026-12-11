@@ -1,0 +1,15 @@
+name: nats-server
+description: >-
+  Put the pinned, checksum-verified nats-server (scripts/install-nats-server.py)
+  on PATH and set INTENTD_REQUIRE_NATS=1, so the NATS tests
+  (intentd-test-support's NatsServer fixture) fail instead of skipping when the
+  server is missing. Test-only: nats-server is never shipped. Needs python3.
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned nats-server
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -I -B scripts/install-nats-server.py --dir "$RUNNER_TEMP/nats-server/bin"
+        echo "INTENTD_REQUIRE_NATS=1" >> "$GITHUB_ENV"
