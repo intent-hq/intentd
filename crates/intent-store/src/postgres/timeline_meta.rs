@@ -322,4 +322,72 @@ impl PgStore {
             .map(super::agent_messages::map_message_row)
             .collect()
     }
+
+    pub async fn get_agent_timeline_bounds(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<Option<(i64, i64)>> {
+        let mut tx = self.begin().await?;
+        let row: (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT MIN(seq), MAX(seq) FROM agent_message_timeline_meta \
+             WHERE tenant_id = $1 AND agent_id = $2",
+        )
+        .bind(self.tenant())
+        .bind(&agent_id.0)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(row.0.zip(row.1))
+    }
+
+    pub async fn get_agent_message_seq_by_id(
+        &self,
+        agent_id: &AgentId,
+        message_id: &str,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.begin().await?;
+        let seq: Option<i64> = sqlx::query_scalar(
+            "SELECT seq FROM agent_message WHERE tenant_id = $1 AND agent_id = $2 AND id = $3",
+        )
+        .bind(self.tenant())
+        .bind(&agent_id.0)
+        .bind(message_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(seq)
+    }
+
+    pub async fn get_agent_messages_seq_range_as_stored(
+        &self,
+        agent_id: &AgentId,
+        start_seq: i64,
+        end_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<AgentMessage>> {
+        if end_seq < start_seq || limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.begin().await?;
+        let rows = sqlx::query(
+            "SELECT id, agent_id, seq, role, content, metadata, created_at \
+             FROM agent_message \
+             WHERE tenant_id = $1 AND agent_id = $2 AND seq >= $3 AND seq <= $4 \
+             ORDER BY seq ASC LIMIT $5",
+        )
+        .bind(self.tenant())
+        .bind(&agent_id.0)
+        .bind(start_seq)
+        .bind(end_seq)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        rows.iter()
+            .map(super::agent_messages::map_message_row)
+            .collect()
+    }
 }

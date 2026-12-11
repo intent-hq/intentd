@@ -151,6 +151,58 @@ impl Store {
             backend => backend.get_agent_messages_by_seqs_as_stored(agent_id, seqs).await
         )
     }
+
+    /// Return `(min_seq, max_seq)` of `agent_message_timeline_meta` for `agent_id`,
+    /// or `None` when the agent has no indexed rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the read fails.
+    pub async fn get_agent_timeline_bounds(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<Option<(i64, i64)>> {
+        dispatch!(self, backend => backend.get_agent_timeline_bounds(agent_id).await)
+    }
+
+    /// Look up the `seq` of a persisted message by `(agent_id, message_id)`
+    /// without hydrating `content` or `agent_message_payload`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the read fails.
+    pub async fn get_agent_message_seq_by_id(
+        &self,
+        agent_id: &AgentId,
+        message_id: &str,
+    ) -> Result<Option<i64>> {
+        dispatch!(
+            self,
+            backend => backend.get_agent_message_seq_by_id(agent_id, message_id).await
+        )
+    }
+
+    /// Read up to `limit` as-stored messages strictly within inclusive
+    /// `[start_seq, end_seq]` in `seq ASC` order. Never hydrates
+    /// `agent_message_payload`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the read fails.
+    pub async fn get_agent_messages_seq_range_as_stored(
+        &self,
+        agent_id: &AgentId,
+        start_seq: i64,
+        end_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<AgentMessage>> {
+        dispatch!(
+            self,
+            backend => backend
+                .get_agent_messages_seq_range_as_stored(agent_id, start_seq, end_seq, limit)
+                .await
+        )
+    }
 }
 
 /// Insert or update one timeline metadata row inside an active `SQLite` write
@@ -436,23 +488,83 @@ impl crate::SqliteStore {
         if seqs.is_empty() {
             return Ok(Vec::new());
         }
-        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            "SELECT id, agent_id, seq, role, content, metadata, created_at \
-             FROM agent_message WHERE agent_id = ",
-        );
-        qb.push_bind(&agent_id.0);
-        qb.push(" AND seq IN (");
-        let mut separated = qb.separated(", ");
-        for seq in seqs {
-            separated.push_bind(*seq);
-        }
-        separated.push_unseparated(") ORDER BY seq ASC");
-        let rows = qb
-            .build()
-            .fetch_all(self.read_pool())
-            .await
-            .map_err(|e| Error::Internal(format!("get messages by seqs failed: {e}")))?;
+        let mut out = Vec::with_capacity(seqs.len());
+        for chunk in seqs.chunks(500) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT id, agent_id, seq, role, content, metadata, created_at \
+                 FROM agent_message WHERE agent_id = ",
+            );
+            qb.push_bind(&agent_id.0);
+            qb.push(" AND seq IN (");
+            let mut separated = qb.separated(", ");
+            for seq in chunk {
+                separated.push_bind(*seq);
+            }
+            separated.push_unseparated(") ORDER BY seq ASC");
+            let rows = qb
+                .build()
+                .fetch_all(self.read_pool())
+                .await
+                .map_err(|e| Error::Internal(format!("get messages by seqs failed: {e}")))?;
 
+            for row in &rows {
+                out.push(crate::agent_repo::map_message_row(row)?);
+            }
+        }
+        out.sort_by_key(|m| m.seq);
+        Ok(out)
+    }
+
+    pub async fn get_agent_timeline_bounds(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<Option<(i64, i64)>> {
+        let row: (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT MIN(seq), MAX(seq) FROM agent_message_timeline_meta WHERE agent_id = ?",
+        )
+        .bind(&agent_id.0)
+        .fetch_one(self.read_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("get timeline bounds failed: {e}")))?;
+        Ok(row.0.zip(row.1))
+    }
+
+    pub async fn get_agent_message_seq_by_id(
+        &self,
+        agent_id: &AgentId,
+        message_id: &str,
+    ) -> Result<Option<i64>> {
+        sqlx::query_scalar("SELECT seq FROM agent_message WHERE agent_id = ? AND id = ?")
+            .bind(&agent_id.0)
+            .bind(message_id)
+            .fetch_optional(self.read_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("get agent message seq by id failed: {e}")))
+    }
+
+    pub async fn get_agent_messages_seq_range_as_stored(
+        &self,
+        agent_id: &AgentId,
+        start_seq: i64,
+        end_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<AgentMessage>> {
+        if end_seq < start_seq || limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT id, agent_id, seq, role, content, metadata, created_at \
+             FROM agent_message \
+             WHERE agent_id = ? AND seq >= ? AND seq <= ? \
+             ORDER BY seq ASC LIMIT ?",
+        )
+        .bind(&agent_id.0)
+        .bind(start_seq)
+        .bind(end_seq)
+        .bind(limit)
+        .fetch_all(self.read_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("get messages seq range failed: {e}")))?;
         rows.iter()
             .map(crate::agent_repo::map_message_row)
             .collect()

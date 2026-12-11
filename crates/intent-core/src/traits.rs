@@ -2333,6 +2333,36 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `agent.getCondensedTimeline` (PROTOCOL §5.5): paginates an agent's
+    /// transcript by visual condensed timeline items (`request`, `reply`,
+    /// `updates`, `notice`) bounded by `SLIM_PAGE_BUDGET_BYTES`.
+    fn agent_get_condensed_timeline(
+        &self,
+        request: crate::condensed_timeline::CondensedTimelineRequest,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = request;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_get_condensed_timeline not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `agent.getCondensedGroup` (PROTOCOL §5.5): lazy two-level expansion of
+    /// a collapsed `updates` stub, `omittedActivity`, or `omittedMessages`
+    /// range (`detail: "headers"` or `"messages"`).
+    fn agent_get_condensed_group(
+        &self,
+        request: crate::condensed_timeline::CondensedGroupRequest,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = request;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_get_condensed_group not implemented".to_string(),
+            ))
+        })
+    }
+
     /// Internal progressive subscription reader. Returns a bounded newest-first
     /// slim batch strictly before `before_seq`; it never hydrates heavy bodies.
     /// Callers emit every returned row before requesting another batch.

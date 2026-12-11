@@ -373,6 +373,78 @@ pub enum SurfacedReason {
     Standout,
 }
 
+/// Sender descriptor on a `CondensedUpdateHeader` or `liveSection`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedUpdateSenderRef {
+    pub kind: TimelineSenderKind,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+}
+
+/// Compact header for one update section inside a collapsed `updates` group
+/// (matches wire `CondensedUpdateHeader`).
+#[expect(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedUpdateHeader {
+    pub id: String,
+    pub input_message_id: String,
+    pub start_seq: i64,
+    pub end_seq: i64,
+    pub kind: TimelineSenderKind,
+    pub sender: ProjectedUpdateSenderRef,
+    pub preview: Option<String>,
+    pub timestamp: String,
+    pub has_failure: bool,
+    pub has_reply: bool,
+    pub reply_surfaced: bool,
+    pub is_bookkeeping: bool,
+    pub message_count: usize,
+}
+
+/// Resolve the canonical sender identity for an automatic update meta row.
+#[must_use]
+pub fn resolve_update_sender(meta: &AgentMessageTimelineMeta) -> ProjectedUpdateSenderRef {
+    let kind = meta
+        .sender_kind
+        .or_else(|| meta.entry_kind.sender_kind())
+        .unwrap_or(TimelineSenderKind::System);
+    let label = meta
+        .sender_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(match kind {
+            TimelineSenderKind::Workspace => "Events",
+            TimelineSenderKind::Agent | TimelineSenderKind::Chief => "Agent",
+            TimelineSenderKind::Hook => "Hook",
+            TimelineSenderKind::Pr => "PR",
+            TimelineSenderKind::Script => "Script",
+            TimelineSenderKind::Archive => "Archive",
+            TimelineSenderKind::System => "System",
+        })
+        .to_string();
+    ProjectedUpdateSenderRef {
+        kind,
+        label,
+        agent_id: meta.from_agent_id.clone(),
+    }
+}
+
+/// Single failure entry inside a collapsed `turn-failure` run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedFailureRecord {
+    pub message_id: String,
+    pub seq: i64,
+    pub reason: String,
+    pub timestamp: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub echo_message_id: Option<String>,
+}
+
 /// Summary of one collapsed `turn-failure` run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -384,6 +456,41 @@ pub struct ProjectedFailureRun {
     pub record_message_ids: Vec<String>,
     pub record_seqs: Vec<i64>,
     pub echo_message_ids: Vec<String>,
+    pub records: Vec<ProjectedFailureRecord>,
+}
+
+/// Parameters for `agent.getCondensedTimeline` (PROTOCOL §5.5).
+#[derive(Debug, Clone, Default)]
+pub struct CondensedTimelineRequest {
+    pub agent_id: AgentId,
+    pub workspace_id: Option<crate::WorkspaceId>,
+    pub limit: Option<i64>,
+    pub next_token: Option<String>,
+    pub around_message_id: Option<String>,
+    pub around_seq: Option<i64>,
+    pub include_in_progress: bool,
+}
+
+/// Detail level for `agent.getCondensedGroup` (PROTOCOL §5.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CondensedGroupDetail {
+    #[default]
+    Headers,
+    Messages,
+}
+
+/// Parameters for `agent.getCondensedGroup` (PROTOCOL §5.5).
+#[derive(Debug, Clone)]
+pub struct CondensedGroupRequest {
+    pub agent_id: AgentId,
+    pub start_seq: i64,
+    pub end_seq: i64,
+    pub detail: CondensedGroupDetail,
+    pub limit: Option<i64>,
+    pub next_token: Option<String>,
+    pub around_message_id: Option<String>,
+    pub include_bookkeeping: bool,
+    pub workspace_id: Option<crate::WorkspaceId>,
 }
 
 /// One projected visual condensed timeline item before full message hydration.
@@ -423,6 +530,7 @@ pub enum ProjectedTimelineItem {
         first_timestamp: String,
         last_timestamp: String,
         surfaced_section_ids: Vec<String>,
+        sections: Vec<ProjectedUpdateHeader>,
     },
     Notice {
         id: String,
@@ -653,6 +761,7 @@ pub fn project_condensed_timeline(
             let reason = meta.preview_text.clone().unwrap_or_default();
             if active_anchor.is_none() || !is_contiguous {
                 let start_seq = echo.as_ref().map_or(meta.seq, |(s, _)| *s);
+                let echo_id_opt = echo.as_ref().map(|(_, eid)| eid.clone());
                 let mut echo_ids = Vec::new();
                 if let Some((_, eid)) = echo {
                     echo_ids.push(eid);
@@ -660,11 +769,18 @@ pub fn project_condensed_timeline(
                 let run = ProjectedFailureRun {
                     recorded_failure_count: 1,
                     folded_echo_count: echo_ids.len(),
-                    latest_reason: reason,
+                    latest_reason: reason.clone(),
                     latest_timestamp: meta.created_at.clone(),
                     record_message_ids: vec![meta.message_id.clone()],
                     record_seqs: vec![meta.seq],
                     echo_message_ids: echo_ids,
+                    records: vec![ProjectedFailureRecord {
+                        message_id: meta.message_id.clone(),
+                        seq: meta.seq,
+                        reason,
+                        timestamp: meta.created_at.clone(),
+                        echo_message_id: echo_id_opt,
+                    }],
                 };
                 failure_runs_by_anchor.insert(meta.message_id.clone(), (start_seq, meta.seq, run));
                 active_anchor = Some(meta.message_id.clone());
@@ -673,14 +789,22 @@ pub fn project_condensed_timeline(
                 if let Some((_, end_seq, run)) = failure_runs_by_anchor.get_mut(anchor) {
                     *end_seq = meta.seq;
                     run.recorded_failure_count += 1;
-                    run.latest_reason = reason;
+                    run.latest_reason.clone_from(&reason);
                     run.latest_timestamp.clone_from(&meta.created_at);
                     run.record_message_ids.push(meta.message_id.clone());
                     run.record_seqs.push(meta.seq);
+                    let echo_id_opt = echo.as_ref().map(|(_, eid)| eid.clone());
                     if let Some((_, eid)) = echo {
                         run.folded_echo_count += 1;
                         run.echo_message_ids.push(eid);
                     }
+                    run.records.push(ProjectedFailureRecord {
+                        message_id: meta.message_id.clone(),
+                        seq: meta.seq,
+                        reason,
+                        timestamp: meta.created_at.clone(),
+                        echo_message_id: echo_id_opt,
+                    });
                 }
             }
         } else {
@@ -940,6 +1064,8 @@ pub fn project_condensed_timeline(
                 let mut surfaced_section_ids = Vec::new();
                 let mut lifted_replies = Vec::new();
                 let mut visible_sections: Vec<&RawUpdateSection<'_>> = Vec::new();
+                let mut section_headers: Vec<ProjectedUpdateHeader> =
+                    Vec::with_capacity(sections.len());
 
                 for sec in &sections {
                     let surfaced_reason = surfaced_reasons.get(&sec.id).copied();
@@ -947,6 +1073,23 @@ pub fn project_condensed_timeline(
                     let failed = sec.input.has_flag(timeline_flags::HAS_FAILURE);
                     let bookkeeping = sec.input.has_flag(timeline_flags::IS_BOOKKEEPING);
                     let visible = is_surfaced || !sec.messages.is_empty() || !bookkeeping || failed;
+                    let sender = resolve_update_sender(sec.input);
+                    let sec_end_seq = sec.messages.last().map_or(sec.input.seq, |m| m.seq);
+                    section_headers.push(ProjectedUpdateHeader {
+                        id: sec.id.clone(),
+                        input_message_id: sec.input.message_id.clone(),
+                        start_seq: sec.input.seq,
+                        end_seq: sec_end_seq,
+                        kind: sender.kind,
+                        sender,
+                        preview: sec.input.preview_text.clone(),
+                        timestamp: sec.input.created_at.clone(),
+                        has_failure: failed,
+                        has_reply: !sec.messages.is_empty(),
+                        reply_surfaced: is_surfaced,
+                        is_bookkeeping: !visible,
+                        message_count: 1 + sec.messages.len(),
+                    });
                     if visible {
                         visible_update_count += 1;
                         if failed {
@@ -999,6 +1142,7 @@ pub fn project_condensed_timeline(
                     first_timestamp,
                     last_timestamp,
                     surfaced_section_ids,
+                    sections: section_headers,
                 });
                 out.extend(lifted_replies);
             }
@@ -1114,38 +1258,20 @@ fn summarize_recent_senders(
     let mut index_by_key: HashMap<(TimelineSenderKind, String), usize> = HashMap::new();
 
     for meta in visible_sections.iter().rev() {
-        let kind = meta
-            .sender_kind
-            .or_else(|| meta.entry_kind.sender_kind())
-            .unwrap_or(TimelineSenderKind::System);
-        let label = meta
-            .sender_label
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(match kind {
-                TimelineSenderKind::Workspace => "Events",
-                TimelineSenderKind::Agent | TimelineSenderKind::Chief => "Agent",
-                TimelineSenderKind::Hook => "Hook",
-                TimelineSenderKind::Pr => "PR",
-                TimelineSenderKind::Script => "Script",
-                TimelineSenderKind::Archive => "Archive",
-                TimelineSenderKind::System => "System",
-            })
-            .to_string();
-        let key = (kind, label.clone());
+        let sender = resolve_update_sender(meta);
+        let key = (sender.kind, sender.label.clone());
         if let Some(&idx) = index_by_key.get(&key) {
             ordered[idx].count += 1;
             if ordered[idx].agent_id.is_none() {
-                ordered[idx].agent_id.clone_from(&meta.from_agent_id);
+                ordered[idx].agent_id = sender.agent_id;
             }
         } else {
             let idx = ordered.len();
             index_by_key.insert(key, idx);
             ordered.push(ProjectedUpdateSender {
-                kind,
-                label,
-                agent_id: meta.from_agent_id.clone(),
+                kind: sender.kind,
+                label: sender.label,
+                agent_id: sender.agent_id,
                 count: 1,
             });
         }

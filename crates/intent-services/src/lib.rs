@@ -89,6 +89,7 @@ mod autocomplete_ops;
 #[cfg(test)]
 mod autocomplete_service_tests;
 mod boot_settings_migrations;
+mod condensed_timeline_ops;
 mod conversation_goal;
 mod executor_capabilities;
 mod executor_ops;
@@ -33305,6 +33306,26 @@ impl WorkspaceApi for Services {
                 include_in_progress,
             )
             .await
+        })
+    }
+
+    fn agent_get_condensed_timeline(
+        &self,
+        request: intent_core::condensed_timeline::CondensedTimelineRequest,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_agent_member(&request.agent_id).await?;
+            self.agent_get_condensed_timeline_op(request).await
+        })
+    }
+
+    fn agent_get_condensed_group(
+        &self,
+        request: intent_core::condensed_timeline::CondensedGroupRequest,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_agent_member(&request.agent_id).await?;
+            self.agent_get_condensed_group_op(request).await
         })
     }
 

@@ -4577,7 +4577,7 @@ pub fn is_qualified_monitor_envelope(content: &Value, metadata: Option<&Value>) 
 /// `agent.getMessageBlock`): [`strip_anonymous_tool_blocks`] →
 /// [`degrade_legacy_file_blocks`] → [`stamp_synthetic_block_ids`], in that
 /// order so block indices and ids agree byte-for-byte across all of them.
-fn project_served_message(message: AgentMessage) -> AgentMessage {
+pub(crate) fn project_served_message(message: AgentMessage) -> AgentMessage {
     stamp_synthetic_block_ids(degrade_legacy_file_blocks(strip_anonymous_tool_blocks(
         message,
     )))
@@ -4653,7 +4653,7 @@ fn mark_pruned_tool_bodies(content: &mut Value, pruned: &[intent_store::PrunedTo
 
 /// Apply [`crate::tool_block::fit_oversized_slim_row`] to one slim row and
 /// return its serialized size afterwards (unchanged rows are only measured).
-fn fit_slim_row(message: &mut AgentMessage, budget: usize) -> usize {
+pub(crate) fn fit_slim_row(message: &mut AgentMessage, budget: usize) -> usize {
     let bytes = crate::pagination::serialized_size(message);
     match message.content.as_array_mut() {
         Some(blocks) if bytes > budget => {
@@ -4669,7 +4669,10 @@ fn fit_slim_row(message: &mut AgentMessage, budget: usize) -> usize {
 /// `chat.subscribe` stream so deltas and snapshots agree byte-for-byte. Runs
 /// AFTER [`stamp_synthetic_block_ids`] so the flags land on the final served
 /// block identity.
-fn apply_slim_projection(mut message: AgentMessage, thumbnails: Option<&Value>) -> AgentMessage {
+pub(crate) fn apply_slim_projection(
+    mut message: AgentMessage,
+    thumbnails: Option<&Value>,
+) -> AgentMessage {
     if let Some(blocks) = message.content.as_array_mut() {
         crate::tool_block::slim_message_blocks(blocks, thumbnails);
     }

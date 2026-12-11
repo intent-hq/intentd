@@ -202,6 +202,8 @@ pub(crate) const RETIRED_UNGATED_METHODS: &[&str] = &[
     "agent.diagnostics",
     "agent.enhancePrompt",
     "agent.get",
+    "agent.getCondensedGroup",
+    "agent.getCondensedTimeline",
     "agent.getConversation",
     "agent.getCreationPreferences",
     "agent.getMessageBlock",

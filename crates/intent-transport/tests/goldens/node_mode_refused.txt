@@ -24,6 +24,8 @@ agent.editAndRegenerate
 agent.editQueuedMessage
 agent.enhancePrompt
 agent.get
+agent.getCondensedGroup
+agent.getCondensedTimeline
 agent.getConversation
 agent.getCreationPreferences
 agent.getMessageBlock
