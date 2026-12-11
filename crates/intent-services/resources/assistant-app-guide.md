@@ -2829,10 +2829,11 @@ inline loading indicator until the target opens. Unchanged files,
 binary/media/PDF files, plain-folder workspaces, links to a specific line, and
 explicit file-editor actions open a file panel instead. HTML files (`.html` and
 `.htm`) opened in a file panel use a read-only preview that runs the page's
-scripts in an isolated frame, like a browser opening a local file. Pages can
-load scripts, styles, images, fonts and data over `https`; plain `http` and `ws`
-addresses, form submissions, popups and files next to the HTML (such as
-`./app.js`) do not load. Turn off **HTML preview** in the panel menu to view or edit the
+scripts in an isolated frame. A previewed page can load scripts, styles,
+images, fonts and data from `https` servers, and can send data to them. Plain
+`http` and `ws` addresses and files next to the HTML (such as `./app.js`) do
+not load. Forms, popups, dialogs, downloads, links to other pages, cookies and
+local storage do not work. Turn off **HTML preview** in the panel menu to view or edit the
 source. Links to a specific line open the source directly. Files that exceed
 the preview limits open in source view. Older versions may differ.
 
