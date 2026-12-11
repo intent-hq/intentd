@@ -1478,13 +1478,17 @@ impl RuntimePort for RuntimeFeature {
                 .browser_tab_required("browser.navigateTab", &tab_id)
                 .await?;
             // A guest may send another client's tab only to an allowed URL
-            // (guestBrowserTabs: 1); its own tabs go anywhere.
-            if let Some(guest) =
-                guest.filter(|g| !crate::browser_tabs::hosted_by_principal(&tab.host_client_id, g))
+            // (guestBrowserTabs: 1), a loopback one dispatched as
+            // daemon.localhost; its own tabs go anywhere.
+            let url = match guest
+                .filter(|g| !crate::browser_tabs::hosted_by_principal(&tab.host_client_id, g))
             {
-                svc.require_guest_navigation_url(&guest, &tab.workspace_id, &url)
-                    .await?;
-            }
+                Some(guest) => {
+                    svc.require_guest_navigation_url(&guest, &tab.workspace_id, &url)
+                        .await?
+                }
+                None => url,
+            };
             let response = svc
                 .browser_tab_dispatch(
                     "browser.navigateTab",

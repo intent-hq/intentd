@@ -290,15 +290,23 @@ impl Services {
     }
 
     /// Guest browser tabs (`guestBrowserTabs: 1`): whether a guest may send
-    /// another client's tab in `workspace_id` to `url`. Only `http` / `https`
-    /// qualify. A loopback host (`localhost`, `*.localhost`, a loopback IP in
-    /// any spelling the URL parser accepts) is allowed only on a port a
-    /// running service script of the workspace serves to guests (the guest
-    /// preview rule: membership, live workspace, socket owned by the service
-    /// tree, daemon-bridge services excluded). Private and local addresses
+    /// another client's tab in `workspace_id` to `url`, and the URL to
+    /// dispatch. Only `http` / `https` qualify. Private and local addresses
     /// ([`navigation_host_class`]) are refused, so a guest cannot point the
-    /// host's browser into its network; any other host is allowed. Refusals
-    /// are `Forbidden` (`-32003`).
+    /// host's browser into its network; any other non-loopback host is
+    /// allowed as given.
+    ///
+    /// Loopback is the daemon's only when the owner's app rewrites it there,
+    /// and the app rewrites exactly `daemon.localhost`, `localhost`,
+    /// `127.0.0.1` and `[::1]`; any other spelling (`client.localhost`,
+    /// `foo.localhost`, `127.0.0.2`, `0x7f.1`, `::ffff:127.0.0.1`, a trailing
+    /// dot, userinfo) would load on the host's own machine, so it is refused.
+    /// An allowed spelling must name a port a running service script of the
+    /// workspace serves to guests (the guest preview rule: membership, live
+    /// workspace, socket owned by the service tree, daemon-bridge services
+    /// excluded), and the URL is returned with its host replaced by
+    /// `daemon.localhost`, so the routed navigation always targets the
+    /// daemon. Refusals are `Forbidden` (`-32003`).
     #[expect(
         clippy::missing_errors_doc,
         reason = "internal doc-hidden feature API, not a public library API"
@@ -308,14 +316,14 @@ impl Services {
         principal_id: &PrincipalId,
         workspace_id: &WorkspaceId,
         url: &str,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let refuse = |why: &str| {
             Err(Error::Forbidden(format!(
                 "browser.navigateTab: a guest may send a shared tab only to an http(s) page or a \
                  port a service of this workspace serves; {why}"
             )))
         };
-        let Ok(parsed) = url::Url::parse(url) else {
+        let Ok(mut parsed) = url::Url::parse(url) else {
             return refuse("the URL does not parse");
         };
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -323,16 +331,21 @@ impl Services {
         }
         match parsed.host().as_ref().map(navigation_host_class) {
             None => return refuse("the URL has no host"),
-            Some(NavigationHost::Public) => return Ok(()),
+            Some(NavigationHost::Public) => return Ok(url.to_string()),
             Some(NavigationHost::Private(what)) => {
                 return refuse(&format!("{what} addresses are not allowed"))
             }
             Some(NavigationHost::Loopback) => {}
         }
+        if !is_daemon_loopback_spelling(url, &parsed) {
+            return refuse(
+                "a loopback URL must use daemon.localhost, localhost, 127.0.0.1 or [::1]",
+            );
+        }
         let Some(port) = parsed.port_or_known_default() else {
             return refuse("the loopback URL has no port");
         };
-        if intent_core::WorkspaceApi::guest_preview_port_allowed(
+        if !intent_core::WorkspaceApi::guest_preview_port_allowed(
             self,
             principal_id.clone(),
             workspace_id.clone(),
@@ -340,12 +353,14 @@ impl Services {
         )
         .await?
         {
-            Ok(())
-        } else {
-            refuse(&format!(
+            return refuse(&format!(
                 "port {port} is not served by a service of this workspace"
-            ))
+            ));
         }
+        if parsed.set_host(Some(DAEMON_LOOPBACK_HOST)).is_err() {
+            return refuse("the URL cannot target the daemon");
+        }
+        Ok(parsed.into())
     }
 
     /// Host owner/member capability for creating an ordinary workspace,
@@ -2204,6 +2219,42 @@ mod tests {
     }
 }
 
+/// The host the owner's app maps to the daemon; a guest's loopback
+/// navigation of a shared tab is always dispatched with it.
+const DAEMON_LOOPBACK_HOST: &str = "daemon.localhost";
+
+/// The loopback hosts the owner's app rewrites to the daemon (cloudlands-fe
+/// `loopback-rewrite.ts`), compared to the URL's host as written.
+const DAEMON_LOOPBACK_SPELLINGS: [&str; 4] =
+    [DAEMON_LOOPBACK_HOST, "localhost", "127.0.0.1", "[::1]"];
+
+/// Whether `url` names its host as one of [`DAEMON_LOOPBACK_SPELLINGS`]
+/// exactly as written (ASCII case aside): the parser canonicalises
+/// `0x7f.0.0.1` to `127.0.0.1`, but the owner's app does not, so the raw
+/// authority must match too. Userinfo is refused.
+fn is_daemon_loopback_spelling(url: &str, parsed: &url::Url) -> bool {
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let raw = url.trim_matches(|c: char| c <= ' ');
+    let Some((_, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    let raw_host = if authority.starts_with('[') {
+        authority.split_inclusive(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    raw_host.eq_ignore_ascii_case(host)
+        && DAEMON_LOOPBACK_SPELLINGS
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(raw_host))
+}
+
 /// Where a guest may send another client's browser tab
 /// ([`Services::require_guest_navigation_url`]).
 #[derive(Debug, PartialEq, Eq)]
@@ -2279,7 +2330,42 @@ fn ipv4_class(ip: std::net::Ipv4Addr) -> NavigationHost {
 
 #[cfg(test)]
 mod navigation_host_tests {
-    use super::{navigation_host_class, NavigationHost};
+    use super::{is_daemon_loopback_spelling, navigation_host_class, NavigationHost};
+
+    fn daemon_spelling(url: &str) -> bool {
+        is_daemon_loopback_spelling(url, &url::Url::parse(url).unwrap())
+    }
+
+    #[test]
+    fn only_the_rewritten_loopback_spellings_reach_the_daemon() {
+        for url in [
+            "http://daemon.localhost:5173/",
+            "http://localhost:5173/app?x=1#h",
+            "http://LOCALHOST:5173/",
+            "https://127.0.0.1:8443",
+            "http://[::1]:3000/",
+            "http://localhost/",
+        ] {
+            assert!(daemon_spelling(url), "{url}");
+        }
+        for url in [
+            "http://client.localhost:5173/",
+            "http://foo.localhost:5173/",
+            "http://localhost.:5173/",
+            "http://daemon.localhost.:5173/",
+            "http://127.0.0.2:5173/",
+            "http://0x7f.0.0.1:5173/",
+            "http://0x7f.1:5173/",
+            "http://2130706433:5173/",
+            "http://127.1:5173/",
+            "http://[::ffff:127.0.0.1]:5173/",
+            "http://[0:0:0:0:0:0:0:1]:5173/",
+            "http://user@localhost:5173/",
+            "http://lo%63alhost:5173/",
+        ] {
+            assert!(!daemon_spelling(url), "{url}");
+        }
+    }
 
     fn class(url: &str) -> NavigationHost {
         navigation_host_class(&url::Url::parse(url).unwrap().host().unwrap())

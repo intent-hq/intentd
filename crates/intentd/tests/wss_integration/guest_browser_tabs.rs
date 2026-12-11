@@ -55,14 +55,16 @@ fn tab(tab_id: &str, workspace: &WorkspaceId, url: &str) -> Value {
     json!({"tabId":tab_id,"workspaceId":workspace,"url":url})
 }
 
-/// The guest's `browser.navigateTab` while the owner's connection answers
-/// the routed reverse `browser.exec` (asserting it carries `url`).
+/// The guest's `browser.navigateTab` to `url` while the owner's connection
+/// answers the routed reverse `browser.exec`, asserting it carries
+/// `dispatched` (a loopback URL is rewritten to daemon.localhost).
 async fn navigate_answered(
     guest: &mut Guest,
     host: &mut Guest,
     workspace: &WorkspaceId,
     tab_id: &str,
     url: &str,
+    dispatched: &str,
 ) -> Value {
     let call = guest.call("browser.navigateTab", json!({"tabId":tab_id,"url":url}));
     let answer = async {
@@ -78,7 +80,7 @@ async fn navigate_answered(
                             }
                             let action = &request["params"]["actions"][0];
                             assert_eq!(action["action"], "navigate", "{request}");
-                            assert_eq!(action["url"], url, "{request}");
+                            assert_eq!(action["url"], dispatched, "{request}");
                             assert_eq!(request["params"]["workspaceId"], workspace.0, "{request}");
                             let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{
                                 "success":true,
@@ -270,6 +272,7 @@ async fn guest_browser_tabs_list_shared_and_write_only_their_own() {
         &mut host,
         &ws,
         "owner-tab",
+        "https://example.com/docs",
         "https://example.com/docs",
     )
     .await;
@@ -471,13 +474,46 @@ async fn guest_navigates_a_shared_tab_to_a_served_service_port() {
     .await;
     super::guest_service_preview::await_served_ports(&srv, &ws, &script_id, Some(vec![port])).await;
 
-    for url in [
-        format!("http://localhost:{port}/"),
-        format!("http://127.0.0.1:{port}/app"),
-        format!("http://preview.localhost:{port}/"),
+    // The spellings the owner's app maps to the daemon are dispatched as
+    // daemon.localhost; every other loopback spelling would load on the
+    // owner's own machine, so it is refused even on a served port.
+    for (url, dispatched) in [
+        (
+            format!("http://localhost:{port}/"),
+            format!("http://daemon.localhost:{port}/"),
+        ),
+        (
+            format!("http://127.0.0.1:{port}/app?x=1#top"),
+            format!("http://daemon.localhost:{port}/app?x=1#top"),
+        ),
+        (
+            format!("http://[::1]:{port}/"),
+            format!("http://daemon.localhost:{port}/"),
+        ),
+        (
+            format!("http://daemon.localhost:{port}/"),
+            format!("http://daemon.localhost:{port}/"),
+        ),
     ] {
-        let navigated = navigate_answered(&mut guest, &mut host, &ws, "owner-tab", &url).await;
+        let navigated =
+            navigate_answered(&mut guest, &mut host, &ws, "owner-tab", &url, &dispatched).await;
         assert!(navigated.get("error").is_none(), "{url}: {navigated}");
+    }
+    for url in [
+        format!("http://client.localhost:{port}/"),
+        format!("http://preview.localhost:{port}/"),
+        format!("http://localhost.:{port}/"),
+        format!("http://127.0.0.2:{port}/"),
+        format!("http://0x7f.0.0.1:{port}/"),
+        format!("http://[::ffff:127.0.0.1]:{port}/"),
+    ] {
+        let reply = guest
+            .call(
+                "browser.navigateTab",
+                json!({"tabId":"owner-tab","url":url}),
+            )
+            .await;
+        assert_forbidden(&reply, &url);
     }
 
     owner(
