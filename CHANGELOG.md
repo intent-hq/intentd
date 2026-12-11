@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.422] - 2026-12-11
+
+### 🐛 Bug Fixes
+
+- The sub-agent notice says when its head ref is updated ([#4337](https://github.com/intent-hq/intentd/pull/4337))
+
+
 ## [0.11.421] - 2026-12-11
 
 ### 🚀 Features
