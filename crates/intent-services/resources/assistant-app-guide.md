@@ -2932,7 +2932,7 @@ appends another quoted comment below the existing draft. Older versions may diff
 
 ## Review and commit workspace changes
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/workspace/sidebar/{SidebarChangesPanel,FileChangesSection,CommitDrawer,CommitsTimeline,HistoryBoundary,SecondaryRootChangesView,PRSection,WorkspacePullRequests,SidebarPrList}.svelte. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/workspace/sidebar/{SidebarChangesPanel,FileChangesSection,CommitDrawer,CommitsTimeline,HistoryBoundary,SecondaryRootChangesView,PRSection,WorkspacePullRequests,SidebarPrList}.svelte; src/lib/components/workspace/MultiSelectTabbedSidebar.svelte; src/features/layout/tab-types/LiveEditsTabType.svelte; src/features/live-file-edits/components/{LiveFileEditsView,LiveCodeTyper}.svelte. -->
 
 In the workspace sidebar, open **Changes** to review files and commit history.
 Owners can toggle **Auto-commit** beside the file summary. **Unstaged** and
@@ -2944,6 +2944,15 @@ Open a pull request from the sidebar's **Pull requests** list.
 Line-change totals appear at the right of each row. **Workspace start**
 marks the boundary; select it to show or hide earlier commits. For a secondary Git
 root, **Root registered** marks that root's boundary.
+
+To watch workspace file edits as they happen, select the **Live Edits** button in
+the **Changes** or **Files** sidebar header. It opens a **Live Edits** main panel
+tab with a live edit stream on the left and a follow-latest code stage on the
+right. In **Live** mode, agent edits highlight the matched old text with an
+interactive **Find** bar and then type the new characters into the file; use
+**Replay** to play an edit again or switch to **Diff** for a static diff view.
+Use **Pause** and **Follow** to hold or resume tracking the latest edit. Older
+versions may differ.
 
 ## Daemon Status
 
