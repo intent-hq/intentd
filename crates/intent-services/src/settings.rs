@@ -1376,9 +1376,10 @@ impl SettingDefinition {
 /// (`server.`), guest access (`sharing.`), forge endpoints, OAuth clients and
 /// credential routing (`sourceControl.`), account companions of stored
 /// secrets (`accounts.`), running agents for other daemons
-/// (`remoteAgents.`), and composer autocomplete (`autocomplete.`), which sends
+/// (`remoteAgents.`), composer autocomplete (`autocomplete.`), which sends
 /// conversation text to a third-party gateway only after the Settings consent
-/// step. Users change these in Settings.
+/// step, and the desktop app's Labs mirrors (`labs.`), which its own switches
+/// write. Users change these in Settings.
 const PROPOSAL_EXCLUDED_PREFIXES: &[&str] = &[
     "server.",
     "autocomplete.",
@@ -1387,6 +1388,7 @@ const PROPOSAL_EXCLUDED_PREFIXES: &[&str] = &[
     "accounts.",
     "remoteAgents.",
     "push.",
+    "labs.",
 ];
 
 /// Individual settings an Assistant chat card must never change: the primary
@@ -3040,6 +3042,13 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             Some(0.0),
             None,
             f64::from(intent_core::settings_file::DEFAULT_REMOTE_AGENTS_PURGE_IDLE_AFTER_DAYS),
+        ),
+        boolean(
+            "labs.intentApps",
+            "Intent apps (Labs)",
+            "Mirror of the desktop app's Intent apps Labs switch, written by the app: while on, the daemon installs and lists the bundled intent-app skill",
+            "labs",
+            false,
         ),
         enumerated(
             "daemon.mode",

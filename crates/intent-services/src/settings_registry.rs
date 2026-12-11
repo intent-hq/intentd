@@ -67,6 +67,7 @@ pub(crate) const KNOWN_PATHS: &[&str] = &[
     "remoteAgents.workDir",
     "remoteAgents.purgeIdleAfterDays",
     "daemon.mode",
+    "labs.intentApps",
     "providers.active",
     "providers.enabled",
     "providers.paths",

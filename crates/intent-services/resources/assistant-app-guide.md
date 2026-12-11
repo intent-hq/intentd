@@ -250,7 +250,7 @@ Older versions may differ.
 
 <!-- Labs (Intent apps): describe only when the user asks about Intent apps or the app
 library, and say it is a Labs feature. An agent can build a small web app in a workspace
-(every agent has the intent-app skill and can start from a template with
+(while Intent apps are on in Labs, every agent has the intent-app skill; any agent can start from a template with
 `ws.appLibrary.scaffold`) and install it with `ws.appLibrary.install` (agents cannot
 approve or open apps). The user
 approves each version (bundle hash) in the app library; any change to the app's files
