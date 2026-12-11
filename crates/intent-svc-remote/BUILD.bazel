@@ -1,0 +1,41 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "intent-svc-remote",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_name = "intent_svc_remote",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = [
+        "//crates/intent-acp",
+        "//crates/intent-core",
+        "//crates/intent-git",
+        "//crates/intent-node-connections",
+        "//crates/intent-nodes",
+        "//crates/intent-providers",
+        "//crates/intent-pty",
+        "//crates/intent-services",
+        "//crates/intent-store",
+        "//crates/intent-transport",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "intent_svc_remote_test",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    crate = ":intent-svc-remote",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = [
+        "//crates/intentd-test-support",
+    ] + all_crate_deps(normal_dev = True),
+)

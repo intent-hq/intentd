@@ -1,0 +1,70 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "migrations",
+    srcs = glob([
+        "migrations/**",
+        "postgres/migrations/**",
+    ]),
+)
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    data = [":migrations"],
+    edition = "2021",
+    pkg_name = "intent-store",
+    version = "0.11.417",
+    deps = all_crate_deps(build = True),
+)
+
+_SRCS = glob(["src/**/*.rs"])
+
+_DEPS = [
+    ":build_script",
+    "//crates/intent-core",
+] + all_crate_deps(normal = True)
+
+rust_library(
+    name = "intent-store",
+    srcs = _SRCS,
+    aliases = aliases(),
+    compile_data = [":migrations"],
+    crate_name = "intent_store",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _DEPS,
+)
+
+rust_library(
+    name = "intent_store_test_support",
+    srcs = _SRCS,
+    aliases = aliases(),
+    compile_data = [":migrations"],
+    crate_features = ["test-support"],
+    crate_name = "intent_store",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _DEPS + [
+        "//crates/intentd-test-support",
+    ],
+)
+
+rust_test(
+    name = "intent_store_test",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    crate = ":intent_store_test_support",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
+)

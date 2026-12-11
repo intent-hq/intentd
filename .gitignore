@@ -1,4 +1,7 @@
 /target
+/bazel-*
+/MODULE.bazel.lock
+/.user.bazelrc
 /.transfer-selection-contract
 lcov.info
 coverage-summary.txt

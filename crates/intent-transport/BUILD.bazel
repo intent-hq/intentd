@@ -1,0 +1,57 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "test_fixtures",
+    srcs = glob(
+        ["tests/fixtures/**"],
+        allow_empty = True,
+    ),
+)
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    edition = "2021",
+    pkg_name = "intent-transport",
+    version = "0.11.417",
+    deps = all_crate_deps(build = True),
+)
+
+rust_library(
+    name = "intent-transport",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    compile_data = glob(["src/**/fixtures/**"]),
+    crate_name = "intent_transport",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = [
+        ":build_script",
+        "//crates/intent-core",
+        "//crates/intent-git",
+        "//crates/intent-node-link",
+        "//crates/intent-services",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "intent_transport_test",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    compile_data = [":test_fixtures"],
+    crate = ":intent-transport",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = [
+        "//crates/intent-store",
+        "//crates/intentd-test-support",
+    ] + all_crate_deps(normal_dev = True),
+)

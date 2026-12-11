@@ -1,0 +1,49 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_binary(
+    name = "intentd",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_name = "intentd",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = [
+        "//crates/intent-acp",
+        "//crates/intent-app",
+        "//crates/intent-context",
+        "//crates/intent-core",
+        "//crates/intent-git",
+        "//crates/intent-nodes",
+        "//crates/intent-providers",
+        "//crates/intent-pty",
+        "//crates/intent-services",
+        "//crates/intent-store",
+        "//crates/intent-transport",
+        "//crates/intentd-sitter:intentd_sitter",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "intentd_test",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    crate = ":intentd",
+    proc_macro_deps = [
+        "//crates/intent-test-macros",
+    ] + all_crate_deps(proc_macro_dev = True),
+    deps = [
+        "//crates/intent-linear",
+        "//crates/intent-sentry",
+        "//crates/intent-sourcecontrol",
+        "//crates/intent-voice",
+        "//crates/intentd-test-support",
+    ] + all_crate_deps(normal_dev = True),
+)

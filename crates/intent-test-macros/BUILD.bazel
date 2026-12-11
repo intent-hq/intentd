@@ -1,0 +1,30 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_proc_macro", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_proc_macro(
+    name = "intent-test-macros",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_name = "intent_test_macros",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.9.55",
+    deps = all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "intent_test_macros_test",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    crate = ":intent-test-macros",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = [
+        "//crates/intent-core",
+    ] + all_crate_deps(normal_dev = True),
+)

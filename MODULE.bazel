@@ -1,0 +1,126 @@
+module(
+    name = "intentd",
+    version = "0.11.417",
+)
+
+###############################################################################
+# Bazel Dependencies
+###############################################################################
+
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
+bazel_dep(name = "platforms", version = "1.1.0")
+
+# apple_support MUST come before rules_cc for proper toolchain selection on macOS
+bazel_dep(name = "apple_support", version = "2.12.0")
+bazel_dep(name = "rules_cc", version = "0.2.28")
+bazel_dep(name = "rules_rust", version = "0.75.0")
+
+###############################################################################
+# C/C++ Toolchains (macOS arm64 via apple_support; Linux x86_64/arm64 & Windows
+# x86_64 MSVC via rules_cc)
+###############################################################################
+
+apple_cc_configure = use_extension(
+    "@apple_support//crosstool:setup.bzl",
+    "apple_cc_configure_extension",
+)
+use_repo(apple_cc_configure, "local_config_apple_cc", "local_config_apple_cc_toolchains")
+
+# Register Apple CC toolchain first so it takes precedence on macOS
+register_toolchains("@local_config_apple_cc_toolchains//:all")
+
+###############################################################################
+# Rust Toolchains
+###############################################################################
+
+RUST_EDITION = "2021"
+
+RUST_VERSION = "1.96.0"
+
+# Checksums from https://static.rust-lang.org/dist/channel-rust-1.96.0.toml
+# for the four supported target platforms:
+#   - aarch64-unknown-linux-gnu
+#   - x86_64-unknown-linux-gnu
+#   - aarch64-apple-darwin
+#   - x86_64-pc-windows-msvc
+RUST_SHA256S = {
+    "cargo-1.96.0-aarch64-apple-darwin.tar.xz": "c042858192b7b6d66fe59b3bbbbd0f6e3cac6e8a478dc4cc091cde9eddea3c8b",
+    "cargo-1.96.0-aarch64-unknown-linux-gnu.tar.xz": "09ea03e74aa94e07db7bc00bd2ec1ad86d90a7348c89fde3909a8922543b949f",
+    "cargo-1.96.0-x86_64-pc-windows-msvc.tar.xz": "a1ba24b0a35d1c3ce86dd24cf8633ad0d0b0eb1e5eaa1d01644417dea28351ee",
+    "cargo-1.96.0-x86_64-unknown-linux-gnu.tar.xz": "dee75c3c8f9f600ad75bc0c93249e767d3047845a4dd668327ce43ab039ba266",
+    "clippy-1.96.0-aarch64-apple-darwin.tar.xz": "5ebcd03b05f70b0ffc330fd884b24e34189281ab6cc8b4c9ac5f1e32b0fdd85c",
+    "clippy-1.96.0-aarch64-unknown-linux-gnu.tar.xz": "f0304a59688cccc77da29bbfbb96cb29407b4fdc152337f8de198d81a01eac05",
+    "clippy-1.96.0-x86_64-pc-windows-msvc.tar.xz": "5fb4b2a8b345baa4542a2c09e6f7590a3bfc992968a9fcf4326146e055ce8b98",
+    "clippy-1.96.0-x86_64-unknown-linux-gnu.tar.xz": "9b0b89c67d5ce8195e1c8733587a63e326353fdda65f62455a64fa03e25659f2",
+    "llvm-tools-1.96.0-aarch64-apple-darwin.tar.xz": "e6ab00bed593386d2b074bed46715407377e8a686a67a5d9b2fe351f93684a62",
+    "llvm-tools-1.96.0-aarch64-unknown-linux-gnu.tar.xz": "2ec971317bd10a60d169bfed7f23a0fb8f8789e9ae5e99e5eee8aa075b350c88",
+    "llvm-tools-1.96.0-x86_64-pc-windows-msvc.tar.xz": "09cce1f7a8092e8929eae09cabcd5879c4d395c1f2e4d8b5fe89ab5400866fb8",
+    "llvm-tools-1.96.0-x86_64-unknown-linux-gnu.tar.xz": "027726611510c2ac5cdf7f0a1fa411f5c78478ed07b9a03fa4178571a645c116",
+    "rust-src-1.96.0.tar.xz": "7875f9f4b91455ac25e2ea0e0f1cb3d7d16c309ef0720778538d20ed0e9b818b",
+    "rust-std-1.96.0-aarch64-apple-darwin.tar.xz": "439c4f71060b913e00db3a2e01340b2da0aa49978b843e36871f3250267c63f8",
+    "rust-std-1.96.0-aarch64-unknown-linux-gnu.tar.xz": "538e85452709687797d990579a491ff9b02f8bffba4a5d54cfa945e28868053e",
+    "rust-std-1.96.0-x86_64-pc-windows-msvc.tar.xz": "48b22b9237d5d43cbec4f7076e816a4d0b1b682932dfa82afd2573434d43fc53",
+    "rust-std-1.96.0-x86_64-unknown-linux-gnu.tar.xz": "c09c7c646248f14f473f5f7a029af15ee57c3a9f9bc93dfa72d9621938586b82",
+    "rustc-1.96.0-aarch64-apple-darwin.tar.xz": "1bb7b0bad1d2a42fc4173ede6dd460de2774fc1858a8369329d3e081e4e3426c",
+    "rustc-1.96.0-aarch64-unknown-linux-gnu.tar.xz": "76b1a6e8dd1636e364d4bbba685485ff44eee5ff6434add089bab4c703c7e19d",
+    "rustc-1.96.0-x86_64-pc-windows-msvc.tar.xz": "cfba935dbd6d0deaf0a02339f9b6c0573b30f41697919ba7532b60ef2e6306b4",
+    "rustc-1.96.0-x86_64-unknown-linux-gnu.tar.xz": "7d7fa1d0cfb0fab71a956bb78f41107202c17f30ab56c45288e869a37fd9633d",
+    "rustfmt-1.96.0-aarch64-apple-darwin.tar.xz": "54812707d3e5d5af99070b524d27c10b204d23e81ef397c80b3a9bf2ddc1d1d7",
+    "rustfmt-1.96.0-aarch64-unknown-linux-gnu.tar.xz": "ef560d43d96a269e5b16bcf6f563321cf0d06ea5a26c3928ec98c939dcda6a1f",
+    "rustfmt-1.96.0-x86_64-pc-windows-msvc.tar.xz": "7ae6d141dfb844355c4756a41f39ed45b74ff9295fff86bd0bf9b559a83c5d5d",
+    "rustfmt-1.96.0-x86_64-unknown-linux-gnu.tar.xz": "9754ab68f1b8871f8a714548f66d8d44e91f6d904505882945b27e6e3eeb08e2",
+}
+
+rust_ext = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust_ext.toolchain(
+    edition = RUST_EDITION,
+    sha256s = RUST_SHA256S,
+    versions = [RUST_VERSION],
+)
+use_repo(rust_ext, "rust_toolchains")
+
+register_toolchains("@rust_toolchains//:all")
+
+###############################################################################
+# Rust Crates (crate_universe from Cargo.toml / Cargo.lock)
+###############################################################################
+
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.splicing_config(
+    repositories = ["crates"],
+    resolver_version = "2",
+)
+crate.from_cargo(
+    name = "crates",
+    cargo_lockfile = "//:Cargo.lock",
+    manifests = ["//:Cargo.toml"],
+    supported_platform_triples = [
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc",
+        "x86_64-unknown-linux-gnu",
+    ],
+)
+crate.annotation(
+    build_script_env = {
+        "GGML_AVX": "ON",
+        "GGML_AVX2": "ON",
+        "GGML_BMI2": "ON",
+        "GGML_F16C": "ON",
+        "GGML_FMA": "ON",
+        "GGML_NATIVE": "OFF",
+        "GGML_SSE42": "ON",
+        "WHISPER_DONT_GENERATE_BINDINGS": "1",
+    },
+    crate = "whisper-rs-sys",
+    repositories = ["crates"],
+)
+# rquickjs-core enables relative-path's `std` feature via a weak optional
+# dependency feature (`relative-path?/std`), which crate_universe omits when
+# another crate disables default features on relative-path.
+crate.annotation(
+    crate = "relative-path",
+    crate_features = ["std"],
+    repositories = ["crates"],
+)
+use_repo(crate, "crates")

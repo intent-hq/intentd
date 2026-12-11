@@ -1,0 +1,41 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "intent-app",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_name = "intent_app",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = [
+        "//crates/intent-core",
+        "//crates/intent-services",
+        "//crates/intent-svc-remote",
+        "//crates/intent-svc-runtime",
+        "//crates/intent-svc-transfer",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "intent_app_test",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    crate = ":intent-app",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = [
+        "//crates/intent-linear",
+        "//crates/intent-sentry",
+        "//crates/intent-sourcecontrol",
+        "//crates/intent-store",
+        "//crates/intent-transport",
+        "//crates/intentd-test-support",
+    ] + all_crate_deps(normal_dev = True),
+)

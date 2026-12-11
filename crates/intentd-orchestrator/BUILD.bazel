@@ -1,0 +1,44 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+_DEPS = [
+    "//crates/intent-app",
+    "//crates/intent-core",
+    "//crates/intent-git",
+    "//crates/intent-services",
+    "//crates/intent-store",
+    "//crates/intent-transport",
+] + all_crate_deps(normal = True)
+
+rust_library(
+    name = "intentd_orchestrator",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    aliases = aliases(),
+    crate_name = "intentd_orchestrator",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.0.0",
+    deps = _DEPS,
+)
+
+# Requires the `postgres` feature on intent-store; kept manual so default
+# workspace builds match `cargo build --workspace`.
+rust_binary(
+    name = "intentd-orchestrator",
+    srcs = ["src/main.rs"],
+    aliases = aliases(),
+    crate_features = ["postgres"],
+    crate_name = "intentd_orchestrator",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    tags = ["manual"],
+    version = "0.0.0",
+    deps = [":intentd_orchestrator"] + _DEPS,
+)
