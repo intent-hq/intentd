@@ -7,7 +7,9 @@ use intent_store::EventLink;
 use tokio::sync::{broadcast, mpsc};
 
 use super::super::fabric::{contract, EventFabric};
-use super::super::sequencer::{Outbound, RemoteBody, GAP_GRACE, POLL_INTERVAL};
+use super::super::sequencer::{
+    Outbound, RemoteBody, GAP_GRACE, POLL_INTERVAL, TAIL_CHECK_INTERVAL,
+};
 use super::testing::{event, FakeLog};
 use super::*;
 use crate::events::monitor_delivery::{BroadcastEvent, EnvelopeOrigin};
@@ -32,7 +34,7 @@ fn transient(id: &str) -> Arc<BroadcastEvent> {
 async fn fabric(log: &Arc<FakeLog>) -> (SequencedFabric, mpsc::Receiver<Outbound>) {
     let (tx, rx) = mpsc::channel(64);
     let fabric = SequencedFabric::new(64, tx, true);
-    fabric.start(log.clone()).await.unwrap();
+    fabric.start(log.clone(), "tenant-a".into()).await.unwrap();
     (fabric, rx)
 }
 
@@ -180,6 +182,75 @@ async fn a_disconnected_fabric_polls_the_log_and_reconnects_with_one_lost_marker
     );
 }
 
+/// The bus writer committed a batch but has not published it yet when a
+/// poll reads the row: the poll waits for the writer, so the event is
+/// placed once, from memory, as local (intentd#4368 review).
+#[tokio::test(start_paused = true)]
+async fn a_batch_published_after_the_log_read_is_placed_once_as_local() {
+    let warnings = crate::test_tracing::Warnings::default();
+    let _capture = warnings.install();
+    let log = Arc::new(FakeLog::default());
+    let (a, _a_out) = fabric(&log).await;
+    let (mut a_rx, ..) = a.receiver();
+    a.set_connected(false);
+    let ticket = a.commit_ticket();
+    let e1 = log.commit("e1", 1);
+    // Two polls: the first marks the head, the second would place e1. The
+    // writer then stalls for seconds.
+    tokio::time::sleep(POLL_INTERVAL * 8).await;
+    settle().await;
+    assert!(drain(&mut a_rx).is_empty(), "the poll waits for the writer");
+    a.publish(durable("e1", e1));
+    drop(ticket);
+    settle().await;
+    tokio::time::sleep(POLL_INTERVAL * 3).await;
+    settle().await;
+    assert_eq!(drain(&mut a_rx), ["e1"]);
+    let stalls = warnings.containing("waits for this process's writers");
+    assert_eq!(stalls.len(), 1, "one WARN per stall: {:?}", warnings.all());
+    assert!(stalls[0].contains("tenant-a"), "{stalls:?}");
+}
+
+/// The same for a domain write, which hands its events off while it holds
+/// the tenant's writer slot.
+#[tokio::test(start_paused = true)]
+async fn a_domain_write_handed_off_after_the_log_read_is_placed_once_as_local() {
+    let log = Arc::new(FakeLog::default());
+    let (a, _a_out) = fabric(&log).await;
+    let (mut a_rx, ..) = a.receiver();
+    a.set_connected(false);
+    let slot = log.hold_writer_slot();
+    let e1 = log.commit("e1", 1);
+    tokio::time::sleep(POLL_INTERVAL * 3).await;
+    settle().await;
+    assert!(drain(&mut a_rx).is_empty(), "the poll waits for the slot");
+    a.publish(durable("e1", e1));
+    drop(slot);
+    settle().await;
+    tokio::time::sleep(POLL_INTERVAL * 3).await;
+    settle().await;
+    assert_eq!(drain(&mut a_rx), ["e1"]);
+}
+
+/// Only the publisher lost its connection: its last durable event never
+/// reaches the connected receiver, and no later envelope names it, yet
+/// the receiver's tail checks place it from the log (intentd#4368 review).
+#[tokio::test(start_paused = true)]
+async fn a_last_event_of_a_disconnected_publisher_reaches_a_connected_receiver() {
+    let log = Arc::new(FakeLog::default());
+    let (a, a_out) = fabric(&log).await;
+    let (b, _b_out) = fabric(&log).await;
+    let _ab = hub(a_out, b.clone(), "proc-a", |out| out.oseq >= 2);
+    let (mut b_rx, ..) = b.receiver();
+    a.publish(durable("a1", log.commit("a1", 1)));
+    settle().await;
+    assert_eq!(drain(&mut b_rx), ["a1@proc-a"]);
+    a.publish(durable("a2", log.commit("a2", 2)));
+    tokio::time::sleep(TAIL_CHECK_INTERVAL * 2).await;
+    settle().await;
+    assert_eq!(drain(&mut b_rx), ["a2@log"]);
+}
+
 /// A fence requested while a local durable event waits for a missing
 /// remote one completes only after it.
 #[tokio::test(start_paused = true)]
@@ -204,7 +275,7 @@ async fn local_only_lanes_stay_local_and_overflow_spends_the_oseq() {
     let log = Arc::new(FakeLog::default());
     let (tx, mut out) = mpsc::channel(1);
     let a = SequencedFabric::new(64, tx, true);
-    a.start(log.clone()).await.unwrap();
+    a.start(log.clone(), "tenant-a".into()).await.unwrap();
     a.publish(Arc::new(BroadcastEvent::HistoryChanged("agent-1".into())));
     a.publish(transient("first"));
     a.publish(transient("overflow"));

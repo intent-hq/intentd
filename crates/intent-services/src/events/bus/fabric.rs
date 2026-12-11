@@ -74,9 +74,37 @@ pub(crate) trait EventFabric: Send + Sync + 'static {
     /// Number of live receivers.
     fn receiver_count(&self) -> usize;
 
+    /// Taken by the bus writer before it inserts a batch and dropped after
+    /// it published the batch: a networked fabric does not place a log
+    /// copy of a row this process may still publish itself.
+    fn commit_ticket(&self) -> CommitTicket {
+        CommitTicket::none()
+    }
+
     /// Envelopes not yet read by every live receiver.
     #[cfg(test)]
     fn undelivered(&self) -> usize;
+}
+
+/// See [`EventFabric::commit_ticket`]. Held while it lives.
+#[must_use]
+pub(crate) struct CommitTicket {
+    _guard: Option<Box<dyn Send + Sync>>,
+}
+
+impl CommitTicket {
+    /// A ticket that holds nothing back.
+    pub(crate) fn none() -> Self {
+        Self { _guard: None }
+    }
+
+    /// A ticket held until `guard` is dropped.
+    #[cfg(any(test, feature = "nats"))]
+    pub(crate) fn holding(guard: impl Send + Sync + 'static) -> Self {
+        Self {
+            _guard: Some(Box::new(guard)),
+        }
+    }
 }
 
 impl<T: EventFabric + ?Sized> EventFabric for Arc<T> {
@@ -90,6 +118,10 @@ impl<T: EventFabric + ?Sized> EventFabric for Arc<T> {
 
     fn receiver_count(&self) -> usize {
         (**self).receiver_count()
+    }
+
+    fn commit_ticket(&self) -> CommitTicket {
+        (**self).commit_ticket()
     }
 
     #[cfg(test)]

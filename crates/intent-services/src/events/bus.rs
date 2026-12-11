@@ -999,6 +999,9 @@ pub(crate) async fn flush_prepared<F, Fut, B>(
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Vec<(Event, intent_store::EventLink)>>>,
 {
+    // Held until the batch is published (or dropped): see
+    // `EventFabric::commit_ticket`.
+    let _ticket = broadcast_tx.commit_ticket();
     let started = tokio::time::Instant::now();
     let mut attempt = 1u32;
     let result = loop {
@@ -1198,7 +1201,9 @@ async fn delivery_task(
                         }
                         // A networked fabric lost envelopes from another
                         // process here: the same in-band marker as ring lag,
-                        // after the batch received before the loss.
+                        // after the batch received before the loss. A
+                        // consumer of local events only lost nothing.
+                        BroadcastEvent::Lost(_) if filter.local_origin_only => continue,
                         BroadcastEvent::Lost(n) => {
                             if !buffer.is_empty() {
                                 deadline = None;

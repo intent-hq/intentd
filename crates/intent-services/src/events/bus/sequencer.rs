@@ -28,9 +28,31 @@
 //! # Loss
 //!
 //! Each remote origin numbers its envelopes (`oseq`). A gap in that count,
-//! an undecodable message, a reconnect, or a repair past [`REPAIR_CAP`]
-//! places one local-only [`BroadcastEvent::Lost`] marker; consecutive
-//! markers merge. Durable events are never lost: the log fills them in.
+//! an undecodable message, a reconnect, a transport that dropped messages
+//! ([`Sequencer::set_lagged`]), a reference whose row is gone, or a repair
+//! past [`REPAIR_CAP`] places one local-only [`BroadcastEvent::Lost`]
+//! marker. Markers are never merged: a receiver registered between two
+//! must still see the second. Durable events are never lost: the log
+//! fills them in.
+//!
+//! # Tail checks
+//!
+//! A durable event whose envelope never arrives and that no later envelope
+//! names as `prev` (the publisher's last event before it lost its
+//! connection or crashed) would wait forever. So the log's head is read on
+//! a timer: every [`POLL_INTERVAL`] while the transport is disconnected
+//! (and twice after a reconnect or a lag), every [`TAIL_CHECK_INTERVAL`]
+//! otherwise. Each read places the events up to the head the read before
+//! saw ([`Sequencer::polled`]), so an envelope still on its way wins over
+//! the log copy.
+//!
+//! # Local commits
+//!
+//! The caller must not hand [`Sequencer::apply_log`] a page until every
+//! event of this process that the page holds has been published
+//! ([`Sequencer::local`]): the event is then held (placed from memory,
+//! with its full payload and local origin) or already placed. A log copy
+//! is only ever placed for another process's event.
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,6 +73,15 @@ pub(crate) const GAP_GRACE: Duration = Duration::from_millis(50);
 /// places only events an earlier poll already saw (see
 /// [`Sequencer::polled`]), so a remote event arrives within two intervals.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How often the log's head is read while the transport is connected, for
+/// a last event whose envelope never arrived: it is placed within two
+/// intervals.
+pub(crate) const TAIL_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Fast polls after a reconnect or a lag, so the events of the outage are
+/// placed within two [`POLL_INTERVAL`]s.
+const FAST_POLLS: u8 = 2;
 
 /// Envelopes that may wait across all queues before the sequencer repairs
 /// from the log at once.
@@ -106,8 +137,8 @@ pub(crate) enum Work {
     /// Read `events_after(after)` up to and including `upto`, then hand
     /// each page to [`Sequencer::apply_log`].
     Repair { after: EventSeq, upto: EventSeq },
-    /// The transport is disconnected (or just reconnected): read the log's
-    /// head seq, run `repair` if set, then call [`Sequencer::polled`].
+    /// A poll or tail check: read the log's head seq, run `repair` if set,
+    /// then call [`Sequencer::polled`].
     Poll {
         repair: Option<(EventSeq, EventSeq)>,
     },
@@ -185,8 +216,8 @@ struct Poll {
     next: Instant,
     /// The log's head seq at the previous poll.
     mark: Option<EventSeq>,
-    /// Polls left after a reconnect; `None` while disconnected.
-    rounds_left: Option<u8>,
+    /// Polls at [`POLL_INTERVAL`] left after a reconnect or a lag.
+    fast: u8,
 }
 
 /// See the module docs.
@@ -202,10 +233,8 @@ pub(crate) struct Sequencer {
     gap_target: Option<EventSeq>,
     /// Repair without waiting out [`GAP_GRACE`].
     repair_now: bool,
-    /// The last envelope placed was a [`BroadcastEvent::Lost`] marker.
-    last_lost: bool,
     connected: bool,
-    poll: Option<Poll>,
+    poll: Poll,
 }
 
 impl Sequencer {
@@ -220,13 +249,16 @@ impl Sequencer {
             gap_since: None,
             gap_target: None,
             repair_now: false,
-            last_lost: false,
             connected,
-            poll: (!connected).then_some(Poll {
-                next: now,
+            poll: Poll {
+                next: if connected {
+                    now + TAIL_CHECK_INTERVAL
+                } else {
+                    now
+                },
                 mark: None,
-                rounds_left: None,
-            }),
+                fast: 0,
+            },
         }
     }
 
@@ -388,19 +420,23 @@ impl Sequencer {
         }
         self.connected = connected;
         if connected {
-            self.place(Entry::Envelope(Arc::new(BroadcastEvent::Lost(1))), ring);
-            if let Some(poll) = &mut self.poll {
-                poll.next = now;
-                poll.rounds_left = Some(2);
-            }
+            self.set_lagged(ring, now);
         } else {
-            let mark = self.poll.as_ref().and_then(|poll| poll.mark);
-            self.poll = Some(Poll {
-                next: now,
-                mark,
-                rounds_left: None,
-            });
+            self.poll.next = now;
         }
+    }
+
+    /// The transport dropped messages for this process (a slow consumer):
+    /// place one [`BroadcastEvent::Lost`] marker and poll twice, so the
+    /// dropped durable events are placed even when no later envelope
+    /// names them. The marker stands for every envelope missed so far, so
+    /// each origin's next `oseq` starts a new count instead of placing a
+    /// second marker for the same loss.
+    pub(crate) fn set_lagged(&mut self, ring: &impl Ring, now: Instant) {
+        self.remote_oseq.clear();
+        self.place(Entry::Envelope(Arc::new(BroadcastEvent::Lost(1))), ring);
+        self.poll.next = now;
+        self.poll.fast = FAST_POLLS;
     }
 
     /// The log read due at `now`, if any.
@@ -414,7 +450,7 @@ impl Sequencer {
                 });
             }
         }
-        let poll = self.poll.as_ref()?;
+        let poll = &self.poll;
         (now >= poll.next).then(|| Work::Poll {
             repair: poll
                 .mark
@@ -432,7 +468,7 @@ impl Sequencer {
                 since + GAP_GRACE
             }
         });
-        let poll = self.cursor.and(self.poll.as_ref()).map(|poll| poll.next);
+        let poll = self.cursor.map(|_| self.poll.next);
         match (gap, poll) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -440,19 +476,18 @@ impl Sequencer {
     }
 
     /// A poll read the log's `head` seq. The next poll places events up to
-    /// it: anything this process committed by now is on the ring by then,
-    /// so a poll never places a local event as a log copy ahead of its
-    /// publisher.
+    /// it, so an envelope on its way has one interval to arrive first.
     pub(crate) fn polled(&mut self, head: EventSeq, now: Instant) {
-        let Some(poll) = &mut self.poll else { return };
+        let poll = &mut self.poll;
         poll.mark = Some(poll.mark.map_or(head, |mark| mark.max(head)));
-        poll.next = now + POLL_INTERVAL;
-        if let Some(rounds) = &mut poll.rounds_left {
-            *rounds = rounds.saturating_sub(1);
-            if *rounds == 0 {
-                self.poll = None;
-            }
-        }
+        let fast = !self.connected || poll.fast > 0;
+        poll.fast = poll.fast.saturating_sub(1);
+        poll.next = now
+            + if fast {
+                POLL_INTERVAL
+            } else {
+                TAIL_CHECK_INTERVAL
+            };
     }
 
     /// Place one page of a log read (`events_after`, in seq order) up to
@@ -460,7 +495,12 @@ impl Sequencer {
     /// memory (full payload, true origin); the rest as log copies. When the
     /// page reaches `upto` or the log is `exhausted`, the cursor moves to
     /// `upto`: every event up to it is committed, so a missing row was
-    /// removed by retention.
+    /// removed by retention. A waiting envelope of such a row is placed
+    /// from memory; a waiting reference (whose payload only the row had)
+    /// becomes a [`BroadcastEvent::Lost`] marker.
+    ///
+    /// Every event of this process in `page` must have been published
+    /// first (see the module docs).
     pub(crate) fn apply_log(
         &mut self,
         page: Vec<(Event, EventSeq)>,
@@ -502,10 +542,44 @@ impl Sequencer {
         match last {
             Some(last) if !reached && last != upto && !exhausted => LogProgress::More(last),
             _ => {
+                self.settle_missing(upto, ring, now);
                 self.cursor = Some(self.cursor.map_or(upto, |cursor| cursor.max(upto)));
                 self.drain(ring, now);
                 LogProgress::Done
             }
+        }
+    }
+
+    /// Place, in seq order, the waiting heads whose row a finished log read
+    /// up to `upto` did not return.
+    fn settle_missing(&mut self, upto: EventSeq, ring: &impl Ring, now: Instant) {
+        loop {
+            let cursor = self.cursor;
+            let missing = self
+                .queues
+                .iter()
+                .filter_map(|(source, queue)| {
+                    let (seq, _) = queue.front()?.chained()?;
+                    (cursor.is_none_or(|cursor| seq > cursor) && seq <= upto)
+                        .then(|| (seq, source.clone()))
+                })
+                .min();
+            let Some((seq, source)) = missing else { return };
+            let entry = self
+                .queues
+                .get_mut(&source)
+                .and_then(VecDeque::pop_front)
+                .expect("head");
+            match entry {
+                Entry::Reference(..) => {
+                    self.place(Entry::Envelope(Arc::new(BroadcastEvent::Lost(1))), ring);
+                }
+                entry => {
+                    self.place(entry, ring);
+                }
+            }
+            self.cursor = Some(self.cursor.map_or(seq, |cursor| cursor.max(seq)));
+            self.drain(ring, now);
         }
     }
 
@@ -521,15 +595,6 @@ impl Sequencer {
     fn place(&mut self, entry: Entry, ring: &impl Ring) -> bool {
         match entry {
             Entry::Envelope(envelope) => {
-                if matches!(envelope.as_ref(), BroadcastEvent::Lost(_)) {
-                    if self.last_lost {
-                        return false;
-                    }
-                    self.last_lost = true;
-                    ring.place(envelope);
-                    return false;
-                }
-                self.last_lost = false;
                 let seq = match envelope.as_ref() {
                     BroadcastEvent::Public(_, Some(link), _) if link.prev.is_some() => {
                         Some(link.seq)

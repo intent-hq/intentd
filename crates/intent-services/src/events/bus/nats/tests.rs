@@ -201,6 +201,61 @@ async fn two_fabrics_on_one_nats_server_see_each_others_durable_events_in_seq_or
     }
 }
 
+/// Two buses of one tenant on one connection (a replica that claimed its
+/// tenant keeps serving beside the new owner): `no_echo` keeps NATS from
+/// returning their envelopes, so they hand them to each other in process,
+/// and another process still gets each once (intentd#4368 review).
+#[tokio::test]
+async fn two_buses_of_a_tenant_on_one_connection_see_each_others_events() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let log = Arc::new(FakeLog::default());
+    let tenant = tenant();
+    let shared = link(&server.url(), "proc-a").await;
+    let owner = start(log.clone(), &shared, &tenant).await.unwrap();
+    let replica = start(log.clone(), &shared, &tenant).await.unwrap();
+    let other = start(log.clone(), &link(&server.url(), "proc-b").await, &tenant)
+        .await
+        .unwrap();
+    let (mut owner_rx, ..) = owner.receiver();
+    let (mut replica_rx, ..) = replica.receiver();
+    let (mut other_rx, ..) = other.receiver();
+    owner.publish(durable("o1", log.commit("o1", 1)));
+    owner.publish(transient("o-delta"));
+    replica.publish(durable("r2", log.commit("r2", 2)));
+    // Durable events in seq order and each bus's events in its order; the
+    // owner's transient and the replica's durable event are unordered.
+    for (who, seen, want) in [
+        (
+            "owner",
+            take(&mut owner_rx, 3).await,
+            ["o1", "o-delta", "r2@remote"],
+        ),
+        (
+            "replica",
+            take(&mut replica_rx, 3).await,
+            ["o1@remote", "o-delta@remote", "r2"],
+        ),
+        (
+            "other",
+            take(&mut other_rx, 3).await,
+            ["o1@remote", "o-delta@remote", "r2@remote"],
+        ),
+    ] {
+        assert!(
+            position(&seen, "o1") < position(&seen, "o-delta")
+                && position(&seen, "o1") < position(&seen, "r2"),
+            "{who}: {seen:?}"
+        );
+        let mut sorted = seen.clone();
+        sorted.sort();
+        let mut want: Vec<String> = want.iter().map(|s| (*s).to_owned()).collect();
+        want.sort();
+        assert_eq!(sorted, want, "{who}: each event once, with its origin");
+    }
+}
+
 /// A durable event whose envelope never reached NATS (its publisher
 /// crashed after the commit) is filled from the log.
 #[tokio::test]

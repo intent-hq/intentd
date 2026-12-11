@@ -9,6 +9,11 @@
 //! and then, numbered, to NATS; the other processes' envelopes join them in
 //! seq order, with gaps read from the log on the primary.
 //!
+//! Every bus has its own origin (the process's plus a bus number). The
+//! connection is `no_echo`, so two buses of one tenant in this process (a
+//! replica that claimed its tenant keeps serving beside the new owner)
+//! hand each other their envelopes in process, numbered as on the wire.
+//!
 //! Behind the `nats` feature, which only `intentd-orchestrator` turns on:
 //! the desktop daemon never links the client.
 mod wire;
@@ -16,6 +21,7 @@ mod wire;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,7 +30,7 @@ use intent_core::{Error, Result};
 use tokio::sync::{mpsc, watch};
 
 use super::sequenced::{EventLog, SequencedFabric, WeakSequencedFabric};
-use super::sequencer::Outbound;
+use super::sequencer::{Outbound, RemoteBody};
 use super::{BroadcastEvent, BROADCAST_CAPACITY};
 
 /// Envelopes waiting for the NATS publisher, per tenant. Past it an
@@ -118,28 +124,53 @@ fn is_loopback(host: &str) -> bool {
 /// The tenant fabrics of one connection, told about its state.
 #[derive(Default)]
 struct Fabrics {
-    fabrics: Mutex<Vec<WeakSequencedFabric>>,
+    fabrics: Mutex<Vec<Registered>>,
+    /// The number of the next bus, for its origin.
+    next: AtomicU64,
+}
+
+#[derive(Clone)]
+struct Registered {
+    tenant: Arc<str>,
+    origin: Arc<str>,
+    fabric: WeakSequencedFabric,
 }
 
 impl Fabrics {
-    fn add(&self, fabric: WeakSequencedFabric) {
+    fn add(&self, registered: Registered) {
         let mut fabrics = self.fabrics.lock().expect("nats fabrics");
-        fabrics.retain(|fabric| fabric.upgrade().is_some());
-        fabrics.push(fabric);
+        fabrics.retain(|entry| entry.fabric.upgrade().is_some());
+        fabrics.push(registered);
+    }
+
+    fn live(&self) -> Vec<(Registered, SequencedFabric)> {
+        let mut fabrics = self.fabrics.lock().expect("nats fabrics");
+        fabrics.retain(|entry| entry.fabric.upgrade().is_some());
+        fabrics
+            .iter()
+            .filter_map(|entry| Some((entry.clone(), entry.fabric.upgrade()?)))
+            .collect()
     }
 
     fn set_connected(&self, connected: bool) {
-        let live: Vec<SequencedFabric> = {
-            let mut fabrics = self.fabrics.lock().expect("nats fabrics");
-            fabrics.retain(|fabric| fabric.upgrade().is_some());
-            fabrics
-                .iter()
-                .filter_map(WeakSequencedFabric::upgrade)
-                .collect()
-        };
-        for fabric in live {
+        for (_, fabric) in self.live() {
             fabric.set_connected(connected);
         }
+    }
+
+    fn set_lagged(&self) {
+        for (_, fabric) in self.live() {
+            fabric.set_lagged();
+        }
+    }
+
+    /// The other live buses of `tenant` in this process.
+    fn siblings(&self, tenant: &str, origin: &str) -> Vec<SequencedFabric> {
+        self.live()
+            .into_iter()
+            .filter(|(entry, _)| *entry.tenant == *tenant && *entry.origin != *origin)
+            .map(|(_, fabric)| fabric)
+            .collect()
     }
 }
 
@@ -154,9 +185,9 @@ pub struct NatsLink {
 }
 
 impl NatsLink {
-    /// Connect as process `instance`. The origin of this process's
-    /// envelopes is `instance` plus a random boot nonce, so two processes
-    /// never share one. Waits briefly for the first connection; when NATS
+    /// Connect as process `instance`. The origin of this process is
+    /// `instance` plus a random boot nonce, so two processes never share
+    /// one; each bus adds its number to it. Waits briefly for the first connection; when NATS
     /// is unreachable it logs a WARN and returns anyway, and the client
     /// keeps retrying in the background (degraded: local events as usual,
     /// other processes' durable events from the log).
@@ -242,10 +273,15 @@ fn on_event(event: &async_nats::Event, fabrics: &Fabrics, state: &watch::Sender<
             state.send_replace(false);
             fabrics.set_connected(false);
         }
-        // The server dropped messages for this subscriber: the oseq gaps
-        // and the event chain recover them.
+        // The server dropped messages for this process: the oseq gaps show
+        // most, the event chain and fast polls recover the durable ones
+        // (also a last one no later envelope names).
         async_nats::Event::SlowConsumer(sid) => {
-            tracing::warn!(sid, "NATS slow consumer: messages dropped");
+            tracing::warn!(
+                sid,
+                "NATS slow consumer: messages dropped; reading the event log"
+            );
+            fabrics.set_lagged();
         }
         other => tracing::info!(event = %other, "NATS event"),
     }
@@ -264,37 +300,59 @@ pub(crate) async fn start(
         .subscribe(subject.clone())
         .await
         .map_err(|e| Error::Internal(format!("NATS subscribe {subject}: {e}")))?;
+    // The server knows the subscription before the cursor is read, so an
+    // envelope of an event after the cursor reaches it. While NATS is down
+    // the flush fails; the reconnect then resubscribes, and the log polls
+    // cover the gap.
+    if link.is_connected() {
+        match tokio::time::timeout(FIRST_CONNECT_WAIT, link.client.flush()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, subject, "NATS flush after subscribe failed"),
+            Err(_) => tracing::warn!(subject, "NATS flush after subscribe timed out"),
+        }
+    }
     let (tx, rx) = mpsc::channel(OUTBOUND_CAPACITY);
     let fabric = SequencedFabric::new(BROADCAST_CAPACITY, tx, link.is_connected());
-    link.fabrics.add(fabric.downgrade());
+    let tenant: Arc<str> = tenant.into();
+    let bus = link.fabrics.next.fetch_add(1, Ordering::Relaxed);
+    let origin: Arc<str> = format!("{}/{bus}", link.origin).into();
+    link.fabrics.add(Registered {
+        tenant: Arc::clone(&tenant),
+        origin: Arc::clone(&origin),
+        fabric: fabric.downgrade(),
+    });
     // A state change between `new` and `add` is not lost.
     fabric.set_connected(link.is_connected());
-    let tenant: Arc<str> = tenant.into();
     intent_core::spawn_daemon(receive(
         subscriber,
         fabric.downgrade(),
         fabric.closed(),
-        Arc::clone(&link.origin),
+        format!("{}/", link.origin),
         Arc::clone(&tenant),
     ));
     intent_core::spawn_daemon(publish(
         rx,
-        link.client.clone(),
-        subject,
-        Arc::clone(&link.origin),
-        tenant,
+        Sender {
+            client: link.client.clone(),
+            connected: link.connected.clone(),
+            fabrics: Arc::clone(&link.fabrics),
+            subject,
+            origin,
+            tenant: Arc::clone(&tenant),
+        },
     ));
-    fabric.start(log).await?;
+    fabric.start(log, tenant).await?;
     Ok(fabric)
 }
 
 /// Receive the tenant's envelopes from the other processes until the
-/// fabric is dropped (which unsubscribes).
+/// fabric is dropped (which unsubscribes). Envelopes of this process
+/// (origins starting with `own`) come from its buses in process.
 async fn receive(
     mut subscriber: async_nats::Subscriber,
     fabric: WeakSequencedFabric,
     closed: impl std::future::Future<Output = ()>,
-    own: Arc<str>,
+    own: String,
     tenant: Arc<str>,
 ) {
     tokio::pin!(closed);
@@ -310,7 +368,7 @@ async fn receive(
             .as_ref()
             .and_then(|headers| headers.get(wire::ORIGIN_HEADER))
             .map(async_nats::HeaderValue::as_str);
-        if header == Some(&*own) {
+        if header.is_some_and(|origin| origin.starts_with(&own)) {
             continue;
         }
         let Some((head, body)) = wire::decode(&message.payload) else {
@@ -329,7 +387,7 @@ async fn receive(
             );
             continue;
         }
-        if *head.origin == *own {
+        if head.origin.starts_with(&own) {
             continue;
         }
         let Some(fabric) = fabric.upgrade() else {
@@ -348,17 +406,34 @@ async fn receive(
     let _ = subscriber.unsubscribe().await;
 }
 
-/// Send this process's envelopes for the tenant, in `oseq` order, until
-/// the fabric is dropped. An envelope over the server's payload limit goes
-/// as a reference when durable (receivers read the row) and is skipped
-/// when transient (receivers see the gap).
-async fn publish(
-    mut rx: mpsc::Receiver<Outbound>,
+/// What a bus's publisher sends with.
+struct Sender {
     client: async_nats::Client,
+    connected: watch::Receiver<bool>,
+    fabrics: Arc<Fabrics>,
     subject: String,
+    /// This bus's origin.
     origin: Arc<str>,
     tenant: Arc<str>,
-) {
+}
+
+/// Send one bus's envelopes for the tenant, in `oseq` order, until the
+/// fabric is dropped: to the other buses of the tenant in this process,
+/// then to NATS. While NATS is disconnected an envelope is not sent there
+/// (the client would send it late, after the reconnect's Lost marker);
+/// receivers see the gap and read durable events from the log. An
+/// envelope over the server's payload limit goes as a reference when
+/// durable (receivers read the row) and is skipped when transient
+/// (receivers see the gap).
+async fn publish(mut rx: mpsc::Receiver<Outbound>, sender: Sender) {
+    let Sender {
+        client,
+        connected,
+        fabrics,
+        subject,
+        origin,
+        tenant,
+    } = sender;
     let mut headers = async_nats::HeaderMap::new();
     headers.insert(wire::ORIGIN_HEADER, &*origin);
     let mut warned: Option<tokio::time::Instant> = None;
@@ -366,6 +441,16 @@ async fn publish(
         let BroadcastEvent::Public(event, link, _) = out.envelope.as_ref() else {
             continue;
         };
+        for sibling in fabrics.siblings(&tenant, &origin) {
+            sibling.receive(
+                &origin,
+                out.oseq,
+                RemoteBody::Event(Box::new(event.clone()), *link),
+            );
+        }
+        if !*connected.borrow() {
+            continue;
+        }
         let limit = match client.server_info().max_payload {
             0 => DEFAULT_MAX_PAYLOAD,
             max => max,

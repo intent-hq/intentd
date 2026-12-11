@@ -280,10 +280,14 @@ async fn an_oseq_gap_places_one_lost_marker() {
     seq.remote(&origin("b"), 3, transient("t3"), &ring, now);
     seq.remote(&origin("b"), 4, transient("t4"), &ring, now);
     assert_eq!(ring.seen(), ["t1@b", "LOST(2)", "t4@b"]);
-    // An undecodable message counts as lost; a gap right after merges.
+    // An undecodable message counts as lost; a gap right after is a
+    // second marker (markers never merge).
     seq.remote(&origin("b"), 5, RemoteBody::Undecodable, &ring, now);
     seq.remote(&origin("b"), 7, transient("t7"), &ring, now);
-    assert_eq!(ring.seen(), ["t1@b", "LOST(2)", "t4@b", "LOST(1)", "t7@b"]);
+    assert_eq!(
+        ring.seen(),
+        ["t1@b", "LOST(2)", "t4@b", "LOST(1)", "LOST(1)", "t7@b"]
+    );
 }
 
 /// Design case 6: a fence requested while local envelopes wait completes
@@ -444,13 +448,18 @@ async fn a_disconnected_sequencer_polls_the_log_one_round_behind() {
     assert_eq!(ring.seen(), ["r11@log", "l12"]);
 }
 
-/// A reconnect places one lost marker and polls twice more, then stops.
+/// A reconnect places one lost marker and polls twice more at the fast
+/// interval, then falls back to tail checks.
 #[tokio::test(start_paused = true)]
 async fn a_reconnect_places_one_lost_marker_and_catches_up() {
     let ring = TestRing::default();
     let mut log = FakeLog::default();
     let mut seq = started(10, &ring);
-    assert_eq!(seq.next_wake(), None, "a connected sequencer does not poll");
+    assert_eq!(
+        seq.next_wake(),
+        Some(Instant::now() + TAIL_CHECK_INTERVAL),
+        "a connected sequencer checks the tail"
+    );
     seq.set_connected(false, &ring, Instant::now());
     run_due(&mut seq, &mut log, &ring);
     log.commit("r11", 11);
@@ -460,7 +469,114 @@ async fn a_reconnect_places_one_lost_marker_and_catches_up() {
     tokio::time::advance(POLL_INTERVAL).await;
     run_due(&mut seq, &mut log, &ring);
     assert_eq!(ring.seen(), ["LOST(1)", "r11@log"]);
-    assert_eq!(seq.next_wake(), None, "polling stopped");
+    tokio::time::advance(POLL_INTERVAL).await;
+    run_due(&mut seq, &mut log, &ring);
+    assert_eq!(
+        seq.next_wake(),
+        Some(Instant::now() + TAIL_CHECK_INTERVAL),
+        "back to tail checks"
+    );
+}
+
+/// A publisher that lost its connection (or crashed) right after its last
+/// event: no envelope ever names it, yet a connected receiver places it
+/// from the log within two tail checks.
+#[tokio::test(start_paused = true)]
+async fn a_connected_sequencer_places_a_last_event_whose_envelope_never_came() {
+    let ring = TestRing::default();
+    let mut log = FakeLog::default();
+    let mut seq = started(10, &ring);
+    log.commit("r11", 11);
+    tokio::time::advance(TAIL_CHECK_INTERVAL).await;
+    run_due(&mut seq, &mut log, &ring);
+    assert!(
+        ring.seen().is_empty(),
+        "the first check only marks the head"
+    );
+    tokio::time::advance(TAIL_CHECK_INTERVAL).await;
+    run_due(&mut seq, &mut log, &ring);
+    assert_eq!(ring.seen(), ["r11@log"]);
+}
+
+/// An envelope that arrives within one tail-check interval of its commit
+/// is placed from memory, not as a log copy.
+#[tokio::test(start_paused = true)]
+async fn a_tail_check_leaves_an_envelope_on_its_way_one_interval() {
+    let ring = TestRing::default();
+    let mut log = FakeLog::default();
+    let mut seq = started(10, &ring);
+    log.commit("r11", 11);
+    tokio::time::advance(TAIL_CHECK_INTERVAL).await;
+    run_due(&mut seq, &mut log, &ring);
+    seq.remote(
+        &origin("b"),
+        1,
+        durable("r11", 11, 10),
+        &ring,
+        Instant::now(),
+    );
+    tokio::time::advance(TAIL_CHECK_INTERVAL).await;
+    run_due(&mut seq, &mut log, &ring);
+    assert_eq!(ring.seen(), ["r11@b"]);
+}
+
+/// The transport dropped messages: one lost marker, and the dropped last
+/// event is placed within two fast polls although no envelope names it.
+#[tokio::test(start_paused = true)]
+async fn a_lag_places_one_lost_marker_and_polls_fast() {
+    let ring = TestRing::default();
+    let mut log = FakeLog::default();
+    let mut seq = started(10, &ring);
+    log.commit("r11", 11);
+    seq.remote(&origin("b"), 1, transient("t1"), &ring, Instant::now());
+    seq.set_lagged(&ring, Instant::now());
+    run_due(&mut seq, &mut log, &ring);
+    tokio::time::advance(POLL_INTERVAL).await;
+    run_due(&mut seq, &mut log, &ring);
+    seq.remote(&origin("b"), 5, transient("t5"), &ring, Instant::now());
+    assert_eq!(
+        ring.seen(),
+        ["t1@b", "LOST(1)", "r11@log", "t5@b"],
+        "the marker covers b's missed envelopes"
+    );
+}
+
+/// Two losses are two markers: a receiver registered between them must see
+/// the second.
+#[tokio::test(start_paused = true)]
+async fn lost_markers_are_never_merged() {
+    let ring = TestRing::default();
+    let mut seq = started(10, &ring);
+    let now = Instant::now();
+    seq.remote(&origin("b"), 1, transient("t1"), &ring, now);
+    seq.remote(&origin("b"), 3, RemoteBody::Undecodable, &ring, now);
+    assert_eq!(ring.seen(), ["t1@b", "LOST(1)", "LOST(1)"]);
+}
+
+/// A reference whose row retention removed before the repair read it: its
+/// payload is gone, so it is lost, not silently dropped; a held envelope
+/// whose row is gone is placed from memory.
+#[tokio::test(start_paused = true)]
+async fn a_held_entry_whose_row_is_gone_is_placed_or_lost() {
+    let ring = TestRing::default();
+    let mut log = FakeLog::default();
+    let mut seq = started(10, &ring);
+    log.commit("r14", 14);
+    let now = Instant::now();
+    seq.remote(
+        &origin("b"),
+        1,
+        RemoteBody::Reference(link(12, 11)),
+        &ring,
+        now,
+    );
+    seq.remote(&origin("c"), 1, durable("c13", 13, 12), &ring, now);
+    seq.remote(&origin("c"), 2, durable("c15", 15, 14), &ring, now);
+    run_due(&mut seq, &mut log, &ring);
+    tokio::time::advance(GAP_GRACE).await;
+    run_due(&mut seq, &mut log, &ring);
+    assert_eq!(ring.seen(), ["LOST(1)", "c13@c", "r14@log", "c15@c"]);
+    assert_eq!(seq.cursor(), Some(15));
 }
 
 /// A long repair reads in pages and fills every hole in seq order, using
