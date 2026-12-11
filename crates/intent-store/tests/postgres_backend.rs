@@ -12,6 +12,8 @@
 //! store's `rls_guard` mode works with them, for a later production opt-in.
 #![cfg(feature = "postgres")]
 
+#[path = "postgres_backend/agent_counts.rs"]
+mod agent_counts;
 #[path = "postgres_backend/agent_messages.rs"]
 mod agent_messages;
 #[path = "postgres_backend/agents.rs"]

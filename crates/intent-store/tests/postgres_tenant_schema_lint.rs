@@ -43,9 +43,15 @@ const SQLITE_BASELINE_LAST: u32 = 196;
 const GIN_EXCEPTIONS: &[&str] = &["agent_message_search_tsv", "note_search_tsv"];
 
 /// Tables keyed by the tenant alone (`PRIMARY KEY (tenant_id)`): one row
-/// per tenant (`tenant_config`: the tenant's one settings document).
+/// per tenant (`tenant_config`: the tenant's one settings document;
+/// `tenant_agent_counts`: its owner's published agent counts).
 /// Every other table's key leads with `tenant_id` and has more.
-const ONE_ROW_PER_TENANT: &[&str] = &["queue_order_tag", "tenant_config", "tenant_writer"];
+const ONE_ROW_PER_TENANT: &[&str] = &[
+    "queue_order_tag",
+    "tenant_agent_counts",
+    "tenant_config",
+    "tenant_writer",
+];
 
 /// Postgres-only columns that export never reads: the tenant key, the
 /// rowid order (`row_seq`) and the multi-process claim leases.

@@ -273,6 +273,9 @@ struct UsageSample {
     local_v6: Vec<String>,
     names: Option<(String, String)>,
     workspaces_disk: Option<(u64, u64)>,
+    /// A replica's read of the owner's live agent counts
+    /// (`crate::agent_counts`); `None` reports 0.
+    owner_counts: Option<intent_store::AgentCounts>,
 }
 
 /// The `(available, total)` bytes of the mounted volume holding `root`
@@ -301,6 +304,7 @@ const ROUTES_EVERY: u32 = 10;
 async fn sample_usage(
     sample: Arc<std::sync::Mutex<UsageSample>>,
     workspaces_root: Option<PathBuf>,
+    replica_store: Option<intent_store::Store>,
     mut stopped: tokio::sync::watch::Receiver<bool>,
 ) {
     let process = sysinfo::System::new()
@@ -353,12 +357,17 @@ async fn sample_usage(
             (usage, load_average, routes)
         })
         .await;
+        let owner_counts = match &replica_store {
+            Some(store) => crate::agent_counts::read_owner_counts(store, USAGE_INTERVAL).await,
+            None => None,
+        };
         let Ok((usage, load_average, routes)) = read else {
             continue;
         };
         let mut sample = sample
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sample.owner_counts = owner_counts;
         if let Some((cpu, memory)) = usage {
             sample.cpu_percent = cpu;
             sample.memory_bytes = memory;
@@ -380,14 +389,22 @@ impl StatusControl {
         let ws = ws.as_deref();
         let tcp = port.is_some();
         // Agents run only on other machines; a local manager, if any, is
-        // counted as `intentd` counts its own. A replica hosts no agents and
-        // its agent manager is not the tenant's, so it reports none.
+        // counted as `intentd` counts its own. A replica's agent manager is
+        // not the tenant's: it reports the owner's published counts.
         let services = self.services.upgrade();
         let manager = services
             .as_ref()
             .filter(|s| !s.is_replica())
             .and_then(|s| s.agent_manager());
-        let (cpu_percent, load_average, memory_bytes, local_ips, names, workspaces_disk) = {
+        let (
+            cpu_percent,
+            load_average,
+            memory_bytes,
+            local_ips,
+            names,
+            workspaces_disk,
+            owner_counts,
+        ) = {
             let sample = self
                 .sample
                 .lock()
@@ -407,8 +424,19 @@ impl StatusControl {
                 local_ips,
                 sample.names.clone(),
                 sample.workspaces_disk,
+                sample.owner_counts,
             )
         };
+        // A replica reports the owner's counts, as the owner last published
+        // them (`crate::agent_counts`); 0 when none are live.
+        let counts = match &manager {
+            Some(manager) => crate::agent_counts::counts_of(manager),
+            None if services.as_ref().is_some_and(|s| s.is_replica()) => {
+                owner_counts.unwrap_or_default()
+            }
+            None => intent_store::AgentCounts::default(),
+        };
+        let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
         let (hostname, pretty_hostname) = names.unwrap_or_else(|| {
             (
                 self.host.hostname.clone(),
@@ -422,13 +450,13 @@ impl StatusControl {
             port,
             clients: ws.map_or(0, WsApiServer::client_count),
             // The cap is this host's: agents on machines use theirs.
-            agents: manager.as_ref().map_or(0, |m| m.registry().local_size()),
+            agents: count(counts.agents),
             fingerprint: ws.and_then(|ws| ws.fingerprint().map(str::to_owned)),
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
             // A server process: no display of its own.
             has_display: false,
-            max_agents: manager.as_ref().map_or(0, |m| m.registry().cap()),
+            max_agents: count(counts.max_agents),
             version: self.daemon_version().to_owned(),
             build_commit: intent_transport::BUILD_COMMIT.map(str::to_owned),
             uptime_seconds: self.started.elapsed().as_secs(),
@@ -456,7 +484,7 @@ impl StatusControl {
             fd_limit: intent_core::fd_limit::soft_limit(),
             // No sitter supervises the orchestrator.
             update_supported: false,
-            busy_agents: manager.as_ref().map_or(0, |m| m.list_busy().len()),
+            busy_agents: count(counts.busy_agents),
             idle_update_check: intent_transport::IdleUpdateCheckStatus::default(),
             remote_links: Some(intent_transport::RemoteLinks {
                 backends: 0,
@@ -874,6 +902,7 @@ pub async fn start_client_listeners_with_public_hosts(
     tokio::spawn(sample_usage(
         sample,
         services.configured_workspaces_root().map(Path::to_path_buf),
+        services.is_replica().then(|| services.store().clone()),
         stop.stopped.subscribe(),
     ));
     Ok(ClientListeners {

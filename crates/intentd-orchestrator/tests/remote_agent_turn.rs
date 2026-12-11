@@ -406,6 +406,16 @@ impl RunningTurn {
     /// its Postgres `tenant_config` row, which serving reads (never a
     /// `config.toml`). An empty `config` writes no row.
     async fn start_with(pool: PgPool, tenant: &str, config: &str) -> Option<Self> {
+        Self::start_timed(pool, tenant, config, lease_timing()).await
+    }
+
+    /// [`Self::start_with`], serving the tenant on `timing`.
+    async fn start_timed(
+        pool: PgPool,
+        tenant: &str,
+        config: &str,
+        timing: intentd_orchestrator::serve::LeaseTiming,
+    ) -> Option<Self> {
         if intent_providers_missing_git() {
             return None;
         }
@@ -421,7 +431,7 @@ impl RunningTurn {
             tenant,
             dir.path(),
             &format!("orchestrator-test-{tenant}"),
-            lease_timing(),
+            timing,
             keyring(),
             OrchestratorOnly::for_tests(),
         )
@@ -679,6 +689,132 @@ async fn a_tenant_agent_runs_its_turn_on_a_machine() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     drop(running.end);
+    running.listeners.stop().await;
+    running.machine.server.stop().await;
+    drop(running.machine.git);
+}
+
+/// `system.status` of a client of `uds`, as an administrator sees it.
+async fn status_of(uds: &mut Uds, id: i64) -> Value {
+    result(&uds.rpc(id, "system.status", json!({})).await).clone()
+}
+
+/// Poll `uds`' `system.status` until `done` accepts it; the last status
+/// read. Panics past `within`.
+async fn status_until(
+    uds: &mut Uds,
+    within: Duration,
+    what: &str,
+    done: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + within;
+    let mut id = 1000;
+    loop {
+        id += 1;
+        let status = status_of(uds, id).await;
+        if done(&status) {
+            return status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what} within {within:?}: {status}"
+        );
+        // timing-guard: poll interval for the replica's read of the owner's counts (no event exposes it)
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A replica's `system.status` reports the owner's agent counts: an agent
+/// busy on owner A shows as `busyAgents` 1 on replica B (with A's `agents`
+/// and `maxAgents`) within about a second. Once A stops publishing (its
+/// fence fired; its lease not yet released, so no successor publishes),
+/// B reports 0 again as soon as A's last counts go stale. B reaches no
+/// process-local gate for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_reports_the_owners_busy_agents() {
+    let Some(pool) = pool().await else { return };
+    let tenant = format!("busy-{}", uuid::Uuid::new_v4().simple());
+    let heartbeat = Duration::from_millis(500);
+    let timing = intentd_orchestrator::serve::LeaseTiming {
+        agent_counts_heartbeat: heartbeat,
+        ..lease_timing()
+    };
+    let Some(mut running) = RunningTurn::start_timed(pool.clone(), &tenant, "", timing).await
+    else {
+        return;
+    };
+    let owner = status_of(&mut running.client, 900).await;
+    assert_eq!(owner["busyAgents"], 1, "the owner counts its turn: {owner}");
+
+    let dir = tempfile::tempdir().unwrap();
+    intent_transport::request_role::enable_request_write_scope();
+    let replica = intentd_orchestrator::serve::serve_replica_with(
+        pool.clone(),
+        &tenant,
+        dir.path(),
+        &format!("replica-{tenant}"),
+        keyring(),
+        OrchestratorOnly::for_tests(),
+        intentd_orchestrator::serve::ReplicaTiming {
+            poll: Duration::from_millis(100),
+        },
+    )
+    .await
+    .expect("serve the tenant as a replica");
+    let totals = replica
+        .services()
+        .replica()
+        .expect("a replica")
+        .scope_totals()
+        .clone();
+    let listeners = replica
+        .listen(&ListenConfig {
+            socket_path: dir.path().join("replica.sock"),
+            bind_addresses: vec![std::net::IpAddr::from([127, 0, 0, 1])],
+            ws_port: 0,
+            tls_dir: dir.path().join("tls"),
+            insecure: true,
+        })
+        .await
+        .expect("the replica listens");
+    let mut on_b = Uds::connect(listeners.socket_path()).await;
+    result(
+        &on_b
+            .rpc(
+                1,
+                "client.hello",
+                json!({ "clientId": "replica-busy", "name": "Replica busy" }),
+            )
+            .await,
+    );
+
+    let seen = status_until(
+        &mut on_b,
+        intentd_test_support::test_timeout(Duration::from_secs(3)),
+        "the replica reports the owner's busy agent",
+        |s| s["busyAgents"] == 1,
+    )
+    .await;
+    assert_eq!(seen["agents"], owner["agents"], "{seen}");
+    assert_eq!(seen["maxAgents"], owner["maxAgents"], "{seen}");
+
+    // A stops publishing; its lease stays live, so only staleness ends its
+    // counts (three heartbeats).
+    assert!(running.served.fence().fire("the test stops the owner"));
+    status_until(
+        &mut on_b,
+        heartbeat * 3 + intentd_test_support::test_timeout(Duration::from_secs(3)),
+        "the replica drops the owner's stale counts",
+        |s| s["busyAgents"] == 0 && s["agents"] == 0 && s["maxAgents"] == 0,
+    )
+    .await;
+    assert_eq!(totals.owner_local(), 0, "no process-local gate reached");
+
+    let report = running.served.stopped().await;
+    assert!(report.overran.is_empty(), "{report:?}");
+    let _ = running.served.lease().release().await;
+    drop(running.end);
+    listeners.stop().await;
     running.listeners.stop().await;
     running.machine.server.stop().await;
     drop(running.machine.git);

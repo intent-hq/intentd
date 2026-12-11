@@ -95,6 +95,7 @@ mod agent_session_summary;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub use agent_session_summary::{AgentSessionSummary, FullAgentSessionRow};
+mod agent_counts_repo;
 mod attachment_repo;
 mod browser_sender_repo;
 mod browser_tab_repo;
@@ -105,6 +106,7 @@ mod completion_watch_repo;
 mod connection_tracking;
 mod context_usage_repo;
 mod daemon_ownership;
+pub use agent_counts_repo::AgentCounts;
 mod guest_connection_repo;
 pub use guest_connection_repo::GuestSeatCaps;
 mod delegation_group_repo;
