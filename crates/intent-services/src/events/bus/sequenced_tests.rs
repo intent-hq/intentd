@@ -289,6 +289,62 @@ async fn a_repair_past_its_cap_still_delivers_local_events_to_a_local_only_subsc
     assert_eq!(batch[0].id, "mine");
 }
 
+/// A local write that commits just as a capped repair reads the head it
+/// jumps to, and publishes only later: the jump waits for it, so a
+/// subscriber of local events only still gets it (intentd#4368 review).
+#[tokio::test]
+async fn a_local_write_committed_at_the_cap_head_read_is_not_jumped_over() {
+    let log = Arc::new(FakeLog::default());
+    let (tx, _out) = mpsc::channel(64);
+    // Room for every log copy, so the ring itself never lags.
+    let fabric = SequencedFabric::new(32_768, tx, true);
+    fabric.start(log.clone(), "tenant-a".into()).await.unwrap();
+    let dir = crate::test_support::test_tempdir("intentd-cap-head-");
+    let store = intent_store::Store::open(&dir.path().join("bus.db"))
+        .await
+        .unwrap();
+    let bus = crate::events::EventBus::with_fabric(store, Arc::new(fabric.clone()));
+    let mut local = bus.subscribe(crate::events::SubscriptionFilter {
+        local_origin_only: true,
+        ..Default::default()
+    });
+    let rows = u64::try_from(REPAIR_CAP).unwrap() + 1;
+    for seq in 1..=rows {
+        log.commit(&format!("r{seq}"), seq);
+    }
+    let remote = log.commit("remote", rows + 1);
+    // The bus writer starts a batch and commits it right as the repair
+    // reads the head to jump to; it publishes only after that.
+    let (committed_tx, committed) = tokio::sync::oneshot::channel();
+    let writer = fabric.clone();
+    log.on_next_head(move |log| {
+        let ticket = writer.commit_ticket();
+        let mine = log.commit("mine", rows + 2);
+        let _ = committed_tx.send((ticket, mine));
+    });
+    fabric.receive(
+        &Arc::from("proc-b"),
+        1,
+        RemoteBody::Event(Box::new(event("remote")), Some(remote)),
+    );
+    let wait = intentd_test_support::test_timeout(Duration::from_secs(30));
+    let (ticket, mine) = tokio::time::timeout(wait, committed)
+        .await
+        .expect("the capped repair reads the head")
+        .unwrap();
+    settle().await;
+    fabric.publish(durable("mine", mine));
+    drop(ticket);
+    let delivery = tokio::time::timeout(wait, local.recv_delivery())
+        .await
+        .expect("delivery")
+        .expect("open");
+    let crate::events::Delivery::Batch(batch) = delivery else {
+        panic!("expected the local event first");
+    };
+    assert_eq!(batch[0].id, "mine");
+}
+
 /// A fence requested while a local durable event waits for a missing
 /// remote one completes only after it.
 #[tokio::test(start_paused = true)]

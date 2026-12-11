@@ -471,6 +471,9 @@ async fn repair(
         }
         if read >= REPAIR_CAP {
             let head = log.max_event_seq().await?;
+            // A local event up to the head is queued (and kept by the jump)
+            // or placed before the cursor moves past it.
+            driver.local_published().await?;
             tracing::warn!(
                 read,
                 head,
@@ -497,11 +500,15 @@ pub(crate) mod testing {
     use std::sync::{Arc, Mutex};
     use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+    /// Runs once at the next head read, before it reads.
+    type HeadHook = Box<dyn FnOnce(&FakeLog) + Send>;
+
     pub(crate) struct FakeLog {
         rows: Mutex<Vec<(Event, EventSeq)>>,
         /// The tenant's writer slot, as `Store::local_writers_settled`
         /// waits for it.
         slot: Arc<Semaphore>,
+        on_head: Mutex<Option<HeadHook>>,
     }
 
     impl Default for FakeLog {
@@ -509,11 +516,18 @@ pub(crate) mod testing {
             Self {
                 rows: Mutex::default(),
                 slot: Arc::new(Semaphore::new(1)),
+                on_head: Mutex::default(),
             }
         }
     }
 
     impl FakeLog {
+        /// Run `hook` at the next head read, just before it reads: a write
+        /// that commits right then.
+        pub(crate) fn on_next_head(&self, hook: impl FnOnce(&FakeLog) + Send + 'static) {
+            *self.on_head.lock().unwrap() = Some(Box::new(hook));
+        }
+
         /// Hold the writer slot, as a domain write does from before its
         /// commit until it handed its events off.
         pub(crate) fn hold_writer_slot(&self) -> OwnedSemaphorePermit {
@@ -559,6 +573,10 @@ pub(crate) mod testing {
         }
 
         fn max_event_seq(&self) -> LogFuture<'_, EventSeq> {
+            let hook = self.on_head.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
             let head = self.rows.lock().unwrap().last().map_or(0, |(_, seq)| *seq);
             Box::pin(async move { Result::Ok(head) })
         }
