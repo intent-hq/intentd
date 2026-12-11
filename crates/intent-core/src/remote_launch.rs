@@ -594,6 +594,13 @@ impl RemotePlacementView {
         self.node_id.is_empty()
     }
 
+    /// Whether both agents run on the same machine now. Two agents with no
+    /// machine yet do not: their sandboxes may differ.
+    #[must_use]
+    pub fn shares_machine_with(&self, other: &Self) -> bool {
+        !self.is_unlinked() && self.node_id == other.node_id
+    }
+
     /// Read the view from a session's `metadata`, if it carries one.
     #[must_use]
     pub fn from_metadata(metadata: Option<&serde_json::Value>) -> Option<Self> {
@@ -667,12 +674,14 @@ pub fn home_moved_notice(node_name: &str) -> String {
 /// The launch notice of a remote agent's sub-agent that starts from its
 /// parent's work (nodeProtocol 13), or `None` for any other agent.
 /// `workspace_id` and `agent_id` name the sub-agent's `head` ref, which
-/// nothing merges on its own.
+/// nothing merges on its own; `parent_here` says its parent runs on the same
+/// machine, where each push of the sub-agent's work also leaves that ref.
 #[must_use]
 pub fn sub_agent_notice(
     view: &RemotePlacementView,
     workspace_id: &str,
     agent_id: &str,
+    parent_here: bool,
 ) -> Option<String> {
     let node_name = &view.node_name;
     if view.home_checkout.is_some() {
@@ -700,14 +709,20 @@ pub fn sub_agent_notice(
         // Not copied yet, or the parent had saved nothing.
         None => "starts from its parent's last saved work, or the workspace's last commit if the parent has saved none".to_owned(),
     };
-    // Only a parent in the workspace checkout has the child's refs; one on
-    // a machine reads only its own.
+    // A parent on another machine reads only its own refs there.
+    let head = format!("refs/intent/ws/{workspace_id}/agents/{agent_id}/head");
     let back = if work.workspace {
         format!(
-            "Nothing merges its commits on its own: they reach the backend on its `head` ref, so run `git merge refs/intent/ws/{workspace_id}/agents/{agent_id}/head` to take them."
+            "Nothing merges its commits on its own: they reach the backend on its `head` ref, so run `git merge {head}` to take them."
+        )
+    } else if parent_here {
+        format!(
+            "Nothing merges its commits on its own: they reach its `head` ref, also on this machine, so run `git merge {head}` in the parent's checkout to take them."
         )
     } else {
-        "Its commits reach the parent through its `head` ref.".to_owned()
+        format!(
+            "Nothing merges its commits on its own: they reach the backend on its `head` ref, `{head}`, which is not on the parent's machine, so merge it in the workspace checkout."
+        )
     };
     Some(format!(
         "The agent runs on execution node \"{node_name}\" in its own checkout and {start}. Later work of either agent is not shared. {back}"
@@ -751,7 +766,7 @@ mod tests {
             workspace: true,
             home: None,
         });
-        let notice = sub_agent_notice(&view, "ws-1", "agent-child").expect("a notice");
+        let notice = sub_agent_notice(&view, "ws-1", "agent-child", false).expect("a notice");
         assert!(notice.contains("in its own checkout"), "{notice}");
         assert!(notice.contains("uncommitted changes"), "{notice}");
         assert!(!notice.contains("not carried"), "{notice}");
@@ -761,12 +776,14 @@ mod tests {
         );
     }
 
-    /// Nothing merges a child's commits on its own: a parent in the
-    /// workspace checkout is told which ref to merge. A parent on a machine
-    /// reads only its own refs there, so it is never given that command.
+    /// Nothing merges a child's commits on its own: every notice names its
+    /// `head` ref. A parent in the workspace checkout, or on the child's
+    /// machine, is told to merge it; one on another machine cannot read it
+    /// there (the intent1 re-test found a cloud parent given no ref).
     #[test]
-    fn only_a_workspace_parent_is_told_to_merge_the_head_ref() {
-        let merge = "git merge refs/intent/ws/ws-1/agents/agent-child/head";
+    fn a_parent_that_can_read_the_head_ref_is_told_to_merge_it() {
+        let head = "refs/intent/ws/ws-1/agents/agent-child/head";
+        let merge = format!("git merge {head}");
         for copied in [
             None,
             Some(ParentWorkCopy::Pushed),
@@ -777,18 +794,46 @@ mod tests {
                 (false, None),
                 (false, Some(crate::HomeId::from("home-1"))),
             ] {
-                let view = own_checkout_view(ParentWork {
-                    agent_id: crate::AgentId::from("agent-parent"),
-                    copied,
-                    workspace,
-                    home,
-                });
-                let notice = sub_agent_notice(&view, "ws-1", "agent-child").expect("a notice");
-                assert!(notice.contains("in its own checkout"), "{notice}");
-                assert!(!notice.contains("not carried"), "{notice}");
-                assert_eq!(notice.contains(merge), workspace, "{copied:?}: {notice}");
+                for parent_here in [false, true] {
+                    let view = own_checkout_view(ParentWork {
+                        agent_id: crate::AgentId::from("agent-parent"),
+                        copied,
+                        workspace,
+                        home: home.clone(),
+                    });
+                    let notice = sub_agent_notice(&view, "ws-1", "agent-child", parent_here)
+                        .expect("a notice");
+                    assert!(notice.contains("in its own checkout"), "{notice}");
+                    assert!(!notice.contains("not carried"), "{notice}");
+                    assert!(notice.contains(head), "{notice}");
+                    assert_eq!(
+                        notice.contains(&merge),
+                        workspace || parent_here,
+                        "{copied:?} here={parent_here}: {notice}"
+                    );
+                }
             }
         }
+    }
+
+    /// Agents share a machine only once both are on it: a parent and a
+    /// child whose sandboxes are still starting may end up apart.
+    #[test]
+    fn agents_with_no_machine_yet_do_not_share_one() {
+        let on = |node: &str| {
+            let mut view = own_checkout_view(ParentWork {
+                agent_id: crate::AgentId::from("agent-parent"),
+                copied: None,
+                workspace: false,
+                home: None,
+            });
+            view.node_id = node.into();
+            view
+        };
+        assert!(on("sandbox-1").shares_machine_with(&on("sandbox-1")));
+        assert!(!on("sandbox-1").shares_machine_with(&on("sandbox-2")));
+        assert!(!on("").shares_machine_with(&on("")));
+        assert!(!on("sandbox-1").shares_machine_with(&on("")));
     }
 
     /// A remote parent may have saved nothing: its child's notice never
@@ -801,7 +846,7 @@ mod tests {
             workspace: false,
             home: None,
         });
-        let notice = sub_agent_notice(&view, "ws-1", "agent-child").expect("a notice");
+        let notice = sub_agent_notice(&view, "ws-1", "agent-child", false).expect("a notice");
         assert!(!notice.contains("copied when"), "{notice}");
         assert!(notice.contains("the workspace's last commit"), "{notice}");
     }
