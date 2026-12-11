@@ -16844,7 +16844,7 @@ struct PinHandOff {
 }
 
 impl intent_store::CommittedEvents for PinHandOff {
-    fn committed(&self, events: &[(Event, intent_store::EventSeq)]) {
+    fn committed(&self, events: &[(Event, intent_store::EventLink)]) {
         self.desktop.assignment_changed(&self.workspace);
         intent_store::CommittedEvents::committed(&self.bus, events);
     }

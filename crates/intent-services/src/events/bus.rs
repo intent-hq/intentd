@@ -687,11 +687,11 @@ fn publish_routes_specially(ev: &NewEvent) -> bool {
 /// slot, so this process's hand-offs keep seq order; it only places
 /// envelopes on the ring and never waits.
 impl intent_store::CommittedEvents for EventBus {
-    fn committed(&self, events: &[(Event, intent_store::EventSeq)]) {
-        for (event, seq) in events {
+    fn committed(&self, events: &[(Event, intent_store::EventLink)]) {
+        for (event, link) in events {
             self.tx.publish(Arc::new(BroadcastEvent::Public(
                 event.clone(),
-                Some(*seq),
+                Some(link.seq),
                 EnvelopeOrigin::Local,
             )));
         }

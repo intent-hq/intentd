@@ -990,6 +990,9 @@ CREATE TABLE IF NOT EXISTS event (
     data_json text NOT NULL DEFAULT '{}',
     metadata_json text,
     row_seq bigint NOT NULL,
+    -- Postgres only: the row_seq of the tenant's previous event (0 for its
+    -- first), set by the event_chain trigger. See intent_event_chain_link.
+    prev_seq bigint,
     PRIMARY KEY (tenant_id, id)
 );
 
@@ -1808,6 +1811,9 @@ CREATE TABLE IF NOT EXISTS tenant_config (
 -- last_row_seq is the tenant's row_seq counter: the last value handed out
 -- across all its tables (see intent_next_row_seq).
 --
+-- last_event_seq is the row_seq of the tenant's last event, the head of
+-- its event chain (see intent_event_chain_link); 0 before its first event.
+--
 -- state is the tenant state (src/tenant_state.rs): 'open' takes writes;
 -- 'closing' and 'closed' refuse every write, whoever holds the tenant lease.
 -- The writer reads it in the same statement as the lease, under the lock,
@@ -1819,6 +1825,7 @@ CREATE TABLE IF NOT EXISTS tenant_config (
 CREATE TABLE IF NOT EXISTS tenant_writer (
     tenant_id text NOT NULL,
     last_row_seq bigint NOT NULL DEFAULT 0,
+    last_event_seq bigint NOT NULL DEFAULT 0,
     state text NOT NULL DEFAULT 'open',
     PRIMARY KEY (tenant_id),
     CHECK (state IN ('open', 'closing', 'closed'))
@@ -3746,6 +3753,99 @@ BEGIN
 END
 $$;
 
+-- The event chain: every event row records in prev_seq the row_seq of the
+-- tenant's previous event (0 for its first), and tenant_writer.last_event_seq
+-- holds the chain's head. Event row_seqs are not contiguous (every row_seq
+-- table takes numbers from the same counter), so a receiver of an event
+-- stream finds a missed event only through prev_seq: an event whose
+-- prev_seq is not the last seq it saw means it missed one. The writer lock
+-- orders the chain with row_seq: every event with a row_seq up to prev_seq
+-- committed before the event that names it. Deleting old events does not
+-- break it: the head lives in tenant_writer, not in a row.
+--
+-- The head is cached in the transaction the same way as the row_seq
+-- counter: the first event of a transaction reads last_event_seq once,
+-- later ones chain in transaction-local settings, and an AFTER INSERT
+-- statement trigger writes the head back once per INSERT statement.
+-- A rolled-back transaction or savepoint rolls back the settings too.
+-- Cost: an event INSERT statement updates the tenant_writer row twice
+-- (row_seq_save and event_chain_save), a row the transaction already holds
+-- locked; the two saves stay separate so the row_seq counter does not
+-- depend on the event table.
+--
+-- Settings, all transaction-local:
+--   intent.event_chain_tenant  tenant whose head is loaded ('' or unset: none)
+--   intent.event_chain_last    head: the row_seq of the last event inserted
+--   intent.event_chain_saved   last value written to tenant_writer
+
+-- Writes the loaded head back if it moved since the last write.
+CREATE OR REPLACE FUNCTION intent_event_chain_save() RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    v_tenant text := COALESCE(current_setting('intent.event_chain_tenant', true), '');
+    v_last text := COALESCE(current_setting('intent.event_chain_last', true), '');
+BEGIN
+    IF v_tenant = '' OR v_last = COALESCE(current_setting('intent.event_chain_saved', true), '') THEN
+        RETURN;
+    END IF;
+    UPDATE tenant_writer SET last_event_seq = v_last::bigint WHERE tenant_writer.tenant_id = v_tenant;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'tenant % has no tenant_writer row to chain its events', v_tenant
+            USING ERRCODE = '55000';
+    END IF;
+    PERFORM set_config('intent.event_chain_saved', v_last, true);
+END
+$$;
+
+-- Links the event row_seq p_seq of p_tenant to the chain: returns the
+-- previous head and makes p_seq the head. The caller holds the tenant's
+-- writer lock (the row_seq trigger checked it).
+CREATE OR REPLACE FUNCTION intent_event_chain_link(p_tenant text, p_seq bigint) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+    v_prev bigint;
+BEGIN
+    IF COALESCE(current_setting('intent.event_chain_tenant', true), '') = p_tenant THEN
+        v_prev := current_setting('intent.event_chain_last')::bigint;
+    ELSE
+        PERFORM intent_event_chain_save();
+        SELECT tw.last_event_seq INTO v_prev
+            FROM tenant_writer AS tw WHERE tw.tenant_id = p_tenant;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'tenant % has no tenant_writer row to chain its events', p_tenant
+                USING ERRCODE = '55000';
+        END IF;
+        PERFORM set_config('intent.event_chain_tenant', p_tenant, true);
+        PERFORM set_config('intent.event_chain_saved', v_prev::text, true);
+    END IF;
+    IF p_seq <= v_prev THEN
+        RAISE EXCEPTION 'event % of tenant % is not above the chain head %', p_seq, p_tenant, v_prev
+            USING ERRCODE = '55000';
+    END IF;
+    PERFORM set_config('intent.event_chain_last', p_seq::text, true);
+    RETURN v_prev;
+END
+$$;
+
+-- BEFORE INSERT on event, after row_seq_from_tenant_counter: triggers of
+-- one event fire in name order, and this one needs the row_seq.
+CREATE OR REPLACE FUNCTION trg_event_chain_link() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.row_seq IS NULL THEN
+        RAISE EXCEPTION 'event of tenant % has no row_seq to chain', NEW.tenant_id
+            USING ERRCODE = '55000';
+    END IF;
+    NEW.prev_seq := intent_event_chain_link(NEW.tenant_id, NEW.row_seq);
+    RETURN NEW;
+END
+$$;
+
+-- After each INSERT statement on event: persists the chain head.
+CREATE OR REPLACE FUNCTION trg_event_chain_save() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM intent_event_chain_save();
+    RETURN NULL;
+END
+$$;
+
 CREATE OR REPLACE TRIGGER row_seq_from_tenant_counter BEFORE INSERT ON advisory_wake_delivery
     FOR EACH ROW EXECUTE FUNCTION trg_row_seq_from_tenant_counter();
 CREATE OR REPLACE TRIGGER row_seq_save AFTER INSERT ON advisory_wake_delivery
@@ -3862,6 +3962,11 @@ CREATE OR REPLACE TRIGGER row_seq_from_tenant_counter BEFORE INSERT ON event
     FOR EACH ROW EXECUTE FUNCTION trg_row_seq_from_tenant_counter();
 CREATE OR REPLACE TRIGGER row_seq_save AFTER INSERT ON event
     FOR EACH STATEMENT EXECUTE FUNCTION trg_row_seq_save();
+-- Named to sort after row_seq_from_tenant_counter: it needs the row_seq.
+CREATE OR REPLACE TRIGGER row_seq_then_event_chain BEFORE INSERT ON event
+    FOR EACH ROW EXECUTE FUNCTION trg_event_chain_link();
+CREATE OR REPLACE TRIGGER event_chain_save AFTER INSERT ON event
+    FOR EACH STATEMENT EXECUTE FUNCTION trg_event_chain_save();
 CREATE OR REPLACE TRIGGER row_seq_from_tenant_counter BEFORE INSERT ON event_subscription
     FOR EACH ROW EXECUTE FUNCTION trg_row_seq_from_tenant_counter();
 CREATE OR REPLACE TRIGGER row_seq_save AFTER INSERT ON event_subscription

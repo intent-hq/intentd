@@ -10,7 +10,8 @@ use intent_core::{
     Workspace, WorkspaceId,
 };
 use intent_store::{
-    AttentionRequestState, CommittedEvents, EventSeq, MetadataEdit, NewEvent, Store, TxEvents,
+    AttentionRequestState, CommittedEvents, EventLink, EventSeq, MetadataEdit, NewEvent, Store,
+    TxEvents,
 };
 use serde_json::{json, Value};
 
@@ -74,8 +75,9 @@ async fn seed_agent(store: &Store, metadata: Option<Value>) -> AgentId {
 struct Recorder(Mutex<Vec<Vec<(Event, EventSeq)>>>);
 
 impl CommittedEvents for Recorder {
-    fn committed(&self, events: &[(Event, EventSeq)]) {
-        self.0.lock().unwrap().push(events.to_vec());
+    fn committed(&self, events: &[(Event, EventLink)]) {
+        let seqs = events.iter().map(|(e, link)| (e.clone(), link.seq));
+        self.0.lock().unwrap().push(seqs.collect());
     }
 }
 

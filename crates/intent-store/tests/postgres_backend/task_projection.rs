@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex};
 
 use intent_core::{Event, TaskListResult, WorkspaceId, WorkspaceTaskStats};
-use intent_store::{CommittedEvents, EventSeq, NewEvent, Store};
+use intent_store::{CommittedEvents, EventLink, NewEvent, Store};
 
 use super::harness::{open_as_process, test_db};
 
@@ -17,7 +17,7 @@ use super::harness::{open_as_process, test_db};
 struct HandOffs(Mutex<Vec<String>>);
 
 impl CommittedEvents for HandOffs {
-    fn committed(&self, events: &[(Event, EventSeq)]) {
+    fn committed(&self, events: &[(Event, EventLink)]) {
         self.0
             .lock()
             .unwrap()

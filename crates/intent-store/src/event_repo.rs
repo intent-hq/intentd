@@ -103,6 +103,35 @@ pub struct NewEvent {
 /// The seq stays inside the daemon: it is not part of [`Event`] or the wire.
 pub type EventSeq = u64;
 
+/// A committed event's place in the tenant's event log: its seq, and the
+/// seq of the tenant's event before it (`prev`).
+///
+/// On Postgres a trigger records `prev` in the insert transaction, under
+/// the tenant writer lock, on every insert path (`event.prev_seq`, monorepo
+/// `docs/ARCHITECTURE.md`). Event seqs are not contiguous (other tables
+/// take numbers from the same tenant counter), so `prev` is how a receiver
+/// that last saw seq `prev` knows it missed nothing: `prev` is 0 for the
+/// tenant's first event, and every event with a seq up to `prev` committed
+/// no later than this one (in an earlier transaction, or in the same one
+/// for a batch or a transaction's appends). `SQLite` keeps no chain: `prev`
+/// is `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventLink {
+    /// The event's seq.
+    pub seq: EventSeq,
+    /// The seq of the tenant's previous event; `None` where the backend
+    /// keeps no chain.
+    pub prev: Option<EventSeq>,
+}
+
+impl EventLink {
+    /// A link with no chain (`SQLite`).
+    #[must_use]
+    pub fn unchained(seq: EventSeq) -> Self {
+        Self { seq, prev: None }
+    }
+}
+
 /// Takes the events a domain write appended in its own transaction, once
 /// that transaction committed: the after-commit half of the event append
 /// (monorepo `docs/ARCHITECTURE.md`, "Owner work vs request writes",
@@ -125,8 +154,9 @@ pub type EventSeq = u64;
 /// It runs while the slot is held, so it must not wait and must not write
 /// to the store.
 pub trait CommittedEvents: Send + Sync {
-    /// The committed transaction's appended events, in seq order.
-    fn committed(&self, events: &[(Event, EventSeq)]);
+    /// The committed transaction's appended events, in seq order, each
+    /// with its [`EventLink`].
+    fn committed(&self, events: &[(Event, EventLink)]);
 }
 
 /// A [`CommittedEvents`] that hands off nothing: the appended events are
@@ -135,7 +165,7 @@ pub trait CommittedEvents: Send + Sync {
 pub struct NoHandOff;
 
 impl CommittedEvents for NoHandOff {
-    fn committed(&self, _events: &[(Event, EventSeq)]) {}
+    fn committed(&self, _events: &[(Event, EventLink)]) {}
 }
 
 /// The events a store write appends in its own transaction, built from the
@@ -202,7 +232,7 @@ struct LocalThen<L> {
 }
 
 impl<L: Fn() + Send + Sync> CommittedEvents for LocalThen<L> {
-    fn committed(&self, events: &[(Event, EventSeq)]) {
+    fn committed(&self, events: &[(Event, EventLink)]) {
         (self.local)();
         self.next.committed(events);
     }
@@ -224,7 +254,7 @@ impl<L: Fn() + Send + Sync> CommittedEvents for LocalThen<L> {
 ///   cancelled caller cannot make it durable without handing it off.
 pub(crate) struct SqliteEventTx {
     conn: Option<sqlx::pool::PoolConnection<Sqlite>>,
-    appended: Vec<(Event, EventSeq)>,
+    appended: Vec<(Event, EventLink)>,
     #[cfg(test)]
     pauses: TxPauses,
 }
@@ -292,7 +322,7 @@ impl SqliteEventTx {
     /// only if the transaction commits.
     pub(crate) async fn append_event(&mut self, ev: &NewEvent) -> Result<EventSeq> {
         let (event, seq) = insert_event_with(self.conn(), ev).await?;
-        self.appended.push((event, seq));
+        self.appended.push((event, EventLink::unchained(seq)));
         Ok(seq)
     }
 
@@ -304,7 +334,7 @@ impl SqliteEventTx {
         mut self,
         body: Result<T>,
         after_commit: std::sync::Arc<dyn CommittedEvents>,
-    ) -> Result<(T, Vec<(Event, EventSeq)>)> {
+    ) -> Result<(T, Vec<(Event, EventLink)>)> {
         let conn = self.conn.take().expect("an unfinished SqliteEventTx");
         let appended = std::mem::take(&mut self.appended);
         let value = match body {
@@ -499,7 +529,26 @@ impl Store {
     ///
     /// Returns `Error::Internal` if the database operation fails.
     pub async fn insert_events_seq(&self, events: &[NewEvent]) -> Result<Vec<(Event, EventSeq)>> {
-        dispatch!(self, backend => backend.insert_events_seq(events).await)
+        Ok(self
+            .insert_events_linked(events)
+            .await?
+            .into_iter()
+            .map(|(ev, link)| (ev, link.seq))
+            .collect())
+    }
+
+    /// [`Store::insert_events`], also returning each event's [`EventLink`]
+    /// (in insertion order: each event's `prev` is the seq before it, on a
+    /// backend that keeps the chain).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn insert_events_linked(
+        &self,
+        events: &[NewEvent],
+    ) -> Result<Vec<(Event, EventLink)>> {
+        dispatch!(self, backend => backend.insert_events_linked(events).await)
     }
 
     /// Up to `limit` events with a seq strictly greater than `after`, in seq
@@ -626,6 +675,19 @@ impl crate::SqliteStore {
             .await?
             .into_iter()
             .map(|(ev, _)| ev)
+            .collect())
+    }
+
+    /// `SQLite` keeps no event chain: every link's `prev` is `None`.
+    pub async fn insert_events_linked(
+        &self,
+        events: &[NewEvent],
+    ) -> Result<Vec<(Event, EventLink)>> {
+        Ok(self
+            .insert_events_seq(events)
+            .await?
+            .into_iter()
+            .map(|(ev, seq)| (ev, EventLink::unchained(seq)))
             .collect())
     }
 

@@ -283,7 +283,9 @@ pub use diagnostics::DiagnosticStore;
 pub use diffs_repo::NewDiff;
 pub use discussion_activity_repo::DiscussionActivityReceipt;
 pub use discussion_agent_repo::DiscussionDelivery;
-pub use event_repo::{CommittedEvents, EventQuery, EventSeq, NewEvent, NoHandOff, TxEvents};
+pub use event_repo::{
+    CommittedEvents, EventLink, EventQuery, EventSeq, NewEvent, NoHandOff, TxEvents,
+};
 pub use event_subscription_repo::PersistedEventSubscription;
 pub use executor_repo::ExecutorRevocation;
 pub use hook_job_repo::{

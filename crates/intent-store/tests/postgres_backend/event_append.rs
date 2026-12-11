@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use intent_core::{ClientId, Error, Event, EventActor, Workspace, WorkspaceId};
 use intent_store::postgres::{PostgresOptions, TenantId, WriterLimits};
-use intent_store::{CommittedEvents, EventSeq, NewEvent, Store};
+use intent_store::{CommittedEvents, EventLink, EventSeq, NewEvent, Store};
 use intentd_test_support::{test_timeout, PausePoint};
 use serde_json::json;
 
@@ -61,8 +61,9 @@ async fn seed_workspace(store: &Store) {
 struct Recorder(Mutex<Vec<Vec<(Event, EventSeq)>>>);
 
 impl CommittedEvents for Recorder {
-    fn committed(&self, events: &[(Event, EventSeq)]) {
-        self.0.lock().unwrap().push(events.to_vec());
+    fn committed(&self, events: &[(Event, EventLink)]) {
+        let seqs = events.iter().map(|(e, link)| (e.clone(), link.seq));
+        self.0.lock().unwrap().push(seqs.collect());
     }
 }
 
@@ -217,7 +218,7 @@ struct HeldHandOff {
 }
 
 impl CommittedEvents for HeldHandOff {
-    fn committed(&self, events: &[(Event, EventSeq)]) {
+    fn committed(&self, events: &[(Event, EventLink)]) {
         self.calls.committed(events);
         if self.first.arrivals() == 0 {
             self.first.pause_blocking();
