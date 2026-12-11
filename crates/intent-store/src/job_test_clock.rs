@@ -49,6 +49,10 @@ impl JobTestClock {
     /// (`#[tokio::test(start_paused = true)]`) and binds it to `store`.
     ///
     /// Does not pause or resume Tokio time on drop.
+    ///
+    /// Attach it before the first call on `store`: until then nothing stops
+    /// paused time from jumping past a database deadline while the runtime
+    /// waits on the database.
     #[must_use]
     pub fn from_paused(store: Store) -> Self {
         Self::new_inner(store, false)
