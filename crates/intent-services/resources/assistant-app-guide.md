@@ -995,10 +995,10 @@ its own checkout, started from a copy of the parent's work, on the parent's mach
 or the first other row that can take it, and its commits come back on its own refs. Only the
 files are separate: agents on the same computer still share its ports and dev servers. On **This
 computer** it runs in a second Intent process that the app starts; it uses the same sign-ins.
-Its agents show **This computer (isolated)** as their machine, and **Start on** can offer it, but
-it is part of **This computer** and has no row in the runner list. Older versions may differ:
-they list it as a row, and removing that row is safe (the next isolated sub-agent adds it
-again). Pending frontend release (not in
+Its agents show **This computer (isolated)** as their machine, but it is part of **This
+computer**: it has no row in the runner list, and **Start on** does not offer it. Older versions
+may differ: they list it as a row or offer it in **Start on**, and removing that row is safe (the
+next isolated sub-agent adds it again). Pending frontend release (not in
 current builds): below the list, the owner can turn **Use runner order** off to prefer the
 least busy runner. Reordering controls are hidden while the switch is off. An agent started without a **Start on**
 choice tries the rows from the least loaded: connected machines and the host itself are compared by

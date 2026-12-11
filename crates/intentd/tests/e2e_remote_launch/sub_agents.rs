@@ -993,6 +993,7 @@ async fn a_local_agents_isolated_sub_agents_run_on_the_local_runner() {
         .collect();
     assert_eq!(runners.len(), 1, "the runner is paired once: {machines}");
     assert_eq!(runners[0]["id"], nodes[0].as_str(), "{machines}");
+    assert_eq!(runners[0]["localRunner"], true, "{machines}");
     let listed = ok(&mut rpc_ws, 601, "remoteMachines.order", json!({})).await;
     let rows = listed["order"].as_array().unwrap();
     assert!(
