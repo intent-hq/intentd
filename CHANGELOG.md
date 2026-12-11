@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.428] - 2026-12-11
+
+### 🚀 Features
+
+- *(store)* Chain each Postgres event to the tenant's previous event ([#4361](https://github.com/intent-hq/intentd/pull/4361))
+
+
 ## [0.11.427] - 2026-12-11
 
 ### 🚀 Features
