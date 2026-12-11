@@ -304,9 +304,12 @@ mod tests {
         stream.write_all(b"2").await.unwrap();
         let mut byte = [0u8; 1];
         assert!(
-            tokio::time::timeout(Duration::from_millis(200), stream.read(&mut byte))
-                .await
-                .is_err(),
+            tokio::time::timeout(
+                test_timeout(Duration::from_millis(200)),
+                stream.read(&mut byte)
+            )
+            .await
+            .is_err(),
             "a byte crossed a paused proxy"
         );
         proxy.resume();

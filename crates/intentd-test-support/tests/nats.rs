@@ -235,7 +235,7 @@ async fn pause_holds_messages_until_resume() {
         .publish(&subject, b"held")
         .await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), sub.next_msg())
+        tokio::time::timeout(test_timeout(Duration::from_millis(300)), sub.next_msg())
             .await
             .is_err(),
         "a message crossed a paused proxy"
