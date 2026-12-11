@@ -346,6 +346,61 @@ async fn the_paired_runner_is_not_a_row_of_the_ordered_list() {
     }
 }
 
+/// A transfer copies the runners the user manages, not the runner that
+/// "This computer" starts for isolated agents: the export neither lists
+/// it nor asks it for an invite.
+#[tokio::test]
+async fn a_transfer_export_leaves_out_the_paired_runner() {
+    let backend = Backend::new().await;
+    runner_row(&backend, false).await;
+    let mut other = backend
+        .store()
+        .get_exposed_machine(RUNNER)
+        .await
+        .unwrap()
+        .unwrap();
+    other.id = "studio-1".into();
+    other.name = "Mac Studio".into();
+    other.hosts = vec!["192.0.2.7".into()];
+    other.credential_id = ExecutorCredentialId::new();
+    backend.store().save_exposed_machine(&other).await.unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let runner_dir = data.path().join(crate::local_runner::DIR);
+    std::fs::create_dir_all(&runner_dir).unwrap();
+    std::fs::write(
+        runner_dir.join("runner.json"),
+        json!({ "nodeId": RUNNER }).to_string(),
+    )
+    .unwrap();
+    backend
+        .services
+        .remote_feature()
+        .unwrap()
+        .local_runner
+        .configure(data.path());
+
+    for include_invites in [false, true] {
+        let exported = backend
+            .call(
+                "transferExport",
+                json!({ "includeInvites": include_invites }),
+            )
+            .await
+            .unwrap();
+        let ids: Vec<&str> = exported["runners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["studio-1"], "{exported}");
+        assert!(
+            !exported.to_string().contains(RUNNER),
+            "no entry, invite or order key names the runner: {exported}"
+        );
+    }
+}
+
 fn runner_params(machine: &Machine) -> crate::methods::AddParams {
     crate::methods::AddParams {
         machine_id: machine.id(),

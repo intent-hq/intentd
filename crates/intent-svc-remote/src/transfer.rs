@@ -38,7 +38,8 @@ fn error_code_of(error: &Error) -> Option<&str> {
 /// `remoteMachines.transferExport`: export this host's exposed runners
 /// (minting single-use `intent://node` invites via `nodeProtocol 25` when
 /// `includeInvites` is true), active cloud entries (with API keys when
-/// `includeInvites` is true), runner order, and runner strategy.
+/// `includeInvites` is true), runner order, and runner strategy. The local
+/// runner is part of "This computer", not a runner to copy: it is left out.
 pub(crate) async fn export(
     feature: &RemoteFeature,
     svc: &Services,
@@ -67,9 +68,10 @@ pub(crate) async fn export(
     };
 
     let exposed = svc.store().list_exposed_machines().await?;
+    let local_runner = feature.local_runner.paired();
     let mut runners = Vec::new();
     for row in exposed {
-        if row.is_cloud() {
+        if row.is_cloud() || local_runner.as_deref() == Some(row.id.as_str()) {
             continue;
         }
         let mut entry = Map::new();
