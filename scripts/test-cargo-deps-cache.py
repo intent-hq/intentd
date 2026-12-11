@@ -294,6 +294,54 @@ class ArtifactFilterAndRoundTripTests(unittest.TestCase):
             finally:
                 cache.normalize_vendor_mtimes = orig
 
+    def test_zstd_archive_places_target_dir_before_file_list(self):
+        calls = []
+        orig = cache.run_pipeline
+        try:
+            def fake_pipeline(up, down, out_fh=None):
+                calls.append((up, down))
+                return 0, 0, b"", b"", b""
+            cache.run_pipeline = fake_pipeline
+            with tempfile.TemporaryDirectory() as tmp:
+                tdir = Path(tmp) / "target"
+                tdir.mkdir()
+                dest = Path(tmp) / "deps.tar.zst"
+                cache.make_archive(tdir, [Path("debug/deps/libserde-0123456789abcdef.rlib")], dest, use_zstd=True)
+            self.assertEqual(len(calls), 1)
+            tar_cmd = calls[0][0]
+            self.assertLess(tar_cmd.index("-C"), tar_cmd.index("-T"), tar_cmd)
+        finally:
+            cache.run_pipeline = orig
+
+    def test_zstd_round_trip_from_outside_target_dir(self):
+        if not cache.has_zstd():
+            self.skipTest("zstd/tar not installed on this host")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            caller_cwd = root / "repo"
+            src_target = root / "target-src"
+            dst_target = root / "target-dst"
+            caller_cwd.mkdir()
+            (src_target / "debug/deps").mkdir(parents=True)
+            (src_target / "debug/deps/libserde-0123456789abcdef.rlib").write_bytes(b"zstd-serde")
+            archive = root / "deps.tar.zst"
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(caller_cwd)
+                cache.make_archive(
+                    src_target,
+                    [Path("debug/deps/libserde-0123456789abcdef.rlib")],
+                    archive,
+                    use_zstd=True,
+                )
+                cache.extract_archive(archive, dst_target, use_zstd=True)
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(
+                (dst_target / "debug/deps/libserde-0123456789abcdef.rlib").read_bytes(),
+                b"zstd-serde",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

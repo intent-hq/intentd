@@ -261,32 +261,50 @@ def has_zstd() -> bool:
     return shutil.which("zstd") is not None
 
 
+def run_pipeline(
+    upstream_cmd: list[str], downstream_cmd: list[str], out_fh=None
+) -> tuple[int, int, bytes, bytes, bytes]:
+    """Run `upstream_cmd | downstream_cmd` with file-backed stderr so neither child can deadlock."""
+    with tempfile.TemporaryFile() as up_err_fh, tempfile.TemporaryFile() as down_err_fh:
+        up = subprocess.Popen(upstream_cmd, stdout=subprocess.PIPE, stderr=up_err_fh)
+        try:
+            down = subprocess.Popen(
+                downstream_cmd,
+                stdin=up.stdout,
+                stdout=out_fh if out_fh is not None else subprocess.PIPE,
+                stderr=down_err_fh,
+            )
+        except Exception:
+            if up.stdout is not None:
+                up.stdout.close()
+            up.kill()
+            up.wait()
+            raise
+        assert up.stdout is not None
+        up.stdout.close()
+        out, _ = down.communicate()
+        up.wait()
+        up_err_fh.seek(0)
+        down_err_fh.seek(0)
+        return up.returncode, down.returncode, out or b"", up_err_fh.read(), down_err_fh.read()
+
+
 def make_archive(target_dir: Path, rel_paths: list[Path], dest: Path, use_zstd: bool) -> None:
     if use_zstd:
         # Stream tar directly into zstd for speed and low memory overhead.
         list_file = dest.with_suffix(".files")
         try:
             list_file.write_bytes(b"\0".join(p.as_posix().encode("utf-8") for p in rel_paths) + b"\0")
-            tar_proc = subprocess.Popen(
-                ["tar", "-cf", "-", "-C", str(target_dir), "--null", "-T", str(list_file)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
             with open(dest, "wb") as out_fh:
-                zstd_proc = subprocess.Popen(
+                tar_rc, zstd_rc, _, tar_err, zstd_err = run_pipeline(
+                    ["tar", "-cf", "-", "-C", str(target_dir), "--null", "-T", str(list_file)],
                     ["zstd", "-q", "-3", "-T0"],
-                    stdin=tar_proc.stdout,
-                    stdout=out_fh,
-                    stderr=subprocess.PIPE,
+                    out_fh=out_fh,
                 )
-                assert tar_proc.stdout is not None
-                tar_proc.stdout.close()
-                _, zstd_err = zstd_proc.communicate()
-                _, tar_err = tar_proc.communicate()
-            if tar_proc.returncode != 0:
-                raise RuntimeError(f"tar failed ({tar_proc.returncode}): {tar_err.decode(errors='replace').strip()}")
-            if zstd_proc.returncode != 0:
-                raise RuntimeError(f"zstd failed ({zstd_proc.returncode}): {zstd_err.decode(errors='replace').strip()}")
+            if tar_rc != 0:
+                raise RuntimeError(f"tar failed ({tar_rc}): {tar_err.decode(errors='replace').strip()}")
+            if zstd_rc != 0:
+                raise RuntimeError(f"zstd failed ({zstd_rc}): {zstd_err.decode(errors='replace').strip()}")
         finally:
             list_file.unlink(missing_ok=True)
     else:
@@ -305,26 +323,22 @@ def extract_archive(archive_path: Path, target_dir: Path, use_zstd: bool) -> Non
     target_dir.mkdir(parents=True, exist_ok=True)
     if use_zstd:
         # Validate member paths before extracting.
-        zstd_list = subprocess.Popen(["zstd", "-dc", str(archive_path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        tar_list = subprocess.Popen(["tar", "-tf", "-"], stdin=zstd_list.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        assert zstd_list.stdout is not None
-        zstd_list.stdout.close()
-        out, tar_err = tar_list.communicate()
-        _, zstd_err = zstd_list.communicate()
-        if tar_list.returncode != 0 or zstd_list.returncode != 0:
+        zstd_rc, tar_rc, out, zstd_err, tar_err = run_pipeline(
+            ["zstd", "-dc", str(archive_path)],
+            ["tar", "-tf", "-"],
+        )
+        if tar_rc != 0 or zstd_rc != 0:
             raise RuntimeError(
                 f"archive verify failed: {zstd_err.decode(errors='replace')} {tar_err.decode(errors='replace')}".strip()
             )
         for line in out.decode("utf-8", errors="replace").splitlines():
             if line:
                 validate_tar_member(line)
-        zstd_ext = subprocess.Popen(["zstd", "-dc", str(archive_path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        tar_ext = subprocess.Popen(["tar", "-C", str(target_dir), "-xf", "-"], stdin=zstd_ext.stdout, stderr=subprocess.PIPE)
-        assert zstd_ext.stdout is not None
-        zstd_ext.stdout.close()
-        _, tar_err = tar_ext.communicate()
-        _, zstd_err = zstd_ext.communicate()
-        if tar_ext.returncode != 0 or zstd_ext.returncode != 0:
+        zstd_rc, tar_rc, _, zstd_err, tar_err = run_pipeline(
+            ["zstd", "-dc", str(archive_path)],
+            ["tar", "-C", str(target_dir), "-xf", "-"],
+        )
+        if tar_rc != 0 or zstd_rc != 0:
             raise RuntimeError(
                 f"archive extract failed: {zstd_err.decode(errors='replace')} {tar_err.decode(errors='replace')}".strip()
             )
