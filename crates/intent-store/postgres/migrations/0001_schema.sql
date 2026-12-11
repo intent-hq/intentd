@@ -808,6 +808,28 @@ CREATE TABLE IF NOT EXISTS guest_connection (
 CREATE INDEX IF NOT EXISTS guest_connection_holder ON guest_connection (tenant_id, holder);
 CREATE INDEX IF NOT EXISTS guest_connection_principal ON guest_connection (tenant_id, principal_id);
 
+-- Postgres only (orchestrator mode): the agent counts of the process that
+-- holds the tenant lease, for its replicas' `system.status` (their own
+-- agent manager is not the tenant's). The owner rewrites the row when a
+-- count changes and on a heartbeat, through the owner-only writer, so a
+-- fenced or taken-over owner writes nothing. `lease_id` and `token` name the
+-- tenant lease the write ran under; a reader uses the counts only while
+-- that lease is the live tenant lease and `expires_at` (a few heartbeats
+-- past `updated_at`) has not passed. Times are the database clock. SQLite
+-- (desktop) has no replicas.
+CREATE TABLE IF NOT EXISTS tenant_agent_counts (
+    tenant_id text NOT NULL,
+    lease_id text NOT NULL,
+    token bigint NOT NULL,
+    agents bigint NOT NULL,
+    max_agents bigint NOT NULL,
+    busy_agents bigint NOT NULL,
+    updated_at timestamptz NOT NULL,
+    expires_at timestamptz NOT NULL,
+    PRIMARY KEY (tenant_id),
+    CHECK (agents >= 0 AND max_agents >= 0 AND busy_agents >= 0)
+);
+
 -- sqlite: 0204_invite_nonce.sql
 CREATE TABLE IF NOT EXISTS invite_nonce (
     tenant_id text NOT NULL,

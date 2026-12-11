@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use intent_core::tenant_fence::SelfFenceReport;
 
+mod agent_counts;
 #[cfg(unix)]
 pub mod listen;
 #[cfg(feature = "postgres")]

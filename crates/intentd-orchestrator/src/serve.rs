@@ -31,6 +31,9 @@ pub struct LeaseTiming {
     pub ttl: Duration,
     pub margin: Duration,
     pub step_budget: Duration,
+    /// How often the owner republishes its unchanged agent counts for its
+    /// replicas (`crate::agent_counts`); they go stale after three.
+    pub agent_counts_heartbeat: Duration,
 }
 
 impl Default for LeaseTiming {
@@ -39,6 +42,7 @@ impl Default for LeaseTiming {
             ttl: LEASE_TTL,
             margin: LEASE_FENCE_MARGIN,
             step_budget: SELF_FENCE_STEP_BUDGET,
+            agent_counts_heartbeat: crate::agent_counts::HEARTBEAT,
         }
     }
 }
@@ -417,6 +421,13 @@ async fn try_serve_tenant_with(
         crate::mcp::start_tenant_mcp(&services, &mut runner);
     }
     crate::tenant_watch::start(&services, &bus, &admission, &mut runner);
+    crate::agent_counts::start(
+        &services,
+        &recovered.agents,
+        &admission,
+        timing.agent_counts_heartbeat,
+        &mut runner,
+    );
     // Owned, so released once every fence step ran: the stops run
     // concurrently and may still settle machine runs through the hooks.
     runner.own(ReleaseMachineRuns(services.clone()));

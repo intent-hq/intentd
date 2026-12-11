@@ -66,6 +66,7 @@ pub(crate) use notes::PgNoteWriteTx;
 pub use secrets::{SecretKeyring, TenantSecretStore, SECRET_KEY_LEN};
 pub use tenant_config::{ConfigWrite, StoredConfig, TenantConfigStore};
 
+mod agent_counts;
 mod agent_messages;
 mod agents;
 mod apps;
