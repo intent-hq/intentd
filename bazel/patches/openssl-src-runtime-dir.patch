@@ -1,6 +1,6 @@
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -6,7 +6,21 @@
+@@ -7,7 +7,23 @@
  use std::process::Command;
  
  pub fn source_dir() -> PathBuf {
@@ -25,3 +25,36 @@
  }
  
  pub fn version() -> &'static str {
+@@ -469,7 +485,32 @@
+             // other things like ARM codegen flags.
+             let mut skip_next = false;
+             let mut is_isysroot = false;
++            let mut join_with: Option<&str> = None;
+             for arg in compiler.args() {
++                // Configure reads the value of a separate `-isysroot <sdk>` or
++                // `-target <triple>` as a second target, so pass them joined
++                // (Bazel's apple toolchain passes them separately).
++                if let Some(prefix) = join_with.take() {
++                    let mut joined = OsString::from(prefix);
++                    joined.push(arg);
++                    configure.arg(joined);
++                    continue;
++                }
++                if target.contains("apple-darwin") {
++                    if arg == "-isysroot" {
++                        join_with = Some("-isysroot");
++                        continue;
++                    }
++                    if arg == "-target" {
++                        join_with = Some("--target=");
++                        continue;
++                    }
++                    // Configure reads `-no-<x>` as the feature switch `no-<x>`.
++                    if arg == "-no-canonical-prefixes" {
++                        continue;
++                    }
++                }
++
+                 // For whatever reason `-static` on MUSL seems to cause
+                 // issues...
+                 if target.contains("musl") && arg == "-static" {

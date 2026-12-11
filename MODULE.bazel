@@ -123,7 +123,9 @@ crate.annotation(
 # openssl-src locates its bundled openssl/ tree via compile-time
 # env!("CARGO_MANIFEST_DIR"), which points at the gone compile sandbox when
 # openssl-sys's build script runs. Stage openssl/** into build-script runfiles
-# via data_glob and resolve it alongside runtime CARGO_MANIFEST_DIR.
+# via data_glob and resolve it alongside runtime CARGO_MANIFEST_DIR. On macOS the
+# patch also joins the apple toolchain's `-isysroot <sdk>` / `-target <triple>`
+# and drops `-no-canonical-prefixes`, which OpenSSL's Configure misreads.
 crate.annotation(
     crate = "openssl-src",
     data_glob = ["openssl/**"],
