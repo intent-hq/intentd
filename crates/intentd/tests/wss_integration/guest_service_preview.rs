@@ -65,7 +65,7 @@ async fn send_tunnel(ws: &mut common::TlsWs, frame: Frame) {
         .unwrap();
 }
 
-fn free_port() -> u16 {
+pub(super) fn free_port() -> u16 {
     std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .local_addr()
@@ -95,7 +95,12 @@ impl Drop for DetachedServer {
 }
 
 /// Poll `script.status` until `servedPorts` equals `want` (`None`: absent).
-async fn await_served_ports(srv: &Server, ws: &WorkspaceId, id: &str, want: Option<Vec<u16>>) {
+pub(super) async fn await_served_ports(
+    srv: &Server,
+    ws: &WorkspaceId,
+    id: &str,
+    want: Option<Vec<u16>>,
+) {
     let want = want.map(|ports| json!(ports));
     let mut last = Value::Null;
     let deadline =

@@ -86,6 +86,11 @@ impl BrowserRequest {
 pub(crate) struct TabContext<'a> {
     pub api: &'a dyn WorkspaceApi,
     pub client_id: Option<&'a ClientId>,
+    /// A guest connection's hello'd `clientId` (`guestBrowserTabs: 1`). A
+    /// guest's hello is never bound onto the reverse registry (it is never a
+    /// browser target), so its tab reports use this identity instead; it is
+    /// read only when the caller is a guest.
+    pub guest_client_id: Option<&'a ClientId>,
     pub registry: Option<&'a PrimaryReverseRegistry>,
 }
 
@@ -140,13 +145,20 @@ pub(crate) fn classify(value: &Value) -> Option<BrowserRequest> {
 /// envelope, forwards via the reverse channel, and shapes the FE's reply; the
 /// registry methods run against `tabs` (persistence + the connection's host
 /// identity). Returns `None` for a notification (no `id`), which gets no
-/// response. Browser access requires current host management authority.
-/// Guests are refused at both the catalog and this surface; member requests
-/// also resolve the actual workspace, keeping Chief private.
+/// response. Full browser access requires current host management authority;
+/// member requests also resolve the actual workspace, keeping Chief private.
+///
+/// A workspace guest (`guestBrowserTabs: 1`, by its current host role) may
+/// use the tab registry only: list a member workspace's tabs, report its own
+/// client's tabs, close a tab its own client hosts, and navigate a member
+/// workspace's tab (another client's only to an http(s) page or a port a
+/// service of the workspace serves, checked in services). Services recheck
+/// membership and the live workspace on every call. `browser.exec`
+/// stays refused: agents never drive a browser through a guest.
 pub(crate) async fn handle(
     req: BrowserRequest,
     reverse: &ReverseChannel,
-    tabs: TabContext<'_>,
+    mut tabs: TabContext<'_>,
 ) -> Option<String> {
     let BrowserRequest {
         method,
@@ -154,14 +166,25 @@ pub(crate) async fn handle(
         id_echo,
         params,
     } = req;
+    let forbidden = |id_echo: &Value| {
+        error_frame(
+            id_echo,
+            crate::catalog::FORBIDDEN_ERROR_CODE,
+            crate::catalog::FORBIDDEN_ERROR_MESSAGE,
+        )
+    };
     if !crate::context::may_manage_workspaces(tabs.api).await {
-        return id_present.then(|| {
-            error_frame(
-                &id_echo,
-                crate::catalog::FORBIDDEN_ERROR_CODE,
-                crate::catalog::FORBIDDEN_ERROR_MESSAGE,
-            )
-        });
+        if matches!(method, BrowserMethod::Exec)
+            || !crate::context::is_guest_caller_now(tabs.api).await
+        {
+            return id_present.then(|| forbidden(&id_echo));
+        }
+        tabs.client_id = tabs.guest_client_id;
+        if matches!(method, BrowserMethod::CloseTab) {
+            if let Err(error) = require_own_tab(&params, &tabs).await {
+                return id_present.then(|| browser_error_frame(&id_echo, error));
+            }
+        }
     }
     if matches!(method, BrowserMethod::Exec) && crate::context::is_non_administrator_caller() {
         let access = match required_str(&params, "workspaceId") {
@@ -243,6 +266,36 @@ fn require_host(
             "{method}: client.hello is required before hosting tabs"
         ))
     })
+}
+
+/// A guest's `browser.closeTab` must name an open
+/// tab its own hello'd client hosts; another client's tab (the owner's, an
+/// agent's or another guest's) is refused like an unknown method.
+async fn require_own_tab(
+    params: &Map<String, Value>,
+    tabs: &TabContext<'_>,
+) -> Result<(), (i32, String, Option<Value>)> {
+    let tab_id = required_str(params, "tabId")?;
+    let forbidden = || {
+        (
+            crate::catalog::FORBIDDEN_ERROR_CODE,
+            crate::catalog::FORBIDDEN_ERROR_MESSAGE.to_string(),
+            None,
+        )
+    };
+    let Some(host) = tabs.client_id else {
+        return Err(forbidden());
+    };
+    let own = tabs
+        .api
+        .browser_list_hosted_tabs(host.clone())
+        .await
+        .map_err(|e| domain_err(&e))?;
+    if own.iter().any(|tab| tab.tab_id == tab_id) {
+        Ok(())
+    } else {
+        Err(forbidden())
+    }
 }
 
 /// Parse one host-reported tab. `workspace_id` (when given) overrides the

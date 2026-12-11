@@ -231,6 +231,7 @@ fn no_tabs() -> TabContext<'static> {
     TabContext {
         api: &NOOP,
         client_id: None,
+        guest_client_id: None,
         registry: None,
     }
 }
@@ -479,6 +480,7 @@ async fn call(
     let ctx = TabContext {
         api,
         client_id,
+        guest_client_id: None,
         registry,
     };
     let frame = handle(req, &reverse, ctx).await.expect("response frame");

@@ -232,6 +232,130 @@ impl Services {
         }
     }
 
+    /// Guest browser tabs (`guestBrowserTabs: 1`): the current caller's
+    /// principal when it is a workspace guest by its current host role, read
+    /// from the store on every call; `None` for every other caller (owner,
+    /// host member, agent, daemon). An unknown principal is refused.
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "internal doc-hidden feature API, not a public library API"
+    )]
+    pub async fn browser_guest_caller(&self) -> Result<Option<PrincipalId>> {
+        let Some(Caller::Wire {
+            principal_id,
+            host_role: HostRole::Member | HostRole::Guest,
+        }) = current_caller()
+        else {
+            return Ok(None);
+        };
+        match self.store.get_host_role(&principal_id).await {
+            Ok(HostRole::Guest) => Ok(Some(principal_id)),
+            Ok(_) => Ok(None),
+            Err(Error::NotFound(_)) => Err(Error::Forbidden("browser: unknown principal".into())),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Guest browser tabs (`guestBrowserTabs: 1`): `principal_id` is a
+    /// current member of `workspace_id` and the workspace is live (not
+    /// archived, retired or deleted). Both are read on every call, so
+    /// removal or archive revokes at once. A refusal is `NotFound`, which
+    /// does not reveal whether the workspace exists.
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "internal doc-hidden feature API, not a public library API"
+    )]
+    pub async fn require_guest_browser_member(
+        &self,
+        principal_id: &PrincipalId,
+        workspace_id: &WorkspaceId,
+    ) -> Result<()> {
+        if workspace_id.is_chief()
+            || self
+                .store
+                .get_workspace_member_role(workspace_id, principal_id)
+                .await?
+                .is_none()
+        {
+            return Err(not_a_member(workspace_id));
+        }
+        let workspace = self.store.get_workspace(workspace_id).await?;
+        if workspace.archived
+            || workspace.is_retired()
+            || workspace.status == intent_core::WorkspaceStatus::Deleted
+        {
+            return Err(not_a_member(workspace_id));
+        }
+        Ok(())
+    }
+
+    /// Guest browser tabs (`guestBrowserTabs: 1`): whether a guest may send
+    /// another client's tab in `workspace_id` to `url`. Only `http` / `https`
+    /// qualify. A loopback host (`localhost`, `*.localhost`, a loopback or
+    /// unspecified IP in any spelling the URL parser accepts) is allowed only
+    /// on a port a running service script of the workspace serves to guests
+    /// (the guest preview rule: membership, live workspace, socket owned by
+    /// the service tree, daemon-bridge services excluded); any other host is
+    /// allowed. Everything else is `Forbidden` (`-32003`).
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "internal doc-hidden feature API, not a public library API"
+    )]
+    pub async fn require_guest_navigation_url(
+        &self,
+        principal_id: &PrincipalId,
+        workspace_id: &WorkspaceId,
+        url: &str,
+    ) -> Result<()> {
+        let refuse = |why: &str| {
+            Err(Error::Forbidden(format!(
+                "browser.navigateTab: a guest may send a shared tab only to an http(s) page or a \
+                 port a service of this workspace serves; {why}"
+            )))
+        };
+        let Ok(parsed) = url::Url::parse(url) else {
+            return refuse("the URL does not parse");
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return refuse(&format!("{}: URLs are not allowed", parsed.scheme()));
+        }
+        let loopback = match parsed.host() {
+            None => return refuse("the URL has no host"),
+            Some(url::Host::Domain(domain)) => {
+                let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+                domain == "localhost" || domain.ends_with(".localhost")
+            }
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+            Some(url::Host::Ipv6(ip)) => {
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+            }
+        };
+        if !loopback {
+            return Ok(());
+        }
+        let Some(port) = parsed.port_or_known_default() else {
+            return refuse("the loopback URL has no port");
+        };
+        if intent_core::WorkspaceApi::guest_preview_port_allowed(
+            self,
+            principal_id.clone(),
+            workspace_id.clone(),
+            port,
+        )
+        .await?
+        {
+            Ok(())
+        } else {
+            refuse(&format!(
+                "port {port} is not served by a service of this workspace"
+            ))
+        }
+    }
+
     /// Host owner/member capability for creating an ordinary workspace,
     /// including on an empty host. Re-read durable membership on every call:
     /// a connection's admitted role cannot survive removal as a cached grant.

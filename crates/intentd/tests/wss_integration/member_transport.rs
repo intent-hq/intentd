@@ -256,12 +256,12 @@ async fn member_transport_browser_and_forward_admission() {
         let hello = client.call("client.hello", json!({"clientId":"same-browser","kind":"desktop","capabilities":{"browserExec":true}})).await;
         assert!(hello.get("error").is_none(), "{hello}");
     }
-    assert_eq!(
-        guest
-            .call("browser.listTabs", json!({"workspaceId":ws}))
-            .await["error"]["code"],
-        -32003
-    );
+    // A guest reads only a member workspace's tabs (guestBrowserTabs: 1);
+    // this one is not a member, so the workspace is not found.
+    let refused = guest
+        .call("browser.listTabs", json!({"workspaceId":ws}))
+        .await;
+    assert_eq!(refused["error"]["data"]["code"], "not-found", "{refused}");
     let tabs = member
         .call("browser.listTabs", json!({"workspaceId":ws}))
         .await;

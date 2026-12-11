@@ -152,6 +152,10 @@ pub(crate) fn server_json(
     // Guest service preview (§1 "Guest service preview tunnel", §5.8 "Served
     // ports"): `/tunnel?workspaceId=` for workspace guests and `servedPorts`.
     capabilities["guestServicePreview"] = json!(1);
+    // Guest browser tabs: a workspace guest may use the tab registry
+    // (`browser.listTabs` / `upsertTab` / `removeTab` / `syncTabs` and
+    // `navigateTab` / `closeTab` on its own tabs); `browser.exec` stays refused.
+    capabilities["guestBrowserTabs"] = json!(1);
     // Per-agent CoW sandboxes are retired (protocol 16).
     capabilities["agentIsolation"] = json!(2);
     // Repository creation (§5.27 "Creating repositories", §5.53 "Creating a

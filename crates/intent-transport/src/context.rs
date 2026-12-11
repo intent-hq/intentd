@@ -615,6 +615,23 @@ pub(crate) async fn may_manage_workspaces(api: &dyn intent_core::WorkspaceApi) -
     }
 }
 
+/// Whether the current non-administrator caller is a workspace guest by its
+/// current durable host role (`guestBrowserTabs: 1`). Administrators, host
+/// members and unbound requests are not; an unknown principal is not either
+/// (its other gates refuse it).
+pub(crate) async fn is_guest_caller_now(api: &dyn intent_core::WorkspaceApi) -> bool {
+    if !is_non_administrator_caller() {
+        return false;
+    }
+    match current_caller().and_then(|caller| caller.principal_id().cloned()) {
+        Some(id) => api
+            .principal_host_role(id)
+            .await
+            .is_ok_and(|role| role == intent_core::HostRole::Guest),
+        None => false,
+    }
+}
+
 /// Run a future within a connection-context scope. The `is_tcp` flag will be
 /// visible to all code running within `f` via `is_tcp_connection()`.
 ///

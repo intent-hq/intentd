@@ -21013,6 +21013,9 @@ impl WorkspaceApi for Services {
             // Guest service preview: `/tunnel?workspaceId=` for workspace
             // guests and `servedPorts` on script runtime state.
             caps.insert("guestServicePreview".into(), serde_json::json!(1));
+            // Guest browser tabs: the tab registry for workspace guests,
+            // own tabs only for writes; `browser.exec` stays refused.
+            caps.insert("guestBrowserTabs".into(), serde_json::json!(1));
             // Conversation goal (§5.5): `/goal`, `agent.setGoal` and the
             // per-turn goal block.
             caps.insert("conversationGoal".into(), serde_json::json!(1));
