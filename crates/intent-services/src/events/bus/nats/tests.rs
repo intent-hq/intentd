@@ -13,7 +13,10 @@ use super::*;
 use crate::events::monitor_delivery::EnvelopeOrigin;
 use intent_store::EventLink;
 
-const WAIT: Duration = Duration::from_secs(30);
+/// The hang guard of each wait.
+fn wait() -> Duration {
+    intentd_test_support::test_timeout(Duration::from_secs(30))
+}
 
 async fn link(url: &str, instance: &str) -> NatsLink {
     let config = NatsConfig::parse(url, None).unwrap().unwrap();
@@ -63,13 +66,18 @@ fn label(envelope: &BroadcastEvent) -> String {
 async fn take(rx: &mut broadcast::Receiver<Arc<BroadcastEvent>>, n: usize) -> Vec<String> {
     let mut seen = Vec::new();
     while seen.len() < n {
-        let envelope = tokio::time::timeout(WAIT, rx.recv())
+        let envelope = tokio::time::timeout(wait(), rx.recv())
             .await
             .unwrap_or_else(|_| panic!("timed out after {seen:?}"))
             .expect("ring open");
         seen.push(label(&envelope));
     }
-    if let Ok(Ok(extra)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+    if let Ok(Ok(extra)) = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        rx.recv(),
+    )
+    .await
+    {
         panic!("unexpected {} after {seen:?}", label(&extra));
     }
     seen
@@ -90,7 +98,7 @@ fn position(seen: &[String], id: &str) -> usize {
 
 async fn wait_connected(link: &NatsLink, up: bool) {
     let mut state = link.connected.clone();
-    tokio::time::timeout(WAIT, state.wait_for(|now| *now == up))
+    tokio::time::timeout(wait(), state.wait_for(|now| *now == up))
         .await
         .expect("connection state")
         .expect("link open");
@@ -290,7 +298,7 @@ async fn an_oversize_durable_envelope_goes_as_a_reference() {
     )));
     a.publish(transient("after"));
 
-    let sent = tokio::time::timeout(WAIT, wire.next())
+    let sent = tokio::time::timeout(wait(), wire.next())
         .await
         .unwrap()
         .unwrap();
@@ -301,7 +309,7 @@ async fn an_oversize_durable_envelope_goes_as_a_reference() {
 
     let mut seen = Vec::new();
     while seen.len() < 3 {
-        let envelope = tokio::time::timeout(WAIT, b_rx.recv())
+        let envelope = tokio::time::timeout(wait(), b_rx.recv())
             .await
             .unwrap()
             .unwrap();

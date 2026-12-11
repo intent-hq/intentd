@@ -17,7 +17,10 @@ use intent_store::postgres::{self, PgPool, PostgresOptions, TenantId};
 use intent_store::{NewEvent, OrchestratorOnly, Store};
 use intentd_test_support::nats::NatsServer;
 
-const WAIT: Duration = Duration::from_secs(30);
+/// The hang guard of each wait.
+fn wait() -> Duration {
+    intentd_test_support::test_timeout(Duration::from_secs(30))
+}
 const KIND: &str = "note:updated";
 /// Events each process publishes in the two-process test.
 const EACH: usize = 25;
@@ -85,7 +88,7 @@ async fn publish(bus: &EventBus, ws: &WorkspaceId, label: &str) {
 async fn labels(sub: &mut Subscription, n: usize) -> Vec<String> {
     let mut seen = Vec::new();
     while seen.len() < n {
-        let batch = tokio::time::timeout(WAIT, sub.recv())
+        let batch = tokio::time::timeout(wait(), sub.recv())
             .await
             .unwrap_or_else(|_| panic!("timed out after {seen:?}"))
             .expect("subscription open");
