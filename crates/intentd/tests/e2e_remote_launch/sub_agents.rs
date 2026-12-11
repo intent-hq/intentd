@@ -993,6 +993,13 @@ async fn a_local_agents_isolated_sub_agents_run_on_the_local_runner() {
         .collect();
     assert_eq!(runners.len(), 1, "the runner is paired once: {machines}");
     assert_eq!(runners[0]["id"], nodes[0].as_str(), "{machines}");
+    let listed = ok(&mut rpc_ws, 601, "remoteMachines.order", json!({})).await;
+    let rows = listed["order"].as_array().unwrap();
+    assert!(
+        rows.iter().all(|row| row["nodeId"] != nodes[0].as_str())
+            && rows.iter().any(|row| row["kind"] == "local"),
+        "the runner is part of \"This computer\", not a row of its own: {listed}"
+    );
 
     // The copy is a snapshot on the children's own refs: the workspace keeps
     // the edit, nothing is staged or changed in tracked files, and the
@@ -1211,7 +1218,7 @@ async fn parallel_isolated_creates_stay_inside_their_budget() {
 }
 
 /// A local parent's isolated child tries the runner once: as the parent's
-/// place, not again in the walk ("This computer" or the runner's own row).
+/// place, not again as the walk's "This computer" row.
 /// Two tries would outlast the parent's 30 s script call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_parents_isolated_create_tries_the_runner_once() {

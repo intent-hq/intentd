@@ -244,3 +244,188 @@ async fn a_killed_runner_is_reaped() {
         assert!(!exists(pid), "the killed runner {pid} is still a process");
     }
 }
+
+/// The runner is where "This computer" runs isolated agents, not a place
+/// of its own: the ordered list does not name it, a reorder is whole
+/// without it, and it stays an exposed machine for the agents that run on it.
+#[tokio::test]
+async fn the_paired_runner_is_not_a_row_of_the_ordered_list() {
+    let backend = Backend::new().await;
+    runner_row(&backend, false).await;
+    let mut other = backend
+        .store()
+        .get_exposed_machine(RUNNER)
+        .await
+        .unwrap()
+        .unwrap();
+    other.id = "studio-1".into();
+    other.name = "Mac Studio".into();
+    other.credential_id = ExecutorCredentialId::new();
+    backend.store().save_exposed_machine(&other).await.unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let runner_dir = data.path().join(crate::local_runner::DIR);
+    std::fs::create_dir_all(&runner_dir).unwrap();
+    std::fs::write(
+        runner_dir.join("runner.json"),
+        json!({ "nodeId": RUNNER }).to_string(),
+    )
+    .unwrap();
+    let feature = backend.services.remote_feature().unwrap();
+    feature.local_runner.configure(data.path());
+
+    let studio = json!({ "kind": "machine", "nodeId": "studio-1" });
+    let runner = json!({ "kind": "machine", "nodeId": RUNNER });
+    let local = json!({ "kind": "local" });
+    let keys = |list: &Value| -> Vec<Value> {
+        list["order"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let mut key = row.clone();
+                key.as_object_mut().unwrap().remove("name");
+                key
+            })
+            .collect()
+    };
+
+    let listed = backend.call("order", json!({})).await.unwrap();
+    assert_eq!(keys(&listed), [local.clone(), studio.clone()], "{listed}");
+    let walk = crate::order::walk_order(&backend.services).await.unwrap();
+    assert_eq!(
+        walk.len(),
+        2,
+        "the walk has no row for the runner: {walk:?}"
+    );
+
+    let moved = backend
+        .call("setOrder", json!({ "order": [studio, local] }))
+        .await
+        .unwrap();
+    assert_eq!(keys(&moved).len(), 2, "{moved}");
+    assert_eq!(moved["order"][0]["nodeId"], "studio-1", "{moved}");
+
+    let stale = backend
+        .call(
+            "setOrder",
+            json!({ "order": [{ "kind": "local" }, { "kind": "machine", "nodeId": "studio-1" }, runner] }),
+        )
+        .await
+        .unwrap_err();
+    let intent_core::Error::RemoteMachine(failure) = &stale else {
+        panic!("expected order-stale, got {stale:?}");
+    };
+    assert_eq!(failure.data["code"], "order-stale", "{stale:?}");
+
+    let machines = backend.call("list", json!({})).await.unwrap();
+    assert!(
+        machines["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == RUNNER),
+        "the runner stays an exposed machine: {machines}"
+    );
+
+    // What agents are told to choose from agrees with the list they can
+    // confirm it against.
+    let models = backend.call("models", json!({})).await.unwrap();
+    let help = backend
+        .services
+        .feature_remote_launch_port()
+        .placement_help(
+            &backend.services,
+            &WorkspaceId::from("ws-help"),
+            intent_core::machine_selection::exposed_machines_help,
+        )
+        .await
+        .expect("the other machine is listed");
+    for told in [models.to_string(), help] {
+        assert!(told.contains("Mac Studio"), "{told}");
+        assert!(!told.contains("This computer (isolated)"), "{told}");
+    }
+}
+
+fn runner_params(machine: &Machine) -> crate::methods::AddParams {
+    crate::methods::AddParams {
+        machine_id: machine.id(),
+        name: "This computer (isolated)".into(),
+        hosts: vec!["127.0.0.1".into()],
+        port: machine.port,
+        tc_address: None,
+        fingerprint: machine.certificate.fingerprint256.clone(),
+        credential_id: machine.credential.id.as_str().to_owned(),
+        token: machine.token.clone(),
+    }
+}
+
+/// The first pairing announces the list as the add saves the runner's row:
+/// that list already leaves the runner out, so a client that follows the
+/// events never shows it.
+#[tokio::test]
+async fn the_first_pairing_never_announces_the_runner_as_a_row() {
+    let backend = Backend::new().await;
+    let mut machine = backend.machine().await;
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path().join(crate::local_runner::DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    let feature = backend.services.remote_feature().unwrap();
+    feature.local_runner.configure(data.path());
+    let mut sub = backend
+        .bus
+        .subscribe(intent_services::feature_api::SubscriptionFilter {
+            event_types: vec![intent_core::events::REMOTE_MACHINE_CHANGED.to_owned()],
+            ..Default::default()
+        });
+
+    let node_id =
+        crate::local_runner::adopt(feature, &backend.services, &dir, runner_params(&machine))
+            .await
+            .unwrap();
+    machine.accept().await.closed_by_head().await;
+    assert_eq!(feature.local_runner.paired(), Some(node_id));
+
+    let announced = tokio::time::timeout(wait(), async {
+        loop {
+            for event in sub.recv().await.expect("subscription open") {
+                if event.data.get("order").is_some() {
+                    return event.data;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the add announces the list");
+    assert_eq!(
+        announced["order"].as_array().unwrap().len(),
+        1,
+        "only \"This computer\": {announced}"
+    );
+    assert_eq!(announced["order"][0]["kind"], "local", "{announced}");
+}
+
+/// A pairing whose add saves no row leaves the saved machine id as it was:
+/// none, or the one of the runner paired before.
+#[tokio::test]
+async fn a_failed_pairing_keeps_the_saved_machine_id() {
+    let backend = Backend::new().await;
+    let machine = backend.machine().await;
+    machine.stop().await;
+    let feature = backend.services.remote_feature().unwrap();
+    for before in [None, Some(json!({ "nodeId": "runner-0" }).to_string())] {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("runner.json");
+        if let Some(before) = &before {
+            std::fs::write(&saved, before).unwrap();
+        }
+        crate::local_runner::adopt(
+            feature,
+            &backend.services,
+            dir.path(),
+            runner_params(&machine),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(std::fs::read_to_string(&saved).ok(), before);
+    }
+}

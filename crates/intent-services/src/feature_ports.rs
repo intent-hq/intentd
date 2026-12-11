@@ -1928,12 +1928,6 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
         Box::pin(async { Ok(None) })
     }
 
-    /// The paired local runner's machine id, without starting it.
-    fn local_runner_id(&self, svc: &Services) -> Option<String> {
-        let _ = svc;
-        None
-    }
-
     /// The work a backend (`target: "local"`) sub-agent of remote agent
     /// `parent` starts from: the parent's machine is asked to push now, then
     /// the parent's (or its checkout owner's) `head` and `wip` refs are

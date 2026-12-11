@@ -7162,8 +7162,6 @@ impl Services {
         use intent_core::machine_order::MachineOrderKey;
         use intent_core::placement::{AgentPlacement, AgentPlatform, PlacementTarget};
         let order = self.ports.remote_launch().machine_order(self).await?;
-        let mut runner_tried = runner.tried;
-        let mut runner_id = self.ports.remote_launch().local_runner_id(self);
         let mut first_refusal = None;
         let mut local_disabled = false;
         let constrained = constraints.constrains_platform();
@@ -7176,29 +7174,24 @@ impl Services {
                     let host_matches = AgentPlatform::host()
                         .map_or(!constrained, |host| constraints.matches_platform(host));
                     // One try per create is the local runner's whole budget.
-                    if runner_tried || !host_matches || self.local_provider_disabled(provider) {
+                    if runner.tried || !host_matches || self.local_provider_disabled(provider) {
                         continue;
                     }
-                    runner_tried = true;
                     match self
                         .ports
                         .remote_launch()
                         .local_runner(self, Self::base_provider(provider), runner.model)
                         .await
                     {
-                        Ok(Some(node_id)) => {
-                            runner_id = Some(node_id.clone());
-                            AgentPlacement {
-                                target: Some(PlacementTarget::Remote),
-                                node_id: Some(node_id),
-                                os: constraints.os,
-                                arch: constraints.arch,
-                                ..Default::default()
-                            }
-                        }
+                        Ok(Some(node_id)) => AgentPlacement {
+                            target: Some(PlacementTarget::Remote),
+                            node_id: Some(node_id),
+                            os: constraints.os,
+                            arch: constraints.arch,
+                            ..Default::default()
+                        },
                         Ok(None) => continue,
                         Err(error) if is_placement_refusal(&error) => {
-                            runner_id = self.ports.remote_launch().local_runner_id(self);
                             tracing::info!(%error, "placement walk: the local runner refused");
                             first_refusal.get_or_insert(error);
                             continue;
@@ -7218,25 +7211,13 @@ impl Services {
                     }
                     return Ok(None);
                 }
-                // The runner is also an ordinary row; a create that tried it
-                // already does not ask it again.
-                MachineOrderKey::Machine { node_id }
-                    if runner_tried && runner_id.as_deref() == Some(node_id.as_str()) =>
-                {
-                    continue
-                }
-                MachineOrderKey::Machine { node_id } => {
-                    if isolated && runner_id.as_deref() == Some(node_id.as_str()) {
-                        runner_tried = true;
-                    }
-                    AgentPlacement {
-                        target: Some(PlacementTarget::Remote),
-                        node_id: Some(node_id),
-                        os: constraints.os,
-                        arch: constraints.arch,
-                        ..Default::default()
-                    }
-                }
+                MachineOrderKey::Machine { node_id } => AgentPlacement {
+                    target: Some(PlacementTarget::Remote),
+                    node_id: Some(node_id),
+                    os: constraints.os,
+                    arch: constraints.arch,
+                    ..Default::default()
+                },
                 // A sandbox reports its platform only once it starts.
                 MachineOrderKey::Cloud { .. } if constrained => continue,
                 MachineOrderKey::Cloud { cloud_machine_id } => AgentPlacement {
