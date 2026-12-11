@@ -461,6 +461,128 @@ class Homebrew(unittest.TestCase):
             self.assertNotIn(INTEL, output.read_text())
             self.assertIn('x86_64-unknown-linux-musl', output.read_text())
 
+    def test_publish_homebrew_workflow_handles_advisory_style_check(self):
+        jobs = yaml.safe_load((ROOT / '.github/workflows/release-sitter.yml').read_text())['jobs']
+        steps = {s.get('name'): s for s in jobs['publish-homebrew']['steps']}
+        validate_step = steps['Validate complete platform archives']
+        render_step = steps['Render formula']
+        style_step = steps['Style-check rendered formula (advisory)']
+        push_step = steps['Commit and push formula']
+        self.assertIs(style_step.get('continue-on-error'), True)
+
+        scenarios = [
+            ('read-only-prefix', True, False),
+            ('repository-lookup-failure', True, False),
+            ('copy-failure', True, False),
+            ('style-offenses', True, True),
+            ('style-clean', False, True),
+        ]
+        if not Path('/home/linuxbrew/.linuxbrew/bin/brew').exists():
+            scenarios.append(('brew-absent', True, False))
+
+        for mode, expect_warning, expect_style_called in scenarios:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / 'scripts').symlink_to(ROOT / 'scripts')
+                artifacts = root / 'artifacts'
+                artifacts.mkdir()
+                for target in (*REQUIRED, INTEL):
+                    archive(artifacts, target)
+
+                git_env = {**os.environ, 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_SYSTEM': '/dev/null'}
+                remote = root / 'remote.git'
+                subprocess.run(['git', 'init', '--bare', '-b', 'main', str(remote)],
+                               env=git_env, check=True, capture_output=True)
+                tap = root / 'tap'
+                subprocess.run(['git', 'clone', str(remote), str(tap)],
+                               env=git_env, check=True, capture_output=True)
+                (tap / 'Formula').mkdir()
+                subprocess.run(['bash', str(ROOT / 'scripts/render-sitter-homebrew-formula.sh'),
+                                '1.2.3', str(artifacts), str(tap / 'Formula/intentd.rb')],
+                               env=git_env, check=True, capture_output=True)
+                for git_cmd in (
+                    ['git', 'config', 'user.name', 'test'],
+                    ['git', 'config', 'user.email', 'test@example.com'],
+                    ['git', 'add', 'Formula/intentd.rb'],
+                    ['git', 'commit', '-m', 'intentd 1.2.3'],
+                    ['git', 'push', '-u', 'origin', 'main'],
+                ):
+                    subprocess.run(git_cmd, cwd=tap, env=git_env, check=True, capture_output=True)
+
+                scratch_tap = root / 'scratch-tap'
+                style_marker = root / 'style-called'
+                env = {**git_env, 'VERSION': '1.2.4'}
+                if mode == 'brew-absent':
+                    env['PATH'] = os.pathsep.join(
+                        d for d in os.environ.get('PATH', '').split(os.pathsep)
+                        if d and not (Path(d) / 'brew').exists()
+                    )
+                else:
+                    bin_dir = root / 'bin'
+                    bin_dir.mkdir()
+                    brew = bin_dir / 'brew'
+                    brew.write_text(
+                        f'#!/usr/bin/env bash\n'
+                        f'set -euo pipefail\n'
+                        f'mode="{mode}"\n'
+                        f'case "$1" in\n'
+                        f'  tap-new)\n'
+                        f'    if [ "$mode" = "read-only-prefix" ]; then\n'
+                        f'      echo "Error: Permission denied @ dir_s_mkdir - /home/linuxbrew/.linuxbrew/Homebrew/Library/Taps" >&2\n'
+                        f'      exit 1\n'
+                        f'    fi\n'
+                        f'    if [ "$mode" != "copy-failure" ]; then\n'
+                        f'      mkdir -p "{scratch_tap}/Formula"\n'
+                        f'    fi\n'
+                        f'    ;;\n'
+                        f'  --repository)\n'
+                        f'    if [ "$mode" = "repository-lookup-failure" ]; then\n'
+                        f'      echo "Error: tap not found" >&2\n'
+                        f'      exit 1\n'
+                        f'    fi\n'
+                        f'    echo "{scratch_tap}"\n'
+                        f'    ;;\n'
+                        f'  style)\n'
+                        f'    test -f "{scratch_tap}/Formula/intentd.rb"\n'
+                        f'    touch "{style_marker}"\n'
+                        f'    if [ "$mode" = "style-offenses" ]; then\n'
+                        f'      echo "1 offense detected" >&2\n'
+                        f'      exit 1\n'
+                        f'    fi\n'
+                        f'    ;;\n'
+                        f'  *)\n'
+                        f'    echo "unexpected brew subcommand: $*" >&2\n'
+                        f'    exit 2\n'
+                        f'    ;;\n'
+                        f'esac\n'
+                    )
+                    brew.chmod(0o755)
+                    env['PATH'] = os.pathsep.join((str(bin_dir), os.environ['PATH']))
+
+                for step in (validate_step, render_step):
+                    subprocess.run(['bash', '-e', '-c', step['run']],
+                                   cwd=root, env=env, check=True, capture_output=True, text=True)
+
+                style_result = subprocess.run(['bash', '-e', '-c', style_step['run']],
+                                              cwd=root, env=env, capture_output=True, text=True)
+                self.assertEqual(style_result.returncode, 0, style_result.stdout + style_result.stderr)
+                if expect_warning:
+                    self.assertIn('::warning::', style_result.stdout)
+                else:
+                    self.assertNotIn('::warning::', style_result.stdout)
+                self.assertEqual(style_marker.exists(), expect_style_called)
+
+                subprocess.run(['bash', '-e', '-c', push_step['run']],
+                               cwd=root, env=env, check=True, capture_output=True, text=True)
+
+                pushed = subprocess.run(['git', '--git-dir', str(remote), 'show', 'main:Formula/intentd.rb'],
+                                        env=git_env, check=True, capture_output=True, text=True).stdout
+                self.assertEqual(pushed, (root / 'intentd.rb').read_text())
+                self.assertIn('version "1.2.4"', pushed)
+                subject = subprocess.run(['git', '--git-dir', str(remote), 'log', '-1', '--format=%s', 'main'],
+                                         env=git_env, check=True, capture_output=True, text=True).stdout.strip()
+                self.assertEqual(subject, 'intentd 1.2.4')
+
 
 class Workflows(unittest.TestCase):
     def test_only_versioned_release_workflows_allow_intel(self):
