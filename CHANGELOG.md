@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.425] - 2026-12-11
+
+### 🚀 Features
+
+- Sub-agents start from the parent's commits only ([#4348](https://github.com/intent-hq/intentd/pull/4348))
+
+### 🧪 Testing
+
+- *(store)* Attach the paused job clock before the first store write ([#4345](https://github.com/intent-hq/intentd/pull/4345))
+
+
 ## [0.11.424] - 2026-12-11
 
 ### 🧪 Testing
