@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.418] - 2026-12-11
+
+### 📚 Documentation
+
+- *(guide)* Describe the Questions category of the watch tray ([#4331](https://github.com/intent-hq/intentd/pull/4331))
+
+
 ## [0.11.417] - 2026-12-11
 
 ### 🚀 Features
