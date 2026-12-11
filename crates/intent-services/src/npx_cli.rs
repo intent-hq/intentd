@@ -1,11 +1,12 @@
 //! Shared cached version prerequisite for npx-backed adapter launches.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::path::Path;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use intent_core::{Error, Result};
+
+use crate::discovery_cache::BinaryProbeCache;
 
 /// Check the selected npx before spawning, keeping the bounded subprocess
 /// probe off the async runtime. Persistent callers skip this for live children.
@@ -48,65 +49,35 @@ pub(crate) fn guard_npx_version(npx: &Path, node: Option<&Path>) -> Result<()> {
 /// rejected for the rest of the daemon's lifetime.
 const NPX_PROBE_TTL: Duration = Duration::from_secs(5 * 60);
 
-/// Identity of the file behind an npx path, for cache invalidation: the
-/// symlink target (a repointed `/usr/local/bin/npx` changes it even when the
-/// new target carries the same metadata — published npm 6/7/11 archives all
-/// stamp `npx-cli.js` with the same mtime), size, mtime, and on Unix the
-/// device + inode. `None` when the path cannot be read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct NpxFingerprint {
-    target: PathBuf,
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    dev_ino: (u64, u64),
+fn cache() -> &'static BinaryProbeCache<intent_providers::PiCliProbe> {
+    static CACHE: OnceLock<BinaryProbeCache<intent_providers::PiCliProbe>> = OnceLock::new();
+    CACHE.get_or_init(BinaryProbeCache::new)
 }
 
-fn npx_fingerprint(npx: &Path) -> Option<NpxFingerprint> {
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(npx).ok()?;
-    Some(NpxFingerprint {
-        target: intent_core::canonicalize(npx).unwrap_or_else(|_| npx.to_path_buf()),
-        len: meta.len(),
-        modified: meta.modified().ok(),
-        #[cfg(unix)]
-        dev_ino: (meta.dev(), meta.ino()),
-    })
+/// Cached `npx --version` output shared by `host.providerDiscovery` and the
+/// spawn-time npx guard.
+pub(crate) fn probe_npx_version(npx: &Path) -> Option<String> {
+    match probe_npx_version_cached(npx) {
+        intent_providers::PiCliProbe::Output(v) => Some(v),
+        intent_providers::PiCliProbe::Missing | intent_providers::PiCliProbe::Failed => None,
+    }
 }
 
-/// `npx --version` probe result memoized per npx path, keyed on the file's
-/// [`NpxFingerprint`] and bounded by [`NPX_PROBE_TTL`], so the guard costs
-/// one short subprocess per distinct npx binary per TTL window and a
-/// repointed/upgraded npx is re-probed. A failed probe is cached too — that
-/// outcome is permissive, so caching it only preserves the pre-guard
-/// behaviour.
+/// `npx --version` probe result memoized per npx path, single-flighted and
+/// keyed on [`crate::discovery_cache::BinaryFingerprint`] with
+/// [`NPX_PROBE_TTL`], so discovery and spawn share one short subprocess per
+/// distinct npx binary per TTL window and a repointed/upgraded npx is
+/// re-probed immediately. A failed probe is cached too — that outcome is
+/// permissive, so caching it only preserves the pre-guard behaviour.
 fn probe_npx_version_cached(npx: &Path) -> intent_providers::PiCliProbe {
     use intent_providers::PiCliProbe;
-    struct CachedProbe {
-        fingerprint: Option<NpxFingerprint>,
-        probed_at: Instant,
-        probe: PiCliProbe,
-    }
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<PathBuf, CachedProbe>>> =
-        std::sync::OnceLock::new();
-    let fingerprint = npx_fingerprint(npx);
-    let cache = CACHE.get_or_init(Mutex::default);
-    if let Some(cached) = cache.lock().unwrap().get(npx) {
-        if cached.fingerprint == fingerprint && cached.probed_at.elapsed() < NPX_PROBE_TTL {
-            return cached.probe.clone();
-        }
-    }
-    let probe = run_npx_version_probe(npx).map_or(PiCliProbe::Failed, PiCliProbe::Output);
-    cache.lock().unwrap().insert(
-        npx.to_path_buf(),
-        CachedProbe {
-            fingerprint,
-            probed_at: Instant::now(),
-            probe: probe.clone(),
-        },
-    );
-    probe
+    cache().get_or_probe(
+        npx,
+        Some(NPX_PROBE_TTL),
+        NPX_PROBE_TTL,
+        |probe| matches!(probe, PiCliProbe::Output(_)),
+        || run_npx_version_probe(npx).map_or(PiCliProbe::Failed, PiCliProbe::Output),
+    )
 }
 
 /// Run `<npx> --version` with a 3s budget and return the trimmed first

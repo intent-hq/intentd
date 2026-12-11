@@ -9,13 +9,22 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use intent_providers::dsh;
 
+use crate::discovery_cache::BinaryProbeCache;
+
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
+const VERSION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const VERSION_FAILURE_TTL: Duration = Duration::from_secs(60);
+
+fn version_cache() -> &'static BinaryProbeCache<Option<String>> {
+    static CACHE: OnceLock<BinaryProbeCache<Option<String>>> = OnceLock::new();
+    CACHE.get_or_init(BinaryProbeCache::new)
+}
 
 /// One resolved-and-probed `dsh` snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,9 +80,17 @@ pub fn probe_dsh_cli_at(
         };
     };
     let env = launch_env(profile);
-    let version = run_bounded(&path, &["--version".to_string()], &env, VERSION_TIMEOUT)
-        .filter(|out| out.success)
-        .and_then(|out| dsh::parse_version_output(&out.stdout));
+    let version = version_cache().get_or_probe(
+        &path,
+        Some(VERSION_CACHE_TTL),
+        VERSION_FAILURE_TTL,
+        Option::is_some,
+        || {
+            run_bounded(&path, &["--version".to_string()], &env, VERSION_TIMEOUT)
+                .filter(|out| out.success)
+                .and_then(|out| dsh::parse_version_output(&out.stdout))
+        },
+    );
     let guard = version.as_ref().map(|v| cached_guard(&path, v, &env));
     DshCliStatus {
         resolved_path: Some(path),
@@ -191,21 +208,31 @@ fn compose_launch_env(
 }
 
 type GuardKey = (PathBuf, String, u64);
+type GuardSlot = Arc<Mutex<Option<Result<(), String>>>>;
 
 fn cached_guard(path: &Path, version: &str, env: &DshLaunchEnv) -> Result<(), String> {
-    static CACHE: OnceLock<Mutex<HashMap<GuardKey, Result<(), String>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<GuardKey, GuardSlot>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (path.to_path_buf(), version.to_string(), env.fingerprint());
-    if let Some(hit) = cache.lock().expect("dsh guard cache").get(&key) {
+    let slot = {
+        let mut slots = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
+    };
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(hit) = guard.as_ref() {
         return hit.clone();
     }
     let outcome = run_guard(path, env);
     // A probe that could not run is retried next time; a verdict is kept.
     if outcome.as_ref().err().map(String::as_str) != Some(GUARD_DID_NOT_RUN) {
-        cache
-            .lock()
-            .expect("dsh guard cache")
-            .insert(key, outcome.clone());
+        *guard = Some(outcome.clone());
     }
     outcome
 }

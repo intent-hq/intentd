@@ -42914,6 +42914,202 @@ mod provider_discovery_payload {
         assert_eq!(obj["cliVersionOk"], false, "{obj}");
         assert!(obj.get("unavailableReason").is_none(), "{obj}");
     }
+
+    /// Independent CLI probes inside `discovery_payload` (`npx`, `pi`,
+    /// `cursor`, `dsh`, and display versions) must run concurrently rather than
+    /// sequentially, and repeat calls against unchanged binaries must reuse
+    /// their fingerprinted caches without re-executing the CLIs.
+    #[cfg(unix)]
+    #[test]
+    fn discovery_payload_probes_run_in_parallel_and_cache_per_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        struct ParallelHost {
+            npx_path: PathBuf,
+            pi_path: PathBuf,
+            cursor_path: PathBuf,
+            dsh_path: PathBuf,
+            auggie_path: PathBuf,
+            rendezvous: Option<Arc<(Mutex<usize>, Condvar)>>,
+        }
+
+        impl ParallelHost {
+            fn arrive(&self, name: &str) {
+                let Some(rv) = &self.rendezvous else {
+                    return;
+                };
+                let (lock, cvar) = &**rv;
+                let mut count = lock.lock().unwrap();
+                *count += 1;
+                if *count == 5 {
+                    cvar.notify_all();
+                    return;
+                }
+                let budget = intentd_test_support::test_timeout(Duration::from_secs(5));
+                let (guard, timeout) = cvar.wait_timeout_while(count, budget, |n| *n < 5).unwrap();
+                assert!(
+                    !timeout.timed_out() && *guard == 5,
+                    "probe `{name}` timed out waiting for sibling probes — discovery probes did not run in parallel (arrived={})",
+                    *guard
+                );
+            }
+
+            fn find(&self, command: &str) -> Option<PathBuf> {
+                match command {
+                    "npx" => Some(self.npx_path.clone()),
+                    "pi" => Some(self.pi_path.clone()),
+                    c if c == intent_providers::cursor::CURSOR_COMMAND => {
+                        Some(self.cursor_path.clone())
+                    }
+                    c if c == intent_providers::dsh::COMMAND => Some(self.dsh_path.clone()),
+                    "auggie" => Some(self.auggie_path.clone()),
+                    _ => None,
+                }
+            }
+        }
+
+        impl crate::DiscoveryHost for ParallelHost {
+            fn providers<S: std::hash::BuildHasher>(
+                &self,
+                provider_paths: &HashMap<String, String, S>,
+            ) -> Vec<intent_providers::ProviderAvailability> {
+                intent_providers::ACP_PROVIDERS
+                    .iter()
+                    .map(|cfg| {
+                        intent_providers::discover::provider_availability_with(
+                            cfg,
+                            &|_, command| self.find(command),
+                            &|_| false,
+                            &|key| provider_paths.get(key).cloned(),
+                        )
+                    })
+                    .collect()
+            }
+
+            fn npx(&self) -> Option<PathBuf> {
+                self.arrive("npx");
+                Some(self.npx_path.clone())
+            }
+
+            fn pi_cli(&self) -> crate::pi_cli::PiCliStatus {
+                self.arrive("pi");
+                crate::pi_cli::probe_pi_cli_at("pi".into(), Some(self.pi_path.clone()))
+            }
+
+            fn cursor_cli(
+                &self,
+                _override_path: Option<&str>,
+            ) -> crate::cursor_cli::CursorCliStatus {
+                self.arrive("cursor");
+                crate::cursor_cli::probe_cursor_cli_at(Some(self.cursor_path.clone()))
+            }
+
+            fn dsh_cli(&self, _override_path: Option<&str>) -> crate::dsh_cli::DshCliStatus {
+                self.arrive("dsh");
+                crate::dsh_cli::probe_dsh_cli_at(Some(self.dsh_path.clone()), None)
+            }
+
+            fn locate(
+                &self,
+                provider_id: &str,
+                command: &str,
+                _explicit: Option<&str>,
+            ) -> Vec<PathBuf> {
+                if provider_id == "auggie" {
+                    self.arrive("display_versions");
+                }
+                self.find(command).into_iter().collect()
+            }
+        }
+
+        let dir = crate::tests::test_tempdir("provider-discovery-parallel-");
+        let log_for = |name: &str| dir.path().join(format!("{name}.runs"));
+        let write_counting = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let npx_path = write_counting(
+            "npx",
+            &format!("echo x >> '{}'\necho 10.9.0\n", log_for("npx").display()),
+        );
+        let pi_path = write_counting(
+            "pi",
+            &format!(
+                "echo x >> '{}'\necho {}\n",
+                log_for("pi").display(),
+                intent_providers::PI_CLI_MIN_VERSION
+            ),
+        );
+        let cursor_path = write_counting(
+            intent_providers::cursor::CURSOR_COMMAND,
+            &format!(
+                "echo x >> '{}'\necho 2026.11.05-86047df\n",
+                log_for("cursor").display()
+            ),
+        );
+        let dsh_path = write_counting(
+            intent_providers::dsh::COMMAND,
+            &format!(
+                "if [ \"$1\" = --version ]; then\n  echo x >> '{}'\n  echo 0.2.2-rc.5\nelse\n  echo x >> '{}'\n  cat \"$4\"\nfi\n",
+                log_for("dsh-version").display(),
+                log_for("dsh-dump").display()
+            ),
+        );
+        let auggie_path = write_counting(
+            "auggie",
+            &format!(
+                "echo x >> '{}'\necho {}\n",
+                log_for("auggie").display(),
+                intent_providers::AUGGIE_CLI_MIN_VERSION
+            ),
+        );
+
+        let mut host = ParallelHost {
+            npx_path,
+            pi_path,
+            cursor_path,
+            dsh_path,
+            auggie_path,
+            rendezvous: Some(Arc::new((Mutex::new(0), Condvar::new()))),
+        };
+
+        let first = crate::discovery_payload(&host, &HashMap::new());
+        assert_eq!(first["npx"]["version"], "10.9.0", "{first}");
+        assert_eq!(
+            row(&first, "pi")["cliVersion"],
+            intent_providers::PI_CLI_MIN_VERSION
+        );
+        assert_eq!(row(&first, "cursor")["cliVersion"], "2026.11.05-86047df");
+        assert_eq!(row(&first, "dsh")["cliVersion"], "0.2.2-rc.5");
+        assert_eq!(
+            row(&first, "auggie")["cliVersion"],
+            intent_providers::AUGGIE_CLI_MIN_VERSION
+        );
+
+        // Repeat call must return identical versions with zero additional CLI spawns.
+        host.rendezvous = None;
+        let second = crate::discovery_payload(&host, &HashMap::new());
+        assert_eq!(second, first);
+
+        let runs = |name: &str| {
+            std::fs::read_to_string(log_for(name))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        for name in ["npx", "pi", "cursor", "dsh-version", "dsh-dump", "auggie"] {
+            assert_eq!(
+                runs(name),
+                1,
+                "probe `{name}` should execute once and hit the fingerprinted cache on repeat calls"
+            );
+        }
+    }
 }
 
 /// Default-provider settings self-heal (monorepo#3044,
