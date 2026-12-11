@@ -17,17 +17,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{refused_status, wss, Wss};
+use futures_util::{SinkExt, StreamExt};
+use intent_core::{with_caller, Caller, WorkspaceApi};
 use intent_core::{PrincipalId, WorkspaceId};
 use intent_services::test_support::fixtures;
+use intent_services::Services;
 use intent_store::postgres::{self, PgPool, SecretKeyring};
 use intent_store::{OrchestratorOnly, Store};
 use intentd_orchestrator::listen::{ClientListeners, ListenConfig};
 use intentd_orchestrator::serve::{
     serve_replica_with, serve_tenant, ReplicaTiming, ServedReplica, ServedTenant,
 };
+use serde_json::json;
+use tokio_tungstenite::tungstenite::Message;
 
-/// `DEFAULT_SHARING_MAX_CONNECTIONS_PER_GUEST`: the orchestrator serves
-/// the default caps.
+/// `DEFAULT_SHARING_MAX_CONNECTIONS_PER_GUEST`: the cap a tenant serves
+/// while its settings leave `sharing.maxConnectionsPerGuest` unset.
 const PER_GUEST: usize = intent_core::config::DEFAULT_SHARING_MAX_CONNECTIONS_PER_GUEST as usize;
 
 async fn pool() -> Option<PgPool> {
@@ -311,4 +316,148 @@ async fn a_stopped_process_gives_its_seats_back() {
     replica.shutdown().await;
     a.stop().await;
     owner.close().await;
+}
+
+/// Write `sharing.maxConnectionsPerGuest` through `settings.update` on
+/// `services`, as a client of that process would.
+async fn set_per_guest(services: &Services, cap: u32) {
+    with_caller(
+        Caller::Daemon,
+        services
+            .settings_update(json!([{ "path": "sharing.maxConnectionsPerGuest", "value": cap }])),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("set sharing.maxConnectionsPerGuest = {cap}: {error}"));
+}
+
+/// `services`' effective `sharing.maxConnectionsPerGuest`.
+fn per_guest(services: &Services) -> u32 {
+    services
+        .settings_registry()
+        .expect("a tenant has a settings registry")
+        .snapshot()
+        .effective
+        .sharing
+        .max_connections_per_guest
+}
+
+/// Connect to `on` until it admits the guest: a settings change reaches the
+/// listeners through each process's settings follower (one poll interval).
+async fn connect_once_admitted(both: &TwoProcesses, on: &ClientListeners, token: &str) -> Wss {
+    tokio::time::timeout(common::wait(), async {
+        loop {
+            match both.connect(on, token).await {
+                Ok(conn) => return conn,
+                Err(Some(503)) => {}
+                Err(other) => panic!("the upgrade failed otherwise: {other:?}"),
+            }
+            // timing-guard: poll while the process's listeners adopt the raised cap
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the raised cap admits the guest without a restart")
+}
+
+/// The connection still answers: a ping gets its pong.
+async fn still_open(conn: &mut Wss) {
+    conn.send(Message::Ping(b"alive".to_vec().into()))
+        .await
+        .expect("send a ping on a held connection");
+    loop {
+        let next = tokio::time::timeout(common::wait(), conn.next())
+            .await
+            .expect("a held connection answers its ping");
+        match next {
+            Some(Ok(Message::Pong(payload))) if payload.as_ref() == b"alive" => return,
+            Some(Ok(Message::Close(_)) | Err(_)) | None => {
+                panic!("a lowered cap closed a held connection: {next:?}")
+            }
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+/// The caps follow the tenant's settings on every process, as `intentd`'s
+/// follow its own: `sharing.maxConnectionsPerGuest = 2` written on A
+/// refuses the guest's third connection on B; raising it admits more on A
+/// and on B without a restart; lowering it below what the guest holds
+/// keeps the open connections and refuses the next one; an out-of-range
+/// value is refused and leaves the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_per_guest_cap_follows_the_tenants_settings_on_every_process() {
+    let Some(pool) = pool().await else { return };
+    let run = run_id();
+    let tenant = format!("guest-cap-settings-{run}");
+    let both = TwoProcesses::start(&pool, &tenant, &run).await;
+    let (guest, token) = seed_guest(both.store(), "guest").await;
+    let a_services = both.owner.services().clone();
+    let b_services = both.replica.services().clone();
+
+    set_per_guest(&a_services, 2).await;
+    common::until("B to adopt maxConnectionsPerGuest = 2", || {
+        per_guest(&b_services) == 2
+    })
+    .await;
+    let mut held = vec![
+        both.connect(&both.a, &token)
+            .await
+            .expect("first connection on A"),
+        both.connect(&both.b, &token)
+            .await
+            .expect("second connection on B"),
+    ];
+    assert_eq!(
+        both.connect(&both.b, &token).await.err(),
+        Some(Some(503)),
+        "the tenant's maxConnectionsPerGuest = 2, not the default {PER_GUEST}"
+    );
+
+    set_per_guest(&a_services, 4).await;
+    held.push(connect_once_admitted(&both, &both.a, &token).await);
+    held.push(connect_once_admitted(&both, &both.b, &token).await);
+    assert_eq!(
+        both.connect(&both.a, &token).await.err(),
+        Some(Some(503)),
+        "the raised cap of 4 is spent"
+    );
+
+    set_per_guest(&a_services, 1).await;
+    common::until("B to adopt maxConnectionsPerGuest = 1", || {
+        per_guest(&b_services) == 1
+    })
+    .await;
+    assert_eq!(
+        both.connect(&both.b, &token).await.err(),
+        Some(Some(503)),
+        "a lowered cap refuses new connections"
+    );
+    for conn in &mut held {
+        still_open(conn).await;
+    }
+    // Out of range, as on the desktop: refused, and the cap stays.
+    let invalid = with_caller(
+        Caller::Daemon,
+        a_services
+            .settings_update(json!([{ "path": "sharing.maxConnectionsPerGuest", "value": 1001 }])),
+    )
+    .await;
+    assert!(
+        invalid.is_err(),
+        "maxConnectionsPerGuest = 1001 is refused: {invalid:?}"
+    );
+    assert_eq!(per_guest(&a_services), 1, "a refused value leaves the cap");
+    assert_eq!(
+        both.connect(&both.a, &token).await.err(),
+        Some(Some(503)),
+        "the cap stays at 1 after a refused value"
+    );
+    assert_eq!(
+        both.store().live_guest_seats(Some(&guest)).await.unwrap(),
+        4,
+        "a lowered cap keeps every open connection's seat"
+    );
+
+    drop(held);
+    both.stop().await;
 }
