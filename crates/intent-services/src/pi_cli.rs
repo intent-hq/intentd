@@ -7,9 +7,31 @@
 //! fail-fast in `agent_manager` — so every surface reports the same verdict
 //! for the same binary the spawned child would actually exec.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use intent_providers::{pi_cli_gate, PiCliGate, PiCliProbe};
+
+use crate::discovery_cache::BinaryProbeCache;
+
+const VERSION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const VERSION_FAILURE_TTL: Duration = Duration::from_secs(60);
+
+fn version_cache() -> &'static BinaryProbeCache<Option<String>> {
+    static CACHE: OnceLock<BinaryProbeCache<Option<String>>> = OnceLock::new();
+    CACHE.get_or_init(BinaryProbeCache::new)
+}
+
+fn cached_version_probe(path: &Path) -> Option<String> {
+    version_cache().get_or_probe(
+        path,
+        Some(VERSION_CACHE_TTL),
+        VERSION_FAILURE_TTL,
+        Option::is_some,
+        || run_version_probe(path),
+    )
+}
 
 /// Env var pi-acp (0.0.33) reads to override the `pi` binary it spawns
 /// (`PiRpcProcess.spawn({ piCommand: process.env.PI_ACP_PI_COMMAND })`).
@@ -66,7 +88,7 @@ pub(crate) fn probe_pi_cli_at(command: String, resolved_path: Option<PathBuf>) -
         // confine hard-gating to the bare-name PATH scan and absolute paths.
         None if is_relative_with_separator(&command) => (None, PiCliProbe::Failed),
         None => (None, PiCliProbe::Missing),
-        Some(path) => match run_version_probe(path) {
+        Some(path) => match cached_version_probe(path) {
             Some(line) => (Some(line.clone()), PiCliProbe::Output(line)),
             None => (None, PiCliProbe::Failed),
         },

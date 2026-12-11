@@ -1,15 +1,131 @@
 //! Advisory adapter-declared CLI minima for startup discovery. Never probe an
 //! adapter/SDK as the CLI, or perform package-registry requests at startup.
+use std::path::PathBuf;
+
 use intent_providers::adapter_cli::{requirement, CliRequirement};
 use intent_providers::installed_cli::InstalledCli;
 use serde_json::{json, Map, Value};
 
+type CliProbeResult = (Option<PathBuf>, Option<String>);
+
+pub(crate) struct InstalledCliProbes {
+    codex: Option<CliProbeResult>,
+    claude: Option<CliProbeResult>,
+}
+
+impl InstalledCliProbes {
+    fn get(&self, cli: InstalledCli) -> Option<&CliProbeResult> {
+        match cli {
+            InstalledCli::Codex => self.codex.as_ref(),
+            InstalledCli::Claude => self.claude.as_ref(),
+        }
+    }
+}
+
+fn probe_one_installed_cli(
+    cli: InstalledCli,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = CliProbeResult> + Send>> {
+    Box::pin(async move {
+        let context = crate::installed_cli::InstalledContext::discover(cli)
+            .await
+            .ok();
+        let path = context.as_ref().map(|c| c.runtime.path().to_owned());
+        let version = match context {
+            Some(context) => {
+                // Match npx-backed launch PATH and neutral working directory.
+                // In particular, an env-node CLI must not become "unknown"
+                // merely because the daemon inherited a restricted PATH.
+                let cli = context.runtime.cli();
+                let prepared = tokio::task::spawn_blocking(move || {
+                    let npx = if cli == InstalledCli::Codex {
+                        intent_providers::find_codex_npx()
+                    } else {
+                        intent_providers::find_npx()
+                    };
+                    let path = intent_providers::enhanced_path(npx.as_deref());
+                    intent_acp::NpxLaunchDir::create(None).map(|dir| (dir, path))
+                })
+                .await;
+                if let Ok(Ok((dir, launch_path))) = prepared {
+                    let mut launch = tokio::process::Command::new(context.runtime.path());
+                    launch.current_dir(dir.path()).env("PATH", launch_path);
+                    context.apply(&mut launch);
+                    context
+                        .observe(&launch)
+                        .await
+                        .ok()
+                        .map(|(_, version)| version)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        (path, version)
+    })
+}
+
+fn should_probe_installed_cli(cli: InstalledCli) -> bool {
+    let id = cli.provider_id();
+    requirement(id).is_some()
+        && intent_providers::find_provider(id)
+            .is_some_and(|cfg| intent_providers::gated_reason(cfg).is_none())
+}
+
+/// Probe Codex and Claude Code installed CLIs concurrently so discovery can
+/// overlap them with the blocking provider probes.
+pub(crate) async fn probe_installed_clis() -> InstalledCliProbes {
+    let probe = |cli: InstalledCli| async move {
+        if should_probe_installed_cli(cli) {
+            Some(probe_one_installed_cli(cli).await)
+        } else {
+            None
+        }
+    };
+    let (codex, claude) = tokio::join!(probe(InstalledCli::Codex), probe(InstalledCli::Claude));
+    InstalledCliProbes { codex, claude }
+}
+
 /// Add optional adapter-declared requirements using launch-time CLI selection.
 /// Pi's separately maintained hard launch gate is left intact.
 pub async fn add_installed_cli_versions(discovery: &mut Value) {
+    apply_installed_cli_versions(discovery, None).await;
+}
+
+pub(crate) async fn apply_installed_cli_versions(
+    discovery: &mut Value,
+    pre_probed: Option<&InstalledCliProbes>,
+) {
     let Some(providers) = discovery.get_mut("providers").and_then(Value::as_array_mut) else {
         return;
     };
+    let on_demand = if pre_probed.is_none() {
+        let needs_cli = |target: InstalledCli| {
+            requirement(target.provider_id()).is_some()
+                && providers.iter().any(|p| {
+                    p.get("id").and_then(Value::as_str) == Some(target.provider_id())
+                        && p.get("gatedOff").is_none()
+                })
+        };
+        let probe_codex = needs_cli(InstalledCli::Codex);
+        let probe_claude = needs_cli(InstalledCli::Claude);
+        let probe = |cli: InstalledCli, enabled: bool| async move {
+            if enabled {
+                Some(probe_one_installed_cli(cli).await)
+            } else {
+                None
+            }
+        };
+        let (codex, claude) = tokio::join!(
+            probe(InstalledCli::Codex, probe_codex),
+            probe(InstalledCli::Claude, probe_claude),
+        );
+        Some(InstalledCliProbes { codex, claude })
+    } else {
+        None
+    };
+    let probed = pre_probed.or(on_demand.as_ref());
+
     for provider in providers {
         let Some(id) = provider
             .get("id")
@@ -32,42 +148,10 @@ pub async fn add_installed_cli_versions(discovery: &mut Value) {
             continue;
         };
         let (path, version) = if let Some(cli) = InstalledCli::for_provider(id) {
-            let context = crate::installed_cli::InstalledContext::discover(cli)
-                .await
-                .ok();
-            let path = context.as_ref().map(|c| c.runtime.path().to_owned());
-            let version = match context {
-                Some(context) => {
-                    // Match npx-backed launch PATH and neutral working directory.
-                    // In particular, an env-node CLI must not become "unknown"
-                    // merely because the daemon inherited a restricted PATH.
-                    let cli = context.runtime.cli();
-                    let prepared = tokio::task::spawn_blocking(move || {
-                        let npx = if cli == InstalledCli::Codex {
-                            intent_providers::find_codex_npx()
-                        } else {
-                            intent_providers::find_npx()
-                        };
-                        let path = intent_providers::enhanced_path(npx.as_deref());
-                        intent_acp::NpxLaunchDir::create(None).map(|dir| (dir, path))
-                    })
-                    .await;
-                    if let Ok(Ok((dir, launch_path))) = prepared {
-                        let mut launch = tokio::process::Command::new(context.runtime.path());
-                        launch.current_dir(dir.path()).env("PATH", launch_path);
-                        context.apply(&mut launch);
-                        context
-                            .observe(&launch)
-                            .await
-                            .ok()
-                            .map(|(_, version)| version)
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            };
-            (path, version)
+            match probed.and_then(|p| p.get(cli)) {
+                Some((path, version)) => (path.clone(), version.clone()),
+                None => probe_one_installed_cli(cli).await,
+            }
         } else if id == "pi" {
             let Ok(status) = tokio::task::spawn_blocking(crate::pi_cli::probe_pi_cli).await else {
                 continue;

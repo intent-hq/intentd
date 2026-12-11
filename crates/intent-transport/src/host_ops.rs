@@ -1585,16 +1585,19 @@ fn home_dir() -> PathBuf {
     PathBuf::from("/")
 }
 
-/// Probe provider discovery: returns configured providers + npx availability.
-/// `provider_paths` is the `providers.paths` settings map so `installed`
-/// honors valid overrides (monorepo#1065). Runs on a blocking thread to keep
-/// the async runtime free. Delegates to intent-services to preserve layering
+/// Probe provider discovery: returns configured providers + npx availability
+/// and adapter-declared CLI minima, coalescing concurrent in-flight calls and
+/// overlapping blocking + async CLI probes. `provider_paths` is the
+/// `providers.paths` settings map so `installed` honors valid overrides
+/// (monorepo#1065). Delegates to intent-services to preserve layering
 /// (intent-transport depends only on intent-services, never on
 /// intent-providers directly).
-pub(crate) fn provider_discovery_op(
-    provider_paths: &std::collections::HashMap<String, String>,
+pub(crate) async fn provider_discovery_op(
+    provider_paths: std::collections::HashMap<String, String>,
 ) -> Value {
-    intent_services::discover_providers_with_npx_overrides(provider_paths)
+    // Boxed so `host::handle_with_host_environment`'s state machine does not
+    // inline the single-flight and joined probe futures on every `host.*` call.
+    Box::pin(intent_services::discover_providers_for_rpc(provider_paths)).await
 }
 
 #[cfg(test)]

@@ -4,18 +4,18 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use intent_providers::{auggie_cli_gate, PiCliGate, PiCliProbe, ProviderAvailability};
+
+use crate::discovery_cache::{binary_fingerprint, BinaryProbeCache};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a failed probe is remembered, so a hanging CLI does not add
 /// [`PROBE_TIMEOUT`] to every discovery call.
 const FAILURE_TTL: Duration = Duration::from_secs(600);
 const MAX_VERSION_CHARS: usize = 80;
-
-type Fingerprint = (u64, Option<SystemTime>);
 
 /// Finds a row's binaries: `(provider_id, command, providers.paths value)`
 /// → candidates in precedence order.
@@ -90,47 +90,22 @@ fn target_version(target: &Target) -> Option<String> {
     }
 }
 
-fn fingerprint(path: &Path) -> Option<Fingerprint> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()))
+fn cache() -> &'static BinaryProbeCache<Option<String>> {
+    static CACHE: OnceLock<BinaryProbeCache<Option<String>>> = OnceLock::new();
+    CACHE.get_or_init(BinaryProbeCache::new)
 }
 
-struct Cached {
-    print: Fingerprint,
-    version: Option<String>,
-    probed_at: Instant,
-}
-
-fn cache() -> &'static Mutex<HashMap<PathBuf, Cached>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Cached>>> = OnceLock::new();
-    CACHE.get_or_init(Mutex::default)
-}
-
-/// `--version` of `path`, cached until the binary changes. A failure is
-/// cached for [`FAILURE_TTL`] only, so a transient timeout recovers.
+/// `--version` of `path`, single-flighted and cached until the binary changes.
+/// A failure is cached for [`FAILURE_TTL`] only, so a transient timeout recovers.
 pub(crate) fn cached_version(path: &Path) -> Option<String> {
     cached_version_with(path, FAILURE_TTL)
 }
 
 fn cached_version_with(path: &Path, failure_ttl: Duration) -> Option<String> {
-    let print = fingerprint(path)?;
-    if let Some(hit) = cache().lock().ok()?.get(path) {
-        if hit.print == print && (hit.version.is_some() || hit.probed_at.elapsed() < failure_ttl) {
-            return hit.version.clone();
-        }
-    }
-    let version = run_version_probe(path);
-    if let Ok(mut cache) = cache().lock() {
-        cache.insert(
-            path.to_owned(),
-            Cached {
-                print,
-                version: version.clone(),
-                probed_at: Instant::now(),
-            },
-        );
-    }
-    version
+    binary_fingerprint(path)?;
+    cache().get_or_probe(path, None, failure_ttl, Option::is_some, || {
+        run_version_probe(path)
+    })
 }
 
 /// Probe every eligible row in parallel; keyed by provider id. `locate`

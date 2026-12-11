@@ -2115,6 +2115,182 @@ async fn host_provider_discovery_reports_cli_versions_over_wss() {
     drop(daemon);
 }
 
+/// WSS e2e for probe caching, concurrent single-flight coalescing, and binary
+/// change invalidation on `host.providerDiscovery`: concurrent + repeat RPCs
+/// execute each CLI version/guard probe at most once, and replacing one binary
+/// re-probes only that binary while leaving untouched binaries cached.
+#[cfg(unix)]
+#[tokio::test]
+async fn host_provider_discovery_caches_probes_and_invalidates_on_binary_change_over_wss() {
+    use std::fmt::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let data_dir_guard = temp_data_dir();
+    let data_dir = data_dir_guard.path().to_path_buf();
+    let bin_dir = data_dir.join("override-bins");
+    std::fs::create_dir_all(&bin_dir).expect("mkdir override bins");
+
+    let log_for = |name: &str| data_dir.join(format!("{name}.runs"));
+    let write_bin = |name: &str, body: &str| {
+        let bin = bin_dir.join(name);
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}")).expect("write fake bin");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake bin");
+        bin
+    };
+
+    let auggie = write_bin(
+        "auggie",
+        &format!(
+            "echo x >> '{}'\necho '0.35.0 (commit 9a7f3836)'\n",
+            log_for("auggie").display()
+        ),
+    );
+    let opencode = write_bin(
+        "opencode",
+        &format!(
+            "echo x >> '{}'\necho 1.18.18\n",
+            log_for("opencode").display()
+        ),
+    );
+    let cursor = write_bin(
+        "cursor-agent",
+        &format!(
+            "echo x >> '{}'\necho 2026.11.05-86047df\n",
+            log_for("cursor").display()
+        ),
+    );
+    let dsh = write_bin(
+        "dsh",
+        &format!(
+            "if [ \"$1\" = --version ]; then\n  echo x >> '{}'\n  echo 0.2.2-rc.5\nelse\n  echo x >> '{}'\n  cat \"$4\"\nfi\n",
+            log_for("dsh-version").display(),
+            log_for("dsh-dump").display()
+        ),
+    );
+    let pi = write_bin(
+        "pi",
+        &format!(
+            "echo x >> '{}'\necho {}\n",
+            log_for("pi").display(),
+            intent_providers::PI_CLI_MIN_VERSION
+        ),
+    );
+
+    let mut config = String::from("[providers.paths]\n");
+    for (key, bin) in [
+        ("auggie", &auggie),
+        ("opencode", &opencode),
+        ("cursor", &cursor),
+        ("dsh", &dsh),
+    ] {
+        writeln!(config, "{key} = \"{}\"", bin.display()).expect("write config line");
+    }
+    std::fs::write(data_dir.join("config.toml"), config).expect("seed config.toml");
+
+    let pi_str = pi.to_str().unwrap();
+    let env: [(&str, &str); 2] = [("INTENTD_AUTH_TOKEN", TOKEN), ("PI_ACP_PI_COMMAND", pi_str)];
+    let child = spawn_serve(&data_dir, "both", &env);
+    let daemon = Daemon {
+        child,
+        _data_dir_guard: data_dir_guard,
+        data_dir: data_dir.clone(),
+    };
+
+    let socket = data_dir.join("intentd.sock");
+    assert!(await_uds(&socket).await, "daemon did not start");
+    let status = common::await_wss_status(&socket).await;
+    let port =
+        u16::try_from(status["result"]["port"].as_u64().expect("port")).expect("value fits in u16");
+    let fingerprint = status["result"]["fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_string();
+    let mut ws_a = connect_ws(port, client_config(&fingerprint)).await;
+    let mut ws_b = connect_ws(port, client_config(&fingerprint)).await;
+
+    // Two concurrent discovery calls plus a third sequential call must all
+    // return the same versions while spawning each CLI probe only once.
+    let (res_a, res_b) = tokio::join!(
+        wss_rpc(&mut ws_a, 10, "host.providerDiscovery", json!({})),
+        wss_rpc(&mut ws_b, 11, "host.providerDiscovery", json!({})),
+    );
+    let res_c = wss_rpc(&mut ws_a, 12, "host.providerDiscovery", json!({})).await;
+
+    let find_row = |payload: &Value, id: &str| {
+        payload["providers"]
+            .as_array()
+            .expect("providers array")
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap_or_else(|| panic!("{id} must be in the discovery payload"))
+            .clone()
+    };
+
+    for payload in [&res_a, &res_b, &res_c] {
+        assert_eq!(
+            find_row(payload, "auggie")["cliVersion"],
+            "0.35.0 (commit 9a7f3836)"
+        );
+        assert_eq!(find_row(payload, "opencode")["cliVersion"], "1.18.18");
+        assert_eq!(
+            find_row(payload, "cursor")["cliVersion"],
+            "2026.11.05-86047df"
+        );
+        assert_eq!(find_row(payload, "dsh")["cliVersion"], "0.2.2-rc.5");
+        assert_eq!(
+            find_row(payload, "pi")["cliVersion"],
+            intent_providers::PI_CLI_MIN_VERSION
+        );
+    }
+
+    let runs = |name: &str| {
+        std::fs::read_to_string(log_for(name))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    for name in [
+        "auggie",
+        "opencode",
+        "cursor",
+        "dsh-version",
+        "dsh-dump",
+        "pi",
+    ] {
+        assert_eq!(
+            runs(name),
+            1,
+            "probe `{name}` must run once across concurrent and sequential discovery calls"
+        );
+    }
+
+    // Upgrading only cursor-agent invalidates its cache entry immediately
+    // while untouched providers remain cached.
+    write_bin(
+        "cursor-agent",
+        &format!(
+            "echo x >> '{}'\necho 2026.12.01-abcdef12\n",
+            log_for("cursor").display()
+        ),
+    );
+    let after_upgrade = wss_rpc(&mut ws_a, 13, "host.providerDiscovery", json!({})).await;
+    assert_eq!(
+        find_row(&after_upgrade, "cursor")["cliVersion"],
+        "2026.12.01-abcdef12"
+    );
+    assert_eq!(runs("cursor"), 2, "upgraded cursor-agent must re-probe");
+    for untouched in ["auggie", "opencode", "dsh-version", "dsh-dump", "pi"] {
+        assert_eq!(
+            runs(untouched),
+            1,
+            "untouched probe `{untouched}` must stay cached"
+        );
+    }
+
+    drop(daemon);
+}
+
 /// WSS e2e for the default-provider self-heal (monorepo#3044): calling
 /// `host.providerDiscovery` on a daemon with UNSET default settings and a
 /// provider forced installed (via a `providers.paths` override, as in the

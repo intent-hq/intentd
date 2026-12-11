@@ -6,11 +6,33 @@
 //! discovery ([`intent_providers::cursor`]); this probe adds the
 //! `--version` check for a Grok host that is not recognisable by path.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use intent_providers::cursor::{
     classify_cursor_version, grok_agent_host_reason, CursorCliIdentity,
 };
+
+use crate::discovery_cache::BinaryProbeCache;
+
+const VERSION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const VERSION_FAILURE_TTL: Duration = Duration::from_secs(60);
+
+fn version_cache() -> &'static BinaryProbeCache<Option<String>> {
+    static CACHE: OnceLock<BinaryProbeCache<Option<String>>> = OnceLock::new();
+    CACHE.get_or_init(BinaryProbeCache::new)
+}
+
+fn cached_cursor_version_probe(path: &Path) -> Option<String> {
+    version_cache().get_or_probe(
+        path,
+        Some(VERSION_CACHE_TTL),
+        VERSION_FAILURE_TTL,
+        Option::is_some,
+        || run_cursor_version_probe(path),
+    )
+}
 
 /// One resolved-and-probed `cursor-agent` snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +84,7 @@ pub fn probe_cursor_cli(override_path: Option<&str>) -> CursorCliStatus {
 pub fn probe_cursor_cli_at(resolved_path: Option<PathBuf>) -> CursorCliStatus {
     let identity = resolved_path
         .as_deref()
-        .and_then(run_cursor_version_probe)
+        .and_then(cached_cursor_version_probe)
         .map(|line| classify_cursor_version(&line));
     if let Some(CursorCliIdentity::Unrecognized(line)) = &identity {
         tracing::warn!(

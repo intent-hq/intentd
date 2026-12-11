@@ -41805,80 +41805,118 @@ impl DiscoveryHost for HostDiscovery {
 /// `installed` / `secondaryResolved`, while `resolvedPath` /
 /// `secondaryResolvedPath` stay auto-detected (a `secondaryResolved: true`
 /// entry can therefore omit `secondaryResolvedPath`).
-pub fn discover_providers_with_npx_overrides<S: std::hash::BuildHasher>(
+pub fn discover_providers_with_npx_overrides<S: std::hash::BuildHasher + Sync>(
     provider_paths: &std::collections::HashMap<String, String, S>,
 ) -> serde_json::Value {
     discovery_payload(&HostDiscovery, provider_paths)
 }
 
+/// Full `host.providerDiscovery` RPC payload: coalesces concurrent in-flight
+/// requests sharing the same `providers.paths` overrides and runs the blocking
+/// discovery probes concurrently with the async Codex/Claude CLI checks.
+pub async fn discover_providers_for_rpc<S: std::hash::BuildHasher + Send + Sync + 'static>(
+    provider_paths: std::collections::HashMap<String, String, S>,
+) -> serde_json::Value {
+    static IN_FLIGHT: std::sync::OnceLock<
+        discovery_cache::AsyncSingleFlight<
+            std::collections::BTreeMap<String, String>,
+            serde_json::Value,
+        >,
+    > = std::sync::OnceLock::new();
+    let key = discovery_cache::provider_paths_key(&provider_paths);
+    IN_FLIGHT
+        .get_or_init(discovery_cache::AsyncSingleFlight::new)
+        .run(
+            key,
+            Box::pin(async move {
+                let (blocking, installed_clis) = tokio::join!(
+                    tokio::task::spawn_blocking(move || {
+                        discover_providers_with_npx_overrides(&provider_paths)
+                    }),
+                    provider_cli::probe_installed_clis(),
+                );
+                let mut result = blocking.unwrap_or_else(|_| {
+                    serde_json::json!({
+                        "providers": [],
+                        "npx": { "resolvedPath": null, "version": null, "versionOk": false }
+                    })
+                });
+                provider_cli::apply_installed_cli_versions(&mut result, Some(&installed_clis))
+                    .await;
+                result
+            }),
+        )
+        .await
+}
+
 /// [`discover_providers_with_npx_overrides`] against any [`DiscoveryHost`].
-pub(crate) fn discovery_payload<H: DiscoveryHost, S: std::hash::BuildHasher>(
+pub(crate) fn discovery_payload<H: DiscoveryHost + Sync, S: std::hash::BuildHasher + Sync>(
     host: &H,
     provider_paths: &std::collections::HashMap<String, String, S>,
 ) -> serde_json::Value {
     let providers = host.providers(provider_paths);
-    let npx_path = host.npx();
-
-    // Probe npx version if we found the binary
-    let (version, version_ok) = if let Some(ref npx_path) = npx_path {
-        match probe_npx_version_internal(npx_path) {
-            Some(v) => {
-                let ok = parse_npx_version_ok(&v);
-                (Some(v), ok)
-            }
-            None => (None, false),
-        }
-    } else {
-        (None, false)
-    };
-
-    // The pi provider additionally requires the `pi` CLI (which the pi-acp
-    // adapter spawns) at PI_CLI_MIN_VERSION or newer (monorepo#1662). Probe
-    // once per discovery call — same subprocess-probe precedent as the npx
-    // version probe above (host.providerDiscovery is not a hot RPC) — and
-    // skip it entirely when the pi row is gated off (never probed).
-    let pi_cli_status = providers
+    let cursor_override = provider_paths.get("cursor").map(String::as_str);
+    let cursor_override_reason = crate::cursor_cli::grok_host_override_reason(cursor_override);
+    let probe_pi = providers
         .iter()
-        .any(|p| p.id == "pi" && p.gated_off.is_none())
-        .then(|| host.pi_cli());
+        .any(|p| p.id == "pi" && p.gated_off.is_none());
+    let probe_cursor = providers.iter().any(|p| {
+        p.id == "cursor" && p.gated_off.is_none() && p.installed && cursor_override_reason.is_none()
+    });
+    let dsh_override = provider_paths
+        .get(intent_providers::dsh::PROVIDER_ID)
+        .map(String::as_str);
+    let probe_dsh = providers.iter().any(|p| {
+        p.id == intent_providers::dsh::PROVIDER_ID && p.gated_off.is_none() && p.installed
+    });
 
-    // Cursor: report the CLI version and refuse the Grok agent host channel,
-    // probed on the binary a launch would exec (`providers.paths.cursor`
-    // honored). Skipped when the row is gated off or nothing resolved.
-    // An override pointing at the Grok agent host is refused everywhere, so
-    // the row is unavailable with that reason even when an auto-discovered
-    // Cursor exists.
-    let cursor_override_reason = crate::cursor_cli::grok_host_override_reason(
-        provider_paths.get("cursor").map(String::as_str),
-    );
-    let cursor_cli_status = providers
-        .iter()
-        .any(|p| {
-            p.id == "cursor"
-                && p.gated_off.is_none()
-                && p.installed
-                && cursor_override_reason.is_none()
-        })
-        .then(|| host.cursor_cli(provider_paths.get("cursor").map(String::as_str)));
-
-    // DeepSeek Harness: confirm the binary is DSH and that Intent's overlay
-    // turns off every upload row (`dsh_cli`).
-    let dsh_cli_status = providers
-        .iter()
-        .any(|p| p.id == intent_providers::dsh::PROVIDER_ID && p.gated_off.is_none() && p.installed)
-        .then(|| {
-            host.dsh_cli(
-                provider_paths
-                    .get(intent_providers::dsh::PROVIDER_ID)
-                    .map(String::as_str),
-            )
+    // Run independent CLI probes concurrently (npx, pi, cursor, dsh, and
+    // display versions) so a cold discovery pass is bounded by the single
+    // slowest binary rather than the sum of every probe.
+    let (
+        npx_path,
+        (version, version_ok),
+        pi_cli_status,
+        cursor_cli_status,
+        dsh_cli_status,
+        display_versions,
+    ) = std::thread::scope(|scope| {
+        let npx_handle = scope.spawn(|| {
+            let npx_path = host.npx();
+            let version_info = if let Some(ref path) = npx_path {
+                match crate::npx_cli::probe_npx_version(path) {
+                    Some(v) => {
+                        let ok = parse_npx_version_ok(&v);
+                        (Some(v), ok)
+                    }
+                    None => (None, false),
+                }
+            } else {
+                (None, false)
+            };
+            (npx_path, version_info)
         });
-
-    let display_versions = provider_version::probe_display_versions(
-        &providers,
-        provider_paths,
-        &|id, cmd, explicit| host.locate(id, cmd, explicit),
-    );
+        let pi_handle = probe_pi.then(|| scope.spawn(|| host.pi_cli()));
+        let cursor_handle = probe_cursor.then(|| scope.spawn(|| host.cursor_cli(cursor_override)));
+        let dsh_handle = probe_dsh.then(|| scope.spawn(|| host.dsh_cli(dsh_override)));
+        let display_versions = provider_version::probe_display_versions(
+            &providers,
+            provider_paths,
+            &|id, cmd, explicit| host.locate(id, cmd, explicit),
+        );
+        let (npx_path, version_info) = npx_handle.join().unwrap_or((None, (None, false)));
+        let pi_cli_status = pi_handle.and_then(|h| h.join().ok());
+        let cursor_cli_status = cursor_handle.and_then(|h| h.join().ok());
+        let dsh_cli_status = dsh_handle.and_then(|h| h.join().ok());
+        (
+            npx_path,
+            version_info,
+            pi_cli_status,
+            cursor_cli_status,
+            dsh_cli_status,
+            display_versions,
+        )
+    });
 
     let provider_array: Vec<serde_json::Value> = providers
         .iter()
@@ -42031,51 +42069,6 @@ fn apply_pi_cli_fields(
             version_output = status.version_output.as_deref().unwrap_or(""),
             "pi CLI version probe inconclusive; not gating the pi provider"
         );
-    }
-}
-
-fn probe_npx_version_internal(npx_path: &Path) -> Option<String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    use std::time::Duration;
-
-    let mut child = Command::new(npx_path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let timeout = Duration::from_secs(3);
-    let start = std::time::Instant::now();
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut stdout_handle = child.stdout.take()?;
-                let mut output = Vec::new();
-                stdout_handle.read_to_end(&mut output).ok()?;
-                let stdout = String::from_utf8_lossy(&output);
-                let first_line = stdout.lines().next()?.trim();
-                if first_line.is_empty() {
-                    return None;
-                }
-                return Some(first_line.to_string());
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(_) => return None,
-        }
     }
 }
 
