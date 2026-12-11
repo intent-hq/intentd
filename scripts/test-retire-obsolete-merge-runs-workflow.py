@@ -203,7 +203,7 @@ print('HTTP/2.0 ' + str(response.status) + ' response\n' + headers + '\n' + json
         self.assertEqual(set(ci['jobs']['gate']['needs']), {
             'route', 'pr-static', 'release-fast-path', 'supersede', 'cache-smoke', 'release-build',
             'daemon-lifecycle', 'check-lint', 'check-contracts', 'gitlab-fixtures', 'windows-cross-lint', 'macos-cross-lint',
-            'build', 'windows', 'coverage-e2e', 'coverage-all', 'coverage-all-report',
+            'build', 'windows', 'coverage-build', 'coverage-e2e', 'coverage-all', 'coverage-all-report',
             'coverage-changed', 'pr-title', 'docs-pr-scope', 'conflict-markers', 'monorepo-consumer-checks',
             'deb-packaging', 'release-scripts', 'install-ps1', 'pi-session-paths',
             'store-postgres-backend', 'store-postgres-orchestrator', 'store-postgres-clippy', 'passkey'})
