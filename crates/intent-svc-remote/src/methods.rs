@@ -84,29 +84,30 @@ pub(crate) fn machine_json(row: &ExposedMachine, live: Option<&dyn LinkView>) ->
     Value::Object(machine)
 }
 
-/// Publish a machine row change: `cloudMachine:changed` for a cloud machine
-/// (never `remoteMachine:changed`), else `remoteMachine:changed`.
-/// [`machine_json`] for a machine of `svc`: the backend's own local runner
-/// is marked `localRunner`, so a client never offers it as a place to start
-/// on.
+/// [`machine_json`] with the backend's own local runner (`runner`, from
+/// [`crate::order::local_runner_id`]) marked `localRunner`, so a client
+/// never offers it as a place to start on.
 pub(crate) fn exposed_machine_json(
-    svc: &Services,
+    runner: Option<&str>,
     row: &ExposedMachine,
     live: Option<&dyn LinkView>,
 ) -> Value {
     let mut machine = machine_json(row, live);
-    if crate::order::local_runner_id(svc).as_deref() == Some(row.id.as_str()) {
+    if runner == Some(row.id.as_str()) {
         machine["localRunner"] = json!(true);
     }
     machine
 }
 
+/// Publish a machine row change: `cloudMachine:changed` for a cloud machine
+/// (never `remoteMachine:changed`), else `remoteMachine:changed`.
 pub(crate) async fn publish_machine(
     svc: &Services,
     row: &ExposedMachine,
     live: Option<&dyn LinkView>,
 ) {
-    let machine = exposed_machine_json(svc, row, live);
+    let runner = crate::order::local_runner_id(svc);
+    let machine = exposed_machine_json(runner.as_deref(), row, live);
     if row.is_cloud() {
         svc.publish_cloud_machine_changed(
             json!({ "machine": machine }),
@@ -220,14 +221,18 @@ fn host_name() -> String {
 }
 
 async fn list(feature: &RemoteFeature, svc: &Services) -> Result<Value> {
-    let machines: Vec<Value> = svc
-        .store()
-        .list_exposed_machines()
-        .await?
+    let rows = svc.store().list_exposed_machines().await?;
+    // Read after the rows: pairing saves the runner's id before its row.
+    let runner = crate::order::local_runner_id(svc);
+    let machines: Vec<Value> = rows
         .iter()
         .map(|row| {
             let live = feature.running_node(&row.id);
-            exposed_machine_json(svc, row, live.as_ref().map(|node| node.view()))
+            exposed_machine_json(
+                runner.as_deref(),
+                row,
+                live.as_ref().map(|node| node.view()),
+            )
         })
         .collect();
     Ok(json!({ "machines": machines }))
@@ -764,7 +769,8 @@ pub(crate) async fn add_machine(
     accepted.hosts.clone_from(&row.hosts);
     accepted.tc_address.clone_from(&row.tc_address);
     node.set_target(accepted);
-    let machine = exposed_machine_json(svc, &row, Some(node.view()));
+    let runner = crate::order::local_runner_id(svc);
+    let machine = exposed_machine_json(runner.as_deref(), &row, Some(node.view()));
     publish_machine(svc, &row, Some(node.view())).await;
     if !row.is_cloud() {
         crate::order::publish(svc).await;
@@ -1143,7 +1149,8 @@ async fn refresh(feature: &RemoteFeature, svc: &Services, params: &Value) -> Res
         .get_exposed_machine(&machine_id)
         .await?
         .ok_or_else(|| not_found(&machine_id))?;
-    Ok(json!({ "machine": exposed_machine_json(svc, &row, Some(node.view())) }))
+    let runner = crate::order::local_runner_id(svc);
+    Ok(json!({ "machine": exposed_machine_json(runner.as_deref(), &row, Some(node.view())) }))
 }
 
 #[cfg(test)]
