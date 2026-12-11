@@ -1969,19 +1969,20 @@ and select an update's title to see the original event and the agent's response.
 Each update uses the same icon as its watch tray row; failed runs show an error
 icon. The agent's closing answer to a run of updates, and any reply with images,
 files, or a question for you, appears below the row; short "no change" notes stay
-inside it. Updates never hide the reply to your own request. Pending proposals
-are listed in the watch tray. Search and message links open the rows that
-contain the match.
+inside it. Updates never hide the reply to your own request. Pending questions
+and proposals are listed in the watch tray (older versions may differ: they list
+only proposals). Search and message links open the rows that contain the match.
 
 Above the composer, the watch tray shows one category for each kind that has
-items: PRs, Hooks, Scripts, Agents, Proposals, Updates, and Events, each with a
+items: Questions, Proposals, PRs, Hooks, Scripts, Agents, Updates, and Events, each with a
 count and a dot when something needs you. Rest the pointer on a category, or click
 it, to open its list; while a list is open, pointing at another category switches to
 it. A list opened by pointing closes when the pointer leaves the tray. Click a
 category to keep its list open, then click it again or press **Escape** to close it
 (older versions may differ: they open a list only on click). Use the arrow keys to
 move between categories, **Up** to enter the list, and **Down** to return. In a narrow chat
-the categories scroll sideways. Select a row to open its details card. In a PR or
+the categories scroll sideways. Select a question or proposal row to scroll to it;
+any other row opens its details card. In a PR or
 MR card, select the title to open it in the app; **Check & send** runs a fresh
 check and sends pending updates, and the eye icon stops watching. The button that
 jumps to the latest message sits at the right end of the tray.
