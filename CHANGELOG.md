@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.429] - 2026-12-11
+
+### 🐛 Bug Fixes
+
+- *(sitter)* Activate already-staged newer version on exact update ([#4362](https://github.com/intent-hq/intentd/pull/4362))
+
+
 ## [0.11.428] - 2026-12-11
 
 ### 🚀 Features
