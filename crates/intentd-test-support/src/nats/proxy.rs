@@ -125,12 +125,22 @@ async fn accept_loop(listener: TcpListener, upstream: SocketAddr, faults: watch:
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let Ok((client, _)) = accepted else { continue };
-                if faults.borrow().down {
+                let Ok((client, _)) = accepted else {
+                    // A persistent error (EMFILE) would otherwise spin.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                };
+                // Read the generation here, not in the task: a cut between
+                // this accept and the task's first poll must close it too.
+                let (down, generation) = {
+                    let faults = faults.borrow();
+                    (faults.down, faults.generation)
+                };
+                if down {
                     drop(client);
                     continue;
                 }
-                connections.spawn(connection(client, upstream, faults.clone()));
+                connections.spawn(connection(client, upstream, generation, faults.clone()));
             }
             Some(_) = connections.join_next() => {}
         }
@@ -143,8 +153,12 @@ enum Direction {
     ToClient,
 }
 
-async fn connection(client: TcpStream, upstream: SocketAddr, mut faults: watch::Receiver<Faults>) {
-    let generation = faults.borrow().generation;
+async fn connection(
+    client: TcpStream,
+    upstream: SocketAddr,
+    generation: u64,
+    mut faults: watch::Receiver<Faults>,
+) {
     let Ok(server) = TcpStream::connect(upstream).await else {
         return;
     };
@@ -189,12 +203,14 @@ async fn forward(
             Direction::ToServer => BUF,
         };
         let read = tokio::select! {
-            read = from.read(&mut buf[..limit]) => read,
+            // Fault changes first, so a read never uses a stale limit.
+            biased;
             // Re-check pause and the slow-reader limit when they change.
             changed = faults.changed() => {
                 if changed.is_err() { return; }
                 continue;
             }
+            read = from.read(&mut buf[..limit]) => read,
         };
         let n = match read {
             Ok(0) | Err(_) => return,

@@ -6,7 +6,8 @@
 //! leaves it behind. Each server also gets a random
 //! [`subject_prefix`](NatsServer::subject_prefix) for tests that share one.
 //!
-//! The binary is `$INTENTD_NATS_SERVER` when set, else `nats-server` on PATH.
+//! The binary is `$INTENTD_NATS_SERVER` when set (a broken override always
+//! fails), else `nats-server` on PATH.
 //! Install the pinned version with intentd's `scripts/install-nats-server.py`
 //! (the monorepo's `make bootstrap-dev-host` runs it). Without one,
 //! [`NatsServer::start`] prints a skip message and returns `None`, unless
@@ -50,7 +51,8 @@ pub enum Located {
 ///
 /// # Panics
 ///
-/// When `required` and no usable binary is found.
+/// When `required` and no usable binary is found, or when the
+/// `$INTENTD_NATS_SERVER` override is set but not an executable file.
 #[must_use]
 pub fn locate(
     override_path: Option<OsString>,
@@ -69,14 +71,13 @@ pub fn locate(
     };
     if let Some(binary) = override_path.filter(|value| !value.is_empty()) {
         let binary = PathBuf::from(binary);
-        return if is_executable(&binary) {
-            Located::Found(binary)
-        } else {
-            missing(format!(
-                "{NATS_SERVER_ENV}={} is not an executable file",
-                binary.display()
-            ))
-        };
+        // An explicit override that does not work is a setup error, never a skip.
+        assert!(
+            is_executable(&binary),
+            "{NATS_SERVER_ENV}={} is not an executable file",
+            binary.display()
+        );
+        return Located::Found(binary);
     }
     path.into_iter()
         .flat_map(std::env::split_paths)
@@ -284,11 +285,14 @@ mod tests {
             reason.starts_with("skipping: nats-server is not on PATH"),
             "{reason}"
         );
-        let Located::Skip(reason) = locate(Some("/nonexistent/nats-server".into()), None, false)
-        else {
-            panic!("a missing override was used");
-        };
-        assert!(reason.contains(NATS_SERVER_ENV), "{reason}");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "INTENTD_NATS_SERVER=/nonexistent/nats-server is not an executable file"
+    )]
+    fn locate_fails_on_a_broken_override_even_when_not_required() {
+        let _ = locate(Some("/nonexistent/nats-server".into()), None, false);
     }
 
     #[test]
