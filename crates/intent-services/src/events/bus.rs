@@ -40,6 +40,14 @@ mod fabric;
 pub(crate) use fabric::{EventFabric, LocalFabric};
 mod fence;
 pub use fence::FenceHandle;
+#[cfg(feature = "nats")]
+mod nats;
+#[cfg(feature = "nats")]
+pub use nats::{NatsConfig, NatsLink};
+#[cfg(any(test, feature = "nats"))]
+mod sequenced;
+#[cfg(any(test, feature = "nats"))]
+mod sequencer;
 use fence::FenceRequest;
 
 /// Former name of [`LocalFabric`], kept for the writer tests.
@@ -183,6 +191,19 @@ impl EventBus {
     pub(crate) fn with_remote_seam(store: Store) -> (Self, LocalFabric) {
         let fabric = LocalFabric::with_capacity(BROADCAST_CAPACITY);
         (Self::with_fabric(store, Arc::new(fabric.clone())), fabric)
+    }
+
+    /// Wire `tenant`'s bus over the process's NATS connection, so it sees
+    /// the events every other process of the tenant publishes, in the
+    /// log's order (orchestrator only; see [`NatsLink`]). Gaps are read
+    /// from `store`, which must read the primary.
+    ///
+    /// # Errors
+    /// When the subscription or the log's head read fails.
+    #[cfg(feature = "nats")]
+    pub async fn with_nats(store: Store, link: &NatsLink, tenant: &str) -> Result<Self> {
+        let fabric = nats::start(Arc::new(store.clone()), link, tenant).await?;
+        Ok(Self::with_fabric(store, Arc::new(fabric)))
     }
 
     /// Wire a bus over `fabric` and spawn the writer task. The writer, the
@@ -691,7 +712,7 @@ impl intent_store::CommittedEvents for EventBus {
         for (event, link) in events {
             self.tx.publish(Arc::new(BroadcastEvent::Public(
                 event.clone(),
-                Some(link.seq),
+                Some(*link),
                 EnvelopeOrigin::Local,
             )));
         }
@@ -857,7 +878,7 @@ async fn writer_task(
     writer_loop(
         move |events: Arc<[NewEvent]>| {
             let store = store.clone();
-            async move { store.insert_events_seq(&events).await }
+            async move { store.insert_events_linked(&events).await }
         },
         rx,
         broadcast_tx,
@@ -879,7 +900,7 @@ pub(crate) async fn writer_loop<F, Fut, B>(
 ) where
     B: EventFabric,
     F: Fn(Arc<[NewEvent]>) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<(Event, intent_store::EventSeq)>>>,
+    Fut: std::future::Future<Output = Result<Vec<(Event, intent_store::EventLink)>>>,
 {
     let mut pending: Vec<WriterRequest> = Vec::with_capacity(WRITER_BATCH_SIZE);
 
@@ -917,7 +938,7 @@ async fn flush_batch<F, Fut, B>(
 ) where
     B: EventFabric + ?Sized,
     F: Fn(Arc<[NewEvent]>) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<(Event, intent_store::EventSeq)>>>,
+    Fut: std::future::Future<Output = Result<Vec<(Event, intent_store::EventLink)>>>,
 {
     let events: Arc<[NewEvent]> = pending
         .iter()
@@ -976,8 +997,11 @@ pub(crate) async fn flush_prepared<F, Fut, B>(
 ) where
     B: EventFabric + ?Sized,
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<(Event, intent_store::EventSeq)>>>,
+    Fut: std::future::Future<Output = Result<Vec<(Event, intent_store::EventLink)>>>,
 {
+    // Held until the batch is published (or dropped): see
+    // `EventFabric::commit_ticket`.
+    let _ticket = broadcast_tx.commit_ticket();
     let started = tokio::time::Instant::now();
     let mut attempt = 1u32;
     let result = loop {
@@ -1006,7 +1030,7 @@ pub(crate) async fn flush_prepared<F, Fut, B>(
     match result {
         Ok(stored) => {
             for (i, (orig, tx)) in pending.drain(..).enumerate() {
-                let (mut evt, seq) = stored[i].clone();
+                let (mut evt, link) = stored[i].clone();
                 // Restore the original payload (identical when not truncated).
                 evt.data = orig.data;
                 // Broadcast in insertion order (append-then-broadcast
@@ -1020,7 +1044,7 @@ pub(crate) async fn flush_prepared<F, Fut, B>(
                 // intent-hq/intent#7296).
                 broadcast_tx.publish(Arc::new(BroadcastEvent::Public(
                     evt.clone(),
-                    Some(seq),
+                    Some(link),
                     EnvelopeOrigin::Local,
                 )));
                 let _ = tx.send(Ok(evt));
@@ -1173,7 +1197,23 @@ async fn delivery_task(
                         BroadcastEvent::Public(ev, seq, origin) => {
                             // The origin process already ran this consumer's work.
                             if filter.local_origin_only && !origin.is_local() { continue; }
-                            (ev, *seq)
+                            (ev, seq.map(|link| link.seq))
+                        }
+                        // A networked fabric lost envelopes from another
+                        // process here: the same in-band marker as ring lag,
+                        // after the batch received before the loss. A
+                        // consumer of local events only lost nothing.
+                        BroadcastEvent::Lost(_) if filter.local_origin_only => continue,
+                        BroadcastEvent::Lost(n) => {
+                            if !buffer.is_empty() {
+                                deadline = None;
+                                if out.send(QueuedDelivery {
+                                    delivery: Delivery::Batch(std::mem::take(&mut buffer)),
+                                    max_seq: buffer_max_seq.take(),
+                                }).await.is_err() { return; }
+                            }
+                            if out.send(QueuedDelivery::other(Delivery::Lagged(*n))).await.is_err() { return; }
+                            continue;
                         }
                         BroadcastEvent::HistoryChanged(agent_id) => {
                             let Some((original_agent, _owner)) = &history else { continue };

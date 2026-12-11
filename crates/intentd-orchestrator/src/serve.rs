@@ -358,7 +358,7 @@ async fn try_serve_tenant_with(
     or_give_back!(std::fs::create_dir_all(&dir)
         .map_err(|e| Error::Internal(format!("tenant {tenant}: create {}: {e}", dir.display()))));
     crate::process::probe_cow(dir.join("workspaces"));
-    let bus = EventBus::new(store.clone());
+    let bus = or_give_back!(crate::tenant_bus(&store, tenant).await);
     let reverse = Arc::new(PrimaryReverseRegistry::new());
     let secrets = Arc::new(or_give_back!(crate::secrets::TenantSecrets::new(
         &store, keyring
@@ -790,7 +790,7 @@ pub async fn serve_replica_with(
     let dir = crate::tenant_dir(data_dir, tenant);
     std::fs::create_dir_all(&dir)
         .map_err(|e| Error::Internal(format!("tenant {tenant}: create {}: {e}", dir.display())))?;
-    let bus = EventBus::new(store.clone());
+    let bus = crate::tenant_bus(&store, tenant).await?;
     let reverse = Arc::new(PrimaryReverseRegistry::new());
     let secrets = Arc::new(crate::secrets::TenantSecrets::new(&store, keyring)?);
     let settings = Arc::new(SettingsRegistry::load_from_store(Arc::new(

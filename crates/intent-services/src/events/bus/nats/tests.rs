@@ -1,0 +1,412 @@
+//! The NATS fabric against a real `nats-server` (skipped without one,
+//! unless `INTENTD_REQUIRE_NATS=1`), over an in-memory log.
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt as _;
+use intentd_test_support::nats::{FaultProxy, NatsServer};
+use tokio::sync::broadcast;
+
+use super::super::fabric::{contract, EventFabric};
+use super::super::sequenced::testing::{event, FakeLog};
+use super::*;
+use crate::events::monitor_delivery::EnvelopeOrigin;
+use intent_store::EventLink;
+
+/// The hang guard of each wait.
+fn wait() -> Duration {
+    intentd_test_support::test_timeout(Duration::from_secs(30))
+}
+
+async fn link(url: &str, instance: &str) -> NatsLink {
+    let config = NatsConfig::parse(url, None).unwrap().unwrap();
+    NatsLink::connect(&config, instance).await.unwrap()
+}
+
+fn tenant() -> String {
+    format!("tenant-{}", uuid::Uuid::new_v4().simple())
+}
+
+fn durable(id: &str, link: EventLink) -> Arc<BroadcastEvent> {
+    Arc::new(BroadcastEvent::Public(
+        event(id),
+        Some(link),
+        EnvelopeOrigin::Local,
+    ))
+}
+
+fn transient(id: &str) -> Arc<BroadcastEvent> {
+    Arc::new(BroadcastEvent::Public(
+        event(id),
+        None,
+        EnvelopeOrigin::Local,
+    ))
+}
+
+/// `id` for a local envelope, `id@remote` for another process's, `id@log`
+/// for a log copy, `LOST` for a marker.
+fn label(envelope: &BroadcastEvent) -> String {
+    match envelope {
+        BroadcastEvent::Public(event, _, EnvelopeOrigin::Local) => event.id.clone(),
+        BroadcastEvent::Public(event, _, EnvelopeOrigin::Remote(origin)) => {
+            let from = if &**origin == super::super::sequencer::LOG_ORIGIN {
+                "log"
+            } else {
+                "remote"
+            };
+            format!("{}@{from}", event.id)
+        }
+        BroadcastEvent::Lost(_) => "LOST".into(),
+        BroadcastEvent::HistoryChanged(_) => "history".into(),
+        BroadcastEvent::Monitor(_) => "monitor".into(),
+    }
+}
+
+/// Read `n` envelopes, then make sure nothing else follows for a moment.
+async fn take(rx: &mut broadcast::Receiver<Arc<BroadcastEvent>>, n: usize) -> Vec<String> {
+    let mut seen = Vec::new();
+    while seen.len() < n {
+        let envelope = tokio::time::timeout(wait(), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timed out after {seen:?}"))
+            .expect("ring open");
+        seen.push(label(&envelope));
+    }
+    if let Ok(Ok(extra)) = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        rx.recv(),
+    )
+    .await
+    {
+        panic!("unexpected {} after {seen:?}", label(&extra));
+    }
+    seen
+}
+
+fn ids(seen: &[String]) -> Vec<&str> {
+    seen.iter()
+        .map(|label| label.split('@').next().unwrap())
+        .collect()
+}
+
+fn position(seen: &[String], id: &str) -> usize {
+    ids(seen)
+        .iter()
+        .position(|got| *got == id)
+        .unwrap_or_else(|| panic!("{id} missing from {seen:?}"))
+}
+
+async fn wait_connected(link: &NatsLink, up: bool) {
+    let mut state = link.connected.clone();
+    tokio::time::timeout(wait(), state.wait_for(|now| *now == up))
+        .await
+        .expect("connection state")
+        .expect("link open");
+}
+
+#[test]
+fn the_config_requires_tls_off_loopback() {
+    assert_eq!(NatsConfig::parse("  ", None), Ok(None));
+    let local = NatsConfig::parse("nats://127.0.0.1:4222, localhost:4223,[::1]:4224", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(local.servers.len(), 3);
+    assert!(!local.require_tls);
+    let remote = NatsConfig::parse("tls://nats.internal:4222", Some("/etc/nats/o.creds"))
+        .unwrap()
+        .unwrap();
+    assert!(remote.require_tls);
+    assert_eq!(remote.creds, Some(PathBuf::from("/etc/nats/o.creds")));
+    for bad in [
+        "nats://nats.internal:4222",
+        "10.0.0.2:4222",
+        "ws://127.0.0.1:80",
+        "nats://127.0.0.1:4222,",
+        "nats://",
+    ] {
+        assert!(NatsConfig::parse(bad, None).is_err(), "{bad:?}");
+    }
+    assert!(NatsConfig::parse("nats://127.0.0.1:4222", Some(" ")).is_err());
+}
+
+#[tokio::test]
+async fn nats_fabric_cursor_counts_prior_publishes_and_preserves_order() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let link = link(&server.url(), "proc-a").await;
+    let fabric = start(Arc::new(FakeLog::default()), &link, &tenant())
+        .await
+        .unwrap();
+    contract::cursor_counts_prior_publishes_and_preserves_order(Arc::new(fabric)).await;
+}
+
+#[tokio::test]
+async fn nats_fabric_fence_boundary_tracks_publishes() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let link = link(&server.url(), "proc-a").await;
+    let fabric = start(Arc::new(FakeLog::default()), &link, &tenant())
+        .await
+        .unwrap();
+    contract::fence_boundary_tracks_publishes(&fabric);
+}
+
+/// Two processes on one NATS server see each other's durable events in seq
+/// order, each publisher's events in its own order, and nothing twice.
+#[tokio::test]
+async fn two_fabrics_on_one_nats_server_see_each_others_durable_events_in_seq_order() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let log = Arc::new(FakeLog::default());
+    let tenant = tenant();
+    let a = start(log.clone(), &link(&server.url(), "proc-a").await, &tenant)
+        .await
+        .unwrap();
+    let b = start(log.clone(), &link(&server.url(), "proc-b").await, &tenant)
+        .await
+        .unwrap();
+    let (mut a_rx, ..) = a.receiver();
+    let (mut b_rx, ..) = b.receiver();
+    let a1 = log.commit("a1", 3);
+    let b1 = log.commit("b1", 5);
+    let a2 = log.commit("a2", 8);
+    b.publish(durable("b1", b1));
+    a.publish(durable("a1", a1));
+    a.publish(transient("a-delta"));
+    a.publish(durable("a2", a2));
+    for (who, seen) in [
+        ("a", take(&mut a_rx, 4).await),
+        ("b", take(&mut b_rx, 4).await),
+    ] {
+        assert!(
+            position(&seen, "a1") < position(&seen, "b1")
+                && position(&seen, "b1") < position(&seen, "a2"),
+            "{who}: durable events in seq order: {seen:?}"
+        );
+        assert!(
+            position(&seen, "a1") < position(&seen, "a-delta")
+                && position(&seen, "a-delta") < position(&seen, "a2"),
+            "{who}: a's events in a's order: {seen:?}"
+        );
+        let local: Vec<&String> = seen.iter().filter(|label| !label.contains('@')).collect();
+        let want: &[&str] = if who == "a" {
+            &["a1", "a-delta", "a2"]
+        } else {
+            &["b1"]
+        };
+        assert_eq!(local, want, "{who}: its own events are local, no echo");
+    }
+}
+
+/// Two buses of one tenant on one connection (a replica that claimed its
+/// tenant keeps serving beside the new owner): `no_echo` keeps NATS from
+/// returning their envelopes, so they hand them to each other in process,
+/// and another process still gets each once (intentd#4368 review).
+#[tokio::test]
+async fn two_buses_of_a_tenant_on_one_connection_see_each_others_events() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let log = Arc::new(FakeLog::default());
+    let tenant = tenant();
+    let shared = link(&server.url(), "proc-a").await;
+    let owner = start(log.clone(), &shared, &tenant).await.unwrap();
+    let replica = start(log.clone(), &shared, &tenant).await.unwrap();
+    let other = start(log.clone(), &link(&server.url(), "proc-b").await, &tenant)
+        .await
+        .unwrap();
+    let (mut owner_rx, ..) = owner.receiver();
+    let (mut replica_rx, ..) = replica.receiver();
+    let (mut other_rx, ..) = other.receiver();
+    owner.publish(durable("o1", log.commit("o1", 1)));
+    owner.publish(transient("o-delta"));
+    replica.publish(durable("r2", log.commit("r2", 2)));
+    // Durable events in seq order and each bus's events in its order; the
+    // owner's transient and the replica's durable event are unordered.
+    for (who, seen, want) in [
+        (
+            "owner",
+            take(&mut owner_rx, 3).await,
+            ["o1", "o-delta", "r2@remote"],
+        ),
+        (
+            "replica",
+            take(&mut replica_rx, 3).await,
+            ["o1@remote", "o-delta@remote", "r2"],
+        ),
+        (
+            "other",
+            take(&mut other_rx, 3).await,
+            ["o1@remote", "o-delta@remote", "r2@remote"],
+        ),
+    ] {
+        assert!(
+            position(&seen, "o1") < position(&seen, "o-delta")
+                && position(&seen, "o1") < position(&seen, "r2"),
+            "{who}: {seen:?}"
+        );
+        let mut sorted = seen.clone();
+        sorted.sort();
+        let mut want: Vec<String> = want.iter().map(|s| (*s).to_owned()).collect();
+        want.sort();
+        assert_eq!(sorted, want, "{who}: each event once, with its origin");
+    }
+}
+
+/// A durable event whose envelope never reached NATS (its publisher
+/// crashed after the commit) is filled from the log.
+#[tokio::test]
+async fn a_dropped_message_is_filled_from_the_log() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let log = Arc::new(FakeLog::default());
+    let tenant = tenant();
+    let a = start(log.clone(), &link(&server.url(), "proc-a").await, &tenant)
+        .await
+        .unwrap();
+    let b = start(log.clone(), &link(&server.url(), "proc-b").await, &tenant)
+        .await
+        .unwrap();
+    let (mut a_rx, ..) = a.receiver();
+    let (mut b_rx, ..) = b.receiver();
+    log.commit("crashed", 2);
+    let a2 = log.commit("a2", 4);
+    a.publish(durable("a2", a2));
+    assert_eq!(take(&mut a_rx, 2).await, ["crashed@log", "a2"]);
+    assert_eq!(take(&mut b_rx, 2).await, ["crashed@log", "a2@remote"]);
+}
+
+/// NATS goes away and comes back: no durable event is lost (polled from the
+/// log meanwhile), none is placed twice, and one lost marker reports the
+/// other process's transient events of the outage.
+#[tokio::test]
+async fn a_nats_restart_loses_no_durable_event_and_places_one_lost_marker() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let proxy = FaultProxy::start(server.addr()).await;
+    let log = Arc::new(FakeLog::default());
+    let tenant = tenant();
+    let a = start(log.clone(), &link(&server.url(), "proc-a").await, &tenant)
+        .await
+        .unwrap();
+    let b_link = link(&proxy.url(), "proc-b").await;
+    let b = start(log.clone(), &b_link, &tenant).await.unwrap();
+    let (mut b_rx, ..) = b.receiver();
+    a.publish(durable("d1", log.commit("d1", 1)));
+    assert_eq!(take(&mut b_rx, 1).await, ["d1@remote"]);
+
+    proxy.set_down(true);
+    proxy.cut();
+    wait_connected(&b_link, false).await;
+    a.publish(durable("d2", log.commit("d2", 2)));
+    a.publish(transient("gone"));
+    a.publish(durable("d3", log.commit("d3", 3)));
+    assert_eq!(take(&mut b_rx, 2).await, ["d2@log", "d3@log"]);
+
+    proxy.set_down(false);
+    wait_connected(&b_link, true).await;
+    // Let the reconnect's catch-up polls run.
+    tokio::time::sleep(super::super::sequencer::POLL_INTERVAL * 3).await;
+    a.publish(durable("d4", log.commit("d4", 4)));
+    assert_eq!(take(&mut b_rx, 2).await, ["LOST", "d4@remote"]);
+}
+
+/// An envelope over the server's payload limit: a durable one goes as a
+/// reference and the receiver reads the row; a transient one is skipped,
+/// and the receiver sees the gap.
+#[tokio::test]
+async fn an_oversize_durable_envelope_goes_as_a_reference() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let log = Arc::new(FakeLog::default());
+    let tenant = tenant();
+    let spy = async_nats::connect(server.url()).await.unwrap();
+    let mut wire = spy.subscribe(wire::subject(&tenant)).await.unwrap();
+    spy.flush().await.unwrap();
+    let a = start(log.clone(), &link(&server.url(), "proc-a").await, &tenant)
+        .await
+        .unwrap();
+    let b = start(log.clone(), &link(&server.url(), "proc-b").await, &tenant)
+        .await
+        .unwrap();
+    let (mut b_rx, ..) = b.receiver();
+    let mut big = event("big");
+    big.data = serde_json::json!({ "blob": "x".repeat(2 * 1024 * 1024) });
+    let link = log.commit_event(big.clone(), 7);
+    a.publish(Arc::new(BroadcastEvent::Public(
+        big.clone(),
+        Some(link),
+        EnvelopeOrigin::Local,
+    )));
+    let mut huge = event("huge-delta");
+    huge.data = big.data.clone();
+    a.publish(Arc::new(BroadcastEvent::Public(
+        huge,
+        None,
+        EnvelopeOrigin::Local,
+    )));
+    a.publish(transient("after"));
+
+    let sent = tokio::time::timeout(wait(), wire.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sent.payload.len() < 1024, "a reference, not the payload");
+    let (head, body) = wire::decode(&sent.payload).unwrap();
+    assert_eq!(head.oseq, 1);
+    assert!(matches!(body, super::super::sequencer::RemoteBody::Reference(got) if got == link));
+
+    let mut seen = Vec::new();
+    while seen.len() < 3 {
+        let envelope = tokio::time::timeout(wait(), b_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let BroadcastEvent::Public(event, _, EnvelopeOrigin::Remote(origin)) = envelope.as_ref()
+        {
+            if event.id == "big" {
+                assert!(
+                    origin.starts_with("proc-a."),
+                    "keeps the true origin: {origin}"
+                );
+                assert_eq!(event.data, big.data, "the full row from the log");
+            }
+        }
+        seen.push(label(&envelope));
+    }
+    assert_eq!(seen, ["big@remote", "LOST", "after@remote"]);
+}
+
+/// An envelope whose tenant field differs from its subject is dropped.
+#[tokio::test]
+async fn an_envelope_for_another_tenant_is_dropped() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let tenant = tenant();
+    let b = start(
+        Arc::new(FakeLog::default()),
+        &link(&server.url(), "proc-b").await,
+        &tenant,
+    )
+    .await
+    .unwrap();
+    let (mut b_rx, ..) = b.receiver();
+    let intruder = async_nats::connect(server.url()).await.unwrap();
+    let subject = wire::subject(&tenant);
+    let wrong = wire::encode("intruder", 1, "other", &event("leak"), None, true).unwrap();
+    intruder
+        .publish(subject.clone(), wrong.into())
+        .await
+        .unwrap();
+    let right = wire::encode("intruder", 2, &tenant, &event("ok"), None, true).unwrap();
+    intruder.publish(subject, right.into()).await.unwrap();
+    intruder.flush().await.unwrap();
+    assert_eq!(take(&mut b_rx, 1).await, ["ok@remote"]);
+}

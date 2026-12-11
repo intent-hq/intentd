@@ -5,14 +5,18 @@
 //! fences and [`Delivery::Lagged`](super::Delivery::Lagged). An
 //! [`EventFabric`] owns only the raw ring the writer and the transient
 //! publishers put envelopes on and every subscription's delivery task reads.
-//! [`LocalFabric`] is today's in-process `tokio::broadcast` ring and the only
-//! implementation; a networked fabric can come later without touching the
-//! bus or its consumers.
-use std::sync::{Arc, Mutex};
+//! [`LocalFabric`] is the in-process `tokio::broadcast` ring every build
+//! uses. The orchestrator's NATS fabric (`nats` feature) is a
+//! `SequencedFabric` over a [`LocalFabric`]: it joins
+//! other processes' envelopes to this process's in one order, without
+//! touching the bus or its consumers.
+use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::{broadcast, mpsc};
 
-use super::fence::{FenceHandle, FenceRequest};
+use super::fence::{FenceHandle, FenceRequest, FenceSource};
+#[cfg(any(test, feature = "nats"))]
+use super::sequencer::Ring;
 use super::BroadcastEvent;
 
 /// What one subscription reads from a fabric: the raw receiver, the raw
@@ -33,16 +37,22 @@ pub(crate) type RawSubscription = (
 /// 1. **Order.** Envelopes passed to [`Self::publish`] reach every receiver
 ///    in publish order. The bus's single-publisher guarantee (a persisted
 ///    event is on the ring before its publisher wakes) depends on `publish`
-///    having placed the envelope before it returns.
+///    having placed the envelope before it returns. "Placed" means in the
+///    fabric's total order: a networked fabric may hold a durable event
+///    until the other processes' earlier events arrive, but the publisher's
+///    next envelope queues behind it and can never overtake it.
 /// 2. **Cursor.** The cursor in [`Self::receiver`] and the boundary a
 ///    [`FenceHandle::request`] captures count raw envelopes in the same
 ///    sequence the receiver yields, so a fence completes exactly after every
 ///    envelope published before it. Registration and publication must be
-///    atomic with respect to that count.
+///    atomic with respect to that count. A fence requested while this
+///    process's envelopes wait is captured when the last of them is placed.
 /// 3. **Loss.** A receiver that falls behind reports
 ///    `RecvError::Lagged(n)`; the bus turns that into
 ///    [`Delivery::Lagged`](super::Delivery::Lagged) and consumers recover
-///    from the durable log. A fabric never drops silently.
+///    from the durable log. A networked fabric that loses another process's
+///    envelopes places a [`BroadcastEvent::Lost`] marker, which the bus
+///    reports the same way. A fabric never drops silently.
 ///
 /// # Local-only lanes
 ///
@@ -64,9 +74,37 @@ pub(crate) trait EventFabric: Send + Sync + 'static {
     /// Number of live receivers.
     fn receiver_count(&self) -> usize;
 
+    /// Taken by the bus writer before it inserts a batch and dropped after
+    /// it published the batch: a networked fabric does not place a log
+    /// copy of a row this process may still publish itself.
+    fn commit_ticket(&self) -> CommitTicket {
+        CommitTicket::none()
+    }
+
     /// Envelopes not yet read by every live receiver.
     #[cfg(test)]
     fn undelivered(&self) -> usize;
+}
+
+/// See [`EventFabric::commit_ticket`]. Held while it lives.
+#[must_use]
+pub(crate) struct CommitTicket {
+    _guard: Option<Box<dyn Send + Sync>>,
+}
+
+impl CommitTicket {
+    /// A ticket that holds nothing back.
+    pub(crate) fn none() -> Self {
+        Self { _guard: None }
+    }
+
+    /// A ticket held until `guard` is dropped.
+    #[cfg(any(test, feature = "nats"))]
+    pub(crate) fn holding(guard: impl Send + Sync + 'static) -> Self {
+        Self {
+            _guard: Some(Box::new(guard)),
+        }
+    }
 }
 
 impl<T: EventFabric + ?Sized> EventFabric for Arc<T> {
@@ -80,6 +118,10 @@ impl<T: EventFabric + ?Sized> EventFabric for Arc<T> {
 
     fn receiver_count(&self) -> usize {
         (**self).receiver_count()
+    }
+
+    fn commit_ticket(&self) -> CommitTicket {
+        (**self).commit_ticket()
     }
 
     #[cfg(test)]
@@ -114,15 +156,35 @@ impl LocalFabric {
     }
 
     pub(super) fn receiver(&self) -> RawSubscription {
+        let source: Arc<dyn FenceSource> = self.tail.clone();
+        self.receiver_fenced_by(Arc::downgrade(&source))
+    }
+
+    /// A receiver at the current raw tail whose fences go through `source`
+    /// (a sequenced fabric's order rather than this ring's raw cursor).
+    pub(super) fn receiver_fenced_by(&self, source: Weak<dyn FenceSource>) -> RawSubscription {
         let tail = self.tail.lock().expect("raw bus cursor");
         let receiver = self.sender.subscribe();
         let (tx, rx) = mpsc::channel(64);
-        (
-            receiver,
-            *tail,
-            FenceHandle::new(Arc::downgrade(&self.tail), tx),
-            rx,
-        )
+        (receiver, *tail, FenceHandle::new(source, tx), rx)
+    }
+
+    /// The raw cursor: envelopes sent so far.
+    #[cfg(any(test, feature = "nats"))]
+    pub(super) fn tail(&self) -> u128 {
+        *self.tail.lock().expect("raw bus cursor")
+    }
+}
+
+/// A sequencer places envelopes straight on the ring.
+#[cfg(any(test, feature = "nats"))]
+impl Ring for LocalFabric {
+    fn place(&self, envelope: Arc<BroadcastEvent>) {
+        self.send(envelope);
+    }
+
+    fn tail(&self) -> u128 {
+        LocalFabric::tail(self)
     }
 }
 
@@ -151,7 +213,7 @@ impl LocalFabric {
             self,
             Arc::new(BroadcastEvent::Public(
                 event,
-                seq,
+                seq.map(intent_store::EventLink::unchained),
                 crate::events::monitor_delivery::EnvelopeOrigin::Remote(origin.into()),
             )),
         );
@@ -193,12 +255,14 @@ impl EventFabric for LocalFabric {
     }
 }
 
+/// The fabric contract (see [`EventFabric`]) as checks every
+/// implementation runs.
 #[cfg(test)]
-mod tests {
+pub(crate) mod contract {
     use super::*;
     use intent_core::Event;
 
-    fn event(id: &str) -> Arc<BroadcastEvent> {
+    pub(crate) fn event(id: &str) -> Arc<BroadcastEvent> {
         Arc::new(BroadcastEvent::Public(
             Event {
                 id: id.into(),
@@ -219,9 +283,9 @@ mod tests {
 
     /// Through the trait object the bus holds, a receiver starts at the raw
     /// tail and sees later envelopes in publish order.
-    #[tokio::test]
-    async fn dyn_fabric_cursor_counts_prior_publishes_and_preserves_order() {
-        let fabric: Arc<dyn EventFabric> = Arc::new(LocalFabric::with_capacity(8));
+    pub(crate) async fn cursor_counts_prior_publishes_and_preserves_order(
+        fabric: Arc<dyn EventFabric>,
+    ) {
         fabric.publish(event("before"));
         let (mut rx, cursor, _fence, _controls) = fabric.receiver();
         assert_eq!(cursor, 1, "cursor counts envelopes published before");
@@ -237,14 +301,31 @@ mod tests {
 
     /// A fence captured through the trait object resolves against the same
     /// cursor the fabric advances on publish.
-    #[test]
-    fn dyn_fabric_fence_boundary_tracks_publishes() {
-        let fabric: Arc<dyn EventFabric> = Arc::new(LocalFabric::with_capacity(8));
+    pub(crate) fn fence_boundary_tracks_publishes(fabric: &dyn EventFabric) {
         let (_rx, _cursor, fence, mut controls) = fabric.receiver();
         fabric.publish(event("a"));
         fabric.publish(event("b"));
         let _receipt = fence.request().expect("fence queued");
         let request = controls.try_recv().expect("fence request");
         assert_eq!(request.boundary, 2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contract;
+    use super::*;
+
+    #[tokio::test]
+    async fn local_fabric_cursor_counts_prior_publishes_and_preserves_order() {
+        contract::cursor_counts_prior_publishes_and_preserves_order(Arc::new(
+            LocalFabric::with_capacity(8),
+        ))
+        .await;
+    }
+
+    #[test]
+    fn local_fabric_fence_boundary_tracks_publishes() {
+        contract::fence_boundary_tracks_publishes(&LocalFabric::with_capacity(8));
     }
 }

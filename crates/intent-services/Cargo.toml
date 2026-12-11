@@ -18,6 +18,10 @@ repository-test-fixtures = []
 # `intentd-test-support` gives its test seams the bounded `PausePoint`;
 # intent-store's `test-support` gives `JobContext::lease_loss` its seam.
 test-hooks = ["dep:async-trait", "dep:intentd-test-support", "intent-store/test-support"]
+# The NATS event fabric (`EventBus::with_nats`): only intentd-orchestrator
+# turns it on, through its `postgres` feature, so the desktop daemon never
+# links the NATS client.
+nats = ["dep:async-nats", "dep:futures-util"]
 
 [dependencies]
 # Only for test-hooks (see [features]); a dev-dependency below as well.
@@ -63,6 +67,9 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 zeroize = "1.9"
 directories = { workspace = true }
 url = "2.5"
+# Only for the `nats` feature (see [features]).
+async-nats = { version = "0.53", default-features = false, features = ["ring", "nkeys"], optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
 aho-corasick = "1.1"
 zip = { version = "9.4.2", default-features = false, features = ["deflate"] }
 image = { version = "0.25.6", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
