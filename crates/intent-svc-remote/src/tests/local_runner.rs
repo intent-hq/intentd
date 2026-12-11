@@ -326,6 +326,24 @@ async fn the_paired_runner_is_not_a_row_of_the_ordered_list() {
             .any(|row| row["id"] == RUNNER),
         "the runner stays an exposed machine: {machines}"
     );
+
+    // What agents are told to choose from agrees with the list they can
+    // confirm it against.
+    let models = backend.call("models", json!({})).await.unwrap();
+    let help = backend
+        .services
+        .feature_remote_launch_port()
+        .placement_help(
+            &backend.services,
+            &WorkspaceId::from("ws-help"),
+            intent_core::machine_selection::exposed_machines_help,
+        )
+        .await
+        .expect("the other machine is listed");
+    for told in [models.to_string(), help] {
+        assert!(told.contains("Mac Studio"), "{told}");
+        assert!(!told.contains("This computer (isolated)"), "{told}");
+    }
 }
 
 fn runner_params(machine: &Machine) -> crate::methods::AddParams {

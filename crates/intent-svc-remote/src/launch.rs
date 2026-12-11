@@ -946,7 +946,9 @@ async fn help_text(
     workspace_id: &intent_core::WorkspaceId,
     render: PlacementHelpRenderer,
 ) -> Option<String> {
-    let rows = svc.store().list_exposed_machines().await.ok()?;
+    let mut rows = svc.store().list_exposed_machines().await.ok()?;
+    let runner = crate::order::local_runner_id(svc);
+    rows.retain(|row| runner.as_deref() != Some(row.id.as_str()));
     // A failed read of the order or the entries drops only that part, never
     // the whole remote-placement text.
     let order: Vec<intent_core::machine_order::MachineOrderKey> = crate::order::current(svc)

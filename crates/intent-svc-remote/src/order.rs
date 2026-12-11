@@ -49,17 +49,19 @@ pub async fn current(svc: &Services) -> Result<Vec<MachineOrderRow>> {
     Ok(ordered(&saved, &rows(svc).await?))
 }
 
+/// The paired local runner's machine id. It is where "This computer" runs
+/// isolated agents, not a place of its own: no list of places names it.
+pub(crate) fn local_runner_id(svc: &Services) -> Option<String> {
+    svc.remote_feature()?.local_runner.paired()
+}
+
 async fn rows(svc: &Services) -> Result<MachineOrderRows> {
     let local = if svc.may_run_agents_locally() {
         Some(crate::methods::backend_name(svc).await)
     } else {
         None
     };
-    // The local runner is where "This computer" runs isolated agents, not
-    // a place of its own: it has no row.
-    let runner = svc
-        .remote_feature()
-        .and_then(|feature| feature.local_runner.paired());
+    let runner = local_runner_id(svc);
     let machines = svc
         .store()
         .list_exposed_machines()
