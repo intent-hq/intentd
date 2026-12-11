@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.432] - 2026-12-11
+
+### 🚀 Features
+
+- *(events)* NATS event fabric for the orchestrator ([#4368](https://github.com/intent-hq/intentd/pull/4368))
+
+
 ## [0.11.431] - 2026-12-11
 
 ### 📚 Documentation
