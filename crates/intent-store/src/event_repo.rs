@@ -560,6 +560,13 @@ impl Store {
     ///
     /// # Errors
     /// When the slot is not free within the writer wait budget.
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(
+            clippy::unused_async,
+            reason = "only the Postgres backend waits; callers await either way"
+        )
+    )]
     pub async fn local_writers_settled(&self) -> Result<()> {
         match &self.backend {
             #[cfg(feature = "postgres")]
