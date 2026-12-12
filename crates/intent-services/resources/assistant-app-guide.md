@@ -61,8 +61,12 @@ workspace menu to include completions and reviews in Updates. These do
 not increase the Inbox count. For local items, Snooze moves an item to
 Later for one hour. Bring back returns it
 early. Done hides one item and is unavailable for approvals. Open a request in
-the original chat. Opening it does not grant approval. The agent strip shows
-direct agents when there is more than one. Workspace tools open on the right.
+the original chat. Opening it does not grant approval. Bench shows Assistant
+threads and open workspace conversations as horizontal tabs. When a panel
+contains a conversation and a browser, Bench opens the conversation first
+unless you follow a link to a specific item. Use the plus
+button in a workspace panel to create an agent when available. Workspace
+tools open on the right.
 
 Use the microphone in Bench to review a voice request before sending it to
 Assistant. Record again to retry. Clear context to omit the current workspace and tab references.
