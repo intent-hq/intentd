@@ -82,8 +82,8 @@ To retire a direct agent, right-click its tab
 and choose Retire Agent if available. Review the confirmation before proceeding. Workspace
 tools open on the right. With an agent chat visible, use the Browser or
 Shells plus button to open a new tab beside the conversation when space
-permits. The workspace shortcuts and the desktop command palette use
-the same placement for new browsers and terminals. New Browser creates
+permits. The workspace buttons, keyboard shortcuts, desktop menu and
+command palette use the same placement for new browsers and terminals. New Browser creates
 a separate tab even if a blank tab exists.
 Selecting an existing session returns to its tab. Bench remembers whether tools are collapsed for
 each workspace on each machine. The Default sidebar keeps its own setting.
