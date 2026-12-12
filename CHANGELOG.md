@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.440] - 2026-12-12
+
+### 🐛 Bug Fixes
+
+- *(models)* Emit auth-required warningKind and retry Codex probe after in-home renewal ([#4395](https://github.com/intent-hq/intentd/pull/4395))
+
+
 ## [0.11.439] - 2026-12-12
 
 ### 🚀 Features
