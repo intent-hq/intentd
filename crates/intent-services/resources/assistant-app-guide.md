@@ -100,7 +100,14 @@ back restores the original snooze deadline. Select a request to preview it. In n
 to the list. A delegated or background request shows its agent name without
 adding a tab. Switch direct agents with the tabs above
 the preview. Select the workspace title to open the displayed conversation.
-Opening it does not grant approval. Bench shows Assistant
+Opening it does not grant approval.
+
+When you approve a workspace creation card in Bench Assistant and stay in
+the conversation, Bench opens the new workspace after a successful launch.
+If the first agent fails to start, check the card before trying again.
+The workspace may already exist. Default keeps the conversation open.
+
+Bench shows Assistant
 threads and open workspace conversations as horizontal tabs. In the Assistant
 thread row, Left and Right move focus, and Home and End reach the first and
 last threads. Press Enter on another thread to switch to it. The row scrolls
