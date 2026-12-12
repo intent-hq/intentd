@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.439] - 2026-12-12
+
+### 🚀 Features
+
+- *(voice)* Allow local Whisper on orchestrator with local opt-in ([#4393](https://github.com/intent-hq/intentd/pull/4393))
+
+### 🐛 Bug Fixes
+
+- *(events)* Wait for NATS server to confirm subscription before bus starts ([#4392](https://github.com/intent-hq/intentd/pull/4392))
+
+### 🧪 Testing
+
+- *(auto-commit)* Wait for the job to finish before counting auto-commits ([#4360](https://github.com/intent-hq/intentd/pull/4360))
+
+
 ## [0.11.438] - 2026-12-12
 
 ### 🚀 Features
