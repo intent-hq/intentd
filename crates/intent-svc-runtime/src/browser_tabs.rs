@@ -41,8 +41,15 @@ pub(crate) const LIST_TABS_ACTION: &str = "listTabs";
 pub(crate) trait BrowserTabRoutingExt {
     async fn browser_client_navigation_only(&self, client: &ClientId) -> Result<bool>;
     async fn browser_tab_route_target(&self, tab: &BrowserTab) -> Result<ReverseTarget>;
-    async fn browser_tab_required(&self, method: &str, tab_id: &str) -> Result<BrowserTab>;
-    async fn require_browser_workspace(&self, workspace: &WorkspaceId) -> Result<()>;
+    async fn browser_tab_required(
+        &self,
+        method: &str,
+        tab_id: &str,
+    ) -> Result<(BrowserTab, Option<PrincipalId>)>;
+    async fn require_browser_workspace(
+        &self,
+        workspace: &WorkspaceId,
+    ) -> Result<Option<PrincipalId>>;
     async fn browser_tab_dispatch(
         &self,
         method: &str,
@@ -123,22 +130,40 @@ impl BrowserTabRoutingExt for Services {
 
     /// The open registry row for `tab_id`, or the `-32602` the tab-addressed
     /// `browser.*` methods answer for an unknown / tombstoned id.
-    async fn browser_tab_required(&self, method: &str, tab_id: &str) -> Result<BrowserTab> {
+    ///
+    /// Also returns the caller's principal when it is a workspace guest
+    /// (`guestBrowserTabs: 1`), so the method applies the guest limits.
+    async fn browser_tab_required(
+        &self,
+        method: &str,
+        tab_id: &str,
+    ) -> Result<(BrowserTab, Option<PrincipalId>)> {
         let tab =
             self.store().get_browser_tab(tab_id).await?.ok_or_else(|| {
                 Error::InvalidParams(format!("{method}: tab not found: {tab_id}"))
             })?;
-        self.require_browser_workspace(&tab.workspace_id).await?;
-        Ok(tab)
+        let guest = self.require_browser_workspace(&tab.workspace_id).await?;
+        Ok((tab, guest))
     }
 
     /// Browser transport used to be administrator-only. Retain internal callers
-    /// while checking the actual resource for every non-administrator wire call.
-    async fn require_browser_workspace(&self, workspace: &WorkspaceId) -> Result<()> {
-        if intent_services::feature_api::event_ops::is_collaborator_caller() {
-            self.require_workspace_manager(workspace, "browser").await?;
+    /// while checking the actual resource for every non-administrator wire call:
+    /// a host member needs workspace management authority, a workspace guest
+    /// (`guestBrowserTabs: 1`) current membership of a live workspace. Returns
+    /// the guest's principal, so callers can apply the guest-only limits.
+    async fn require_browser_workspace(
+        &self,
+        workspace: &WorkspaceId,
+    ) -> Result<Option<PrincipalId>> {
+        if !intent_services::feature_api::event_ops::is_collaborator_caller() {
+            return Ok(None);
         }
-        Ok(())
+        if let Some(guest) = self.browser_guest_caller().await? {
+            self.require_guest_browser_member(&guest, workspace).await?;
+            return Ok(Some(guest));
+        }
+        self.require_workspace_manager(workspace, "browser").await?;
+        Ok(None)
     }
 
     /// Dispatch one `browser.exec` action about `tab` to its routing target
@@ -624,7 +649,13 @@ pub(crate) trait BrowserTabOpsExt {
 
 impl BrowserTabOpsExt for Services {
     /// `browser.listTabs`: open tabs of the workspace, oldest first.
+    /// A workspace guest (`guestBrowserTabs: 1`) also needs a live workspace;
+    /// it sees every client's rows, as mirrors.
     async fn browser_tabs_list(&self, workspace_id: WorkspaceId) -> Result<Vec<BrowserTab>> {
+        if let Some(guest) = self.browser_guest_caller().await? {
+            self.require_guest_browser_member(&guest, &workspace_id)
+                .await?;
+        }
         self.store().list_browser_tabs(&workspace_id).await
     }
 
@@ -634,13 +665,29 @@ impl BrowserTabOpsExt for Services {
     /// per distinct workspace; a refused (`NotFound`) workspace's rows are
     /// omitted, any other failure aborts the read.
     async fn browser_tabs_list_hosted(&self, host: ClientId) -> Result<Vec<BrowserTab>> {
+        let guest = self.browser_guest_caller().await?;
+        if guest
+            .as_ref()
+            .is_some_and(|g| !hosted_by_principal(&host, g))
+        {
+            return Err(Error::Forbidden(
+                "browser.listTabs: a guest lists only its own client's tabs".into(),
+            ));
+        }
         let rows = self.store().list_browser_tabs_by_host(&host).await?;
         let mut readable: HashMap<WorkspaceId, bool> = HashMap::new();
         for tab in &rows {
             if readable.contains_key(&tab.workspace_id) {
                 continue;
             }
-            let allowed = match self.require_member(&tab.workspace_id).await {
+            let gate = match &guest {
+                Some(guest) => {
+                    self.require_guest_browser_member(guest, &tab.workspace_id)
+                        .await
+                }
+                None => self.require_member(&tab.workspace_id).await,
+            };
+            let allowed = match gate {
                 Ok(()) => true,
                 Err(Error::NotFound(_)) => false,
                 Err(e) => return Err(e),
@@ -664,7 +711,10 @@ impl BrowserTabOpsExt for Services {
         mut tab: BrowserTabInput,
     ) -> Result<BrowserTab> {
         tab.navigation_only |= self.browser_client_navigation_only(&host).await?;
-        self.require_browser_workspace(&tab.workspace_id).await?;
+        if let Some(guest) = self.require_browser_workspace(&tab.workspace_id).await? {
+            guest_host_report(&host, &guest, "browser.upsertTab")?;
+            limit_guest_tab(&mut tab);
+        }
         let _mutation = self
             .feature_workspace_mutations()
             .enter(&tab.workspace_id)?;
@@ -705,6 +755,9 @@ impl BrowserTabOpsExt for Services {
     /// `browser.removeTab`: host-reported close. Emits `browser:tab-closed`
     /// when an open row was deleted; unknown ids are a silent no-op.
     async fn browser_tab_remove(&self, host: ClientId, tab_id: String) -> Result<()> {
+        if let Some(guest) = self.browser_guest_caller().await? {
+            guest_host_report(&host, &guest, "browser.removeTab")?;
+        }
         if let Some(tab) = self.store().get_browser_tab(&tab_id).await? {
             self.require_browser_workspace(&tab.workspace_id).await?;
         }
@@ -747,6 +800,39 @@ impl BrowserTabOpsExt for Services {
             for tab in &mut tabs {
                 tab.navigation_only = true;
             }
+        }
+        // A guest's snapshot keeps only rows of workspaces it may use now; the
+        // rest go back as `drop` without a write, and the reconcile below then
+        // purges the guest's own rows there. Other clients' rows are never in
+        // the guest's host scope, so the store cannot drop them.
+        let mut refused = Vec::new();
+        if let Some(guest) = self.browser_guest_caller().await? {
+            guest_host_report(&host, &guest, "browser.syncTabs")?;
+            let mut allowed: HashMap<WorkspaceId, bool> = HashMap::new();
+            let mut kept = Vec::with_capacity(tabs.len());
+            for mut tab in tabs {
+                let ok = if let Some(ok) = allowed.get(&tab.workspace_id) {
+                    *ok
+                } else {
+                    let ok = match self
+                        .require_guest_browser_member(&guest, &tab.workspace_id)
+                        .await
+                    {
+                        Ok(()) => true,
+                        Err(Error::NotFound(_)) => false,
+                        Err(e) => return Err(e),
+                    };
+                    allowed.insert(tab.workspace_id.clone(), ok);
+                    ok
+                };
+                if ok {
+                    limit_guest_tab(&mut tab);
+                    kept.push(tab);
+                } else {
+                    refused.push(tab.tab_id);
+                }
+            }
+            tabs = kept;
         }
         for tab in &tabs {
             self.require_browser_workspace(&tab.workspace_id).await?;
@@ -792,8 +878,43 @@ impl BrowserTabOpsExt for Services {
             None => self.store().sync_browser_tabs(&host, tabs).await?,
         };
         after_tab_write(self, plan.as_ref(), events(&result), Assignment::Report).await;
-        Ok(result.drop)
+        let mut drop = result.drop;
+        for tab_id in refused {
+            if !drop.contains(&tab_id) {
+                drop.push(tab_id);
+            }
+        }
+        Ok(drop)
     }
+}
+
+/// Whether `host` is a client of `principal`: a non-administrator's
+/// `clientId` is always scoped `<principalId>:` by `client.hello`.
+pub(crate) fn hosted_by_principal(host: &ClientId, principal: &PrincipalId) -> bool {
+    host.0
+        .strip_prefix(principal.as_str())
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// A guest reports only as one of its own clients (the transport passes the
+/// connection's hello'd id; this is the service-side backstop).
+fn guest_host_report(host: &ClientId, guest: &PrincipalId, method: &str) -> Result<()> {
+    if hosted_by_principal(host, guest) {
+        Ok(())
+    } else {
+        Err(Error::Forbidden(format!(
+            "{method}: a guest reports only its own client's tabs"
+        )))
+    }
+}
+
+/// A guest's tab is native navigation only: it never gains automation, never
+/// migrates to another client and is never claimed by an agent, so agents
+/// never drive a browser through a guest.
+fn limit_guest_tab(tab: &mut BrowserTabInput) {
+    tab.navigation_only = true;
+    tab.owner_agent_id = None;
+    tab.owner_agent_name = None;
 }
 
 /// When a tab write's event bumps its workspace's desktop assignment

@@ -224,6 +224,13 @@ crates/intent-services/src/tracked_changes_sweep.rs   intent-app::job_cancel_saf
 crates/intent-svc-runtime/src/hook_jobs.rs            intent-app::job_cancel_safety
 crates/intent-svc-runtime/src/hook_manager.rs         intent-app::job_cancel_safety
 
+# Guest browser tabs (guestBrowserTabs: 1): the transport gate, the tab
+# registry service checks and the guest URL rule run end to end only here.
+crates/intent-transport/src/browser.rs          intentd::wss_integration  guest_browser_tabs
+crates/intent-svc-runtime/src/browser_tabs.rs   intentd::wss_integration  guest_browser_tabs
+crates/intent-svc-runtime/src/runtime.rs        intentd::wss_integration  guest_browser_tabs
+crates/intent-services/src/capability.rs        intentd::wss_integration  guest_browser_tabs
+
 # Source readers: tests that read another crate's source text (scan it or run
 # it). A change to that source selects only its own crate, so each reader is
 # mapped from the files it reads. changed-tests.sh keeps this section

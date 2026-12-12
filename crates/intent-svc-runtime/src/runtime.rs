@@ -1474,9 +1474,21 @@ impl RuntimePort for RuntimeFeature {
         url: String,
     ) -> BoxFuture<'a, Result<serde_json::Value>> {
         Box::pin(async move {
-            let tab = svc
+            let (tab, guest) = svc
                 .browser_tab_required("browser.navigateTab", &tab_id)
                 .await?;
+            // A guest may send another client's tab only to an allowed URL
+            // (guestBrowserTabs: 1), a loopback one dispatched as
+            // daemon.localhost; its own tabs go anywhere.
+            let url = match guest
+                .filter(|g| !crate::browser_tabs::hosted_by_principal(&tab.host_client_id, g))
+            {
+                Some(guest) => {
+                    svc.require_guest_navigation_url(&guest, &tab.workspace_id, &url)
+                        .await?
+                }
+                None => url,
+            };
             let response = svc
                 .browser_tab_dispatch(
                     "browser.navigateTab",
@@ -1501,9 +1513,16 @@ impl RuntimePort for RuntimeFeature {
         force: bool,
     ) -> BoxFuture<'a, Result<serde_json::Value>> {
         Box::pin(async move {
-            let tab = svc
+            let (tab, guest) = svc
                 .browser_tab_required("browser.closeTab", &tab_id)
                 .await?;
+            if guest
+                .is_some_and(|g| !crate::browser_tabs::hosted_by_principal(&tab.host_client_id, &g))
+            {
+                return Err(Error::Forbidden(
+                    "browser.closeTab: a guest may close only tabs its own client hosts".into(),
+                ));
+            }
             let action = serde_json::json!({ "action": "closeTab", "tabId": tab_id });
             if force {
                 let target = svc.browser_tab_route_target(&tab).await?;

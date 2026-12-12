@@ -18,6 +18,8 @@ mod discovery_context;
 mod discussion;
 #[path = "wss_integration/git_commit_removal.rs"]
 mod git_commit_removal;
+#[path = "wss_integration/guest_browser_tabs.rs"]
+mod guest_browser_tabs;
 #[path = "wss_integration/guest_roles.rs"]
 mod guest_roles;
 #[cfg(target_os = "linux")]
@@ -246,6 +248,23 @@ async fn make_services(
     Arc<intent_services::SettingsRegistry>,
     tempfile::TempDir,
 ) {
+    make_services_with_reverse(auggie_bin, models_cache_dir, None).await
+}
+
+/// [`make_services`] that, given the listener's reverse registry, routes
+/// daemon-initiated reverse calls (routed `browser.navigateTab` /
+/// `browser.closeTab`, agent `browser.exec`) through it, as `main.rs` does.
+async fn make_services_with_reverse(
+    auggie_bin: Option<std::path::PathBuf>,
+    models_cache_dir: Option<std::path::PathBuf>,
+    reverse_dispatch: Option<Arc<PrimaryReverseRegistry>>,
+) -> (
+    Arc<dyn WorkspaceApi>,
+    EventBus,
+    Store,
+    Arc<intent_services::SettingsRegistry>,
+    tempfile::TempDir,
+) {
     let dir = test_tempdir("intentd-wss-");
     let store = Store::open(&dir.path().join("intentd.db"))
         .await
@@ -272,6 +291,9 @@ async fn make_services(
     }
     if let Some(cache_dir) = models_cache_dir {
         services = services.with_models_cache_dir(&cache_dir);
+    }
+    if let Some(dispatch) = reverse_dispatch {
+        services = services.with_reverse_dispatch(dispatch);
     }
     // Mirror the production composition root (main.rs): the completion job
     // runner turns agent completion triggers (idle/failed/deleted/retired) into
@@ -328,12 +350,34 @@ async fn start_with_auggie_and_models_cache(
 
 /// Build + start a WSS listener with an optional system control implementation.
 async fn start_with_control(
-    mut opts: WsOptions,
+    opts: WsOptions,
     auggie_bin: Option<std::path::PathBuf>,
     models_cache_dir: Option<std::path::PathBuf>,
     system_control: Option<Arc<dyn SystemControl>>,
 ) -> Server {
-    let (api, bus, store, registry, dir) = make_services(auggie_bin, models_cache_dir).await;
+    start_with_reverse(opts, auggie_bin, models_cache_dir, system_control, false).await
+}
+
+/// [`start`] whose services route daemon-initiated reverse calls (a routed
+/// `browser.navigateTab`) to the connected clients, as the daemon does.
+async fn start_with_browser_routing() -> Server {
+    start_with_reverse(WsOptions::default(), None, None, None, true).await
+}
+
+async fn start_with_reverse(
+    mut opts: WsOptions,
+    auggie_bin: Option<std::path::PathBuf>,
+    models_cache_dir: Option<std::path::PathBuf>,
+    system_control: Option<Arc<dyn SystemControl>>,
+    route_reverse: bool,
+) -> Server {
+    let reverse_registry = Arc::new(PrimaryReverseRegistry::new());
+    let (api, bus, store, registry, dir) = make_services_with_reverse(
+        auggie_bin,
+        models_cache_dir,
+        route_reverse.then(|| reverse_registry.clone()),
+    )
+    .await;
     let tls = ensure_tls_certificate(dir.path()).expect("cert");
     let token_store_inner = Arc::new(MemTokenStore::default());
     token_store_inner.store_token(TOKEN).unwrap();
@@ -342,7 +386,6 @@ async fn start_with_control(
         opts.base_port = 0;
     }
     opts.bind_addresses = vec![Ipv4Addr::LOCALHOST.into()];
-    let reverse_registry = Arc::new(PrimaryReverseRegistry::new());
     let ws = WsApiServer::new_with_reverse(
         api.clone(),
         bus.clone(),

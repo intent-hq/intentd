@@ -232,6 +232,137 @@ impl Services {
         }
     }
 
+    /// Guest browser tabs (`guestBrowserTabs: 1`): the current caller's
+    /// principal when it is a workspace guest by its current host role, read
+    /// from the store on every call; `None` for every other caller (owner,
+    /// host member, agent, daemon). An unknown principal is refused.
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "internal doc-hidden feature API, not a public library API"
+    )]
+    pub async fn browser_guest_caller(&self) -> Result<Option<PrincipalId>> {
+        let Some(Caller::Wire {
+            principal_id,
+            host_role: HostRole::Member | HostRole::Guest,
+        }) = current_caller()
+        else {
+            return Ok(None);
+        };
+        match self.store.get_host_role(&principal_id).await {
+            Ok(HostRole::Guest) => Ok(Some(principal_id)),
+            Ok(_) => Ok(None),
+            Err(Error::NotFound(_)) => Err(Error::Forbidden("browser: unknown principal".into())),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Guest browser tabs (`guestBrowserTabs: 1`): `principal_id` is a
+    /// current member of `workspace_id` and the workspace is live (not
+    /// archived, retired or deleted). Both are read on every call, so
+    /// removal or archive revokes at once. A refusal is `NotFound`, which
+    /// does not reveal whether the workspace exists.
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "internal doc-hidden feature API, not a public library API"
+    )]
+    pub async fn require_guest_browser_member(
+        &self,
+        principal_id: &PrincipalId,
+        workspace_id: &WorkspaceId,
+    ) -> Result<()> {
+        if workspace_id.is_chief()
+            || self
+                .store
+                .get_workspace_member_role(workspace_id, principal_id)
+                .await?
+                .is_none()
+        {
+            return Err(not_a_member(workspace_id));
+        }
+        let workspace = self.store.get_workspace(workspace_id).await?;
+        if workspace.archived
+            || workspace.is_retired()
+            || workspace.status == intent_core::WorkspaceStatus::Deleted
+        {
+            return Err(not_a_member(workspace_id));
+        }
+        Ok(())
+    }
+
+    /// Guest browser tabs (`guestBrowserTabs: 1`): whether a guest may send
+    /// another client's tab in `workspace_id` to `url`, and the URL to
+    /// dispatch. Only `http` / `https` qualify. Private and local addresses
+    /// ([`navigation_host_class`]) are refused, so a guest cannot point the
+    /// host's browser into its network; any other non-loopback host is
+    /// allowed as given.
+    ///
+    /// Loopback is the daemon's only when the owner's app rewrites it there,
+    /// and the app rewrites exactly `daemon.localhost`, `localhost`,
+    /// `127.0.0.1` and `[::1]`; any other spelling (`client.localhost`,
+    /// `foo.localhost`, `127.0.0.2`, `0x7f.1`, `::ffff:127.0.0.1`, a trailing
+    /// dot, userinfo) would load on the host's own machine, so it is refused.
+    /// An allowed spelling must name a port a running service script of the
+    /// workspace serves to guests (the guest preview rule: membership, live
+    /// workspace, socket owned by the service tree, daemon-bridge services
+    /// excluded), and the URL is returned with its host replaced by
+    /// `daemon.localhost`, so the routed navigation always targets the
+    /// daemon. Refusals are `Forbidden` (`-32003`).
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "internal doc-hidden feature API, not a public library API"
+    )]
+    pub async fn require_guest_navigation_url(
+        &self,
+        principal_id: &PrincipalId,
+        workspace_id: &WorkspaceId,
+        url: &str,
+    ) -> Result<String> {
+        let refuse = |why: &str| {
+            Err(Error::Forbidden(format!(
+                "browser.navigateTab: a guest may send a shared tab only to an http(s) page or a \
+                 port a service of this workspace serves; {why}"
+            )))
+        };
+        let Ok(mut parsed) = url::Url::parse(url) else {
+            return refuse("the URL does not parse");
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return refuse(&format!("{}: URLs are not allowed", parsed.scheme()));
+        }
+        match parsed.host().as_ref().map(navigation_host_class) {
+            None => return refuse("the URL has no host"),
+            Some(NavigationHost::Public) => return Ok(url.to_string()),
+            Some(NavigationHost::Private(what)) => {
+                return refuse(&format!("{what} addresses are not allowed"))
+            }
+            Some(NavigationHost::Loopback) => {}
+        }
+        if !is_daemon_loopback_spelling(url, &parsed) {
+            return refuse(
+                "a loopback URL must use daemon.localhost, localhost, 127.0.0.1 or [::1]",
+            );
+        }
+        let Some(port) = parsed.port_or_known_default() else {
+            return refuse("the loopback URL has no port");
+        };
+        if !intent_core::WorkspaceApi::guest_preview_port_allowed(
+            self,
+            principal_id.clone(),
+            workspace_id.clone(),
+            port,
+        )
+        .await?
+        {
+            return refuse(&format!(
+                "port {port} is not served by a service of this workspace"
+            ));
+        }
+        if parsed.set_host(Some(DAEMON_LOOPBACK_HOST)).is_err() {
+            return refuse("the URL cannot target the daemon");
+        }
+        Ok(parsed.into())
+    }
+
     /// Host owner/member capability for creating an ordinary workspace,
     /// including on an empty host. Re-read durable membership on every call:
     /// a connection's admitted role cannot survive removal as a cached grant.
@@ -2085,5 +2216,213 @@ mod tests {
             Some(WorkspaceRole::Collaborator),
             "the refusal writes nothing"
         );
+    }
+}
+
+/// The host the owner's app maps to the daemon; a guest's loopback
+/// navigation of a shared tab is always dispatched with it.
+const DAEMON_LOOPBACK_HOST: &str = "daemon.localhost";
+
+/// The loopback hosts the owner's app rewrites to the daemon (cloudlands-fe
+/// `loopback-rewrite.ts`), compared to the URL's host as written.
+const DAEMON_LOOPBACK_SPELLINGS: [&str; 4] =
+    [DAEMON_LOOPBACK_HOST, "localhost", "127.0.0.1", "[::1]"];
+
+/// Whether `url` names its host as one of [`DAEMON_LOOPBACK_SPELLINGS`]
+/// exactly as written (ASCII case aside): the parser canonicalises
+/// `0x7f.0.0.1` to `127.0.0.1`, but the owner's app does not, so the raw
+/// authority must match too. Userinfo is refused.
+fn is_daemon_loopback_spelling(url: &str, parsed: &url::Url) -> bool {
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let raw = url.trim_matches(|c: char| c <= ' ');
+    let Some((_, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    let raw_host = if authority.starts_with('[') {
+        authority.split_inclusive(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    raw_host.eq_ignore_ascii_case(host)
+        && DAEMON_LOOPBACK_SPELLINGS
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(raw_host))
+}
+
+/// Where a guest may send another client's browser tab
+/// ([`Services::require_guest_navigation_url`]).
+#[derive(Debug, PartialEq, Eq)]
+enum NavigationHost {
+    /// Allowed.
+    Public,
+    /// Allowed only on a port a workspace service serves to guests.
+    Loopback,
+    /// Refused: a private or local address of the named kind.
+    Private(&'static str),
+}
+
+/// Classify a parsed URL host. Domains: `localhost` / `*.localhost` are
+/// loopback; a single label and `.local`, `.lan`, `.internal`, `.home.arpa`
+/// are local. IPv4: `127/8` is loopback; `0/8`, `10/8`, `172.16/12`,
+/// `192.168/16`, `169.254/16` and `100.64/10` are private. IPv6: `::1` is
+/// loopback; `::`, `fc00::/7` and `fe80::/10` are private, and an
+/// IPv4-mapped address is classified as its IPv4 form.
+fn navigation_host_class(host: &url::Host<&str>) -> NavigationHost {
+    match *host {
+        url::Host::Domain(domain) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            if domain == "localhost" || domain.ends_with(".localhost") {
+                NavigationHost::Loopback
+            } else if !domain.contains('.') {
+                NavigationHost::Private("single-label host")
+            } else if [".local", ".lan", ".internal", ".home.arpa"]
+                .iter()
+                .any(|suffix| domain.ends_with(suffix))
+            {
+                NavigationHost::Private("local network host")
+            } else {
+                NavigationHost::Public
+            }
+        }
+        url::Host::Ipv4(ip) => ipv4_class(ip),
+        url::Host::Ipv6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return ipv4_class(v4);
+            }
+            let first = ip.segments()[0];
+            if ip.is_loopback() {
+                NavigationHost::Loopback
+            } else if ip.is_unspecified() {
+                NavigationHost::Private("unspecified")
+            } else if first & 0xfe00 == 0xfc00 {
+                NavigationHost::Private("unique local IPv6")
+            } else if first & 0xffc0 == 0xfe80 {
+                NavigationHost::Private("link-local IPv6")
+            } else {
+                NavigationHost::Public
+            }
+        }
+    }
+}
+
+fn ipv4_class(ip: std::net::Ipv4Addr) -> NavigationHost {
+    let [a, b, ..] = ip.octets();
+    if a == 127 {
+        NavigationHost::Loopback
+    } else if a == 0 {
+        NavigationHost::Private("unspecified")
+    } else if a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168) {
+        NavigationHost::Private("private IPv4")
+    } else if a == 169 && b == 254 {
+        NavigationHost::Private("link-local IPv4")
+    } else if a == 100 && (64..=127).contains(&b) {
+        NavigationHost::Private("shared IPv4")
+    } else {
+        NavigationHost::Public
+    }
+}
+
+#[cfg(test)]
+mod navigation_host_tests {
+    use super::{is_daemon_loopback_spelling, navigation_host_class, NavigationHost};
+
+    fn daemon_spelling(url: &str) -> bool {
+        is_daemon_loopback_spelling(url, &url::Url::parse(url).unwrap())
+    }
+
+    #[test]
+    fn only_the_rewritten_loopback_spellings_reach_the_daemon() {
+        for url in [
+            "http://daemon.localhost:5173/",
+            "http://localhost:5173/app?x=1#h",
+            "http://LOCALHOST:5173/",
+            "https://127.0.0.1:8443",
+            "http://[::1]:3000/",
+            "http://localhost/",
+        ] {
+            assert!(daemon_spelling(url), "{url}");
+        }
+        for url in [
+            "http://client.localhost:5173/",
+            "http://foo.localhost:5173/",
+            "http://localhost.:5173/",
+            "http://daemon.localhost.:5173/",
+            "http://127.0.0.2:5173/",
+            "http://0x7f.0.0.1:5173/",
+            "http://0x7f.1:5173/",
+            "http://2130706433:5173/",
+            "http://127.1:5173/",
+            "http://[::ffff:127.0.0.1]:5173/",
+            "http://[0:0:0:0:0:0:0:1]:5173/",
+            "http://user@localhost:5173/",
+            "http://lo%63alhost:5173/",
+        ] {
+            assert!(!daemon_spelling(url), "{url}");
+        }
+    }
+
+    fn class(url: &str) -> NavigationHost {
+        navigation_host_class(&url::Url::parse(url).unwrap().host().unwrap())
+    }
+
+    #[test]
+    fn classifies_guest_navigation_hosts() {
+        for url in [
+            "http://localhost:1/",
+            "http://app.localhost/",
+            "http://127.0.0.1/",
+            "http://0x7f.1/",
+            "http://2130706433/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+        ] {
+            assert_eq!(class(url), NavigationHost::Loopback, "{url}");
+        }
+        for url in [
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://172.31.255.255/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/",
+            "http://100.64.0.1/",
+            "http://100.127.255.255/",
+            "http://0.0.0.0/",
+            "http://0.1.2.3/",
+            "http://[::]/",
+            "http://[fc00::1]/",
+            "http://[fd12:3456::1]/",
+            "http://[fe80::1]/",
+            "http://[febf::1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://[::ffff:192.168.0.1]/",
+            "http://[::ffff:169.254.0.1]/",
+            "http://printer.local/",
+            "http://nas.lan/",
+            "http://svc.internal/",
+            "http://router.home.arpa/",
+            "http://intranet/",
+            "http://intranet./",
+            "http://Printer.LOCAL./",
+        ] {
+            assert!(matches!(class(url), NavigationHost::Private(_)), "{url}");
+        }
+        for url in [
+            "https://example.com/",
+            "http://8.8.8.8/",
+            "http://172.32.0.1/",
+            "http://100.128.0.1/",
+            "http://192.169.0.1/",
+            "http://[2001:db8::1]/",
+            "http://[fec0::1]/",
+            "https://local.example.com/",
+        ] {
+            assert_eq!(class(url), NavigationHost::Public, "{url}");
+        }
     }
 }

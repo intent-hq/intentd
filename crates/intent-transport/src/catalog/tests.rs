@@ -1012,6 +1012,9 @@ fn collaborator_lookup_canonicalises_aliases_and_denies_by_default() {
         "agent.setModel",
         "hook.list",
         "git.push",
+        "browser.listTabs",
+        "browser.upsertTab",
+        "browser.syncTabs",
     ] {
         assert!(collaborator_may_call(allowed), "{allowed} must be allowed");
     }
@@ -1019,7 +1022,6 @@ fn collaborator_lookup_canonicalises_aliases_and_denies_by_default() {
         "host.exec",
         "host.openInEditor",
         "browser.exec",
-        "browser.listTabs",
         "github.authStatus",
         "github.pulls.create",
         "github.pulls.get",

@@ -971,6 +971,11 @@ async fn process_captured_frame(
                 .reports_as_host()
                 .then(|| reverse_guard.bound_client_id())
                 .flatten();
+            // A guest's hello is never bound onto the registry; its tab
+            // reports use the connection's own hello'd id (guestBrowserTabs).
+            let guest_client_id = (!reverse.may_host_browser())
+                .then(|| subs.hello.as_ref().map(|hello| hello.client_id().clone()))
+                .flatten();
             let registry = reverse_guard.registry();
             let context = context.clone();
             let (rpc_id, method) = (rpc_id.clone(), method.clone());
@@ -981,6 +986,7 @@ async fn process_captured_frame(
                         let tabs = browser::TabContext {
                             api: api.as_ref(),
                             client_id: host_client_id.as_ref(),
+                            guest_client_id: guest_client_id.as_ref(),
                             registry: registry.as_ref(),
                         };
                         finish_slow_path_rpc(
