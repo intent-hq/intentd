@@ -21,8 +21,8 @@ mod wire;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
@@ -42,7 +42,8 @@ const OUTBOUND_CAPACITY: usize = 8192;
 const FIRST_CONNECT_WAIT: Duration = Duration::from_secs(2);
 
 /// How long [`start`] waits for the server to confirm a tenant's
-/// subscription before the bus starts without the confirmation.
+/// subscription before the bus starts without the confirmation, and how
+/// long a reconnect waits for it to confirm the resubscribes.
 const SUBSCRIBE_CONFIRM_WAIT: Duration = Duration::from_secs(2);
 
 /// Bytes kept free under the server's `max_payload` for the header.
@@ -131,6 +132,22 @@ struct Fabrics {
     fabrics: Mutex<Vec<Registered>>,
     /// The number of the next bus, for its origin.
     next: AtomicU64,
+    /// The connection's state as the buses see it. Held while the buses are
+    /// told of a change, so a late confirmation cannot overtake a
+    /// disconnect, and while a new bus takes its first state.
+    link: Mutex<LinkState>,
+    /// The connection, once [`NatsLink::connect`] has it.
+    client: OnceLock<async_nats::Client>,
+}
+
+#[derive(Default)]
+struct LinkState {
+    /// Bumped on every connect and disconnect, so a reconnect's
+    /// confirmation that comes after the next change is ignored.
+    epoch: u64,
+    /// Connected, and the server has every subscription sent before the
+    /// connection's confirmation: the buses are told they are connected.
+    confirmed: bool,
 }
 
 #[derive(Clone)]
@@ -138,6 +155,9 @@ struct Registered {
     tenant: Arc<str>,
     origin: Arc<str>,
     fabric: WeakSequencedFabric,
+    /// Waiting for its own confirmation: it subscribed after the
+    /// reconnect's request, so that answer does not cover it.
+    pending: Arc<AtomicBool>,
 }
 
 impl Fabrics {
@@ -156,9 +176,22 @@ impl Fabrics {
             .collect()
     }
 
-    fn set_connected(&self, connected: bool) {
-        for (_, fabric) in self.live() {
-            fabric.set_connected(connected);
+    /// Tell every bus of a disconnect. The next reconnect's request
+    /// follows every subscription, so no bus waits for its own any more.
+    fn set_disconnected(&self) {
+        for (entry, fabric) in self.live() {
+            entry.pending.store(false, Ordering::SeqCst);
+            fabric.set_connected(false);
+        }
+    }
+
+    /// Tell the buses the connection's confirmation covers that NATS is
+    /// back: all but those waiting for their own.
+    fn set_confirmed(&self) {
+        for (entry, fabric) in self.live() {
+            if !entry.pending.load(Ordering::SeqCst) {
+                fabric.set_connected(true);
+            }
         }
     }
 
@@ -211,7 +244,10 @@ impl NatsLink {
                 })?,
             None => async_nats::ConnectOptions::new(),
         };
-        let events = Arc::clone(&fabrics);
+        // Weak: the link state holds the client, and the client's tasks
+        // hold this callback, so a strong one would keep a dropped link's
+        // connection alive.
+        let events = Arc::downgrade(&fabrics);
         let state = Arc::clone(&state_tx);
         options = options
             .name(format!("intentd-orchestrator {origin}"))
@@ -219,9 +255,13 @@ impl NatsLink {
             .retry_on_initial_connect()
             .require_tls(config.require_tls)
             .event_callback(move |event| {
-                let events = Arc::clone(&events);
+                let events = Weak::clone(&events);
                 let state = Arc::clone(&state);
-                async move { on_event(&event, &events, &state) }
+                async move {
+                    if let Some(events) = events.upgrade() {
+                        on_event(&event, &events, &state);
+                    }
+                }
             });
         let servers: Vec<async_nats::ServerAddr> = config
             .servers
@@ -236,6 +276,7 @@ impl NatsLink {
             .connect(servers)
             .await
             .map_err(|e| Error::Internal(format!("NATS connect: {e}")))?;
+        let _ = fabrics.client.set(client.clone());
         let mut first = connected.clone();
         if tokio::time::timeout(FIRST_CONNECT_WAIT, first.wait_for(|up| *up))
             .await
@@ -265,17 +306,34 @@ impl NatsLink {
     }
 }
 
-fn on_event(event: &async_nats::Event, fabrics: &Fabrics, state: &watch::Sender<bool>) {
+fn on_event(event: &async_nats::Event, fabrics: &Arc<Fabrics>, state: &watch::Sender<bool>) {
     match event {
         async_nats::Event::Connected => {
             tracing::info!("NATS connected");
+            let mut link = fabrics.link.lock().expect("nats link state");
+            link.epoch += 1;
             state.send_replace(true);
-            fabrics.set_connected(true);
+            // No client yet: the first connection, before any bus.
+            let Some(client) = fabrics.client.get().cloned() else {
+                link.confirmed = true;
+                fabrics.set_confirmed();
+                return;
+            };
+            let epoch = link.epoch;
+            intent_core::spawn_daemon(confirm(
+                client,
+                Arc::downgrade(fabrics),
+                epoch,
+                Confirm::Link,
+            ));
         }
         async_nats::Event::Disconnected => {
             tracing::warn!("NATS disconnected: polling the event log until it is back");
+            let mut link = fabrics.link.lock().expect("nats link state");
+            link.epoch += 1;
+            link.confirmed = false;
             state.send_replace(false);
-            fabrics.set_connected(false);
+            fabrics.set_disconnected();
         }
         // The server dropped messages for this process: the oseq gaps show
         // most, the event chain and fast polls recover the durable ones
@@ -288,6 +346,102 @@ fn on_event(event: &async_nats::Event, fabrics: &Fabrics, state: &watch::Sender<
             fabrics.set_lagged();
         }
         other => tracing::info!(event = %other, "NATS event"),
+    }
+}
+
+/// What a confirmation tells once the server answers.
+enum Confirm {
+    /// Every bus, after a reconnect: the client resent their subscriptions
+    /// before the request.
+    Link,
+    /// One bus that subscribed after the reconnect's request.
+    Bus {
+        fabric: WeakSequencedFabric,
+        pending: Arc<AtomicBool>,
+    },
+}
+
+/// Tell the buses NATS is back once the server has their subscriptions.
+/// After a reconnect the client resends the subscriptions itself, and the
+/// server can route another process's envelope before it reads them: that
+/// envelope is missed. A bus's lost marker and new `oseq` baselines must
+/// come after it, or the next envelope would not show the gap. Until then
+/// the bus keeps polling the log, and an envelope that arrives is placed
+/// as usual (before the marker).
+///
+/// Only the server's answer tells the buses: a slow subscribe can still be
+/// on its way when [`SUBSCRIBE_CONFIRM_WAIT`] runs out. Past it this logs a
+/// WARN and keeps waiting for the same answer (a new request would queue
+/// behind the first); after a failed request it sends another. With no
+/// answer at all (another client takes the request) the buses stay
+/// degraded on the log polls. It stops at the next disconnect or
+/// reconnect, once the link is dropped, or once the bus is.
+async fn confirm(client: async_nats::Client, fabrics: Weak<Fabrics>, epoch: u64, target: Confirm) {
+    let current = |fabrics: &Weak<Fabrics>| {
+        let alive = match &target {
+            Confirm::Link => true,
+            Confirm::Bus { fabric, pending } => {
+                pending.load(Ordering::SeqCst) && fabric.upgrade().is_some()
+            }
+        };
+        alive
+            && fabrics
+                .upgrade()
+                .is_some_and(|fabrics| fabrics.link.lock().expect("nats link state").epoch == epoch)
+    };
+    let mut warned = false;
+    loop {
+        let probe = server_round_trip(&client);
+        tokio::pin!(probe);
+        let answer = loop {
+            match tokio::time::timeout(SUBSCRIBE_CONFIRM_WAIT, &mut probe).await {
+                Ok(answer) => break answer,
+                Err(_) if !current(&fabrics) => return,
+                Err(_) => {
+                    if !std::mem::replace(&mut warned, true) {
+                        tracing::warn!(
+                            "NATS has not confirmed the subscriptions yet (is another client subscribed to all of intentd.ev.v1.>?); polling the event log until it does"
+                        );
+                    }
+                }
+            }
+        };
+        match answer {
+            Ok(()) => break,
+            Err(error) => {
+                if !std::mem::replace(&mut warned, true) {
+                    tracing::warn!(%error, "NATS did not confirm the subscriptions; asking again");
+                }
+                tokio::time::sleep(SUBSCRIBE_CONFIRM_WAIT).await;
+                if !current(&fabrics) {
+                    return;
+                }
+            }
+        }
+    }
+    let Some(fabrics) = fabrics.upgrade() else {
+        return;
+    };
+    // A disconnect or another reconnect since: that one decides.
+    let mut link = fabrics.link.lock().expect("nats link state");
+    if link.epoch != epoch {
+        return;
+    }
+    if warned {
+        tracing::info!("NATS confirmed the subscriptions");
+    }
+    match target {
+        Confirm::Link => {
+            link.confirmed = true;
+            fabrics.set_confirmed();
+        }
+        Confirm::Bus { fabric, pending } => {
+            if pending.swap(false, Ordering::SeqCst) {
+                if let Some(fabric) = fabric.upgrade() {
+                    fabric.set_connected(true);
+                }
+            }
+        }
     }
 }
 
@@ -310,10 +464,18 @@ pub(crate) async fn start(
     // sent until the server has the subscription (the tail checks place
     // their durable events). While NATS is down the reconnect resubscribes,
     // and the log polls cover the gap.
-    if link.is_connected() {
+    // The connection's epoch and whether it was confirmed, when this bus
+    // asks for its own confirmation.
+    let probe = {
+        let state = link.fabrics.link.lock().expect("nats link state");
+        link.is_connected()
+            .then_some((state.epoch, state.confirmed))
+    };
+    let mut answered = false;
+    if probe.is_some() {
         let confirmed = server_round_trip(&link.client);
         match tokio::time::timeout(SUBSCRIBE_CONFIRM_WAIT, confirmed).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => answered = true,
             Ok(Err(error)) => {
                 tracing::warn!(%error, subject, "NATS did not confirm the subscription");
             }
@@ -324,17 +486,53 @@ pub(crate) async fn start(
         }
     }
     let (tx, rx) = mpsc::channel(OUTBOUND_CAPACITY);
-    let fabric = SequencedFabric::new(BROADCAST_CAPACITY, tx, link.is_connected());
     let tenant: Arc<str> = tenant.into();
     let bus = link.fabrics.next.fetch_add(1, Ordering::Relaxed);
     let origin: Arc<str> = format!("{}/{bus}", link.origin).into();
-    link.fabrics.add(Registered {
-        tenant: Arc::clone(&tenant),
-        origin: Arc::clone(&origin),
-        fabric: fabric.downgrade(),
-    });
-    // A state change between `new` and `add` is not lost.
-    fabric.set_connected(link.is_connected());
+    // Connected once the server has this bus's subscription: an answer to
+    // a request sent after the subscribe covers it. Taken under the state
+    // lock, so no change is lost.
+    // - Its own request was answered on the same connection: connected.
+    // - It asked while the connection was confirmed and got no answer: it
+    //   starts anyway, as above.
+    // - It asked during an unconfirmed reconnect and got no answer: the
+    //   reconnect's request went before its subscribe, so it waits for its
+    //   own confirmation (degraded on the log polls until then).
+    // - It did not ask (NATS was down), or the connection changed since:
+    //   that reconnect's request follows the subscribe, so the
+    //   connection's confirmation covers it.
+    let pending = Arc::new(AtomicBool::new(false));
+    let fabric = {
+        let state = link.fabrics.link.lock().expect("nats link state");
+        let connected = match probe {
+            Some((epoch, was_confirmed)) if epoch == state.epoch => {
+                if !answered && !was_confirmed {
+                    pending.store(true, Ordering::SeqCst);
+                }
+                answered || was_confirmed
+            }
+            _ => state.confirmed,
+        };
+        let fabric = SequencedFabric::new(BROADCAST_CAPACITY, tx, connected);
+        link.fabrics.add(Registered {
+            tenant: Arc::clone(&tenant),
+            origin: Arc::clone(&origin),
+            fabric: fabric.downgrade(),
+            pending: Arc::clone(&pending),
+        });
+        if pending.load(Ordering::SeqCst) {
+            intent_core::spawn_daemon(confirm(
+                link.client.clone(),
+                Arc::downgrade(&link.fabrics),
+                state.epoch,
+                Confirm::Bus {
+                    fabric: fabric.downgrade(),
+                    pending: Arc::clone(&pending),
+                },
+            ));
+        }
+        fabric
+    };
     intent_core::spawn_daemon(receive(
         subscriber,
         fabric.downgrade(),
