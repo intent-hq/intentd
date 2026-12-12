@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.437] - 2026-12-12
+
+### 🐛 Bug Fixes
+
+- A new sandbox's notice says its copy is taken when it starts ([#4383](https://github.com/intent-hq/intentd/pull/4383))
+
+
 ## [0.11.436] - 2026-12-12
 
 ### 🐛 Bug Fixes
