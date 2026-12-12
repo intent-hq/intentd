@@ -44,8 +44,12 @@ sorts by your last message to a top-level agent, newest first.
 Older messages without author information count as yours.
 Agent replies and automated messages do not advance that time.
 
-Unread counts workspaces. Inbox shows requests and updates from the current
-machine. Snooze moves an item to Later for one hour. Bring back returns it
+Unread counts workspaces. Inbox counts unresolved local requests and one
+summary per remote workspace that needs attention, is blocked or failed.
+Select a remote summary to open its workspace. Use Follow updates in a
+workspace menu to include completions and reviews in Updates. These do
+not increase the Inbox count. For local items, Snooze moves an item to
+Later for one hour. Bring back returns it
 early. Done hides one item and is unavailable for approvals. Open a request in
 the original chat. Opening it does not grant approval. The agent strip shows
 direct agents when there is more than one. Workspace tools open on the right.
