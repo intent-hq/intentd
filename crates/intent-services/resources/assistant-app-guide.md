@@ -96,8 +96,9 @@ not increase the Inbox count. For local items, Snooze moves an item to
 Later for one hour. Bring back returns it
 early. Done hides one item and is unavailable for approvals. Choose Undo
 in the notification to reverse Done, Snooze or Bring back. Undoing Bring
-back restores the original snooze deadline. Open a request in
-the original chat. Opening it does not grant approval. Bench shows Assistant
+back restores the original snooze deadline. Select a request to preview it. Switch direct agents with the tabs above
+the preview. Select the workspace title to open the displayed conversation.
+Opening it does not grant approval. Bench shows Assistant
 threads and open workspace conversations as horizontal tabs. When a panel
 contains chats and a browser, Bench starts with the last chat you used
 in that panel, or the first open chat if there is no history. A link to
