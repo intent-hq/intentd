@@ -626,7 +626,10 @@ async fn no_process_of_a_postgres_tenant_has_a_monitor_recipient() {
             api.initialize_repository_wire().await.is_err(),
             "the {role} has no native repository wire on Postgres"
         );
-        for entry in [RepositoryWireEntry::Bearer, RepositoryWireEntry::AdmittedLocal] {
+        for entry in [
+            RepositoryWireEntry::Bearer,
+            RepositoryWireEntry::AdmittedLocal,
+        ] {
             assert!(
                 api.repository_read_connection(entry).is_none(),
                 "the {role} builds no repository read connection, so no monitor \
