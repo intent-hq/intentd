@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.436] - 2026-12-12
+
+### 🐛 Bug Fixes
+
+- *(providers)* Bump pi-acp to 0.0.36 and PI_CLI_MIN_VERSION to 0.99.0 ([#4382](https://github.com/intent-hq/intentd/pull/4382))
+
+### 📚 Documentation
+
+- *(guide)* Say HTML file previews run scripts ([#4339](https://github.com/intent-hq/intentd/pull/4339))
+
+### ⚡ Performance
+
+- *(build)* Cache prebuilt Cargo deps, cache CMake builds with sccache, and stamp git HEAD in leaf binaries ([#4371](https://github.com/intent-hq/intentd/pull/4371))
+
+### 🧪 Testing
+
+- *(transport)* Add future-size budgets for request dispatchers ([#4385](https://github.com/intent-hq/intentd/pull/4385))
+
+
 ## [0.11.435] - 2026-12-12
 
 ### 📚 Documentation
