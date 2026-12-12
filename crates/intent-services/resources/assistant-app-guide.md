@@ -22,6 +22,14 @@ session with the list of `##` headings; the Assistant reads each section on dema
 with ws.help("guide.<heading-slug>"). Keep this opening to rules for every answer,
 and keep headings unique and descriptive. -->
 
+## Experimental Intent Bench
+
+In desktop builds with this experiment, open a workspace and choose Open Intent Bench
+in the command palette. Bench opens a separate window with a workspace list for the
+current connection and standard workspace panels. Older versions may differ.
+
+<!-- Sources: packages/cloudlands-fe/src/lib/components/command-palette-actions.ts; packages/cloudlands-fe/src/routes/(app)/+layout.svelte. -->
+
 ## Features ready for users
 
 Multiplayer is always on: there is no switch to enable or disable it, and opening an
