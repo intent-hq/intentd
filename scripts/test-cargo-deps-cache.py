@@ -367,6 +367,23 @@ class ArtifactFilterAndRoundTripTests(unittest.TestCase):
             finally:
                 cache.host_native_fingerprint = orig
 
+    def test_integration_test_binaries_in_deps_are_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_fixture_repo(Path(tmp))
+            deps = repo / "target/debug/deps"
+            deps.mkdir(parents=True)
+            (deps / "libserde-0123456789abcdef.rlib").write_bytes(b"ok")
+            (deps / "serde_derive-0123456789abcdef.dll").write_bytes(b"ok")
+            (deps / "suite_e2e-0123456789abcdef").write_bytes(b"huge-elf")
+            (deps / "e2e_wss_auth-0123456789abcdef.exe").write_bytes(b"huge-exe")
+            (deps / "e2e_wss_auth-0123456789abcdef.pdb").write_bytes(b"huge-pdb")
+            (deps / "suite_e2e-0123456789abcdef.dSYM").mkdir()
+            kept = {
+                p.name
+                for p in cache.collect_external_paths(repo / "target", "", "debug", cache.workspace_crate_names(repo))
+            }
+            self.assertEqual(kept, {"libserde-0123456789abcdef.rlib", "serde_derive-0123456789abcdef.dll"})
+
 
 if __name__ == "__main__":
     unittest.main()

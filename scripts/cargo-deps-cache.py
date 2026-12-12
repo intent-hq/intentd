@@ -37,10 +37,13 @@ import urllib.parse
 import urllib.request
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_PREFIX = "cargo-deps/v1"
 HTTP_TIMEOUT = 120
 HEAD_TIMEOUT = 20
+IO_DEADLINE_SECS = 180
+MAX_ARCHIVE_BYTES = 3 * 1024 * 1024 * 1024
+EXTERNAL_DEPS_SUFFIXES = (".rlib", ".rmeta", ".so", ".dylib", ".dll", ".lib", ".exp", ".a", ".d")
 BUILD_ENV_KEYS = (
     "CARGO_PROFILE_DEV_DEBUG",
     "CARGO_PROFILE_TEST_DEBUG",
@@ -296,6 +299,12 @@ def collect_external_paths(target_dir: Path, target: str, profile: str, crate_na
             if not sub.is_dir():
                 continue
             for entry in sorted(sub.iterdir()):
+                if subdir == "deps":
+                    # External crates only produce libraries, proc-macros, and depfiles in deps/.
+                    # Skipping directories (.dSYM) and binaries (extensionless ELF/Mach-O, .exe, .pdb)
+                    # keeps workspace integration test binaries out of the cache archive.
+                    if entry.is_dir() or entry.suffix.lower() not in EXTERNAL_DEPS_SUFFIXES:
+                        continue
                 if is_workspace_artifact(entry.name, crate_names):
                     continue
                 selected.append(entry.relative_to(target_dir))
@@ -307,7 +316,7 @@ def has_zstd() -> bool:
 
 
 def run_pipeline(
-    upstream_cmd: list[str], downstream_cmd: list[str], out_fh=None
+    upstream_cmd: list[str], downstream_cmd: list[str], out_fh=None, timeout: int = IO_DEADLINE_SECS
 ) -> tuple[int, int, bytes, bytes, bytes]:
     """Run `upstream_cmd | downstream_cmd` with file-backed stderr so neither child can deadlock."""
     with tempfile.TemporaryFile() as up_err_fh, tempfile.TemporaryFile() as down_err_fh:
@@ -327,8 +336,15 @@ def run_pipeline(
             raise
         assert up.stdout is not None
         up.stdout.close()
-        out, _ = down.communicate()
-        up.wait()
+        try:
+            out, _ = down.communicate(timeout=timeout)
+            up.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            down.kill()
+            up.kill()
+            down.wait()
+            up.wait()
+            raise RuntimeError(f"archive pipeline timed out after {timeout}s")
         up_err_fh.seek(0)
         down_err_fh.seek(0)
         return up.returncode, down.returncode, out or b"", up_err_fh.read(), down_err_fh.read()
@@ -436,7 +452,7 @@ def ensure_collections(endpoint: str, token: str, prefix: str) -> None:
             conn.close()
 
 
-def http_download(endpoint: str, token: str, rel_url: str, dest: Path) -> bool:
+def http_download(endpoint: str, token: str, rel_url: str, dest: Path, deadline: float | None = None) -> bool:
     conn, base_path = open_connection(endpoint, HTTP_TIMEOUT)
     try:
         conn.request("GET", f"{base_path}/{rel_url.lstrip('/')}", headers={"Authorization": f"Bearer {token}"})
@@ -449,6 +465,8 @@ def http_download(endpoint: str, token: str, rel_url: str, dest: Path) -> bool:
             raise RuntimeError(f"GET {rel_url} returned HTTP {resp.status}")
         with open(dest, "wb") as out_fh:
             while True:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise RuntimeError(f"GET {rel_url} exceeded {IO_DEADLINE_SECS}s transfer deadline")
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
                     break
@@ -458,7 +476,7 @@ def http_download(endpoint: str, token: str, rel_url: str, dest: Path) -> bool:
         conn.close()
 
 
-def http_put_file(endpoint: str, token: str, rel_url: str, source: Path) -> None:
+def http_put_file(endpoint: str, token: str, rel_url: str, source: Path, deadline: float | None = None) -> None:
     size = source.stat().st_size
     conn, base_path = open_connection(endpoint, HTTP_TIMEOUT)
     try:
@@ -470,6 +488,8 @@ def http_put_file(endpoint: str, token: str, rel_url: str, source: Path) -> None
         conn.endheaders()
         with open(source, "rb") as in_fh:
             while True:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise RuntimeError(f"PUT {rel_url} exceeded {IO_DEADLINE_SECS}s transfer deadline")
                 chunk = in_fh.read(1024 * 1024)
                 if not chunk:
                     break
@@ -528,6 +548,7 @@ def cmd_restore(repo_root: Path, args: argparse.Namespace, env: dict[str, str]) 
     candidates.append((f"{prefix}/{key}.tar.gz", False))
 
     started = time.monotonic()
+    deadline = started + IO_DEADLINE_SECS
     # Normalize vendor/ mtimes on BOTH cache hits and misses so the producer
     # build records the same deterministic git-commit timestamps that every
     # consumer restore sets before invoking Cargo (prevents whisper-rs-sys
@@ -540,7 +561,7 @@ def cmd_restore(repo_root: Path, args: argparse.Namespace, env: dict[str, str]) 
         with tempfile.TemporaryDirectory(dir=env.get("RUNNER_TEMP") or None, prefix="cargo-deps-restore-") as tmp:
             for rel_url, use_zstd in candidates:
                 archive_path = Path(tmp) / ("deps.tar.zst" if use_zstd else "deps.tar.gz")
-                if not http_download(endpoint, token, rel_url, archive_path):
+                if not http_download(endpoint, token, rel_url, archive_path, deadline=deadline):
                     continue
                 size_mb = archive_path.stat().st_size / (1024 * 1024)
                 extract_archive(archive_path, target_dir, use_zstd)
@@ -569,6 +590,7 @@ def cmd_save(repo_root: Path, args: argparse.Namespace, env: dict[str, str]) -> 
     rel_url = f"{prefix}/{key}.{ext}"
 
     started = time.monotonic()
+    deadline = started + IO_DEADLINE_SECS
     try:
         if http_head(endpoint, token, rel_url) == 200:
             notice(f"already cached ({key}); skipping upload.")
@@ -582,13 +604,20 @@ def cmd_save(repo_root: Path, args: argparse.Namespace, env: dict[str, str]) -> 
         with tempfile.TemporaryDirectory(dir=env.get("RUNNER_TEMP") or None, prefix="cargo-deps-save-") as tmp:
             archive_path = Path(tmp) / f"deps.{ext}"
             make_archive(target_dir, rel_paths, archive_path, use_zstd)
-            size_mb = archive_path.stat().st_size / (1024 * 1024)
+            size_bytes = archive_path.stat().st_size
+            size_mb = size_bytes / (1024 * 1024)
+            if size_bytes > MAX_ARCHIVE_BYTES:
+                warn(
+                    f"cargo-deps-cache archive {size_mb:.1f} MiB exceeds {MAX_ARCHIVE_BYTES // (1024 * 1024)} MiB limit; skipping upload.",
+                    token,
+                )
+                return 0
             tmp_rel = f"{prefix}/.{key}.{secrets.token_hex(6)}.tmp"
             try:
-                http_put_file(endpoint, token, tmp_rel, archive_path)
+                http_put_file(endpoint, token, tmp_rel, archive_path, deadline=deadline)
                 if not http_move(endpoint, token, tmp_rel, rel_url):
                     http_delete(endpoint, token, tmp_rel)
-                    http_put_file(endpoint, token, rel_url, archive_path)
+                    http_put_file(endpoint, token, rel_url, archive_path, deadline=deadline)
             except Exception:
                 http_delete(endpoint, token, tmp_rel)
                 raise
