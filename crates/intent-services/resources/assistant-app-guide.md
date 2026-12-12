@@ -97,7 +97,8 @@ in that panel, or the first open chat if there is no history. A link to
 a specific item takes priority. Use the plus
 button in a workspace panel to create an agent when available. Closing a
 tab leaves the agent intact. Choose an agent name after the open tabs
-to reopen its tab. Switching agents keeps the open tabs in place.
+to reopen its tab. You can also focus that name and press Enter.
+Switching agents keeps the open tabs in place.
 With a workspace panel tab focused, use Left and Right to move focus,
 or Home and End to reach the first and last tabs. Press Enter or Space
 to open the focused tab. Use Alt+Shift+Left or Alt+Shift+Right to move
