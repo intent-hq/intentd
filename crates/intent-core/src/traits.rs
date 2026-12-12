@@ -2333,6 +2333,56 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `agent.getCondensedTimeline` (PROTOCOL §5.5): paginates an agent's
+    /// transcript by visual condensed timeline items (`request`, `reply`,
+    /// `updates`, `notice`) bounded by `SLIM_PAGE_BUDGET_BYTES`.
+    fn agent_get_condensed_timeline(
+        &self,
+        request: crate::condensed_timeline::CondensedTimelineRequest,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = request;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_get_condensed_timeline not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `agent.getCondensedGroup` (PROTOCOL §5.5): lazy two-level expansion of
+    /// a collapsed `updates` stub, `omittedActivity`, or `omittedMessages`
+    /// range (`detail: "headers"` or `"messages"`).
+    fn agent_get_condensed_group(
+        &self,
+        request: crate::condensed_timeline::CondensedGroupRequest,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = request;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_get_condensed_group not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// Internal condensed `chat.subscribe` settlement / `sinceSeq` resume reader
+    /// (PROTOCOL §7.1). Re-projects only the tail request scope and returns
+    /// either `{ frameKind: "timeline_delta", timelineDelta: { ... } }` when
+    /// the tail scope fits within `SLIM_PAGE_BUDGET_BYTES` (and contains
+    /// `since_seq` if provided), or `{ frameKind: "snapshot", snapshot: { ... } }`
+    /// (`resumed: false`) when a bounded reset/repage snapshot is required.
+    fn agent_get_condensed_tail_delta(
+        &self,
+        agent_id: AgentId,
+        since_seq: Option<i64>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (agent_id, since_seq, limit);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_get_condensed_tail_delta not implemented".to_string(),
+            ))
+        })
+    }
+
     /// Internal progressive subscription reader. Returns a bounded newest-first
     /// slim batch strictly before `before_seq`; it never hydrates heavy bodies.
     /// Callers emit every returned row before requesting another batch.

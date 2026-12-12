@@ -108,6 +108,7 @@ mod context_usage_repo;
 mod daemon_ownership;
 pub use agent_counts_repo::AgentCounts;
 mod guest_connection_repo;
+mod timeline_meta_repo;
 pub use guest_connection_repo::GuestSeatCaps;
 mod delegation_group_repo;
 mod derived_index;

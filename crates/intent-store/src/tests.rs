@@ -40,6 +40,7 @@ mod pull_request_workspace;
 mod sandbox_removal;
 mod session_prompt_table;
 mod system_notice;
+mod timeline_meta;
 mod workspace_pr_settled;
 mod write_acquire_retry;
 

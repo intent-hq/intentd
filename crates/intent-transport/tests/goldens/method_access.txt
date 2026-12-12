@@ -25,6 +25,8 @@ agent.editAndRegenerate guest=allowed member=allowed chat=user-write
 agent.editQueuedMessage guest=allowed member=allowed chat=user-write
 agent.enhancePrompt guest=refused member=allowed chat=none
 agent.get guest=allowed member=allowed chat=none
+agent.getCondensedGroup guest=allowed member=allowed chat=none
+agent.getCondensedTimeline guest=allowed member=allowed chat=none
 agent.getConversation guest=allowed member=allowed chat=none
 agent.getCreationPreferences guest=allowed member=allowed chat=none
 agent.getMessageBlock guest=allowed member=allowed chat=none

@@ -1704,6 +1704,9 @@ fn read_call(method: &str, seed: &ReadSeed) -> (ReadCaller, Value) {
     let mut caller = ReadCaller::Daemon;
     let mut params = json!({ "workspaceId": ws });
     let extra = match method {
+        "agent.getCondensedGroup" => json!({
+            "agentId": seed.agent, "startSeq": 0, "endSeq": 0,
+        }),
         m if m.starts_with("agent.") => json!({
             "agentId": seed.agent, "messageId": seed.message, "blockId": "0",
             "sessionId": seed.agent,
@@ -2032,6 +2035,8 @@ const READ_ONLY_OWNER_LOCAL_READS: &[(&str, &[&str])] = &[
             "settings_registry",
         ],
     ),
+    ("agent.getCondensedGroup", &["agent_manager"]),
+    ("agent.getCondensedTimeline", &["agent_manager"]),
     ("agent.getConversation", &["agent_manager"]),
     (
         "agent.getSession",

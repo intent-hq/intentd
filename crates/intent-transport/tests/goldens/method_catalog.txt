@@ -91,6 +91,8 @@ router agent.editAndRegenerate
 router agent.editQueuedMessage
 router agent.enhancePrompt
 router agent.get
+router agent.getCondensedGroup
+router agent.getCondensedTimeline
 router agent.getConversation
 router agent.getCreationPreferences
 router agent.getMessageBlock

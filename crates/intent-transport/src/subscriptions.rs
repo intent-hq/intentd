@@ -141,11 +141,23 @@ pub(crate) struct CommentSubscribeParams {
 /// merge), lag-recovery snapshots, every delta re-read, AND the live
 /// `tool_use`/`tool_result` deltas serve bounded tool/image block bodies
 /// (§5.5) — no frame class is exempt.
+/// Timeline projection mode for a `chat.subscribe` subscription (§7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ChatTimelineMode {
+    /// Default raw `messages[]` transcript subscription.
+    #[default]
+    Raw,
+    /// Condensed visual timeline items (`items[]` + `kind: "timeline_delta"` settlement).
+    Condensed,
+}
+
 #[derive(Debug)]
 pub(crate) struct ChatSubscribeParams {
     pub limit: usize,
     pub agent_id: String,
     pub since_message_id: Option<String>,
+    pub since_seq: Option<i64>,
+    pub timeline: ChatTimelineMode,
     pub delta_encoding: DeltaEncoding,
     pub progressive_history: bool,
     pub projection: Option<ConversationProjection>,
@@ -382,19 +394,37 @@ pub(crate) fn parse_chat_subscribe_params(
         Some(s) if !s.is_empty() => s.to_string(),
         _ => return Err("agentId is required".to_string()),
     };
+    let timeline = match params.get("timeline") {
+        None | Some(Value::Null) => ChatTimelineMode::Raw,
+        Some(Value::String(s)) if s == "raw" => ChatTimelineMode::Raw,
+        Some(Value::String(s)) if s == "condensed" => ChatTimelineMode::Condensed,
+        Some(_) => return Err("timeline must be \"raw\" or \"condensed\"".to_string()),
+    };
+    let max_limit = if timeline == ChatTimelineMode::Condensed {
+        100
+    } else {
+        CHAT_SNAPSHOT_MAX_MESSAGE_LIMIT
+    };
     let limit = match params.get("limit") {
         None | Some(Value::Null) => CHAT_SNAPSHOT_MESSAGE_LIMIT,
         Some(value) => value
             .as_u64()
-            .filter(|limit| (1..=CHAT_SNAPSHOT_MAX_MESSAGE_LIMIT).contains(limit))
+            .filter(|limit| (1..=max_limit).contains(limit))
             .and_then(|limit| usize::try_from(limit).ok())
-            .ok_or_else(|| "limit must be an integer between 1 and 200".to_string())?,
+            .ok_or_else(|| format!("limit must be an integer between 1 and {max_limit}"))?,
     };
     let since_message_id = match params.get("sinceMessageId") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.is_empty() => None,
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return Err("sinceMessageId must be a string".to_string()),
+    };
+    let since_seq = match params.get("sinceSeq") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(seq) if seq >= 0 => Some(seq),
+            _ => return Err("sinceSeq must be a non-negative integer".to_string()),
+        },
     };
     let progressive_history = match params.get("historyDelivery") {
         None | Some(Value::Null) => false,
@@ -404,6 +434,21 @@ pub(crate) fn parse_chat_subscribe_params(
             return Err("historyDelivery must be \"snapshot\" or \"progressive\"".to_string())
         }
     };
+    if timeline == ChatTimelineMode::Condensed {
+        if since_message_id.is_some() {
+            return Err(
+                "sinceMessageId cannot be combined with timeline: \"condensed\"".to_string(),
+            );
+        }
+        if progressive_history {
+            return Err(
+                "historyDelivery: \"progressive\" cannot be combined with timeline: \"condensed\""
+                    .to_string(),
+            );
+        }
+    } else if since_seq.is_some() {
+        return Err("sinceSeq is only valid when timeline is \"condensed\"".to_string());
+    }
     let delta_encoding = match params.get("deltaEncoding") {
         None | Some(Value::Null) => DeltaEncoding::Full,
         Some(Value::String(s)) if s == "full" => DeltaEncoding::Full,
@@ -424,6 +469,8 @@ pub(crate) fn parse_chat_subscribe_params(
         limit,
         agent_id,
         since_message_id,
+        since_seq,
+        timeline,
         delta_encoding,
         progressive_history,
         projection,
@@ -570,6 +617,26 @@ pub(crate) fn build_history_push(subscription_id: &str, seq: u64, history: &Valu
     json!({"jsonrpc":"2.0","method":"subscription.push","params":{
         "subscriptionId":subscription_id,"kind":"history","seq":seq,"history":history
     }})
+    .to_string()
+}
+
+/// Build a `subscription.push { kind: "timeline_delta", seq, timelineDelta }`
+/// notification for condensed `chat.subscribe` tail settlement (§7.1).
+pub(crate) fn build_timeline_delta_push(
+    subscription_id: &str,
+    seq: u64,
+    timeline_delta: &Value,
+) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "subscription.push",
+        "params": {
+            "subscriptionId": subscription_id,
+            "kind": "timeline_delta",
+            "seq": seq,
+            "timelineDelta": timeline_delta,
+        }
+    })
     .to_string()
 }
 
@@ -903,6 +970,7 @@ pub(crate) fn trace_chat_snapshot(scope: &str, subscription_id: &str, snapshot: 
     let resumed = snapshot.get("resumed").and_then(serde_json::Value::as_bool);
     let page_size = snapshot
         .get("messages")
+        .or_else(|| snapshot.get("items"))
         .and_then(serde_json::Value::as_array)
         .map_or(0, Vec::len);
     tracing::info!(
@@ -1253,6 +1321,205 @@ pub(crate) async fn chat_recovery_snapshot(
     Some(snapshot)
 }
 
+/// Overlay live activity flags onto a condensed chat snapshot.
+async fn overlay_condensed_activity_flags(
+    api: &dyn WorkspaceApi,
+    agent_id: &AgentId,
+    snapshot: &mut Value,
+) {
+    let flags = api.agent_activity_flags(agent_id.clone()).await;
+    if let (Some(obj), Some(flag_obj)) = (snapshot.as_object_mut(), flags.as_object()) {
+        for (key, value) in flag_obj {
+            obj.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+/// Build the seq-0 snapshot for `chat.subscribe { timeline: "condensed" }` (§7.1).
+///
+/// When `since_seq` is supplied and falls within the current tail request scope
+/// (fitting within `SLIM_PAGE_BUDGET_BYTES`), returns a `resumed: true` snapshot
+/// carrying `replaceFromSeq`, tail `items`, and the exact older-boundary
+/// `hasOlder` / `nextToken`. Otherwise returns a full bounded condensed snapshot
+/// (with `resumed: false` when `since_seq` was supplied, omitted on fresh subscribes).
+pub(crate) async fn condensed_chat_snapshot(
+    api: &dyn WorkspaceApi,
+    agent_id: &AgentId,
+    since_seq: Option<i64>,
+    limit: usize,
+) -> Value {
+    if let Some(seq) = since_seq {
+        match api
+            .agent_get_condensed_tail_delta(agent_id.clone(), Some(seq), limit)
+            .await
+        {
+            Ok(resp) => {
+                if resp.get("frameKind").and_then(Value::as_str) == Some("timeline_delta") {
+                    let td = &resp["timelineDelta"];
+                    let mut snap = json!({
+                        "agentId": agent_id.as_str(),
+                        "timeline": "condensed",
+                        "classifierVersion": intent_core::condensed_timeline::TIMELINE_CLASSIFIER_VERSION,
+                        "resumed": true,
+                        "replaceFromSeq": td["replaceFromSeq"],
+                        "items": td["items"],
+                        "hasOlder": td["hasOlder"],
+                        "nextToken": td["nextToken"],
+                        "totalMessages": td["totalMessages"],
+                        "turnInFlight": td["turnInFlight"],
+                        "lastStreamActivityAt": resp.get("lastStreamActivityAt").cloned().unwrap_or(Value::Null),
+                    });
+                    overlay_condensed_activity_flags(api, agent_id, &mut snap).await;
+                    return snap;
+                }
+                if let Some(mut snap) = resp.get("snapshot").cloned() {
+                    if let Some(obj) = snap.as_object_mut() {
+                        obj.insert("timeline".to_string(), json!("condensed"));
+                        obj.insert("resumed".to_string(), json!(false));
+                    }
+                    overlay_condensed_activity_flags(api, agent_id, &mut snap).await;
+                    return snap;
+                }
+            }
+            Err(err) => {
+                let refused = matches!(err, Error::Forbidden(_) | Error::NotFound(_));
+                let mut snap = json!({
+                    "agentId": agent_id.as_str(),
+                    "timeline": "condensed",
+                    "classifierVersion": intent_core::condensed_timeline::TIMELINE_CLASSIFIER_VERSION,
+                    "resumed": false,
+                    "items": [],
+                    "totalMessages": 0,
+                    "hasOlder": false,
+                    "nextToken": Value::Null,
+                });
+                if !refused && !crate::context::is_non_administrator_caller() {
+                    overlay_condensed_activity_flags(api, agent_id, &mut snap).await;
+                }
+                return snap;
+            }
+        }
+    }
+
+    let req = intent_core::condensed_timeline::CondensedTimelineRequest {
+        agent_id: agent_id.clone(),
+        workspace_id: None,
+        limit: Some(i64::try_from(limit).unwrap_or(20)),
+        next_token: None,
+        around_message_id: None,
+        around_seq: None,
+        include_in_progress: true,
+    };
+    let (mut snapshot, overlay) = match api.agent_get_condensed_timeline(req).await {
+        Ok(mut v) => {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("timeline".to_string(), json!("condensed"));
+            }
+            (v, true)
+        }
+        Err(err) => {
+            let refused = matches!(err, Error::Forbidden(_) | Error::NotFound(_));
+            (
+                json!({
+                    "agentId": agent_id.as_str(),
+                    "timeline": "condensed",
+                    "classifierVersion": intent_core::condensed_timeline::TIMELINE_CLASSIFIER_VERSION,
+                    "items": [],
+                    "totalMessages": 0,
+                    "hasOlder": false,
+                    "nextToken": Value::Null,
+                }),
+                !refused && !crate::context::is_non_administrator_caller(),
+            )
+        }
+    };
+    if overlay {
+        overlay_condensed_activity_flags(api, agent_id, &mut snapshot).await;
+    }
+    snapshot
+}
+
+/// Fallible condensed recovery snapshot for lag / transcript invalidation (§7.1).
+pub(crate) async fn condensed_chat_recovery_snapshot(
+    api: &dyn WorkspaceApi,
+    agent_id: &AgentId,
+    limit: usize,
+) -> Option<Value> {
+    let read = || {
+        api.agent_get_condensed_timeline(
+            intent_core::condensed_timeline::CondensedTimelineRequest {
+                agent_id: agent_id.clone(),
+                workspace_id: None,
+                limit: Some(i64::try_from(limit).unwrap_or(20)),
+                next_token: None,
+                around_message_id: None,
+                around_seq: None,
+                include_in_progress: true,
+            },
+        )
+    };
+    let mut snapshot = match read().await {
+        Ok(v) => v,
+        Err(_) => read().await.ok()?,
+    };
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.insert("timeline".to_string(), json!("condensed"));
+    }
+    overlay_condensed_activity_flags(api, agent_id, &mut snapshot).await;
+    Some(snapshot)
+}
+
+/// Settlement outcome for a condensed subscription event (`agent:message`,
+/// `agent:stream:end`, or promoted-state `agent:updated`).
+pub(crate) enum CondensedSettlement {
+    TimelineDelta(Value),
+    ResetSnapshot(Value),
+}
+
+/// Re-project the tail scope for a condensed live settlement event.
+pub(crate) async fn condensed_chat_settlement(
+    api: &dyn WorkspaceApi,
+    agent_id: &AgentId,
+    limit: usize,
+) -> Option<CondensedSettlement> {
+    let resp = match api
+        .agent_get_condensed_tail_delta(agent_id.clone(), None, limit)
+        .await
+    {
+        Ok(v) => v,
+        Err(_) => api
+            .agent_get_condensed_tail_delta(agent_id.clone(), None, limit)
+            .await
+            .ok()?,
+    };
+    if resp.get("frameKind").and_then(Value::as_str) == Some("timeline_delta") {
+        resp.get("timelineDelta")
+            .cloned()
+            .map(CondensedSettlement::TimelineDelta)
+    } else if let Some(mut snap) = resp.get("snapshot").cloned() {
+        if let Some(obj) = snap.as_object_mut() {
+            obj.insert("timeline".to_string(), json!("condensed"));
+            obj.insert("resumed".to_string(), json!(false));
+        }
+        overlay_condensed_activity_flags(api, agent_id, &mut snap).await;
+        Some(CondensedSettlement::ResetSnapshot(snap))
+    } else {
+        None
+    }
+}
+
+/// Whether an `agent:updated` event changes promoted pending-question or
+/// pending-proposal state that can split a condensed timeline run.
+pub(crate) fn is_condensed_promoted_update(event: &Event) -> bool {
+    event.event_type == AGENT_UPDATED
+        && (event.data.get("pendingQuestionsMessageId").is_some()
+            || event.data.get("dismissedQuestionsMessageId").is_some()
+            || event.data.get("pendingProposals").is_some()
+            || event.data.get("proposalResolutions").is_some()
+            || event.data.get("numQuestionsAsked").is_some()
+            || event.data.get("questionsDismissed").is_some())
+}
+
 /// Overlay the live in-flight turn and activity flags onto a chat snapshot's
 /// persisted page (shared by [`chat_snapshot`] and [`chat_recovery_snapshot`]).
 /// The in-flight message's blocks are bounded under the subscription's
@@ -1574,6 +1841,10 @@ impl ChatDeltaState {
     /// in both modes. Completed rows also seed overlap text without becoming
     /// the mapper's active turn: their queued chunks can race the page read.
     pub(crate) fn seed_from_snapshot(&mut self, snapshot: &Value) {
+        if snapshot.get("timeline").and_then(Value::as_str) == Some("condensed") {
+            self.seed_from_condensed_snapshot(snapshot);
+            return;
+        }
         let Some(messages) = snapshot.get("messages").and_then(Value::as_array) else {
             return;
         };
@@ -1628,6 +1899,75 @@ impl ChatDeltaState {
         }
     }
 
+    /// Seed overlap and active-turn streaming state from a condensed snapshot's
+    /// `items[]` (either a streaming `reply` item or a trailing `updates.liveSection`).
+    fn seed_from_condensed_snapshot(&mut self, snapshot: &Value) {
+        let Some(items) = snapshot.get("items").and_then(Value::as_array) else {
+            return;
+        };
+        self.snapshot_text.clear();
+        let mut live_msg: Option<&Value> = None;
+        for item in items {
+            match item.get("kind").and_then(Value::as_str) {
+                Some("reply") => {
+                    if let Some(msgs) = item.get("messages").and_then(Value::as_array) {
+                        for m in msgs {
+                            self.seed_history_message(m);
+                        }
+                        if item.get("isStreaming") == Some(&Value::Bool(true)) {
+                            live_msg = msgs.last();
+                        }
+                    }
+                }
+                Some("updates") => {
+                    if let Some(m) = item.get("liveSection").and_then(|ls| ls.get("message")) {
+                        self.seed_history_message(m);
+                        live_msg = Some(m);
+                    }
+                }
+                Some("request" | "notice") => {
+                    if let Some(m) = item.get("message") {
+                        self.seed_history_message(m);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(msg) = live_msg else {
+            return;
+        };
+        let Some(message_id) = msg.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        self.message_id = Some(message_id.to_string());
+        let mut seeded = false;
+        if let Some(blocks) = msg.get("contentBlocks").and_then(Value::as_array) {
+            for block in blocks {
+                let Some(bid) = block.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                self.seen_ids.insert(bid.to_string());
+                self.emitted_ids.insert(bid.to_string());
+                match block.get("type").and_then(Value::as_str) {
+                    Some(t) if t == "text" || t == "thinking" => {
+                        self.remember_text_marker(bid, t);
+                        if let Some(text) = block.get("text").and_then(Value::as_str) {
+                            self.text_acc.insert(bid.to_string(), text.to_string());
+                        }
+                        if let Some(media) = block.get("media").and_then(Value::as_object) {
+                            self.media_acc.insert(bid.to_string(), media.clone());
+                        }
+                    }
+                    _ => self.remember_block(bid, block),
+                }
+                seeded = true;
+            }
+        }
+        if !seeded {
+            self.remember_text_marker(&format!("{message_id}:0"), "text");
+        }
+    }
+
     /// Historical rows share snapshot/live overlap protection, but must never
     /// replace the currently active turn's accumulation or streaming state.
     pub(crate) fn seed_history_message(&mut self, msg: &Value) {
@@ -1644,6 +1984,36 @@ impl ChatDeltaState {
                         self.snapshot_text.insert(id.to_string(), text.to_string());
                     }
                 }
+            }
+        }
+    }
+
+    /// Refresh snapshot/live overlap text markers from a mid-turn `timeline_delta`
+    /// without resetting the currently active turn's accumulation or seen ids.
+    pub(crate) fn seed_condensed_items_history(&mut self, items: &Value) {
+        let Some(arr) = items.as_array() else {
+            return;
+        };
+        for item in arr {
+            match item.get("kind").and_then(Value::as_str) {
+                Some("reply") => {
+                    if let Some(msgs) = item.get("messages").and_then(Value::as_array) {
+                        for m in msgs {
+                            self.seed_history_message(m);
+                        }
+                    }
+                }
+                Some("updates") => {
+                    if let Some(m) = item.get("liveSection").and_then(|ls| ls.get("message")) {
+                        self.seed_history_message(m);
+                    }
+                }
+                Some("request" | "notice") => {
+                    if let Some(m) = item.get("message") {
+                        self.seed_history_message(m);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1671,6 +2041,27 @@ impl ChatDeltaState {
             }
             AGENT_STREAM_END => self.finalize(api, event).await,
             AGENT_MESSAGE => self.message_row_delta(api, event).await,
+            _ => None,
+        }
+    }
+
+    /// Whether a live stream event belongs to a newer assistant row than the
+    /// currently tracked in-flight row (e.g. a mid-turn split or steer).
+    pub(crate) fn is_superseded_message(&self, event: &Event) -> bool {
+        let Some(next) = event.data.get("messageId").and_then(Value::as_str) else {
+            return false;
+        };
+        self.message_id
+            .as_deref()
+            .is_some_and(|current| current != next)
+    }
+
+    /// Pure payload-mapped live delta for condensed subscriptions
+    /// (`chat:stream:delta` and `agent:tool:call`), performing zero DB reads.
+    pub(crate) fn live_delta(&mut self, event: &Event) -> Option<Value> {
+        match event.event_type.as_str() {
+            CHAT_STREAM_DELTA => self.chunk_delta(event),
+            AGENT_TOOL_CALL => self.tool_delta(event),
             _ => None,
         }
     }
@@ -2075,7 +2466,7 @@ impl ChatDeltaState {
     }
 
     /// Drop the per-row accumulation once its row is reconciled.
-    fn reset_turn(&mut self) {
+    pub(crate) fn reset_turn(&mut self) {
         self.text_acc.clear();
         self.media_acc.clear();
         self.seen_ids.clear();

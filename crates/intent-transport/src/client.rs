@@ -133,6 +133,10 @@ pub(crate) fn server_json(
     if intent_core::apps::APPS_PRIVILEGED {
         capabilities["intentAppsPrivileged"] = json!(1);
     }
+    // Daemon-side condensed timeline pagination (§5.5 / §7.1):
+    // `agent.getCondensedTimeline`, `agent.getCondensedGroup`, and
+    // `chat.subscribe { timeline: "condensed" }`.
+    capabilities["condensedTimeline"] = json!(1);
     // agent.importableSessions.list / agent.importSession (§5.5).
     capabilities["sessionImport"] = json!(1);
     // Conversation goal (§5.5): the `goal` session field, `agent.setGoal`,

@@ -189,6 +189,24 @@ impl SqlitePrepared {
             &self.draft.content.payload_rows,
         )
         .await?;
+        let mut timeline_meta = intent_core::condensed_timeline::classify_message_for_timeline(
+            &m.agent_id,
+            m.seq,
+            &m.id,
+            "user",
+            &m.content,
+            m.metadata.as_ref(),
+            &m.created_at,
+            None,
+        );
+        // Never cache private qualified-monitor body text in the shared index.
+        timeline_meta.preview_text = None;
+        crate::timeline_meta_repo::upsert_timeline_meta_sqlite_tx(
+            &mut self.transaction,
+            &timeline_meta,
+            &m.content,
+        )
+        .await?;
         sqlx::query("INSERT INTO pr_monitor_message_provenance(message_id,agent_id,workspace_id,binding_json,envelope_sha256,version) VALUES (?,?,?,?,?,1)")
             .bind(&m.id).bind(&m.agent_id.0).bind(&self.workspace_id.0)
             .bind(&self.draft.binding_json).bind(self.envelope_sha256.as_slice())
