@@ -87,6 +87,8 @@ the same placement for new browsers and terminals. New Browser creates
 a separate tab even if a blank tab exists.
 Selecting an existing session returns to its tab. Bench remembers whether tools are collapsed for
 each workspace on each machine. The Default sidebar keeps its own setting.
+Hiding Browser or Shells from the collapsed sidebar also hides its Bench
+shortcut. The expanded sidebar still shows both tools.
 With multiple panels open, select Zoom Panel in a Bench panel header to
 hide the other panels without closing their tabs. Select Unzoom Panel to
 restore the split.
