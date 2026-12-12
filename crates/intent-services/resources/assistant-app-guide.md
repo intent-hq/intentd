@@ -101,7 +101,9 @@ to the list. A delegated or background request shows its agent name without
 adding a tab. Switch direct agents with the tabs above
 the preview. Select the workspace title to open the displayed conversation.
 Opening it does not grant approval. Bench shows Assistant
-threads and open workspace conversations as horizontal tabs. When a panel
+threads and open workspace conversations as horizontal tabs. In the Assistant
+thread row, Left and Right move focus, and Home and End reach the first and
+last threads. Press Enter on another thread to switch to it. When a panel
 contains chats and a browser, Bench starts with the last chat you used
 in that panel, or the first open chat if there is no history. A link to
 a specific item takes priority. Use the plus
