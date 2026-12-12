@@ -1206,124 +1206,29 @@ impl Services {
             !has_newer_units && selected_units.last().is_none_or(|u| u.end_seq >= max_seq);
 
         // Optional in-progress live-turn overlay on tail pages.
-        if req.include_in_progress && turn_in_flight && reaches_tail {
-            if let Some(live) = self.live_turn(&req.agent_id) {
-                let already_persisted = metas_by_seq
-                    .values()
-                    .any(|m| m.message_id == live.message_id);
-                if !already_persisted {
-                    let row = AgentMessage {
-                        id: live.message_id.clone(),
-                        agent_id: req.agent_id.clone(),
-                        seq: max_seq + 1,
-                        role: "assistant".to_string(),
-                        content: Value::Array(live.blocks),
-                        metadata: None,
-                        app_message_id: None,
-                        author: None,
-                        created_at: live.last_activity_at.clone(),
-                    };
-                    let mut row = apply_slim_projection(project_served_message(row), None);
-                    fit_slim_row(&mut row, SLIM_PAGE_BUDGET_BYTES);
-                    let mut row_val = serde_json::to_value(row).expect("in-progress row serialize");
-                    if let Some(obj) = row_val.as_object_mut() {
-                        obj.insert("inProgress".to_string(), json!(true));
-                    }
-
-                    // If the tail unit is an `updates` stub whose last section has no pending
-                    // unanswered human request waiting on an answer, attach `liveSection`.
-                    let attached_to_updates = if let Some(last_unit) = selected_units.last() {
-                        if let Some(ProjectedTimelineItem::Updates {
-                            sections,
-                            pending_input_message_id: None,
-                            ..
-                        }) = last_unit.items.first()
-                        {
-                            if let Some(last_sec) = sections.last() {
-                                if let Some(last_hydrated) = hydrated_units.last_mut() {
-                                    if let Some(updates_obj) = last_hydrated
-                                        .items
-                                        .first_mut()
-                                        .and_then(Value::as_object_mut)
-                                    {
-                                        updates_obj.insert(
-                                            "liveSection".to_string(),
-                                            json!({
-                                                "id": last_sec.id,
-                                                "inputMessageId": last_sec.input_message_id,
-                                                "startSeq": last_sec.start_seq,
-                                                "endSeq": max_seq + 1,
-                                                "sender": last_sec.sender,
-                                                "message": row_val,
-                                            }),
-                                        );
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-
-                    if !attached_to_updates {
-                        let input_meta = selected_units.last().and_then(|u| match u.items.last() {
-                            Some(ProjectedTimelineItem::Request {
-                                message_id,
-                                start_seq,
-                                ..
-                            }) => Some((message_id.as_str(), *start_seq)),
-                            _ => None,
-                        });
-                        let reply_val = serialize_reply_item(
-                            &format!("reply-{}", live.message_id),
-                            max_seq + 1,
-                            max_seq + 1,
-                            input_meta.map(|(id, _)| id),
-                            input_meta.map(|(_, s)| s),
-                            &[row_val],
-                            true,
-                            None,
-                            None,
-                            None,
-                            0,
-                            0,
-                            None,
-                            1,
-                            None,
-                            None,
-                        );
-                        hydrated_units.push(HydratedUnit {
-                            start_seq: max_seq + 1,
-                            end_seq: max_seq + 1,
-                            items: vec![reply_val],
-                        });
-                    }
-
-                    // Re-enforce SLIM_PAGE_BUDGET_BYTES after live overlay, protecting anchor.
-                    let protect_rel = match anchor {
-                        BudgetAnchor::Newest => None,
-                        BudgetAnchor::Oldest => Some(0),
-                        BudgetAnchor::Target(idx) => Some(idx.saturating_sub(lo)),
-                    };
-                    let sizes: Vec<usize> =
-                        hydrated_units.iter().map(HydratedUnit::byte_size).collect();
-                    let (evict_lo, _) =
-                        budget_page(&sizes, BudgetAnchor::Newest, SLIM_PAGE_BUDGET_BYTES);
-                    let evict_lo = protect_rel.map_or(evict_lo, |p| evict_lo.min(p));
-                    if evict_lo > 0 {
-                        hydrated_units.drain(..evict_lo);
-                        has_older_units = true;
-                    }
-                }
+        if req.include_in_progress
+            && turn_in_flight
+            && reaches_tail
+            && self.overlay_live_turn_on_hydrated_units(
+                &req.agent_id,
+                max_seq,
+                &metas_by_seq,
+                &selected_units,
+                &mut hydrated_units,
+            )
+        {
+            // Re-enforce SLIM_PAGE_BUDGET_BYTES after live overlay, protecting anchor.
+            let protect_rel = match anchor {
+                BudgetAnchor::Newest => None,
+                BudgetAnchor::Oldest => Some(0),
+                BudgetAnchor::Target(idx) => Some(idx.saturating_sub(lo)),
+            };
+            let sizes: Vec<usize> = hydrated_units.iter().map(HydratedUnit::byte_size).collect();
+            let (evict_lo, _) = budget_page(&sizes, BudgetAnchor::Newest, SLIM_PAGE_BUDGET_BYTES);
+            let evict_lo = protect_rel.map_or(evict_lo, |p| evict_lo.min(p));
+            if evict_lo > 0 {
+                hydrated_units.drain(..evict_lo);
+                has_older_units = true;
             }
         }
 
@@ -1815,6 +1720,275 @@ impl Services {
             "nextToken": next_token,
             "truncated": next_token.is_some(),
         }))
+    }
+
+    /// Re-project the tail request scope for `chat.subscribe { timeline: "condensed" }`
+    /// settlement reconciliation (`kind: "timeline_delta"`) or `sinceSeq` resume (§7.1).
+    ///
+    /// Returns:
+    /// - `{ frameKind: "timeline_delta", timelineDelta: { replaceFromSeq, items, hasOlder, nextToken, totalMessages, turnInFlight }, lastStreamActivityAt }`
+    ///   when the tail scope fits within `SLIM_PAGE_BUDGET_BYTES` (and covers `since_seq` when supplied), or
+    /// - `{ frameKind: "snapshot", snapshot: <full bounded condensed snapshot with resumed: false> }`
+    ///   when the tail scope exceeds `SLIM_PAGE_BUDGET_BYTES`, hits `SCOPE_ROW_SAFETY_CAP`,
+    ///   or `since_seq` lies outside the current tail scope.
+    pub(crate) async fn agent_get_condensed_tail_delta_op(
+        &self,
+        agent_id: AgentId,
+        since_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<Value> {
+        let session = self.store.get_agent_session_summary(&agent_id).await?;
+        let is_busy = self.agent_is_busy(session.id.clone());
+        let (turn_in_flight, last_stream_activity_at) =
+            self.live_turn_liveness_for(&session, is_busy);
+        let total_messages = self.store.count_agent_messages(&agent_id).await?.max(0);
+
+        if total_messages == 0 {
+            if since_seq.is_some() {
+                return Ok(json!({
+                    "frameKind": "snapshot",
+                    "snapshot": {
+                        "agentId": agent_id,
+                        "timeline": "condensed",
+                        "classifierVersion": TIMELINE_CLASSIFIER_VERSION,
+                        "resumed": false,
+                        "items": [],
+                        "totalMessages": 0,
+                        "hasOlder": false,
+                        "nextToken": Value::Null,
+                        "turnInFlight": turn_in_flight,
+                        "lastStreamActivityAt": last_stream_activity_at,
+                    },
+                }));
+            }
+            return Ok(json!({
+                "frameKind": "timeline_delta",
+                "timelineDelta": {
+                    "replaceFromSeq": 0,
+                    "items": [],
+                    "hasOlder": false,
+                    "nextToken": Value::Null,
+                    "totalMessages": 0,
+                    "turnInFlight": turn_in_flight,
+                },
+                "lastStreamActivityAt": last_stream_activity_at,
+            }));
+        }
+
+        self.store.ensure_agent_timeline_meta(&agent_id).await?;
+        let Some((min_seq, max_seq)) = self.store.get_agent_timeline_bounds(&agent_id).await?
+        else {
+            return Ok(json!({
+                "frameKind": "timeline_delta",
+                "timelineDelta": {
+                    "replaceFromSeq": 0,
+                    "items": [],
+                    "hasOlder": false,
+                    "nextToken": Value::Null,
+                    "totalMessages": total_messages,
+                    "turnInFlight": turn_in_flight,
+                },
+                "lastStreamActivityAt": last_stream_activity_at,
+            }));
+        };
+
+        let (scope_start, scope_end) = self
+            .enclosing_scope_bounds(&agent_id, max_seq, min_seq, max_seq)
+            .await?;
+
+        let out_of_scope_resume = since_seq.is_some_and(|s| s < scope_start || s > max_seq);
+        let exceeds_row_cap = scope_end - scope_start + 1 > SCOPE_ROW_SAFETY_CAP;
+
+        if !out_of_scope_resume && !exceeds_row_cap {
+            let ctx = build_session_context(&session);
+            let reasoning_as_text = ctx.reasoning_as_text();
+            let (units, metas) = self
+                .project_scope(&agent_id, scope_start, scope_end, &ctx)
+                .await?;
+            let metas_by_seq: HashMap<i64, AgentMessageTimelineMeta> =
+                metas.into_iter().map(|m| (m.seq, m)).collect();
+            let mut hydrated_units = self
+                .hydrate_and_bound_units(
+                    &session,
+                    &units,
+                    &metas_by_seq,
+                    reasoning_as_text,
+                    SLIM_PAGE_BUDGET_BYTES,
+                )
+                .await?;
+            if turn_in_flight {
+                self.overlay_live_turn_on_hydrated_units(
+                    &agent_id,
+                    max_seq,
+                    &metas_by_seq,
+                    &units,
+                    &mut hydrated_units,
+                );
+            }
+            let total_bytes: usize = hydrated_units
+                .iter()
+                .map(HydratedUnit::byte_size)
+                .fold(0usize, usize::saturating_add);
+            if total_bytes <= SLIM_PAGE_BUDGET_BYTES {
+                let has_older = scope_start > min_seq;
+                let next_token = has_older
+                    .then(|| encode_timeline_cursor(&agent_id, CursorDir::Backward, scope_start));
+                let items: Vec<Value> = hydrated_units.into_iter().flat_map(|u| u.items).collect();
+                return Ok(json!({
+                    "frameKind": "timeline_delta",
+                    "timelineDelta": {
+                        "replaceFromSeq": scope_start,
+                        "items": items,
+                        "hasOlder": has_older,
+                        "nextToken": next_token,
+                        "totalMessages": total_messages,
+                        "turnInFlight": turn_in_flight,
+                    },
+                    "lastStreamActivityAt": last_stream_activity_at,
+                }));
+            }
+        }
+
+        // Oversized tail scope, 20k-row cap hit, or out-of-scope `sinceSeq`:
+        // emit a bounded replacement `kind: "snapshot"` (`resumed: false`) anchored on Newest.
+        let clamped = i64::try_from(limit.clamp(1, MAX_TIMELINE_LIMIT)).unwrap_or(20);
+        let mut snapshot = self
+            .agent_get_condensed_timeline_op(CondensedTimelineRequest {
+                agent_id,
+                workspace_id: None,
+                limit: Some(clamped),
+                next_token: None,
+                around_message_id: None,
+                around_seq: None,
+                include_in_progress: true,
+            })
+            .await?;
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.insert("timeline".to_string(), json!("condensed"));
+            obj.insert("resumed".to_string(), json!(false));
+        }
+        Ok(json!({
+            "frameKind": "snapshot",
+            "snapshot": snapshot,
+        }))
+    }
+
+    /// Overlay the active in-flight live turn (if present and not yet persisted)
+    /// onto hydrated tail units, either attaching `liveSection` to a trailing
+    /// `updates` stub or appending a streaming `reply` unit.
+    fn overlay_live_turn_on_hydrated_units(
+        &self,
+        agent_id: &AgentId,
+        max_seq: i64,
+        metas_by_seq: &HashMap<i64, AgentMessageTimelineMeta>,
+        selected_units: &[AtomicUnit],
+        hydrated_units: &mut Vec<HydratedUnit>,
+    ) -> bool {
+        let Some(live) = self.live_turn(agent_id) else {
+            return false;
+        };
+        let already_persisted = metas_by_seq
+            .values()
+            .any(|m| m.message_id == live.message_id);
+        if already_persisted {
+            return false;
+        }
+        let row = AgentMessage {
+            id: live.message_id.clone(),
+            agent_id: agent_id.clone(),
+            seq: max_seq + 1,
+            role: "assistant".to_string(),
+            content: Value::Array(live.blocks),
+            metadata: None,
+            app_message_id: None,
+            author: None,
+            created_at: live.last_activity_at.clone(),
+        };
+        let mut row = apply_slim_projection(project_served_message(row), None);
+        fit_slim_row(&mut row, SLIM_PAGE_BUDGET_BYTES);
+        let mut row_val = serde_json::to_value(row).expect("in-progress row serialize");
+        if let Some(obj) = row_val.as_object_mut() {
+            obj.insert("inProgress".to_string(), json!(true));
+        }
+
+        // If the tail unit is an `updates` stub whose last section has no pending
+        // unanswered human request waiting on an answer, attach `liveSection`.
+        let attached_to_updates = if let Some(last_unit) = selected_units.last() {
+            if let Some(ProjectedTimelineItem::Updates {
+                sections,
+                pending_input_message_id: None,
+                ..
+            }) = last_unit.items.first()
+            {
+                if let Some(last_sec) = sections.last() {
+                    if let Some(last_hydrated) = hydrated_units.last_mut() {
+                        if let Some(updates_obj) = last_hydrated
+                            .items
+                            .first_mut()
+                            .and_then(Value::as_object_mut)
+                        {
+                            updates_obj.insert(
+                                "liveSection".to_string(),
+                                json!({
+                                    "id": last_sec.id,
+                                    "inputMessageId": last_sec.input_message_id,
+                                    "startSeq": last_sec.start_seq,
+                                    "endSeq": max_seq + 1,
+                                    "sender": last_sec.sender,
+                                    "message": row_val,
+                                }),
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !attached_to_updates {
+            let input_meta = selected_units.last().and_then(|u| match u.items.last() {
+                Some(ProjectedTimelineItem::Request {
+                    message_id,
+                    start_seq,
+                    ..
+                }) => Some((message_id.as_str(), *start_seq)),
+                _ => None,
+            });
+            let reply_val = serialize_reply_item(
+                &format!("reply-{}", live.message_id),
+                max_seq + 1,
+                max_seq + 1,
+                input_meta.map(|(id, _)| id),
+                input_meta.map(|(_, s)| s),
+                &[row_val],
+                true,
+                None,
+                None,
+                None,
+                0,
+                0,
+                None,
+                1,
+                None,
+                None,
+            );
+            hydrated_units.push(HydratedUnit {
+                start_seq: max_seq + 1,
+                end_seq: max_seq + 1,
+                items: vec![reply_val],
+            });
+        }
+        true
     }
 }
 
@@ -2620,7 +2794,7 @@ mod tests {
         // Group messages rejects aroundMessageId.
         let err2 = services
             .agent_get_condensed_group_op(CondensedGroupRequest {
-                agent_id,
+                agent_id: agent_id.clone(),
                 start_seq: 0,
                 end_seq: 2,
                 detail: CondensedGroupDetail::Messages,
@@ -2633,6 +2807,46 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err2, Error::InvalidParams(_)));
+
+        // Tail delta settlement covers the tail request scope [0..2] with exact older boundary.
+        let tail = services
+            .agent_get_condensed_tail_delta_op(agent_id.clone(), None, 20)
+            .await
+            .unwrap();
+        assert_eq!(tail["frameKind"], json!("timeline_delta"));
+        assert_eq!(tail["timelineDelta"]["replaceFromSeq"], json!(0));
+        assert_eq!(tail["timelineDelta"]["hasOlder"], json!(false));
+        assert_eq!(tail["timelineDelta"]["nextToken"], Value::Null);
+        assert_eq!(tail["timelineDelta"]["totalMessages"], json!(3));
+
+        // Add a second request scope starting at seq 3: tail delta starts at 3 with hasOlder=true.
+        services
+            .store
+            .append_agent_message(
+                &agent_id,
+                "user",
+                &json!([{"type": "text", "text": "Second request"}]),
+                "2026-12-10T10:05:00Z",
+            )
+            .await
+            .unwrap();
+        let tail2 = services
+            .agent_get_condensed_tail_delta_op(agent_id.clone(), Some(3), 20)
+            .await
+            .unwrap();
+        assert_eq!(tail2["frameKind"], json!("timeline_delta"));
+        assert_eq!(tail2["timelineDelta"]["replaceFromSeq"], json!(3));
+        assert_eq!(tail2["timelineDelta"]["hasOlder"], json!(true));
+        assert!(tail2["timelineDelta"]["nextToken"].as_str().is_some());
+
+        // Out-of-scope sinceSeq (0 < scope_start 3) falls back to full bounded reset snapshot.
+        let stale_resume = services
+            .agent_get_condensed_tail_delta_op(agent_id, Some(0), 20)
+            .await
+            .unwrap();
+        assert_eq!(stale_resume["frameKind"], json!("snapshot"));
+        assert_eq!(stale_resume["snapshot"]["resumed"], json!(false));
+        assert_eq!(stale_resume["snapshot"]["timeline"], json!("condensed"));
     }
 
     #[test]

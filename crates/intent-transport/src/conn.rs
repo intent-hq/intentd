@@ -10,7 +10,8 @@
 //! ([`OutboundSender`] / [`OutboundReceiver`], priority lane first).
 
 use intent_core::events::{
-    AGENT_UPDATED, NOTE_CREATED, NOTE_DELETED, NOTE_UPDATED, WORKSPACE_UPDATED,
+    AGENT_MESSAGE, AGENT_STREAM_END, AGENT_TOOL_CALL, AGENT_UPDATED, CHAT_STREAM_DELTA,
+    NOTE_CREATED, NOTE_DELETED, NOTE_UPDATED, WORKSPACE_UPDATED,
 };
 use intent_core::{
     AgentId, ClientId, Event, NoteId, WorkspaceApi, WorkspaceId, SLIM_PAGE_BUDGET_BYTES,
@@ -2176,6 +2177,8 @@ pub(crate) async fn handle_sub_fast_path(
                     limit,
                     agent_id,
                     since_message_id,
+                    since_seq,
+                    timeline,
                     delta_encoding,
                     progressive_history,
                     projection,
@@ -2229,7 +2232,7 @@ pub(crate) async fn handle_sub_fast_path(
                 subscriptions::trace_chat_subscribe(
                     &agent_id,
                     &subscription_id,
-                    since_message_id.is_some(),
+                    since_message_id.is_some() || since_seq.is_some(),
                 );
                 if id.present {
                     let frame = events::success_frame(
@@ -2251,6 +2254,8 @@ pub(crate) async fn handle_sub_fast_path(
                         api.clone(),
                         AgentId::from(agent_id),
                         since_message_id,
+                        since_seq,
+                        timeline,
                         delta_encoding,
                         projection,
                         subscription,
@@ -2605,6 +2610,8 @@ async fn forward_chat_subscription(
     api: Arc<dyn WorkspaceApi>,
     agent_id: AgentId,
     since_message_id: Option<String>,
+    since_seq: Option<i64>,
+    timeline: subscriptions::ChatTimelineMode,
     delta_encoding: subscriptions::DeltaEncoding,
     projection: Option<intent_core::ConversationProjection>,
     subscription: Subscription,
@@ -2616,10 +2623,12 @@ async fn forward_chat_subscription(
     progressive_history: bool,
 ) {
     let scope = agent_id.as_str().to_string();
-    let reason = chat_subscription_loop(
+    let reason = chat_subscription_loop_with_timeline(
         api,
         agent_id,
         since_message_id,
+        since_seq,
+        timeline,
         delta_encoding,
         projection,
         subscription,
@@ -2671,16 +2680,53 @@ async fn wait_for_chat_initial<T>(
     }
 }
 
+#[cfg(test)]
+#[expect(clippy::too_many_arguments)]
+async fn chat_subscription_loop(
+    api: Arc<dyn WorkspaceApi>,
+    agent_id: AgentId,
+    since_message_id: Option<String>,
+    delta_encoding: subscriptions::DeltaEncoding,
+    projection: Option<intent_core::ConversationProjection>,
+    subscription: Subscription,
+    membership: Option<(events::MembershipGate, Subscription)>,
+    subscription_id: String,
+    out_tx: OutboundSender,
+    timer: subscriptions::SnapshotTimer,
+    limit: usize,
+    progressive_history: bool,
+) -> &'static str {
+    chat_subscription_loop_with_timeline(
+        api,
+        agent_id,
+        since_message_id,
+        None,
+        subscriptions::ChatTimelineMode::Raw,
+        delta_encoding,
+        projection,
+        subscription,
+        membership,
+        subscription_id,
+        out_tx,
+        timer,
+        limit,
+        progressive_history,
+    )
+    .await
+}
+
 /// The snapshot-then-tail loop behind [`forward_chat_subscription`], returning
 /// the fixed-vocabulary reason it exited for the lifecycle record:
 /// `client_closed` (the outbound lane is gone), `bus_closed`, or
 /// `membership_revoked` (the subscriber was removed from the agent's
 /// workspace, multiplayer w3).
 #[expect(clippy::too_many_arguments)]
-async fn chat_subscription_loop(
+async fn chat_subscription_loop_with_timeline(
     api: Arc<dyn WorkspaceApi>,
     agent_id: AgentId,
     since_message_id: Option<String>,
+    since_seq: Option<i64>,
+    timeline: subscriptions::ChatTimelineMode,
     delta_encoding: subscriptions::DeltaEncoding,
     projection: Option<intent_core::ConversationProjection>,
     mut subscription: Subscription,
@@ -2724,6 +2770,12 @@ async fn chat_subscription_loop(
         None
     };
     let initial = async {
+        if timeline == subscriptions::ChatTimelineMode::Condensed {
+            let snapshot =
+                subscriptions::condensed_chat_snapshot(api.as_ref(), &agent_id, since_seq, limit)
+                    .await;
+            return Ok((snapshot, None));
+        }
         let mut initial_history = None;
         let mut snapshot = if progressive_history && since_message_id.is_none() {
             Value::Null
@@ -2897,7 +2949,7 @@ async fn chat_subscription_loop(
             // client is not left stale until the next event happens to arrive.
             () = tokio::time::sleep(CHAT_RECOVERY_RETRY), if pending_recovery.is_some() => {
                 if !attempt_chat_recovery(
-                    api.as_ref(), &agent_id, &subscription_id, delta_encoding, projection,
+                    api.as_ref(), &agent_id, &subscription_id, timeline, delta_encoding, projection,
                     &mut seq, &out_tx, &mut state, &mut pending_recovery, limit, progressive_history,
                 ).await {
                     return "client_closed";
@@ -2926,7 +2978,7 @@ async fn chat_subscription_loop(
                     // supersedes them — and each delivery re-attempts the read.
                     Delivery::Batch(_) if pending_recovery.is_some() => {
                         if !attempt_chat_recovery(
-                            api.as_ref(), &agent_id, &subscription_id, delta_encoding, projection,
+                            api.as_ref(), &agent_id, &subscription_id, timeline, delta_encoding, projection,
                             &mut seq, &out_tx, &mut state, &mut pending_recovery, limit, progressive_history,
                         ).await {
                             return "client_closed";
@@ -2949,7 +3001,7 @@ async fn chat_subscription_loop(
                         buffer = ConflationBuffer::new();
                         pending_recovery = Some(0);
                         if !attempt_chat_recovery(
-                            api.as_ref(), &agent_id, &subscription_id, delta_encoding, projection,
+                            api.as_ref(), &agent_id, &subscription_id, timeline, delta_encoding, projection,
                             &mut seq, &out_tx, &mut state, &mut pending_recovery, limit, progressive_history,
                         ).await {
                             return "client_closed";
@@ -2988,7 +3040,7 @@ async fn chat_subscription_loop(
                             pending_recovery.unwrap_or(0).saturating_add(skipped),
                         );
                         if !attempt_chat_recovery(
-                            api.as_ref(), &agent_id, &subscription_id, delta_encoding, projection,
+                            api.as_ref(), &agent_id, &subscription_id, timeline, delta_encoding, projection,
                             &mut seq, &out_tx, &mut state, &mut pending_recovery, limit, progressive_history,
                         ).await {
                             return "client_closed";
@@ -3015,7 +3067,7 @@ async fn chat_subscription_loop(
                     buffer = ConflationBuffer::new();
                     pending_recovery = Some(0);
                     if !attempt_chat_recovery(
-                        api.as_ref(), &agent_id, &subscription_id, delta_encoding, projection,
+                        api.as_ref(), &agent_id, &subscription_id, timeline, delta_encoding, projection,
                         &mut seq, &out_tx, &mut state, &mut pending_recovery, limit, progressive_history,
                     ).await {
                         return "client_closed";
@@ -3053,6 +3105,161 @@ async fn chat_subscription_loop(
                         if !gate.allows(&event).await {
                             continue;
                         }
+                    }
+                    if timeline == subscriptions::ChatTimelineMode::Condensed {
+                        match event.event_type.as_str() {
+                            CHAT_STREAM_DELTA | AGENT_TOOL_CALL => {
+                                if state.is_superseded_message(&event) {
+                                    if !emit_condensed_settlement(
+                                        api.as_ref(),
+                                        &agent_id,
+                                        &subscription_id,
+                                        delta_encoding,
+                                        projection,
+                                        &mut seq,
+                                        &out_tx,
+                                        &mut buffer,
+                                        &mut state,
+                                        &mut pending_recovery,
+                                        limit,
+                                        true,
+                                    )
+                                    .await
+                                    {
+                                        return "client_closed";
+                                    }
+                                    if pending_recovery.is_some() {
+                                        break;
+                                    }
+                                }
+                                let conflatable = conflate::chat_event_conflatable(&event);
+                                let Some(delta) = state.live_delta(&event) else {
+                                    continue;
+                                };
+                                if conflatable {
+                                    if let Some((key, item)) = ChatItem::from_delta(&delta) {
+                                        let (sid, s) = (&subscription_id, &mut seq);
+                                        match conflate::offer(&mut buffer, key, item, &out_tx, |item| {
+                                            let frame = item.into_frame(sid, *s);
+                                            *s += 1;
+                                            crate::context::chat_frame(frame)
+                                        }) {
+                                            Enqueue::Closed => return "client_closed",
+                                            Enqueue::Sent | Enqueue::Buffered => continue,
+                                            Enqueue::Overflow(item) => {
+                                                let drained = buffer
+                                                    .drain_all(&out_tx, |item| {
+                                                        let frame = item.into_frame(&subscription_id, seq);
+                                                        seq += 1;
+                                                        crate::context::chat_frame(frame)
+                                                    })
+                                                    .await;
+                                                if !drained {
+                                                    return "client_closed";
+                                                }
+                                                let frame = item.into_frame(&subscription_id, seq);
+                                                seq += 1;
+                                                if out_tx.send(crate::context::chat_frame(frame)).await.is_err() {
+                                                    return "client_closed";
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                let drained = buffer
+                                    .drain_all(&out_tx, |item| {
+                                        let frame = item.into_frame(&subscription_id, seq);
+                                        seq += 1;
+                                        crate::context::chat_frame(frame)
+                                    })
+                                    .await;
+                                if !drained {
+                                    return "client_closed";
+                                }
+                                for part in subscriptions::split_chat_delta(delta, SLIM_PAGE_BUDGET_BYTES) {
+                                    let frame = subscriptions::build_delta_push(&subscription_id, seq, &part);
+                                    seq += 1;
+                                    if out_tx.send(crate::context::chat_frame(frame)).await.is_err() {
+                                        return "client_closed";
+                                    }
+                                }
+                            }
+                            AGENT_STREAM_END => {
+                                if !emit_condensed_settlement(
+                                    api.as_ref(),
+                                    &agent_id,
+                                    &subscription_id,
+                                    delta_encoding,
+                                    projection,
+                                    &mut seq,
+                                    &out_tx,
+                                    &mut buffer,
+                                    &mut state,
+                                    &mut pending_recovery,
+                                    limit,
+                                    true,
+                                )
+                                .await
+                                {
+                                    return "client_closed";
+                                }
+                                if pending_recovery.is_some() {
+                                    break;
+                                }
+                            }
+                            AGENT_MESSAGE => {
+                                if event.data.get("role").and_then(Value::as_str) == Some("assistant") {
+                                    continue;
+                                }
+                                if !emit_condensed_settlement(
+                                    api.as_ref(),
+                                    &agent_id,
+                                    &subscription_id,
+                                    delta_encoding,
+                                    projection,
+                                    &mut seq,
+                                    &out_tx,
+                                    &mut buffer,
+                                    &mut state,
+                                    &mut pending_recovery,
+                                    limit,
+                                    false,
+                                )
+                                .await
+                                {
+                                    return "client_closed";
+                                }
+                                if pending_recovery.is_some() {
+                                    break;
+                                }
+                            }
+                            _ if subscriptions::is_condensed_promoted_update(&event) => {
+                                if !emit_condensed_settlement(
+                                    api.as_ref(),
+                                    &agent_id,
+                                    &subscription_id,
+                                    delta_encoding,
+                                    projection,
+                                    &mut seq,
+                                    &out_tx,
+                                    &mut buffer,
+                                    &mut state,
+                                    &mut pending_recovery,
+                                    limit,
+                                    false,
+                                )
+                                .await
+                                {
+                                    return "client_closed";
+                                }
+                                if pending_recovery.is_some() {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        continue;
                     }
                     let conflatable = conflate::chat_event_conflatable(&event);
                     let Some(delta) = state.delta(api.as_ref(), &event).await else {
@@ -3133,10 +3340,71 @@ const CHAT_RECOVERY_RETRY: std::time::Duration = std::time::Duration::from_secs(
 /// On a failed read the recovery stays pending for the caller to re-attempt.
 /// Returns `false` only when the outbound lane is closed (caller returns).
 #[expect(clippy::too_many_arguments)]
+async fn emit_condensed_settlement(
+    api: &dyn WorkspaceApi,
+    agent_id: &AgentId,
+    subscription_id: &str,
+    delta_encoding: subscriptions::DeltaEncoding,
+    projection: Option<intent_core::ConversationProjection>,
+    seq: &mut u64,
+    out_tx: &mpsc::Sender<crate::OutboundFrame>,
+    buffer: &mut ConflationBuffer<ChatItem>,
+    state: &mut subscriptions::ChatDeltaState,
+    pending_recovery: &mut Option<u64>,
+    limit: usize,
+    reset_turn: bool,
+) -> bool {
+    let drained = buffer
+        .drain_all(out_tx, |item| {
+            let frame = item.into_frame(subscription_id, *seq);
+            *seq += 1;
+            crate::context::chat_frame(frame)
+        })
+        .await;
+    if !drained {
+        return false;
+    }
+    if reset_turn {
+        state.reset_turn();
+    }
+    match subscriptions::condensed_chat_settlement(api, agent_id, limit).await {
+        Some(subscriptions::CondensedSettlement::TimelineDelta(td)) => {
+            let frame = subscriptions::build_timeline_delta_push(subscription_id, *seq, &td);
+            *seq += 1;
+            out_tx.send(crate::context::chat_frame(frame)).await.is_ok()
+        }
+        Some(subscriptions::CondensedSettlement::ResetSnapshot(mut snap)) => {
+            subscriptions::stamp_delta_encoding(&mut snap, delta_encoding);
+            let frame = subscriptions::build_snapshot_push(subscription_id, *seq, &snap);
+            *seq += 1;
+            if out_tx
+                .send(crate::context::chat_frame(frame))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            *state = subscriptions::ChatDeltaState::new(agent_id, delta_encoding, projection);
+            state.seed_from_snapshot(&snap);
+            true
+        }
+        None => {
+            tracing::warn!(
+                agent = %agent_id,
+                "condensed chat settlement read failed; scheduling recovery snapshot"
+            );
+            *pending_recovery = Some(0);
+            true
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
 async fn attempt_chat_recovery(
     api: &dyn WorkspaceApi,
     agent_id: &AgentId,
     subscription_id: &str,
+    timeline: subscriptions::ChatTimelineMode,
     delta_encoding: subscriptions::DeltaEncoding,
     projection: Option<intent_core::ConversationProjection>,
     seq: &mut u64,
@@ -3147,16 +3415,18 @@ async fn attempt_chat_recovery(
     progressive_history: bool,
 ) -> bool {
     crate::context::begin_chat_history_generation();
-    let Some(mut snapshot) =
+    let Some(mut snapshot) = (if timeline == subscriptions::ChatTimelineMode::Condensed {
+        subscriptions::condensed_chat_recovery_snapshot(api, agent_id, limit).await
+    } else {
         subscriptions::chat_recovery_snapshot(api, agent_id, projection, limit).await
-    else {
+    }) else {
         tracing::warn!(
             agent = %agent_id,
             "chat recovery read failed; keeping recovery pending"
         );
         return true;
     };
-    if progressive_history {
+    if progressive_history && timeline != subscriptions::ChatTimelineMode::Condensed {
         subscriptions::stamp_history_complete(&mut snapshot, limit);
     }
     subscriptions::stamp_delta_encoding(&mut snapshot, delta_encoding);
@@ -4069,3 +4339,7 @@ mod terminal_replay_tests;
 #[cfg(test)]
 #[path = "conn_progressive_history_tests.rs"]
 mod progressive_history_tests;
+
+#[cfg(test)]
+#[path = "conn_condensed_timeline_tests.rs"]
+mod condensed_timeline_tests;

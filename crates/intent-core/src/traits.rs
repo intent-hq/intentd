@@ -2363,6 +2363,26 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// Internal condensed `chat.subscribe` settlement / `sinceSeq` resume reader
+    /// (PROTOCOL §7.1). Re-projects only the tail request scope and returns
+    /// either `{ frameKind: "timeline_delta", timelineDelta: { ... } }` when
+    /// the tail scope fits within `SLIM_PAGE_BUDGET_BYTES` (and contains
+    /// `since_seq` if provided), or `{ frameKind: "snapshot", snapshot: { ... } }`
+    /// (`resumed: false`) when a bounded reset/repage snapshot is required.
+    fn agent_get_condensed_tail_delta(
+        &self,
+        agent_id: AgentId,
+        since_seq: Option<i64>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (agent_id, since_seq, limit);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_get_condensed_tail_delta not implemented".to_string(),
+            ))
+        })
+    }
+
     /// Internal progressive subscription reader. Returns a bounded newest-first
     /// slim batch strictly before `before_seq`; it never hydrates heavy bodies.
     /// Callers emit every returned row before requesting another batch.

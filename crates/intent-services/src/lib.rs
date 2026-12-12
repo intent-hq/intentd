@@ -21005,6 +21005,10 @@ impl WorkspaceApi for Services {
             // Provider session import (§5.5 agent.importableSessions.list /
             // agent.importSession).
             caps.insert("sessionImport".into(), serde_json::json!(1));
+            // Daemon-side condensed timeline pagination (§5.5 / §7.1):
+            // `agent.getCondensedTimeline`, `agent.getCondensedGroup`, and
+            // `chat.subscribe { timeline: "condensed" }`.
+            caps.insert("condensedTimeline".into(), serde_json::json!(1));
             // Reads answer bounded pages by default (default page sizes,
             // maximums and byte budgets), so a new app pages them.
             caps.insert("boundedReads".into(), serde_json::json!(1));
@@ -33326,6 +33330,19 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             self.require_agent_member(&request.agent_id).await?;
             self.agent_get_condensed_group_op(request).await
+        })
+    }
+
+    fn agent_get_condensed_tail_delta(
+        &self,
+        agent_id: AgentId,
+        since_seq: Option<i64>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_agent_member(&agent_id).await?;
+            self.agent_get_condensed_tail_delta_op(agent_id, since_seq, limit)
+                .await
         })
     }
 
