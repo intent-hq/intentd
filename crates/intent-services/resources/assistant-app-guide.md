@@ -126,7 +126,9 @@ a specific item takes priority. Use the plus
 button in a workspace panel to create an agent when available. Closing a
 tab leaves the agent intact. Search and reopen shortcuts include active direct
 chats and their direct forks. Choose an agent name after the open tabs
-to reopen its tab. You can also focus that name and press Enter.
+to reopen its tab. With a reopen shortcut focused, use Left and Right to
+cycle through closed chats or Home and End to reach the first and last.
+Press Enter to reopen the focused chat.
 Switching agents keeps the open tabs in place. With a closable agent tab
 focused, press Delete or Ctrl+Backspace (Command+Backspace on Mac) to close
 it without retiring the agent.
