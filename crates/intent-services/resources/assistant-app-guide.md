@@ -105,7 +105,8 @@ Opening it does not grant approval.
 When you approve a workspace creation card in Bench Assistant and stay in
 the conversation, Bench opens the new workspace after a successful launch.
 If the first agent fails to start, check the card before trying again.
-The workspace may already exist. Default keeps the conversation open.
+The workspace may already exist. A later update to a declined card does not
+open a workspace automatically. Default keeps the conversation open.
 
 Bench shows Assistant
 threads and open workspace conversations as horizontal tabs. In the Assistant
