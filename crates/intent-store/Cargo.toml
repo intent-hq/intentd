@@ -1,6 +1,6 @@
 [package]
 name = "intent-store"
-version = "0.11.442"
+version = "0.11.443"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true

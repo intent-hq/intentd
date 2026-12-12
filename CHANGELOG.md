@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.443] - 2026-12-12
+
+### 🚀 Features
+
+- *(discovery)* Prewarm provider discovery caches at daemon startup ([#4407](https://github.com/intent-hq/intentd/pull/4407))
+
+### 🐛 Bug Fixes
+
+- *(remote)* Share new machine home checkout with initial agent and skip duplicate local setup ([#4406](https://github.com/intent-hq/intentd/pull/4406))
+
+
 ## [0.11.442] - 2026-12-12
 
 ### 🧪 Testing
