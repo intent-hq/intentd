@@ -510,6 +510,9 @@ CREATE TABLE IF NOT EXISTS agent_session (
     goal text,
     -- sqlite: 0200_agent_session_goal_set_by.sql
     goal_set_by text,
+    -- sqlite: 0224_agent_session_stop_reason_error.sql
+    stop_reason_error_code text,
+    stop_reason_provider_id text,
     PRIMARY KEY (tenant_id, id)
 );
 

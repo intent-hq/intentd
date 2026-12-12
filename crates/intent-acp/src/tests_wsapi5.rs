@@ -1128,6 +1128,8 @@ fn agent_lite(id: &str, name: &str, status: AgentStatus, is_responding: bool) ->
         file_blocks: None,
         stop_reason: None,
         stop_reason_timestamp: None,
+        stop_reason_error_code: None,
+        stop_reason_provider_id: None,
         session_corrupted: false,
         pending_delete_at: None,
         using_earlier_profile_settings: false,

@@ -17077,6 +17077,195 @@ async fn terminal_failure_persists_and_clears_stop_reason_timestamp() {
         Value::Null,
         "clear event carries stopReasonTimestamp: null"
     );
+    assert_eq!(
+        ev.data["stopReasonErrorCode"],
+        Value::Null,
+        "clear event carries stopReasonErrorCode: null"
+    );
+    assert_eq!(
+        ev.data["stopReasonProviderId"],
+        Value::Null,
+        "clear event carries stopReasonProviderId: null"
+    );
+}
+
+/// Persisted quota-failure classification rides on `agent:status-changed`,
+/// `agent.get`, `agent.list`, and `agent.getSession`, and clears on both store
+/// projections (omitted) and `agent:status-changed` (`null`) when `stopReason`
+/// is cleared.
+#[tokio::test]
+async fn terminal_quota_failure_persists_emits_and_clears_stop_reason_classification() {
+    let (_tmp, mgr, bus) = manager_with_bus().await;
+    let (ws, id) = (
+        WorkspaceId::from("ws-sr-quota"),
+        AgentId::from("a-sr-quota"),
+    );
+    seed_agent(&mgr, &ws, &id).await;
+
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        event_types: vec!["agent:status-changed".to_string()],
+        ..Default::default()
+    });
+    let persisted = super::persist_terminal_error_status_via_services_with_classification(
+        &mgr.services,
+        &id,
+        &ws,
+        "internal error: session/prompt failed: 429 rate_limit_error",
+        Some(super::TerminalErrorClassification::quota_exceeded(Some(
+            "codex".to_string(),
+        ))),
+    )
+    .await;
+    super::publish_terminal_error_status_via_services(&mgr.services, &id, &ws, &persisted).await;
+
+    let batch = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        sub.recv(),
+    )
+    .await
+    .expect("recv timed out")
+    .expect("subscription closed");
+    let ev = batch
+        .iter()
+        .find(|e| e.event_type == "agent:status-changed")
+        .expect("status-changed event");
+    assert_eq!(ev.data["stopReasonErrorCode"], json!("quota-exceeded"));
+    assert_eq!(ev.data["stopReasonProviderId"], json!("codex"));
+
+    // Wire projections (agent.get, agent.list, agent.getSession) all carry both fields.
+    let get_wire = serde_json::to_value(
+        mgr.services
+            .agent_get_op(id.clone(), Some(ws.clone()))
+            .await
+            .expect("agent.get"),
+    )
+    .unwrap();
+    let list_wire = serde_json::to_value(
+        mgr.services
+            .agent_list_op(ws.clone())
+            .await
+            .expect("agent.list")
+            .into_iter()
+            .find(|a| a.id == id)
+            .expect("listed"),
+    )
+    .unwrap();
+    let session_wire = serde_json::to_value(
+        mgr.services
+            .agent_get_session_op(id.clone())
+            .await
+            .expect("agent.getSession"),
+    )
+    .unwrap();
+    for wire in [&get_wire, &list_wire, &session_wire] {
+        assert_eq!(wire["stopReasonErrorCode"], json!("quota-exceeded"));
+        assert_eq!(wire["stopReasonProviderId"], json!("codex"));
+    }
+
+    // Clearing stopReason clears both columns (omitted on wire projections).
+    mgr.persist_status_with_stop_reason(
+        &id,
+        &ws,
+        AgentStatus::RuntimeIdle,
+        false,
+        Some(None),
+        true,
+    )
+    .await;
+    let cleared_wire = serde_json::to_value(
+        mgr.services
+            .agent_get_session_op(id.clone())
+            .await
+            .expect("agent.getSession after clear"),
+    )
+    .unwrap();
+    assert!(cleared_wire.get("stopReasonErrorCode").is_none());
+    assert!(cleared_wire.get("stopReasonProviderId").is_none());
+}
+
+/// Spawn-time quota failure after a provider switch (`claude-code` -> `codex`)
+/// persists `codex` (from `spawn_attempt_provider`) rather than the stale
+/// `last_turn_provider` (`claude-code`), and consumes `spawn_attempt_provider`
+/// once so both `agent:failed` and `agent:status-changed` / store agree.
+#[tokio::test]
+async fn spawn_quota_failure_persists_spawn_attempt_provider_not_last_turn_provider() {
+    let (_tmp, mgr, bus) = manager_with_bus().await;
+    let (ws, id) = (
+        WorkspaceId::from("ws-spawn-quota-persist"),
+        AgentId::from("a-spawn-quota-persist"),
+    );
+    seed_agent(&mgr, &ws, &id).await;
+    mgr.services
+        .store
+        .set_agent_session_last_turn_model(&ws, &id, Some("sonnet"), "claude-code")
+        .await
+        .expect("seed last_turn_provider");
+    mgr.spawn_attempt_provider
+        .lock()
+        .unwrap()
+        .insert(id.clone(), "codex".to_string());
+
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        event_types: vec![
+            "agent:failed".to_string(),
+            "agent:status-changed".to_string(),
+        ],
+        ..Default::default()
+    });
+    let options = super::TurnOptions::default();
+    let err = Error::Internal(
+        "session/new failed: JSON-RPC error -32603: Internal error: 429 rate_limit_error"
+            .to_string(),
+    );
+    super::handle_terminal_spawn_failure(&mgr, &id, &ws, "retry me", &options, false, &err).await;
+
+    assert!(
+        !mgr.spawn_attempt_provider.lock().unwrap().contains_key(&id),
+        "spawn_attempt_provider consumed once"
+    );
+
+    let mut failed = None;
+    let mut status_changed = None;
+    for _ in 0..10 {
+        let batch = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(2)),
+            sub.recv(),
+        )
+        .await
+        .expect("recv timed out")
+        .expect("subscription closed");
+        for ev in batch {
+            if ev.event_type == "agent:failed" {
+                failed = Some(ev.data);
+            } else if ev.event_type == "agent:status-changed" {
+                status_changed = Some(ev.data);
+            }
+        }
+        if failed.is_some() && status_changed.is_some() {
+            break;
+        }
+    }
+    let failed = failed.expect("agent:failed");
+    let status_changed = status_changed.expect("agent:status-changed");
+    assert_eq!(failed["errorCode"], json!("quota-exceeded"));
+    assert_eq!(failed["providerId"], json!("codex"));
+    assert_eq!(
+        status_changed["stopReasonErrorCode"],
+        json!("quota-exceeded")
+    );
+    assert_eq!(status_changed["stopReasonProviderId"], json!("codex"));
+
+    let session = mgr
+        .services
+        .store
+        .get_agent_session_with_transcript(&id)
+        .await
+        .expect("persisted session");
+    assert_eq!(
+        session.stop_reason_error_code.as_deref(),
+        Some("quota-exceeded")
+    );
+    assert_eq!(session.stop_reason_provider_id.as_deref(), Some("codex"));
 }
 
 /// monorepo#564 regression: `send_message` to a nonexistent agent id (e.g. a

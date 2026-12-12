@@ -4119,6 +4119,8 @@ pub const AGENT_LIST_ROW_KEYS: &[&str] = &[
     "digestTruncated",
     "stopReason",
     "stopReasonTimestamp",
+    "stopReasonErrorCode",
+    "stopReasonProviderId",
     "sessionCorrupted",
     "pendingDeleteAt",
     "retiredAt",
@@ -4838,6 +4840,17 @@ pub struct AgentSession {
     /// on both `AgentSession` and `AgentLite`; omitted when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason_timestamp: Option<String>,
+    /// Machine-readable terminal failure classification persisted alongside
+    /// `stop_reason` (currently `"quota-exceeded"` only; PROTOCOL §5.5). Set
+    /// alongside `stop_reason`, cleared wherever `stop_reason` clears (turn
+    /// begin, `agent.retry`), and omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason_error_code: Option<String>,
+    /// Exhausted provider or profile selection persisted alongside
+    /// `stop_reason_error_code` (PROTOCOL §5.5). Cleared wherever `stop_reason`
+    /// clears, and omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason_provider_id: Option<String>,
     /// Derived-on-emit corrupted/poisoned-session flag (monorepo#940): `true`
     /// when the session is parked in `error` AND the failure classifies as
     /// session-fatal (provider block or deterministic prompt rejection) or the
@@ -4968,6 +4981,8 @@ impl Default for AgentSession {
             metadata: None,
             stop_reason: None,
             stop_reason_timestamp: None,
+            stop_reason_error_code: None,
+            stop_reason_provider_id: None,
             session_corrupted: false,
             pending_delete_at: None,
             retired_at: None,
@@ -5519,6 +5534,16 @@ pub struct AgentLite {
     /// Top-level `stopReasonTimestamp`; omitted when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason_timestamp: Option<String>,
+    /// Machine-readable failure classification; see
+    /// [`AgentSession::stop_reason_error_code`]. Top-level
+    /// `stopReasonErrorCode`; omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason_error_code: Option<String>,
+    /// Exhausted provider/profile selection; see
+    /// [`AgentSession::stop_reason_provider_id`]. Top-level
+    /// `stopReasonProviderId`; omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason_provider_id: Option<String>,
     /// Derived-on-emit corrupted/poisoned-session flag (monorepo#940); see
     /// [`AgentSession::session_corrupted`]. Overlaid by the service projection
     /// (`agent.list`/`agent.get`); omitted from the wire when `false`.
@@ -5732,6 +5757,8 @@ impl AgentLite {
             file_blocks: session.file_blocks,
             stop_reason: session.stop_reason,
             stop_reason_timestamp: session.stop_reason_timestamp,
+            stop_reason_error_code: session.stop_reason_error_code,
+            stop_reason_provider_id: session.stop_reason_provider_id,
             session_corrupted: session.session_corrupted,
             pending_delete_at: session.pending_delete_at,
             using_earlier_profile_settings: false,

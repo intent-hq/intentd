@@ -102,7 +102,8 @@ pub(crate) const SESSION_COLUMNS: &str = "id, workspace_id, backend_session_id, 
     completion_report_timestamp, attention_request_kind, attention_request_reason, \
     attention_request_timestamp, delegation_depth, initial_message, context_references, image_blocks, \
     file_blocks, is_background, metadata, stop_reason, \
-    stop_reason_timestamp, reasoning_effort, effort_levels, task_graph_enabled, harness_version, \
+    stop_reason_timestamp, stop_reason_error_code, stop_reason_provider_id, \
+    reasoning_effort, effort_levels, task_graph_enabled, harness_version, \
     harness_features, retired_at, notifications_muted, pinned, permission_policy, goal, goal_set_by";
 
 /// The `FROM` clause for a full [`SESSION_COLUMNS`] read in `SQLite`. The
@@ -175,7 +176,7 @@ pub(crate) const SESSION_SUMMARY_COLUMNS: &str = "id, workspace_id, backend_sess
     specialist, task_note_id, skip_auto_commit, completion_report, completion_report_timestamp, \
     attention_request_kind, attention_request_reason, attention_request_timestamp, delegation_depth, \
     context_references, file_blocks, is_background, metadata, \
-    stop_reason, stop_reason_timestamp, reasoning_effort, \
+    stop_reason, stop_reason_timestamp, stop_reason_error_code, stop_reason_provider_id, reasoning_effort, \
     effort_levels, harness_version, harness_features, retired_at, notifications_muted, pinned, permission_policy, goal, goal_set_by";
 
 /// Top-level `metadata` keys holding prompt copies: the behavior prompt, the
@@ -1337,6 +1338,8 @@ fn bind_session_insert<'q>(
         .bind(encode_metadata(s.metadata.as_ref())?)
         .bind(&s.stop_reason)
         .bind(&s.stop_reason_timestamp)
+        .bind(&s.stop_reason_error_code)
+        .bind(&s.stop_reason_provider_id)
         .bind(&s.reasoning_effort)
         .bind(effort_levels_to_db(s.effort_levels.as_ref())?)
         .bind(i64::from(task_graph_enabled))
@@ -2848,7 +2851,53 @@ impl Store {
         updated_at: &str,
         stop_reason: Option<Option<String>>,
     ) -> Result<()> {
-        dispatch!(self, backend => backend.set_agent_session_status(workspace_id, id, status, is_active, updated_at, stop_reason).await)
+        self.set_agent_session_status_with_error_classification(
+            workspace_id,
+            id,
+            status,
+            is_active,
+            updated_at,
+            stop_reason,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::set_agent_session_status`] that also stamps the
+    /// structured terminal-failure classification (`stop_reason_error_code`,
+    /// `stop_reason_provider_id`) alongside `stop_reason`.
+    ///
+    /// Coupling matches `stop_reason_timestamp`: `stop_reason = None` leaves
+    /// all four columns untouched; `Some(None)` clears all four to `NULL`;
+    /// `Some(Some(reason))` writes `error_code` (and `provider_id` only when
+    /// `error_code` is `Some`), clearing both to `NULL` on unclassified errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    #[expect(clippy::too_many_arguments)]
+    pub async fn set_agent_session_status_with_error_classification(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        status: AgentStatus,
+        is_active: bool,
+        updated_at: &str,
+        stop_reason: Option<Option<String>>,
+        error_code: Option<&str>,
+        provider_id: Option<&str>,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.set_agent_session_status_with_error_classification(
+            workspace_id,
+            id,
+            status,
+            is_active,
+            updated_at,
+            stop_reason,
+            error_code,
+            provider_id,
+        ).await)
     }
 
     /// Refresh `updated_at` to the current timestamp whenever a message is
@@ -4671,6 +4720,7 @@ impl crate::SqliteStore {
              initial_message=?, context_references=?, image_blocks=?, file_blocks=?, \
              is_background=?, metadata={metadata_sql}, \
              stop_reason=?, stop_reason_timestamp=?, \
+             stop_reason_error_code=?, stop_reason_provider_id=?, \
              reasoning_effort_auto=CASE WHEN ? THEN 0 WHEN reasoning_effort IS ? \
                  THEN reasoning_effort_auto ELSE 0 END, \
              reasoning_effort=? \
@@ -4708,6 +4758,8 @@ impl crate::SqliteStore {
             .bind(&metadata_raw)
             .bind(&s.stop_reason)
             .bind(&s.stop_reason_timestamp)
+            .bind(&s.stop_reason_error_code)
+            .bind(&s.stop_reason_provider_id)
             // An explicit effort write, or any effort change, clears the daemon's
             // Auto-pin flag; an unrelated rewrite of the same value keeps it.
             .bind(explicit_effort)
@@ -5721,7 +5773,8 @@ impl crate::SqliteStore {
         clippy::option_option,
         reason = "same signature as the public Store method"
     )]
-    pub async fn set_agent_session_status(
+    #[expect(clippy::too_many_arguments)]
+    pub async fn set_agent_session_status_with_error_classification(
         &self,
         workspace_id: &WorkspaceId,
         id: &AgentId,
@@ -5729,6 +5782,8 @@ impl crate::SqliteStore {
         is_active: bool,
         updated_at: &str,
         stop_reason: Option<Option<String>>,
+        error_code: Option<&str>,
+        provider_id: Option<&str>,
     ) -> Result<()> {
         let mut lifecycle = self.repository_lifecycle_write().await?;
         let current = self.get_agent_session_summary(id).await?;
@@ -5739,7 +5794,7 @@ impl crate::SqliteStore {
         }
         let rows = match stop_reason {
             None => {
-                // Leave stop_reason (and its timestamp) untouched.
+                // Leave stop_reason (and its timestamp/classification) untouched.
                 sqlx::query(
                     "UPDATE agent_session SET status=?, is_active=?, updated_at=? \
                      WHERE id=? AND workspace_id=?",
@@ -5756,12 +5811,16 @@ impl crate::SqliteStore {
             }
             Some(reason) => {
                 // Set or clear stop_reason: Some(None) → NULL, Some(Some(x)) → x.
-                // stop_reason_timestamp is stamped with `updated_at` when a
-                // reason is set and cleared to NULL alongside a cleared reason.
+                // Timestamp and classification are coupled to stop_reason: set
+                // with a classified reason, cleared to NULL on clear or
+                // unclassified error.
                 let stop_reason_timestamp = reason.is_some().then_some(updated_at);
+                let stop_reason_error_code = reason.is_some().then_some(error_code).flatten();
+                let stop_reason_provider_id = stop_reason_error_code.and(provider_id);
                 sqlx::query(
                     "UPDATE agent_session SET status=?, is_active=?, updated_at=?, \
-                     stop_reason=?, stop_reason_timestamp=? \
+                     stop_reason=?, stop_reason_timestamp=?, \
+                     stop_reason_error_code=?, stop_reason_provider_id=? \
                      WHERE id=? AND workspace_id=?",
                 )
                 .bind(enum_to_db(&status)?)
@@ -5769,6 +5828,8 @@ impl crate::SqliteStore {
                 .bind(updated_at)
                 .bind(reason)
                 .bind(stop_reason_timestamp)
+                .bind(stop_reason_error_code)
+                .bind(stop_reason_provider_id)
                 .bind(&id.0)
                 .bind(&workspace_id.0)
                 .execute(self.write_pool())
@@ -6578,6 +6639,8 @@ fn map_session_row_with_heavy_cols(
         metadata,
         stop_reason: col(row, "stop_reason")?,
         stop_reason_timestamp: col(row, "stop_reason_timestamp")?,
+        stop_reason_error_code: col(row, "stop_reason_error_code")?,
+        stop_reason_provider_id: col(row, "stop_reason_provider_id")?,
         // Derived on emit by the service layer (monorepo#940); never persisted.
         session_corrupted: false,
         pending_delete_at: None,

@@ -9824,6 +9824,10 @@ impl AgentManager {
                 Some(_) => Value::String(ts.clone()),
                 None => Value::Null,
             };
+            if reason.is_none() {
+                data["stopReasonErrorCode"] = Value::Null;
+                data["stopReasonProviderId"] = Value::Null;
+            }
         }
         let event = NewEvent {
             workspace_id: workspace_id.clone(),
@@ -19758,6 +19762,23 @@ mod quota_failure_stamp_tests {
     }
 }
 
+/// Structured terminal-failure classification persisted alongside `stop_reason`
+/// and mirrored onto `agent:failed` / `agent:status-changed` (PROTOCOL §5.5 / §6.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TerminalErrorClassification {
+    pub error_code: String,
+    pub provider_id: Option<String>,
+}
+
+impl TerminalErrorClassification {
+    pub(crate) fn quota_exceeded(provider_id: Option<String>) -> Self {
+        Self {
+            error_code: QUOTA_EXCEEDED_ERROR_CODE.to_string(),
+            provider_id,
+        }
+    }
+}
+
 /// Where a quota-classified terminal failure takes its `providerId` from —
 /// the provider whose allowance actually ran out depends on WHICH step failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19773,10 +19794,42 @@ pub(crate) enum FailedProviderSource {
     SpawnAttempt,
 }
 
+/// Resolve the terminal failure's machine-readable classification ONCE per
+/// failure so `persist_terminal_error_status`, `agent:failed`, and
+/// `agent:status-changed` agree on the exact `(error_code, provider_id)` pair.
+///
+/// Always consumes `spawn_attempt_provider` on `SpawnAttempt` (quota or not)
+/// so no record outlives its attempt.
+async fn resolve_terminal_error_classification(
+    mgr: &AgentManager,
+    agent_id: &AgentId,
+    workspace_id: &WorkspaceId,
+    error_msg: &str,
+    provider_source: FailedProviderSource,
+) -> Option<TerminalErrorClassification> {
+    let spawn_attempt = match provider_source {
+        FailedProviderSource::SpawnAttempt => {
+            mgr.spawn_attempt_provider.lock().unwrap().remove(agent_id)
+        }
+        FailedProviderSource::CommittedTurn => None,
+    };
+    if !intent_acp::message_is_quota_exceeded(error_msg) {
+        return None;
+    }
+    let provider_id = match provider_source {
+        FailedProviderSource::CommittedTurn => {
+            crate::agent_session::session_provider_id(&mgr.services, workspace_id, agent_id).await
+        }
+        FailedProviderSource::SpawnAttempt => spawn_attempt,
+    };
+    Some(TerminalErrorClassification::quota_exceeded(provider_id))
+}
+
 /// Publish the terminal `agent:failed` + `agent:stream:end` event pair for a
 /// failure the streaming path did NOT already surface. The error message
 /// deliberately excludes recent stderr to avoid leaking secrets (API keys,
 /// tokens, file paths) to subscribed clients; stderr stays server-side in logs.
+#[cfg(test)]
 async fn publish_terminal_failure_events(
     mgr: &AgentManager,
     agent_id: &AgentId,
@@ -19784,6 +19837,35 @@ async fn publish_terminal_failure_events(
     error_msg: &str,
     turn_id: Option<&str>,
     provider_source: FailedProviderSource,
+    authorization: Option<&intent_core::execution::ExecutionAuthorizationFailure>,
+) {
+    let classification = resolve_terminal_error_classification(
+        mgr,
+        agent_id,
+        workspace_id,
+        error_msg,
+        provider_source,
+    )
+    .await;
+    publish_terminal_failure_events_with_classification(
+        mgr,
+        agent_id,
+        workspace_id,
+        error_msg,
+        turn_id,
+        classification.as_ref(),
+        authorization,
+    )
+    .await;
+}
+
+async fn publish_terminal_failure_events_with_classification(
+    mgr: &AgentManager,
+    agent_id: &AgentId,
+    workspace_id: &WorkspaceId,
+    error_msg: &str,
+    turn_id: Option<&str>,
+    classification: Option<&TerminalErrorClassification>,
     authorization: Option<&intent_core::execution::ExecutionAuthorizationFailure>,
 ) {
     use intent_core::events::{AGENT_FAILED, AGENT_STREAM_END};
@@ -19805,33 +19887,9 @@ async fn publish_terminal_failure_events(
         failed_data["turnId"] = json!(tid);
         end_data["turnId"] = json!(tid);
     }
-    // Same additive quota signal the streaming path stamps, so the two
-    // `agent:failed` publishers agree on the wire shape. Classified from the
-    // flattened text rather than an `AcpError`: by the time a failure reaches
-    // this publisher it has been through the `session/prompt failed: …` wrap
-    // boundary (or was never an ACP error at all — a spawn or a pre-turn
-    // persist failure), and the message-level classifier is the only surface
-    // left. The committed-turn store read is deliberately inside the branch: a
-    // terminal failure that is not a quota rejection costs exactly what it did
-    // before. A spawn-attempt record is consumed on EVERY failed spawn, quota
-    // or not: the terminal publisher runs once per failed attempt, and a
-    // record that outlived its attempt must not linger for an agent that is
-    // never retried nor be able to label an unrelated later failure.
-    let spawn_attempt = match provider_source {
-        FailedProviderSource::SpawnAttempt => {
-            mgr.spawn_attempt_provider.lock().unwrap().remove(agent_id)
-        }
-        FailedProviderSource::CommittedTurn => None,
-    };
-    if intent_acp::message_is_quota_exceeded(error_msg) {
-        let provider_id = match provider_source {
-            FailedProviderSource::CommittedTurn => {
-                crate::agent_session::session_provider_id(&mgr.services, workspace_id, agent_id)
-                    .await
-            }
-            FailedProviderSource::SpawnAttempt => spawn_attempt,
-        };
-        stamp_quota_failure(&mut failed_data, provider_id.as_deref());
+    if let Some(c) = classification {
+        debug_assert_eq!(c.error_code, QUOTA_EXCEEDED_ERROR_CODE);
+        stamp_quota_failure(&mut failed_data, c.provider_id.as_deref());
     }
     crate::agent_session::trace_stream_lifecycle(
         turn_id,
@@ -19892,6 +19950,9 @@ pub(crate) struct PersistedTerminalError {
     /// Whether the failure classifies the session as corrupted/poisoned
     /// (monorepo#940), surfaced as `sessionCorrupted` on the wire.
     session_corrupted: bool,
+    /// Structured terminal-failure classification persisted alongside
+    /// `stop_reason` (PROTOCOL §5.5 / §6.5).
+    classification: Option<TerminalErrorClassification>,
     /// Timestamp persisted as `stop_reason_timestamp` alongside the status.
     ts: String,
     /// Whether the store write landed; `agent:status-changed` is only
@@ -19911,6 +19972,23 @@ pub(crate) async fn persist_terminal_error_status_via_services(
     agent_id: &AgentId,
     workspace_id: &WorkspaceId,
     error_text: &str,
+) -> PersistedTerminalError {
+    persist_terminal_error_status_via_services_with_classification(
+        services,
+        agent_id,
+        workspace_id,
+        error_text,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn persist_terminal_error_status_via_services_with_classification(
+    services: &Services,
+    agent_id: &AgentId,
+    workspace_id: &WorkspaceId,
+    error_text: &str,
+    classification: Option<TerminalErrorClassification>,
 ) -> PersistedTerminalError {
     // monorepo#840: record the identical-failure streak BEFORE persisting so
     // `session_poisoned` sees a consistent (status, streak) pair as soon as
@@ -19941,13 +20019,17 @@ pub(crate) async fn persist_terminal_error_status_via_services(
     }
     let status_persisted = match services
         .store
-        .set_agent_session_status(
+        .set_agent_session_status_with_error_classification(
             workspace_id,
             agent_id,
             AgentStatus::Error,
             false,
             &ts,
             Some(Some(error_text.to_string())),
+            classification.as_ref().map(|c| c.error_code.as_str()),
+            classification
+                .as_ref()
+                .and_then(|c| c.provider_id.as_deref()),
         )
         .await
     {
@@ -19961,6 +20043,7 @@ pub(crate) async fn persist_terminal_error_status_via_services(
         error_text: error_text.to_string(),
         streak,
         session_corrupted,
+        classification,
         ts,
         status_persisted,
     }
@@ -19974,9 +20057,26 @@ async fn persist_terminal_error_status(
     workspace_id: &WorkspaceId,
     error_text: &str,
 ) -> PersistedTerminalError {
-    mgr.note_saving_status(agent_id, AgentStatus::Error);
-    persist_terminal_error_status_via_services(&mgr.services, agent_id, workspace_id, error_text)
+    persist_terminal_error_status_with_classification(mgr, agent_id, workspace_id, error_text, None)
         .await
+}
+
+async fn persist_terminal_error_status_with_classification(
+    mgr: &AgentManager,
+    agent_id: &AgentId,
+    workspace_id: &WorkspaceId,
+    error_text: &str,
+    classification: Option<TerminalErrorClassification>,
+) -> PersistedTerminalError {
+    mgr.note_saving_status(agent_id, AgentStatus::Error);
+    persist_terminal_error_status_via_services_with_classification(
+        &mgr.services,
+        agent_id,
+        workspace_id,
+        error_text,
+        classification,
+    )
+    .await
 }
 
 /// Publish the canonical Error transition only after its store write landed.
@@ -19994,8 +20094,9 @@ pub(crate) async fn publish_terminal_error_status_via_services(
     // Emit agent:status-changed with stopReason + stopReasonTimestamp so live
     // subscribers get the canonical fields (the timestamp matches the value
     // persisted alongside stop_reason by `set_agent_session_status`).
-    // `sessionCorrupted: true` is included only when the failure classifies as
-    // corrupted/poisoned (absent otherwise, matching the serialized projections).
+    // `sessionCorrupted: true` and `stopReasonErrorCode` /
+    // `stopReasonProviderId` are included only when classified (absent
+    // otherwise, matching the serialized projections).
     let mut data = json!({
         "agentId": agent_id.0,
         "status": "error",
@@ -20005,6 +20106,12 @@ pub(crate) async fn publish_terminal_error_status_via_services(
     });
     if error.session_corrupted {
         data["sessionCorrupted"] = json!(true);
+    }
+    if let Some(c) = error.classification.as_ref() {
+        data["stopReasonErrorCode"] = json!(c.error_code);
+        if let Some(provider_id) = c.provider_id.as_deref() {
+            data["stopReasonProviderId"] = json!(provider_id);
+        }
     }
     let event = NewEvent {
         workspace_id: workspace_id.clone(),
@@ -20466,14 +20573,29 @@ async fn handle_terminal_spawn_failure(
     // Durable-before-observable (monorepo#2009): the Error + stop_reason store
     // write completes before the terminal pair reaches the bus, so a client
     // reading agent.getSession on agent:stream:end sees the persisted `error`.
-    let persist = persist_terminal_error_status(mgr, agent_id, workspace_id, &error_text).await;
-    publish_terminal_failure_events(
+    let classification = resolve_terminal_error_classification(
+        mgr,
+        agent_id,
+        workspace_id,
+        &error_text,
+        FailedProviderSource::SpawnAttempt,
+    )
+    .await;
+    let persist = persist_terminal_error_status_with_classification(
+        mgr,
+        agent_id,
+        workspace_id,
+        &error_text,
+        classification.clone(),
+    )
+    .await;
+    publish_terminal_failure_events_with_classification(
         mgr,
         agent_id,
         workspace_id,
         &error_text,
         options.turn_id.as_deref(),
-        FailedProviderSource::SpawnAttempt,
+        classification.as_ref(),
         error.execution_authorization(),
     )
     .await;
@@ -20519,13 +20641,13 @@ async fn handle_drain_persist_failure(
     // Durable-before-observable (monorepo#2009): persist Error + stop_reason
     // before the terminal pair reaches the bus.
     let persist = persist_terminal_error_status(mgr, agent_id, workspace_id, &error_text).await;
-    publish_terminal_failure_events(
+    publish_terminal_failure_events_with_classification(
         mgr,
         agent_id,
         workspace_id,
         &error_text,
         options.turn_id.as_deref(),
-        FailedProviderSource::CommittedTurn,
+        None,
         None,
     )
     .await;
@@ -21370,7 +21492,24 @@ async fn handle_terminal_turn_failure(
     // skip the new failure's own persist or mis-describe it on the wire.
     let persist = match mgr.services.take_pending_terminal_error(agent_id) {
         Some(precomputed) if precomputed.error_text == error_text => precomputed,
-        _ => persist_terminal_error_status(mgr, agent_id, workspace_id, &error_text).await,
+        _ => {
+            let classification = resolve_terminal_error_classification(
+                mgr,
+                agent_id,
+                workspace_id,
+                &error_text,
+                FailedProviderSource::CommittedTurn,
+            )
+            .await;
+            persist_terminal_error_status_with_classification(
+                mgr,
+                agent_id,
+                workspace_id,
+                &error_text,
+                classification,
+            )
+            .await
+        }
     };
     // A terminal failure ends the turn — surface an attention request the
     // failed turn raised mid-flight before the failed pair reaches the bus
@@ -21380,13 +21519,13 @@ async fn handle_terminal_turn_failure(
         .flush_deferred_attention(agent_id, workspace_id)
         .await;
     if !turn_failure_events_already_emitted(error) {
-        publish_terminal_failure_events(
+        publish_terminal_failure_events_with_classification(
             mgr,
             agent_id,
             workspace_id,
             &error_text,
             options.turn_id.as_deref(),
-            FailedProviderSource::CommittedTurn,
+            persist.classification.as_ref(),
             error.execution_authorization(),
         )
         .await;

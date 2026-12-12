@@ -6344,11 +6344,17 @@ impl Services {
                 let fallback = Error::Internal(format!("session/prompt failed: {e}"));
                 let wrapped = prompt_actionable_error.as_ref().unwrap_or(&fallback);
                 if !crate::agent_manager::prompt_cancellation_error(wrapped) {
-                    let persist = crate::agent_manager::persist_terminal_error_status_via_services(
+                    let classification = prompt_quota_failure.then(|| {
+                        crate::agent_manager::TerminalErrorClassification::quota_exceeded(
+                            prompt_quota_provider.clone(),
+                        )
+                    });
+                    let persist = crate::agent_manager::persist_terminal_error_status_via_services_with_classification(
                         self,
                         agent_id,
                         workspace_id,
                         &wrapped.to_string(),
+                        classification,
                     )
                     .await;
                     self.stash_pending_terminal_error(agent_id, persist);
