@@ -81,6 +81,10 @@ With multiple panels open, select Zoom Panel in a Bench panel header to
 hide the other panels without closing their tabs. Select Unzoom Panel to
 restore the split.
 
+Save browser forms before closing the window that opened the page.
+In the standard desktop browser mode, another window can reopen the URL
+with a fresh document. Unsubmitted text and scroll position can be lost.
+
 Use the microphone in Bench to review a voice request before sending it to
 Assistant. Record again to retry. Clear context to omit the current workspace and tab references.
 You can set a desktop shortcut in the voice panel or leave it empty to disable it.
