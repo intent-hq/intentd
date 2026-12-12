@@ -2266,6 +2266,9 @@ async fn cmd_serve_owned(
     let resume_test_default = parse_resume_test_default(std::env::var_os(
         intent_core::settings_file::RESUME_ON_START_TEST_DEFAULT_ENV,
     ))?;
+    let provider_discovery_prewarm_test_override = parse_provider_discovery_prewarm_test_override(
+        std::env::var_os(intent_services::PROVIDER_DISCOVERY_PREWARM_TEST_ENV),
+    )?;
     // Startup flag/env pins (§9.8 precedence: defaults < config.toml < pins):
     // pinned keys take the flag value, report origin `flag` on the wire,
     // reject `settings.update`, and ignore the file value on live-reload. An
@@ -3443,6 +3446,13 @@ async fn cmd_serve_owned(
             services.prewarm_repository_metadata().await;
         })
     };
+    let provider_discovery_prewarm = spawn_provider_discovery_prewarm(
+        daemon_mode,
+        provider_discovery_prewarm_test_override,
+        services.clone(),
+        bootstrap.dispatch.clone(),
+        startup_stopping.clone(),
+    );
     #[cfg(unix)]
     let startup_recovery = {
         let services = services.clone();
@@ -3599,6 +3609,10 @@ async fn cmd_serve_owned(
     reverse_registry.begin_shutdown();
     repository_metadata_prewarm.abort();
     let _ = repository_metadata_prewarm.await;
+    if let Some(provider_discovery_prewarm) = provider_discovery_prewarm {
+        provider_discovery_prewarm.abort();
+        let _ = provider_discovery_prewarm.await;
+    }
     // The shutdown cause is latched by now; retire the sitter handshake tasks
     // FIRST, before any teardown await (the tunnel stop below can block for
     // its whole address timeout), so no idle-update SIGUSR2 goes out to the
@@ -8355,6 +8369,85 @@ async fn report_context_engine() {
     }
 }
 
+/// Parse [`intent_services::PROVIDER_DISCOVERY_PREWARM_TEST_ENV`] (test-only;
+/// production never sets it). Unset → `None` (follow daemon mode). `"on"` →
+/// `Some(true)`, `"off"` → `Some(false)`; any other value fails startup so a
+/// typo in a test harness cannot silently re-enable background CLI probes.
+fn parse_provider_discovery_prewarm_test_override(
+    raw: Option<std::ffi::OsString>,
+) -> anyhow::Result<Option<bool>> {
+    use intent_services::PROVIDER_DISCOVERY_PREWARM_TEST_ENV;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.to_str() {
+        Some("on") => Ok(Some(true)),
+        Some("off") => Ok(Some(false)),
+        _ => anyhow::bail!(
+            "{PROVIDER_DISCOVERY_PREWARM_TEST_ENV}={} is invalid; expected on or off",
+            raw.display()
+        ),
+    }
+}
+
+/// Whether `intentd serve` should spawn the post-bind provider discovery
+/// prewarm. Orchestrator mode runs no local providers and answers
+/// `host.providerDiscovery` with an empty list, so it always skips prewarming.
+/// Regular and node modes prewarm unless the hermetic test seam pinned it off.
+fn should_prewarm_provider_discovery(
+    daemon_mode: intent_core::settings_file::DaemonMode,
+    test_override: Option<bool>,
+) -> bool {
+    if daemon_mode == intent_core::settings_file::DaemonMode::Orchestrator {
+        return false;
+    }
+    test_override.unwrap_or(true)
+}
+
+async fn run_provider_discovery_prewarm_after<R, F, Fut>(
+    ready: R,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+    run_prewarm: F,
+) where
+    R: std::future::Future<Output = ()>,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        _ = stopping.wait_for(|stop| *stop) => return,
+        () = ready => {},
+    }
+    let prewarm = Box::pin(run_prewarm());
+    tokio::select! {
+        biased;
+        _ = stopping.wait_for(|stop| *stop) => {
+            tracing::debug!("provider discovery startup prewarm cancelled on shutdown");
+        }
+        () = prewarm => {
+            tracing::debug!("provider discovery startup prewarm complete");
+        }
+    }
+}
+
+fn spawn_provider_discovery_prewarm(
+    daemon_mode: intent_core::settings_file::DaemonMode,
+    test_override: Option<bool>,
+    services: Services,
+    dispatch: intent_transport::startup::StartupDispatch,
+    stopping: tokio::sync::watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !should_prewarm_provider_discovery(daemon_mode, test_override) {
+        return None;
+    }
+    Some(intent_core::spawn_daemon(Box::pin(async move {
+        run_provider_discovery_prewarm_after(dispatch.retired(), stopping, move || async move {
+            services.prewarm_provider_discovery().await;
+        })
+        .await;
+    })))
+}
+
 /// Parse [`intent_core::settings_file::RESUME_ON_START_TEST_DEFAULT_ENV`]
 /// (test-only; production never sets it). Unset → `None`. A value that is
 /// not exactly `auto` / `on` / `off` (or is not UTF-8) is a startup error:
@@ -11134,6 +11227,125 @@ for line in sys.stdin:
         use intent_core::settings_file::ResumeInterruptedOnStart as R;
         assert!(should_resume_on_start(false, false, R::Auto, false));
         assert!(!should_resume_on_start(false, false, R::Auto, true));
+    }
+
+    #[test]
+    fn provider_discovery_prewarm_test_override_parse_and_mode_policy() {
+        use intent_core::settings_file::DaemonMode;
+        assert_eq!(
+            parse_provider_discovery_prewarm_test_override(None).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_provider_discovery_prewarm_test_override(Some("on".into())).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            parse_provider_discovery_prewarm_test_override(Some("off".into())).unwrap(),
+            Some(false)
+        );
+        for raw in ["", "ON", "OFF", "true", "false", "1", "0"] {
+            let err = parse_provider_discovery_prewarm_test_override(Some(raw.into())).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(intent_services::PROVIDER_DISCOVERY_PREWARM_TEST_ENV),
+                "{err}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            assert!(
+                parse_provider_discovery_prewarm_test_override(Some(OsString::from_vec(vec![
+                    0x6f, 0xff
+                ])))
+                .is_err()
+            );
+        }
+
+        assert!(should_prewarm_provider_discovery(DaemonMode::Regular, None));
+        assert!(should_prewarm_provider_discovery(DaemonMode::Node, None));
+        assert!(!should_prewarm_provider_discovery(
+            DaemonMode::Orchestrator,
+            None
+        ));
+        assert!(!should_prewarm_provider_discovery(
+            DaemonMode::Orchestrator,
+            Some(true)
+        ));
+        assert!(!should_prewarm_provider_discovery(
+            DaemonMode::Regular,
+            Some(false)
+        ));
+        assert!(!should_prewarm_provider_discovery(
+            DaemonMode::Node,
+            Some(false)
+        ));
+        assert!(should_prewarm_provider_discovery(
+            DaemonMode::Regular,
+            Some(true)
+        ));
+        assert!(should_prewarm_provider_discovery(
+            DaemonMode::Node,
+            Some(true)
+        ));
+    }
+
+    #[tokio::test]
+    async fn provider_discovery_prewarm_cancels_before_readiness_and_mid_flight() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // 1. Cancelled before readiness: prewarm closure never executes.
+        let ran = Arc::new(AtomicBool::new(false));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let ran_clone = Arc::clone(&ran);
+        let prewarm = run_provider_discovery_prewarm_after(
+            std::future::pending::<()>(),
+            stop_rx,
+            move || async move {
+                ran_clone.store(true, Ordering::SeqCst);
+            },
+        );
+        stop_tx.send_replace(true);
+        prewarm.await;
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "cancelled boot must never start provider discovery prewarm"
+        );
+
+        // 2. Cancelled mid-flight: in-flight future is dropped cleanly.
+        let ran = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pause = intentd_test_support::PausePoint::new("provider-discovery-prewarm-shutdown");
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let prewarm = {
+            let ran = Arc::clone(&ran);
+            let dropped = Arc::clone(&dropped);
+            let pause = Arc::clone(&pause);
+            run_provider_discovery_prewarm_after(async {}, stop_rx, move || async move {
+                let _guard = DropFlag(dropped);
+                ran.store(true, Ordering::SeqCst);
+                pause.pause().await;
+            })
+        };
+        tokio::pin!(prewarm);
+        pause.reached(&mut prewarm).await;
+        assert!(ran.load(Ordering::SeqCst));
+        assert!(!dropped.load(Ordering::SeqCst));
+        stop_tx.send_replace(true);
+        prewarm.await;
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "shutdown must cancel and drop the in-flight prewarm future"
+        );
     }
 
     #[test]

@@ -43110,6 +43110,222 @@ mod provider_discovery_payload {
             );
         }
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prewarm_provider_discovery_skips_orchestrator_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::tests::test_tempdir("prewarm-orchestrator-");
+        let log = dir.path().join("auggie.runs");
+        let auggie = dir.path().join("auggie");
+        std::fs::write(
+            &auggie,
+            format!(
+                "#!/bin/sh\necho x >> '{}'\necho {}\n",
+                log.display(),
+                intent_providers::AUGGIE_CLI_MIN_VERSION
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&auggie, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!("[providers.paths]\nauggie = \"{}\"\n", auggie.display()),
+        )
+        .unwrap();
+        let store = super::Store::open(&dir.path().join("intentd.db"))
+            .await
+            .unwrap();
+        let registry = std::sync::Arc::new(crate::SettingsRegistry::load(&cfg).unwrap());
+        let services = super::Services::new_isolated(store)
+            .with_settings_registry(registry)
+            .with_orchestrator_mode(true);
+
+        services.prewarm_provider_discovery().await;
+
+        assert!(
+            !log.exists(),
+            "orchestrator mode must skip provider discovery prewarming"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prewarm_provider_discovery_populates_probe_caches_for_first_rpc() {
+        use std::fmt::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::tests::test_tempdir("prewarm-caches-");
+        let log_for = |name: &str| dir.path().join(format!("{name}.runs"));
+        let write_bin = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let auggie = write_bin(
+            "auggie",
+            &format!(
+                "echo x >> '{}'\necho '0.35.0 (commit 9a7f3836)'\n",
+                log_for("auggie").display()
+            ),
+        );
+        let opencode = write_bin(
+            "opencode",
+            &format!(
+                "echo x >> '{}'\necho 1.18.18\n",
+                log_for("opencode").display()
+            ),
+        );
+        let cursor = write_bin(
+            intent_providers::cursor::CURSOR_COMMAND,
+            &format!(
+                "echo x >> '{}'\necho 2026.11.05-86047df\n",
+                log_for("cursor").display()
+            ),
+        );
+        let dsh = write_bin(
+            intent_providers::dsh::COMMAND,
+            &format!(
+                "if [ \"$1\" = --version ]; then\n  echo x >> '{}'\n  echo 0.2.2-rc.5\nelse\n  echo x >> '{}'\n  cat \"$4\"\nfi\n",
+                log_for("dsh-version").display(),
+                log_for("dsh-dump").display()
+            ),
+        );
+
+        let mut config = String::from("[providers.paths]\n");
+        for (key, bin) in [("opencode", &opencode), ("cursor", &cursor), ("dsh", &dsh)] {
+            writeln!(config, "{key} = \"{}\"", bin.display()).unwrap();
+        }
+        // Exercise `context.auggiePath` precedence so prewarm and
+        // `execution_provider_paths` are proven to build the same override map.
+        writeln!(config, "\n[context]\nauggiePath = \"{}\"", auggie.display()).unwrap();
+
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(&cfg, config).unwrap();
+        let store = super::Store::open(&dir.path().join("intentd.db"))
+            .await
+            .unwrap();
+        let registry = std::sync::Arc::new(crate::SettingsRegistry::load(&cfg).unwrap());
+        let services = super::Services::new_isolated(store).with_settings_registry(registry);
+
+        services.prewarm_provider_discovery().await;
+
+        let runs = |name: &str| {
+            std::fs::read_to_string(log_for(name))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        for name in ["auggie", "opencode", "cursor", "dsh-version", "dsh-dump"] {
+            assert_eq!(
+                runs(name),
+                1,
+                "prewarm must populate `{name}` before the first RPC"
+            );
+        }
+
+        let rpc_paths = intent_core::with_caller(intent_core::Caller::Daemon, async {
+            intent_core::WorkspaceApi::execution_provider_paths(&services)
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(rpc_paths, services.effective_provider_paths());
+
+        let payload = crate::discover_providers_for_rpc(rpc_paths).await;
+        assert_eq!(
+            row(&payload, "auggie")["cliVersion"],
+            "0.35.0 (commit 9a7f3836)"
+        );
+        assert_eq!(row(&payload, "opencode")["cliVersion"], "1.18.18");
+        assert_eq!(row(&payload, "cursor")["cliVersion"], "2026.11.05-86047df");
+        assert_eq!(row(&payload, "dsh")["cliVersion"], "0.2.2-rc.5");
+
+        for name in ["auggie", "opencode", "cursor", "dsh-version", "dsh-dump"] {
+            assert_eq!(
+                runs(name),
+                1,
+                "first host.providerDiscovery RPC must reuse prewarmed `{name}` cache"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prewarm_and_concurrent_rpc_coalesce_via_single_flight() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let single_flight = Arc::new(crate::discovery_cache::AsyncSingleFlight::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pause = intentd_test_support::PausePoint::new("provider-discovery-prewarm");
+        let paths = HashMap::from([("auggie".to_string(), "/fake/auggie".to_string())]);
+
+        let prewarm = {
+            let sf = Arc::clone(&single_flight);
+            let calls = Arc::clone(&calls);
+            let pause = Arc::clone(&pause);
+            let paths = paths.clone();
+            async move {
+                crate::discover_providers_with_single_flight(&sf, paths, |_| async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    pause.pause().await;
+                    serde_json::json!({ "run": n })
+                })
+                .await
+            }
+        };
+        tokio::pin!(prewarm);
+        pause.reached(&mut prewarm).await;
+
+        let concurrent_rpc = {
+            let sf = Arc::clone(&single_flight);
+            let calls = Arc::clone(&calls);
+            let paths = paths.clone();
+            async move {
+                crate::discover_providers_with_single_flight(&sf, paths, |_| async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    serde_json::json!({ "run": n })
+                })
+                .await
+            }
+        };
+        tokio::pin!(concurrent_rpc);
+        // Let the concurrent RPC attach to prewarm's in-flight cell before release.
+        tokio::select! {
+            biased;
+            res = &mut concurrent_rpc => {
+                panic!("concurrent RPC must wait on in-flight prewarm, got {res}");
+            }
+            () = tokio::task::yield_now() => {}
+        }
+        pause.release();
+
+        let (prewarm_res, rpc_res) = tokio::join!(prewarm, concurrent_rpc);
+        assert_eq!(prewarm_res, serde_json::json!({ "run": 1 }));
+        assert_eq!(
+            rpc_res, prewarm_res,
+            "concurrent RPC must coalesce onto the same in-flight prewarm run"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A sequential call after completion must start fresh so mutable
+        // sidecar version files (e2e_wss_agent_set_model) remain visible.
+        let seq_calls = Arc::clone(&calls);
+        let sequential =
+            crate::discover_providers_with_single_flight(&single_flight, paths, |_| async move {
+                let n = seq_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                serde_json::json!({ "run": n })
+            })
+            .await;
+        assert_eq!(sequential, serde_json::json!({ "run": 2 }));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 }
 
 /// Default-provider settings self-heal (monorepo#3044,

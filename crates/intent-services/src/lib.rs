@@ -5340,6 +5340,44 @@ impl Services {
         }
     }
 
+    /// Effective `providers.paths` overrides (with `context.auggiePath`
+    /// precedence for `auggie`), skipping blank values. Shared by
+    /// `WorkspaceApi::execution_provider_paths` and startup discovery prewarm
+    /// so both build the exact same `AsyncSingleFlight` key.
+    pub(crate) fn effective_provider_paths(&self) -> HashMap<String, String> {
+        let settings = self.effective_settings();
+        let mut paths: HashMap<String, String> = settings
+            .providers
+            .paths
+            .into_iter()
+            .filter(|(_, path)| !path.trim().is_empty())
+            .collect();
+        if let Some(path) = settings
+            .context
+            .auggie_path
+            .filter(|p| !p.trim().is_empty())
+        {
+            paths.insert("auggie".into(), path);
+        }
+        paths
+    }
+
+    /// Warm the `host.providerDiscovery` probe caches once after daemon
+    /// startup using the effective `providers.paths` settings.
+    ///
+    /// Routes through [`discover_providers_for_rpc`] so an early concurrent
+    /// client RPC coalesces onto the same in-flight run via
+    /// `AsyncSingleFlight` instead of probing twice, without adding a
+    /// post-completion full-response cache or running default-provider
+    /// self-heal. Skipped in orchestrator mode (no local providers).
+    pub async fn prewarm_provider_discovery(&self) {
+        if self.orchestrator_mode() {
+            return;
+        }
+        let provider_paths = self.effective_provider_paths();
+        let _ = Box::pin(discover_providers_for_rpc(provider_paths)).await;
+    }
+
     /// Spawn a background task to backfill `repository_owner` / `repository_name`
     /// for active workspaces with a local `repositoryPath` and missing owner/name.
     /// Non-blocking for the caller; each workspace is probed at most once per
@@ -21206,21 +21244,7 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             self.require_host_execution("host.providerDiscovery")
                 .await?;
-            let settings = self.effective_settings();
-            let mut paths: HashMap<String, String> = settings
-                .providers
-                .paths
-                .into_iter()
-                .filter(|(_, path)| !path.trim().is_empty())
-                .collect();
-            if let Some(path) = settings
-                .context
-                .auggie_path
-                .filter(|p| !p.trim().is_empty())
-            {
-                paths.insert("auggie".into(), path);
-            }
-            Ok(paths)
+            Ok(self.effective_provider_paths())
         })
     }
 
@@ -41814,42 +41838,72 @@ pub fn discover_providers_with_npx_overrides<S: std::hash::BuildHasher + Sync>(
     discovery_payload(&HostDiscovery, provider_paths)
 }
 
-/// Full `host.providerDiscovery` RPC payload: coalesces concurrent in-flight
-/// requests sharing the same `providers.paths` overrides and runs the blocking
-/// discovery probes concurrently with the async Codex/Claude CLI checks.
-pub async fn discover_providers_for_rpc<S: std::hash::BuildHasher + Send + Sync + 'static>(
-    provider_paths: std::collections::HashMap<String, String, S>,
-) -> serde_json::Value {
+/// Test-only env seam governing post-bind startup prewarming of provider
+/// discovery caches (`"on"` / `"off"`; unset follows daemon mode). Hermetic
+/// test daemons pin this to `"off"` so unrelated e2e suites do not spawn
+/// background CLI probes or race with mutable fake binaries; prewarm tests opt
+/// back in explicitly. Production never sets it.
+pub const PROVIDER_DISCOVERY_PREWARM_TEST_ENV: &str = "INTENTD_TEST_PROVIDER_DISCOVERY_PREWARM";
+
+fn discovery_single_flight() -> &'static discovery_cache::AsyncSingleFlight<
+    std::collections::BTreeMap<String, String>,
+    serde_json::Value,
+> {
     static IN_FLIGHT: std::sync::OnceLock<
         discovery_cache::AsyncSingleFlight<
             std::collections::BTreeMap<String, String>,
             serde_json::Value,
         >,
     > = std::sync::OnceLock::new();
+    IN_FLIGHT.get_or_init(discovery_cache::AsyncSingleFlight::new)
+}
+
+async fn discover_providers_with_single_flight<S, F, Fut>(
+    single_flight: &discovery_cache::AsyncSingleFlight<
+        std::collections::BTreeMap<String, String>,
+        serde_json::Value,
+    >,
+    provider_paths: std::collections::HashMap<String, String, S>,
+    compute: F,
+) -> serde_json::Value
+where
+    S: std::hash::BuildHasher + Send + Sync + 'static,
+    F: FnOnce(std::collections::HashMap<String, String, S>) -> Fut,
+    Fut: std::future::Future<Output = serde_json::Value>,
+{
     let key = discovery_cache::provider_paths_key(&provider_paths);
-    IN_FLIGHT
-        .get_or_init(discovery_cache::AsyncSingleFlight::new)
-        .run(
-            key,
-            Box::pin(async move {
-                let (blocking, installed_clis) = tokio::join!(
-                    tokio::task::spawn_blocking(move || {
-                        discover_providers_with_npx_overrides(&provider_paths)
-                    }),
-                    provider_cli::probe_installed_clis(),
-                );
-                let mut result = blocking.unwrap_or_else(|_| {
-                    serde_json::json!({
-                        "providers": [],
-                        "npx": { "resolvedPath": null, "version": null, "versionOk": false }
-                    })
-                });
-                provider_cli::apply_installed_cli_versions(&mut result, Some(&installed_clis))
-                    .await;
-                result
-            }),
-        )
+    single_flight
+        .run(key, Box::pin(compute(provider_paths)))
         .await
+}
+
+/// Full `host.providerDiscovery` RPC payload: coalesces concurrent in-flight
+/// requests sharing the same `providers.paths` overrides and runs the blocking
+/// discovery probes concurrently with the async Codex/Claude CLI checks.
+pub async fn discover_providers_for_rpc<S: std::hash::BuildHasher + Send + Sync + 'static>(
+    provider_paths: std::collections::HashMap<String, String, S>,
+) -> serde_json::Value {
+    discover_providers_with_single_flight(
+        discovery_single_flight(),
+        provider_paths,
+        |provider_paths| async move {
+            let (blocking, installed_clis) = tokio::join!(
+                tokio::task::spawn_blocking(move || {
+                    discover_providers_with_npx_overrides(&provider_paths)
+                }),
+                provider_cli::probe_installed_clis(),
+            );
+            let mut result = blocking.unwrap_or_else(|_| {
+                serde_json::json!({
+                    "providers": [],
+                    "npx": { "resolvedPath": null, "version": null, "versionOk": false }
+                })
+            });
+            provider_cli::apply_installed_cli_versions(&mut result, Some(&installed_clis)).await;
+            result
+        },
+    )
+    .await
 }
 
 /// [`discover_providers_with_npx_overrides`] against any [`DiscoveryHost`].

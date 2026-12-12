@@ -179,6 +179,7 @@ where
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.retain(|_, weak| weak.strong_count() > 0);
             if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+                tracing::debug!("coalescing concurrent provider discovery onto in-flight run");
                 existing
             } else {
                 let cell = Arc::new(tokio::sync::OnceCell::new());

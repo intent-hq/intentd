@@ -380,6 +380,10 @@ const STEPS: &[(&str, Step)] = &[
         "services.prewarm_repository_metadata",
         Wired("prewarm_repository_metadata"),
     ),
+    (
+        "spawn_provider_discovery_prewarm",
+        Refused("an orchestrator runs no local providers and answers host.providerDiscovery with an empty list"),
+    ),
     // Watchers (`tenant_watch.rs`): head's checkouts. A workspace whose home
     // is on a machine is watched there; its events arrive as `homeEvents`.
     (
@@ -538,6 +542,7 @@ const STEPS: &[(&str, Step)] = &[
     ("banner_build_commit", Plumbing),
     ("env_flag", Plumbing),
     ("parse_locality_mode", Plumbing),
+    ("parse_provider_discovery_prewarm_test_override", Plumbing),
     ("parse_resume_test_default", Plumbing),
     ("resolve_config", Plumbing),
     ("resolve_daemon_mode", Plumbing),
