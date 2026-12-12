@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
@@ -42,7 +42,8 @@ const OUTBOUND_CAPACITY: usize = 8192;
 const FIRST_CONNECT_WAIT: Duration = Duration::from_secs(2);
 
 /// How long [`start`] waits for the server to confirm a tenant's
-/// subscription before the bus starts without the confirmation.
+/// subscription before the bus starts without the confirmation, and how
+/// long a reconnect waits for it to confirm the resubscribes.
 const SUBSCRIBE_CONFIRM_WAIT: Duration = Duration::from_secs(2);
 
 /// Bytes kept free under the server's `max_payload` for the header.
@@ -131,6 +132,13 @@ struct Fabrics {
     fabrics: Mutex<Vec<Registered>>,
     /// The number of the next bus, for its origin.
     next: AtomicU64,
+    /// Bumped on every connect and disconnect, so a reconnect's
+    /// confirmation that comes after the next change is ignored. Held while
+    /// the buses are told of a change, so a late confirmation cannot
+    /// overtake a disconnect.
+    epoch: Mutex<u64>,
+    /// The connection, once [`NatsLink::connect`] has it.
+    client: OnceLock<async_nats::Client>,
 }
 
 #[derive(Clone)]
@@ -236,6 +244,7 @@ impl NatsLink {
             .connect(servers)
             .await
             .map_err(|e| Error::Internal(format!("NATS connect: {e}")))?;
+        let _ = fabrics.client.set(client.clone());
         let mut first = connected.clone();
         if tokio::time::timeout(FIRST_CONNECT_WAIT, first.wait_for(|up| *up))
             .await
@@ -265,15 +274,25 @@ impl NatsLink {
     }
 }
 
-fn on_event(event: &async_nats::Event, fabrics: &Fabrics, state: &watch::Sender<bool>) {
+fn on_event(event: &async_nats::Event, fabrics: &Arc<Fabrics>, state: &watch::Sender<bool>) {
     match event {
         async_nats::Event::Connected => {
             tracing::info!("NATS connected");
+            let mut epoch = fabrics.epoch.lock().expect("nats epoch");
+            *epoch += 1;
             state.send_replace(true);
-            fabrics.set_connected(true);
+            // No client yet: the first connection, before any bus.
+            let Some(client) = fabrics.client.get().cloned() else {
+                fabrics.set_connected(true);
+                return;
+            };
+            let epoch = *epoch;
+            intent_core::spawn_daemon(confirm_reconnect(client, Arc::clone(fabrics), epoch));
         }
         async_nats::Event::Disconnected => {
             tracing::warn!("NATS disconnected: polling the event log until it is back");
+            let mut epoch = fabrics.epoch.lock().expect("nats epoch");
+            *epoch += 1;
             state.send_replace(false);
             fabrics.set_connected(false);
         }
@@ -288,6 +307,29 @@ fn on_event(event: &async_nats::Event, fabrics: &Fabrics, state: &watch::Sender<
             fabrics.set_lagged();
         }
         other => tracing::info!(event = %other, "NATS event"),
+    }
+}
+
+/// Tell the buses NATS is back once the server has the resubscribes. The
+/// client resends the subscriptions itself after `Connected`, and the
+/// server can route another process's envelope before it reads them: that
+/// envelope is missed. The buses' lost marker and new `oseq` baselines
+/// must come after it, or the next envelope would not show the gap. Until
+/// then the buses keep polling the log, and an envelope that arrives is
+/// placed as usual (before the marker). Without the server's answer in
+/// time the buses are told anyway, as [`start`] does.
+async fn confirm_reconnect(client: async_nats::Client, fabrics: Arc<Fabrics>, epoch: u64) {
+    match tokio::time::timeout(SUBSCRIBE_CONFIRM_WAIT, server_round_trip(&client)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "NATS did not confirm the resubscribes"),
+        Err(_) => tracing::warn!(
+            "NATS did not confirm the resubscribes in time (is another client subscribed to all of intentd.ev.v1.>?)"
+        ),
+    }
+    // A disconnect or another reconnect since: that one decides.
+    let current = fabrics.epoch.lock().expect("nats epoch");
+    if *current == epoch {
+        fabrics.set_connected(true);
     }
 }
 
