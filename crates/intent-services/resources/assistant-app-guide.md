@@ -41,7 +41,9 @@ window. If the window reaches its machine limit, Bench uses another window.
 The sidebar uses the same status markers as workspace tabs. Group by project
 beside Search creates collapsible repository sections. Search also matches
 repository names, machine names, personal sections and direct agent names.
-Type a search and press Enter to open the first result. Use Up and Down to
+When a workspace on the current machine matches only through one agent,
+the result shows that agent’s name and opens its chat. Other results open
+the workspace. Press Enter to open the first result. Use Up and Down to
 focus a different result. Escape clears search and restores the previous
 scroll position and collapsed sections. Switching workspaces clears the
 previous search. Use New section to create a personal
