@@ -537,6 +537,32 @@ async fn an_envelope_for_another_tenant_is_dropped() {
 /// baseline reset would hide the gap from the next envelope.
 #[tokio::test]
 async fn a_transient_envelope_in_the_resubscribe_window_is_received_or_reported() {
+    resubscribe_window(Both(Duration::from_millis(300)), Duration::from_millis(50)).await;
+}
+
+/// The same when the resubscribe takes longer than the confirmation wait:
+/// the buses stay degraded until the server answers, instead of placing
+/// the marker when the wait runs out, before the resubscribe. Only the
+/// uplink is slow, so the reconnect's handshake stays within the client's
+/// connect timeout.
+#[tokio::test]
+async fn a_resubscribe_slower_than_the_confirmation_wait_still_orders_the_marker() {
+    let wait = SUBSCRIBE_CONFIRM_WAIT;
+    resubscribe_window(Uplink(wait + wait / 2), wait + wait / 4).await;
+}
+
+/// How `resubscribe_window` slows `b`'s path to the server.
+#[derive(Clone, Copy)]
+enum Slow {
+    Both(Duration),
+    Uplink(Duration),
+}
+use Slow::{Both, Uplink};
+
+/// Cut `b`'s connection, slow its path to the server, and publish a
+/// transient `publish_at` after `b` reconnects: it must arrive or be
+/// followed by a lost marker.
+async fn resubscribe_window(slow: Slow, publish_at: Duration) {
     let Some(server) = NatsServer::start().await else {
         return;
     };
@@ -555,12 +581,21 @@ async fn a_transient_envelope_in_the_resubscribe_window_is_received_or_reported(
     proxy.set_down(true);
     proxy.cut();
     wait_connected(&b_link, false).await;
-    let delay = Duration::from_millis(300);
-    proxy.set_delay(delay);
+    let delay = match slow {
+        Both(delay) => {
+            proxy.set_delay(delay);
+            delay
+        }
+        Uplink(delay) => {
+            proxy.set_to_server_delay(delay);
+            delay
+        }
+    };
     proxy.set_down(false);
     wait_connected(&b_link, true).await;
-    // Well inside the delayed resubscribe; the old marker is placed by now.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Inside the delayed resubscribe; a marker placed without the server's
+    // answer is placed by now.
+    tokio::time::sleep(publish_at).await;
     let mut earlier = Vec::new();
     while let Ok(envelope) = b_rx.try_recv() {
         earlier.push(label(&envelope));
@@ -596,4 +631,29 @@ async fn a_transient_envelope_in_the_resubscribe_window_is_received_or_reported(
         "`window` neither arrived nor was reported by a marker after it: \
          before its publish {earlier:?}, after it {later:?}"
     );
+}
+
+/// Dropping a link and its buses releases the connection: the event
+/// callback must not keep the link's state (and through it the client)
+/// alive, or an abandoned connection keeps reconnecting.
+#[tokio::test]
+async fn dropping_the_link_and_its_buses_releases_the_connection() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let tenant = tenant();
+    let shared = link(&server.url(), "proc-a").await;
+    let bus = start(Arc::new(FakeLog::default()), &shared, &tenant)
+        .await
+        .unwrap();
+    let fabrics = Arc::downgrade(&shared.fabrics);
+    drop(bus);
+    drop(shared);
+    tokio::time::timeout(wait(), async {
+        while fabrics.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the link's state and client are released");
 }
