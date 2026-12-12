@@ -28,7 +28,11 @@ In desktop builds with this experiment, choose Switch view between Default and
 Bench in the command palette to change the current window. Open Intent Bench
 opens or focuses a separate Bench window for the current connection. Restored
 windows keep their last view, including when you switch back to Default.
-Older versions may differ. With no
+Under Window → Startup view (Experimental), Restore last views keeps each
+window’s previous view. Default or Bench sets the first regular window’s
+view on this computer. Both opens the other view on the same machine if
+it is missing. Other saved windows stay open. Older versions may differ.
+With no
 workspace selected it opens Assistant where available. Unread lists unread agent
 chats without filtering the workspace sidebar. When creation is available,
 use the plus beside Search to open New Workspace on the current machine.
