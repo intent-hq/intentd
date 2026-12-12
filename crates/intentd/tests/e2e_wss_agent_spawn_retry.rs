@@ -1007,11 +1007,11 @@ async fn pi_spawn_fails_fast_on_old_cli_over_wss() {
     let data_dir = data_dir_guard.path().to_path_buf();
     let ws_id = seed_workspace_only(&data_dir).await;
 
-    // The previously supported minimum lacks the 0.81.0 thinking-level RPC.
+    // The previously supported minimum lacks pi 0.99.0's extension prompt disposition.
     let fake_pi = data_dir.join("fake-pi");
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::write(&fake_pi, "#!/bin/sh\necho 0.80.4\n").expect("write fake pi");
+        std::fs::write(&fake_pi, "#!/bin/sh\necho 0.81.0\n").expect("write fake pi");
         std::fs::set_permissions(&fake_pi, std::fs::Permissions::from_mode(0o755))
             .expect("chmod fake pi");
     }
@@ -1112,7 +1112,7 @@ async fn pi_spawn_fails_fast_on_old_cli_over_wss() {
     let error = failed_error.expect("terminal agent:failed observed over WSS");
     assert!(error.contains("cannot start Pi agent"), "{error}");
     assert!(
-        error.contains("0.80.4"),
+        error.contains("0.81.0"),
         "gate names the found version: {error}"
     );
     assert!(

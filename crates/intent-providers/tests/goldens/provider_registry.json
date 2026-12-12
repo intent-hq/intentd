@@ -147,7 +147,7 @@
       "id": "pi",
       "command": "pi-acp",
       "fallbackNpxPackage": null,
-      "npxOnlyPackage": "pi-acp@0.0.34",
+      "npxOnlyPackage": "pi-acp@0.0.36",
       "npxOnlyHonorsPathOverride": false,
       "loginCommandHint": null,
       "npxLoginCommandHint": null,
@@ -156,8 +156,8 @@
       "cliRequirement": null,
       "cliVersionGate": {
         "command": "pi",
-        "minimum": "0.81.0",
-        "requirement": "Pi CLI 0.81.0+"
+        "minimum": "0.99.0",
+        "requirement": "Pi CLI 0.99.0+"
       },
       "profile": null
     },
