@@ -346,6 +346,58 @@ async fn a_dropped_message_is_filled_from_the_log() {
     assert_eq!(take(&mut b_rx, 2).await, ["crashed@log", "a2@remote"]);
 }
 
+/// The fleet credentials allow only `intentd.ev.v1.>` (design note N0):
+/// the subscription's round trip is answered there (a request with an
+/// `_INBOX` reply is not), and the fabric works.
+#[tokio::test]
+async fn the_fabric_works_with_the_fleet_subject_permissions() {
+    let Some(server) = NatsServer::start_with_config(
+        r#"
+authorization {
+  users = [{
+    user: fleet, password: fleet,
+    permissions: {
+      publish: { allow: ["intentd.ev.v1.>"], deny: ["_INBOX.>"] },
+      subscribe: { allow: ["intentd.ev.v1.>"], deny: ["_INBOX.>"] }
+    }
+  }]
+}
+no_auth_user: fleet
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    // The permissions hold: a plain client's request gets no reply.
+    let plain = async_nats::ConnectOptions::new()
+        .request_timeout(Some(Duration::from_millis(500)))
+        .connect(server.url())
+        .await
+        .unwrap();
+    let denied = plain
+        .request(wire::probe_subjects().0, Vec::new().into())
+        .await
+        .expect_err("no reply on _INBOX");
+    assert_eq!(denied.kind(), async_nats::RequestErrorKind::TimedOut);
+
+    let log = Arc::new(FakeLog::default());
+    let tenant = tenant();
+    let a = start(log.clone(), &link(&server.url(), "proc-a").await, &tenant)
+        .await
+        .unwrap();
+    let b_link = link(&server.url(), "proc-b").await;
+    tokio::time::timeout(wait(), server_round_trip(&b_link.client))
+        .await
+        .expect("the server answers under the fleet permissions")
+        .unwrap();
+    let b = start(log.clone(), &b_link, &tenant).await.unwrap();
+    let (mut b_rx, ..) = b.receiver();
+    a.publish(transient("first"));
+    a.publish(durable("d1", log.commit("d1", 1)));
+    assert_eq!(take(&mut b_rx, 2).await, ["first@remote", "d1@remote"]);
+}
+
 /// NATS goes away and comes back: no durable event is lost (polled from the
 /// log meanwhile), none is placed twice, and one lost marker reports the
 /// other process's transient events of the outage.
