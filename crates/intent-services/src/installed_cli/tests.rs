@@ -2305,68 +2305,6 @@ async fn profile_isolated_codex_home_is_seeded_from_the_profile_account() {
 }
 
 #[tokio::test]
-async fn refreshed_catalog_fingerprint_tracks_synced_codex_auth_for_retry() {
-    let root = tempfile::tempdir().unwrap();
-    let work = root.path().join("work");
-    std::fs::create_dir_all(&work).unwrap();
-    let user_auth = work.join("auth.json");
-    std::fs::write(&user_auth, r#"{"tokens":{"access_token":"expired"}}"#).unwrap();
-
-    let body = format!(
-        "#!/bin/sh\nprintf '%s\\n' '{}'\n",
-        current(InstalledCli::Codex)
-    );
-    let base_context =
-        conflicting_context(InstalledCli::Codex, root.path(), &body).with_profile(Some(profile(
-            "codex@work",
-            "f1",
-            &[("CODEX_HOME", Some(work.to_str().unwrap()))],
-        )));
-
-    let cmd = crate::acp_adapter::AcpAdapterCommand::binary("/bin/true".into(), vec![])
-        .prepare_with_context(
-            base_context
-                .clone()
-                .with_catalog_fingerprint()
-                .await
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let before_key = cmd.installed_key().unwrap();
-
-    let isolated_home = std::path::PathBuf::from(cmd.installed_env_var("CODEX_HOME").unwrap());
-    let renewed = r#"{"tokens":{"access_token":"renewed"}}"#;
-    std::fs::write(isolated_home.join("auth.json"), renewed).unwrap();
-    assert!(cmd.sync_renewed_codex_auth().await);
-    assert_eq!(std::fs::read_to_string(&user_auth).unwrap(), renewed);
-
-    let refreshed = cmd.with_refreshed_catalog_fingerprint().await.unwrap();
-    let refreshed_key = refreshed.installed_key().unwrap();
-    assert_ne!(refreshed_key, before_key);
-
-    let fresh_cmd = crate::acp_adapter::AcpAdapterCommand::binary("/bin/true".into(), vec![])
-        .prepare_with_context(
-            base_context
-                .clone()
-                .with_catalog_fingerprint()
-                .await
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(refreshed_key, fresh_cmd.installed_key().unwrap());
-
-    // Any subsequent external change invalidates the refreshed fingerprint.
-    std::fs::write(&user_auth, r#"{"tokens":{"access_token":"external"}}"#).unwrap();
-    let external_cmd = crate::acp_adapter::AcpAdapterCommand::binary("/bin/true".into(), vec![])
-        .prepare_with_context(base_context.with_catalog_fingerprint().await.unwrap())
-        .await
-        .unwrap();
-    assert_ne!(refreshed_key, external_cmd.installed_key().unwrap());
-}
-
-#[tokio::test]
 async fn concurrent_profiles_launch_with_their_own_environment() {
     let root = tempfile::tempdir().unwrap();
     let var = format!(

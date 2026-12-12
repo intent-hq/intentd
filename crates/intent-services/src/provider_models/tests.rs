@@ -1745,53 +1745,35 @@ fn isolated_codex_home_seeds_auth_but_never_mcp_servers() {
 }
 
 #[test]
-fn isolated_codex_home_syncs_renewed_auth_when_user_file_is_unchanged() {
+fn isolated_codex_home_detects_in_home_auth_renewal_without_touching_user_auth() {
     let user = tempfile::tempdir().unwrap();
     let user_auth = user.path().join("auth.json");
-    std::fs::write(&user_auth, r#"{"tokens":{"access_token":"expired"}}"#).unwrap();
+    let original = r#"{"tokens":{"access_token":"expired"}}"#;
+    std::fs::write(&user_auth, original).unwrap();
 
     let home = super::isolated_codex_home(Some(user.path())).unwrap();
-    let renewed = r#"{"tokens":{"access_token":"fresh-token"}}"#;
-    std::fs::write(home.path().join("auth.json"), renewed).unwrap();
-
-    assert!(home.sync_renewed_auth());
-    assert_eq!(std::fs::read_to_string(&user_auth).unwrap(), renewed);
-    // Repeated sync with no further change is a no-op.
-    assert!(!home.sync_renewed_auth());
+    assert!(!home.auth_renewed());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::symlink_metadata(&user_auth)
+        let mode = std::fs::symlink_metadata(home.path().join("auth.json"))
             .unwrap()
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
     }
+
+    let renewed = r#"{"tokens":{"access_token":"fresh-token"}}"#;
+    std::fs::write(home.path().join("auth.json"), renewed).unwrap();
+
+    assert!(home.auth_renewed());
+    // User's real auth.json is never mutated by the probe.
+    assert_eq!(std::fs::read_to_string(&user_auth).unwrap(), original);
 }
 
 #[test]
-fn isolated_codex_home_skips_sync_when_user_auth_changed_concurrently() {
-    let user = tempfile::tempdir().unwrap();
-    let user_auth = user.path().join("auth.json");
-    std::fs::write(&user_auth, r#"{"tokens":{"access_token":"expired"}}"#).unwrap();
-
-    let home = super::isolated_codex_home(Some(user.path())).unwrap();
-    std::fs::write(
-        home.path().join("auth.json"),
-        r#"{"tokens":{"access_token":"probe-renewed"}}"#,
-    )
-    .unwrap();
-    // Simulate a concurrent `codex login` updating the user's real auth.json.
-    let concurrent = r#"{"tokens":{"access_token":"from-codex-login"}}"#;
-    std::fs::write(&user_auth, concurrent).unwrap();
-
-    assert!(!home.sync_renewed_auth());
-    assert_eq!(std::fs::read_to_string(&user_auth).unwrap(), concurrent);
-}
-
-#[test]
-fn isolated_codex_home_skips_sync_when_renewed_auth_is_not_valid_json_object() {
+fn isolated_codex_home_ignores_invalid_or_empty_renewed_auth() {
     let user = tempfile::tempdir().unwrap();
     let user_auth = user.path().join("auth.json");
     let original = r#"{"tokens":{"access_token":"original"}}"#;
@@ -1800,84 +1782,14 @@ fn isolated_codex_home_skips_sync_when_renewed_auth_is_not_valid_json_object() {
     let home = super::isolated_codex_home(Some(user.path())).unwrap();
     for bad in ["", "{truncated", "[]", "null", "{}"] {
         std::fs::write(home.path().join("auth.json"), bad).unwrap();
-        assert!(!home.sync_renewed_auth(), "must reject {bad:?}");
+        assert!(!home.auth_renewed(), "must reject {bad:?}");
         assert_eq!(std::fs::read_to_string(&user_auth).unwrap(), original);
-    }
-}
-
-#[test]
-fn isolated_codex_home_skips_sync_when_user_auth_changes_during_staging() {
-    let user = tempfile::tempdir().unwrap();
-    let user_auth = user.path().join("auth.json");
-    std::fs::write(&user_auth, r#"{"tokens":{"access_token":"expired"}}"#).unwrap();
-
-    let home = super::isolated_codex_home(Some(user.path())).unwrap();
-    std::fs::write(
-        home.path().join("auth.json"),
-        r#"{"tokens":{"access_token":"probe-renewed"}}"#,
-    )
-    .unwrap();
-
-    // Simulate an external `codex login` completing after temp write+fsync
-    // but immediately before final atomic persist.
-    let external = r#"{"tokens":{"access_token":"external-during-stage"}}"#;
-    let synced = home.sync_renewed_auth_inner(|| {
-        std::fs::write(&user_auth, external).unwrap();
-    });
-    assert!(!synced);
-    assert_eq!(std::fs::read_to_string(&user_auth).unwrap(), external);
-}
-
-#[test]
-fn isolated_codex_home_serializes_concurrent_homes_targeting_same_auth() {
-    let user = tempfile::tempdir().unwrap();
-    let user_auth = user.path().join("auth.json");
-    std::fs::write(&user_auth, r#"{"tokens":{"access_token":"expired"}}"#).unwrap();
-
-    let home_a = std::sync::Arc::new(super::isolated_codex_home(Some(user.path())).unwrap());
-    let home_b = std::sync::Arc::new(super::isolated_codex_home(Some(user.path())).unwrap());
-    std::fs::write(
-        home_a.path().join("auth.json"),
-        r#"{"tokens":{"access_token":"renewed-a"}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        home_b.path().join("auth.json"),
-        r#"{"tokens":{"access_token":"renewed-b"}}"#,
-    )
-    .unwrap();
-
-    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-    let a = std::thread::spawn({
-        let home_a = home_a.clone();
-        let barrier = barrier.clone();
-        move || {
-            barrier.wait();
-            home_a.sync_renewed_auth()
-        }
-    });
-    let b = std::thread::spawn({
-        let home_b = home_b.clone();
-        let barrier = barrier.clone();
-        move || {
-            barrier.wait();
-            home_b.sync_renewed_auth()
-        }
-    });
-    let (ra, rb) = (a.join().unwrap(), b.join().unwrap());
-    // Exactly one wins; the loser observes the winner's persisted file and declines.
-    assert_ne!(ra, rb);
-    let final_contents = std::fs::read_to_string(&user_auth).unwrap();
-    if ra {
-        assert_eq!(final_contents, r#"{"tokens":{"access_token":"renewed-a"}}"#);
-    } else {
-        assert_eq!(final_contents, r#"{"tokens":{"access_token":"renewed-b"}}"#);
     }
 }
 
 #[cfg(unix)]
 #[test]
-fn isolated_codex_home_never_replaces_symlinked_auth() {
+fn isolated_codex_home_detects_renewal_for_symlinked_user_auth_without_modifying_target() {
     let target_dir = tempfile::tempdir().unwrap();
     let target_auth = target_dir.path().join("real-auth.json");
     let original = r#"{"tokens":{"access_token":"symlink-original"}}"#;
@@ -1888,17 +1800,17 @@ fn isolated_codex_home_never_replaces_symlinked_auth() {
     std::os::unix::fs::symlink(&target_auth, &link).unwrap();
 
     let home = super::isolated_codex_home(Some(user.path())).unwrap();
-    // Seed still copied the symlink target so the probe stayed logged in.
     assert_eq!(
         std::fs::read_to_string(home.path().join("auth.json")).unwrap(),
         original
     );
+    assert!(!home.auth_renewed());
     std::fs::write(
         home.path().join("auth.json"),
         r#"{"tokens":{"access_token":"renewed"}}"#,
     )
     .unwrap();
-    assert!(!home.sync_renewed_auth());
+    assert!(home.auth_renewed());
     assert!(std::fs::symlink_metadata(&link)
         .unwrap()
         .file_type()
@@ -1907,7 +1819,7 @@ fn isolated_codex_home_never_replaces_symlinked_auth() {
 }
 
 #[test]
-fn isolated_codex_home_skips_sync_when_no_user_auth_existed() {
+fn isolated_codex_home_ignores_renewal_when_no_user_auth_existed() {
     let user = tempfile::tempdir().unwrap();
     let home = super::isolated_codex_home(Some(user.path())).unwrap();
     std::fs::write(
@@ -1916,7 +1828,7 @@ fn isolated_codex_home_skips_sync_when_no_user_auth_existed() {
     )
     .unwrap();
 
-    assert!(!home.sync_renewed_auth());
+    assert!(!home.auth_renewed());
     assert!(!user.path().join("auth.json").exists());
 }
 

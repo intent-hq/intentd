@@ -426,33 +426,13 @@ impl AcpAdapterCommand {
         .unwrap_or(false)
     }
 
-    pub(crate) async fn sync_renewed_codex_auth(&self) -> bool {
+    pub(crate) async fn codex_auth_renewed(&self) -> bool {
         let Some(codex_home) = self.installed.as_ref().and_then(|p| p.codex_home.clone()) else {
             return false;
         };
-        tokio::task::spawn_blocking(move || codex_home.sync_renewed_auth())
+        tokio::task::spawn_blocking(move || codex_home.auth_renewed())
             .await
             .unwrap_or(false)
-    }
-
-    /// Recompute the installed catalog fingerprint after the daemon's own
-    /// Codex `auth.json` write-back so a subsequent recovery probe can
-    /// revalidate against any unrelated external change.
-    pub(crate) async fn with_refreshed_catalog_fingerprint(&self) -> Result<Self, String> {
-        let Some(p) = self.installed.clone() else {
-            return Ok(self.clone());
-        };
-        let context = p.context.clone().with_catalog_fingerprint().await?;
-        let mut next = self.clone();
-        next.installed = Some(Arc::new(PreparedInstalled {
-            context,
-            identity: p.identity.clone(),
-            env: p.env.clone(),
-            cwd: p.cwd.clone(),
-            npx_dir: p.npx_dir.clone(),
-            codex_home: p.codex_home.clone(),
-        }));
-        Ok(next)
     }
 
     pub(crate) fn probe_session_meta(&self) -> Option<Value> {

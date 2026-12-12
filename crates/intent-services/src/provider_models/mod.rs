@@ -633,19 +633,14 @@ pub(crate) async fn fetch_installed_models_at(
     if !cmd.installed_still_current().await {
         return ProviderModelsFetch::unavailable(provider_id, INSTALLED_SOURCE_CHANGED);
     }
-    let auth_renewed = cmd.sync_renewed_codex_auth().await;
-    let outcome = if provider_id == "codex" && outcome.is_err() && auth_renewed {
+    let outcome = if provider_id == "codex" && outcome.is_err() && cmd.codex_auth_renewed().await {
         tracing::info!(
-            "Codex renewed auth.json during a failed model probe; retrying once with refreshed auth"
+            "Codex renewed auth.json inside isolated CODEX_HOME during a failed model probe; retrying once"
         );
-        let Ok(retry_cmd) = cmd.with_refreshed_catalog_fingerprint().await else {
-            return ProviderModelsFetch::unavailable(provider_id, INSTALLED_SOURCE_CHANGED);
-        };
-        let retry = run_acp_probe(retry_cmd.clone(), parse::parse_codex_acp_models).await;
-        if !retry_cmd.installed_still_current().await {
+        let retry = run_acp_probe(cmd.clone(), parse::parse_codex_acp_models).await;
+        if !cmd.installed_still_current().await {
             return ProviderModelsFetch::unavailable(provider_id, INSTALLED_SOURCE_CHANGED);
         }
-        retry_cmd.sync_renewed_codex_auth().await;
         retry
     } else {
         outcome
@@ -699,30 +694,15 @@ const CODEX_CONFIG_SEED_KEYS: &[&str] = &["model", "model_reasoning_effort", "mo
 
 const MAX_CODEX_AUTH_BYTES: usize = 1024 * 1024;
 
-/// Serializes daemon-side Codex `auth.json` write-backs across separate
-/// [`IsolatedCodexHome`] instances so concurrent model probes / one-shot runs
-/// targeting the same user `auth.json` cannot race on compare-and-replace.
-static CODEX_AUTH_SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Snapshot of a regular file's identity and contents used to detect
-/// concurrent external edits between seeding and final replacement.
-#[derive(Clone, PartialEq, Eq)]
-struct AuthFileSnapshot {
-    bytes: Vec<u8>,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
 /// Isolated temporary `CODEX_HOME` seeded with `auth.json` and minimal routing
-/// config. When Codex renews `auth.json` inside this directory,
-/// [`Self::sync_renewed_auth`] safely writes it back to the user's real
-/// `auth.json` only if the real file is still unchanged from the pre-run copy.
+/// config. The user's real `CODEX_HOME` is read-only to probes (never mutated,
+/// avoiding races with external `codex login` or CLI writers);
+/// [`Self::auth_renewed`] reports whether Codex wrote a valid renewed
+/// `auth.json` inside this temporary directory so a failed model probe can
+/// retry once in-place against the unchanged source context.
 pub(crate) struct IsolatedCodexHome {
     dir: tempfile::TempDir,
-    source_auth: Option<PathBuf>,
-    original_auth: std::sync::Mutex<Option<AuthFileSnapshot>>,
+    original_auth: Option<Vec<u8>>,
 }
 
 impl IsolatedCodexHome {
@@ -730,143 +710,50 @@ impl IsolatedCodexHome {
         self.dir.path()
     }
 
-    pub(crate) fn sync_renewed_auth(&self) -> bool {
-        self.sync_renewed_auth_inner(|| {})
-    }
-
-    /// Coordinate read-compare-replace across isolated homes via
-    /// [`CODEX_AUTH_SYNC_LOCK`]. Temp-file creation, write, and `sync_data()`
-    /// finish *before* the final on-disk snapshot recheck immediately prior to
-    /// `persist()`, so external sign-ins (e.g. `codex login`) completing while
-    /// staging the replacement are detected and never overwritten.
-    fn sync_renewed_auth_inner(&self, before_final_check: impl FnOnce()) -> bool {
-        let Some(source_auth) = &self.source_auth else {
-            return false;
-        };
-        let _global_guard = CODEX_AUTH_SYNC_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut original_guard = self
-            .original_auth
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(original) = original_guard.as_ref() else {
+    pub(crate) fn auth_renewed(&self) -> bool {
+        let Some(original) = &self.original_auth else {
             return false;
         };
         let temp_auth = self.dir.path().join("auth.json");
         let Some(updated) = read_bounded_regular_file(&temp_auth, MAX_CODEX_AUTH_BYTES) else {
             return false;
         };
-        if updated.bytes == original.bytes {
+        if updated == *original {
             return false;
         }
-        if !matches!(
-            serde_json::from_slice::<serde_json::Value>(&updated.bytes),
+        matches!(
+            serde_json::from_slice::<serde_json::Value>(&updated),
             Ok(serde_json::Value::Object(ref map)) if !map.is_empty()
-        ) {
-            tracing::warn!(
-                "isolated CODEX_HOME auth.json is not a non-empty JSON object; skipping write-back"
-            );
-            return false;
-        }
-        let Some(current_before_stage) =
-            read_bounded_regular_file(source_auth, MAX_CODEX_AUTH_BYTES)
-        else {
-            tracing::debug!(
-                "user codex auth.json disappeared or is unreadable; skipping write-back"
-            );
-            return false;
-        };
-        if current_before_stage != *original {
-            tracing::debug!("user codex auth.json changed during run; skipping write-back");
-            return false;
-        }
-        let Some(parent) = source_auth.parent() else {
-            return false;
-        };
-        let mut tmp = match tempfile::NamedTempFile::new_in(parent) {
-            Ok(tmp) => tmp,
-            Err(e) => {
-                tracing::warn!("failed to create temp file for renewed codex auth.json: {e}");
-                return false;
-            }
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::symlink_metadata(source_auth)
-                .map_or(0o600, |m| m.permissions().mode() & 0o600);
-            let mode = if mode == 0 { 0o600 } else { mode };
-            if let Err(e) = tmp
-                .as_file()
-                .set_permissions(std::fs::Permissions::from_mode(mode))
-            {
-                tracing::warn!("failed to set permissions on renewed codex auth.json: {e}");
-                return false;
-            }
-        }
-        if let Err(e) = std::io::Write::write_all(tmp.as_file_mut(), &updated.bytes)
-            .and_then(|()| tmp.as_file().sync_data())
-        {
-            tracing::warn!("failed to write renewed codex auth.json: {e}");
-            return false;
-        }
-        before_final_check();
-        // Re-verify the real file *after* temp write + fsync and immediately
-        // before atomic rename so an external `codex login` completing during
-        // staging is never clobbered.
-        let Some(current_before_persist) =
-            read_bounded_regular_file(source_auth, MAX_CODEX_AUTH_BYTES)
-        else {
-            tracing::debug!(
-                "user codex auth.json disappeared while staging renewal; skipping write-back"
-            );
-            return false;
-        };
-        if current_before_persist != *original {
-            tracing::debug!(
-                "user codex auth.json changed while staging renewal; skipping write-back"
-            );
-            return false;
-        }
-        if let Err(e) = tmp.persist(source_auth) {
-            tracing::warn!("failed to persist renewed codex auth.json: {e}");
-            return false;
-        }
-        let persisted =
-            read_bounded_regular_file(source_auth, MAX_CODEX_AUTH_BYTES).unwrap_or(updated);
-        *original_guard = Some(persisted);
-        true
+        )
     }
 }
 
-fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<AuthFileSnapshot> {
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
     use std::io::Read;
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
     let file = std::fs::File::open(path).ok()?;
-    #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt;
-        let open_meta = file.metadata().ok()?;
-        if open_meta.dev() != meta.dev() || open_meta.ino() != meta.ino() {
-            return None;
-        }
-        (open_meta.dev(), open_meta.ino())
-    };
     let mut data = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut data)
         .ok()?;
-    (data.len() <= max_bytes).then_some(AuthFileSnapshot {
-        bytes: data,
-        #[cfg(unix)]
-        dev,
-        #[cfg(unix)]
-        ino,
-    })
+    (data.len() <= max_bytes).then_some(data)
+}
+
+fn read_bounded_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut data = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut data)
+        .ok()?;
+    (data.len() <= max_bytes).then_some(data)
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -895,16 +782,14 @@ pub(crate) fn isolated_codex_home(
     let dir = tempfile::Builder::new()
         .prefix("intentd-codex-home-")
         .tempdir()?;
-    let mut source_auth = None;
     let mut original_auth = None;
     if let Some(user_dir) = user_codex_dir {
         let auth = user_dir.join("auth.json");
-        if let Some(snapshot) = read_bounded_regular_file(&auth, MAX_CODEX_AUTH_BYTES) {
+        if let Some(bytes) = read_bounded_file(&auth, MAX_CODEX_AUTH_BYTES) {
             let dest = dir.path().join("auth.json");
-            match write_private_file(&dest, &snapshot.bytes) {
+            match write_private_file(&dest, &bytes) {
                 Ok(()) => {
-                    source_auth = Some(auth);
-                    original_auth = Some(snapshot);
+                    original_auth = Some(bytes);
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -927,11 +812,7 @@ pub(crate) fn isolated_codex_home(
             }
         }
     }
-    Ok(IsolatedCodexHome {
-        dir,
-        source_auth,
-        original_auth: std::sync::Mutex::new(original_auth),
-    })
+    Ok(IsolatedCodexHome { dir, original_auth })
 }
 
 /// Seed model routing and credentials without importing executable tools or
