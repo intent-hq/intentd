@@ -173,6 +173,8 @@ Use the microphone in Bench to review a voice request before sending it to
 Assistant. Typing goes to the review field. If you click the microphone or
 use the shortcut while editing a chat draft, Cancel or Escape restores the
 text selection when the original composer is still visible.
+Starting a review from Inbox leaves out workspace context. Open the conversation
+first to include its workspace and agent.
 Switching tabs keeps the original target. Choose Use current tab
 to change the target within the connected workspace. Clear context omits
 workspace and tab references. Bench blocks sending with that context if the tab
