@@ -28,7 +28,8 @@ In desktop builds with this experiment, open a workspace and choose Open Intent 
 in the command palette. Bench opens a separate window with a workspace list for the
 current connection and standard workspace panels. Use the sidebar to switch workspaces
 or filter for unread chats. Select Assistant where available, then select a workspace
-to return. Older versions may differ.
+to return. Machines and Settings are at the bottom of the Bench sidebar.
+Older versions may differ.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/components/command-palette-actions.ts; packages/cloudlands-fe/src/routes/(app)/+layout.svelte. -->
 
