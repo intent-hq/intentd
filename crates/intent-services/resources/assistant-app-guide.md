@@ -87,8 +87,9 @@ Later for one hour. Bring back returns it
 early. Done hides one item and is unavailable for approvals. Open a request in
 the original chat. Opening it does not grant approval. Bench shows Assistant
 threads and open workspace conversations as horizontal tabs. When a panel
-contains a conversation and a browser, Bench opens the conversation first
-unless you follow a link to a specific item. Use the plus
+contains chats and a browser, Bench starts with the last chat you used
+in that panel, or the first open chat if there is no history. A link to
+a specific item takes priority. Use the plus
 button in a workspace panel to create an agent when available. Closing a
 tab leaves the agent intact. Choose an agent name after the open tabs
 to reopen its tab. Switching agents keeps the open tabs in place.
