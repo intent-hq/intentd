@@ -29,7 +29,8 @@ palette. Bench opens a separate window for the current connection. With no
 workspace selected it opens Assistant where available. Unread lists unread agent
 chats without filtering the workspace sidebar. Open Settings at the bottom of
 the sidebar to find Machines. With multiple saved backends, the menu above
-the workspace list opens the selected machine in its own window.
+the workspace list opens the selected machine in its own Bench window.
+Selecting it again focuses that window. Standard Intent windows stay open.
 Older versions may differ.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/components/command-palette-actions.ts; packages/cloudlands-fe/src/routes/(app)/+layout.svelte. -->
