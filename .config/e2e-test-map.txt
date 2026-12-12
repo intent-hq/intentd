@@ -111,6 +111,10 @@ crates/intent-node-link/src/*                        intent-transport::lib     n
 crates/intent-core/src/remote_launch.rs              intentd::suite_e2e        e2e_remote_launch
 crates/intent-nodes/src/northflank*                  intentd::suite_e2e        e2e_remote_launch::cloud::northflank
 crates/intent-nodes/src/cloud*                       intentd::suite_e2e        e2e_remote_launch::cloud
+# ws.git.commit's reply (`savedTo`) is built by the binding and read from a
+# remote agent's turn.
+crates/intent-acp/src/mcp_server/bindings/git.rs     intentd::suite_e2e        e2e_remote_launch::push_on_commit
+crates/intent-acp/src/mcp_server/bindings/git.rs     intentd::suite_e2e        e2e_remote_launch::forge_push
 
 # The shared agent egress registry and the secret / exec bindings are proved
 # by the secret-value egress contract in intent-services.

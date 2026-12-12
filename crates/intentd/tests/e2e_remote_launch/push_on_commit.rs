@@ -1,5 +1,5 @@
 //! A remote agent's commits reach head mid-turn: `ws.git.commit` pushes
-//! the checkout before it answers (`pushed: true`), and
+//! the checkout before it answers (`savedTo: "workspaceStore"`), and
 //! `ws.agent.reportToParent` pushes before it delivers, so a commit hash in
 //! a report is fetchable on head while the agent's turn is still running.
 //! Each agent blocks in `ws.host.exec` until the test has checked head.
@@ -93,7 +93,9 @@ async fn a_remote_agents_commits_reach_head_before_its_turn_ends() {
     std::fs::write(&go_1, "").unwrap();
     let reply = reply_containing(&mut rpc_ws, (&ws_id, &parent_id), "commit-1", 50).await;
     assert!(
-        reply.replace('\\', "").contains(r#""pushed":true"#),
+        reply
+            .replace('\\', "")
+            .contains(r#""savedTo":"workspaceStore""#),
         "{reply}"
     );
 
