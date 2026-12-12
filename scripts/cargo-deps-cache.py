@@ -37,7 +37,7 @@ import urllib.parse
 import urllib.request
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_PREFIX = "cargo-deps/v1"
 HTTP_TIMEOUT = 120
 HEAD_TIMEOUT = 20
@@ -174,6 +174,50 @@ def rust_channel(repo_root: Path) -> str:
     return str(doc.get("toolchain", {}).get("channel", ""))
 
 
+def host_native_fingerprint(env: dict[str, str]) -> dict[str, object]:
+    """Capture host compiler and system -dev library presence so caches never cross incompatible runner images."""
+    os_release = ""
+    etc_os = Path("/etc/os-release")
+    if etc_os.is_file():
+        vals = {}
+        for line in etc_os.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                if k in ("ID", "VERSION_ID"):
+                    vals[k] = v.strip().strip('"')
+        os_release = f"{vals.get('ID', '')}:{vals.get('VERSION_ID', '')}"
+
+    cc_ver = ""
+    cc_cmd = env.get("CC") or ("cc" if shutil.which("cc") else "")
+    if cc_cmd:
+        try:
+            out = subprocess.check_output([cc_cmd, "--version"], stderr=subprocess.DEVNULL, text=True, timeout=5)
+            cc_ver = out.splitlines()[0].strip() if out else ""
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    pkg_config_pkgs: list[str] = []
+    if shutil.which("pkg-config"):
+        try:
+            out = subprocess.check_output(["pkg-config", "--list-all"], stderr=subprocess.DEVNULL, text=True, timeout=5)
+            pkg_config_pkgs = sorted({line.split()[0] for line in out.splitlines() if line.strip()})
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    headers = [
+        h
+        for h in ("/usr/include/zlib.h", "/usr/include/openssl/ssl.h", "/usr/include/sqlite3.h", "/usr/include/lzma.h")
+        if Path(h).is_file()
+    ]
+    return {
+        "os_release": os_release,
+        "cc": cc_ver,
+        "pkg_config": pkg_config_pkgs,
+        "headers": headers,
+        "runner_env": env.get("RUNNER_ENVIRONMENT", ""),
+    }
+
+
 def compute_key(
     repo_root: Path,
     flavor: str,
@@ -197,6 +241,7 @@ def compute_key(
         "workspace_root": str(repo_root.resolve()),
         "target_dir": str(target_dir.resolve()),
         "cargo_home": cargo_home,
+        "host_native": host_native_fingerprint(env),
         "vendor_hash": hash_vendor(repo_root),
         "external_packages": external_lock_entries(repo_root / "Cargo.lock"),
         "env": {k: env[k] for k in BUILD_ENV_KEYS if env.get(k)},

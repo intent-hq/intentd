@@ -342,6 +342,31 @@ class ArtifactFilterAndRoundTripTests(unittest.TestCase):
                 b"zstd-serde",
             )
 
+    def test_different_host_native_libraries_produce_different_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_fixture_repo(Path(tmp))
+            orig = cache.host_native_fingerprint
+            try:
+                cache.host_native_fingerprint = lambda _env: {
+                    "os_release": "ubuntu:24.04",
+                    "cc": "cc (Ubuntu 13.3.0)",
+                    "pkg_config": ["openssl", "zlib"],
+                    "headers": ["/usr/include/zlib.h"],
+                    "runner_env": "self-hosted",
+                }
+                k_with_zlib = cache.compute_key(repo, "check-contracts", "", "debug", repo / "target", {})
+                cache.host_native_fingerprint = lambda _env: {
+                    "os_release": "ubuntu:24.04",
+                    "cc": "cc (Ubuntu 13.3.0)",
+                    "pkg_config": ["openssl"],
+                    "headers": [],
+                    "runner_env": "self-hosted",
+                }
+                k_without_zlib = cache.compute_key(repo, "check-contracts", "", "debug", repo / "target", {})
+                self.assertNotEqual(k_with_zlib, k_without_zlib)
+            finally:
+                cache.host_native_fingerprint = orig
+
 
 if __name__ == "__main__":
     unittest.main()
