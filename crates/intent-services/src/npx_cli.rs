@@ -89,6 +89,9 @@ fn run_npx_version_probe(npx: &Path) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
 
+    if crate::discovery_cache::is_discovery_shutting_down() {
+        return None;
+    }
     let mut command = Command::new(npx);
     command
         .arg("--version")
@@ -119,7 +122,9 @@ fn run_npx_version_probe(npx: &Path) -> Option<String> {
                 return Some(first_line.to_string());
             }
             Ok(None) => {
-                if start.elapsed() >= timeout {
+                if start.elapsed() >= timeout
+                    || crate::discovery_cache::is_discovery_shutting_down()
+                {
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;

@@ -54,6 +54,19 @@ fn temp_data_dir() -> tempfile::TempDir {
 }
 
 fn spawn_serve(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> GuardedChild {
+    spawn_serve_inner(data_dir, listen, env, false)
+}
+
+fn spawn_serve_with_prewarm(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> GuardedChild {
+    spawn_serve_inner(data_dir, listen, env, true)
+}
+
+fn spawn_serve_inner(
+    data_dir: &Path,
+    listen: &str,
+    env: &[(&str, &str)],
+    prewarm_provider_discovery: bool,
+) -> GuardedChild {
     let log = std::fs::File::create(data_dir.join("daemon.log")).expect("create daemon log");
     let workspaces_dir = data_dir.join("workspaces");
     std::fs::create_dir_all(&workspaces_dir).expect("mkdir hermetic workspaces dir");
@@ -66,6 +79,9 @@ fn spawn_serve(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> GuardedCh
         .env("INTENTD_ASSERT_HERMETIC_ROOT", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::from(log));
+    if prewarm_provider_discovery {
+        common::opt_into_provider_discovery_prewarm(&mut cmd);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -2289,6 +2305,611 @@ async fn host_provider_discovery_caches_probes_and_invalidates_on_binary_change_
     }
 
     drop(daemon);
+}
+
+async fn await_log_contains(log_path: &Path, needle: &str) {
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(15)),
+        async {
+            loop {
+                if std::fs::read_to_string(log_path)
+                    .unwrap_or_default()
+                    .contains(needle)
+                {
+                    return;
+                }
+                // timing-guard: poll daemon log for an observable startup/prewarm event
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|_| {
+        let content = std::fs::read_to_string(log_path).unwrap_or_default();
+        panic!(
+            "timed out waiting for `{needle}` in {}:\n{content}",
+            log_path.display()
+        );
+    });
+}
+
+async fn uds_shutdown(socket: &Path) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut stream = UnixStream::connect(socket)
+        .await
+        .expect("connect UDS for system.shutdown");
+    stream
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"system.shutdown\",\"params\":{}}\n")
+        .await
+        .expect("write system.shutdown");
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        reader.read_line(&mut line),
+    )
+    .await
+    .expect("read system.shutdown reply")
+    .expect("read UDS line");
+    let resp: Value = serde_json::from_str(&line).expect("parse system.shutdown reply");
+    assert!(
+        resp.get("error").is_none(),
+        "system.shutdown must succeed: {resp}"
+    );
+}
+
+async fn await_clean_exit(child: &mut GuardedChild) {
+    let status = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(15)),
+        async {
+            loop {
+                if let Some(status) = child.try_wait().expect("poll child exit") {
+                    return status;
+                }
+                // timing-guard: poll daemon child exit after system.shutdown
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        },
+    )
+    .await
+    .expect("daemon did not exit cleanly after system.shutdown");
+    assert!(
+        status.success(),
+        "daemon must exit 0 on graceful shutdown, got {status}"
+    );
+}
+
+/// WSS e2e for startup provider discovery prewarming: opting into prewarm warms
+/// the probe caches immediately after daemon bind/handoff without mutating
+/// default-provider settings, so the very first `host.providerDiscovery` RPC
+/// reuses every cached probe instead of re-executing the CLIs.
+#[cfg(unix)]
+#[tokio::test]
+async fn host_provider_discovery_startup_prewarm_warms_caches_before_first_rpc_over_wss() {
+    use std::fmt::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let data_dir_guard = temp_data_dir();
+    let data_dir = data_dir_guard.path().to_path_buf();
+    let bin_dir = data_dir.join("override-bins");
+    std::fs::create_dir_all(&bin_dir).expect("mkdir override bins");
+
+    let log_for = |name: &str| data_dir.join(format!("{name}.runs"));
+    let write_bin = |name: &str, body: &str| {
+        let bin = bin_dir.join(name);
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}")).expect("write fake bin");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake bin");
+        bin
+    };
+
+    let auggie = write_bin(
+        "auggie",
+        &format!(
+            "echo x >> '{}'\necho '0.35.0 (commit 9a7f3836)'\n",
+            log_for("auggie").display()
+        ),
+    );
+    let opencode = write_bin(
+        "opencode",
+        &format!(
+            "echo x >> '{}'\necho 1.18.18\n",
+            log_for("opencode").display()
+        ),
+    );
+    let cursor = write_bin(
+        "cursor-agent",
+        &format!(
+            "echo x >> '{}'\necho 2026.11.05-86047df\n",
+            log_for("cursor").display()
+        ),
+    );
+    let dsh = write_bin(
+        "dsh",
+        &format!(
+            "if [ \"$1\" = --version ]; then\n  echo x >> '{}'\n  echo 0.2.2-rc.5\nelse\n  echo x >> '{}'\n  cat \"$4\"\nfi\n",
+            log_for("dsh-version").display(),
+            log_for("dsh-dump").display()
+        ),
+    );
+    let pi = write_bin(
+        "pi",
+        &format!(
+            "echo x >> '{}'\necho {}\n",
+            log_for("pi").display(),
+            intent_providers::PI_CLI_MIN_VERSION
+        ),
+    );
+
+    let mut config = String::from("[providers.paths]\n");
+    for (key, bin) in [
+        ("auggie", &auggie),
+        ("opencode", &opencode),
+        ("cursor", &cursor),
+        ("dsh", &dsh),
+    ] {
+        writeln!(config, "{key} = \"{}\"", bin.display()).expect("write config line");
+    }
+    std::fs::write(data_dir.join("config.toml"), config).expect("seed config.toml");
+
+    let pi_str = pi.to_str().unwrap();
+    let env: [(&str, &str); 3] = [
+        ("INTENTD_AUTH_TOKEN", TOKEN),
+        ("PI_ACP_PI_COMMAND", pi_str),
+        ("RUST_LOG", "info,intentd=debug"),
+    ];
+    let child = spawn_serve_with_prewarm(&data_dir, "both", &env);
+    let daemon = Daemon {
+        child,
+        _data_dir_guard: data_dir_guard,
+        data_dir: data_dir.clone(),
+    };
+
+    let socket = data_dir.join("intentd.sock");
+    assert!(await_uds(&socket).await, "daemon did not start");
+    let status = common::await_wss_status(&socket).await;
+    let port =
+        u16::try_from(status["result"]["port"].as_u64().expect("port")).expect("value fits in u16");
+    let fingerprint = status["result"]["fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_string();
+    let mut ws = connect_ws(port, client_config(&fingerprint)).await;
+
+    await_log_contains(
+        &data_dir.join("daemon.log"),
+        "provider discovery startup prewarm complete",
+    )
+    .await;
+
+    let runs = |name: &str| {
+        std::fs::read_to_string(log_for(name))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    for name in [
+        "auggie",
+        "opencode",
+        "cursor",
+        "dsh-version",
+        "dsh-dump",
+        "pi",
+    ] {
+        assert_eq!(
+            runs(name),
+            1,
+            "startup prewarm must populate `{name}` before any client RPC"
+        );
+    }
+
+    // Prewarm must never self-heal default provider settings before a client RPC.
+    let before = wss_rpc(
+        &mut ws,
+        1,
+        "settings.get",
+        json!({ "path": "model.defaultProvider" }),
+    )
+    .await;
+    assert!(
+        before["value"].is_null(),
+        "prewarm must not mutate model.defaultProvider: {before}"
+    );
+
+    let first = wss_rpc(&mut ws, 2, "host.providerDiscovery", json!({})).await;
+    let find_row = |payload: &Value, id: &str| {
+        payload["providers"]
+            .as_array()
+            .expect("providers array")
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap_or_else(|| panic!("{id} must be in the discovery payload"))
+            .clone()
+    };
+    assert_eq!(
+        find_row(&first, "auggie")["cliVersion"],
+        "0.35.0 (commit 9a7f3836)"
+    );
+    assert_eq!(find_row(&first, "opencode")["cliVersion"], "1.18.18");
+    assert_eq!(
+        find_row(&first, "cursor")["cliVersion"],
+        "2026.11.05-86047df"
+    );
+    assert_eq!(find_row(&first, "dsh")["cliVersion"], "0.2.2-rc.5");
+    assert_eq!(
+        find_row(&first, "pi")["cliVersion"],
+        intent_providers::PI_CLI_MIN_VERSION
+    );
+
+    for name in [
+        "auggie",
+        "opencode",
+        "cursor",
+        "dsh-version",
+        "dsh-dump",
+        "pi",
+    ] {
+        assert_eq!(
+            runs(name),
+            1,
+            "first host.providerDiscovery RPC must reuse prewarmed `{name}` cache without re-probing"
+        );
+    }
+
+    drop(daemon);
+}
+
+/// WSS e2e for in-flight coalescing between startup prewarm and an early client
+/// `host.providerDiscovery` RPC: holding `dsh --dump-config` proves daemon
+/// startup/bind and `host.status` do not block on prewarm, and an early client
+/// `host.providerDiscovery` attaches to the same `AsyncSingleFlight` cell so
+/// every probe runs once.
+#[cfg(unix)]
+#[tokio::test]
+async fn host_provider_discovery_concurrent_rpc_coalesces_with_in_flight_prewarm_over_wss() {
+    use std::fmt::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let data_dir_guard = temp_data_dir();
+    let data_dir = data_dir_guard.path().to_path_buf();
+    let bin_dir = data_dir.join("override-bins");
+    std::fs::create_dir_all(&bin_dir).expect("mkdir override bins");
+
+    let log_for = |name: &str| data_dir.join(format!("{name}.runs"));
+    let dump_started = data_dir.join("dsh-dump.started");
+    let dump_release = data_dir.join("dsh-dump.release");
+    let write_bin = |name: &str, body: &str| {
+        let bin = bin_dir.join(name);
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}")).expect("write fake bin");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake bin");
+        bin
+    };
+
+    let auggie = write_bin(
+        "auggie",
+        &format!(
+            "echo x >> '{}'\necho '0.35.0 (commit 9a7f3836)'\n",
+            log_for("auggie").display()
+        ),
+    );
+    let opencode = write_bin(
+        "opencode",
+        &format!(
+            "echo x >> '{}'\necho 1.18.18\n",
+            log_for("opencode").display()
+        ),
+    );
+    let cursor = write_bin(
+        "cursor-agent",
+        &format!(
+            "echo x >> '{}'\necho 2026.11.05-86047df\n",
+            log_for("cursor").display()
+        ),
+    );
+    let dsh = write_bin(
+        "dsh",
+        &format!(
+            // timing-guard: hold dsh dump-config probe until concurrent RPC coalesces
+            "if [ \"$1\" = --version ]; then\n  echo x >> '{}'\n  echo 0.2.2-rc.5\nelse\n  echo x >> '{}'\n  printf started > '{}'\n  while [ ! -f '{}' ]; do /bin/sleep 0.01; done\n  cat \"$4\"\nfi\n",
+            log_for("dsh-version").display(),
+            log_for("dsh-dump").display(),
+            dump_started.display(),
+            dump_release.display(),
+        ),
+    );
+    let pi = write_bin(
+        "pi",
+        &format!(
+            "echo x >> '{}'\necho {}\n",
+            log_for("pi").display(),
+            intent_providers::PI_CLI_MIN_VERSION
+        ),
+    );
+
+    let mut config = String::from("[providers.paths]\n");
+    for (key, bin) in [
+        ("auggie", &auggie),
+        ("opencode", &opencode),
+        ("cursor", &cursor),
+        ("dsh", &dsh),
+    ] {
+        writeln!(config, "{key} = \"{}\"", bin.display()).expect("write config line");
+    }
+    std::fs::write(data_dir.join("config.toml"), config).expect("seed config.toml");
+
+    let pi_str = pi.to_str().unwrap();
+    let env: [(&str, &str); 3] = [
+        ("INTENTD_AUTH_TOKEN", TOKEN),
+        ("PI_ACP_PI_COMMAND", pi_str),
+        (
+            "RUST_LOG",
+            "info,intentd=debug,intent_services::discovery_cache=debug",
+        ),
+    ];
+    let child = spawn_serve_with_prewarm(&data_dir, "both", &env);
+    let daemon = Daemon {
+        child,
+        _data_dir_guard: data_dir_guard,
+        data_dir: data_dir.clone(),
+    };
+
+    let socket = data_dir.join("intentd.sock");
+    assert!(await_uds(&socket).await, "daemon did not start");
+    let status = common::await_wss_status(&socket).await;
+    let port =
+        u16::try_from(status["result"]["port"].as_u64().expect("port")).expect("value fits in u16");
+    let fingerprint = status["result"]["fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_string();
+    let mut ws = connect_ws(port, client_config(&fingerprint)).await;
+
+    // Wait until startup prewarm is actively paused inside `dsh --dump-config`.
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(15)),
+        async {
+            while !dump_started.exists() {
+                // timing-guard: wait for held prewarm probe start marker
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        },
+    )
+    .await
+    .expect("startup prewarm did not enter dsh dump-config");
+
+    // Health/status RPCs remain responsive while prewarm is held in flight.
+    let host_status = wss_rpc(&mut ws, 1, "host.status", json!({})).await;
+    assert_eq!(host_status["locality"], "remote");
+
+    let discovery_task = tokio::spawn(async move {
+        let result = wss_rpc(&mut ws, 10, "host.providerDiscovery", json!({})).await;
+        (ws, result)
+    });
+
+    // Confirm the early client RPC actually attached to prewarm's in-flight cell
+    // before unblocking the held probe.
+    await_log_contains(
+        &data_dir.join("daemon.log"),
+        "coalescing concurrent provider discovery onto in-flight run",
+    )
+    .await;
+
+    std::fs::write(&dump_release, "go").expect("release held dsh dump probe");
+    let (_ws, payload) = discovery_task.await.expect("discovery task");
+
+    let find_row = |id: &str| {
+        payload["providers"]
+            .as_array()
+            .expect("providers array")
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap_or_else(|| panic!("{id} must be in the discovery payload"))
+            .clone()
+    };
+    assert_eq!(find_row("auggie")["cliVersion"], "0.35.0 (commit 9a7f3836)");
+    assert_eq!(find_row("opencode")["cliVersion"], "1.18.18");
+    assert_eq!(find_row("cursor")["cliVersion"], "2026.11.05-86047df");
+    assert_eq!(find_row("dsh")["cliVersion"], "0.2.2-rc.5");
+    assert_eq!(
+        find_row("pi")["cliVersion"],
+        intent_providers::PI_CLI_MIN_VERSION
+    );
+
+    let runs = |name: &str| {
+        std::fs::read_to_string(log_for(name))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    for name in [
+        "auggie",
+        "opencode",
+        "cursor",
+        "dsh-version",
+        "dsh-dump",
+        "pi",
+    ] {
+        assert_eq!(
+            runs(name),
+            1,
+            "coalesced prewarm + client RPC must run `{name}` exactly once"
+        );
+    }
+
+    drop(daemon);
+}
+
+/// WSS e2e verifying safety boundaries for startup prewarming:
+/// (1) orchestrator mode skips prewarming even when opted in, spawning zero
+///     provider CLI probes;
+/// (2) graceful daemon shutdown while prewarming is in flight cancels the
+///     prewarm task cleanly without blocking shutdown cleanup.
+#[cfg(unix)]
+#[tokio::test]
+async fn host_provider_discovery_prewarm_skipped_in_orchestrator_mode_and_cancels_on_shutdown_over_wss(
+) {
+    use std::fmt::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Orchestrator mode must never run local provider prewarm probes.
+    {
+        let data_dir_guard = temp_data_dir();
+        let data_dir = data_dir_guard.path().to_path_buf();
+        let bin_dir = data_dir.join("override-bins");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir override bins");
+
+        let log_for = |name: &str| data_dir.join(format!("{name}.runs"));
+        let auggie = bin_dir.join("auggie");
+        std::fs::write(
+            &auggie,
+            format!(
+                "#!/bin/sh\necho x >> '{}'\necho '0.35.0 (commit 9a7f3836)'\n",
+                log_for("auggie").display()
+            ),
+        )
+        .expect("write fake auggie");
+        std::fs::set_permissions(&auggie, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake auggie");
+
+        let mut config = String::from("[daemon]\nmode = \"orchestrator\"\n\n[providers.paths]\n");
+        writeln!(config, "auggie = \"{}\"", auggie.display()).expect("write config line");
+        std::fs::write(data_dir.join("config.toml"), config).expect("seed config.toml");
+
+        let env: [(&str, &str); 2] = [
+            ("INTENTD_AUTH_TOKEN", TOKEN),
+            ("RUST_LOG", "info,intentd=debug"),
+        ];
+        let child = spawn_serve_with_prewarm(&data_dir, "both", &env);
+        let mut daemon = Daemon {
+            child,
+            _data_dir_guard: data_dir_guard,
+            data_dir: data_dir.clone(),
+        };
+
+        let socket = data_dir.join("intentd.sock");
+        assert!(
+            await_uds(&socket).await,
+            "orchestrator daemon did not start"
+        );
+        let status = common::await_wss_status(&socket).await;
+        let port = u16::try_from(status["result"]["port"].as_u64().expect("port"))
+            .expect("value fits in u16");
+        let fingerprint = status["result"]["fingerprint"]
+            .as_str()
+            .expect("fingerprint")
+            .to_string();
+        let mut ws = connect_ws(port, client_config(&fingerprint)).await;
+
+        let host_status = wss_rpc(&mut ws, 1, "host.status", json!({})).await;
+        assert_eq!(host_status["daemonMode"], "orchestrator");
+
+        let discovery = wss_rpc(&mut ws, 2, "host.providerDiscovery", json!({})).await;
+        assert_eq!(discovery["providers"], json!([]));
+
+        drop(ws);
+        uds_shutdown(&socket).await;
+        await_clean_exit(&mut daemon.child).await;
+
+        assert!(
+            !log_for("auggie").exists(),
+            "orchestrator mode must never execute provider prewarm probes"
+        );
+        let log = std::fs::read_to_string(data_dir.join("daemon.log")).unwrap_or_default();
+        assert!(
+            !log.contains("provider discovery startup prewarm"),
+            "orchestrator mode must not spawn provider discovery prewarm:\n{log}"
+        );
+    }
+
+    // 2. Shutdown while prewarm is in flight cancels both the prewarm task and
+    //    the underlying blocking probe process group, so the daemon finishes
+    //    cleanup and exits 0 without waiting for the 30s DSH timeout or any
+    //    external release.
+    {
+        let data_dir_guard = temp_data_dir();
+        let data_dir = data_dir_guard.path().to_path_buf();
+        let bin_dir = data_dir.join("override-bins");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir override bins");
+
+        let dump_pid = data_dir.join("dsh-dump.pid");
+        let dump_release = data_dir.join("dsh-dump.release");
+        let dsh = bin_dir.join("dsh");
+        std::fs::write(
+            &dsh,
+            format!(
+                // timing-guard: held dsh dump-config probe is never released; daemon shutdown must kill and reap it
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then\n  echo 0.2.2-rc.5\nelse\n  printf '%s' \"$$\" > '{}'\n  while [ ! -f '{}' ]; do /bin/sleep 0.01; done\n  cat \"$4\"\nfi\n",
+                dump_pid.display(),
+                dump_release.display(),
+            ),
+        )
+        .expect("write fake dsh");
+        std::fs::set_permissions(&dsh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake dsh");
+
+        std::fs::write(
+            data_dir.join("config.toml"),
+            format!("[providers.paths]\ndsh = \"{}\"\n", dsh.display()),
+        )
+        .expect("seed config.toml");
+
+        let env: [(&str, &str); 2] = [
+            ("INTENTD_AUTH_TOKEN", TOKEN),
+            ("RUST_LOG", "info,intentd=debug"),
+        ];
+        let child = spawn_serve_with_prewarm(&data_dir, "both", &env);
+        let mut daemon = Daemon {
+            child,
+            _data_dir_guard: data_dir_guard,
+            data_dir: data_dir.clone(),
+        };
+
+        let socket = data_dir.join("intentd.sock");
+        assert!(await_uds(&socket).await, "daemon did not start");
+        let _ = common::await_wss_status(&socket).await;
+
+        let probe_pid: i32 = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(15)),
+            async {
+                loop {
+                    if let Ok(raw) = std::fs::read_to_string(&dump_pid) {
+                        if let Ok(pid) = raw.trim().parse::<i32>() {
+                            return pid;
+                        }
+                    }
+                    // timing-guard: wait for held prewarm probe pid marker before shutdown
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            },
+        )
+        .await
+        .expect("startup prewarm did not start before shutdown");
+
+        uds_shutdown(&socket).await;
+
+        let log_path = data_dir.join("daemon.log");
+        await_log_contains(
+            &log_path,
+            "provider discovery startup prewarm cancelled on shutdown",
+        )
+        .await;
+        await_log_contains(&log_path, "phase=\"cleanup\" state=\"completed\"").await;
+
+        // Never write `dump_release`: the daemon itself must cancel, kill, and
+        // reap the underlying blocking probe so `drop_runtime` exits promptly.
+        await_clean_exit(&mut daemon.child).await;
+        assert!(
+            !dump_release.exists(),
+            "test must not externally release the held probe"
+        );
+        let probe_alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(probe_pid), None);
+        assert_eq!(
+            probe_alive,
+            Err(nix::errno::Errno::ESRCH),
+            "held probe child (pid {probe_pid}) must be killed and reaped on daemon shutdown"
+        );
+    }
 }
 
 /// WSS e2e for the default-provider self-heal (monorepo#3044): calling

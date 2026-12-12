@@ -282,9 +282,31 @@ fn run_bounded(
     env: &DshLaunchEnv,
     timeout: Duration,
 ) -> Option<BoundedOutput> {
+    if crate::discovery_cache::is_discovery_shutting_down() {
+        return None;
+    }
+    run_bounded_with_cancel(
+        path,
+        args,
+        env,
+        timeout,
+        crate::discovery_cache::is_discovery_shutting_down,
+    )
+}
+
+fn run_bounded_with_cancel(
+    path: &Path,
+    args: &[String],
+    env: &DshLaunchEnv,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Option<BoundedOutput> {
     use std::io::Read;
     use std::process::{Command, Stdio};
 
+    if cancelled() {
+        return None;
+    }
     let mut cmd = Command::new(path);
     cmd.args(args);
     for key in env.removes() {
@@ -315,7 +337,8 @@ fn run_bounded(
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Err(_) => break None,
-            Ok(None) if start.elapsed() >= timeout => {
+            Ok(None) if start.elapsed() >= timeout || cancelled() => {
+                kill_group(pgid);
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -747,6 +770,62 @@ mod tests {
         assert_eq!(
             count_after_repeat, count_before_repeat,
             "unchanged launch environment must reuse the cached version probe"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_with_cancel_kills_and_reaps_child_immediately() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = crate::tests::test_tempdir("dsh-cancel-");
+        let pid_file = dir.path().join("probe.pid");
+        let script = dir.path().join("dsh");
+        write_script(
+            &script,
+            // timing-guard: held probe child is cancelled immediately by the test
+            &format!("printf '%s' \"$$\" > '{}'\nsleep 60\n", pid_file.display()),
+        );
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_probe = Arc::clone(&cancelled);
+        let script_clone = script.clone();
+        let probe = std::thread::spawn(move || {
+            run_bounded_with_cancel(
+                &script_clone,
+                &["--dump-config".to_string()],
+                &DshLaunchEnv::default(),
+                Duration::from_secs(30),
+                || cancel_probe.load(Ordering::Acquire),
+            )
+        });
+
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
+        let pid: i32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "probe child did not write its pid file"
+            );
+            // timing-guard: poll probe child pid marker before cancelling
+            std::thread::sleep(Duration::from_millis(15));
+        };
+
+        cancelled.store(true, Ordering::Release);
+        let outcome = probe.join().expect("probe thread must exit cleanly");
+        assert!(
+            outcome.is_none(),
+            "cancelled probe must return None instead of waiting for timeout"
+        );
+        let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None);
+        assert_eq!(
+            alive,
+            Err(nix::errno::Errno::ESRCH),
+            "cancelled probe child (pid {pid}) must be killed and reaped"
         );
     }
 }
