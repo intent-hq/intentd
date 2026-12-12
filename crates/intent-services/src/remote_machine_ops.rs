@@ -55,28 +55,34 @@ pub fn cloud_machine_key_account(provider: &str) -> String {
     format!("cloudMachines.{provider}.apiKey")
 }
 
-/// A new workspace's initial agent that waits for a new sandbox of its
-/// cloud home's entry, placed with no checkout, asks to work in the home
-/// checkout (nodes.md "The home checkout" 1): its start keeps that only
-/// when its sandbox becomes the home.
-pub(crate) fn share_new_cloud_home(
+/// A new workspace's initial agent placed without an explicit `checkout`
+/// shares the workspace's new home checkout (nodes.md "The home checkout" 1):
+/// - an exposed machine home on the same machine (`home.node_id == Some(view.node_id)`),
+/// - a cloud home whose entry matches the unlinked cloud agent (kept only when
+///   its sandbox becomes the home).
+///
+/// `explicit_checkout` is captured from the caller's `placement.checkout`
+/// before `admit_remote_initial_agent` consumes `plan.placement`.
+pub(crate) fn share_new_home(
     home: &intent_core::WorkspaceHome,
     plan: &mut crate::agent_ops::AgentCreatePlan,
+    explicit_checkout: bool,
 ) {
-    let explicit = plan
-        .placement
-        .as_ref()
-        .is_some_and(|placement| placement.checkout.is_some());
     let Some(view) = plan.remote.as_mut() else {
         return;
     };
-    if !explicit
-        && home.node_id.is_none()
+    if explicit_checkout {
+        return;
+    }
+    let shares_cloud = home.node_id.is_none()
         && view.is_cloud()
         && view.is_unlinked()
         && home.cloud_machine_id.is_some()
-        && view.placement.cloud_machine_id == home.cloud_machine_id
-    {
+        && view.placement.cloud_machine_id == home.cloud_machine_id;
+    let shares_machine = !view.is_cloud()
+        && !view.node_id.is_empty()
+        && home.node_id.as_deref() == Some(view.node_id.as_str());
+    if shares_cloud || shares_machine {
         view.home_checkout = Some(home.home_id.clone());
     }
 }

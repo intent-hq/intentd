@@ -771,3 +771,196 @@ async fn a_new_home_reports_its_opening_until_the_setup_script_ends() {
     assert_eq!(row["home"]["setup"]["state"], "failed", "{row}");
     assert!(row["home"]["setup"].get("output").is_none(), "{row}");
 }
+
+/// An initial agent created by `workspace.create` on a machine home (without an
+/// explicit `checkout`) shares the home checkout: it runs inside the home
+/// worktree, creates no second per-agent checkout, and the workspace setup
+/// script runs only once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_initial_agent_on_a_machine_home_shares_the_home_checkout_and_runs_setup_once() {
+    if intent_providers::resolve_on_path("node").is_none()
+        || intent_providers::resolve_on_path("git").is_none()
+    {
+        eprintln!("skipping initial agent machine home e2e: node or git not on PATH");
+        return;
+    }
+    let scratch = common::test_tempdir_in("/tmp", "itd-init-home-");
+    let setup_log = scratch.path().join("setup.log");
+    let repo = scratch.path().join("repo");
+    std::fs::create_dir_all(repo.join(".intent")).unwrap();
+    git(&repo, &["init", "--quiet"]);
+    std::fs::write(repo.join("README.md"), "base\n").unwrap();
+    std::fs::write(
+        repo.join(".intent/config.json"),
+        serde_json::to_string_pretty(&json!({
+            "setupScript": format!("echo ran >> '{}'", setup_log.display()),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    git(&repo, &["add", "README.md", ".intent/config.json"]);
+    git(&repo, &["commit", "--quiet", "-m", "base"]);
+    let branch = git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let head_dir = scratch.path().join("head");
+    let (head, _, _, _) = start_backend(&head_dir, &repo).await;
+    drop(head);
+    super::orchestrator::orchestrator_config(&head_dir);
+    let (_head, port, cfg) = serve_backend(&head_dir, &[]).await;
+    let mut rpc_ws = connect(port, cfg).await;
+
+    let backend = ok(&mut rpc_ws, 1, "remoteMachines.backendInfo", json!({})).await;
+    let backend_id = backend["backendId"].as_str().unwrap().to_owned();
+    let node_dir = scratch.path().join("node-0");
+    std::fs::create_dir_all(&node_dir).unwrap();
+    let machine = start_machine_with(&node_dir, &backend_id, &[]).await;
+    ok(
+        &mut rpc_ws,
+        2,
+        "remoteMachines.add",
+        add_params(&machine, "Machine A"),
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + wait();
+    let mut id = 10;
+    let result = loop {
+        id += 1;
+        let response = rpc(
+            &mut rpc_ws,
+            id,
+            "workspace.create",
+            json!({
+                "repositoryPath": repo.to_string_lossy(),
+                "baseRef": branch,
+                "initialAgent": {
+                    "name": "Developer",
+                    "model": "default",
+                    "provider": "mock",
+                    "prompt": "hello",
+                },
+            }),
+        )
+        .await;
+        if response.get("error").is_none() {
+            break response["result"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the machine never became a home: {response}"
+        );
+        // timing-guard: retry while the new machine finishes its first bind
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let ws_id = result["workspace"]["id"].as_str().unwrap().to_owned();
+    let home_id = result["workspace"]["home"]["homeId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let agent_id = result["initialAgent"]["id"].as_str().unwrap().to_owned();
+
+    let work = opened_home(&mut rpc_ws, &mut id, &ws_id, &node_dir, &home_id).await;
+    // The mock provider fixture writes `agent.pid` in its cwd on session start.
+    until("the initial agent started in the home checkout", || {
+        work.join("agent.pid").is_file().then_some(())
+    })
+    .await;
+
+    // Wait for the initial agent's first turn to settle so any second checkout or
+    // setup script would have had a chance to run.
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        id += 1;
+        let session = ok(
+            &mut rpc_ws,
+            id,
+            "agent.getSession",
+            json!({ "agentId": agent_id }),
+        )
+        .await;
+        let messages = session["session"]["messages"]
+            .as_array()
+            .or_else(|| session["messages"].as_array())
+            .map(Vec::len)
+            .unwrap_or_default();
+        if messages >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the initial agent turn never settled: {session}"
+        );
+        // timing-guard: poll while the initial agent answers its first turn
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let agent_work = |target_agent_id: &str| {
+        std::fs::read_dir(node_dir.join("w"))
+            .ok()?
+            .filter_map(Result::ok)
+            .flat_map(|repo_entry| {
+                std::fs::read_dir(repo_entry.path())
+                    .ok()
+                    .into_iter()
+                    .flatten()
+            })
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|dir| {
+                std::fs::read_to_string(dir.join(".agent"))
+                    .is_ok_and(|id| id.trim() == target_agent_id)
+                    && dir.join("work").exists()
+            })
+            .map(|dir| dir.join("work"))
+    };
+
+    // No separate per-agent checkout was created on the machine.
+    assert!(
+        agent_work(&agent_id).is_none(),
+        "initial agent should share the machine home instead of creating a second checkout"
+    );
+
+    // Setup ran exactly once (for the home checkout), not a second time for the agent.
+    let runs: Vec<String> = std::fs::read_to_string(&setup_log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(runs, vec!["ran"], "setup script should run exactly once");
+
+    // Explicit `checkout: "isolated"` still opts out of sharing the home checkout.
+    id += 1;
+    let isolated = ok(
+        &mut rpc_ws,
+        id,
+        "workspace.create",
+        json!({
+            "repositoryPath": repo.to_string_lossy(),
+            "baseRef": branch,
+            "initialAgent": {
+                "name": "Isolated",
+                "model": "default",
+                "provider": "mock",
+                "placement": { "target": "remote", "checkout": "isolated" },
+                "prompt": "hello isolated",
+            },
+        }),
+    )
+    .await;
+    let iso_ws_id = isolated["workspace"]["id"].as_str().unwrap().to_owned();
+    let iso_home_id = isolated["workspace"]["home"]["homeId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let iso_agent_id = isolated["initialAgent"]["id"].as_str().unwrap().to_owned();
+    let iso_home_work =
+        opened_home(&mut rpc_ws, &mut id, &iso_ws_id, &node_dir, &iso_home_id).await;
+    until(
+        "the isolated initial agent created its own checkout",
+        || agent_work(&iso_agent_id).filter(|work| work.join("agent.pid").is_file()),
+    )
+    .await;
+    assert!(
+        !iso_home_work.join("agent.pid").exists(),
+        "isolated initial agent must not run in the home checkout"
+    );
+}
