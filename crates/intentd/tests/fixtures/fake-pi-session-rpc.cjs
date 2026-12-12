@@ -6,13 +6,18 @@ const readline = require('node:readline');
 const { randomUUID } = require('node:crypto');
 const { createConnection } = require('node:net');
 
+const argv = process.argv.slice(2);
+if (argv.includes('--version')) {
+  process.stdout.write('0.99.0\n');
+  process.exit(0);
+}
+
 // Independent lifetime channel: killing a CMD parent can orphan its Node child.
 // The harness can still reap every fixture, even after the adapter has crashed.
 const lifetime = createConnection({ host: '127.0.0.1', port: Number(process.env.PI_TEST_LIFETIME_PORT) });
 lifetime.on('end', () => process.exit(0));
 lifetime.on('error', () => process.exit(2));
 
-const argv = process.argv.slice(2);
 const sessionIndex = argv.indexOf('--session');
 const sessionFile = sessionIndex < 0
   ? path.join(process.env.PI_TEST_SESSION_DIR, `${randomUUID()}.jsonl`)
