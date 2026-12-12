@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.435] - 2026-12-12
+
+### 📚 Documentation
+
+- *(guide)* Say the condensed view can be turned off ([#4384](https://github.com/intent-hq/intentd/pull/4384))
+
+
 ## [0.11.434] - 2026-12-12
 
 ### 📚 Documentation
