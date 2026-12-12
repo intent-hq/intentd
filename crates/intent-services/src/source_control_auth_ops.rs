@@ -861,10 +861,25 @@ async fn probe_gitlab_owned(
     bus: Option<&EventBus>,
     host_credentials: bool,
 ) -> Result<ProbeOutcome> {
+    if let Some(reason) =
+        secrets.forge_quarantine_reason(crate::settings::ForgeCredentialGroup::Gitlab)
+    {
+        if !bound() {
+            return Ok(ProbeOutcome::NotConfigured);
+        }
+        tracing::warn!(%reason, host = host.host(), "refusing quarantined GitLab credential during probe");
+        return Ok(ProbeOutcome::Rejected);
+    }
     let (token, method, refreshed, receipt) = {
         let credential_guard = probe_owner::acquire(gate, retained).await;
         if !bound() {
             return Ok(ProbeOutcome::NotConfigured);
+        }
+        if let Some(reason) =
+            secrets.forge_quarantine_reason(crate::settings::ForgeCredentialGroup::Gitlab)
+        {
+            tracing::warn!(%reason, host = host.host(), "refusing quarantined GitLab credential during probe");
+            return Ok(ProbeOutcome::Rejected);
         }
         let (refreshed_credential, credential_guard) = refresh_stored_credential_if_needed(
             secrets,
@@ -927,6 +942,12 @@ async fn probe_gitlab_owned(
         let mut credential_guard = probe_owner::acquire(gate, retained).await;
         if !bound() {
             return Ok(ProbeOutcome::NotConfigured);
+        }
+        if let Some(reason) =
+            secrets.forge_quarantine_reason(crate::settings::ForgeCredentialGroup::Gitlab)
+        {
+            tracing::warn!(%reason, host = host.host(), "refusing quarantined GitLab credential during 401-retry refresh");
+            return Ok(ProbeOutcome::Rejected);
         }
         if !gate
             .source_receipt_current(
@@ -1526,8 +1547,22 @@ impl crate::Services {
     /// an instance that restricts anonymous reads still answers the host
     /// that is connected to it. Read under the [`GitlabCredentialGate`].
     pub async fn own_gitlab_token(&self, host: &GitlabHost) -> Option<String> {
+        if let Some(reason) = self
+            .secrets
+            .forge_quarantine_reason(crate::settings::ForgeCredentialGroup::Gitlab)
+        {
+            tracing::warn!(%reason, host = host.host(), "refusing quarantined GitLab credential");
+            return None;
+        }
         let gate = self.gitlab_credential_gate.lock().await;
         if !self.gitlab_host_is_bound(host) {
+            return None;
+        }
+        if let Some(reason) = self
+            .secrets
+            .forge_quarantine_reason(crate::settings::ForgeCredentialGroup::Gitlab)
+        {
+            tracing::warn!(%reason, host = host.host(), "refusing quarantined GitLab credential");
             return None;
         }
         let stored = stored_access_token(&self.gitlab_secret_store).await;
@@ -1827,10 +1862,14 @@ impl crate::Services {
         // Resolve binding and stored presence under the supervisor's primary
         // credential gate. Revoking another instance is still an exact no-op.
         if self.gitlab_host_is_bound(&host) {
-            if !self
-                .gitlab_credential_gate
-                .original_source_current(&host, &self.gitlab_secret_store, guard, None)
-                .await?
+            let quarantined = self
+                .secrets
+                .is_forge_quarantined(crate::settings::ForgeCredentialGroup::Gitlab);
+            if !quarantined
+                && !self
+                    .gitlab_credential_gate
+                    .original_source_current(&host, &self.gitlab_secret_store, guard, None)
+                    .await?
             {
                 return Ok(crate::direct_secret_ops::Completion::Done(
                     json!({"ok":true}),
@@ -1841,7 +1880,7 @@ impl crate::Services {
             )
             .await
             .map_err(crate::pr_ops::map_sc_err)?;
-            if stored != intent_sourcecontrol::StoredCredential::None {
+            if quarantined || stored != intent_sourcecontrol::StoredCredential::None {
                 let Some(write) = write else {
                     return Ok(crate::direct_secret_ops::Completion::Done(
                         json!({"ok":true}),

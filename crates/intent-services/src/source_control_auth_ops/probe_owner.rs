@@ -135,8 +135,26 @@ impl crate::Services {
         host: &GitlabHost,
         retained: &RetainedGate,
     ) -> Result<String> {
+        if let Some(reason) = self
+            .secrets
+            .forge_quarantine_reason(crate::settings::ForgeCredentialGroup::Gitlab)
+        {
+            tracing::warn!(%reason, host = host.host(), "refusing quarantined GitLab credential for identity proof");
+            return Err(Error::IdentityProof(
+                IdentityProofErrorKind::GitlabNotConnected,
+            ));
+        }
         let guard = acquire(&self.gitlab_credential_gate, retained).await;
         if !self.gitlab_host_is_bound(host) {
+            return Err(Error::IdentityProof(
+                IdentityProofErrorKind::GitlabNotConnected,
+            ));
+        }
+        if let Some(reason) = self
+            .secrets
+            .forge_quarantine_reason(crate::settings::ForgeCredentialGroup::Gitlab)
+        {
+            tracing::warn!(%reason, host = host.host(), "refusing quarantined GitLab credential for identity proof");
             return Err(Error::IdentityProof(
                 IdentityProofErrorKind::GitlabNotConnected,
             ));

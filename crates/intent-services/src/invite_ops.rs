@@ -463,6 +463,16 @@ impl Services {
     pub(crate) async fn identity_source_control(
         &self,
     ) -> Result<Arc<dyn intent_sourcecontrol::SourceControl>> {
+        if let Some(reason) = self
+            .secrets
+            .forge_quarantine_reason(crate::settings::ForgeCredentialGroup::Github)
+        {
+            tracing::warn!(%reason, "refusing quarantined GitHub credential for identity lookup");
+            return Err(Error::SourceControlUnauthorized {
+                provider: "github".to_string(),
+                host: crate::source_control_auth_ops::GITHUB_HOST.to_string(),
+            });
+        }
         if let Some(sc) = self.source_control.clone() {
             return Ok(sc);
         }

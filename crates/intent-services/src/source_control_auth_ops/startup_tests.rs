@@ -579,3 +579,427 @@ async fn load_gitlab_token_falls_back_to_env_only_with_host_credentials() {
         );
     }
 }
+
+struct ParkedForgeDeleteStore {
+    inner: FileSecretStore,
+    park_delete_for: &'static str,
+    pause: Arc<PausePoint>,
+    done: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+impl intent_core::SecretStore for ParkedForgeDeleteStore {
+    fn load(&self, account: &str) -> Result<Option<String>> {
+        self.inner.load(account)
+    }
+
+    fn store(&self, account: &str, value: &str) -> Result<()> {
+        self.inner.store(account, value)
+    }
+
+    fn delete(&self, account: &str) -> Result<()> {
+        if account == self.park_delete_for {
+            self.pause.pause_blocking();
+            let result = self.inner.delete(account);
+            if let Some(tx) = self.done.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            return result;
+        }
+        self.inner.delete(account)
+    }
+
+    fn restore_if_unchanged(
+        &self,
+        guard: &str,
+        written: &[&str],
+        restore: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        self.inner.restore_if_unchanged(guard, written, restore)
+    }
+}
+
+async fn counting_gitlab_server(
+    hits: Arc<std::sync::atomic::AtomicUsize>,
+) -> (GitlabHost, JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let host = GitlabHost::parse("gitlab.quarantine.test")
+        .unwrap()
+        .with_api_origin(&origin)
+        .unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.is_err() {
+                continue;
+            }
+            let body = if line.starts_with("GET /api/v4/personal_access_tokens/self ") {
+                json!({"id":7,"scopes":["api"]}).to_string()
+            } else {
+                json!({"id":42,"username":"quarantine-user","name":"Quarantine User"}).to_string()
+            };
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).await.is_err() || header == "\r\n" {
+                    break;
+                }
+            }
+            let _ = reader
+                .get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+    (host, server)
+}
+
+/// Regression (#5554): a past-cap timed-out GitLab sibling delete quarantines
+/// the GitLab credential group so auth status, `getUser`, `own_gitlab_token`, and
+/// identity-proof reads refuse to classify partial stored state or fall back
+/// to `GITLAB_TOKEN` until an explicit connect or revoke reconciles it.
+#[intent_test_macros::daemon_test]
+async fn gitlab_quarantined_credential_refuses_classification_and_clears_on_reconcile() {
+    use intent_sourcecontrol::gitlab_token::{
+        EXPIRES_AT_SECRET_ACCOUNT, REFRESH_SECRET_ACCOUNT, SECRET_ACCOUNT,
+    };
+
+    let _env =
+        crate::test_support::fixtures::EnvGuard::set_all(&[(GITLAB_TOKEN_ENV, "glpat-host-env")]);
+    let dir = crate::test_support::test_tempdir("gitlab-quarantine-e2e-");
+    let store = intent_store::Store::open(&dir.path().join("store.db"))
+        .await
+        .unwrap();
+    let raw = FileSecretStore::with_path(dir.path().join("secrets.json"));
+    raw.store(SECRET_ACCOUNT, "glo_device").unwrap();
+    raw.store(REFRESH_SECRET_ACCOUNT, "glr_device").unwrap();
+    raw.store(EXPIRES_AT_SECRET_ACCOUNT, "1").unwrap();
+
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (host, server) = counting_gitlab_server(hits.clone()).await;
+
+    let registry = Arc::new(crate::SettingsRegistry::load(dir.path().join("config.toml")).unwrap());
+    registry
+        .apply(&[
+            ("sourceControl.gitlab.host".into(), json!(host.host())),
+            (
+                "sourceControl.gitlab.apiBaseUrl".into(),
+                json!(host.base_url()),
+            ),
+        ])
+        .unwrap();
+
+    let pause = PausePoint::new("gitlab quarantine sibling delete");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let backend: Arc<dyn intent_core::SecretStore> = Arc::new(ParkedForgeDeleteStore {
+        inner: raw.clone(),
+        park_delete_for: REFRESH_SECRET_ACCOUNT,
+        pause: pause.clone(),
+        done: std::sync::Mutex::new(Some(done_tx)),
+    });
+    let descriptor = intent_sourcecontrol::GitlabDescriptor::with_loopback_endpoint(
+        intent_sourcecontrol::GitlabInstance::parse(host.logical_base_url()).unwrap(),
+        host.base_url(),
+    )
+    .unwrap();
+    let mut svc = crate::Services::new_repository_fixture(store, raw.clone(), Some(descriptor))
+        .with_settings_registry(registry)
+        .with_workspaces_root(dir.path().join("workspaces"));
+    svc.secrets = intent_core::request_scope::ProcessLocal::renew(
+        &svc.secrets,
+        Arc::new(
+            crate::settings::AsyncSecretStore::with_timings(
+                backend,
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            )
+            .with_settle_timeout(Duration::from_millis(100)),
+        ),
+    );
+
+    let err = svc
+        .settings_update(json!([{ "path": SECRET_ACCOUNT, "value": "glpat-pasted" }]))
+        .await
+        .expect_err("past-cap sibling delete must fail with unknown credential state");
+    pause.wait_reached().await;
+    assert!(
+        err.to_string().contains("credential state is unknown"),
+        "got {err:?}"
+    );
+    assert!(svc
+        .secrets
+        .is_forge_quarantined(crate::settings::ForgeCredentialGroup::Gitlab));
+
+    let mut done_rx = Some(done_rx);
+    // Check while parked AND after releasing the parked delete (leaving partial
+    // `glpat-pasted` + `expiresAt = "1"` + no refresh token on disk).
+    for phase in ["while-parked", "after-late-delete"] {
+        if phase == "after-late-delete" {
+            pause.open();
+            let rx = done_rx.take().unwrap();
+            tokio::task::spawn_blocking(move || {
+                rx.recv_timeout(intentd_test_support::test_timeout(Duration::from_secs(5)))
+            })
+            .await
+            .unwrap()
+            .expect("parked delete must finish once released");
+            // Wait for the detached mutation to settle so the store holds the
+            // partial `glpat-pasted` + `expiresAt = "1"` pair with no refresh token.
+            assert_eq!(
+                raw.load(SECRET_ACCOUNT).unwrap().as_deref(),
+                Some("glpat-pasted")
+            );
+            assert_eq!(raw.load(REFRESH_SECRET_ACCOUNT).unwrap(), None);
+            assert_eq!(
+                raw.load(EXPIRES_AT_SECRET_ACCOUNT).unwrap().as_deref(),
+                Some("1")
+            );
+        }
+
+        let status = svc
+            .source_control_auth_status("gitlab".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            status["isConfigured"], false,
+            "{phase}: quarantined GitLab credential must not report isConfigured: true"
+        );
+        assert!(
+            status["method"].is_null(),
+            "{phase}: quarantined GitLab credential must not classify as device/pat/env: {status}"
+        );
+        assert!(
+            status["user"].is_null(),
+            "{phase}: quarantined GitLab credential must not report a user: {status}"
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{phase}: quarantined GitLab credential must not probe or refresh upstream"
+        );
+
+        let user_err = svc
+            .source_control_get_user("gitlab".into(), None)
+            .await
+            .expect_err("quarantined GitLab getUser must fail unauthorized");
+        assert!(
+            matches!(user_err, Error::SourceControlUnauthorized { ref provider, .. } if provider == "gitlab"),
+            "{phase}: expected SourceControlUnauthorized, got {user_err:?}"
+        );
+        assert_eq!(
+            svc.own_gitlab_token(&host).await,
+            None,
+            "{phase}: own_gitlab_token must refuse quarantined credentials and env fallback"
+        );
+        let proof_err = svc
+            .stored_proof_token(&Target::Gitlab { host: host.clone() })
+            .await
+            .expect_err("stored_proof_token must refuse quarantined GitLab credentials");
+        assert!(
+            matches!(
+                proof_err,
+                Error::IdentityProof(IdentityProofErrorKind::GitlabNotConnected)
+            ),
+            "{phase}: expected GitlabNotConnected, got {proof_err:?}"
+        );
+    }
+
+    // Reconciling via `sourceControl.connect { method: "pat" }` clears quarantine
+    // and restores normal authStatus classification.
+    svc.source_control_connect(
+        "gitlab".into(),
+        None,
+        Some("pat".into()),
+        Some("glpat-reconciled".into()),
+    )
+    .await
+    .expect("PAT connect must reconcile quarantined GitLab credentials");
+    assert!(
+        !svc.secrets
+            .is_forge_quarantined(crate::settings::ForgeCredentialGroup::Gitlab),
+        "successful PAT connect must clear GitLab quarantine"
+    );
+    assert_eq!(raw.load(EXPIRES_AT_SECRET_ACCOUNT).unwrap(), None);
+    let status = svc
+        .source_control_auth_status("gitlab".into(), None)
+        .await
+        .unwrap();
+    assert_eq!(status["isConfigured"], true);
+    assert_eq!(status["method"], "pat");
+    assert_eq!(status["user"]["login"], "quarantine-user");
+
+    // Re-quarantine with an absent access token + orphaned `expiresAt` sibling
+    // and confirm `sourceControl.revoke` does NOT short-circuit as a no-op:
+    // it deletes the orphan and clears quarantine.
+    raw.delete(SECRET_ACCOUNT).unwrap();
+    raw.store(EXPIRES_AT_SECRET_ACCOUNT, "1").unwrap();
+    svc.secrets.quarantine_forge_credential(
+        crate::settings::ForgeCredentialGroup::Gitlab,
+        "simulated orphaned sibling quarantine",
+    );
+    svc.source_control_revoke("gitlab".into(), None)
+        .await
+        .expect("revoke must reconcile quarantined GitLab credentials even when token is absent");
+    assert!(
+        !svc.secrets
+            .is_forge_quarantined(crate::settings::ForgeCredentialGroup::Gitlab),
+        "revoke must clear GitLab quarantine"
+    );
+    assert_eq!(raw.load(EXPIRES_AT_SECRET_ACCOUNT).unwrap(), None);
+
+    server.abort();
+    let _ = server.await;
+}
+
+/// Regression (#5554): a past-cap timed-out GitHub provenance delete
+/// quarantines the GitHub credential group so `github.authStatus`,
+/// `sourceControl.authStatus`, `github.getUser`, `sourceControl.getUser`,
+/// `stored_proof_token`, and `secret_source` refuse it (without affecting
+/// non-forge secrets) until an explicit `sourceControl.revoke` reconciles it.
+#[intent_test_macros::daemon_test]
+async fn github_quarantined_credential_refuses_auth_status_and_clears_on_revoke() {
+    use crate::github_auth_ops::SECRET_ACCOUNT;
+
+    let _env =
+        crate::test_support::fixtures::EnvGuard::set_all(&[("GITHUB_TOKEN", "ghp-host-env")]);
+    let dir = crate::test_support::test_tempdir("github-quarantine-e2e-");
+    let store = intent_store::Store::open(&dir.path().join("store.db"))
+        .await
+        .unwrap();
+    let raw = FileSecretStore::with_path(dir.path().join("secrets.json"));
+    raw.store(SECRET_ACCOUNT, "gho_device").unwrap();
+    raw.store(GITHUB_TOKEN_METHOD_ACCOUNT, "device").unwrap();
+    raw.store("linear.token", "lin-unaffected").unwrap();
+
+    let pause = PausePoint::new("github quarantine sibling delete");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let backend: Arc<dyn intent_core::SecretStore> = Arc::new(ParkedForgeDeleteStore {
+        inner: raw.clone(),
+        park_delete_for: GITHUB_TOKEN_METHOD_ACCOUNT,
+        pause: pause.clone(),
+        done: std::sync::Mutex::new(Some(done_tx)),
+    });
+    let mut svc = crate::Services::new_with_file_secrets(store, raw.clone())
+        .with_source_control(Arc::new(crate::tests::pr::StubForge::default()))
+        .with_workspaces_root(dir.path().join("workspaces"));
+    svc.secrets = intent_core::request_scope::ProcessLocal::renew(
+        &svc.secrets,
+        Arc::new(
+            crate::settings::AsyncSecretStore::with_timings(
+                backend,
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            )
+            .with_settle_timeout(Duration::from_millis(100)),
+        ),
+    );
+
+    let err = svc
+        .settings_update(json!([{ "path": SECRET_ACCOUNT, "value": "ghp_pasted" }]))
+        .await
+        .expect_err("past-cap GitHub marker delete must fail with unknown credential state");
+    pause.wait_reached().await;
+    assert!(
+        err.to_string().contains("credential state is unknown"),
+        "got {err:?}"
+    );
+    assert!(svc
+        .secrets
+        .is_forge_quarantined(crate::settings::ForgeCredentialGroup::Github));
+
+    let mut done_rx = Some(done_rx);
+    for phase in ["while-parked", "after-late-delete"] {
+        if phase == "after-late-delete" {
+            pause.open();
+            let rx = done_rx.take().unwrap();
+            tokio::task::spawn_blocking(move || {
+                rx.recv_timeout(intentd_test_support::test_timeout(Duration::from_secs(5)))
+            })
+            .await
+            .unwrap()
+            .expect("parked GitHub marker delete must finish once released");
+        }
+
+        let gh_status = svc.github_auth_status().await.unwrap();
+        assert_eq!(gh_status["isConfigured"], false, "{phase}: {gh_status}");
+        let sc_status = svc
+            .source_control_auth_status("github".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(sc_status["isConfigured"], false, "{phase}: {sc_status}");
+        assert!(sc_status["method"].is_null(), "{phase}: {sc_status}");
+        assert!(sc_status["user"].is_null(), "{phase}: {sc_status}");
+
+        let gh_user_err = svc
+            .github_get_user()
+            .await
+            .expect_err("quarantined github.getUser must fail unauthorized");
+        assert!(
+            matches!(gh_user_err, Error::SourceControlUnauthorized { ref provider, .. } if provider == "github"),
+            "{phase}: got {gh_user_err:?}"
+        );
+        let sc_user_err = svc
+            .source_control_get_user("github".into(), None)
+            .await
+            .expect_err("quarantined sourceControl.getUser must fail unauthorized");
+        assert!(
+            matches!(sc_user_err, Error::SourceControlUnauthorized { ref provider, .. } if provider == "github"),
+            "{phase}: got {sc_user_err:?}"
+        );
+        let proof_err = svc
+            .stored_proof_token(&Target::Github)
+            .await
+            .expect_err("stored_proof_token must refuse quarantined GitHub credentials");
+        assert!(
+            matches!(
+                proof_err,
+                Error::IdentityProof(IdentityProofErrorKind::NotConnected)
+            ),
+            "{phase}: got {proof_err:?}"
+        );
+        assert!(
+            svc.secret_source().load(SECRET_ACCOUNT).is_err(),
+            "{phase}: secret_source must refuse quarantined GitHub token"
+        );
+        assert_eq!(
+            svc.secret_source().load("linear.token").unwrap().as_deref(),
+            Some("lin-unaffected"),
+            "{phase}: non-forge secrets must remain readable"
+        );
+    }
+
+    svc.source_control_revoke("github".into(), None)
+        .await
+        .expect("github revoke must reconcile quarantined credentials");
+    assert!(
+        !svc.secrets
+            .is_forge_quarantined(crate::settings::ForgeCredentialGroup::Github),
+        "revoke must clear GitHub quarantine"
+    );
+    assert_eq!(raw.load(SECRET_ACCOUNT).unwrap(), None);
+    assert_eq!(raw.load(GITHUB_TOKEN_METHOD_ACCOUNT).unwrap(), None);
+    let sc_status = svc
+        .source_control_auth_status("github".into(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        sc_status["isConfigured"], true,
+        "after clearing quarantine, StubForge resumes normal authStatus"
+    );
+}

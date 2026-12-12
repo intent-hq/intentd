@@ -3179,7 +3179,11 @@ impl Services {
     /// host `gh` login; [`intent_core::SecretStore::allows_host_credentials`]).
     #[must_use]
     pub fn secret_source(&self) -> intent_core::SharedSecretStore {
-        let store = self.secrets.backing_store();
+        let store: intent_core::SharedSecretStore =
+            Arc::new(settings::QuarantinedForgeSecretStore::new(
+                self.secrets.backing_store(),
+                (**self.secrets).clone(),
+            ));
         if self.orchestrator_mode() {
             Arc::new(intent_core::WithoutHostCredentials(store))
         } else {
@@ -36759,17 +36763,26 @@ impl WorkspaceApi for Services {
         let state = (*self.github_auth_flow).clone();
         Box::pin(async move {
             Self::require_administrator("github.authStatus")?;
-            // A missing/invalid token is the graceful "not configured" state,
-            // NOT an error: report `isConfigured: false` instead of throwing.
-            let is_configured = match pr_ops::resolve_source_control(
-                injected,
-                self.github_api_base_uri.as_deref(),
-                &self.secret_source(),
-            )
-            .await
+            // A missing/invalid/quarantined token is the graceful "not
+            // configured" state, NOT an error: report `isConfigured: false`
+            // instead of throwing or falling back to env/`gh`.
+            let is_configured = if let Some(reason) = self
+                .secrets
+                .forge_quarantine_reason(settings::ForgeCredentialGroup::Github)
             {
-                Ok(sc) => sc.check_auth().await.is_ok_and(|s| s.authenticated),
-                Err(_) => false,
+                tracing::warn!(%reason, "refusing quarantined GitHub credential during authStatus");
+                false
+            } else {
+                match pr_ops::resolve_source_control(
+                    injected,
+                    self.github_api_base_uri.as_deref(),
+                    &self.secret_source(),
+                )
+                .await
+                {
+                    Ok(sc) => sc.check_auth().await.is_ok_and(|s| s.authenticated),
+                    Err(_) => false,
+                }
             };
             let slot = state.lock().await;
             Ok(github_auth_ops::auth_status_to_wire(
@@ -37392,6 +37405,16 @@ impl WorkspaceApi for Services {
             )?;
             match target {
                 source_control_auth_ops::Target::Github => {
+                    if let Some(reason) = self
+                        .secrets
+                        .forge_quarantine_reason(settings::ForgeCredentialGroup::Github)
+                    {
+                        tracing::warn!(%reason, "refusing quarantined GitHub credential during sourceControl.getUser");
+                        return Err(Error::SourceControlUnauthorized {
+                            provider: "github".to_string(),
+                            host: source_control_auth_ops::GITHUB_HOST.to_string(),
+                        });
+                    }
                     // An absent credential is `{ user: null }`, a rejected one
                     // is the typed `source-control-unauthorized` error.
                     let sc = match self.source_control.clone() {
@@ -42775,7 +42798,17 @@ impl Services {
                         None => worker.settings_update_owned(changes, is_tcp, worker_credential.as_deref(), &worker_native).await,
                     }
                 })
-            )).await.unwrap_or_else(|error| Err(Error::Internal(format!("settings operation failed: {error}; state may be unknown — reconcile before retrying"))));
+            )).await.unwrap_or_else(|error| {
+                for path in &paths {
+                    if let Some(group) = settings::ForgeCredentialGroup::for_account(path) {
+                        operation.secrets.quarantine_forge_credential(
+                            group,
+                            format!("settings operation worker failed for {path}: {error}"),
+                        );
+                    }
+                }
+                Err(Error::Internal(format!("settings operation failed: {error}; state may be unknown — reconcile before retrying")))
+            });
             intent_core::with_caller(caller, intent_core::caller::with_wire_credential(credential, async {
             let (original, deferred) = {
                 let state = native.lock().unwrap();
