@@ -784,7 +784,7 @@ async fn assistant_app_guide_index_once_per_session_over_wss() {
             "test": "assistant_app_guide_index_once_per_session_over_wss",
             "guideSha256": app_guide_revision(),
             "harnessVersion": intent_core::CURRENT_HARNESS_VERSION,
-            "daemonBuild": intent_transport::BUILD_COMMIT,
+            "daemonBuild": option_env!("INTENTD_EMBEDDED_BUILD_COMMIT"),
             "provider": "mock",
             "result": "passed",
             "assistantPrompts": &final_log[..3],
@@ -1006,7 +1006,7 @@ async fn assistant_profile_and_reference_survive_restart_over_wss() {
     let artifact = data_dir.join("assistant-restart-evidence.json");
     std::fs::write(&artifact, serde_json::to_vec_pretty(&json!({
         "test": "assistant_profile_and_reference_survive_restart_over_wss", "result": "passed",
-        "harnessVersion": intent_core::CURRENT_HARNESS_VERSION, "daemonBuild": intent_transport::BUILD_COMMIT,
+        "harnessVersion": intent_core::CURRENT_HARNESS_VERSION, "daemonBuild": option_env!("INTENTD_EMBEDDED_BUILD_COMMIT"),
         "prompts": prompts, "providerSessions": sessions, "conversation": conversation,
         "limitation": "Same binary restart and provider session/load; not a two-binary upgrade or model-quality evaluation."
     })).unwrap()).unwrap();
@@ -1144,7 +1144,7 @@ async fn assistant_reads_app_guide_sections_over_wss() {
             "guideSha256": app_guide_revision(),
             "guideChars": app_guide_text().len(),
             "harnessVersion": intent_core::CURRENT_HARNESS_VERSION,
-            "daemonBuild": intent_transport::BUILD_COMMIT,
+            "daemonBuild": option_env!("INTENTD_EMBEDDED_BUILD_COMMIT"),
             "provider": "mock",
             "prompts": read_prompt_log(&prompt_log),
             "help": receipt,
@@ -1308,7 +1308,7 @@ async fn assistant_real_answers_over_wss() {
         }));
         std::fs::write(&artifact, serde_json::to_vec_pretty(&json!({
             "test": "assistant_real_answers_over_wss", "provider": provider, "model": model,
-            "harnessVersion": intent_core::CURRENT_HARNESS_VERSION, "daemonBuild": intent_transport::BUILD_COMMIT,
+            "harnessVersion": intent_core::CURRENT_HARNESS_VERSION, "daemonBuild": option_env!("INTENTD_EMBEDDED_BUILD_COMMIT"),
             "guideSha256": app_guide_revision(),
             "cases": records,
             "limitation": "Isolated daemon with real app tools; no connected desktop renderer. Responses require review."

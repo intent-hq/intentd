@@ -50,6 +50,10 @@ const STEPS: &[(&str, Step)] = &[
     (".with_settings_registry", Wired("with_settings_registry")),
     ("intent_app::compose", Wired("intent_app::compose")),
     (
+        "intent_transport::build_commit",
+        Wired("intent_transport::build_commit"),
+    ),
+    (
         ".with_hooks_max_per_agent",
         Wired("with_hooks_max_per_agent"),
     ),

@@ -374,6 +374,7 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    intent_transport::init_build_commit(option_env!("INTENTD_EMBEDDED_BUILD_COMMIT"));
     // The PTY workload shim (#9809) runs before anything else: it joins a
     // leaf cgroup and execs the workload.
     if let Some(code) = intent_core::workload::dispatch_shim() {
@@ -2136,7 +2137,7 @@ async fn cmd_serve(
     // values `system.info` and the hello handshake expose.
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        build_commit = banner_build_commit(intent_transport::BUILD_COMMIT),
+        build_commit = banner_build_commit(intent_transport::build_commit()),
         protocol = intent_transport::PROTOCOL_VERSION,
         "intentd starting"
     );
@@ -5058,7 +5059,7 @@ impl SystemControl for DaemonControl {
             has_display: detect_has_display(),
             max_agents: self.manager.registry().cap(),
             version: self.daemon_version().to_string(),
-            build_commit: intent_transport::BUILD_COMMIT.map(str::to_string),
+            build_commit: intent_transport::build_commit().map(str::to_string),
             uptime_seconds: self.start_time.elapsed().as_secs(),
             local_ips,
             tc_address,
@@ -12407,3 +12408,8 @@ for line in sys.stdin:
         );
     }
 }
+
+#[cfg(test)]
+#[expect(dead_code, reason = "build.rs exposes main() outside test builds")]
+#[path = "../build.rs"]
+mod build_script;

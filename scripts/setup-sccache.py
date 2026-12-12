@@ -44,7 +44,13 @@ MODES = ("READ_WRITE", "READ_ONLY")
 # Inherited runner values that would otherwise leak into the self-hosted
 # configuration. Present ones are blanked; the endpoint and token are replaced.
 INHERITED_WEBDAV = ("SCCACHE_WEBDAV_KEY_PREFIX", "SCCACHE_WEBDAV_USERNAME", "SCCACHE_WEBDAV_PASSWORD")
-WRAPPER = {"SCCACHE_GHA_ENABLED": "false", "CARGO_INCREMENTAL": "0", "RUSTC_WRAPPER": "sccache"}
+WRAPPER = {
+    "SCCACHE_GHA_ENABLED": "false",
+    "CARGO_INCREMENTAL": "0",
+    "RUSTC_WRAPPER": "sccache",
+    "CMAKE_C_COMPILER_LAUNCHER": "sccache",
+    "CMAKE_CXX_COMPILER_LAUNCHER": "sccache",
+}
 
 
 def self_hosted_endpoint(env):
@@ -179,7 +185,16 @@ def unavailable(env, error):
     Inherited wrapper or WebDAV values are blanked so neither cargo nor the
     managed smoke test reaches for a binary that is not on PATH.
     """
-    values = {key: "" for key in ("RUSTC_WRAPPER", "SCCACHE_WEBDAV_ENDPOINT") if key in env}
+    values = {
+        key: ""
+        for key in (
+            "RUSTC_WRAPPER",
+            "SCCACHE_WEBDAV_ENDPOINT",
+            "CMAKE_C_COMPILER_LAUNCHER",
+            "CMAKE_CXX_COMPILER_LAUNCHER",
+        )
+        if key in env
+    }
     values["INTENT_SCCACHE_DISABLED"] = "1"
     print(f"::warning::Could not download sccache {VERSION} ({error}); "
           "Rust compilation is uncached for this job.")
@@ -223,6 +238,8 @@ def main():
         # The marker stops the monorepo's scripts/with-sccache.sh re-adding
         # the wrapper because the WebDAV endpoint is set.
         del values["RUSTC_WRAPPER"]
+        values.pop("CMAKE_C_COMPILER_LAUNCHER", None)
+        values.pop("CMAKE_CXX_COMPILER_LAUNCHER", None)
         values["INTENT_SCCACHE_DISABLED"] = "1"
         print(f"::warning::The sccache server did not start after {STARTUP_ATTEMPTS} attempts "
               f"(is the self-hosted cache at {host} reachable?); Rust compilation is uncached for this job.")

@@ -174,7 +174,7 @@ async fn mints_client_id_when_omitted() {
         json!(TEST_DAEMON_VERSION),
         "server.version is the injected daemon version, not this crate's"
     );
-    match crate::BUILD_COMMIT {
+    match crate::build_commit() {
         Some(build_commit) => assert_eq!(server["buildCommit"], json!(build_commit)),
         None => assert!(server.get("buildCommit").is_none()),
     }

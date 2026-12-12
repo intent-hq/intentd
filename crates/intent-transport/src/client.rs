@@ -295,7 +295,7 @@ fn connection_server_json(is_local: bool, version: &str) -> Value {
         std::env::consts::OS,
         std::env::consts::ARCH,
         version,
-        crate::BUILD_COMMIT,
+        crate::build_commit(),
         is_local,
     );
     #[cfg(feature = "repository-test-fixtures")]
