@@ -34,7 +34,8 @@ the sidebar to find Machines. Bench includes active workspaces from reachable
 saved hosts in the same list and search. Desktop Bench shows remote machine
 names on workspace rows. Select a disconnected machine notice to retry
 loading disconnected machines. Workspaces from connected machines stay
-visible during the retry. The browser preview only lists its connected host.
+visible during the retry. When you return to a hidden Bench window, it catches
+up on missed workspace refreshes. The browser preview only lists its connected host.
 Selecting a workspace normally opens the conversation in the same
 window. If the window reaches its machine limit, Bench uses another window.
 The sidebar uses the same status markers as workspace tabs. Group by project
