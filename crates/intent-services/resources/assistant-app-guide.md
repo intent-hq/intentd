@@ -40,7 +40,9 @@ The sidebar uses the same status markers as workspace tabs. Group by project
 beside Search creates collapsible repository sections. Search also matches
 repository names, machine names, personal sections and direct agent names.
 Type a search and press Enter to open the first result. Use Up and Down to
-focus a different result, or Escape to clear search. Use New section to create a personal
+focus a different result. Escape clears search and restores the previous
+scroll position and collapsed sections. Switching workspaces clears the
+previous search. Use New section to create a personal
 group. Use the workspace menu to move a workspace into it. You can rename,
 reorder or delete sections. Deleting a section keeps its workspaces.
 In a section menu, Group by title once moves matching workspaces into
