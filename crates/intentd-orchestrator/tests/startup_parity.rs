@@ -384,6 +384,10 @@ const STEPS: &[(&str, Step)] = &[
         "spawn_provider_discovery_prewarm",
         Refused("an orchestrator runs no local providers and answers host.providerDiscovery with an empty list"),
     ),
+    (
+        "intent_services::begin_discovery_shutdown",
+        Refused("an orchestrator runs no local provider discovery probes"),
+    ),
     // Watchers (`tenant_watch.rs`): head's checkouts. A workspace whose home
     // is on a machine is watched there; its events arrive as `homeEvents`.
     (

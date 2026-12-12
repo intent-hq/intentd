@@ -16,8 +16,23 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
+
+static DISCOVERY_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Signal any in-flight blocking provider-discovery CLI probes to kill and
+/// reap their children immediately instead of waiting out probe timeouts
+/// during daemon shutdown.
+pub fn begin_discovery_shutdown() {
+    DISCOVERY_SHUTDOWN.store(true, Ordering::Release);
+}
+
+/// Whether daemon shutdown has begun for blocking provider-discovery probes.
+pub(crate) fn is_discovery_shutting_down() -> bool {
+    DISCOVERY_SHUTDOWN.load(Ordering::Acquire)
+}
 
 use intent_core::DiscoveryCache;
 use intent_providers::{ProviderAvailability, ACP_PROVIDERS};
@@ -120,11 +135,13 @@ impl<V: Clone, K: Eq + std::hash::Hash> BinaryProbeCache<V, K> {
             }
         }
         let value = probe();
-        *guard = Some(ProbeEntry {
-            fingerprint,
-            probed_at: Instant::now(),
-            value: value.clone(),
-        });
+        if !is_discovery_shutting_down() {
+            *guard = Some(ProbeEntry {
+                fingerprint,
+                probed_at: Instant::now(),
+                value: value.clone(),
+            });
+        }
         value
     }
 }

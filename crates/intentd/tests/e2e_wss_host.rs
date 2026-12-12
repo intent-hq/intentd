@@ -2822,23 +2822,25 @@ async fn host_provider_discovery_prewarm_skipped_in_orchestrator_mode_and_cancel
         );
     }
 
-    // 2. Shutdown while prewarm is in flight cancels the prewarm task and
-    //    finishes daemon cleanup without blocking on the held probe.
+    // 2. Shutdown while prewarm is in flight cancels both the prewarm task and
+    //    the underlying blocking probe process group, so the daemon finishes
+    //    cleanup and exits 0 without waiting for the 30s DSH timeout or any
+    //    external release.
     {
         let data_dir_guard = temp_data_dir();
         let data_dir = data_dir_guard.path().to_path_buf();
         let bin_dir = data_dir.join("override-bins");
         std::fs::create_dir_all(&bin_dir).expect("mkdir override bins");
 
-        let dump_started = data_dir.join("dsh-dump.started");
+        let dump_pid = data_dir.join("dsh-dump.pid");
         let dump_release = data_dir.join("dsh-dump.release");
         let dsh = bin_dir.join("dsh");
         std::fs::write(
             &dsh,
             format!(
-                // timing-guard: hold dsh dump-config probe until shutdown cancels prewarm
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then\n  echo 0.2.2-rc.5\nelse\n  printf started > '{}'\n  while [ ! -f '{}' ]; do /bin/sleep 0.01; done\n  cat \"$4\"\nfi\n",
-                dump_started.display(),
+                // timing-guard: held dsh dump-config probe is never released; daemon shutdown must kill and reap it
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then\n  echo 0.2.2-rc.5\nelse\n  printf '%s' \"$$\" > '{}'\n  while [ ! -f '{}' ]; do /bin/sleep 0.01; done\n  cat \"$4\"\nfi\n",
+                dump_pid.display(),
                 dump_release.display(),
             ),
         )
@@ -2867,11 +2869,16 @@ async fn host_provider_discovery_prewarm_skipped_in_orchestrator_mode_and_cancel
         assert!(await_uds(&socket).await, "daemon did not start");
         let _ = common::await_wss_status(&socket).await;
 
-        timeout(
+        let probe_pid: i32 = timeout(
             intentd_test_support::test_timeout(Duration::from_secs(15)),
             async {
-                while !dump_started.exists() {
-                    // timing-guard: wait for held prewarm probe start marker before shutdown
+                loop {
+                    if let Ok(raw) = std::fs::read_to_string(&dump_pid) {
+                        if let Ok(pid) = raw.trim().parse::<i32>() {
+                            return pid;
+                        }
+                    }
+                    // timing-guard: wait for held prewarm probe pid marker before shutdown
                     tokio::time::sleep(Duration::from_millis(15)).await;
                 }
             },
@@ -2889,8 +2896,19 @@ async fn host_provider_discovery_prewarm_skipped_in_orchestrator_mode_and_cancel
         .await;
         await_log_contains(&log_path, "phase=\"cleanup\" state=\"completed\"").await;
 
-        std::fs::write(&dump_release, "go").expect("release detached blocking probe");
+        // Never write `dump_release`: the daemon itself must cancel, kill, and
+        // reap the underlying blocking probe so `drop_runtime` exits promptly.
         await_clean_exit(&mut daemon.child).await;
+        assert!(
+            !dump_release.exists(),
+            "test must not externally release the held probe"
+        );
+        let probe_alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(probe_pid), None);
+        assert_eq!(
+            probe_alive,
+            Err(nix::errno::Errno::ESRCH),
+            "held probe child (pid {probe_pid}) must be killed and reaped on daemon shutdown"
+        );
     }
 }
 

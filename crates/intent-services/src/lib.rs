@@ -41838,6 +41838,8 @@ pub fn discover_providers_with_npx_overrides<S: std::hash::BuildHasher + Sync>(
     discovery_payload(&HostDiscovery, provider_paths)
 }
 
+pub use discovery_cache::begin_discovery_shutdown;
+
 /// Test-only env seam governing post-bind startup prewarming of provider
 /// discovery caches (`"on"` / `"off"`; unset follows daemon mode). Hermetic
 /// test daemons pin this to `"off"` so unrelated e2e suites do not spawn

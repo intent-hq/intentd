@@ -3340,6 +3340,7 @@ async fn cmd_serve_owned(
             manager.begin_shutdown();
             host_exec_runtime.begin_shutdown();
             intent_services::host_exec_stream::registry().begin_shutdown();
+            intent_services::begin_discovery_shutdown();
             reverse_registry.begin_shutdown();
             let _ = startup_stop.send(true);
             mcp_hub.begin_background_shutdown();
@@ -3601,6 +3602,7 @@ async fn cmd_serve_owned(
     let cleanup = shutdown::Phase::start("cleanup");
     // Also covers listener startup failure, where the signal future did not run.
     rpc_limiter.begin_shutdown();
+    intent_services::begin_discovery_shutdown();
     intent_app::shutdown::close_admission(
         &services,
         &manager,
@@ -3609,10 +3611,6 @@ async fn cmd_serve_owned(
     reverse_registry.begin_shutdown();
     repository_metadata_prewarm.abort();
     let _ = repository_metadata_prewarm.await;
-    if let Some(provider_discovery_prewarm) = provider_discovery_prewarm {
-        provider_discovery_prewarm.abort();
-        let _ = provider_discovery_prewarm.await;
-    }
     // The shutdown cause is latched by now; retire the sitter handshake tasks
     // FIRST, before any teardown await (the tunnel stop below can block for
     // its whole address timeout), so no idle-update SIGUSR2 goes out to the
@@ -3630,6 +3628,9 @@ async fn cmd_serve_owned(
     // let the current service operation commit/reset its claim, skip later
     // candidates, then let manager.shutdown capture any admitted turns.
     let _ = startup_stop.send(true);
+    if let Some(provider_discovery_prewarm) = provider_discovery_prewarm {
+        let _ = provider_discovery_prewarm.await;
+    }
     mcp_hub.begin_background_shutdown();
     {
         use intent_app::remote::RemoteServicesExt as _;
