@@ -201,6 +201,31 @@ async fn two_fabrics_on_one_nats_server_see_each_others_durable_events_in_seq_or
     }
 }
 
+/// A bus sees the other processes' envelopes from the moment `start`
+/// returns, also when its bytes reach the server late: a written socket is
+/// not a subscription the server has. Without the wait, the server routes
+/// these two envelopes before it has `b`'s subscription: the log fills in
+/// the durable one seconds later and the transient one never comes.
+#[tokio::test]
+async fn a_started_bus_misses_no_envelope_on_a_slow_path_to_the_server() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let proxy = FaultProxy::start(server.addr()).await;
+    let log = Arc::new(FakeLog::default());
+    let tenant = tenant();
+    let a = start(log.clone(), &link(&server.url(), "proc-a").await, &tenant)
+        .await
+        .unwrap();
+    let b_link = link(&proxy.url(), "proc-b").await;
+    proxy.set_delay(Duration::from_millis(200));
+    let b = start(log.clone(), &b_link, &tenant).await.unwrap();
+    let (mut b_rx, ..) = b.receiver();
+    a.publish(transient("a-delta"));
+    a.publish(durable("a1", log.commit("a1", 1)));
+    assert_eq!(take(&mut b_rx, 2).await, ["a-delta@remote", "a1@remote"]);
+}
+
 /// Two buses of one tenant on one connection (a replica that claimed its
 /// tenant keeps serving beside the new owner): `no_echo` keeps NATS from
 /// returning their envelopes, so they hand them to each other in process,
