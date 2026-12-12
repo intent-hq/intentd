@@ -271,17 +271,25 @@ const QUOTA_MESSAGE_MARKERS: &[&str] = &[
     "rate limit",
     "quota",
     "usage limit",
+    // ACP QuotaExceededError (codex-acp 2.14.0+): raised with JSON-RPC error
+    // code -32003 for usage and spend limits, without repeating codexErrorInfo
+    // in `data`. Anchored to JsonRpcError's Display prefix so bare `-32003`
+    // prose never matches.
+    "json-rpc error -32003:",
     // The adapter failure kinds (intent-hq/intent#7615). claude-agent-acp
     // stamps its JSON-RPC `data` with `{"errorKind":"rate_limit"}` for every
     // Claude Code plan limit (and maps `billing_error` to quota_exhausted);
-    // codex-acp nests `codexErrorInfo` `usageLimitExceeded` /
-    // `rateLimitExceeded`. Keyed on `errorkind` rather than a bare
+    // codex-acp nests `codexErrorInfo` `usageLimitExceeded`, the spend-limit
+    // kinds, and `rateLimitExceeded`. Keyed on `errorkind` rather than a bare
     // `rate_limit`, which also names config fields and unrelated settings.
     "\"errorkind\":\"rate_limit\"",
     "\"errorkind\": \"rate_limit\"",
     "\"errorkind\":\"billing_error\"",
     "\"errorkind\": \"billing_error\"",
     "usagelimitexceeded",
+    "apikeyspendlimitexceeded",
+    "projectspendlimitexceeded",
+    "organizationspendlimitexceeded",
     "ratelimitexceeded",
     // Claude Code's account-usage wordings. A false positive here silently
     // switches the user's account, so the SDK's bare
@@ -802,7 +810,11 @@ mod classifier_tests {
             "JSON-RPC error -32603: Internal error: {\"errorKind\": \"rate_limit\"}",
             "JSON-RPC error -32603: Internal error: {\"errorKind\":\"billing_error\"}",
             "JSON-RPC error -32603: Internal error: {\"errorKind\": \"billing_error\"}",
+            "JSON-RPC error -32003: Your API key has reached its monthly budget",
             "JSON-RPC error -32603: Internal error: {\"message\":\"limit\",\"codexErrorInfo\":\"usageLimitExceeded\"}",
+            "JSON-RPC error -32603: Internal error: {\"codexErrorInfo\":\"apiKeySpendLimitExceeded\"}",
+            "JSON-RPC error -32603: Internal error: {\"codexErrorInfo\":\"projectSpendLimitExceeded\"}",
+            "JSON-RPC error -32603: Internal error: {\"codexErrorInfo\":\"organizationSpendLimitExceeded\"}",
             "JSON-RPC error -32603: Internal error: {\"codexErrorInfo\":\"rateLimitExceeded\"}",
             "Internal error: You've hit your limit · resets 3pm (UTC)",
             "Internal error: You've hit your session limit · resets 4pm",
@@ -863,6 +875,38 @@ mod classifier_tests {
                 !message_is_quota_exceeded(msg),
                 "expected non-quota: {msg:?}"
             );
+        }
+    }
+
+    #[test]
+    fn classifies_acp_quota_exceeded_error_code_as_quota_and_terminal() {
+        let with_pool = AcpError::Rpc(JsonRpcError {
+            code: -32003,
+            message: "Account balance reached; fetch failed".to_string(),
+            data: Some(serde_json::json!({
+                "poolId": "codex",
+                "meterId": "primary",
+                "resetsAt": "2026-12-12T17:00:00.000Z"
+            })),
+        });
+        assert!(is_quota_exceeded(&with_pool));
+        assert!(message_is_quota_exceeded(&format!(
+            "session/prompt failed: {with_pool}"
+        )));
+        assert!(!is_transient_upstream_disconnect(&with_pool));
+        assert!(!is_transient_provider_fetch_failure(&with_pool));
+
+        for (code, message) in [
+            (-32000, "Authentication required"),
+            (-32002, "Resource not found"),
+            (-32004, "Service overloaded"),
+        ] {
+            let err = AcpError::Rpc(JsonRpcError {
+                code,
+                message: message.to_string(),
+                data: None,
+            });
+            assert!(!is_quota_exceeded(&err), "expected non-quota: {err}");
         }
     }
 

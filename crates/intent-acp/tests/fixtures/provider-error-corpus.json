@@ -5,7 +5,7 @@
     "`kinds` lists every structured error kind each pinned adapter can attach. tests/provider_error_corpus.rs renders each kind and checks the classifier.",
     "scripts/check-provider-error-corpus.py downloads the pinned adapters and fails when they emit a kind missing here, when a listed kind disappears, when the adapter's own category disagrees with `expect`, or when a Claude Agent SDK usage-limit prefix has no rendering below. CI runs it on every PR, so an adapter pin bump that adds a limit wording fails before it merges.",
     "`expect` is what intentd should do: `quota` means backup failover and the quota banner fire. `knownGap` marks an entry the classifier gets wrong today, and `textOnlyKnownGap` a Claude rendering it only catches through its errorKind (claude-agent-acp can send the same text with no data); the test asserts each gap still exists, so fixing one means deleting the field.",
-    "Renderings follow what intentd sees: intentd does not advertise the sessionFailure capability, so claude-agent-acp keeps the detail in `message` (`Internal error: <detail>`) and codex-acp only raises a JSON-RPC error for usageLimitExceeded (other codex kinds stream as text)."
+    "Renderings follow what intentd sees: intentd does not advertise the sessionFailure capability, so claude-agent-acp keeps the detail in `message` (`Internal error: <detail>`) and codex-acp raises a `-32003` QuotaExceededError JSON-RPC error for the kinds in `raisedAsRpcError` (other codex kinds stream as text)."
   ],
   "kinds": {
     "claude-code": {
@@ -35,11 +35,19 @@
       }
     },
     "codex": {
-      "$comment": "codex-acp attaches {\"message\", \"codexErrorInfo\"} as JSON-RPC data. String kinds and structured kinds (an object keyed by kind, carrying httpStatusCode) come from STRING_CODEX_ERROR_CATEGORIES and STRUCTURED_CODEX_ERROR_CATEGORIES. codex-acp maps any kind with httpStatusCode 429 to rate_limited, so the test also renders every structured kind with 429 and expects quota. WIRE GAP: that mapping and every kind except those in raisedAsRpcError only exist on codex-acp's typed session-failure path, which intentd does not advertise. Today intentd receives rateLimitExceeded, HTTP 429 and the rest as streamed agent text with no prompt error, so neither failover nor the quota banner can see them; these kind cases pin the classifier for the day they arrive as errors.",
+      "$comment": "codex-acp 2.14.0+ raises QuotaExceededError (-32003, readable message, optional quota-pool data without codexErrorInfo) for every kind in raisedAsRpcError. String kinds and structured kinds (an object keyed by kind, carrying httpStatusCode) come from STRING_CODEX_ERROR_CATEGORIES and STRUCTURED_CODEX_ERROR_CATEGORIES. codex-acp maps any kind with httpStatusCode 429 to rate_limited, so the test also renders every structured kind with 429 and expects quota. WIRE GAP: that mapping and every kind except those in raisedAsRpcError only exist on codex-acp's typed session-failure path, which intentd does not advertise. Today intentd receives rateLimitExceeded, HTTP 429 and the rest as streamed agent text with no prompt error, so neither failover nor the quota banner can see them; these kind cases pin the classifier for the day they arrive as errors.",
       "field": "codexErrorInfo",
-      "raisedAsRpcError": ["usageLimitExceeded"],
+      "raisedAsRpcError": [
+        "apiKeySpendLimitExceeded",
+        "organizationSpendLimitExceeded",
+        "projectSpendLimitExceeded",
+        "usageLimitExceeded"
+      ],
       "values": {
         "usageLimitExceeded": { "expect": "quota" },
+        "apiKeySpendLimitExceeded": { "expect": "quota" },
+        "projectSpendLimitExceeded": { "expect": "quota" },
+        "organizationSpendLimitExceeded": { "expect": "quota" },
         "rateLimitExceeded": { "expect": "quota" },
         "contextWindowExceeded": { "expect": "not-quota" },
         "sessionBudgetExceeded": { "expect": "not-quota" },
@@ -306,32 +314,57 @@
     },
     {
       "adapter": "codex",
-      "source": "codex 0.160.1 usage-limit wording, raised by codex-acp as an internal error",
-      "message": "Internal error",
+      "source": "codex-acp 2.14.0 QuotaExceededError (-32003) for usageLimitExceeded with exhausted pool snapshot",
+      "code": -32003,
+      "message": "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 5:00 PM.",
       "data": {
-        "message": "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 5:00 PM.",
-        "codexErrorInfo": "usageLimitExceeded"
+        "poolId": "codex",
+        "meterId": "primary",
+        "resetsAt": "2026-12-12T17:00:00.000Z"
       },
       "expect": "quota"
     },
     {
       "adapter": "codex",
-      "source": "codex 0.160.1 workspace usage-limit wording",
-      "message": "Internal error",
+      "source": "codex-acp 2.14.0 QuotaExceededError (-32003) for workspace usageLimitExceeded without quota data",
+      "code": -32003,
+      "message": "You've hit your usage limit. To get more access now, send a request to your admin or try again at 5:00 PM.",
+      "data": null,
+      "expect": "quota"
+    },
+    {
+      "adapter": "codex",
+      "source": "codex-acp 2.14.0 QuotaExceededError (-32003) for workspace credit limit",
+      "code": -32003,
+      "message": "You've reached your workspace credit limit",
       "data": {
-        "message": "You've hit your usage limit. To get more access now, send a request to your admin or try again at 5:00 PM.",
-        "codexErrorInfo": "usageLimitExceeded"
+        "poolId": "credits",
+        "meterId": "credits"
       },
       "expect": "quota"
     },
     {
       "adapter": "codex",
-      "source": "codex 0.160.1 workspace credit limit",
-      "message": "Internal error",
-      "data": {
-        "message": "You've reached your workspace credit limit",
-        "codexErrorInfo": "usageLimitExceeded"
-      },
+      "source": "codex-acp 2.14.0 QuotaExceededError (-32003) for apiKeySpendLimitExceeded (no quota data)",
+      "code": -32003,
+      "message": "Your API key has reached its spend limit.",
+      "data": null,
+      "expect": "quota"
+    },
+    {
+      "adapter": "codex",
+      "source": "codex-acp 2.14.0 QuotaExceededError (-32003) for projectSpendLimitExceeded (no quota data)",
+      "code": -32003,
+      "message": "Your project has reached its budget cap.",
+      "data": null,
+      "expect": "quota"
+    },
+    {
+      "adapter": "codex",
+      "source": "codex-acp 2.14.0 QuotaExceededError (-32003) for organizationSpendLimitExceeded (no quota data)",
+      "code": -32003,
+      "message": "Your organization has reached its monthly billing cap.",
+      "data": null,
       "expect": "quota"
     }
   ]

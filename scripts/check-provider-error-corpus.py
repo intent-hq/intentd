@@ -17,8 +17,10 @@ reads the kinds out of their code, and fails when:
 - claude-agent-acp stops filing every SDK usage-limit message as quota_exhausted
   regardless of its errorKind (the corpus relies on that override);
 - codex-acp raises a JSON-RPC prompt error for a different set of codexErrorInfo
-  kinds than the corpus `raisedAsRpcError` list (today only usageLimitExceeded;
-  every other codex kind streams as agent text and never reaches the classifier).
+  kinds than the corpus `raisedAsRpcError` list (today `isQuotaExceeded` raises
+  `QuotaExceededError` `-32003` for `usageLimitExceeded` and the three
+  spend-limit kinds; every other codex kind streams as agent text and never
+  reaches the classifier).
 
 A registry or network failure exits with NETWORK_EXIT (75) instead of 1, so CI
 can warn on an npm outage without hiding real corpus drift.
@@ -151,12 +153,36 @@ def codex_kinds(index_js):
 def codex_raised_kinds(index_js):
     """codexErrorInfo kinds codex-acp turns into a JSON-RPC prompt error when the
     client (like intentd) does not take typed session failures."""
-    kinds = re.findall(
-        r'if \(error62 === "([A-Za-z_]+)"\) \{\s*this\.failure = RequestError\.internalError\(',
+    kinds = set()
+
+    quota_fn = re.search(
+        r'function isQuotaExceeded\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{([^}]*)\}',
         index_js)
+    if quota_fn:
+        quota_class = re.search(
+            r'var QuotaExceededError\s*=\s*class\s+extends\s+RequestError\s*\{(.*?)\n\};',
+            index_js, re.DOTALL)
+        if not quota_class or not re.search(r'\bsuper\(\s*-32003\s*,', quota_class.group(1)):
+            raise Refusal(
+                "codex-acp's QuotaExceededError no longer uses JSON-RPC error code -32003; "
+                "re-check intentd's quota classifier and update the corpus")
+        if not re.search(r'\bquotaError\([^)]*\)\s*\{[^}]*return new QuotaExceededError\(', index_js, re.DOTALL):
+            raise Refusal("codex-acp's quotaError no longer constructs QuotaExceededError")
+        if not re.search(
+            r'if\s*\([^)]*\bisQuotaExceeded\([^)]*\)[^{;\n]*\)\s*(?:\{[^}]*)?this\.failure\s*=\s*this\.quotaError\(',
+            index_js, re.DOTALL,
+        ):
+            raise Refusal("codex-acp no longer raises isQuotaExceeded errors via this.quotaError")
+        param = re.escape(quota_fn.group(1))
+        kinds.update(re.findall(rf'\b{param}\s*===\s*"([A-Za-z_]+)"', quota_fn.group(2)))
+
+    kinds.update(re.findall(
+        r'if \(\s*[A-Za-z_$][\w$]*\s*===\s*"([A-Za-z_]+)"\s*\)\s*\{\s*this\.failure = RequestError\.internalError\(',
+        index_js))
+
     if not kinds:
         raise Refusal("codex-acp no longer raises any codexErrorInfo as a prompt error")
-    return sorted(set(kinds))
+    return sorted(kinds)
 
 
 # --- Comparing with the corpus ---------------------------------------------
