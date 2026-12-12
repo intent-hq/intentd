@@ -706,6 +706,8 @@ pub fn sub_agent_notice(
         // A copy not taken yet: the create reads it before it returns,
         // also for a cloud sandbox that starts after.
         None if work.workspace => "starts from its parent's last commit".to_owned(),
+        // A new sandbox: its copy is taken when it starts, not at create.
+        None if view.is_unlinked() => "starts from its parent's commits as they are when its sandbox starts (the parent's machine is asked to push them then)".to_owned(),
         // Not copied yet, or the parent had pushed nothing.
         None => "starts from its parent's last pushed commit, or the workspace's last commit if the parent has pushed none".to_owned(),
     };
@@ -755,6 +757,9 @@ pub fn child_start_note(
             " (commit {})",
             view.base_commit.get(..12).unwrap_or(&view.base_commit)
         ),
+        None if !work.workspace && view.is_unlinked() => {
+            " as they were when your sandbox started".to_owned()
+        }
         None => String::new(),
     };
     Some(format!(
@@ -956,15 +961,38 @@ mod tests {
     /// promises a copy still to come.
     #[test]
     fn a_remote_parents_child_without_a_copy_is_not_promised_one() {
+        let mut view = own_checkout_view(ParentWork {
+            agent_id: crate::AgentId::from("agent-parent"),
+            copied: None,
+            workspace: false,
+            home: None,
+        });
+        view.node_id = "node-1".into();
+        let notice = sub_agent_notice(&view, "ws-1", "agent-child", false).expect("a notice");
+        assert!(!notice.contains("copied when"), "{notice}");
+        assert!(notice.contains("the workspace's last commit"), "{notice}");
+    }
+
+    /// A remote parent's child in a new sandbox gets the parent's commits
+    /// when its sandbox starts, not at create: its notice and its own note
+    /// say so (the intent1 re-test saw a commit made just after the create
+    /// in the child, under a notice that named no time).
+    #[test]
+    fn a_new_sandboxs_copy_is_said_to_be_taken_when_it_starts() {
         let view = own_checkout_view(ParentWork {
             agent_id: crate::AgentId::from("agent-parent"),
             copied: None,
             workspace: false,
             home: None,
         });
+        assert!(view.is_unlinked());
         let notice = sub_agent_notice(&view, "ws-1", "agent-child", false).expect("a notice");
-        assert!(!notice.contains("copied when"), "{notice}");
-        assert!(notice.contains("the workspace's last commit"), "{notice}");
+        assert!(
+            notice.contains("as they are when its sandbox starts"),
+            "{notice}"
+        );
+        let note = child_start_note(&view, "ws-1", "agent-child").expect("a note");
+        assert!(note.contains("when your sandbox started"), "{note}");
     }
 
     /// Per-agent `CoW` sandboxes are retired: a backend sub-agent of a remote
