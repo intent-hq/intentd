@@ -170,7 +170,10 @@ under Settings → Labs and restart Intent before opening the page. This
 setting affects all browser tabs. It does not recover a page already lost.
 
 Use the microphone in Bench to review a voice request before sending it to
-Assistant. Switching tabs keeps the original target. Choose Use current tab
+Assistant. Typing goes to the review field. If you click the microphone or
+use the shortcut while editing a chat draft, Cancel or Escape restores the
+text selection when the original composer is still visible.
+Switching tabs keeps the original target. Choose Use current tab
 to change the target within the connected workspace. Clear context omits
 workspace and tab references. Bench blocks sending with that context if the tab
 closes, the agent is unavailable or pending deletion, or the workspace is archived. Clear it
