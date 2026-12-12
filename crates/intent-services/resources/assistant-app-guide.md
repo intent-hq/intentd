@@ -102,8 +102,8 @@ With a workspace panel tab focused, use Left and Right to move focus,
 or Home and End to reach the first and last tabs. Press Enter or Space
 to open the focused tab. Use Alt+Shift+Left or Alt+Shift+Right to move
 the focused tab one position within its panel.
-Double-click an agent tab name to rename the agent. Press Enter to save
-or Escape to cancel. The name stays with the agent when you reopen it.
+Double-click an agent tab name or focus the tab and press F2 to rename it.
+Press Enter to save or Escape to cancel and return focus to the tab. The name stays with the agent when you reopen it.
 To retire a direct agent, right-click its tab
 and choose Retire Agent if available. Review the confirmation before proceeding. Workspace
 tools open on the right. With an agent chat visible, use the Browser or
