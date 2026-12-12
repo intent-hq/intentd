@@ -39,6 +39,12 @@ beside Search creates collapsible repository sections. Search also matches
 repository names and direct agent names. Use New section to create a personal
 group. Use the workspace menu to move a workspace into it. You can rename,
 reorder or delete sections. Deleting a section keeps its workspaces.
+In a section menu, Group by title once moves matching workspaces into
+that section. Title rule also includes future matches. Clear the rule text
+to remove it. Matches ignore case. The first matching section wins.
+Both actions skip pins and manual assignments. Review the moves before
+applying them. Undo reverses the last change. Sections and rules are
+saved locally for your account.
 Unread text becomes bold immediately.
 Rows keep their place until you switch workspaces. Then unread workspaces
 appear first in each section. Each group
