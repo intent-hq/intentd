@@ -638,8 +638,14 @@ pub(crate) async fn fetch_installed_models_at(
         tracing::info!(
             "Codex renewed auth.json during a failed model probe; retrying once with refreshed auth"
         );
-        let retry = run_acp_probe(cmd.clone(), parse::parse_codex_acp_models).await;
-        cmd.sync_renewed_codex_auth().await;
+        let Ok(retry_cmd) = cmd.with_refreshed_catalog_fingerprint().await else {
+            return ProviderModelsFetch::unavailable(provider_id, INSTALLED_SOURCE_CHANGED);
+        };
+        let retry = run_acp_probe(retry_cmd.clone(), parse::parse_codex_acp_models).await;
+        if !retry_cmd.installed_still_current().await {
+            return ProviderModelsFetch::unavailable(provider_id, INSTALLED_SOURCE_CHANGED);
+        }
+        retry_cmd.sync_renewed_codex_auth().await;
         retry
     } else {
         outcome
@@ -693,6 +699,22 @@ const CODEX_CONFIG_SEED_KEYS: &[&str] = &["model", "model_reasoning_effort", "mo
 
 const MAX_CODEX_AUTH_BYTES: usize = 1024 * 1024;
 
+/// Serializes daemon-side Codex `auth.json` write-backs across separate
+/// [`IsolatedCodexHome`] instances so concurrent model probes / one-shot runs
+/// targeting the same user `auth.json` cannot race on compare-and-replace.
+static CODEX_AUTH_SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Snapshot of a regular file's identity and contents used to detect
+/// concurrent external edits between seeding and final replacement.
+#[derive(Clone, PartialEq, Eq)]
+struct AuthFileSnapshot {
+    bytes: Vec<u8>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
 /// Isolated temporary `CODEX_HOME` seeded with `auth.json` and minimal routing
 /// config. When Codex renews `auth.json` inside this directory,
 /// [`Self::sync_renewed_auth`] safely writes it back to the user's real
@@ -700,7 +722,7 @@ const MAX_CODEX_AUTH_BYTES: usize = 1024 * 1024;
 pub(crate) struct IsolatedCodexHome {
     dir: tempfile::TempDir,
     source_auth: Option<PathBuf>,
-    original_auth: std::sync::Mutex<Option<Vec<u8>>>,
+    original_auth: std::sync::Mutex<Option<AuthFileSnapshot>>,
 }
 
 impl IsolatedCodexHome {
@@ -709,9 +731,21 @@ impl IsolatedCodexHome {
     }
 
     pub(crate) fn sync_renewed_auth(&self) -> bool {
+        self.sync_renewed_auth_inner(|| {})
+    }
+
+    /// Coordinate read-compare-replace across isolated homes via
+    /// [`CODEX_AUTH_SYNC_LOCK`]. Temp-file creation, write, and `sync_data()`
+    /// finish *before* the final on-disk snapshot recheck immediately prior to
+    /// `persist()`, so external sign-ins (e.g. `codex login`) completing while
+    /// staging the replacement are detected and never overwritten.
+    fn sync_renewed_auth_inner(&self, before_final_check: impl FnOnce()) -> bool {
         let Some(source_auth) = &self.source_auth else {
             return false;
         };
+        let _global_guard = CODEX_AUTH_SYNC_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut original_guard = self
             .original_auth
             .lock()
@@ -723,26 +757,27 @@ impl IsolatedCodexHome {
         let Some(updated) = read_bounded_regular_file(&temp_auth, MAX_CODEX_AUTH_BYTES) else {
             return false;
         };
-        if updated == *original {
+        if updated.bytes == original.bytes {
             return false;
         }
         if !matches!(
-            serde_json::from_slice::<serde_json::Value>(&updated),
-            Ok(serde_json::Value::Object(_))
+            serde_json::from_slice::<serde_json::Value>(&updated.bytes),
+            Ok(serde_json::Value::Object(ref map)) if !map.is_empty()
         ) {
             tracing::warn!(
-                "isolated CODEX_HOME auth.json is not a valid JSON object; skipping write-back"
+                "isolated CODEX_HOME auth.json is not a non-empty JSON object; skipping write-back"
             );
             return false;
         }
-        let Some(current_on_disk) = read_bounded_regular_file(source_auth, MAX_CODEX_AUTH_BYTES)
+        let Some(current_before_stage) =
+            read_bounded_regular_file(source_auth, MAX_CODEX_AUTH_BYTES)
         else {
             tracing::debug!(
                 "user codex auth.json disappeared or is unreadable; skipping write-back"
             );
             return false;
         };
-        if current_on_disk != *original {
+        if current_before_stage != *original {
             tracing::debug!("user codex auth.json changed during run; skipping write-back");
             return false;
         }
@@ -770,33 +805,81 @@ impl IsolatedCodexHome {
                 return false;
             }
         }
-        if let Err(e) = std::io::Write::write_all(tmp.as_file_mut(), &updated)
+        if let Err(e) = std::io::Write::write_all(tmp.as_file_mut(), &updated.bytes)
             .and_then(|()| tmp.as_file().sync_data())
         {
             tracing::warn!("failed to write renewed codex auth.json: {e}");
+            return false;
+        }
+        before_final_check();
+        // Re-verify the real file *after* temp write + fsync and immediately
+        // before atomic rename so an external `codex login` completing during
+        // staging is never clobbered.
+        let Some(current_before_persist) =
+            read_bounded_regular_file(source_auth, MAX_CODEX_AUTH_BYTES)
+        else {
+            tracing::debug!(
+                "user codex auth.json disappeared while staging renewal; skipping write-back"
+            );
+            return false;
+        };
+        if current_before_persist != *original {
+            tracing::debug!(
+                "user codex auth.json changed while staging renewal; skipping write-back"
+            );
             return false;
         }
         if let Err(e) = tmp.persist(source_auth) {
             tracing::warn!("failed to persist renewed codex auth.json: {e}");
             return false;
         }
-        *original_guard = Some(updated);
+        let persisted =
+            read_bounded_regular_file(source_auth, MAX_CODEX_AUTH_BYTES).unwrap_or(updated);
+        *original_guard = Some(persisted);
         true
     }
 }
 
-fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<AuthFileSnapshot> {
     use std::io::Read;
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
     let file = std::fs::File::open(path).ok()?;
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        let open_meta = file.metadata().ok()?;
+        if open_meta.dev() != meta.dev() || open_meta.ino() != meta.ino() {
+            return None;
+        }
+        (open_meta.dev(), open_meta.ino())
+    };
     let mut data = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut data)
         .ok()?;
-    (data.len() <= max_bytes).then_some(data)
+    (data.len() <= max_bytes).then_some(AuthFileSnapshot {
+        bytes: data,
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)
 }
 
 /// Create a fresh temp dir to serve as a probe's `CODEX_HOME` (codex requires
@@ -816,18 +899,12 @@ pub(crate) fn isolated_codex_home(
     let mut original_auth = None;
     if let Some(user_dir) = user_codex_dir {
         let auth = user_dir.join("auth.json");
-        if let Some(bytes) = read_bounded_regular_file(&auth, MAX_CODEX_AUTH_BYTES) {
+        if let Some(snapshot) = read_bounded_regular_file(&auth, MAX_CODEX_AUTH_BYTES) {
             let dest = dir.path().join("auth.json");
-            match std::fs::write(&dest, &bytes) {
+            match write_private_file(&dest, &snapshot.bytes) {
                 Ok(()) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ =
-                            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
-                    }
                     source_auth = Some(auth);
-                    original_auth = Some(bytes);
+                    original_auth = Some(snapshot);
                 }
                 Err(e) => {
                     tracing::warn!(

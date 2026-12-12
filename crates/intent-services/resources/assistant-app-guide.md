@@ -618,10 +618,10 @@ created sessions; do not promise they alter running conversations.
 When a provider's model list fails because its sign-in expired or is missing, the model
 picker shows **Sign-in required** with a **Log in** button for host owners (opening
 **Settings → Providers** for named profiles) and keeps the raw diagnostic under
-**Details**. Empty warning-only model lists retry once after the daemon's one-minute
-failure cache, and reopening the picker after a minute asks again so an external sign-in
-or renewed Codex token loads models without clicking Refresh; older versions may show
-only the raw error and stay empty until refreshed manually.
+**Details**. Retryable empty warning-only model lists retry once after the daemon's
+one-minute failure cache, and reopening the picker after a minute asks again so an
+external sign-in or renewed Codex token loads models without clicking Refresh; older
+versions may show only the raw error and stay empty until refreshed manually.
 
 Quick action models live under **Settings → Providers → Quick Actions**
 (`/settings?tab=providers#utility-default-model`). **Commit message** and **PR

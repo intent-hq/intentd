@@ -435,6 +435,26 @@ impl AcpAdapterCommand {
             .unwrap_or(false)
     }
 
+    /// Recompute the installed catalog fingerprint after the daemon's own
+    /// Codex `auth.json` write-back so a subsequent recovery probe can
+    /// revalidate against any unrelated external change.
+    pub(crate) async fn with_refreshed_catalog_fingerprint(&self) -> Result<Self, String> {
+        let Some(p) = self.installed.clone() else {
+            return Ok(self.clone());
+        };
+        let context = p.context.clone().with_catalog_fingerprint().await?;
+        let mut next = self.clone();
+        next.installed = Some(Arc::new(PreparedInstalled {
+            context,
+            identity: p.identity.clone(),
+            env: p.env.clone(),
+            cwd: p.cwd.clone(),
+            npx_dir: p.npx_dir.clone(),
+            codex_home: p.codex_home.clone(),
+        }));
+        Ok(next)
+    }
+
     pub(crate) fn probe_session_meta(&self) -> Option<Value> {
         (self.installed_cli == Some(intent_providers::installed_cli::InstalledCli::Claude))
             .then(|| {

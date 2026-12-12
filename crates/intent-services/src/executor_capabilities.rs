@@ -276,9 +276,14 @@ mod tests {
         assert!(models.is_empty());
         assert!(stale, "a timed-out listing is not final");
 
-        // Failures a retry does not fix stay final: an empty catalog or an
-        // auth error (no kind), a missing CLI or runtime.
-        for kind in [None, Some("cli-missing"), Some("prerequisite-missing")] {
+        // Failures a retry does not fix stay final: an empty catalog, an auth
+        // error, a missing CLI, or a missing runtime.
+        for kind in [
+            None,
+            Some("cli-missing"),
+            Some("prerequisite-missing"),
+            Some("auth-required"),
+        ] {
             assert!(!reported_models(&failed(kind)).2, "{kind:?}");
         }
 
