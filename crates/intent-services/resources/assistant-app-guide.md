@@ -1974,7 +1974,9 @@ under the agent's message instead of above the composer. While the agent works, 
 when it finishes, the work folds behind **Worked for** above the final reply, for example
 **Worked for 3m 12s**. Select either row to read the full trace. Turns from an older
 daemon show **Worked** with no time. A prompt stays
-pinned at the top while you read its reply.
+pinned at the top while you read its reply. To see every step instead, turn off
+**Settings → Appearance → Condensed conversation** (older versions may differ: they have
+no such switch).
 
 Automatic updates from hooks, scripts, PRs, and other agents collapse into one
 muted row with the update count and latest title. Select it to list every update,
