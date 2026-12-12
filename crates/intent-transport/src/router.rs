@@ -8416,6 +8416,25 @@ mod response_profile_tests {
     }
 }
 
+#[cfg(all(test, debug_assertions))]
+pub(crate) fn dispatch_future_size(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> usize {
+    std::mem::size_of_val(&dispatch(api, method, params))
+}
+
+#[cfg(all(test, debug_assertions))]
+pub(crate) fn gated_dispatch_future_size(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+    scoped: bool,
+) -> usize {
+    std::mem::size_of_val(&gated_dispatch(api, method, params, scoped))
+}
+
 mod catalog_lists;
 
 #[cfg(test)]

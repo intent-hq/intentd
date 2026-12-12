@@ -560,7 +560,7 @@ pub(crate) fn process_frame<'a>(
 }
 
 #[expect(clippy::too_many_arguments)]
-async fn process_captured_frame(
+pub(crate) async fn process_captured_frame(
     context: &crate::context::CapturedFrame,
     raw: &str,
     api: &Arc<dyn WorkspaceApi>,
