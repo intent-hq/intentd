@@ -121,7 +121,9 @@ under Settings → Labs and restart Intent before opening the page. This
 setting affects all browser tabs. It does not recover a page already lost.
 
 Use the microphone in Bench to review a voice request before sending it to
-Assistant. Record again to retry. Clear context to omit the current workspace and tab references.
+Assistant. Switching tabs keeps the original target. Choose Use current tab
+to change the target within the connected workspace. Clear context omits
+workspace and tab references. Record again to retry.
 You can set a desktop shortcut in the voice panel or leave it empty to disable it.
 Older versions may differ.
 
