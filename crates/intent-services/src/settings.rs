@@ -218,6 +218,54 @@ impl SecretStore for QuarantinedForgeSecretStore {
     }
 }
 
+/// Wraps a [`intent_sourcecontrol::gitlab_auth::GitlabWriteObserver`] so
+/// `mutate_forge_group` knows whether `before_write()` passed and physical
+/// store mutations may have started. A pre-write refusal (for example a stale
+/// reservation losing to a newer writer) leaves `started` false and never
+/// quarantines the winning credential.
+struct QuarantineTrackingObserver {
+    inner: Arc<dyn intent_sourcecontrol::gitlab_auth::GitlabWriteObserver>,
+    started: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl QuarantineTrackingObserver {
+    fn wrap(
+        inner: Arc<dyn intent_sourcecontrol::gitlab_auth::GitlabWriteObserver>,
+    ) -> (
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<dyn intent_sourcecontrol::gitlab_auth::GitlabWriteObserver>,
+    ) {
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wrapped: Arc<dyn intent_sourcecontrol::gitlab_auth::GitlabWriteObserver> =
+            Arc::new(Self {
+                inner,
+                started: started.clone(),
+            });
+        (started, wrapped)
+    }
+}
+
+impl intent_sourcecontrol::gitlab_auth::GitlabWriteObserver for QuarantineTrackingObserver {
+    fn before_write(&self) -> intent_sourcecontrol::Result<()> {
+        self.inner.before_write()?;
+        self.started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn verified_user(&self, user: Option<intent_sourcecontrol::GitlabUser>) {
+        self.inner.verified_user(user);
+    }
+
+    fn persisted_credential(&self, access: &str, refresh: Option<&str>, expires_at: Option<u64>) {
+        self.inner.persisted_credential(access, refresh, expires_at);
+    }
+
+    fn settled(&self, outcome: intent_sourcecontrol::gitlab_auth::GitlabWriteOutcome) {
+        self.inner.settled(outcome);
+    }
+}
+
 /// Abstraction over secret persistence (the sensitive-setting analog of the
 /// transport's `TokenStore`), defined in `intent-core` so leaf crates can take
 /// the tenant's store. Production uses the file-backed
@@ -983,11 +1031,14 @@ impl AsyncSecretStore {
     /// Execute an atomic/whole-group forge persistence or revocation closure,
     /// settling any detached mutations on that group first and clearing
     /// quarantine only if the group write completes cleanly at the exact
-    /// expected generation.
+    /// expected generation. Synchronous errors quarantine only once
+    /// `write_started` flips true (after pre-write ownership/fence checks pass),
+    /// so a stale rejected writer never quarantines a winning credential.
     async fn mutate_forge_group(
         &self,
         group: ForgeCredentialGroup,
         account: &str,
+        write_started: Arc<std::sync::atomic::AtomicBool>,
         write: impl FnOnce() -> Result<()> + Send + 'static,
     ) -> Result<()> {
         self.settle_forge_group(group).await?;
@@ -1000,7 +1051,8 @@ impl AsyncSecretStore {
                 Ok(())
             }
             Err(err) => {
-                if timeout_gen.is_none() {
+                if timeout_gen.is_none() && write_started.load(std::sync::atomic::Ordering::SeqCst)
+                {
                     self.quarantine_forge_credential(
                         group,
                         format!("forge credential mutation failed for {account}: {err}"),
@@ -1040,19 +1092,22 @@ impl AsyncSecretStore {
         lease: Option<intent_sourcecontrol::device_flow::IdentityLease>,
     ) -> Result<()> {
         let write = grant.into_persistence(lease);
+        let write_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mark_started = write_started.clone();
         #[cfg(test)]
-        let write = {
-            let before = self.before_github_persistence.lock().unwrap().take();
-            move || {
-                if let Some(before) = before {
-                    before()?;
-                }
-                write()
+        let before = self.before_github_persistence.lock().unwrap().take();
+        let write = move || {
+            #[cfg(test)]
+            if let Some(before) = before {
+                before()?;
             }
+            mark_started.store(true, std::sync::atomic::Ordering::SeqCst);
+            write()
         };
         self.mutate_forge_group(
             ForgeCredentialGroup::Github,
             crate::github_auth_ops::SECRET_ACCOUNT,
+            write_started,
             write,
         )
         .await
@@ -1100,8 +1155,13 @@ impl AsyncSecretStore {
         observer: Option<Arc<dyn intent_sourcecontrol::gitlab_auth::GitlabWriteObserver>>,
     ) -> Result<()> {
         if let Some(observer) = observer {
-            self.mutate_gitlab(grant.into_persistence_observed(lease, observer))
-                .await
+            let (write_started, observer) = QuarantineTrackingObserver::wrap(observer);
+            self.mutate_gitlab_with_started(
+                write_started,
+                false,
+                grant.into_persistence_observed(lease, observer),
+            )
+            .await
         } else {
             self.persist_gitlab_grant(grant, lease).await
         }
@@ -1115,9 +1175,14 @@ impl AsyncSecretStore {
         observer: Option<Arc<dyn intent_sourcecontrol::gitlab_auth::GitlabWriteObserver>>,
     ) -> Result<()> {
         if let Some(observer) = observer {
-            self.mutate_gitlab(intent_sourcecontrol::gitlab_auth::pat_persistence_observed(
-                store, token, lease, observer,
-            ))
+            let (write_started, observer) = QuarantineTrackingObserver::wrap(observer);
+            self.mutate_gitlab_with_started(
+                write_started,
+                false,
+                intent_sourcecontrol::gitlab_auth::pat_persistence_observed(
+                    store, token, lease, observer,
+                ),
+            )
             .await
         } else {
             self.persist_gitlab_pat(store, token, lease).await
@@ -1131,7 +1196,10 @@ impl AsyncSecretStore {
         observer: Option<Arc<dyn intent_sourcecontrol::gitlab_auth::GitlabWriteObserver>>,
     ) -> Result<()> {
         if let Some(observer) = observer {
-            self.mutate_gitlab(
+            let (write_started, observer) = QuarantineTrackingObserver::wrap(observer);
+            self.mutate_gitlab_with_started(
+                write_started,
+                false,
                 intent_sourcecontrol::gitlab_auth::token_revocation_observed(
                     store, lease, observer,
                 ),
@@ -1146,23 +1214,40 @@ impl AsyncSecretStore {
         &self,
         write: impl FnOnce() -> Result<()> + Send + 'static,
     ) -> Result<()> {
+        self.mutate_gitlab_with_started(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            true,
+            write,
+        )
+        .await
+    }
+
+    async fn mutate_gitlab_with_started(
+        &self,
+        write_started: Arc<std::sync::atomic::AtomicBool>,
+        mark_on_entry: bool,
+        write: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> Result<()> {
         // A write made under a lease (the GitLab refresh) keeps guarding it
         // on the blocking writer (`intent_store::LeaseWriteGuards`).
         let guards = intent_store::LeaseWriteGuards::current();
-        let write = move || guards.sync_scope(write);
+        let mark_started = write_started.clone();
         #[cfg(test)]
-        let write = {
-            let before = self.before_gitlab_persistence.lock().unwrap().take();
-            move || {
-                if let Some(before) = before {
-                    before()?;
-                }
-                write()
+        let before = self.before_gitlab_persistence.lock().unwrap().take();
+        let write = move || {
+            #[cfg(test)]
+            if let Some(before) = before {
+                before()?;
             }
+            if mark_on_entry {
+                mark_started.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            guards.sync_scope(write)
         };
         self.mutate_forge_group(
             ForgeCredentialGroup::Gitlab,
             intent_sourcecontrol::gitlab_token::SECRET_ACCOUNT,
+            write_started,
             write,
         )
         .await
@@ -7417,6 +7502,16 @@ mod tests {
             EXPIRES_AT_SECRET_ACCOUNT, REFRESH_SECRET_ACCOUNT, SECRET_ACCOUNT,
         };
 
+        struct RejectBeforeWrite;
+        impl intent_sourcecontrol::gitlab_auth::GitlabWriteObserver for RejectBeforeWrite {
+            fn before_write(&self) -> intent_sourcecontrol::Result<()> {
+                Err(intent_sourcecontrol::Error::AdmissionRetired)
+            }
+            fn verified_user(&self, _: Option<intent_sourcecontrol::GitlabUser>) {}
+            fn persisted_credential(&self, _: &str, _: Option<&str>, _: Option<u64>) {}
+            fn settled(&self, _: intent_sourcecontrol::gitlab_auth::GitlabWriteOutcome) {}
+        }
+
         let raw_secrets = Arc::new(InMemorySecretStore::default());
         raw_secrets.store(SECRET_ACCOUNT, "glo_device").unwrap();
         raw_secrets
@@ -7459,6 +7554,30 @@ mod tests {
         assert_eq!(raw_secrets.load(SECRET_ACCOUNT).unwrap(), None);
         assert_eq!(raw_secrets.load(REFRESH_SECRET_ACCOUNT).unwrap(), None);
         assert_eq!(raw_secrets.load(EXPIRES_AT_SECRET_ACCOUNT).unwrap(), None);
+
+        // A pre-write observer refusal (e.g. a stale reservation rejected
+        // before touching the store) must NOT quarantine an intact credential.
+        let dir = crate::test_support::test_tempdir("settings-gitlab-prewrite-refusal");
+        let store = Store::open(&dir.path().join("state.db"))
+            .await
+            .expect("open store");
+        let file_store = intent_core::FileSecretStore::with_path(dir.path().join("secrets.json"));
+        let gate = crate::source_control_auth_ops::new_gitlab_credential_gate(store);
+        let guard = gate.lock().await;
+        let refusal = secrets
+            .persist_gitlab_pat_observed(
+                file_store,
+                intent_sourcecontrol::SecretString::from("glpat-stale".to_string()),
+                guard.lease(),
+                Some(Arc::new(RejectBeforeWrite)),
+            )
+            .await
+            .expect_err("pre-write refusal must surface");
+        assert!(matches!(refusal, Error::Internal(_)), "got {refusal:?}");
+        assert!(
+            !secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab),
+            "a pre-write refusal that never touched the store must not quarantine GitLab"
+        );
     }
 
     /// Regression (intentd#2036 review): a `sourceControl.github.token`

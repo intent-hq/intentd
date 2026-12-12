@@ -72,18 +72,23 @@ pub async fn resolve_gitlab_token_detailed(
     source: GitlabTokenSource,
     secrets: &SharedSecretStore,
 ) -> TokenResolution {
-    if let Some(reason) = secrets.quarantine_reason(SECRET_ACCOUNT) {
-        tracing::warn!(
-            account = %SECRET_ACCOUNT,
-            %reason,
-            "refusing quarantined GitLab credential during token resolution"
-        );
-        return TokenResolution {
-            token: None,
-            skipped: vec![format!(
-                "secrets store: `{SECRET_ACCOUNT}` is quarantined ({reason})"
-            )],
-        };
+    if matches!(
+        source,
+        GitlabTokenSource::Auto | GitlabTokenSource::Explicit
+    ) {
+        if let Some(reason) = secrets.quarantine_reason(SECRET_ACCOUNT) {
+            tracing::warn!(
+                account = %SECRET_ACCOUNT,
+                %reason,
+                "refusing quarantined GitLab credential during token resolution"
+            );
+            return TokenResolution {
+                token: None,
+                skipped: vec![format!(
+                    "secrets store: `{SECRET_ACCOUNT}` is quarantined ({reason})"
+                )],
+            };
+        }
     }
     let host = secrets.allows_host_credentials();
     let secrets = secrets.clone();

@@ -1115,6 +1115,17 @@ async fn github_quarantined_credential_blocks_shared_resolver_env_fallback() {
             "{phase}: expected quarantine skip reason, got {:?}",
             resolved.skipped
         );
+        assert_eq!(
+            intent_sourcecontrol::token::resolve_detailed(
+                &intent_sourcecontrol::TokenSource::Env,
+                &svc.secret_source(),
+            )
+            .await
+            .token
+            .as_deref(),
+            Some("ghp-host-env"),
+            "{phase}: explicit TokenSource::Env does not depend on the quarantined secrets store"
+        );
         assert!(
             crate::pr_ops::resolve_source_control(
                 None,
