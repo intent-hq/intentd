@@ -71,7 +71,9 @@ button in a workspace panel to create an agent when available. Closing a
 tab leaves the agent intact. Choose the agent name in the focused panel
 to reopen its chat. To retire a direct agent, right-click its tab
 and choose Retire Agent if available. Review the confirmation before proceeding. Workspace
-tools open on the right. Bench remembers whether tools are collapsed for
+tools open on the right. With an agent chat visible, use the Browser or
+Shells plus button to open a new tab beside the conversation when space
+permits. Selecting an existing session returns to its tab. Bench remembers whether tools are collapsed for
 each workspace on each machine. The Default sidebar keeps its own setting.
 
 Use the microphone in Bench to review a voice request before sending it to
