@@ -65,7 +65,10 @@ the original chat. Opening it does not grant approval. Bench shows Assistant
 threads and open workspace conversations as horizontal tabs. When a panel
 contains a conversation and a browser, Bench opens the conversation first
 unless you follow a link to a specific item. Use the plus
-button in a workspace panel to create an agent when available. Workspace
+button in a workspace panel to create an agent when available. Closing a
+tab leaves the agent intact. Choose the agent name in the focused panel
+to reopen its chat. To retire a direct agent, right-click its tab
+and choose Retire Agent if available. Review the confirmation before proceeding. Workspace
 tools open on the right.
 
 Use the microphone in Bench to review a voice request before sending it to
