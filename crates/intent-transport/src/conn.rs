@@ -4450,5 +4450,4 @@ mod terminal_replay_tests;
 mod progressive_history_tests;
 
 #[cfg(test)]
-#[path = "conn_condensed_timeline_tests.rs"]
 mod condensed_timeline_tests;
