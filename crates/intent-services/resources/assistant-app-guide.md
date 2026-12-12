@@ -24,8 +24,10 @@ and keep headings unique and descriptive. -->
 
 ## Experimental Intent Bench
 
-In desktop builds with this experiment, choose Open Intent Bench in the command
-palette. Bench opens a separate window for the current connection. With no
+In desktop builds with this experiment, choose Switch view between Default and
+Bench in the command palette to change the current window. Open Intent Bench
+opens or focuses a separate Bench window for the current connection. Older
+versions may differ. With no
 workspace selected it opens Assistant where available. Unread lists unread agent
 chats without filtering the workspace sidebar. Open Settings at the bottom of
 the sidebar to find Machines. Bench includes active workspaces from reachable
@@ -69,7 +71,8 @@ button in a workspace panel to create an agent when available. Closing a
 tab leaves the agent intact. Choose the agent name in the focused panel
 to reopen its chat. To retire a direct agent, right-click its tab
 and choose Retire Agent if available. Review the confirmation before proceeding. Workspace
-tools open on the right.
+tools open on the right. Bench remembers whether tools are collapsed for
+each workspace on each machine. The Default sidebar keeps its own setting.
 
 Use the microphone in Bench to review a voice request before sending it to
 Assistant. Record again to retry. Clear context to omit the current workspace and tab references.
