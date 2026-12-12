@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.438] - 2026-12-12
+
+### 🚀 Features
+
+- *(chat)* Implement daemon-side condensed timeline pagination and subscriptions ([#4390](https://github.com/intent-hq/intentd/pull/4390))
+
+
 ## [0.11.437] - 2026-12-12
 
 ### 🐛 Bug Fixes

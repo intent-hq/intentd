@@ -1,6 +1,6 @@
 [package]
 name = "intent-services"
-version = "0.11.437"
+version = "0.11.438"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
