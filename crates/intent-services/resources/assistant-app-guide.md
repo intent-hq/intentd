@@ -78,16 +78,22 @@ saved scripts. They cannot edit script commands, control raw terminals, run host
 commands, change credentials, or manage sharing. Host membership retains its existing
 authority. Role downgrades apply to subsequent operations on open connections.
 
-Guests (Participant or Manager) can open previews of the workspace's running service
-scripts: a `daemon.localhost` or loopback link to a port that a running service script
+Guests (Participant or Manager) can open browsers in a shared workspace: the **Browsers**
+sidebar section, the new-browser button and **Open URL** in the command palette. Their
+recent URLs are their own. Guests also see the workspace's shared browser tabs (the
+owner's and agents') and can navigate them to public websites and the workspace's
+running services; other pages, such as `file:` links or addresses on the owner's local
+network, are refused with a notice in the tab. Closing a shared tab hides it only for
+the guest. Agents never drive a guest's browser. Guests can also open previews of the
+workspace's running service scripts: a `daemon.localhost` or loopback link to a port that a running service script
 of that workspace listens on opens in the workspace browser. Other ports, and ports of
 stopped services, are refused, and an open preview closes when its service stops or
 stops serving the port. A service that bridges to the daemon itself, such as an app or
 stack dev sandbox, is never shared with guests. Workspace owners and host members keep full reach to the host's
-local ports. Older versions may differ: there, port forwarding needs the workspace owner
-or a host member.
+local ports. Older versions may differ: there, browsers and port forwarding need the workspace
+owner or a host member.
 
-<!-- Sources: packages/intentd/crates/intent-transport/src/{ws,tunnel}.rs; packages/intentd/crates/intent-svc-runtime/src/served_ports.rs; packages/intentd/crates/intent-svc-runtime/src/script_ops.rs. -->
+<!-- Sources: packages/cloudlands-fe/src/lib/components/workspace/multi-select-sidebar-tabs.ts; packages/cloudlands-fe/src/lib/components/CommandPalette.svelte; packages/cloudlands-fe/src/store/renderer/slices/panel-layout/sagas/browser-tab-registry-saga.ts; packages/intentd/crates/intent-svc-runtime/src/browser_tabs.rs; packages/intentd/crates/intent-transport/src/{ws,tunnel}.rs; packages/intentd/crates/intent-svc-runtime/src/served_ports.rs; packages/intentd/crates/intent-svc-runtime/src/script_ops.rs. -->
 
 A guest who joined a workspace by invite can leave it from the workspace sidebar's
 **…** menu → **Leave…** (at the bottom of the menu), or from **Settings →
