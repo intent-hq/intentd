@@ -804,7 +804,18 @@ pub struct VoiceFalSettings {
 pub struct VoiceWhisperSettings {
     /// `voice.whisper.model` — downloaded ggml model used for transcription.
     pub model: VoiceWhisperModel,
+    /// `voice.whisper.allowOnOrchestrator` — an orchestrator runs local
+    /// Whisper on its own host. Changeable only over the local UDS seat;
+    /// read live.
+    pub allow_on_orchestrator: bool,
 }
+
+/// Wire path of the `voice.whisper.allowOnOrchestrator` setting.
+pub const WHISPER_ON_ORCHESTRATOR_SETTING: &str = "voice.whisper.allowOnOrchestrator";
+
+/// The settings only the local UDS seat may write: they decide what this
+/// host runs, so a remote owner cannot change them.
+pub const LOCAL_SEAT_SETTINGS: &[&str] = &[DAEMON_MODE_SETTING, WHISPER_ON_ORCHESTRATOR_SETTING];
 
 /// `voice.whisper.model` values (the intent-voice Whisper catalog).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2588,6 +2599,10 @@ model = "gpt-4o-transcribe"
 # "base", "base.en", "small", "small.en", or "large-v3-turbo-q5_0". Download it
 # in Settings first.
 model = "base"
+# Local Whisper on an orchestrator -- let a daemon in orchestrator mode run
+# the "whisper" provider and keep its models on this host. Changeable only
+# over the local socket.
+allowOnOrchestrator = false
 
 [voice.workspaceVocabulary]
 # Workspace vocabulary max terms -- cap on the auto-derived workspace
@@ -2982,6 +2997,7 @@ mod tests {
         assert_eq!(d.voice.language, None);
         assert_eq!(d.voice.openai.model, VoiceOpenAiModel::Gpt4oTranscribe);
         assert_eq!(d.voice.whisper.model, VoiceWhisperModel::Base);
+        assert!(!d.voice.whisper.allow_on_orchestrator);
         assert_eq!(
             d.voice.workspace_vocabulary.max_terms,
             DEFAULT_VOICE_WORKSPACE_VOCABULARY_MAX_TERMS
