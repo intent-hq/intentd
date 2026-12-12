@@ -643,7 +643,7 @@ const SETTINGS_WAKE_BOUND: Duration = Duration::from_millis(700);
 /// interval for every one of them.
 const SETTINGS_ROUNDS: u32 = 4;
 
-/// Write `sharing.maxGuestsPerWorkspace = value` through `on_a` (the
+/// Write `sharing.maxGuestsPerWorkspace = value` (never the default 10) through `on_a` (the
 /// owner's client: `settings.update` is owner-only) and return how long the
 /// replica `b` took to adopt it.
 async fn settings_reach_the_replica(on_a: &mut Client, b: &Orch, value: u32) -> Duration {
@@ -681,7 +681,7 @@ async fn a_settings_change_on_the_owner_reaches_the_replica_at_once() {
 
     let mut up = Vec::new();
     for round in 0..SETTINGS_ROUNDS {
-        up.push(settings_reach_the_replica(&mut on_a, &pair.b, 10 + round).await);
+        up.push(settings_reach_the_replica(&mut on_a, &pair.b, 30 + round).await);
     }
     eprintln!("settings reached the replica with NATS up after {up:?}");
     assert!(
@@ -697,7 +697,7 @@ async fn a_settings_change_on_the_owner_reaches_the_replica_at_once() {
     }
     let mut down = Vec::new();
     for round in 0..SETTINGS_ROUNDS {
-        down.push(settings_reach_the_replica(&mut on_a, &pair.b, 20 + round).await);
+        down.push(settings_reach_the_replica(&mut on_a, &pair.b, 40 + round).await);
     }
     eprintln!("settings reached the replica with NATS cut after {down:?}");
     // One poll interval, plus slack for the adoption itself under load.
