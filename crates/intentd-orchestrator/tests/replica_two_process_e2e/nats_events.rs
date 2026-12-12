@@ -13,10 +13,14 @@
 //!    log poll), a client that opted into loss recovery gets
 //!    `events.lost`, and afterwards every client has every durable event
 //!    once, in log order.
-//! 5. Neither log has a process-local gate line for `event_fanout`, nor the
+//! 5. A settings change on the owner reaches the replica at once: the
+//!    owner's `settings:changed` wakes the replica's settings follower,
+//!    with its poll an hour away, with NATS up and with NATS cut (the
+//!    fabric's log poll).
+//! 6. Neither log has a process-local gate line for `event_fanout`, nor the
 //!    WARN of a replica without NATS (every test checks it last).
 //!
-//! One test per case (1 to 4). Without `INTENTD_NATS_URL` (each process's
+//! One test per case (1 to 5). Without `INTENTD_NATS_URL` (each process's
 //! in-process fabric), a client sees only its own process's events, and
 //! every one of them fails.
 //!
@@ -25,6 +29,7 @@
 
 use std::collections::HashSet;
 
+use intentd_orchestrator::serve::SETTINGS_POLL_ENV;
 use intentd_orchestrator::NATS_URL_ENV;
 use intentd_test_support::nats::{FaultProxy, NatsServer};
 
@@ -57,6 +62,11 @@ struct Pair {
 impl Pair {
     /// `None` when Postgres or `nats-server` is missing (and not required).
     async fn start() -> Option<Self> {
+        Self::start_with(&[]).await
+    }
+
+    /// [`Self::start`], with `extra` in both processes' environment.
+    async fn start_with(extra: &[(&str, &str)]) -> Option<Self> {
         let base = url()?;
         let nats = NatsServer::start().await?;
         let proxy = FaultProxy::start(nats.addr()).await;
@@ -82,22 +92,20 @@ impl Pair {
         let dir = tempfile::tempdir().unwrap();
         intentd_test_support::record_test_tempdir(dir.path());
         let nats_url = proxy.url();
-        let fabric = [(NATS_URL_ENV, nats_url.as_str())];
+        let mut fabric = vec![(NATS_URL_ENV, nats_url.as_str())];
+        fabric.extend_from_slice(extra);
         let a = Orch::start(&url, dir.path(), "orch-a", &fabric);
         a.logged("serving the tenant").await;
         // Serving starts degraded when NATS takes over 2 s: wait for it, or
         // a transient event sent before the link is up never arrives.
         a.logged(CONNECTED).await;
-        let b = Orch::start(
-            &url,
-            dir.path(),
-            "orch-b",
-            &[
-                (REPLICA_ENV, "1"),
-                (CLAIM_WAIT_ENV, "0"),
-                (NATS_URL_ENV, nats_url.as_str()),
-            ],
-        );
+        let mut replica = vec![
+            (REPLICA_ENV, "1"),
+            (CLAIM_WAIT_ENV, "0"),
+            (NATS_URL_ENV, nats_url.as_str()),
+        ];
+        replica.extend_from_slice(extra);
+        let b = Orch::start(&url, dir.path(), "orch-b", &replica);
         b.logged("serving the tenant as a replica").await;
         b.logged(CONNECTED).await;
         Some(Self {
@@ -140,7 +148,7 @@ impl Pair {
         self.log_order().await
     }
 
-    /// Case 5: the fabric is on in both processes, and no fan-out went
+    /// Case 6: the fabric is on in both processes, and no fan-out went
     /// through a process-local gate.
     #[track_caller]
     fn assert_fabric_logs(&self) {
@@ -620,5 +628,83 @@ async fn a_nats_outage_loses_and_repeats_no_durable_event() {
     }
     pair.assert_fabric_logs();
     drop((on_a, on_b, watchers));
+    pair.stop().await;
+}
+
+/// The replica's log line for each settings revision it adopts.
+const ADOPTED: &str = "adopting settings another process wrote";
+
+/// The settings followers' poll in case 5: an hour, so a change the
+/// replica adopts during the test came through `settings:changed`, not the
+/// poll (the default 2 s poll is the fallback: `settings_store_tests`).
+const HOUR_POLL_MS: &str = "3600000";
+
+/// Settings changes per phase.
+const SETTINGS_ROUNDS: u32 = 2;
+
+/// Write `sharing.maxGuestsPerWorkspace = value` (never the default 10)
+/// through `on_a` (the owner's client: `settings.update` is owner-only) and
+/// wait until the replica `b` adopts it.
+async fn settings_reach_the_replica(on_a: &mut Client, b: &Orch, value: u32) {
+    let before = b.text().matches(ADOPTED).count();
+    on_a.ok(
+        "settings.update",
+        json!({ "changes": [{ "path": "sharing.maxGuestsPerWorkspace", "value": value }] }),
+    )
+    .await;
+    tokio::time::timeout(wait(), async {
+        while b.text().matches(ADOPTED).count() <= before {
+            // timing-guard: poll interval while waiting for the replica's adoption line
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "orch-b never adopted maxGuestsPerWorkspace = {value} with its poll an hour away:\n{}",
+            b.text()
+        )
+    });
+    let adopted = b.text().matches(ADOPTED).count();
+    assert_eq!(
+        adopted,
+        before + 1,
+        "one adoption per change:\n{}",
+        b.text()
+    );
+}
+
+/// Case 5: a settings change on the owner reaches the replica through the
+/// owner's `settings:changed`, which wakes the replica's settings follower:
+/// with the poll an hour away, every change still lands. With NATS cut, the
+/// fabric reads the durable event from the log (`POLL_INTERVAL`) and it
+/// still wakes the follower.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settings_change_on_the_owner_reaches_the_replica_at_once() {
+    let Some(pair) = Pair::start_with(&[(SETTINGS_POLL_ENV, HOUR_POLL_MS)]).await else {
+        return;
+    };
+    let _logs = pair.logs();
+    let mut on_a = Client::connect("client-a", &pair.a.socket).await;
+
+    for round in 0..SETTINGS_ROUNDS {
+        settings_reach_the_replica(&mut on_a, &pair.b, 30 + round).await;
+    }
+
+    pair.proxy.set_down(true);
+    pair.proxy.cut();
+    for orch in [&pair.a, &pair.b] {
+        orch.logged(DISCONNECTED).await;
+    }
+    for round in 0..SETTINGS_ROUNDS {
+        settings_reach_the_replica(&mut on_a, &pair.b, 40 + round).await;
+    }
+    pair.proxy.set_down(false);
+    for orch in [&pair.a, &pair.b] {
+        orch.logged_after(DISCONNECTED, CONNECTED).await;
+    }
+
+    pair.assert_fabric_logs();
+    drop(on_a);
     pair.stop().await;
 }
