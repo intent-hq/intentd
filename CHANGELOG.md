@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.442] - 2026-12-12
+
+### 🧪 Testing
+
+- *(events)* Prove the NATS fabric under the fleet subject permissions ([#4403](https://github.com/intent-hq/intentd/pull/4403))
+
+
 ## [0.11.441] - 2026-12-12
 
 ### 🚀 Features
