@@ -173,6 +173,8 @@ Use the microphone in Bench to review a voice request before sending it to
 Assistant. Typing goes to the review field. If you click the microphone or
 use the shortcut while editing a chat draft, Cancel or Escape restores the
 text selection when the original composer is still visible.
+If the Assistant thread changes before you send, the review keeps your text
+and blocks delivery to the other thread. Switch back to the original thread to retry.
 Starting a review from Inbox leaves out workspace context. Open the conversation
 first to include its workspace and agent.
 Switching tabs keeps the original target. Choose Use current tab
