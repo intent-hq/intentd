@@ -68,8 +68,9 @@ threads and open workspace conversations as horizontal tabs. When a panel
 contains a conversation and a browser, Bench opens the conversation first
 unless you follow a link to a specific item. Use the plus
 button in a workspace panel to create an agent when available. Closing a
-tab leaves the agent intact. Choose the agent name in the focused panel
-to reopen its chat. To retire a direct agent, right-click its tab
+tab leaves the agent intact. Choose an agent name beside the active chat
+to reopen its tab. These names stay with the chat when you focus a tool.
+To retire a direct agent, right-click its tab
 and choose Retire Agent if available. Review the confirmation before proceeding. Workspace
 tools open on the right. With an agent chat visible, use the Browser or
 Shells plus button to open a new tab beside the conversation when space
