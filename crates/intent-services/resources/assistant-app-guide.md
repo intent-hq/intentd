@@ -75,6 +75,9 @@ tools open on the right. With an agent chat visible, use the Browser or
 Shells plus button to open a new tab beside the conversation when space
 permits. Selecting an existing session returns to its tab. Bench remembers whether tools are collapsed for
 each workspace on each machine. The Default sidebar keeps its own setting.
+With multiple panels open, select Zoom Panel in a Bench panel header to
+hide the other panels without closing their tabs. Select Unzoom Panel to
+restore the split.
 
 Use the microphone in Bench to review a voice request before sending it to
 Assistant. Record again to retry. Clear context to omit the current workspace and tab references.
