@@ -31,6 +31,10 @@ chats without filtering the workspace sidebar. Open Settings at the bottom of
 the sidebar to find Machines. Bench includes active workspaces from reachable
 saved hosts in the same list and search. Hover over a remote workspace to
 see its machine. Selecting it opens or focuses that machine's Bench window.
+Within each section, unread workspaces appear first in bold. Each group
+sorts by your last message to a top-level agent, newest first.
+Older messages without author information count as yours.
+Agent replies and automated messages do not advance that time.
 Older versions may differ.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/components/command-palette-actions.ts; packages/cloudlands-fe/src/routes/(app)/+layout.svelte. -->
