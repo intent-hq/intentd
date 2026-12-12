@@ -1570,23 +1570,54 @@ async fn a_lagged_bus_does_not_drop_an_auto_commit() {
     )
     .await
     .expect("lagged auto-commit for target (and queued) must land");
+    let wait_for_commit_logs = |n: usize| {
+        let capture = capture.clone();
+        async move {
+            tokio::time::timeout(
+                intentd_test_support::test_timeout(Duration::from_secs(10)),
+                async {
+                    while capture.count(tracing::Level::DEBUG, "auto-commit on agent idle") < n {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                },
+            )
+            .await
+            .unwrap_or_else(|_| panic!("expected {n} finished auto-commit jobs"));
+        }
+    };
+    // Blocker's, target's and queued's jobs must finish before sentinel's
+    // hold is armed, or a still-running one would take it.
+    wait_for_commit_logs(agents.len() - 1).await;
 
+    // The commit reaches git before `git_agent_commit` returns: the job still
+    // moves attribution rows and publishes `git:commit` and
+    // `changes:git-status` before it logs "auto-commit on agent idle". Hold
+    // sentinel's job at that point so the test proves its wait covers the
+    // whole run, not just the commit becoming visible in history. Before, it
+    // waited on history only, so a slow publish left the last debug line
+    // uncounted (3 of 4).
+    let sentinel_hold = hold(&svc, "git");
     svc.publish_agent_idle_for_test(&ws, &AgentId::from("agent-sentinel"))
         .await;
     tokio::time::timeout(
         intentd_test_support::test_timeout(Duration::from_secs(10)),
-        async {
-            loop {
-                let commits = intent_git::history::history(&repo.dir, 10).unwrap();
-                if commits.iter().any(|c| c.message.contains("Sentinel")) {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        },
+        entered(&sentinel_hold),
     )
     .await
-    .expect("sentinel auto-commit must land");
+    .expect("sentinel auto-commit must reach its post-commit hold");
+    let commits = intent_git::history::history(&repo.dir, 10).unwrap();
+    assert!(
+        commits.iter().any(|c| c.message.contains("Sentinel")),
+        "sentinel's commit is in git while its job is still held; history: {commits:#?}"
+    );
+    assert_eq!(
+        capture.count(tracing::Level::DEBUG, "auto-commit on agent idle"),
+        agents.len() - 1,
+        "sentinel's job has not logged its commit while held; logs: {:?}",
+        capture.0.lock().unwrap()
+    );
+    sentinel_hold.release();
+    wait_for_commit_logs(agents.len()).await;
 
     let commits = intent_git::history::history(&repo.dir, 10).unwrap();
     for (_, name, _) in agents {
