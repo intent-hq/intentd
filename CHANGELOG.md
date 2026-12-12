@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.444] - 2026-12-12
+
+### 🐛 Bug Fixes
+
+- *(events)* Place the NATS reconnect's lost marker once the server has the resubscribes ([#4411](https://github.com/intent-hq/intentd/pull/4411))
+
+
 ## [0.11.443] - 2026-12-12
 
 ### 🚀 Features
