@@ -82,7 +82,8 @@ in a workspace menu to set a manual order within the read or unread group.
 Choose Most recent first in the section menu to reset the order.
 Until message times load, workspaces with unknown times follow known ones
 in reverse creation order.
-Older messages without author information count as yours.
+When a remote machine cannot confirm your identity, its workspaces remain
+listed with unknown message times. Older messages without author information count as yours.
 Agent replies and automated messages do not advance that time.
 
 Unread counts workspaces. Inbox counts unresolved local requests and one
