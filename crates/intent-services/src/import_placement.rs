@@ -69,7 +69,7 @@ impl Services {
         let home = self
             .choose_workspace_home(workspace.plain_folder, None)
             .await?;
-        self.record_workspace_home(workspace_id, home).await
+        self.record_workspace_home(workspace_id, home, None).await
     }
 
     /// Place the imported agent `agent_id` when it still carries the import's

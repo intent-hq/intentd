@@ -24057,6 +24057,7 @@ impl WorkspaceApi for Services {
                     // carries no workspace identity — the planner never reads
                     // it — so the id derived below goes straight to the
                     // persist half as an argument.
+                    let mut explicit_initial_checkout = false;
                     let mut planned_initial_agent = match input.initial_agent.take() {
                         Some(agent) => {
                             let prompt = agent
@@ -24173,6 +24174,13 @@ impl WorkspaceApi for Services {
                             })
                             .await?;
                             let mut plan = plan;
+                            // Capture before `admit_remote_initial_agent` takes
+                            // `plan.placement` so `share_new_home` respects an
+                            // explicit `checkout: "isolated"`.
+                            explicit_initial_checkout = plan
+                                .placement
+                                .as_ref()
+                                .is_some_and(|placement| placement.checkout.is_some());
                             // A placed initial agent (§5.1, nodes.md): the
                             // placement, remote compatibility and machine
                             // choice are checked here, before any workspace
@@ -24216,7 +24224,11 @@ impl WorkspaceApi for Services {
                     if let (Some(home), Some((plan, _, _))) =
                         (home.as_deref(), planned_initial_agent.as_mut())
                     {
-                        crate::remote_machine_ops::share_new_cloud_home(home, plan);
+                        crate::remote_machine_ops::share_new_home(
+                            home,
+                            plan,
+                            explicit_initial_checkout,
+                        );
                     }
                     // Kept alongside the resolved parent below: the known-repo
                     // registration hook checks BOTH roots (a configured
@@ -25865,7 +25877,15 @@ impl WorkspaceApi for Services {
                     // the replay guard: on retry the stored result comes back
                     // and this branch never re-runs.
                     boxed_await(|| ensure_spec_note(&store, bus.as_ref(), &ws.id)).await?;
-                    boxed_await(|| services.record_workspace_home(&ws.id, home)).await?;
+                    let has_home = home.is_some();
+                    boxed_await(|| {
+                        services.record_workspace_home(
+                            &ws.id,
+                            home,
+                            explicit_setup_script.as_deref(),
+                        )
+                    })
+                    .await?;
                     // Daemon-owned initial-agent orchestration (§5.1): when the
                     // request carries an `initialAgent`, always create the agent
                     // row (reference parity: `workspace.service.ts` persists the
@@ -25892,8 +25912,11 @@ impl WorkspaceApi for Services {
                         boxed_await(|| checkout.current()).await?;
                     }
                     // Plain folders run no setup script (§5.1): the folder is
-                    // the user's, not a provisioned checkout.
-                    let setup_worktree = if ws.skip_worktree || ws.plain_folder {
+                    // the user's, not a provisioned checkout. Workspaces with a
+                    // home run their setup script in the home checkout on the
+                    // home machine (nodes.md "Workspace homes"), never on the
+                    // orchestrator's read-only mirror worktree.
+                    let setup_worktree = if ws.skip_worktree || ws.plain_folder || has_home {
                         None
                     } else {
                         crate::git_ops::worktree_path(&ws)

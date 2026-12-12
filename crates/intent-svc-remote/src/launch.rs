@@ -997,7 +997,9 @@ pub(crate) async fn launch_linked(svc: &Services, request: RemoteLaunchRequest) 
         agent_id,
         mut view,
     } = request;
-    check_machine_prepares(svc, &workspace_id, &view).await?;
+    if view.home_checkout.is_none() {
+        check_machine_prepares(svc, &workspace_id, &view).await?;
+    }
     let checkout = workspace_checkout(svc, &workspace_id).await?;
     if let Some(from) = view
         .parent_work
