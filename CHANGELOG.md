@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.441] - 2026-12-12
+
+### 🚀 Features
+
+- *(services)* Settings follower wakes on settings:changed over the NATS fabric ([#4387](https://github.com/intent-hq/intentd/pull/4387))
+- *(agent)* Persist stopReasonErrorCode and stopReasonProviderId across restarts ([#4399](https://github.com/intent-hq/intentd/pull/4399))
+
+### 🧪 Testing
+
+- *(orchestrator)* Pin that monitor and history lanes have no cross-process recipient ([#4389](https://github.com/intent-hq/intentd/pull/4389))
+
+
 ## [0.11.440] - 2026-12-12
 
 ### 🐛 Bug Fixes
