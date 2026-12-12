@@ -344,6 +344,60 @@ async fn uds_client_allowed_settings_disable_wss() {
     daemon.child.kill_tree().ok();
 }
 
+/// `voice.whisper.allowOnOrchestrator` lets an orchestrator run voice models
+/// on its own host, so only the local seat may change it: a remote WSS owner
+/// is refused on `settings.update` and `settings.reset`, and still reads it.
+#[tokio::test]
+async fn tcp_client_refused_whisper_orchestrator_opt_in() {
+    const PATH: &str = "voice.whisper.allowOnOrchestrator";
+    let data_dir_guard = temp_data_dir();
+    let data_dir = data_dir_guard.path().to_path_buf();
+    let mut daemon = Daemon {
+        child: spawn_serve(&data_dir),
+        _data_dir: data_dir_guard,
+    };
+    let (port, fp) = boot(&data_dir).await;
+    let socket = data_dir.join("intentd.sock");
+    let mut ws = connect_ws(port, client_config(&fp)).await;
+
+    for (id, method, params) in [
+        (
+            10,
+            "settings.update",
+            json!({ "changes": [{ "path": PATH, "value": true }] }),
+        ),
+        (11, "settings.reset", json!({ "path": PATH })),
+    ] {
+        let response = wss_rpc(&mut ws, id, method, params).await;
+        let error = &response["error"];
+        assert_eq!(error["code"], -32003, "{method} over WSS: {response}");
+        assert_eq!(
+            error["data"]["code"], "forbidden",
+            "{method} over WSS: {response}"
+        );
+        assert!(
+            response.to_string().contains("local socket"),
+            "{method} over WSS: {response}"
+        );
+    }
+    let read = wss_rpc(&mut ws, 12, "settings.get", json!({ "path": PATH })).await;
+    assert_eq!(read["result"]["value"], false, "{read}");
+
+    // The local seat turns it on; the remote seat sees the new value.
+    let update = uds_rpc(
+        &socket,
+        13,
+        "settings.update",
+        json!({ "changes": [{ "path": PATH, "value": true }] }),
+    )
+    .await;
+    assert!(update.get("error").is_none(), "{update}");
+    let read = wss_rpc(&mut ws, 14, "settings.get", json!({ "path": PATH })).await;
+    assert_eq!(read["result"]["value"], true, "{read}");
+
+    daemon.child.kill_tree().ok();
+}
+
 /// Regression test for --mode local: TCP clients must STILL be refused even when
 /// daemon is started with `--mode local` or `server.locality = "local"`. This
 /// verifies that spawned tasks capture the real transport origin (UDS vs TCP) from

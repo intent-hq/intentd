@@ -1395,8 +1395,10 @@ const PROPOSAL_EXCLUDED_PREFIXES: &[&str] = &[
 /// identity key, the Git SSH key, executables the daemon runs (provider CLIs,
 /// auggie, the terminal shell), data/workspace locations, the command
 /// permission rules, the prompt rules injected into every agent's system
-/// prompt, opaque client/daemon state blobs and the daemon's mode.
+/// prompt, opaque client/daemon state blobs, the daemon's mode and the other
+/// local-seat settings.
 const PROPOSAL_EXCLUDED_PATHS: &[&str] = &[
+    intent_core::settings_file::WHISPER_ON_ORCHESTRATOR_SETTING,
     "identity.provider",
     "userRules",
     "workspaceRules",
@@ -2349,6 +2351,13 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "voice",
             intent_voice::whisper::MODEL_IDS,
             intent_voice::whisper::DEFAULT_MODEL,
+        ),
+        boolean(
+            intent_core::settings_file::WHISPER_ON_ORCHESTRATOR_SETTING,
+            "Local Whisper on an orchestrator",
+            "Let a daemon in orchestrator mode run the whisper provider and keep its models on its own host; other modes ignore it. Changeable only over the local socket; takes effect at once, and connected apps see it when they reconnect",
+            "voice",
+            false,
         ),
         number(
             "voice.workspaceVocabulary.maxTerms",
@@ -5189,6 +5198,7 @@ mod tests {
             "remoteAgents.workDir",
             "remoteAgents.purgeIdleAfterDays",
             "daemon.mode",
+            "voice.whisper.allowOnOrchestrator",
             "agents.permissionPolicy",
         ] {
             let def = find_definition(path).unwrap_or_else(|| panic!("{path} missing"));

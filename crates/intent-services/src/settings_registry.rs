@@ -129,6 +129,7 @@ pub(crate) const KNOWN_PATHS: &[&str] = &[
     "voice.openai.model",
     "voice.fal.model",
     "voice.whisper.model",
+    "voice.whisper.allowOnOrchestrator",
     "voice.workspaceVocabulary.maxTerms",
     "autocomplete.enabled",
     "autocomplete.service",

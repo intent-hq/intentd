@@ -160,8 +160,9 @@ pub trait WorkspaceApi: Send + Sync {
     }
 
     /// Whether hello advertises `localWhisper: 1`: this build carries the
-    /// in-process Whisper engine and the daemon is not an orchestrator
-    /// (tenants never run inference on the shared host). `false` by default.
+    /// in-process Whisper engine and the daemon is a regular one, or an
+    /// orchestrator whose owner set `voice.whisper.allowOnOrchestrator`
+    /// (tenants never run inference on a shared host). `false` by default.
     fn local_whisper_capability(&self) -> bool {
         false
     }

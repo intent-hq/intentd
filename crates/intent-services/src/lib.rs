@@ -3068,10 +3068,10 @@ impl Services {
         Ok(())
     }
 
-    /// The node-mode and `daemon.mode` guards of `settings.get` / `update` /
+    /// The node-mode and local-seat guards of `settings.get` / `update` /
     /// `reset`: in node mode only the `remoteAgents.*`, `daemon.*` and
-    /// `server.*` keys are served, and `daemon.mode` changes only over the
-    /// local UDS seat (fail-closed when the transport is unknown).
+    /// `server.*` keys are served, and the `LOCAL_SEAT_SETTINGS` change only
+    /// over the local UDS seat (fail-closed when the transport is unknown).
     fn check_settings_paths<'a>(
         &self,
         method: &str,
@@ -3086,15 +3086,15 @@ impl Services {
                 )));
             }
             if write
-                && path == intent_core::settings_file::DAEMON_MODE_SETTING
+                && intent_core::settings_file::LOCAL_SEAT_SETTINGS.contains(&path)
                 && self
                     .server_control
                     .get()
                     .is_none_or(|control| control.is_tcp_connection())
             {
-                return Err(Error::Forbidden(
-                    "daemon.mode can only be changed over the local socket".into(),
-                ));
+                return Err(Error::Forbidden(format!(
+                    "{path} can only be changed over the local socket"
+                )));
             }
         }
         Ok(())
@@ -3834,16 +3834,30 @@ impl Services {
             .unwrap_or_else(|| intent_voice::whisper::DEFAULT_MODEL.to_string())
     }
 
+    /// Whether the owner let this orchestrator run local Whisper on its own
+    /// host (`voice.whisper.allowOnOrchestrator`, read live).
+    fn whisper_allowed_on_orchestrator(&self) -> bool {
+        self.settings_registry.as_ref().is_some_and(|registry| {
+            registry
+                .snapshot()
+                .effective
+                .voice
+                .whisper
+                .allow_on_orchestrator
+        })
+    }
+
     /// Local Whisper runs only where hello advertises `localWhisper`: a node
-    /// and an orchestrator refuse (tenants never run inference or store
-    /// models on the shared host), and a build without the engine is
-    /// `-32603`.
+    /// refuses, an orchestrator refuses until its owner opts in (tenants
+    /// never run inference or store models on a shared host), and a build
+    /// without the engine is `-32603`.
     fn require_local_whisper(&self) -> Result<()> {
         self.refuse_in_node_mode("local Whisper")?;
-        if self.orchestrator_mode() {
-            return Err(Error::OrchestratorMode(
-                "local Whisper is off: this backend does not run voice models".to_string(),
-            ));
+        if self.orchestrator_mode() && !self.whisper_allowed_on_orchestrator() {
+            return Err(Error::OrchestratorMode(format!(
+                "local Whisper is off: this backend does not run voice models unless its owner turns on {}",
+                intent_core::settings_file::WHISPER_ON_ORCHESTRATOR_SETTING
+            )));
         }
         if !intent_voice::whisper::BUILT {
             return Err(voice_ops::map_voice_err(intent_voice::Error::Unsupported(
@@ -20603,8 +20617,13 @@ impl WorkspaceApi for Services {
     }
 
     fn local_whisper_capability(&self) -> bool {
+        use intent_core::settings_file::DaemonMode;
         intent_voice::whisper::BUILT
-            && self.daemon_mode() == intent_core::settings_file::DaemonMode::Regular
+            && match self.daemon_mode() {
+                DaemonMode::Regular => true,
+                DaemonMode::Orchestrator => self.whisper_allowed_on_orchestrator(),
+                DaemonMode::Node => false,
+            }
     }
 
     fn remote_link_traffic(
