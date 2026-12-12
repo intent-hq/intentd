@@ -84,6 +84,9 @@ restore the split.
 Save browser forms before closing the window that opened the page.
 In the standard desktop browser mode, another window can reopen the URL
 with a fresh document. Unsubmitted text and scroll position can be lost.
+For experimental page continuity, enable Browser pages in the main process
+under Settings → Labs and restart Intent before opening the page. This
+setting affects all browser tabs. It does not recover a page already lost.
 
 Use the microphone in Bench to review a voice request before sending it to
 Assistant. Record again to retry. Clear context to omit the current workspace and tab references.
