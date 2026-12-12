@@ -24,11 +24,11 @@ and keep headings unique and descriptive. -->
 
 ## Experimental Intent Bench
 
-In desktop builds with this experiment, open a workspace and choose Open Intent Bench
-in the command palette. Bench opens a separate window with a workspace list for the
-current connection and standard workspace panels. Use the sidebar to switch workspaces
-or filter for unread chats. Select Assistant where available, then select a workspace
-to return. Machines and Settings are at the bottom of the Bench sidebar.
+In desktop builds with this experiment, choose Open Intent Bench in the command
+palette. Bench opens a separate window for the current connection. With no
+workspace selected it opens Assistant where available. Unread lists unread agent
+chats without filtering the workspace sidebar. Open Settings at the bottom of
+the sidebar to find Machines.
 Older versions may differ.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/components/command-palette-actions.ts; packages/cloudlands-fe/src/routes/(app)/+layout.svelte. -->
