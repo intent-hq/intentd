@@ -41,6 +41,10 @@ const OUTBOUND_CAPACITY: usize = 8192;
 /// starts degraded (serving, and polling the log) and keeps retrying.
 const FIRST_CONNECT_WAIT: Duration = Duration::from_secs(2);
 
+/// How long [`start`] waits for the server to confirm a tenant's
+/// subscription before the bus starts without the confirmation.
+const SUBSCRIBE_CONFIRM_WAIT: Duration = Duration::from_secs(2);
+
 /// Bytes kept free under the server's `max_payload` for the header.
 const HEADER_ROOM: usize = 512;
 
@@ -300,15 +304,23 @@ pub(crate) async fn start(
         .subscribe(subject.clone())
         .await
         .map_err(|e| Error::Internal(format!("NATS subscribe {subject}: {e}")))?;
-    // The server knows the subscription before the cursor is read, so an
-    // envelope of an event after the cursor reaches it. While NATS is down
-    // the flush fails; the reconnect then resubscribes, and the log polls
-    // cover the gap.
+    // The server must have the subscription before the cursor is read, so
+    // an envelope of an event after the cursor reaches this bus. Without
+    // the server's answer the bus starts anyway: it can miss the envelopes
+    // sent until the server has the subscription (the tail checks place
+    // their durable events). While NATS is down the reconnect resubscribes,
+    // and the log polls cover the gap.
     if link.is_connected() {
-        match tokio::time::timeout(FIRST_CONNECT_WAIT, link.client.flush()).await {
+        let confirmed = server_round_trip(&link.client);
+        match tokio::time::timeout(SUBSCRIBE_CONFIRM_WAIT, confirmed).await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, subject, "NATS flush after subscribe failed"),
-            Err(_) => tracing::warn!(subject, "NATS flush after subscribe timed out"),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, subject, "NATS did not confirm the subscription");
+            }
+            Err(_) => tracing::warn!(
+                subject,
+                "NATS did not confirm the subscription in time (is another client subscribed to all of intentd.ev.v1.>?)"
+            ),
         }
     }
     let (tx, rx) = mpsc::channel(OUTBOUND_CAPACITY);
@@ -343,6 +355,29 @@ pub(crate) async fn start(
     ));
     fabric.start(log, tenant).await?;
     Ok(fabric)
+}
+
+/// Resolves once the server has handled every command this connection sent
+/// before the call, such as a subscribe. `Client::flush` only writes the
+/// socket, the client has no ping, and `no_echo` keeps this connection's own
+/// messages away. So this requests a reply on a subject nobody serves, and
+/// the server itself answers ("no responders"): it handles one connection's
+/// commands in order. A client subscribed to all of `intentd.ev.v1.>` takes
+/// the request and no answer comes: the caller bounds the wait.
+async fn server_round_trip(client: &async_nats::Client) -> std::result::Result<(), String> {
+    let (request, reply) = wire::probe_subjects();
+    let mut answer = client
+        .subscribe(reply.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    client
+        .publish_with_reply(request, reply, "".into())
+        .await
+        .map_err(|e| e.to_string())?;
+    match answer.next().await {
+        Some(_) => Ok(()),
+        None => Err("the connection closed".into()),
+    }
 }
 
 /// Receive the tenant's envelopes from the other processes until the

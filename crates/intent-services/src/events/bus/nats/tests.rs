@@ -201,6 +201,72 @@ async fn two_fabrics_on_one_nats_server_see_each_others_durable_events_in_seq_or
     }
 }
 
+/// A bus sees the other processes' envelopes from the moment `start`
+/// returns, also when its bytes reach the server late: a written socket is
+/// not a subscription the server has. Without the wait, the server routes
+/// these two envelopes before it has `b`'s subscription: the log fills in
+/// the durable one seconds later and the transient one never comes.
+#[tokio::test]
+async fn a_started_bus_misses_no_envelope_on_a_slow_path_to_the_server() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let proxy = FaultProxy::start(server.addr()).await;
+    let log = Arc::new(FakeLog::default());
+    let tenant = tenant();
+    let a = start(log.clone(), &link(&server.url(), "proc-a").await, &tenant)
+        .await
+        .unwrap();
+    let b_link = link(&proxy.url(), "proc-b").await;
+    proxy.set_delay(Duration::from_millis(200));
+    let b = start(log.clone(), &b_link, &tenant).await.unwrap();
+    let (mut b_rx, ..) = b.receiver();
+    a.publish(transient("a-delta"));
+    a.publish(durable("a1", log.commit("a1", 1)));
+    assert_eq!(take(&mut b_rx, 2).await, ["a-delta@remote", "a1@remote"]);
+}
+
+/// A client subscribed to all the fabric's subjects takes the confirmation
+/// request, so the server never answers it: the bus starts after the wait
+/// and receives as usual.
+#[tokio::test]
+async fn a_bus_starts_without_the_confirmation_when_another_client_takes_the_request() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let tenant = tenant();
+    let listener = async_nats::connect(server.url()).await.unwrap();
+    let mut all = listener.subscribe("intentd.ev.v1.>").await.unwrap();
+    // The server's own answer shows it has the listener's subscription.
+    let unserved = listener.request("unserved", "".into()).await.unwrap_err();
+    assert_eq!(unserved.kind(), async_nats::RequestErrorKind::NoResponders);
+    let b = start(
+        Arc::new(FakeLog::default()),
+        &link(&server.url(), "proc-b").await,
+        &tenant,
+    )
+    .await
+    .unwrap();
+    // The request came after the subscribe on `b`'s connection, so the
+    // server has `b`'s subscription once the listener holds the request.
+    let taken = tokio::time::timeout(wait(), all.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        taken.subject.starts_with("intentd.ev.v1.q_"),
+        "{}",
+        taken.subject
+    );
+    let (mut b_rx, ..) = b.receiver();
+    let envelope = wire::encode("other", 1, &tenant, &event("ok"), None, true).unwrap();
+    listener
+        .publish(wire::subject(&tenant), envelope.into())
+        .await
+        .unwrap();
+    assert_eq!(take(&mut b_rx, 1).await, ["ok@remote"]);
+}
+
 /// Two buses of one tenant on one connection (a replica that claimed its
 /// tenant keeps serving beside the new owner): `no_echo` keeps NATS from
 /// returning their envelopes, so they hand them to each other in process,
@@ -328,7 +394,7 @@ async fn an_oversize_durable_envelope_goes_as_a_reference() {
     let tenant = tenant();
     let spy = async_nats::connect(server.url()).await.unwrap();
     let mut wire = spy.subscribe(wire::subject(&tenant)).await.unwrap();
-    spy.flush().await.unwrap();
+    server_round_trip(&spy).await.unwrap();
     let a = start(log.clone(), &link(&server.url(), "proc-a").await, &tenant)
         .await
         .unwrap();

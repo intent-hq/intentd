@@ -22,6 +22,17 @@ pub(crate) fn subject(tenant: &str) -> String {
     subject
 }
 
+/// A request subject nobody subscribes to and the subject of its answer,
+/// new at each call: `q_` and `r_` are never a tenant's `t_`, and stay
+/// under the prefix the NATS user may publish and subscribe on.
+pub(crate) fn probe_subjects() -> (String, String) {
+    let id = uuid::Uuid::new_v4().simple();
+    (
+        format!("intentd.ev.v1.q_{id}"),
+        format!("intentd.ev.v1.r_{id}"),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Kind {
