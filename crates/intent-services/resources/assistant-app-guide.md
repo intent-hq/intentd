@@ -47,6 +47,10 @@ to remove it. Matches ignore case. The first matching section wins.
 Both actions skip pins and manual assignments. Review the moves before
 applying them. Undo reverses the last change. Sections and rules are
 saved locally for your account.
+Choose Mute in Bench in a workspace menu to hide routine unread activity
+and followed updates. The workspace stays visible. Needs me still shows
+requests and approvals. Unmute to resume the previous follow setting.
+This does not mark messages read or change desktop notifications.
 Unread text becomes bold immediately.
 Rows keep their place until you switch workspaces. Then unread workspaces
 appear first in each section. Each group
