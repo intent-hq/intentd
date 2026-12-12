@@ -85,6 +85,8 @@ pub mod context;
 pub mod control;
 mod drafts;
 mod events;
+#[cfg(all(test, debug_assertions))]
+mod future_size_tests;
 pub mod host;
 pub mod host_env;
 mod host_ops;

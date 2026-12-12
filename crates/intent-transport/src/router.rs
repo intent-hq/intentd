@@ -58,7 +58,7 @@ const INVALID_PARAMS: i32 = -32602;
 const OVERSIZED_RESPONSE: i32 = -32010;
 
 /// A JSON-RPC error to surface to the client.
-struct RpcErr {
+pub(crate) struct RpcErr {
     code: i32,
     message: String,
     data: Option<Value>,
@@ -1386,7 +1386,7 @@ async fn guarded_note_set_content(
 /// inside a request-write scope for an allow-listed method with the switch
 /// on (`request_role`), unless the caller already runs it in one (a
 /// replica's, `scoped`).
-async fn gated_dispatch(
+pub(crate) async fn gated_dispatch(
     api: &dyn WorkspaceApi,
     method: &str,
     params: &Map<String, Value>,
@@ -1444,7 +1444,7 @@ async fn gated_dispatch(
 /// reserves only its own namespace's frame. Add a method's arm to its
 /// namespace function; a new namespace needs a function and a route here.
 /// `router::dispatch_stack_tests` guards the frame sizes.
-async fn dispatch(
+pub(crate) async fn dispatch(
     api: &dyn WorkspaceApi,
     method: &str,
     params: &Map<String, Value>,
