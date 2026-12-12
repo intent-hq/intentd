@@ -313,6 +313,34 @@ impl crate::SqliteStore {
             return Ok(0);
         }
 
+        if meta_count > msg_count || meta_max_seq > msg_max_seq {
+            let pool = self.write_pool();
+            crate::with_write_txn_retry(|| async {
+                let mut tx = pool.begin().await.map_err(|e| {
+                    Error::Internal(format!("timeline orphan prune begin failed: {e}"))
+                })?;
+                sqlx::query(
+                    "DELETE FROM agent_message_timeline_meta \
+                     WHERE agent_id = ? \
+                       AND NOT EXISTS ( \
+                         SELECT 1 FROM agent_message m \
+                         WHERE m.agent_id = agent_message_timeline_meta.agent_id \
+                           AND m.seq = agent_message_timeline_meta.seq \
+                           AND m.id = agent_message_timeline_meta.message_id \
+                       )",
+                )
+                .bind(&agent_id.0)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Internal(format!("timeline orphan prune failed: {e}")))?;
+                tx.commit().await.map_err(|e| {
+                    Error::Internal(format!("timeline orphan prune commit failed: {e}"))
+                })?;
+                Ok(())
+            })
+            .await?;
+        }
+
         let parent_agent_id: Option<String> =
             sqlx::query_scalar("SELECT parent_agent_id FROM agent_session WHERE id = ?")
                 .bind(&agent_id.0)
@@ -378,7 +406,20 @@ impl crate::SqliteStore {
                     .await
                     .map_err(|e| Error::Internal(format!("timeline backfill begin failed: {e}")))?;
                 for (meta, content) in &classified {
-                    upsert_timeline_meta_sqlite_tx(&mut tx, meta, content).await?;
+                    let still_present: Option<i64> = sqlx::query_scalar(
+                        "SELECT 1 FROM agent_message WHERE agent_id = ? AND seq = ? AND id = ?",
+                    )
+                    .bind(&meta.agent_id.0)
+                    .bind(meta.seq)
+                    .bind(&meta.message_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        Error::Internal(format!("timeline backfill existence check failed: {e}"))
+                    })?;
+                    if still_present.is_some() {
+                        upsert_timeline_meta_sqlite_tx(&mut tx, meta, content).await?;
+                    }
                 }
                 tx.commit().await.map_err(|e| {
                     Error::Internal(format!("timeline backfill commit failed: {e}"))

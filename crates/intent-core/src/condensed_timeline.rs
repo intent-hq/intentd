@@ -595,15 +595,25 @@ pub fn classify_message_for_timeline(
                         flags |= timeline_flags::IS_BOOKKEEPING;
                     }
                     sender_kind = kind.sender_kind();
-                    let (label, resolved_agent_id, preview) =
-                        extract_update_presentation(kind, &candidates, &raw_text);
-                    if from_agent_id.is_none() {
-                        from_agent_id = resolved_agent_id;
+                    if candidates
+                        .iter()
+                        .any(|c| is_qualified_monitor_metadata(Some(c)))
+                    {
+                        // Never cache private qualified-monitor repo names, PR numbers,
+                        // or body previews in the shared timeline metadata index.
+                        sender_label = None;
+                        preview_text = None;
+                    } else {
+                        let (label, resolved_agent_id, preview) =
+                            extract_update_presentation(kind, &candidates, &raw_text);
+                        if from_agent_id.is_none() {
+                            from_agent_id = resolved_agent_id;
+                        }
+                        sender_label =
+                            label.map(|s| truncate_chars(&s, TIMELINE_SENDER_LABEL_MAX_CHARS));
+                        preview_text =
+                            preview.map(|s| truncate_chars(&s, TIMELINE_PREVIEW_TEXT_MAX_CHARS));
                     }
-                    sender_label =
-                        label.map(|s| truncate_chars(&s, TIMELINE_SENDER_LABEL_MAX_CHARS));
-                    preview_text =
-                        preview.map(|s| truncate_chars(&s, TIMELINE_PREVIEW_TEXT_MAX_CHARS));
                     kind
                 }
             } else {
@@ -744,9 +754,12 @@ pub fn project_condensed_timeline(
     let mut active_anchor: Option<String> = None;
     let mut pending_echo: Option<(i64, String)> = None;
 
-    for meta in metas {
+    for (idx, meta) in metas.iter().enumerate() {
         let is_contiguous = prev_seq.is_some_and(|p| meta.seq == p + 1);
-        if meta.has_flag(timeline_flags::IS_FAILURE_ECHO) {
+        let followed_by_turn_failure = metas.get(idx + 1).is_some_and(|next| {
+            next.seq == meta.seq + 1 && next.entry_kind == TimelineEntryKind::NoticeTurnFailure
+        });
+        if meta.has_flag(timeline_flags::IS_FAILURE_ECHO) && followed_by_turn_failure {
             if !is_contiguous {
                 active_anchor = None;
             }
@@ -2092,6 +2105,13 @@ fn strip_suggested_prompts(input: &str) -> (String, bool) {
     (out_lines.join("\n"), any_chips)
 }
 
+fn is_qualified_monitor_metadata(metadata: Option<&Value>) -> bool {
+    metadata.is_some_and(|m| {
+        m.get("type").and_then(Value::as_str) == Some("pr_monitor_wake")
+            && (m.get("resource").is_some() || m.get("availability").is_some())
+    })
+}
+
 fn contains_markdown_media(text: &str) -> bool {
     if text.contains("](intent://local/file/") {
         return true;
@@ -2101,11 +2121,14 @@ fn contains_markdown_media(text: &str) -> bool {
     while i + 4 < bytes.len() {
         if bytes[i] == b'!' && bytes[i + 1] == b'[' {
             if let Some(close_bracket) = text[i + 2..].find("](") {
-                let target_start = i + 2 + close_bracket + 2;
-                if let Some(close_paren) = text[target_start..].find(')') {
-                    let target = &text[target_start..target_start + close_paren];
-                    if !target.is_empty() && !target.bytes().any(|b| b.is_ascii_whitespace()) {
-                        return true;
+                let alt = &text[i + 2..i + 2 + close_bracket];
+                if !alt.contains(']') && !alt.contains('\n') {
+                    let target_start = i + 2 + close_bracket + 2;
+                    if let Some(close_paren) = text[target_start..].find(')') {
+                        let target = &text[target_start..target_start + close_paren];
+                        if !target.is_empty() && !target.bytes().any(|b| b.is_ascii_whitespace()) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -3111,6 +3134,71 @@ mod tests {
         assert!(matches!(
             direct_items[4],
             ProjectedTimelineItem::Reply { start_seq: 5, .. }
+        ));
+    }
+
+    #[test]
+    fn qualified_monitor_wake_suppresses_sender_label_and_preview() {
+        let meta = classify_message_for_timeline(
+            &AgentId::from("a1"),
+            1,
+            "m-qm",
+            "user",
+            &json!([{"type":"text","text":"Private secret PR body"}]),
+            Some(&json!({
+                "type": "pr_monitor_wake",
+                "repo": "private-org/secret-repo",
+                "prNumber": 999,
+                "resource": { "kind": "pull_request", "number": 999 },
+                "availability": "authorized"
+            })),
+            "2026-12-12T00:00:00Z",
+            None,
+        );
+        assert_eq!(meta.entry_kind, TimelineEntryKind::AutoPr);
+        assert_eq!(meta.sender_label, None);
+        assert_eq!(meta.preview_text, None);
+    }
+
+    #[test]
+    fn orphan_failure_echo_without_adjacent_notice_is_not_dropped() {
+        let mut metas = classify_all(
+            &[
+                (
+                    "u0",
+                    0,
+                    "user",
+                    "2026-12-12T00:00:00Z",
+                    json!([{"type":"text","text":"Run check"}]),
+                    None,
+                ),
+                (
+                    "a1",
+                    1,
+                    "assistant",
+                    "2026-12-12T00:00:01Z",
+                    json!([{"type":"text","text":"Assistant response"}]),
+                    None,
+                ),
+            ],
+            None,
+        );
+        metas[1].flags |= timeline_flags::IS_FAILURE_ECHO;
+        let items = project_condensed_timeline(&metas, &TimelineSessionContext::default());
+        assert_eq!(items.len(), 2);
+        assert!(matches!(
+            items[1],
+            ProjectedTimelineItem::Reply { start_seq: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn contains_markdown_media_rejects_brackets_across_text_to_normal_link() {
+        assert!(!contains_markdown_media(
+            "Check ![foo] and then [link](https://example.com)"
+        ));
+        assert!(contains_markdown_media(
+            "See ![chart](https://example.com/chart.png)"
         ));
     }
 }

@@ -261,6 +261,21 @@ async fn timeline_meta_lazy_backfill_version_bump_and_trigger_invalidation() {
         1
     );
 
+    // Truncating the NoticeTurnFailure at seq=2 clears IS_FAILURE_ECHO on seq=1 via trigger.
+    store
+        .truncate_agent_messages_from(&agent_id, 2)
+        .await
+        .unwrap();
+    let after_notice_delete = store
+        .get_agent_timeline_meta_range(&agent_id, 0, 5)
+        .await
+        .unwrap();
+    assert_eq!(after_notice_delete.len(), 2);
+    assert!(
+        !after_notice_delete[1].has_flag(timeline_flags::IS_FAILURE_ECHO),
+        "deleting NoticeTurnFailure must clear stale IS_FAILURE_ECHO on seq - 1"
+    );
+
     // Truncating removes derived rows via AFTER DELETE trigger.
     store
         .truncate_agent_messages_from(&agent_id, 1)

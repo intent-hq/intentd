@@ -302,10 +302,12 @@ fn item_seq_span(item: &ProjectedTimelineItem) -> (i64, i64) {
     }
 }
 
-fn build_session_context(session: &AgentSession) -> TimelineSessionContext {
+fn build_session_context(session: &AgentSession, streaming: bool) -> TimelineSessionContext {
     let mut promoted_message_ids: HashSet<String> = HashSet::new();
     if let Some(qid) = session.pending_questions_message_id() {
-        promoted_message_ids.insert(qid.to_string());
+        if session.dismissed_questions_message_id() != Some(qid) {
+            promoted_message_ids.insert(qid.to_string());
+        }
     }
     for prop in session.pending_proposals() {
         promoted_message_ids.insert(prop.message_id);
@@ -314,7 +316,7 @@ fn build_session_context(session: &AgentSession) -> TimelineSessionContext {
         parent_agent_id: session.parent_agent_id.as_ref().map(|id| id.0.clone()),
         provider: session.provider.clone().unwrap_or_default(),
         promoted_message_ids,
-        streaming: false,
+        streaming,
         has_newer_rows_in_trailing_scope: false,
     }
 }
@@ -705,18 +707,22 @@ impl Services {
         agent_id: &AgentId,
         scope_start: i64,
         scope_end: i64,
+        max_seq: i64,
         base_ctx: &TimelineSessionContext,
     ) -> Result<(Vec<AtomicUnit>, Vec<AgentMessageTimelineMeta>)> {
         if scope_end < scope_start {
             return Ok((Vec::new(), Vec::new()));
         }
+        let is_tail_scope = scope_end == max_seq;
         let span = scope_end - scope_start + 1;
         if span <= SCOPE_ROW_SAFETY_CAP {
             let metas = self
                 .store
                 .get_agent_timeline_meta_range(agent_id, scope_start, scope_end)
                 .await?;
-            let projected = project_condensed_timeline(&metas, base_ctx);
+            let mut scope_ctx = base_ctx.clone();
+            scope_ctx.streaming = base_ctx.streaming && is_tail_scope;
+            let projected = project_condensed_timeline(&metas, &scope_ctx);
             return Ok((group_into_atomic_units(projected, false), metas));
         }
 
@@ -732,6 +738,7 @@ impl Services {
                 .await?;
             let mut ctx = base_ctx.clone();
             ctx.has_newer_rows_in_trailing_scope = chunk_end < scope_end;
+            ctx.streaming = base_ctx.streaming && is_tail_scope && chunk_end == scope_end;
             let projected = project_condensed_timeline(&metas, &ctx);
             units.extend(group_into_atomic_units(projected, true));
             all_metas.extend(metas);
@@ -815,8 +822,7 @@ impl Services {
         // from metadata before touching the database so we never fetch hundreds of tool rows
         // just to fold them into `omittedActivity`.
         let mut seqs_to_fetch: BTreeSet<i64> = BTreeSet::new();
-        let mut prefolded_reply_seqs: HashMap<String, (Vec<i64>, Option<OmittedSeqRange>)> =
-            HashMap::new();
+        let mut prefolded_reply_seqs: HashMap<String, (Vec<i64>, Vec<i64>)> = HashMap::new();
 
         for unit in units {
             for item in &unit.items {
@@ -863,16 +869,7 @@ impl Services {
                             for &s in &kept {
                                 seqs_to_fetch.insert(s);
                             }
-                            let oa = if folded.is_empty() {
-                                None
-                            } else {
-                                Some(OmittedSeqRange {
-                                    start_seq: folded[0],
-                                    end_seq: *folded.last().expect("non-empty"),
-                                    message_count: folded.len(),
-                                })
-                            };
-                            prefolded_reply_seqs.insert(id.clone(), (kept, oa));
+                            prefolded_reply_seqs.insert(id.clone(), (kept, folded));
                         } else {
                             for &s in message_seqs {
                                 seqs_to_fetch.insert(s);
@@ -987,7 +984,7 @@ impl Services {
             if let Some(mid) = req.around_message_id {
                 return Err(Error::InvalidParams(format!("unknown message id: {mid}")));
             }
-            return Ok(json!({
+            let mut result = json!({
                 "agentId": req.agent_id,
                 "classifierVersion": TIMELINE_CLASSIFIER_VERSION,
                 "items": [],
@@ -996,10 +993,17 @@ impl Services {
                 "nextToken": Value::Null,
                 "turnInFlight": turn_in_flight,
                 "lastStreamActivityAt": last_stream_activity_at,
-            }));
+            });
+            if is_seek_or_forward {
+                result
+                    .as_object_mut()
+                    .expect("object")
+                    .insert("prevToken".to_string(), Value::Null);
+            }
+            return Ok(result);
         };
 
-        let ctx = build_session_context(&session);
+        let ctx = build_session_context(&session, turn_in_flight);
         let reasoning_as_text = ctx.reasoning_as_text();
 
         // Collect selected AtomicUnits + meta map for hydration.
@@ -1029,7 +1033,7 @@ impl Services {
                 .enclosing_scope_bounds(&req.agent_id, target_seq, min_seq, max_seq)
                 .await?;
             let (mut center_units, center_metas) = self
-                .project_scope(&req.agent_id, scope_start, scope_end, &ctx)
+                .project_scope(&req.agent_id, scope_start, scope_end, max_seq, &ctx)
                 .await?;
             for m in center_metas {
                 metas_by_seq.insert(m.seq, m);
@@ -1038,18 +1042,22 @@ impl Services {
                 seek_target_json = find_seek_target(target_seq, target_meta, &center_units);
             }
 
-            let target_idx = center_units
-                .iter()
-                .position(|u| target_seq >= u.start_seq && target_seq <= u.end_seq)
-                .unwrap_or_else(|| center_units.len().saturating_sub(1));
-
             let half_before = limit / 2;
             let half_after = limit.saturating_sub(1).saturating_sub(half_before);
 
-            // Split center_units around target_idx.
-            let newer_in_scope = center_units.split_off(target_idx + 1);
-            let target_unit = center_units.pop();
-            let older_in_scope = center_units;
+            // Split center_units safely around target_idx (guarding empty scopes).
+            let (older_in_scope, target_unit, newer_in_scope) = if center_units.is_empty() {
+                (Vec::new(), None, Vec::new())
+            } else {
+                let target_idx = center_units
+                    .iter()
+                    .position(|u| target_seq >= u.start_seq && target_seq <= u.end_seq)
+                    .unwrap_or_else(|| center_units.len().saturating_sub(1));
+                let split_at = (target_idx + 1).min(center_units.len());
+                let newer = center_units.split_off(split_at);
+                let target = center_units.pop();
+                (center_units, target, newer)
+            };
 
             // Gather up to `half_before` visible older units + up to `half_after` visible newer units,
             // borrowing leftover capacity from the other direction when one end is exhausted.
@@ -1123,7 +1131,7 @@ impl Services {
                     .enclosing_scope_bounds(&req.agent_id, from_seq, min_seq, max_seq)
                     .await?;
                 let (scope_units, scope_metas) = self
-                    .project_scope(&req.agent_id, scope_start, scope_end, &ctx)
+                    .project_scope(&req.agent_id, scope_start, scope_end, max_seq, &ctx)
                     .await?;
                 for m in scope_metas {
                     metas_by_seq.insert(m.seq, m);
@@ -1206,29 +1214,42 @@ impl Services {
             !has_newer_units && selected_units.last().is_none_or(|u| u.end_seq >= max_seq);
 
         // Optional in-progress live-turn overlay on tail pages.
-        if req.include_in_progress
-            && turn_in_flight
-            && reaches_tail
-            && self.overlay_live_turn_on_hydrated_units(
-                &req.agent_id,
-                max_seq,
-                &metas_by_seq,
-                &selected_units,
-                &mut hydrated_units,
-            )
-        {
-            // Re-enforce SLIM_PAGE_BUDGET_BYTES after live overlay, protecting anchor.
+        if req.include_in_progress && turn_in_flight && reaches_tail {
             let protect_rel = match anchor {
                 BudgetAnchor::Newest => None,
                 BudgetAnchor::Oldest => Some(0),
                 BudgetAnchor::Target(idx) => Some(idx.saturating_sub(lo)),
             };
-            let sizes: Vec<usize> = hydrated_units.iter().map(HydratedUnit::byte_size).collect();
-            let (evict_lo, _) = budget_page(&sizes, BudgetAnchor::Newest, SLIM_PAGE_BUDGET_BYTES);
-            let evict_lo = protect_rel.map_or(evict_lo, |p| evict_lo.min(p));
-            if evict_lo > 0 {
-                hydrated_units.drain(..evict_lo);
-                has_older_units = true;
+            let existing_total: usize = hydrated_units
+                .iter()
+                .map(HydratedUnit::byte_size)
+                .fold(0usize, usize::saturating_add);
+            // On Oldest/Target(0) anchors we cannot evict older units to make room for a new
+            // appended live unit; bound the overlay to the remaining page budget when anchored
+            // at the start, or allow Newest-anchor eviction otherwise.
+            let live_page_room = if protect_rel == Some(0) {
+                SLIM_PAGE_BUDGET_BYTES.saturating_sub(existing_total)
+            } else {
+                SLIM_PAGE_BUDGET_BYTES
+            };
+            if self.overlay_live_turn_on_hydrated_units(
+                &req.agent_id,
+                max_seq,
+                &metas_by_seq,
+                &selected_units,
+                &mut hydrated_units,
+                live_page_room,
+            ) {
+                // Re-enforce SLIM_PAGE_BUDGET_BYTES after live overlay, protecting anchor.
+                let sizes: Vec<usize> =
+                    hydrated_units.iter().map(HydratedUnit::byte_size).collect();
+                let (evict_lo, _) =
+                    budget_page(&sizes, BudgetAnchor::Newest, SLIM_PAGE_BUDGET_BYTES);
+                let evict_lo = protect_rel.map_or(evict_lo, |p| evict_lo.min(p));
+                if evict_lo > 0 {
+                    hydrated_units.drain(..evict_lo);
+                    has_older_units = true;
+                }
             }
         }
 
@@ -1293,7 +1314,7 @@ impl Services {
             .enclosing_scope_bounds(agent_id, target_seq, min_seq, max_seq)
             .await?;
         let (scope_units, scope_metas) = self
-            .project_scope(agent_id, scope_start, scope_end, ctx)
+            .project_scope(agent_id, scope_start, scope_end, max_seq, ctx)
             .await?;
         for m in scope_metas {
             metas_by_seq.insert(m.seq, m);
@@ -1350,15 +1371,10 @@ impl Services {
             }
 
             if visible_count >= visible_limit {
-                // Check if any older units exist before `current_scope_start`.
-                let older_metas = self
-                    .store
-                    .get_agent_timeline_meta_range(agent_id, min_seq, current_scope_start - 1)
-                    .await
-                    .ok();
-                let exhausted = older_metas.is_some_and(|v| v.is_empty());
+                // `current_scope_start > min_seq` was just established above and `min_seq`
+                // comes from `agent_message_timeline_meta`, so older rows exist in O(1).
                 collected_rev.reverse();
-                return Ok((collected_rev, exhausted));
+                return Ok((collected_rev, false));
             }
 
             let prev_end = current_scope_start - 1;
@@ -1366,7 +1382,7 @@ impl Services {
                 .enclosing_scope_bounds(agent_id, prev_end, min_seq, max_seq)
                 .await?;
             let (units, metas) = self
-                .project_scope(agent_id, prev_start, prev_end, ctx)
+                .project_scope(agent_id, prev_start, prev_end, max_seq, ctx)
                 .await?;
             for m in metas {
                 metas_by_seq.insert(m.seq, m);
@@ -1417,7 +1433,7 @@ impl Services {
                 .enclosing_scope_bounds(agent_id, next_start, min_seq, max_seq)
                 .await?;
             let (units, metas) = self
-                .project_scope(agent_id, next_start, next_end, ctx)
+                .project_scope(agent_id, next_start, next_end, max_seq, ctx)
                 .await?;
             for m in metas {
                 metas_by_seq.insert(m.seq, m);
@@ -1514,9 +1530,11 @@ impl Services {
                 max_seq,
             )
             .await?;
-        let ctx = build_session_context(session);
+        let is_busy = self.agent_is_busy(session.id.clone());
+        let (turn_in_flight, _) = self.live_turn_liveness_for(session, is_busy);
+        let ctx = build_session_context(session, turn_in_flight);
         let (units, _) = self
-            .project_scope(&req.agent_id, scope_start, scope_end, &ctx)
+            .project_scope(&req.agent_id, scope_start, scope_end, max_seq, &ctx)
             .await?;
 
         let mut all_sections: Vec<ProjectedUpdateHeader> = Vec::new();
@@ -1800,10 +1818,10 @@ impl Services {
         let exceeds_row_cap = scope_end - scope_start + 1 > SCOPE_ROW_SAFETY_CAP;
 
         if !out_of_scope_resume && !exceeds_row_cap {
-            let ctx = build_session_context(&session);
+            let ctx = build_session_context(&session, turn_in_flight);
             let reasoning_as_text = ctx.reasoning_as_text();
             let (units, metas) = self
-                .project_scope(&agent_id, scope_start, scope_end, &ctx)
+                .project_scope(&agent_id, scope_start, scope_end, max_seq, &ctx)
                 .await?;
             let metas_by_seq: HashMap<i64, AgentMessageTimelineMeta> =
                 metas.into_iter().map(|m| (m.seq, m)).collect();
@@ -1823,6 +1841,7 @@ impl Services {
                     &metas_by_seq,
                     &units,
                     &mut hydrated_units,
+                    SLIM_PAGE_BUDGET_BYTES,
                 );
             }
             let total_bytes: usize = hydrated_units
@@ -1875,7 +1894,8 @@ impl Services {
 
     /// Overlay the active in-flight live turn (if present and not yet persisted)
     /// onto hydrated tail units, either attaching `liveSection` to a trailing
-    /// `updates` stub or appending a streaming `reply` unit.
+    /// `updates` stub or appending a streaming `reply` unit, while respecting
+    /// `SLIM_PAGE_BUDGET_BYTES` (and `max_additional_bytes` for protected anchors).
     fn overlay_live_turn_on_hydrated_units(
         &self,
         agent_id: &AgentId,
@@ -1883,6 +1903,7 @@ impl Services {
         metas_by_seq: &HashMap<i64, AgentMessageTimelineMeta>,
         selected_units: &[AtomicUnit],
         hydrated_units: &mut Vec<HydratedUnit>,
+        max_additional_bytes: usize,
     ) -> bool {
         let Some(live) = self.live_turn(agent_id) else {
             return false;
@@ -1893,6 +1914,40 @@ impl Services {
         if already_persisted {
             return false;
         }
+
+        // Check whether the live turn attaches to a trailing `updates` stub.
+        let attach_target = selected_units.last().and_then(|last_unit| {
+            if let Some(ProjectedTimelineItem::Updates {
+                sections,
+                pending_input_message_id: None,
+                ..
+            }) = last_unit.items.first()
+            {
+                sections.last()
+            } else {
+                None
+            }
+        });
+
+        let framing_headroom = ITEM_FRAMING_OVERHEAD_BYTES.saturating_mul(2);
+        let row_budget = if attach_target.is_some() {
+            let existing_unit_bytes = hydrated_units.last().map_or(0, HydratedUnit::byte_size);
+            let unit_room = SLIM_PAGE_BUDGET_BYTES.saturating_sub(existing_unit_bytes);
+            unit_room
+                .min(max_additional_bytes)
+                .saturating_sub(framing_headroom)
+        } else {
+            max_additional_bytes
+                .min(SLIM_PAGE_BUDGET_BYTES)
+                .saturating_sub(framing_headroom)
+        };
+
+        // If a protected anchor left no room at all for the live overlay, omit it rather
+        // than exceeding `SLIM_PAGE_BUDGET_BYTES`.
+        if row_budget < 256 && max_additional_bytes < SLIM_PAGE_BUDGET_BYTES {
+            return false;
+        }
+
         let row = AgentMessage {
             id: live.message_id.clone(),
             agent_id: agent_id.clone(),
@@ -1905,46 +1960,53 @@ impl Services {
             created_at: live.last_activity_at.clone(),
         };
         let mut row = apply_slim_projection(project_served_message(row), None);
-        fit_slim_row(&mut row, SLIM_PAGE_BUDGET_BYTES);
+        fit_slim_row(&mut row, row_budget.max(256));
         let mut row_val = serde_json::to_value(row).expect("in-progress row serialize");
         if let Some(obj) = row_val.as_object_mut() {
             obj.insert("inProgress".to_string(), json!(true));
         }
 
-        // If the tail unit is an `updates` stub whose last section has no pending
-        // unanswered human request waiting on an answer, attach `liveSection`.
-        let attached_to_updates = if let Some(last_unit) = selected_units.last() {
-            if let Some(ProjectedTimelineItem::Updates {
-                sections,
-                pending_input_message_id: None,
-                ..
-            }) = last_unit.items.first()
-            {
-                if let Some(last_sec) = sections.last() {
-                    if let Some(last_hydrated) = hydrated_units.last_mut() {
-                        if let Some(updates_obj) = last_hydrated
+        let attached_to_updates = if let Some(last_sec) = attach_target {
+            if let Some(last_hydrated) = hydrated_units.last_mut() {
+                if let Some(updates_obj) = last_hydrated
+                    .items
+                    .first_mut()
+                    .and_then(Value::as_object_mut)
+                {
+                    updates_obj.insert(
+                        "liveSection".to_string(),
+                        json!({
+                            "id": last_sec.id,
+                            "inputMessageId": last_sec.input_message_id,
+                            "startSeq": last_sec.start_seq,
+                            "endSeq": max_seq + 1,
+                            "sender": last_sec.sender,
+                            "message": row_val,
+                        }),
+                    );
+                    // Enforce `SLIM_PAGE_BUDGET_BYTES` on the combined updates+liveSection unit.
+                    let cur_unit_bytes = last_hydrated.byte_size();
+                    if cur_unit_bytes > SLIM_PAGE_BUDGET_BYTES {
+                        let overflow = cur_unit_bytes - SLIM_PAGE_BUDGET_BYTES;
+                        if let Some(live_msg) = last_hydrated
                             .items
                             .first_mut()
-                            .and_then(Value::as_object_mut)
+                            .and_then(|u| u.get_mut("liveSection"))
+                            .and_then(|ls| ls.get_mut("message"))
                         {
-                            updates_obj.insert(
-                                "liveSection".to_string(),
-                                json!({
-                                    "id": last_sec.id,
-                                    "inputMessageId": last_sec.input_message_id,
-                                    "startSeq": last_sec.start_seq,
-                                    "endSeq": max_seq + 1,
-                                    "sender": last_sec.sender,
-                                    "message": row_val,
-                                }),
-                            );
-                            true
-                        } else {
-                            false
+                            let msg_bytes = serialized_size(live_msg);
+                            let target = msg_bytes.saturating_sub(overflow);
+                            if let Some(blocks) = live_msg
+                                .get_mut("contentBlocks")
+                                .and_then(Value::as_array_mut)
+                            {
+                                crate::tool_block::fit_oversized_slim_row(
+                                    blocks, msg_bytes, target,
+                                );
+                            }
                         }
-                    } else {
-                        false
                     }
+                    true
                 } else {
                     false
                 }
@@ -1964,7 +2026,7 @@ impl Services {
                 }) => Some((message_id.as_str(), *start_seq)),
                 _ => None,
             });
-            let reply_val = serialize_reply_item(
+            let mut reply_val = serialize_reply_item(
                 &format!("reply-{}", live.message_id),
                 max_seq + 1,
                 max_seq + 1,
@@ -1982,6 +2044,28 @@ impl Services {
                 None,
                 None,
             );
+            let reply_bytes = serialized_size(&reply_val);
+            let cap = max_additional_bytes.min(SLIM_PAGE_BUDGET_BYTES);
+            if reply_bytes > cap {
+                if max_additional_bytes < SLIM_PAGE_BUDGET_BYTES {
+                    return false;
+                }
+                let overflow = reply_bytes - cap;
+                if let Some(last_msg) = reply_val
+                    .get_mut("messages")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|m| m.last_mut())
+                {
+                    let msg_bytes = serialized_size(last_msg);
+                    let target = msg_bytes.saturating_sub(overflow);
+                    if let Some(blocks) = last_msg
+                        .get_mut("contentBlocks")
+                        .and_then(Value::as_array_mut)
+                    {
+                        crate::tool_block::fit_oversized_slim_row(blocks, msg_bytes, target);
+                    }
+                }
+            }
             hydrated_units.push(HydratedUnit {
                 start_seq: max_seq + 1,
                 end_seq: max_seq + 1,
@@ -1997,7 +2081,7 @@ fn materialize_and_bound_unit(
     msg_by_seq: &mut HashMap<i64, AgentMessage>,
     metas_by_seq: &HashMap<i64, AgentMessageTimelineMeta>,
     is_tool_only_map: &HashMap<i64, bool>,
-    prefolded_reply_seqs: &HashMap<String, (Vec<i64>, Option<OmittedSeqRange>)>,
+    prefolded_reply_seqs: &HashMap<String, (Vec<i64>, Vec<i64>)>,
     unit_budget_bytes: usize,
 ) -> HydratedUnit {
     if unit.items.len() == 1 {
@@ -2334,21 +2418,88 @@ fn materialize_and_bound_unit(
     }
 
     // Finally, if the single remaining newest surfaced reply still exceeds remaining room,
-    // cut its closing message via `fit_oversized_slim_row`.
+    // first re-bound it against the exact remaining room (so multi-message replies drop
+    // earlier messages into `omittedMessages` cleanly), then cut the final message's blocks
+    // by the exact serialized overflow if wrapper framing still pushes it over budget.
     if total_unit_bytes(&final_stub, &surfaced_vals) > unit_budget_bytes {
         let stub_sz = serialized_size(&final_stub);
-        let room = unit_budget_bytes
-            .saturating_sub(stub_sz)
-            .saturating_sub(ITEM_FRAMING_OVERHEAD_BYTES);
-        if let Some(last_reply) = surfaced_vals.last_mut() {
-            if let Some(msgs) = last_reply.get_mut("messages").and_then(Value::as_array_mut) {
-                if let Some(last_msg) = msgs.last_mut() {
-                    let msg_bytes = serialized_size(last_msg);
-                    if let Some(blocks) = last_msg
-                        .get_mut("contentBlocks")
-                        .and_then(Value::as_array_mut)
-                    {
-                        crate::tool_block::fit_oversized_slim_row(blocks, msg_bytes, room);
+        let wrapper_room = unit_budget_bytes.saturating_sub(stub_sz);
+        if let (
+            Some(last_reply_slot),
+            Some(ProjectedTimelineItem::Reply {
+                id: rid,
+                start_seq: rs,
+                end_seq: re,
+                input_message_id,
+                input_seq,
+                message_seqs,
+                surfaced_from,
+                surfaced_reason,
+                tool_count,
+                thinking_count,
+                duration_ms,
+                ..
+            }),
+        ) = (surfaced_vals.last_mut(), unit.items.last())
+        {
+            let trigger = surfaced_from
+                .as_deref()
+                .and_then(|sf| section_by_id.get(sf).copied());
+            let empty_shell = serialize_reply_item(
+                rid,
+                *rs,
+                *re,
+                input_message_id.as_deref(),
+                *input_seq,
+                &[],
+                false,
+                surfaced_from.as_deref(),
+                *surfaced_reason,
+                trigger,
+                *tool_count,
+                *thinking_count,
+                *duration_ms,
+                message_seqs.len(),
+                None,
+                None,
+            );
+            let exact_msg_room = wrapper_room
+                .saturating_sub(serialized_size(&empty_shell))
+                .saturating_sub(128);
+            *last_reply_slot = build_bounded_reply_json(
+                rid,
+                *rs,
+                *re,
+                input_message_id.as_deref(),
+                *input_seq,
+                message_seqs,
+                surfaced_from.as_deref(),
+                *surfaced_reason,
+                trigger,
+                *tool_count,
+                *thinking_count,
+                *duration_ms,
+                msg_by_seq,
+                is_tool_only_map,
+                prefolded_reply_seqs,
+                exact_msg_room,
+                false,
+            );
+        }
+        let cur_total = total_unit_bytes(&final_stub, &surfaced_vals);
+        if cur_total > unit_budget_bytes {
+            let overflow = cur_total - unit_budget_bytes;
+            if let Some(last_reply) = surfaced_vals.last_mut() {
+                if let Some(msgs) = last_reply.get_mut("messages").and_then(Value::as_array_mut) {
+                    if let Some(last_msg) = msgs.last_mut() {
+                        let msg_bytes = serialized_size(last_msg);
+                        let target = msg_bytes.saturating_sub(overflow);
+                        if let Some(blocks) = last_msg
+                            .get_mut("contentBlocks")
+                            .and_then(Value::as_array_mut)
+                        {
+                            crate::tool_block::fit_oversized_slim_row(blocks, msg_bytes, target);
+                        }
                     }
                 }
             }
@@ -2381,7 +2532,7 @@ fn build_bounded_reply_json(
     duration_ms: Option<i64>,
     msg_by_seq: &HashMap<i64, AgentMessage>,
     is_tool_only_map: &HashMap<i64, bool>,
-    prefolded_reply_seqs: &HashMap<String, (Vec<i64>, Option<OmittedSeqRange>)>,
+    prefolded_reply_seqs: &HashMap<String, (Vec<i64>, Vec<i64>)>,
     max_bytes: usize,
     allow_empty_retained: bool,
 ) -> Value {
@@ -2395,13 +2546,14 @@ fn build_bounded_reply_json(
         })
         .collect();
 
-    let (candidate_seqs, pre_oa) = if let Some((kept, oa)) = prefolded_reply_seqs.get(id) {
-        (kept.as_slice(), oa.clone())
-    } else {
-        (message_seqs, None)
-    };
+    let (candidate_seqs, pre_folded_seqs): (&[i64], &[i64]) =
+        if let Some((kept, folded)) = prefolded_reply_seqs.get(id) {
+            (kept.as_slice(), folded.as_slice())
+        } else {
+            (message_seqs, &[])
+        };
 
-    let (kept_seqs, stage_oa, omitted_messages) = bound_reply_messages(
+    let (kept_seqs, stage_oa, stage_om) = bound_reply_messages(
         start_seq,
         end_seq,
         candidate_seqs,
@@ -2411,19 +2563,66 @@ fn build_bounded_reply_json(
         allow_empty_retained,
     );
 
-    // Combine pre-folded `omittedActivity` with stage `omittedActivity` while preserving
-    // strict disjointness from `omittedMessages`.
-    let omitted_activity = match (pre_oa, stage_oa, omitted_messages.as_ref()) {
-        (_, Some(oa), _) => Some(oa),
-        (Some(pre), None, Some(om)) => {
-            if pre.start_seq > om.end_seq {
-                Some(pre)
-            } else {
-                None
+    // Recompute `omittedMessages` over the FULL `message_seqs` (including any pre-folded
+    // tool-only rows) so `messageCount` and `endSeq` never undercount or leave gaps.
+    let omitted_messages = if stage_om.is_some() {
+        let (omitted_end_seq, omitted_count) = if let Some(&first_kept_seq) = kept_seqs.first() {
+            let count = message_seqs.iter().filter(|&&s| s < first_kept_seq).count();
+            let end = message_seqs
+                .iter()
+                .rev()
+                .copied()
+                .find(|&s| s < first_kept_seq)
+                .unwrap_or(start_seq);
+            (end, count)
+        } else {
+            (end_seq, message_seqs.len())
+        };
+        Some(OmittedSeqRange {
+            start_seq,
+            end_seq: omitted_end_seq,
+            message_count: omitted_count,
+        })
+    } else {
+        None
+    };
+
+    // Rebuild `omittedActivity` from pre-folded + Stage-1 omitted tool-only rows strictly
+    // after `first_kept_seq` (guaranteeing zero data loss AND strict disjointness from
+    // `omittedMessages`).
+    let omitted_activity = if pre_folded_seqs.is_empty() {
+        stage_oa
+    } else if kept_seqs.len() <= 1 {
+        None
+    } else {
+        let first_kept_seq = kept_seqs[0];
+        let kept_set: HashSet<i64> = kept_seqs.iter().copied().collect();
+        let mut tool_seqs: Vec<i64> = pre_folded_seqs
+            .iter()
+            .copied()
+            .filter(|&s| s > first_kept_seq)
+            .collect();
+        if stage_oa.is_some() {
+            for &s in candidate_seqs {
+                if s > first_kept_seq
+                    && !kept_set.contains(&s)
+                    && is_tool_only_map.get(&s).copied().unwrap_or(false)
+                {
+                    tool_seqs.push(s);
+                }
             }
         }
-        (Some(pre), None, None) => Some(pre),
-        (None, None, _) => None,
+        tool_seqs.sort_unstable();
+        tool_seqs.dedup();
+        if tool_seqs.is_empty() {
+            None
+        } else {
+            Some(OmittedSeqRange {
+                start_seq: tool_seqs[0],
+                end_seq: *tool_seqs.last().expect("non-empty"),
+                message_count: tool_seqs.len(),
+            })
+        }
     };
 
     let mut retained_vals: Vec<Value> = kept_seqs

@@ -2422,6 +2422,7 @@ CREATE OR REPLACE TRIGGER agent_message_payload_after_message_delete AFTER DELET
 CREATE OR REPLACE FUNCTION trg_agent_message_timeline_meta_after_delete() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     DELETE FROM agent_message_timeline_meta WHERE agent_id = old.agent_id AND seq = old.seq AND agent_message_timeline_meta.tenant_id = old.tenant_id;
+    UPDATE agent_message_timeline_meta SET flags = flags - 256 WHERE agent_id = old.agent_id AND seq = old.seq - 1 AND old.role = 'system' AND (flags & 256) <> 0 AND agent_message_timeline_meta.tenant_id = old.tenant_id;
     RETURN NULL;
 END
 $$;
@@ -2431,6 +2432,7 @@ CREATE OR REPLACE TRIGGER agent_message_timeline_meta_after_delete AFTER DELETE 
 CREATE OR REPLACE FUNCTION trg_agent_message_timeline_meta_after_update() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     DELETE FROM agent_message_timeline_meta WHERE ((agent_id = old.agent_id AND seq = old.seq) OR (agent_id = new.agent_id AND seq = new.seq)) AND agent_message_timeline_meta.tenant_id = new.tenant_id;
+    UPDATE agent_message_timeline_meta SET flags = flags - 256 WHERE agent_id = old.agent_id AND seq = old.seq - 1 AND old.role = 'system' AND (flags & 256) <> 0 AND agent_message_timeline_meta.tenant_id = new.tenant_id;
     RETURN NULL;
 END
 $$;

@@ -135,6 +135,27 @@ impl PgStore {
             return Ok(0);
         }
 
+        if meta_count > msg_count || meta_max_seq > msg_max_seq {
+            let mut ptx = self.begin_write().await?;
+            sqlx::query(
+                "DELETE FROM agent_message_timeline_meta \
+                 WHERE tenant_id = $1 AND agent_id = $2 \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM agent_message m \
+                     WHERE m.tenant_id = $1 \
+                       AND m.agent_id = agent_message_timeline_meta.agent_id \
+                       AND m.seq = agent_message_timeline_meta.seq \
+                       AND m.id = agent_message_timeline_meta.message_id \
+                   )",
+            )
+            .bind(self.tenant())
+            .bind(&agent_id.0)
+            .execute(&mut *ptx)
+            .await
+            .map_err(db)?;
+            ptx.commit().await.map_err(db)?;
+        }
+
         let mut stx = self.begin().await?;
         let parent_agent_id: Option<String> = sqlx::query_scalar(
             "SELECT parent_agent_id FROM agent_session WHERE tenant_id = $1 AND id = $2",
@@ -200,9 +221,22 @@ impl PgStore {
 
             let mut wtx = self.begin_write().await?;
             for (meta, content) in &classified {
-                upsert_timeline_meta_pg_tx(&mut wtx, self.tenant(), meta, content)
-                    .await
-                    .map_err(db)?;
+                let still_present: Option<i32> = sqlx::query_scalar(
+                    "SELECT 1 FROM agent_message \
+                     WHERE tenant_id = $1 AND agent_id = $2 AND seq = $3 AND id = $4",
+                )
+                .bind(self.tenant())
+                .bind(&meta.agent_id.0)
+                .bind(meta.seq)
+                .bind(&meta.message_id)
+                .fetch_optional(&mut *wtx)
+                .await
+                .map_err(db)?;
+                if still_present.is_some() {
+                    upsert_timeline_meta_pg_tx(&mut wtx, self.tenant(), meta, content)
+                        .await
+                        .map_err(db)?;
+                }
             }
             wtx.commit().await.map_err(db)?;
 

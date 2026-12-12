@@ -1760,6 +1760,13 @@ message_test!(
                 .find_agent_timeline_next_request_seq(&a1, 0)
                 .await
                 .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            store
+                .find_agent_timeline_next_request_seq(&a1, 1)
+                .await
+                .unwrap(),
             None
         );
 

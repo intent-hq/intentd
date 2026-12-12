@@ -2853,11 +2853,11 @@ async fn chat_subscription_loop_with_timeline(
     subscriptions::trace_chat_snapshot(agent_id.as_str(), &subscription_id, &snapshot);
     timer.snapshot_emitted();
     let mut state = subscriptions::ChatDeltaState::new(&agent_id, delta_encoding, projection);
-    // Mid-turn resume (CS-0 D5): if the snapshot carried an in-flight message,
-    // seed the delta state from it so the next chunk continues the streamed text
-    // (full-text deltas append server-side; incremental deltas append
-    // client-side onto the snapshot's text) instead of restarting from empty.
     state.seed_from_snapshot(&snapshot);
+    let mut condensed_reconcile = CondensedReconcileTracker::default();
+    if timeline == subscriptions::ChatTimelineMode::Condensed {
+        condensed_reconcile.observe_container(&snapshot);
+    }
     // Backpressure conflation (see `crate::conflate`): built chunk deltas are
     // conflatable per block — full-text deltas merge latest-wins (each
     // carries the FULL accumulated text, D2, so the newest supersedes);
@@ -2950,7 +2950,7 @@ async fn chat_subscription_loop_with_timeline(
             () = tokio::time::sleep(CHAT_RECOVERY_RETRY), if pending_recovery.is_some() => {
                 if !attempt_chat_recovery(
                     api.as_ref(), &agent_id, &subscription_id, timeline, delta_encoding, projection,
-                    &mut seq, &out_tx, &mut state, &mut pending_recovery, limit, progressive_history,
+                    &mut seq, &out_tx, &mut state, &mut pending_recovery, &mut condensed_reconcile, limit, progressive_history,
                 ).await {
                     return "client_closed";
                 }
@@ -2979,7 +2979,7 @@ async fn chat_subscription_loop_with_timeline(
                     Delivery::Batch(_) if pending_recovery.is_some() => {
                         if !attempt_chat_recovery(
                             api.as_ref(), &agent_id, &subscription_id, timeline, delta_encoding, projection,
-                            &mut seq, &out_tx, &mut state, &mut pending_recovery, limit, progressive_history,
+                            &mut seq, &out_tx, &mut state, &mut pending_recovery, &mut condensed_reconcile, limit, progressive_history,
                         ).await {
                             return "client_closed";
                         }
@@ -3002,7 +3002,7 @@ async fn chat_subscription_loop_with_timeline(
                         pending_recovery = Some(0);
                         if !attempt_chat_recovery(
                             api.as_ref(), &agent_id, &subscription_id, timeline, delta_encoding, projection,
-                            &mut seq, &out_tx, &mut state, &mut pending_recovery, limit, progressive_history,
+                            &mut seq, &out_tx, &mut state, &mut pending_recovery, &mut condensed_reconcile, limit, progressive_history,
                         ).await {
                             return "client_closed";
                         }
@@ -3041,7 +3041,7 @@ async fn chat_subscription_loop_with_timeline(
                         );
                         if !attempt_chat_recovery(
                             api.as_ref(), &agent_id, &subscription_id, timeline, delta_encoding, projection,
-                            &mut seq, &out_tx, &mut state, &mut pending_recovery, limit, progressive_history,
+                            &mut seq, &out_tx, &mut state, &mut pending_recovery, &mut condensed_reconcile, limit, progressive_history,
                         ).await {
                             return "client_closed";
                         }
@@ -3068,7 +3068,7 @@ async fn chat_subscription_loop_with_timeline(
                     pending_recovery = Some(0);
                     if !attempt_chat_recovery(
                         api.as_ref(), &agent_id, &subscription_id, timeline, delta_encoding, projection,
-                        &mut seq, &out_tx, &mut state, &mut pending_recovery, limit, progressive_history,
+                        &mut seq, &out_tx, &mut state, &mut pending_recovery, &mut condensed_reconcile, limit, progressive_history,
                     ).await {
                         return "client_closed";
                     }
@@ -3121,6 +3121,7 @@ async fn chat_subscription_loop_with_timeline(
                                         &mut buffer,
                                         &mut state,
                                         &mut pending_recovery,
+                                        &mut condensed_reconcile,
                                         limit,
                                         true,
                                     )
@@ -3136,6 +3137,7 @@ async fn chat_subscription_loop_with_timeline(
                                 let Some(delta) = state.live_delta(&event) else {
                                     continue;
                                 };
+                                condensed_reconcile.note_live_stream_event();
                                 if conflatable {
                                     if let Some((key, item)) = ChatItem::from_delta(&delta) {
                                         let (sid, s) = (&subscription_id, &mut seq);
@@ -3197,6 +3199,7 @@ async fn chat_subscription_loop_with_timeline(
                                     &mut buffer,
                                     &mut state,
                                     &mut pending_recovery,
+                                    &mut condensed_reconcile,
                                     limit,
                                     true,
                                 )
@@ -3223,6 +3226,7 @@ async fn chat_subscription_loop_with_timeline(
                                     &mut buffer,
                                     &mut state,
                                     &mut pending_recovery,
+                                    &mut condensed_reconcile,
                                     limit,
                                     false,
                                 )
@@ -3246,6 +3250,7 @@ async fn chat_subscription_loop_with_timeline(
                                     &mut buffer,
                                     &mut state,
                                     &mut pending_recovery,
+                                    &mut condensed_reconcile,
                                     limit,
                                     false,
                                 )
@@ -3339,6 +3344,61 @@ const CHAT_RECOVERY_RETRY: std::time::Duration = std::time::Duration::from_secs(
 /// emit it at the next `seq`, reseed the mapper, and clear the pending flag.
 /// On a failed read the recovery stays pending for the caller to re-attempt.
 /// Returns `false` only when the outbound lane is closed (caller returns).
+/// Tracks the per-subscriber condensed reconciliation boundary so that if a
+/// newer request scope lands before an older scope's settlement is processed
+/// (e.g. under outbound backpressure), `emit_condensed_settlement` upgrades
+/// from a tail-only `timeline_delta` to a bounded `snapshot` (`resumed: false`)
+/// covering both scopes instead of leaving the older scope unreconciled.
+#[derive(Default)]
+struct CondensedReconcileTracker {
+    last_settled_seq: Option<i64>,
+    unsettled_scope_seq: Option<i64>,
+}
+
+impl CondensedReconcileTracker {
+    fn observe_container(&mut self, container: &Value) {
+        let mut max_persisted: Option<i64> = None;
+        if let Some(items) = container.get("items").and_then(Value::as_array) {
+            for item in items {
+                if item.get("kind").and_then(Value::as_str) == Some("reply")
+                    && item.get("isStreaming") == Some(&Value::Bool(true))
+                {
+                    continue;
+                }
+                if let Some(end_seq) = item.get("endSeq").and_then(Value::as_i64) {
+                    max_persisted = Some(max_persisted.map_or(end_seq, |cur| cur.max(end_seq)));
+                }
+            }
+        }
+        if let Some(s) = max_persisted {
+            self.last_settled_seq = Some(s);
+        } else if let Some(total) = container.get("totalMessages").and_then(Value::as_i64) {
+            self.last_settled_seq = (total > 0).then_some(total - 1);
+        }
+        if container.get("turnInFlight") == Some(&Value::Bool(true)) {
+            self.unsettled_scope_seq = Some(self.last_settled_seq.unwrap_or(0));
+        } else {
+            self.unsettled_scope_seq = None;
+        }
+    }
+
+    fn note_live_stream_event(&mut self) {
+        if self.unsettled_scope_seq.is_none() {
+            self.unsettled_scope_seq = Some(self.last_settled_seq.unwrap_or(0));
+        }
+    }
+
+    fn covers_replace_from(&self, replace_from: i64) -> bool {
+        if self.unsettled_scope_seq.is_some_and(|u| replace_from > u) {
+            return false;
+        }
+        match self.last_settled_seq {
+            Some(settled) => replace_from <= settled.saturating_add(1),
+            None => replace_from == 0,
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 async fn emit_condensed_settlement(
     api: &dyn WorkspaceApi,
@@ -3351,6 +3411,7 @@ async fn emit_condensed_settlement(
     buffer: &mut ConflationBuffer<ChatItem>,
     state: &mut subscriptions::ChatDeltaState,
     pending_recovery: &mut Option<u64>,
+    reconcile: &mut CondensedReconcileTracker,
     limit: usize,
     reset_turn: bool,
 ) -> bool {
@@ -3369,9 +3430,52 @@ async fn emit_condensed_settlement(
     }
     match subscriptions::condensed_chat_settlement(api, agent_id, limit).await {
         Some(subscriptions::CondensedSettlement::TimelineDelta(td)) => {
+            let replace_from = td
+                .get("replaceFromSeq")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if !reconcile.covers_replace_from(replace_from) {
+                // Tail advanced into a newer request scope before the subscriber
+                // reconciled its prior unsettled boundary; emit a bounded reset
+                // snapshot so the earlier scope cannot remain stale or missing.
+                let Some(mut snap) =
+                    subscriptions::condensed_chat_recovery_snapshot(api, agent_id, limit).await
+                else {
+                    *pending_recovery = Some(0);
+                    return true;
+                };
+                subscriptions::stamp_delta_encoding(&mut snap, delta_encoding);
+                snap["resumed"] = Value::Bool(false);
+                let frame = subscriptions::build_snapshot_push(subscription_id, *seq, &snap);
+                *seq += 1;
+                if out_tx
+                    .send(crate::context::chat_frame(frame))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                *state = subscriptions::ChatDeltaState::new(agent_id, delta_encoding, projection);
+                state.seed_from_snapshot(&snap);
+                reconcile.observe_container(&snap);
+                return true;
+            }
             let frame = subscriptions::build_timeline_delta_push(subscription_id, *seq, &td);
             *seq += 1;
-            out_tx.send(crate::context::chat_frame(frame)).await.is_ok()
+            if out_tx
+                .send(crate::context::chat_frame(frame))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            if !reset_turn {
+                if let Some(items) = td.get("items") {
+                    state.seed_condensed_items_history(items);
+                }
+            }
+            reconcile.observe_container(&td);
+            true
         }
         Some(subscriptions::CondensedSettlement::ResetSnapshot(mut snap)) => {
             subscriptions::stamp_delta_encoding(&mut snap, delta_encoding);
@@ -3386,6 +3490,7 @@ async fn emit_condensed_settlement(
             }
             *state = subscriptions::ChatDeltaState::new(agent_id, delta_encoding, projection);
             state.seed_from_snapshot(&snap);
+            reconcile.observe_container(&snap);
             true
         }
         None => {
@@ -3411,6 +3516,7 @@ async fn attempt_chat_recovery(
     out_tx: &mpsc::Sender<crate::OutboundFrame>,
     state: &mut subscriptions::ChatDeltaState,
     pending_recovery: &mut Option<u64>,
+    reconcile: &mut CondensedReconcileTracker,
     limit: usize,
     progressive_history: bool,
 ) -> bool {
@@ -3445,6 +3551,9 @@ async fn attempt_chat_recovery(
     }
     *state = subscriptions::ChatDeltaState::new(agent_id, delta_encoding, projection);
     state.seed_from_snapshot(&snapshot);
+    if timeline == subscriptions::ChatTimelineMode::Condensed {
+        reconcile.observe_container(&snapshot);
+    }
     *pending_recovery = None;
     true
 }

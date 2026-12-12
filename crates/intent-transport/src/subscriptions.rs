@@ -1513,7 +1513,9 @@ pub(crate) async fn condensed_chat_settlement(
 pub(crate) fn is_condensed_promoted_update(event: &Event) -> bool {
     event.event_type == AGENT_UPDATED
         && (event.data.get("pendingQuestionsMessageId").is_some()
+            || event.data.get("dismissedQuestionsMessageId").is_some()
             || event.data.get("pendingProposals").is_some()
+            || event.data.get("proposalResolutions").is_some()
             || event.data.get("numQuestionsAsked").is_some()
             || event.data.get("questionsDismissed").is_some())
 }
@@ -1982,6 +1984,36 @@ impl ChatDeltaState {
                         self.snapshot_text.insert(id.to_string(), text.to_string());
                     }
                 }
+            }
+        }
+    }
+
+    /// Refresh snapshot/live overlap text markers from a mid-turn `timeline_delta`
+    /// without resetting the currently active turn's accumulation or seen ids.
+    pub(crate) fn seed_condensed_items_history(&mut self, items: &Value) {
+        let Some(arr) = items.as_array() else {
+            return;
+        };
+        for item in arr {
+            match item.get("kind").and_then(Value::as_str) {
+                Some("reply") => {
+                    if let Some(msgs) = item.get("messages").and_then(Value::as_array) {
+                        for m in msgs {
+                            self.seed_history_message(m);
+                        }
+                    }
+                }
+                Some("updates") => {
+                    if let Some(m) = item.get("liveSection").and_then(|ls| ls.get("message")) {
+                        self.seed_history_message(m);
+                    }
+                }
+                Some("request" | "notice") => {
+                    if let Some(m) = item.get("message") {
+                        self.seed_history_message(m);
+                    }
+                }
+                _ => {}
             }
         }
     }

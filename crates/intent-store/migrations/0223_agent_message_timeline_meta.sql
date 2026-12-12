@@ -40,6 +40,10 @@ AFTER DELETE ON agent_message
 BEGIN
   DELETE FROM agent_message_timeline_meta
   WHERE agent_id = old.agent_id AND seq = old.seq;
+  UPDATE agent_message_timeline_meta
+  SET flags = flags - 256
+  WHERE agent_id = old.agent_id AND seq = old.seq - 1
+    AND old.role = 'system' AND (flags & 256) <> 0;
 END;
 
 CREATE TRIGGER agent_message_timeline_meta_after_update
@@ -49,4 +53,8 @@ BEGIN
   WHERE agent_id = old.agent_id AND seq = old.seq;
   DELETE FROM agent_message_timeline_meta
   WHERE agent_id = new.agent_id AND seq = new.seq;
+  UPDATE agent_message_timeline_meta
+  SET flags = flags - 256
+  WHERE agent_id = old.agent_id AND seq = old.seq - 1
+    AND old.role = 'system' AND (flags & 256) <> 0;
 END;

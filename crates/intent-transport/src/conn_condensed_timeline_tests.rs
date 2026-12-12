@@ -513,3 +513,115 @@ async fn condensed_subscribe_since_seq_resume_and_oversized_reset_and_truncation
     drop(bus);
     assert_eq!(handle.await.unwrap(), "bus_closed");
 }
+
+#[tokio::test]
+async fn condensed_subscribe_upgrades_to_reset_snapshot_when_tail_advances_past_unsettled_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = EventBus::new(Store::open(&dir.path().join("bus.db")).await.unwrap());
+    let sub = bus.subscribe(SubscriptionFilter::default());
+    let api = Arc::new(MockCondensedApi::new(
+        // Initial seq-0 snapshot has Request A (seq 0) with turnInFlight: true;
+        // once Request B lands at seq 2 before A settles, the recovery snapshot
+        // reconciles Request A (0), Reply A (1), and Request B (2).
+        json!({
+            "agentId": "a1",
+            "classifierVersion": 1,
+            "items": [{ "kind": "request", "id": "req-a", "startSeq": 0, "endSeq": 0 }],
+            "totalMessages": 1,
+            "hasOlder": false,
+            "nextToken": Value::Null,
+            "turnInFlight": true,
+        }),
+        vec![
+            // Tail delta projects only Request B's scope (replaceFromSeq: 2),
+            // which is ahead of subscriber's unsettled Request A scope (seq 0).
+            json!({
+                "frameKind": "timeline_delta",
+                "timelineDelta": {
+                    "replaceFromSeq": 2,
+                    "items": [{ "kind": "request", "id": "req-b", "startSeq": 2, "endSeq": 2 }],
+                    "hasOlder": true,
+                    "nextToken": "v1:b:2:a1",
+                    "totalMessages": 3,
+                    "turnInFlight": false,
+                }
+            }),
+            // Subsequent settlement for Request B is now contiguous with settled seq 2.
+            json!({
+                "frameKind": "timeline_delta",
+                "timelineDelta": {
+                    "replaceFromSeq": 2,
+                    "items": [
+                        { "kind": "request", "id": "req-b", "startSeq": 2, "endSeq": 2 },
+                        { "kind": "reply", "id": "reply-b", "startSeq": 3, "endSeq": 3, "isStreaming": false }
+                    ],
+                    "hasOlder": true,
+                    "nextToken": "v1:b:2:a1",
+                    "totalMessages": 4,
+                    "turnInFlight": false,
+                }
+            }),
+        ],
+    ));
+
+    let (tx, mut rx) = outbound_channel();
+    let handle = tokio::spawn(chat_subscription_loop_with_timeline(
+        api.clone(),
+        AgentId::from("a1"),
+        None,
+        None,
+        subscriptions::ChatTimelineMode::Condensed,
+        subscriptions::DeltaEncoding::Incremental,
+        Some(intent_core::ConversationProjection::Slim),
+        sub,
+        None,
+        "sub-c3".into(),
+        tx,
+        subscriptions::SnapshotTimer::start(Channel::Chat, "a1"),
+        20,
+        false,
+    ));
+
+    let f0 = recv_frame(&mut rx).await;
+    assert_eq!(f0["params"]["seq"], 0);
+    assert_eq!(f0["params"]["kind"], "snapshot");
+
+    // Swap snapshot response to the post-A+B recovery view before triggering settlement.
+    *api.snapshot_response.lock().unwrap() = json!({
+        "agentId": "a1",
+        "classifierVersion": 1,
+        "items": [
+            { "kind": "request", "id": "req-a", "startSeq": 0, "endSeq": 0 },
+            { "kind": "reply", "id": "reply-a", "startSeq": 1, "endSeq": 1, "isStreaming": false },
+            { "kind": "request", "id": "req-b", "startSeq": 2, "endSeq": 2 }
+        ],
+        "totalMessages": 3,
+        "hasOlder": false,
+        "nextToken": Value::Null,
+        "turnInFlight": false,
+    });
+
+    // A finishes after B was already persisted: forwarder must upgrade the
+    // B-only timeline_delta (replaceFromSeq: 2) to a bounded snapshot reset.
+    let _ = bus.publish_transient(&make_event(AGENT_STREAM_END, json!({ "messageId": "m-a" })));
+    let f1 = recv_frame(&mut rx).await;
+    assert_eq!(f1["params"]["seq"], 1);
+    assert_eq!(f1["params"]["kind"], "snapshot");
+    assert_eq!(f1["params"]["snapshot"]["resumed"], false);
+    assert_eq!(
+        f1["params"]["snapshot"]["items"].as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(f1["params"]["snapshot"]["items"][1]["id"], "reply-a");
+
+    // Next settlement for B (replaceFromSeq: 2) is now contiguous with settled seq 2,
+    // so it emits a lean timeline_delta without another reset.
+    let _ = bus.publish_transient(&make_event(AGENT_STREAM_END, json!({ "messageId": "m-b" })));
+    let f2 = recv_frame(&mut rx).await;
+    assert_eq!(f2["params"]["seq"], 2);
+    assert_eq!(f2["params"]["kind"], "timeline_delta");
+    assert_eq!(f2["params"]["timelineDelta"]["replaceFromSeq"], 2);
+
+    drop(bus);
+    assert_eq!(handle.await.unwrap(), "bus_closed");
+}

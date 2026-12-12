@@ -440,6 +440,71 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             ],
         ),
         row(
+            "agent.getCondensedGroup",
+            vec![
+                v(
+                    "default",
+                    json!({ "workspaceId": ws, "agentId": agent, "startSeq": 0, "endSeq": 100_000 }),
+                    Bytes(64),
+                ),
+                v(
+                    "headers-max",
+                    json!({ "workspaceId": ws, "agentId": agent, "startSeq": 0, "endSeq": 100_000, "detail": "headers", "limit": 10_000, "includeBookkeeping": true }),
+                    Bytes(64),
+                ),
+                v(
+                    "aroundMessageId",
+                    json!({ "agentId": agent, "startSeq": 0, "endSeq": 100_000, "detail": "headers", "aroundMessageId": c.message_id, "limit": 100 }),
+                    Bytes(64),
+                ),
+                v(
+                    "max",
+                    json!({ "workspaceId": ws, "agentId": agent, "startSeq": 0, "endSeq": 100_000, "detail": "messages", "limit": 10_000, "includeBookkeeping": true }),
+                    Items("/messages", 20),
+                ),
+                next(
+                    "nextToken",
+                    json!({ "agentId": agent, "startSeq": 0, "endSeq": 100_000, "detail": "messages", "limit": 20 }),
+                    "/nextToken",
+                    "nextToken",
+                    Items("/messages", 20),
+                ),
+            ],
+        ),
+        row(
+            "agent.getCondensedTimeline",
+            vec![
+                v("default", wa.clone(), Items("/items", 20)),
+                v(
+                    "limit=10000",
+                    json!({ "workspaceId": ws, "agentId": agent, "limit": 10_000 }),
+                    Items("/items", 50),
+                ),
+                v(
+                    "max",
+                    json!({ "workspaceId": ws, "agentId": agent, "limit": 10_000, "includeInProgress": true }),
+                    Items("/items", 50),
+                ),
+                v(
+                    "aroundMessageId",
+                    json!({ "agentId": agent, "aroundMessageId": c.message_id, "limit": 10_000 }),
+                    Items("/items", 50),
+                ),
+                v(
+                    "aroundSeq",
+                    json!({ "agentId": agent, "aroundSeq": 70, "limit": 10_000 }),
+                    Items("/items", 50),
+                ),
+                next(
+                    "nextToken",
+                    json!({ "agentId": agent, "limit": 40 }),
+                    "/nextToken",
+                    "nextToken",
+                    Items("/items", 20),
+                ),
+            ],
+        ),
+        row(
             "agent.getConversation",
             vec![
                 v("default", wa.clone(), Items("/messages", 20)),
@@ -2266,6 +2331,16 @@ pub fn snapshot_rows(c: &Ctx<'_>) -> Vec<Row> {
                     "incremental",
                     json!({ "agentId": agent, "limit": 200, "deltaEncoding": "incremental", "projection": "slim" }),
                     Items("/messages", 100),
+                ),
+                v(
+                    "condensed",
+                    json!({ "agentId": agent, "timeline": "condensed", "limit": 100, "deltaEncoding": "incremental" }),
+                    Items("/items", 50),
+                ),
+                v(
+                    "condensed-sinceSeq",
+                    json!({ "agentId": agent, "timeline": "condensed", "sinceSeq": 0, "limit": 100 }),
+                    Items("/items", 50),
                 ),
                 v(
                     "progressive",
