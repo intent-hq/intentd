@@ -94,7 +94,9 @@ Select a remote summary to open its workspace. Use Follow updates in a
 workspace menu to include completions and reviews in Updates. These do
 not increase the Inbox count. For local items, Snooze moves an item to
 Later for one hour. Bring back returns it
-early. Done hides one item and is unavailable for approvals. Open a request in
+early. Done hides one item and is unavailable for approvals. Choose Undo
+in the notification to reverse Done, Snooze or Bring back. Undoing Bring
+back restores the original snooze deadline. Open a request in
 the original chat. Opening it does not grant approval. Bench shows Assistant
 threads and open workspace conversations as horizontal tabs. When a panel
 contains chats and a browser, Bench starts with the last chat you used
