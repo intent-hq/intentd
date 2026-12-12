@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.433] - 2026-12-12
+
+### 🚀 Features
+
+- *(browser)* Let workspace guests use the browser tab registry ([#4373](https://github.com/intent-hq/intentd/pull/4373))
+
+
 ## [0.11.432] - 2026-12-11
 
 ### 🚀 Features
