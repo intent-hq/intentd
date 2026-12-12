@@ -90,8 +90,8 @@ threads and open workspace conversations as horizontal tabs. When a panel
 contains a conversation and a browser, Bench opens the conversation first
 unless you follow a link to a specific item. Use the plus
 button in a workspace panel to create an agent when available. Closing a
-tab leaves the agent intact. Choose an agent name beside the active chat
-to reopen its tab. These names stay with the chat when you focus a tool.
+tab leaves the agent intact. Choose an agent name after the open tabs
+to reopen its tab. Switching agents keeps the open tabs in place.
 With a workspace panel tab focused, use Left and Right to move focus,
 or Home and End to reach the first and last tabs. Press Enter or Space
 to open the focused tab. Use Alt+Shift+Left or Alt+Shift+Right to move
