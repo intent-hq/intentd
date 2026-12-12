@@ -120,7 +120,13 @@
       "source": "Claude Code 2.1.280 model usage-credit limit (seven_day_overage_included)",
       "message": "Internal error: You've reached your Fable limit.",
       "data": { "errorKind": "rate_limit" },
-      "textOnlyKnownGap": "Starts with an SDK USAGE_LIMIT_ERROR_PREFIXES entry, so claude-agent-acp files it as quota_exhausted even with no errorKind; without the errorKind data no classifier marker matches the text.",
+      "expect": "quota"
+    },
+    {
+      "adapter": "claude-code",
+      "source": "Observed Claude Code model usage-credit limit with CLI usage link",
+      "message": "Internal error: You've reached your Fable limit. Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue.",
+      "data": { "errorKind": "rate_limit" },
       "expect": "quota"
     },
     {
