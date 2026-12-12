@@ -116,7 +116,8 @@ Hiding Browser or Shells from the collapsed sidebar also hides its Bench
 shortcut. The expanded sidebar still shows both tools.
 With chat on the left and just a browser or terminal panel on the right,
 choose Collapse panel in the right header to hide it. Use Unzoom Panel
-in chat to bring it back.
+in chat to bring it back. In a narrow window the focused browser or
+terminal covers chat. Widen the window to see both again.
 With multiple panels open, select Zoom Panel in a Bench panel header to
 hide the other panels without closing their tabs. Select Unzoom Panel to
 restore the split.
