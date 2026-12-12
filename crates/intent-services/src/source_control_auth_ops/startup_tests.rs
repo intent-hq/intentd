@@ -698,6 +698,10 @@ async fn gitlab_quarantined_credential_refuses_classification_and_clears_on_reco
                 "sourceControl.gitlab.apiBaseUrl".into(),
                 json!(host.base_url()),
             ),
+            (
+                "sourceControl.gitlab.shareTokenWithRemoteMachines".into(),
+                json!(true),
+            ),
         ])
         .unwrap();
 
@@ -804,6 +808,30 @@ async fn gitlab_quarantined_credential_refuses_classification_and_clears_on_reco
             svc.own_gitlab_token(&host).await,
             None,
             "{phase}: own_gitlab_token must refuse quarantined credentials and env fallback"
+        );
+        let resolved = intent_sourcecontrol::gitlab_token::resolve_gitlab_token_detailed(
+            intent_sourcecontrol::gitlab_token::GitlabTokenSource::Auto,
+            &svc.secret_source(),
+        )
+        .await;
+        assert_eq!(
+            resolved.token, None,
+            "{phase}: shared GitLab resolver must not fall back to GITLAB_TOKEN while quarantined"
+        );
+        assert!(
+            resolved
+                .skipped
+                .iter()
+                .any(|reason| reason.contains("quarantined")),
+            "{phase}: expected quarantine skip reason, got {:?}",
+            resolved.skipped
+        );
+        assert_eq!(
+            crate::gitlab_machine_token(svc.settings_registry().as_deref(), &svc.secret_source())
+                .await
+                .1,
+            None,
+            "{phase}: gitlab_machine_token must not fall back to GITLAB_TOKEN while quarantined"
         );
         let proof_err = svc
             .stored_proof_token(&Target::Gitlab { host: host.clone() })
@@ -1001,5 +1029,135 @@ async fn github_quarantined_credential_refuses_auth_status_and_clears_on_revoke(
     assert_eq!(
         sc_status["isConfigured"], true,
         "after clearing quarantine, StubForge resumes normal authStatus"
+    );
+}
+
+/// Regression (#5554): with no injected forge and `GITHUB_TOKEN` present in the
+/// environment, quarantining GitHub must block the shared token resolver,
+/// `pr_ops::resolve_source_control`, and `github_backend_token` from falling
+/// back to host credentials until reconciliation clears quarantine.
+#[intent_test_macros::daemon_test]
+async fn github_quarantined_credential_blocks_shared_resolver_env_fallback() {
+    use crate::github_auth_ops::SECRET_ACCOUNT;
+
+    let _env = crate::test_support::fixtures::EnvGuard::set_all(&[
+        ("GITHUB_TOKEN", "ghp-host-env"),
+        ("GH_TOKEN", "ghp-host-env-alt"),
+    ]);
+    let dir = crate::test_support::test_tempdir("github-quarantine-resolver-");
+    let store = intent_store::Store::open(&dir.path().join("store.db"))
+        .await
+        .unwrap();
+    let raw = FileSecretStore::with_path(dir.path().join("secrets.json"));
+    raw.store(SECRET_ACCOUNT, "gho_device").unwrap();
+    raw.store(GITHUB_TOKEN_METHOD_ACCOUNT, "device").unwrap();
+    raw.store("linear.token", "lin-unaffected").unwrap();
+
+    let pause = PausePoint::new("github resolver quarantine sibling delete");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let backend: Arc<dyn intent_core::SecretStore> = Arc::new(ParkedForgeDeleteStore {
+        inner: raw.clone(),
+        park_delete_for: GITHUB_TOKEN_METHOD_ACCOUNT,
+        pause: pause.clone(),
+        done: std::sync::Mutex::new(Some(done_tx)),
+    });
+    let mut svc = crate::Services::new_with_file_secrets(store, raw.clone())
+        .with_workspaces_root(dir.path().join("workspaces"));
+    svc.secrets = intent_core::request_scope::ProcessLocal::renew(
+        &svc.secrets,
+        Arc::new(
+            crate::settings::AsyncSecretStore::with_timings(
+                backend,
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            )
+            .with_settle_timeout(Duration::from_millis(100)),
+        ),
+    );
+
+    svc.settings_update(json!([{ "path": SECRET_ACCOUNT, "value": "ghp_pasted" }]))
+        .await
+        .expect_err("past-cap GitHub marker delete must fail");
+    pause.wait_reached().await;
+    assert!(svc
+        .secrets
+        .is_forge_quarantined(crate::settings::ForgeCredentialGroup::Github));
+
+    let mut done_rx = Some(done_rx);
+    for phase in ["while-parked", "after-late-delete"] {
+        if phase == "after-late-delete" {
+            pause.open();
+            let rx = done_rx.take().unwrap();
+            tokio::task::spawn_blocking(move || {
+                rx.recv_timeout(intentd_test_support::test_timeout(Duration::from_secs(5)))
+            })
+            .await
+            .unwrap()
+            .expect("parked GitHub marker delete must finish once released");
+        }
+
+        let resolved = intent_sourcecontrol::token::resolve_detailed(
+            &intent_sourcecontrol::TokenSource::Auto,
+            &svc.secret_source(),
+        )
+        .await;
+        assert_eq!(
+            resolved.token, None,
+            "{phase}: shared GitHub resolver must not fall back to GITHUB_TOKEN/GH_TOKEN/gh while quarantined"
+        );
+        assert!(
+            resolved
+                .skipped
+                .iter()
+                .any(|reason| reason.contains("quarantined")),
+            "{phase}: expected quarantine skip reason, got {:?}",
+            resolved.skipped
+        );
+        assert!(
+            crate::pr_ops::resolve_source_control(
+                None,
+                svc.github_api_base_uri.as_deref(),
+                &svc.secret_source(),
+            )
+            .await
+            .is_err(),
+            "{phase}: pr_ops::resolve_source_control must refuse quarantined GitHub even with GITHUB_TOKEN set"
+        );
+        assert_eq!(
+            crate::github_backend_token(None, &svc.secret_source()).await,
+            None,
+            "{phase}: github_backend_token must not fall back to GITHUB_TOKEN while quarantined"
+        );
+        let gh_status = svc.github_auth_status().await.unwrap();
+        assert_eq!(gh_status["isConfigured"], false, "{phase}: {gh_status}");
+        let sc_status = svc
+            .source_control_auth_status("github".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(sc_status["isConfigured"], false, "{phase}: {sc_status}");
+        assert_eq!(
+            svc.secret_source().load("linear.token").unwrap().as_deref(),
+            Some("lin-unaffected"),
+            "{phase}: non-forge secrets must remain readable"
+        );
+    }
+
+    svc.source_control_revoke("github".into(), None)
+        .await
+        .expect("github revoke must reconcile quarantined credentials");
+    assert!(!svc
+        .secrets
+        .is_forge_quarantined(crate::settings::ForgeCredentialGroup::Github));
+    let resolved_after = intent_sourcecontrol::token::resolve_detailed(
+        &intent_sourcecontrol::TokenSource::Auto,
+        &svc.secret_source(),
+    )
+    .await;
+    assert_eq!(
+        resolved_after.token.as_deref(),
+        Some("ghp-host-env"),
+        "after clearing quarantine, normal env resolution resumes"
     );
 }

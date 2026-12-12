@@ -211,6 +211,11 @@ impl SecretStore for QuarantinedForgeSecretStore {
     fn allows_host_credentials(&self) -> bool {
         self.inner.allows_host_credentials()
     }
+
+    fn quarantine_reason(&self, account: &str) -> Option<String> {
+        ForgeCredentialGroup::for_account(account)
+            .and_then(|group| self.secrets.forge_quarantine_reason(group))
+    }
 }
 
 /// Abstraction over secret persistence (the sensitive-setting analog of the
@@ -994,7 +999,15 @@ impl AsyncSecretStore {
                 self.clear_forge_quarantine_if_generation(group, expected_gen);
                 Ok(())
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                if timeout_gen.is_none() {
+                    self.quarantine_forge_credential(
+                        group,
+                        format!("forge credential mutation failed for {account}: {err}"),
+                    );
+                }
+                Err(err)
+            }
         }
     }
 
@@ -7145,11 +7158,11 @@ mod tests {
         let secrets = AsyncSecretStore::with_timings(
             parked,
             Duration::from_secs(2),
-            Duration::from_millis(30),
+            Duration::from_secs(1),
             Duration::from_secs(60),
             Duration::from_secs(60),
         )
-        .with_settle_timeout(Duration::from_millis(50));
+        .with_settle_timeout(Duration::from_millis(100));
         let svc = SettingsService::new(&store, &secrets, None);
 
         let entries = json!([{ "path": SECRET_ACCOUNT, "value": "glpat-pasted" }]);
@@ -7258,15 +7271,16 @@ mod tests {
         let secrets = AsyncSecretStore::with_timings(
             parked,
             Duration::from_secs(2),
-            Duration::from_millis(30),
+            Duration::from_secs(1),
             Duration::from_secs(60),
             Duration::from_secs(60),
         )
-        .with_settle_timeout(Duration::from_millis(50));
+        .with_settle_timeout(Duration::from_millis(100));
         let svc = SettingsService::new(&store, &secrets, None);
 
         let entries = json!([{ "path": SECRET_ACCOUNT, "value": "glpat-pasted" }]);
         assert!(svc.update(&entries).await.is_err());
+        pause.wait_reached().await;
         assert!(secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab));
 
         // While the detached delete is still parked, retrying the same token
@@ -7386,6 +7400,61 @@ mod tests {
         assert!(
             !secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab),
             "clean reset must clear quarantine"
+        );
+        assert_eq!(raw_secrets.load(SECRET_ACCOUNT).unwrap(), None);
+        assert_eq!(raw_secrets.load(REFRESH_SECRET_ACCOUNT).unwrap(), None);
+        assert_eq!(raw_secrets.load(EXPIRES_AT_SECRET_ACCOUNT).unwrap(), None);
+    }
+
+    /// Regression (#5554): a synchronous mid-write failure inside a multi-step
+    /// forge group mutation (`mutate_gitlab` / `mutate_forge_group`) must
+    /// quarantine the affected forge group until a clean group write or revoke
+    /// reconciles it.
+    #[tokio::test]
+    async fn forge_quarantine_set_when_group_mutation_fails_synchronously_and_clears_on_clean_write(
+    ) {
+        use intent_sourcecontrol::gitlab_token::{
+            EXPIRES_AT_SECRET_ACCOUNT, REFRESH_SECRET_ACCOUNT, SECRET_ACCOUNT,
+        };
+
+        let raw_secrets = Arc::new(InMemorySecretStore::default());
+        raw_secrets.store(SECRET_ACCOUNT, "glo_device").unwrap();
+        raw_secrets
+            .store(REFRESH_SECRET_ACCOUNT, "glr_device")
+            .unwrap();
+        raw_secrets.store(EXPIRES_AT_SECRET_ACCOUNT, "1").unwrap();
+        let secrets = AsyncSecretStore::new(raw_secrets.clone());
+
+        let partial_store = raw_secrets.clone();
+        let err = secrets
+            .mutate_gitlab(move || {
+                partial_store.store(SECRET_ACCOUNT, "glpat-partial")?;
+                Err(Error::Internal("injected sibling clear failure".into()))
+            })
+            .await
+            .expect_err("mid-write failure must surface");
+        assert!(matches!(err, Error::Internal(_)), "got {err:?}");
+        assert!(
+            secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab),
+            "a synchronous partial failure in mutate_forge_group must quarantine GitLab"
+        );
+        assert!(
+            !secrets.is_forge_quarantined(ForgeCredentialGroup::Github),
+            "quarantining GitLab must not affect GitHub"
+        );
+
+        let clean_store = raw_secrets.clone();
+        secrets
+            .mutate_gitlab(move || {
+                clean_store.delete(SECRET_ACCOUNT)?;
+                clean_store.delete(REFRESH_SECRET_ACCOUNT)?;
+                clean_store.delete(EXPIRES_AT_SECRET_ACCOUNT)
+            })
+            .await
+            .expect("clean group revoke must reconcile and clear quarantine");
+        assert!(
+            !secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab),
+            "clean group mutation must clear quarantine"
         );
         assert_eq!(raw_secrets.load(SECRET_ACCOUNT).unwrap(), None);
         assert_eq!(raw_secrets.load(REFRESH_SECRET_ACCOUNT).unwrap(), None);

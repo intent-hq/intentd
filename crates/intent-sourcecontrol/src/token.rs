@@ -202,6 +202,19 @@ pub async fn resolve_detailed(
     source: &TokenSource,
     secrets: &SharedSecretStore,
 ) -> TokenResolution {
+    if let Some(reason) = secrets.quarantine_reason(SECRET_ACCOUNT) {
+        tracing::warn!(
+            account = %SECRET_ACCOUNT,
+            %reason,
+            "refusing quarantined GitHub credential during token resolution"
+        );
+        return TokenResolution {
+            token: None,
+            skipped: vec![format!(
+                "secrets store: `{SECRET_ACCOUNT}` is quarantined ({reason})"
+            )],
+        };
+    }
     let host = secrets.allows_host_credentials();
     let secrets = secrets.clone();
     resolve_detailed_with(
