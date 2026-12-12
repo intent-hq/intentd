@@ -51,6 +51,10 @@ Choose Mute in Bench in a workspace menu to hide routine unread activity
 and followed updates. The workspace stays visible. Needs me still shows
 requests and approvals. Unmute to resume the previous follow setting.
 This does not mark messages read or change desktop notifications.
+With search cleared, use a personal section menu to follow or mute its
+current workspaces together. A mixed setting turns on for all. Select it
+again to clear it for all. Undo restores the previous individual settings.
+Workspaces added later keep their own settings.
 Unread text becomes bold immediately.
 Rows keep their place until you switch workspaces. Then unread workspaces
 appear first in each section. Each group
