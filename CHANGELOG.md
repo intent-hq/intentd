@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.434] - 2026-12-12
+
+### 📚 Documentation
+
+- *(guide)* Agents on the local runner show as on the host ([#4356](https://github.com/intent-hq/intentd/pull/4356))
+- *(guide)* Guests can open browsers in shared workspaces ([#4363](https://github.com/intent-hq/intentd/pull/4363))
+
+
 ## [0.11.433] - 2026-12-12
 
 ### 🚀 Features
