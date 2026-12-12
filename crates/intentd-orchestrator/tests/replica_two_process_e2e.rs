@@ -26,12 +26,18 @@
 //! `$INTENTD_REPLICA_E2E_REPORT`, or `replica_two_process_e2e.json` in
 //! Cargo's test tmpdir.
 //!
+//! With `INTENTD_NATS_URL`, the NATS event fabric lifts the request-reply
+//! limit: a client of either process sees every event of the tenant
+//! ([`nats_events`]).
+//!
 //! Needs `--features postgres` and `INTENT_STORE_TEST_PG_URL` (the
 //! `store-postgres` CI job sets both); skipped without the URL unless
 //! `INTENT_STORE_REQUIRE_PG=1`.
 #![cfg(all(feature = "postgres", unix))]
 
 mod common;
+#[path = "replica_two_process_e2e/nats_events.rs"]
+mod nats_events;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
