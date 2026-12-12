@@ -29,8 +29,10 @@ palette. Bench opens a separate window for the current connection. With no
 workspace selected it opens Assistant where available. Unread lists unread agent
 chats without filtering the workspace sidebar. Open Settings at the bottom of
 the sidebar to find Machines. Bench includes active workspaces from reachable
-saved hosts in the same list and search. Hover over a remote workspace to
-see its machine. Selecting it normally opens the conversation in the same
+saved hosts in the same list and search. Desktop Bench shows remote machine
+names on workspace rows. Select a disconnected machine notice to retry
+loading its workspaces. The browser preview only lists its connected host.
+Selecting a workspace normally opens the conversation in the same
 window. If the window reaches its machine limit, Bench uses another window.
 The sidebar uses the same status markers as workspace tabs. Group by project
 beside Search creates collapsible repository sections. Search also matches
@@ -41,6 +43,8 @@ Unread text becomes bold immediately.
 Rows keep their place until you switch workspaces. Then unread workspaces
 appear first in each section. Each group
 sorts by your last message to a top-level agent, newest first.
+Until message times load, workspaces with unknown times follow known ones
+in reverse creation order.
 Older messages without author information count as yours.
 Agent replies and automated messages do not advance that time.
 
