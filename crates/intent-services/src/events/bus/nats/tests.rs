@@ -657,3 +657,64 @@ async fn dropping_the_link_and_its_buses_releases_the_connection() {
     .await
     .expect("the link's state and client are released");
 }
+
+/// A bus that starts while a reconnect is unconfirmed, and whose own
+/// confirmation request times out (the slow uplink holds it), must not
+/// start connected: the server may not have its subscription yet, and a
+/// transient routed before it would be missed with no marker after it.
+#[tokio::test]
+async fn a_bus_started_during_an_unconfirmed_reconnect_waits_for_its_own_confirmation() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let proxy = FaultProxy::start(server.addr()).await;
+    let log = Arc::new(FakeLog::default());
+    let other_tenant = tenant();
+    let tenant = tenant();
+    let a = start(log.clone(), &link(&server.url(), "proc-a").await, &tenant)
+        .await
+        .unwrap();
+    let b_link = link(&proxy.url(), "proc-b").await;
+    // Another tenant's bus, so the reconnect has a subscription to resend.
+    let _other = start(log.clone(), &b_link, &other_tenant).await.unwrap();
+
+    proxy.set_down(true);
+    proxy.cut();
+    wait_connected(&b_link, false).await;
+    let delay = SUBSCRIBE_CONFIRM_WAIT + SUBSCRIBE_CONFIRM_WAIT / 2;
+    proxy.set_to_server_delay(delay);
+    proxy.set_down(false);
+    wait_connected(&b_link, true).await;
+    // Its own request times out behind the slow uplink.
+    let c = start(log.clone(), &b_link, &tenant).await.unwrap();
+    let (mut c_rx, ..) = c.receiver();
+    a.publish(transient("window"));
+
+    tokio::time::sleep(delay * 4).await;
+    let mut seen = Vec::new();
+    while !seen
+        .iter()
+        .any(|label| label == "LOST" || label == "window@remote")
+    {
+        let envelope = tokio::time::timeout(wait(), c_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no marker in {seen:?}"))
+            .expect("ring open");
+        seen.push(label(&envelope));
+    }
+    a.publish(transient("after"));
+    while !seen.iter().any(|label| label == "after@remote") {
+        let envelope = tokio::time::timeout(wait(), c_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no `after` in {seen:?}"))
+            .expect("ring open");
+        seen.push(label(&envelope));
+    }
+    let after = position(&seen, "after");
+    assert!(
+        seen[..after]
+            .iter()
+            .any(|label| label == "window@remote" || label == "LOST"),
+        "`window` neither arrived nor was reported by a marker after it: {seen:?}"
+    );
+}
