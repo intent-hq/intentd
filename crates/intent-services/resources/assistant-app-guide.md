@@ -31,10 +31,23 @@ chats without filtering the workspace sidebar. Open Settings at the bottom of
 the sidebar to find Machines. Bench includes active workspaces from reachable
 saved hosts in the same list and search. Hover over a remote workspace to
 see its machine. Selecting it opens or focuses that machine's Bench window.
-Within each section, unread workspaces appear first in bold. Each group
+The sidebar uses the same status markers as workspace tabs. Group by project
+beside Search creates collapsible repository sections. Search also matches
+repository names and direct agent names. Unread text becomes bold immediately.
+Rows keep their place until you switch workspaces. Then unread workspaces
+appear first in each section. Each group
 sorts by your last message to a top-level agent, newest first.
 Older messages without author information count as yours.
 Agent replies and automated messages do not advance that time.
+
+Unread counts workspaces. Inbox shows requests and updates from the current
+machine. Later uses Home's Set aside list. Open a request to review it in
+the original chat. Opening it does not grant approval. The agent strip shows
+direct agents when there is more than one. Workspace tools open on the right.
+
+Use the microphone in Bench to review a voice request before sending it to
+Assistant. Clear context to omit the current workspace and tab references.
+You can set a desktop shortcut in the voice panel or leave it empty to disable it.
 Older versions may differ.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/components/command-palette-actions.ts; packages/cloudlands-fe/src/routes/(app)/+layout.svelte. -->
