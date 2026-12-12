@@ -139,6 +139,19 @@ async fn a_top_level_remote_agent_pushes_the_workspace_branch_and_its_sub_agent_
         "{out}"
     );
 
+    // From here `origin` reaches "GitHub", so a push to it would land there.
+    sh_ok(
+        &mut rpc_ws,
+        &mut events,
+        pusher,
+        &format!(
+            "git config url.file://{}.insteadOf {ORIGIN}",
+            github.display()
+        ),
+        230,
+    )
+    .await;
+
     // `ws.git.commit` saves the commit in the workspace's store on the
     // backend and says so. It is not a forge push: "GitHub" still has no
     // branch, and the reply does not call the commit pushed.
@@ -168,14 +181,11 @@ async fn a_top_level_remote_agent_pushes_the_workspace_branch_and_its_sub_agent_
     );
 
     // A plain `git push` lands on `main` at "GitHub".
-    let redirect = format!("url.file://{}.insteadOf={ORIGIN}", github.display());
     sh_ok(
         &mut rpc_ws,
         &mut events,
         pusher,
-        &format!(
-            "git -c user.name=E2E -c user.email=e2e@example.invalid commit --quiet --allow-empty -m pushed-by-agent && git -c '{redirect}' push --quiet"
-        ),
+        "git -c user.name=E2E -c user.email=e2e@example.invalid commit --quiet --allow-empty -m pushed-by-agent && git push --quiet",
         300,
     )
     .await;
