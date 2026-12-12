@@ -106,7 +106,11 @@ Shells plus button to open a new tab beside the conversation when space
 permits. The workspace buttons, keyboard shortcuts, desktop menu and
 command palette use the same placement for new browsers and terminals. New Browser creates
 a separate tab even if a blank tab exists.
-Selecting an existing session returns to its tab. Bench remembers whether tools are collapsed for
+Selecting an existing session returns to its tab. If a browser or terminal
+shares a panel with chat and another column is available, right-click its
+tab and choose Move tab to new right column. Save web forms first as
+moving the tab can reload the page.
+Bench remembers whether tools are collapsed for
 each workspace on each machine. The Default sidebar keeps its own setting.
 Hiding Browser or Shells from the collapsed sidebar also hides its Bench
 shortcut. The expanded sidebar still shows both tools.
