@@ -26,8 +26,9 @@ and keep headings unique and descriptive. -->
 
 In desktop builds with this experiment, choose Switch view between Default and
 Bench in the command palette to change the current window. Open Intent Bench
-opens or focuses a separate Bench window for the current connection. Older
-versions may differ. With no
+opens or focuses a separate Bench window for the current connection. Restored
+windows keep their last view, including when you switch back to Default.
+Older versions may differ. With no
 workspace selected it opens Assistant where available. Unread lists unread agent
 chats without filtering the workspace sidebar. When creation is available,
 use the plus beside Search to open New Workspace on the current machine.
