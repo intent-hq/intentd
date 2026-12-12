@@ -24,7 +24,9 @@ and keep headings unique and descriptive. -->
 
 ## Experimental Intent Bench
 
-In desktop builds with this experiment, choose Switch view between Default and
+On desktop, enable Settings → Labs → Show custom views (off by default).
+Turning it off returns open windows to Default and hides the view commands
+and startup menu. While enabled, choose Switch view between Default and
 Bench in the command palette to change the current window. Open Intent Bench
 opens or focuses a separate Bench window for the current connection. Restored
 windows keep their last view, including when you switch back to Default.
