@@ -150,6 +150,28 @@ mod tests {
         assert_eq!(subject("default"), "intentd.ev.v1.t_64656661756c74");
     }
 
+    /// The probe's subjects stay inside the credentials' `intentd.ev.v1.`
+    /// and are never a tenant's subject, whatever the tenant id.
+    #[test]
+    fn the_probe_subjects_are_never_a_tenant_subject() {
+        let token = |subject: &str| -> String {
+            let rest = subject
+                .strip_prefix("intentd.ev.v1.")
+                .unwrap_or_else(|| panic!("{subject} is outside intentd.ev.v1."));
+            assert!(!rest.contains('.'), "{subject} is one token");
+            rest.to_owned()
+        };
+        let (request, reply) = probe_subjects();
+        assert_ne!(request, reply);
+        assert_ne!(probe_subjects().0, request, "new at each call");
+        for probe in [request, reply] {
+            assert!(!token(&probe).starts_with("t_"), "{probe}");
+        }
+        for tenant in ["", "q_", "r_", "default"] {
+            assert!(token(&subject(tenant)).starts_with("t_"), "{tenant:?}");
+        }
+    }
+
     #[test]
     fn a_durable_envelope_round_trips_with_its_link() {
         let link = EventLink {
