@@ -139,6 +139,8 @@ pub(super) fn map_session(row: &PgRow, heavy: bool) -> Result<AgentSession> {
         metadata,
         stop_reason: col(row, "stop_reason")?,
         stop_reason_timestamp: col(row, "stop_reason_timestamp")?,
+        stop_reason_error_code: col(row, "stop_reason_error_code")?,
+        stop_reason_provider_id: col(row, "stop_reason_provider_id")?,
         session_corrupted: false,
         pending_delete_at: None,
         retired_at: col(row, "retired_at")?,
@@ -407,7 +409,7 @@ fn statuses(list: &[AgentStatus]) -> Result<Vec<String>> {
     list.iter().map(enum_to_db).collect()
 }
 
-/// Bind the 42 [`SESSION_COLUMNS`] values as `$2..$43`.
+/// Bind the 44 [`SESSION_COLUMNS`] values as `$2..$45`.
 fn bind_session<'q>(
     query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
     s: &'q AgentSession,
@@ -445,6 +447,8 @@ fn bind_session<'q>(
         .bind(encode_metadata(s.metadata.as_ref())?)
         .bind(&s.stop_reason)
         .bind(&s.stop_reason_timestamp)
+        .bind(&s.stop_reason_error_code)
+        .bind(&s.stop_reason_provider_id)
         .bind(&s.reasoning_effort)
         .bind(effort_levels_to_db(s.effort_levels.as_ref())?)
         .bind(i64::from(task_graph_enabled))
@@ -571,7 +575,7 @@ impl PgStore {
             "INSERT INTO agent_session (tenant_id, {SESSION_COLUMNS}) VALUES ($1, \
              $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, \
              $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, \
-             $36, $37, $38, $39, $40, $41, $42, $43)"
+             $36, $37, $38, $39, $40, $41, $42, $43, $44, $45)"
         );
         Ok(bind_session(
             sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(self.tenant()),
@@ -1732,11 +1736,12 @@ impl PgStore {
              completion_report_timestamp = $19, delegation_depth = $20, initial_message = $21, \
              context_references = $22, image_blocks = $23, file_blocks = $24, \
              is_background = $25, metadata = $26, stop_reason = $27, \
-             stop_reason_timestamp = $28, \
-             reasoning_effort_auto = CASE WHEN $29 THEN 0 \
-                 WHEN reasoning_effort IS NOT DISTINCT FROM $30 THEN reasoning_effort_auto \
+             stop_reason_timestamp = $28, stop_reason_error_code = $29, \
+             stop_reason_provider_id = $30, \
+             reasoning_effort_auto = CASE WHEN $31 THEN 0 \
+                 WHEN reasoning_effort IS NOT DISTINCT FROM $32 THEN reasoning_effort_auto \
                  ELSE 0 END, \
-             reasoning_effort = $30 \
+             reasoning_effort = $32 \
              WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3",
         )
         .bind(self.tenant())
@@ -1767,6 +1772,8 @@ impl PgStore {
         .bind(metadata)
         .bind(&s.stop_reason)
         .bind(&s.stop_reason_timestamp)
+        .bind(&s.stop_reason_error_code)
+        .bind(&s.stop_reason_provider_id)
         .bind(explicit_effort)
         .bind(&s.reasoning_effort)
         .execute(&mut *tx)
@@ -2600,7 +2607,8 @@ impl PgStore {
         clippy::option_option,
         reason = "same signature as the public Store method"
     )]
-    pub async fn set_agent_session_status(
+    #[expect(clippy::too_many_arguments)]
+    pub async fn set_agent_session_status_with_error_classification(
         &self,
         workspace_id: &WorkspaceId,
         id: &AgentId,
@@ -2608,6 +2616,8 @@ impl PgStore {
         is_active: bool,
         updated_at: &str,
         stop_reason: Option<Option<String>>,
+        error_code: Option<&str>,
+        provider_id: Option<&str>,
     ) -> Result<()> {
         let mut tx = self.begin_write().await?;
         let rows = match stop_reason {
@@ -2627,9 +2637,12 @@ impl PgStore {
             .rows_affected(),
             Some(reason) => {
                 let stamp = reason.is_some().then_some(updated_at);
+                let stop_reason_error_code = reason.is_some().then_some(error_code).flatten();
+                let stop_reason_provider_id = stop_reason_error_code.and(provider_id);
                 sqlx::query(
                     "UPDATE agent_session SET status = $4, is_active = $5, updated_at = $6, \
-                     stop_reason = $7, stop_reason_timestamp = $8 \
+                     stop_reason = $7, stop_reason_timestamp = $8, \
+                     stop_reason_error_code = $9, stop_reason_provider_id = $10 \
                      WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3",
                 )
                 .bind(self.tenant())
@@ -2640,6 +2653,8 @@ impl PgStore {
                 .bind(updated_at)
                 .bind(reason)
                 .bind(stamp)
+                .bind(stop_reason_error_code)
+                .bind(stop_reason_provider_id)
                 .execute(&mut *tx)
                 .await
                 .map_err(db)?

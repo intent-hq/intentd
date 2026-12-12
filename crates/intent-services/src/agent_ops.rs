@@ -8347,6 +8347,8 @@ impl Services {
             metadata,
             stop_reason: None,
             stop_reason_timestamp: None,
+            stop_reason_error_code: None,
+            stop_reason_provider_id: None,
             session_corrupted: false,
             pending_delete_at: None,
             retired_at: None,

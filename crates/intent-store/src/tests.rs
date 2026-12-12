@@ -5076,6 +5076,187 @@ async fn agent_session_stop_reason_set_clear_unchanged() {
     assert_eq!(loaded.status, AgentStatus::Completed);
 }
 
+/// `stop_reason_error_code` and `stop_reason_provider_id` couple to
+/// `stop_reason` across set, unchanged (`None`), unclassified overwrite,
+/// clear (`Some(None)`), and `update_agent_session` — and `provider_id` is
+/// never orphaned without an `error_code`.
+#[tokio::test]
+async fn agent_session_stop_reason_error_classification_set_unchanged_overwrite_clear() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let ws = WorkspaceId::from("ws-sr-cls");
+    store
+        .insert_workspace(&sample_workspace(&ws, "WS", false))
+        .await
+        .expect("insert ws");
+    let agent_id = AgentId::from("agent-sr-cls");
+    let mut session = sample_agent_session(&agent_id, &ws);
+    session.stop_reason = None;
+    session.stop_reason_timestamp = None;
+    session.stop_reason_error_code = None;
+    session.stop_reason_provider_id = None;
+    store
+        .insert_agent_session(&session)
+        .await
+        .expect("insert session");
+
+    // Set classified error: both columns persist on full and summary reads.
+    store
+        .set_agent_session_status_with_error_classification(
+            &ws,
+            &agent_id,
+            AgentStatus::Error,
+            false,
+            "t1",
+            Some(Some("429 usage limit".to_string())),
+            Some("quota-exceeded"),
+            Some("codex"),
+        )
+        .await
+        .expect("set classified error");
+    let full = store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .expect("full read");
+    let summary = store
+        .get_agent_session_summary(&agent_id)
+        .await
+        .expect("summary read");
+    for loaded in [&full, &*summary] {
+        assert_eq!(loaded.stop_reason.as_deref(), Some("429 usage limit"));
+        assert_eq!(loaded.stop_reason_timestamp.as_deref(), Some("t1"));
+        assert_eq!(
+            loaded.stop_reason_error_code.as_deref(),
+            Some("quota-exceeded")
+        );
+        assert_eq!(loaded.stop_reason_provider_id.as_deref(), Some("codex"));
+    }
+
+    // Unrelated status update (stop_reason = None) leaves all four untouched.
+    store
+        .set_agent_session_status(&ws, &agent_id, AgentStatus::RuntimeIdle, false, "t2", None)
+        .await
+        .expect("unchanged status");
+    let loaded = store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .expect("after unchanged");
+    assert_eq!(
+        loaded.stop_reason_error_code.as_deref(),
+        Some("quota-exceeded")
+    );
+    assert_eq!(loaded.stop_reason_provider_id.as_deref(), Some("codex"));
+
+    // Overwriting stop_reason with an unclassified error clears classification.
+    store
+        .set_agent_session_status(
+            &ws,
+            &agent_id,
+            AgentStatus::Error,
+            false,
+            "t3",
+            Some(Some("boom".to_string())),
+        )
+        .await
+        .expect("unclassified overwrite");
+    let loaded = store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .expect("after unclassified overwrite");
+    assert_eq!(loaded.stop_reason.as_deref(), Some("boom"));
+    assert_eq!(loaded.stop_reason_error_code, None);
+    assert_eq!(loaded.stop_reason_provider_id, None);
+
+    // Passing provider_id without error_code never orphans provider_id.
+    store
+        .set_agent_session_status_with_error_classification(
+            &ws,
+            &agent_id,
+            AgentStatus::Error,
+            false,
+            "t4",
+            Some(Some("boom".to_string())),
+            None,
+            Some("codex"),
+        )
+        .await
+        .expect("no orphan provider");
+    let loaded = store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .expect("after orphan guard");
+    assert_eq!(loaded.stop_reason_error_code, None);
+    assert_eq!(loaded.stop_reason_provider_id, None);
+
+    // Providerless classification keeps error_code and leaves provider_id None.
+    store
+        .set_agent_session_status_with_error_classification(
+            &ws,
+            &agent_id,
+            AgentStatus::Error,
+            false,
+            "t5",
+            Some(Some("429".to_string())),
+            Some("quota-exceeded"),
+            None,
+        )
+        .await
+        .expect("providerless quota");
+    let loaded = store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .expect("after providerless quota");
+    assert_eq!(
+        loaded.stop_reason_error_code.as_deref(),
+        Some("quota-exceeded")
+    );
+    assert_eq!(loaded.stop_reason_provider_id, None);
+
+    // Clear via Some(None) clears all four columns.
+    store
+        .set_agent_session_status(
+            &ws,
+            &agent_id,
+            AgentStatus::Pending,
+            false,
+            "t6",
+            Some(None),
+        )
+        .await
+        .expect("clear stop_reason");
+    let loaded = store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .expect("after clear");
+    assert_eq!(loaded.stop_reason, None);
+    assert_eq!(loaded.stop_reason_timestamp, None);
+    assert_eq!(loaded.stop_reason_error_code, None);
+    assert_eq!(loaded.stop_reason_provider_id, None);
+
+    // update_agent_session round-trips both columns.
+    let mut updated = loaded.clone();
+    updated.stop_reason = Some("quota".to_string());
+    updated.stop_reason_timestamp = Some("t7".to_string());
+    updated.stop_reason_error_code = Some("quota-exceeded".to_string());
+    updated.stop_reason_provider_id = Some("claude-code@work".to_string());
+    store
+        .update_agent_session(&ws, &updated)
+        .await
+        .expect("update_agent_session");
+    let loaded = store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .expect("after update_agent_session");
+    assert_eq!(
+        loaded.stop_reason_error_code.as_deref(),
+        Some("quota-exceeded")
+    );
+    assert_eq!(
+        loaded.stop_reason_provider_id.as_deref(),
+        Some("claude-code@work")
+    );
+}
+
 /// `append_agent_message_with_metadata` persists the opaque per-message
 /// `messageMetadata` payload (PROTOCOL §5.5) verbatim on the row and
 /// round-trips it on transcript reads; the plain `append_agent_message`
