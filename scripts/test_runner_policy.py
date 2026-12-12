@@ -294,22 +294,17 @@ class RunnerPolicy(unittest.TestCase):
         # raise fs.inotify.max_user_instances to 32768 (infra/runners/sysctl.conf).
         ci = (ROOT / '.github/workflows/ci.yml').read_text()
         listed = {entry['key']: entry for entry in slot_list(ci)}
-        # coverage-build compiles the instrumented nextest archive once on an xl
-        # slot (bursting to WarpBuild 16x when xl is busy); coverage-all (3 shards)
-        # and coverage-e2e unpack and run the prebuilt archive without compiling Rust.
-        self.assertEqual(listed['coverage-build'], {'key': 'coverage-build', 'label': 'gh-linux-16x', 'rust': True, 'minutes': 12,
-                                                    'events': ['merge_group'], 'pools': ['xl']})
-        self.assertEqual(listed['coverage-all'], {'key': 'coverage-all', 'label': 'gh-linux-16x', 'rust': False, 'minutes': 6,
-                                                  'events': ['merge_group'], 'shards': 3})
-        self.assertEqual(listed['coverage-e2e'], {'key': 'coverage-e2e', 'label': 'gh-linux-16x', 'rust': False, 'minutes': 5, 'events': ['merge_group']})
+        # coverage-all is sharded into 3 parallel partitions on xl slots (bursting
+        # to WarpBuild 16x when xl is busy).
+        self.assertEqual(listed['coverage-all'], {'key': 'coverage-all', 'label': 'gh-linux-16x', 'rust': True, 'minutes': 11,
+                                                  'events': ['merge_group'], 'pools': ['xl'], 'shards': 3})
+        self.assertEqual(listed['coverage-e2e'], {'key': 'coverage-e2e', 'label': 'gh-linux-16x', 'rust': True, 'minutes': 11, 'events': ['merge_group']})
         self.assertEqual(listed['daemon-lifecycle-linux'], {'key': 'daemon-lifecycle-linux', 'label': 'gh-linux-16x', 'rust': True, 'minutes': 4, 'events': ['merge_group']})
         body = jobs(ci)
-        self.assertIn("runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['coverage-build'] || fromJSON('[\"warp-ubuntu-2404-x64-16x\"]') }}", body['coverage-build'])
         self.assertIn("runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')[format('coverage-all-{0}', matrix.shard)] || fromJSON('[\"warp-ubuntu-2404-x64-16x\"]') }}", body['coverage-all'])
         self.assertIn("runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['coverage-e2e'] || fromJSON('[\"warp-ubuntu-2404-x64-16x\"]') }}", body['coverage-e2e'])
         self.assertIn("os: ${{ fromJSON(needs.route.outputs.slots || '{}')['daemon-lifecycle-linux'] || fromJSON('[\"warp-ubuntu-2404-x64-16x\"]') }}", body['daemon-lifecycle'])
         # Under the merge queue's 60-minute check response timeout.
-        self.assertIn('    timeout-minutes: 30\n', body['coverage-build'])
         self.assertIn('    timeout-minutes: 35\n', body['coverage-all'])
         self.assertIn('    timeout-minutes: 45\n', body['coverage-e2e'])
         # The sysctl raise only runs where the limit is low (hosted runners); slots have no sudo.
@@ -317,16 +312,16 @@ class RunnerPolicy(unittest.TestCase):
 
     def test_check_ranks_below_the_coverage_suites(self):
         # check-lint and check-contracts may take xl slots, but only ones
-        # coverage-changed (PRs) or coverage-build (merge queue) leave: the
-        # probe ranks Rust jobs by minutes, so both stay below coverage-changed
-        # (13) and coverage-build (12).
+        # coverage-changed leaves: the probe ranks Rust jobs by minutes, so
+        # both stay below coverage-changed's (13).
         ci = (ROOT / '.github/workflows/ci.yml').read_text()
         listed = {entry['key']: entry for entry in slot_list(ci)}
         for key, limit in (('check-lint', 30), ('check-contracts', 35)):
             self.assertEqual(listed[key], {'key': key, 'label': 'gh-linux-16x', 'rust': True, 'minutes': 8,
                                            'events': ['pull_request', 'merge_group']})
             self.assertLess(listed[key]['minutes'], listed['coverage-changed']['minutes'])
-            self.assertLess(listed[key]['minutes'], listed['coverage-build']['minutes'])
+            for suite in ('coverage-all', 'coverage-e2e'):
+                self.assertLess(listed[key]['minutes'], listed[suite]['minutes'], suite)
             self.assertGreater(listed[key]['minutes'], listed['daemon-lifecycle-linux']['minutes'])
             self.assertIn(f'    timeout-minutes: {limit}\n', jobs(ci)[key])
         self.assertEqual(listed['coverage-changed']['label'], 'gh-linux-16x')

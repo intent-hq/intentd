@@ -36,19 +36,11 @@ echo "Running all workspace tests with coverage instrumentation (nextest)..."
 # In CI, ci-killed-rustc-retry.sh retries the build once when the runner
 # kills rustc with no compiler error (an out-of-memory kill); locally it
 # runs the command unchanged.
-if [ -n "${COVERAGE_ARCHIVE_FILE:-}" ]; then
-    NEXTEST_ARGS=(--archive-file "$COVERAGE_ARCHIVE_FILE" --workspace-remap "$PWD" --max-fail=25)
-    if [ -n "${COVERAGE_PARTITION:-}" ]; then
-        NEXTEST_ARGS+=(--partition "$COVERAGE_PARTITION")
-    fi
-    INTENTD_TEST_TIMEOUT_MULTIPLIER=3 "$BASH" scripts/with-test-policy.sh cargo llvm-cov --no-report nextest "${NEXTEST_ARGS[@]}"
-else
-    NEXTEST_ARGS=(--max-fail=25 --workspace)
-    if [ -n "${COVERAGE_PARTITION:-}" ]; then
-        NEXTEST_ARGS+=(--partition "$COVERAGE_PARTITION")
-    fi
-    INTENTD_TEST_TIMEOUT_MULTIPLIER=3 "$BASH" scripts/ci-killed-rustc-retry.sh "$BASH" scripts/with-test-policy.sh cargo llvm-cov --no-report nextest "${NEXTEST_ARGS[@]}"
+NEXTEST_ARGS=(--max-fail=25 --workspace)
+if [ -n "${COVERAGE_PARTITION:-}" ]; then
+    NEXTEST_ARGS+=(--partition "$COVERAGE_PARTITION")
 fi
+INTENTD_TEST_TIMEOUT_MULTIPLIER=3 "$BASH" scripts/ci-killed-rustc-retry.sh "$BASH" scripts/with-test-policy.sh cargo llvm-cov --no-report nextest "${NEXTEST_ARGS[@]}"
 
 # Generate lcov.info if requested (for CI artifact upload)
 # Do this BEFORE the floor check so the artifact is available even on failure

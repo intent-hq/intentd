@@ -62,7 +62,7 @@ REQUIRED = {
     },
     "merge_group": ALWAYS_REQUIRED | RUNTIME | WINDOWS_LINT_JOBS | MACOS_LINT_JOBS | {
         "cache-smoke", "daemon-lifecycle", "check-lint", "check-contracts",
-        "gitlab-fixtures", "build", "coverage-build", "coverage-e2e", "coverage-all", "coverage-all-report",
+        "gitlab-fixtures", "build", "coverage-e2e", "coverage-all", "coverage-all-report",
         "monorepo-consumer-checks",
         "store-postgres-backend", "store-postgres-orchestrator", "store-postgres-clippy",
         "passkey",
@@ -1069,9 +1069,9 @@ class RunnerAvailabilityTests(unittest.TestCase):
                     hosted = event == "merge_group" or not idle
                     slots = json.loads(outputs["slots"])
                     # The one free heavy slot goes to `coverage-changed` on a PR (it ranks
-                    # above check-lint/check-contracts) and to `check-lint` in the queue
-                    # (`coverage-build` is xl-only and the archive test runners are non-rust).
-                    self.assertEqual(slots["check-lint"], BIG if event == "merge_group" and idle else ["warp-ubuntu-2404-x64-16x"])
+                    # above check-lint/check-contracts) and to coverage-e2e in the queue
+                    # (coverage-all is xl-only). check-lint and check-contracts burst to 16x.
+                    self.assertEqual(slots["check-lint"], ["warp-ubuntu-2404-x64-16x"])
                     self.assertEqual(slots["check-contracts"], ["warp-ubuntu-2404-x64-16x"])
                     self.assertEqual(slots["coverage-changed"], BIG if event == "pull_request" and idle else ["warp-ubuntu-2404-x64-16x"])
                     # Free standard labels never take a self-hosted slot, even an idle one.
@@ -1094,7 +1094,6 @@ class RunnerAvailabilityTests(unittest.TestCase):
         # Their fallback, if the route job failed, is the listed size's WarpBuild runner.
         for job_id, label in {"check-lint": "warp-ubuntu-2404-x64-16x", "check-contracts": "warp-ubuntu-2404-x64-16x",
                               "coverage-changed": "warp-ubuntu-2404-x64-16x",
-                              "coverage-build": "warp-ubuntu-2404-x64-16x",
                               "coverage-e2e": "warp-ubuntu-2404-x64-16x",
                               "windows-cross-lint": "warp-ubuntu-2404-x64-8x",
                               "macos-cross-lint": "warp-ubuntu-2404-x64-8x",
@@ -1220,66 +1219,55 @@ class RunnerAvailabilityTests(unittest.TestCase):
                 slots = json.loads(result["outputs"]["slots"])
                 self.assertEqual((slots["coverage-changed"], slots["check-lint"], slots["check-contracts"]),
                                  (coverage, check_lint, check_contracts))
-        # In the merge queue check-lint takes the second xl slot behind coverage-build.
+        # In the merge queue check-lint also takes a free slot (see the next test).
         result = run_route(self.workflow, org=fleet, eventName="merge_group", xlThreshold="2")
-        self.assertEqual(json.loads(result["outputs"]["slots"])["check-lint"], XL)
+        self.assertEqual(json.loads(result["outputs"]["slots"])["check-lint"], BIG)
 
     def test_merge_queue_check_takes_a_slot_after_the_coverage_suites(self):
-        # `coverage-build` ranks first and takes an xl slot only (else bursts at
-        # 16x); `check-lint`, `check-contracts`, `daemon-lifecycle-linux`,
-        # `gitlab-fixtures`, and the 8-core lint jobs (all rust-compiling) rank
-        # ahead of the non-compiling archive runners (`coverage-all-1..3`,
-        # `coverage-e2e`). `coverage-changed` stays on WarpBuild in the queue.
+        # The 3 coverage-all shards rank first and take xl slots only (else burst
+        # at 16x); coverage-e2e ranks next (xl or bigmem); check-lint and
+        # check-contracts follow (xl or bigmem), then daemon-lifecycle-linux and
+        # gitlab-fixtures. coverage-changed stays on WarpBuild in the queue.
         fleet = [xl_slot(), xl_slot(), slot(), slot()]
         warp16 = ["warp-ubuntu-2404-x64-16x"]
         def busy(labels):
             return {"status": "in_progress", "labels": labels, "created_at": "2099-01-01T00:00:00Z"}
         for xl_free, big_free, expected in (
-                (2, 2, {"coverage-build": XL, "check-lint": XL, "check-contracts": BIG,
-                        "daemon-lifecycle-linux": BIG, "gitlab-fixtures": warp16,
-                        "coverage-all-1": warp16, "coverage-all-2": warp16, "coverage-all-3": warp16,
-                        "coverage-e2e": warp16}),
-                (1, 2, {"coverage-build": XL, "check-lint": BIG, "check-contracts": BIG,
-                        "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16,
-                        "coverage-all-1": warp16, "coverage-all-2": warp16, "coverage-all-3": warp16,
-                        "coverage-e2e": warp16}),
-                (0, 2, {"coverage-build": warp16, "check-lint": BIG, "check-contracts": BIG,
-                        "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16,
-                        "coverage-all-1": warp16, "coverage-all-2": warp16, "coverage-all-3": warp16,
-                        "coverage-e2e": warp16}),
-                (2, 0, {"coverage-build": XL, "check-lint": XL, "check-contracts": warp16,
-                        "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16,
-                        "coverage-all-1": warp16, "coverage-all-2": warp16, "coverage-all-3": warp16,
-                        "coverage-e2e": warp16}),
-                (0, 0, {"coverage-build": warp16, "check-lint": warp16, "check-contracts": warp16,
-                        "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16,
-                        "coverage-all-1": warp16, "coverage-all-2": warp16, "coverage-all-3": warp16,
-                        "coverage-e2e": warp16})):
+                (2, 2, {"coverage-all-1": XL, "coverage-all-2": XL, "coverage-all-3": warp16,
+                        "coverage-e2e": BIG, "check-lint": BIG, "check-contracts": warp16,
+                        "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16}),
+                (1, 2, {"coverage-all-1": XL, "coverage-all-2": warp16, "coverage-all-3": warp16,
+                        "coverage-e2e": BIG, "check-lint": BIG, "check-contracts": warp16,
+                        "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16}),
+                (0, 2, {"coverage-all-1": warp16, "coverage-all-2": warp16, "coverage-all-3": warp16,
+                        "coverage-e2e": BIG, "check-lint": BIG, "check-contracts": warp16,
+                        "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16}),
+                (2, 0, {"coverage-all-1": XL, "coverage-all-2": XL, "coverage-all-3": warp16,
+                        "coverage-e2e": warp16, "check-lint": warp16, "check-contracts": warp16,
+                        "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16}),
+                (0, 0, {"coverage-all-1": warp16, "coverage-all-2": warp16, "coverage-all-3": warp16,
+                        "coverage-e2e": warp16, "check-lint": warp16, "check-contracts": warp16,
+                        "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16})):
             with self.subTest(xl_free=xl_free, big_free=big_free):
                 jobs = [busy(XL)] * (2 - xl_free) + [busy(BIG)] * (2 - big_free)
                 result = run_route(self.workflow, org=fleet, eventName="merge_group", jobs=jobs, xlThreshold="2")
                 slots = json.loads(result["outputs"]["slots"])
                 self.assertEqual({key: slots[key] for key in expected}, expected)
                 self.assertEqual(slots["coverage-changed"], warp16)
-        # With 3 xl + 5 bigmem slots free, all 8 rust-compiling queue jobs take
-        # self-hosted slots (5 heavy + 3 8-core lints) while the 4 non-compiling
-        # archive test runners burst to WarpBuild 16x; 4 more bigmem slots absorb
-        # all 4 archive runners too.
+        # With 3 xl + 5 bigmem slots free, all 8 16x queue jobs take slots in rank order,
+        # and extra heavy slots go to the 8-core lint jobs.
         result = run_route(self.workflow, org=[xl_slot()] * 3 + [slot()] * 5, eventName="merge_group",
                            xlThreshold="3", threshold="5", bigmemThreshold="5")
         slots = json.loads(result["outputs"]["slots"])
-        self.assertEqual([slots[key] for key in ("coverage-build", "check-lint", "check-contracts",
+        self.assertEqual([slots[key] for key in ("coverage-all-1", "coverage-all-2", "coverage-all-3",
+                                                 "coverage-e2e", "check-lint", "check-contracts",
                                                  "daemon-lifecycle-linux", "gitlab-fixtures")],
-                         [XL, XL, XL, BIG, BIG])
+                         [XL, XL, XL, BIG, BIG, BIG, BIG, BIG])
         self.assertEqual((slots["windows-cross-lint"], slots["macos-cross-lint"], slots["store-postgres-clippy"]),
-                         (CACHE, CACHE, CACHE))
-        self.assertEqual([slots[key] for key in ("coverage-all-1", "coverage-all-2", "coverage-all-3", "coverage-e2e")],
-                         [warp16, warp16, warp16, warp16])
-        result = run_route(self.workflow, org=[xl_slot()] * 3 + [slot()] * 9, eventName="merge_group",
-                           xlThreshold="3", threshold="9", bigmemThreshold="9")
+                         (["warp-ubuntu-2404-x64-8x"],) * 3)
+        result = run_route(self.workflow, org=[xl_slot()] * 3 + [slot()] * 8, eventName="merge_group",
+                           xlThreshold="3", threshold="8", bigmemThreshold="8")
         slots = json.loads(result["outputs"]["slots"])
-        self.assertEqual([slots[key] for key in ("coverage-all-1", "coverage-all-2", "coverage-all-3", "coverage-e2e")],
-                         [BIG, BIG, BIG, BIG])
         self.assertEqual((slots["windows-cross-lint"], slots["macos-cross-lint"], slots["store-postgres-clippy"]),
                          (CACHE, CACHE, CACHE))
         # A queue run with only 12 GB heavy slots free never puts check-lint or check-contracts there.
@@ -1303,7 +1291,7 @@ class RunnerAvailabilityTests(unittest.TestCase):
                                    jobs=[busy_xl] * 2, xlThreshold="2")
                 slots = json.loads(result["outputs"]["slots"])
                 for key in ("check-lint", "check-contracts", "coverage-changed",
-                            "coverage-build", "coverage-all-1", "coverage-all-2", "coverage-all-3",
+                            "coverage-all-1", "coverage-all-2", "coverage-all-3",
                             "coverage-e2e", "daemon-lifecycle-linux", "gitlab-fixtures"):
                     self.assertEqual(slots[key], ["warp-ubuntu-2404-x64-16x"], key)
                 self.assertEqual(json.loads(result["outputs"]["linux_labels"]), ["warp-ubuntu-2404-x64-16x"])
