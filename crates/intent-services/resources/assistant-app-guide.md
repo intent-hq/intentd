@@ -80,7 +80,8 @@ tab leaves the agent intact. Choose an agent name beside the active chat
 to reopen its tab. These names stay with the chat when you focus a tool.
 With a workspace panel tab focused, use Left and Right to move focus,
 or Home and End to reach the first and last tabs. Press Enter or Space
-to open the focused tab.
+to open the focused tab. Use Alt+Shift+Left or Alt+Shift+Right to move
+the focused tab one position within its panel.
 To retire a direct agent, right-click its tab
 and choose Retire Agent if available. Review the confirmation before proceeding. Workspace
 tools open on the right. With an agent chat visible, use the Browser or
