@@ -52341,6 +52341,7 @@ async fn models_list_codex_reports_warning_kind_only_for_known_causes() {
             Some(ModelWarningKind::PrerequisiteMissing),
             Some("prerequisite-missing"),
         ),
+        (Some(ModelWarningKind::AuthRequired), Some("auth-required")),
         (None, None),
     ] {
         let (_t, svc, _ws) = setup().await;

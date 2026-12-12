@@ -291,6 +291,7 @@ async fn run_one_shot_acp_with_tools_in(
         Err(err) => Err(attribute_early_exit(err, &mut adapter.child, &adapter.conn).await),
     };
     adapter.child.reap().await;
+    cmd.sync_renewed_codex_auth().await;
     result
 }
 

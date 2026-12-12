@@ -154,6 +154,13 @@ impl ProviderModelsFetch {
         }
     }
 
+    fn auth_required(provider_id: &str, reason: impl std::fmt::Display) -> Self {
+        Self {
+            warning_kind: Some(crate::model_catalog::ModelWarningKind::AuthRequired),
+            ..Self::unavailable(provider_id, reason)
+        }
+    }
+
     /// [`Self::unavailable`] keeping the failure's structured cause.
     pub(crate) fn from_unavailable(provider_id: &str, err: CatalogUnavailable) -> Self {
         Self {
@@ -169,9 +176,17 @@ fn finish(provider_id: &str, outcome: Result<Vec<Value>, ProbeError>) -> Provide
     match outcome {
         Ok(models) => ProviderModelsFetch::ok(models),
         Err(err) => {
-            let timed_out = matches!(err, ProbeError::Timeout | ProbeError::QueueTimeout { .. });
+            let warning_kind = match &err {
+                ProbeError::Timeout | ProbeError::QueueTimeout { .. } => {
+                    Some(crate::model_catalog::ModelWarningKind::Timeout)
+                }
+                ProbeError::Rpc(rpc) if parse::is_auth_required_error(rpc.code, &rpc.message) => {
+                    Some(crate::model_catalog::ModelWarningKind::AuthRequired)
+                }
+                _ => None,
+            };
             ProviderModelsFetch {
-                warning_kind: timed_out.then_some(crate::model_catalog::ModelWarningKind::Timeout),
+                warning_kind,
                 ..ProviderModelsFetch::unavailable(provider_id, err)
             }
         }
@@ -356,7 +371,7 @@ async fn fetch_antigravity_models_in(
     .await
     {
         Err(ProbeError::Rpc(err)) if parse::is_auth_required_error(err.code, &err.message) => {
-            ProviderModelsFetch::unavailable("antigravity", "authentication required")
+            ProviderModelsFetch::auth_required("antigravity", "authentication required")
         }
         other => finish("antigravity", other),
     }
@@ -618,6 +633,17 @@ pub(crate) async fn fetch_installed_models_at(
     if !cmd.installed_still_current().await {
         return ProviderModelsFetch::unavailable(provider_id, INSTALLED_SOURCE_CHANGED);
     }
+    let auth_renewed = cmd.sync_renewed_codex_auth().await;
+    let outcome = if provider_id == "codex" && outcome.is_err() && auth_renewed {
+        tracing::info!(
+            "Codex renewed auth.json during a failed model probe; retrying once with refreshed auth"
+        );
+        let retry = run_acp_probe(cmd.clone(), parse::parse_codex_acp_models).await;
+        cmd.sync_renewed_codex_auth().await;
+        retry
+    } else {
+        outcome
+    };
     finish(provider_id, outcome)
 }
 
@@ -642,7 +668,7 @@ fn codex_probe_launch(npx: Option<PathBuf>) -> Option<AcpProbeCommand> {
 #[cfg(test)]
 pub(crate) fn with_isolated_codex_home(
     cmd: AcpProbeCommand,
-) -> std::io::Result<(AcpProbeCommand, tempfile::TempDir)> {
+) -> std::io::Result<(AcpProbeCommand, IsolatedCodexHome)> {
     let home = isolated_codex_home(user_codex_dir().as_deref())?;
     let cmd = cmd.env("CODEX_HOME", home.path().as_os_str());
     Ok((cmd, home))
@@ -665,6 +691,114 @@ fn user_codex_dir() -> Option<PathBuf> {
 /// hooks and unrelated user policy are deliberately excluded.
 const CODEX_CONFIG_SEED_KEYS: &[&str] = &["model", "model_reasoning_effort", "model_provider"];
 
+const MAX_CODEX_AUTH_BYTES: usize = 1024 * 1024;
+
+/// Isolated temporary `CODEX_HOME` seeded with `auth.json` and minimal routing
+/// config. When Codex renews `auth.json` inside this directory,
+/// [`Self::sync_renewed_auth`] safely writes it back to the user's real
+/// `auth.json` only if the real file is still unchanged from the pre-run copy.
+pub(crate) struct IsolatedCodexHome {
+    dir: tempfile::TempDir,
+    source_auth: Option<PathBuf>,
+    original_auth: std::sync::Mutex<Option<Vec<u8>>>,
+}
+
+impl IsolatedCodexHome {
+    pub(crate) fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub(crate) fn sync_renewed_auth(&self) -> bool {
+        let Some(source_auth) = &self.source_auth else {
+            return false;
+        };
+        let mut original_guard = self
+            .original_auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(original) = original_guard.as_ref() else {
+            return false;
+        };
+        let temp_auth = self.dir.path().join("auth.json");
+        let Some(updated) = read_bounded_regular_file(&temp_auth, MAX_CODEX_AUTH_BYTES) else {
+            return false;
+        };
+        if updated == *original {
+            return false;
+        }
+        if !matches!(
+            serde_json::from_slice::<serde_json::Value>(&updated),
+            Ok(serde_json::Value::Object(_))
+        ) {
+            tracing::warn!(
+                "isolated CODEX_HOME auth.json is not a valid JSON object; skipping write-back"
+            );
+            return false;
+        }
+        let Some(current_on_disk) = read_bounded_regular_file(source_auth, MAX_CODEX_AUTH_BYTES)
+        else {
+            tracing::debug!(
+                "user codex auth.json disappeared or is unreadable; skipping write-back"
+            );
+            return false;
+        };
+        if current_on_disk != *original {
+            tracing::debug!("user codex auth.json changed during run; skipping write-back");
+            return false;
+        }
+        let Some(parent) = source_auth.parent() else {
+            return false;
+        };
+        let mut tmp = match tempfile::NamedTempFile::new_in(parent) {
+            Ok(tmp) => tmp,
+            Err(e) => {
+                tracing::warn!("failed to create temp file for renewed codex auth.json: {e}");
+                return false;
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(source_auth)
+                .map_or(0o600, |m| m.permissions().mode() & 0o600);
+            let mode = if mode == 0 { 0o600 } else { mode };
+            if let Err(e) = tmp
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(mode))
+            {
+                tracing::warn!("failed to set permissions on renewed codex auth.json: {e}");
+                return false;
+            }
+        }
+        if let Err(e) = std::io::Write::write_all(tmp.as_file_mut(), &updated)
+            .and_then(|()| tmp.as_file().sync_data())
+        {
+            tracing::warn!("failed to write renewed codex auth.json: {e}");
+            return false;
+        }
+        if let Err(e) = tmp.persist(source_auth) {
+            tracing::warn!("failed to persist renewed codex auth.json: {e}");
+            return false;
+        }
+        *original_guard = Some(updated);
+        true
+    }
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut data = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut data)
+        .ok()?;
+    (data.len() <= max_bytes).then_some(data)
+}
+
 /// Create a fresh temp dir to serve as a probe's `CODEX_HOME` (codex requires
 /// the directory to exist). `auth.json` is copied from `user_codex_dir` so a
 /// logged-in codex stays logged in, and a minimal `config.toml` holding only
@@ -674,13 +808,34 @@ const CODEX_CONFIG_SEED_KEYS: &[&str] = &["model", "model_reasoning_effort", "mo
 /// the probe.
 pub(crate) fn isolated_codex_home(
     user_codex_dir: Option<&Path>,
-) -> std::io::Result<tempfile::TempDir> {
+) -> std::io::Result<IsolatedCodexHome> {
     let dir = tempfile::Builder::new()
         .prefix("intentd-codex-home-")
         .tempdir()?;
+    let mut source_auth = None;
+    let mut original_auth = None;
     if let Some(user_dir) = user_codex_dir {
         let auth = user_dir.join("auth.json");
-        if auth.is_file() {
+        if let Some(bytes) = read_bounded_regular_file(&auth, MAX_CODEX_AUTH_BYTES) {
+            let dest = dir.path().join("auth.json");
+            match std::fs::write(&dest, &bytes) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+                    }
+                    source_auth = Some(auth);
+                    original_auth = Some(bytes);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "failed to seed auth.json into isolated CODEX_HOME (probe will run logged-out): {e}"
+                    );
+                }
+            }
+        } else if auth.is_file() {
             if let Err(e) = std::fs::copy(&auth, dir.path().join("auth.json")) {
                 tracing::warn!(
                     "failed to seed auth.json into isolated CODEX_HOME (probe will run logged-out): {e}"
@@ -695,7 +850,11 @@ pub(crate) fn isolated_codex_home(
             }
         }
     }
-    Ok(dir)
+    Ok(IsolatedCodexHome {
+        dir,
+        source_auth,
+        original_auth: std::sync::Mutex::new(original_auth),
+    })
 }
 
 /// Seed model routing and credentials without importing executable tools or
@@ -797,7 +956,7 @@ async fn fetch_droid_models_for(
     let outcome = run_acp_probe(cmd, |v| parse::parse_acp_models(v, "droid")).await;
     match outcome {
         Err(ProbeError::Rpc(err)) if parse::is_auth_required_error(err.code, &err.message) => {
-            ProviderModelsFetch::unavailable("droid", "authentication required")
+            ProviderModelsFetch::auth_required("droid", "authentication required")
         }
         other => finish("droid", other),
     }
@@ -1043,7 +1202,7 @@ const CURSOR_LIST_MODELS_METHOD: &str = "cursor/list_available_models";
 fn cursor_fetch_outcome(outcome: Result<Vec<Value>, ProbeError>) -> ProviderModelsFetch {
     match outcome {
         Err(ProbeError::Rpc(err)) if parse::is_auth_required_error(err.code, &err.message) => {
-            ProviderModelsFetch::unavailable("cursor", "authentication required")
+            ProviderModelsFetch::auth_required("cursor", "authentication required")
         }
         other => finish("cursor", other),
     }
@@ -1062,7 +1221,7 @@ fn grok_fetch_outcome(
 ) -> ProviderModelsFetch {
     let parsed = intent_providers::parse_grok_models_command_output(stdout);
     if parsed.authenticated == Some(false) {
-        return ProviderModelsFetch::unavailable("grok", "authentication required");
+        return ProviderModelsFetch::auth_required("grok", "authentication required");
     }
     let rows = parse::grok_wire_rows(&parsed.models);
     if !rows.is_empty() {

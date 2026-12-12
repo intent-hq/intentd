@@ -1745,6 +1745,81 @@ fn isolated_codex_home_seeds_auth_but_never_mcp_servers() {
 }
 
 #[test]
+fn isolated_codex_home_syncs_renewed_auth_when_user_file_is_unchanged() {
+    let user = tempfile::tempdir().unwrap();
+    let user_auth = user.path().join("auth.json");
+    std::fs::write(&user_auth, r#"{"tokens":{"access_token":"expired"}}"#).unwrap();
+
+    let home = super::isolated_codex_home(Some(user.path())).unwrap();
+    let renewed = r#"{"tokens":{"access_token":"fresh-token"}}"#;
+    std::fs::write(home.path().join("auth.json"), renewed).unwrap();
+
+    assert!(home.sync_renewed_auth());
+    assert_eq!(std::fs::read_to_string(&user_auth).unwrap(), renewed);
+    // Repeated sync with no further change is a no-op.
+    assert!(!home.sync_renewed_auth());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&user_auth)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
+
+#[test]
+fn isolated_codex_home_skips_sync_when_user_auth_changed_concurrently() {
+    let user = tempfile::tempdir().unwrap();
+    let user_auth = user.path().join("auth.json");
+    std::fs::write(&user_auth, r#"{"tokens":{"access_token":"expired"}}"#).unwrap();
+
+    let home = super::isolated_codex_home(Some(user.path())).unwrap();
+    std::fs::write(
+        home.path().join("auth.json"),
+        r#"{"tokens":{"access_token":"probe-renewed"}}"#,
+    )
+    .unwrap();
+    // Simulate a concurrent `codex login` updating the user's real auth.json.
+    let concurrent = r#"{"tokens":{"access_token":"from-codex-login"}}"#;
+    std::fs::write(&user_auth, concurrent).unwrap();
+
+    assert!(!home.sync_renewed_auth());
+    assert_eq!(std::fs::read_to_string(&user_auth).unwrap(), concurrent);
+}
+
+#[test]
+fn isolated_codex_home_skips_sync_when_renewed_auth_is_not_valid_json_object() {
+    let user = tempfile::tempdir().unwrap();
+    let user_auth = user.path().join("auth.json");
+    let original = r#"{"tokens":{"access_token":"original"}}"#;
+    std::fs::write(&user_auth, original).unwrap();
+
+    let home = super::isolated_codex_home(Some(user.path())).unwrap();
+    for bad in ["", "{truncated", "[]", "null"] {
+        std::fs::write(home.path().join("auth.json"), bad).unwrap();
+        assert!(!home.sync_renewed_auth(), "must reject {bad:?}");
+        assert_eq!(std::fs::read_to_string(&user_auth).unwrap(), original);
+    }
+}
+
+#[test]
+fn isolated_codex_home_skips_sync_when_no_user_auth_existed() {
+    let user = tempfile::tempdir().unwrap();
+    let home = super::isolated_codex_home(Some(user.path())).unwrap();
+    std::fs::write(
+        home.path().join("auth.json"),
+        r#"{"tokens":{"access_token":"probe-created"}}"#,
+    )
+    .unwrap();
+
+    assert!(!home.sync_renewed_auth());
+    assert!(!user.path().join("auth.json").exists());
+}
+
+#[test]
 fn isolated_codex_home_seeds_only_allowlisted_config_scalars() {
     let user = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -2620,6 +2695,37 @@ fn auth_required_detection_recognizes_claude_expired_oauth() {
 }
 
 #[test]
+fn auth_required_detection_recognizes_codex_workspace_config_401() {
+    let message = r#"Internal error: {"details":"failed to load workspace requirements: cloud config: authentication failed (HTTP 401)"}"#;
+    assert!(is_auth_required_error(-32603, message));
+}
+
+#[test]
+fn finish_sets_auth_required_warning_kind_for_auth_rpc_errors() {
+    use crate::model_catalog::ModelWarningKind;
+    let codex_401 = finish(
+        "codex",
+        Err(ProbeError::Rpc(intent_acp::JsonRpcError {
+            code: -32603,
+            message: r#"Internal error: {"details":"failed to load workspace requirements: cloud config: authentication failed (HTTP 401)"}"#.into(),
+            data: None,
+        })),
+    );
+    assert!(codex_401.models.is_none());
+    assert_eq!(codex_401.warning_kind, Some(ModelWarningKind::AuthRequired));
+
+    let non_auth = finish(
+        "codex",
+        Err(ProbeError::Rpc(intent_acp::JsonRpcError {
+            code: -32603,
+            message: "Internal error: unexpected EOF".into(),
+            data: None,
+        })),
+    );
+    assert_eq!(non_auth.warning_kind, None);
+}
+
+#[test]
 fn auth_required_detection_rejects_unrelated_expiry() {
     for message in [
         "Internal error",
@@ -2750,6 +2856,10 @@ fn cursor_outcome_maps_auth_required_and_empty() {
     assert_eq!(
         auth.warning.as_deref(),
         Some("cursor: authentication required")
+    );
+    assert_eq!(
+        auth.warning_kind,
+        Some(crate::model_catalog::ModelWarningKind::AuthRequired)
     );
     let empty = super::cursor_fetch_outcome(Err(super::ProbeError::Empty));
     assert_eq!(empty.warning.as_deref(), Some("cursor: no models reported"));
