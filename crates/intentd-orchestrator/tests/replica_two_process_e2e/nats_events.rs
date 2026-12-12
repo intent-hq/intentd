@@ -129,6 +129,7 @@ impl Pair {
 
     /// Case 5: the fabric is on in both processes, and no fan-out went
     /// through a process-local gate.
+    #[track_caller]
     fn assert_fabric_logs(&self) {
         for orch in [&self.a, &self.b] {
             let text = orch.text();
