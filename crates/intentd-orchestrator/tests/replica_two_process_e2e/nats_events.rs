@@ -13,10 +13,13 @@
 //!    log poll), a client that opted into loss recovery gets
 //!    `events.lost`, and afterwards every client has every durable event
 //!    once, in log order.
-//! 5. Neither log has a process-local gate line for `event_fanout`, nor the
+//! 5. A settings change on the owner reaches the replica at once: the
+//!    owner's `settings:changed` wakes the replica's settings follower,
+//!    well before its poll; with NATS cut, within one poll interval.
+//! 6. Neither log has a process-local gate line for `event_fanout`, nor the
 //!    WARN of a replica without NATS (every test checks it last).
 //!
-//! One test per case (1 to 4). Without `INTENTD_NATS_URL` (each process's
+//! One test per case (1 to 5). Without `INTENTD_NATS_URL` (each process's
 //! in-process fabric), a client sees only its own process's events, and
 //! every one of them fails.
 //!
@@ -140,7 +143,7 @@ impl Pair {
         self.log_order().await
     }
 
-    /// Case 5: the fabric is on in both processes, and no fan-out went
+    /// Case 6: the fabric is on in both processes, and no fan-out went
     /// through a process-local gate.
     #[track_caller]
     fn assert_fabric_logs(&self) {
@@ -620,5 +623,95 @@ async fn a_nats_outage_loses_and_repeats_no_durable_event() {
     }
     pair.assert_fabric_logs();
     drop((on_a, on_b, watchers));
+    pair.stop().await;
+}
+
+/// The replica's log line for each settings revision it adopts.
+const ADOPTED: &str = "adopting settings another process wrote";
+
+/// The replica's settings follower polls this often
+/// (`settings_store_follower::DEFAULT_POLL_INTERVAL`).
+const SETTINGS_POLL: Duration = Duration::from_secs(2);
+
+/// How soon a settings change must reach the replica while NATS is up:
+/// well under one poll, so only the owner's `settings:changed` gets it
+/// there.
+const SETTINGS_WAKE_BOUND: Duration = Duration::from_millis(700);
+
+/// Settings changes per phase. Each change follows the replica's last
+/// adoption at once, so a follower that only polls takes about a full
+/// interval for every one of them.
+const SETTINGS_ROUNDS: u32 = 4;
+
+/// Write `sharing.maxGuestsPerWorkspace = value` through `on_a` (the
+/// owner's client: `settings.update` is owner-only) and return how long the
+/// replica `b` took to adopt it.
+async fn settings_reach_the_replica(on_a: &mut Client, b: &Orch, value: u32) -> Duration {
+    let before = b.text().matches(ADOPTED).count();
+    let started = Instant::now();
+    on_a.ok(
+        "settings.update",
+        json!({ "changes": [{ "path": "sharing.maxGuestsPerWorkspace", "value": value }] }),
+    )
+    .await;
+    tokio::time::timeout(wait(), async {
+        loop {
+            if b.text().matches(ADOPTED).count() > before {
+                return started.elapsed();
+            }
+            // timing-guard: poll interval while waiting for the replica's adoption line
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("orch-b never adopted value {value}:\n{}", b.text()))
+}
+
+/// Case 5: a settings change on the owner reaches the replica through the
+/// owner's `settings:changed` (the follower wakes at once) in well under
+/// the follower's poll interval while NATS is up; with NATS cut, the poll
+/// (and the fabric's log poll) still bring it within one interval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settings_change_on_the_owner_reaches_the_replica_at_once() {
+    let Some(pair) = Pair::start().await else {
+        return;
+    };
+    let _logs = pair.logs();
+    let mut on_a = Client::connect("client-a", &pair.a.socket).await;
+
+    let mut up = Vec::new();
+    for round in 0..SETTINGS_ROUNDS {
+        up.push(settings_reach_the_replica(&mut on_a, &pair.b, 10 + round).await);
+    }
+    eprintln!("settings reached the replica with NATS up after {up:?}");
+    assert!(
+        up.iter().all(|took| *took < SETTINGS_WAKE_BOUND),
+        "with NATS up every change reaches the replica within {SETTINGS_WAKE_BOUND:?} \
+         (the poll is {SETTINGS_POLL:?}): {up:?}"
+    );
+
+    pair.proxy.set_down(true);
+    pair.proxy.cut();
+    for orch in [&pair.a, &pair.b] {
+        orch.logged(DISCONNECTED).await;
+    }
+    let mut down = Vec::new();
+    for round in 0..SETTINGS_ROUNDS {
+        down.push(settings_reach_the_replica(&mut on_a, &pair.b, 20 + round).await);
+    }
+    eprintln!("settings reached the replica with NATS cut after {down:?}");
+    // One poll interval, plus slack for the adoption itself under load.
+    let fallback = SETTINGS_POLL + Duration::from_millis(500);
+    assert!(
+        down.iter().all(|took| *took < fallback),
+        "with NATS cut every change still reaches the replica within {fallback:?}: {down:?}"
+    );
+    pair.proxy.set_down(false);
+    for orch in [&pair.a, &pair.b] {
+        orch.logged_after(DISCONNECTED, CONNECTED).await;
+    }
+
+    pair.assert_fabric_logs();
+    drop(on_a);
     pair.stop().await;
 }
