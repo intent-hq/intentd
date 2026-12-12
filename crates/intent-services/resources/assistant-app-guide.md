@@ -125,6 +125,8 @@ Assistant. Switching tabs keeps the original target. Choose Use current tab
 to change the target within the connected workspace. Clear context omits
 workspace and tab references. Record again to retry.
 You can set a desktop shortcut in the voice panel or leave it empty to disable it.
+The shortcut uses the most recently active Intent workspace window that
+is still open. Pressing it again keeps the current voice draft.
 Older versions may differ.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/components/command-palette-actions.ts; packages/cloudlands-fe/src/routes/(app)/+layout.svelte. -->
