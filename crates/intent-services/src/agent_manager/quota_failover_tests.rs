@@ -1470,6 +1470,52 @@ async fn a_rejected_return_fails_over_and_backs_off() {
     );
 }
 
+/// Home streaming only a Claude Code Fable limit notice before rejecting the
+/// timed return must not announce `provider_returned` or mark home working:
+/// it counts as a failed return, bumps backoff, and fails over to the backup.
+#[intent_test_macros::daemon_test]
+async fn a_rejected_return_streaming_only_a_quota_notice_backs_off_without_announcing_return() {
+    let fable_notice = "You've reached your Fable limit. Switch to another model, or manage \
+        usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue.";
+    let fx = Fixture::new(json!({
+        "promptRpcError": { "code": -32603, "message": format!("Internal error: {fable_notice}") },
+        "promptRpcErrorAttempts": 1,
+        "streamBeforeErrorText": fable_notice,
+        "response": "answered on the backup",
+    }))
+    .await;
+    let first = fx.profile("First", true).await;
+    let past = chrono::Utc::now() - chrono::Duration::minutes(1);
+    fx.away(&first, state_json("claude-code", &first, past, 0))
+        .await;
+
+    let events = fx.send_as_user("hello again").await;
+
+    assert!(of_type(&events, "agent:failed").is_empty(), "{events:#?}");
+    assert_eq!(fx.row().await.provider.as_deref(), Some(first.as_str()));
+    let state = fx.return_state().await.expect("still away");
+    assert_eq!(state.home, "claude-code");
+    assert_eq!(state.backoff_step, 1, "failed return must back off");
+    assert_eq!(state.returning, None);
+    assert!(
+        !fx.mgr
+            .services
+            .provider_quota_cache
+            .is_known_working("claude-code"),
+        "limit-notice text must not mark home as working"
+    );
+    let messages = fx.messages().await;
+    assert!(
+        notices(&messages, "provider_returned").is_empty(),
+        "a rejected return that only printed a limit notice must not write provider_returned: {messages:#?}"
+    );
+    assert_eq!(
+        notices(&messages, "provider_failover").len(),
+        1,
+        "{messages:#?}"
+    );
+}
+
 /// Before the return-after time the conversation stays on the backup.
 #[intent_test_macros::daemon_test]
 async fn no_return_before_the_time() {

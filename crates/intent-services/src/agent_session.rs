@@ -5683,6 +5683,7 @@ impl Services {
                 if !updates_applied
                     && blocks.is_empty()
                     && !matches!(e, AcpError::PromptIdleTimeout(_))
+                    && !intent_acp::is_quota_exceeded(e)
                     && self.remote_switch_pending(agent_id) =>
             {
                 self.fail_remote_failover(workspace_id, agent_id, &e.to_string())
@@ -8281,11 +8282,21 @@ impl Services {
         }
         // A timed return home is announced at home's first output, ahead of
         // it, and the output proves the configuration's quota to every
-        // conversation (PROTOCOL §5.54 backup failover).
-        if matches!(
-            mapped,
-            MappedUpdate::Chunk { .. } | MappedUpdate::ToolCall(_)
-        ) {
+        // conversation (PROTOCOL §5.54 backup failover). Skip empty or
+        // quota-notice-only text chunks (e.g. Claude Code's synthetic limit
+        // message streamed right before its -32603 rejection) so a backup or
+        // returning home that immediately rejects the turn is not prematurely
+        // confirmed or marked working.
+        let confirms_provider_output = match &mapped {
+            MappedUpdate::Chunk {
+                text: Some(t),
+                thought: false,
+                ..
+            } => !crate::quota_failover::is_quota_notice_text(t),
+            MappedUpdate::ToolCall(_) | MappedUpdate::Chunk { .. } => true,
+            _ => false,
+        };
+        if confirms_provider_output {
             if transcript.mark_provider_output_seen() {
                 self.note_provider_working(agent_id);
             }

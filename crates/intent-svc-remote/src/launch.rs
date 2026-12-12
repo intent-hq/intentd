@@ -1945,11 +1945,15 @@ impl RemoteLaunchPort for RemoteLaunch {
             // denylist), on a link that has it; below, the instructions ride
             // the first prompt. `load` rides on a disk resume or a relaunch on
             // the same machine (so `session/load` restores the recorded
-            // provider session); first launches and moves to another machine
-            // omit it to avoid duplicating the system prompt in one frame.
+            // provider session); first launches, moves to another machine, and
+            // remote identity switches (quota failover, timed return home,
+            // model switch) omit it so the node opens a fresh session instead
+            // of reloading the previous account's session alongside head's
+            // replayed history.
             let same_machine_relaunch =
                 view.launched_on.as_deref() == Some(record.node_id.as_str());
-            let load_recorded_session = resumed_from_disk || same_machine_relaunch;
+            let load_recorded_session = (resumed_from_disk || same_machine_relaunch)
+                && !svc.remote_identity_switch_pending(agent_id, &session);
             let session_meta = if protocol >= SESSION_META_PROTOCOL {
                 svc.remote_session_meta(agent_id).await.map(|mut meta| {
                     if !load_recorded_session {
