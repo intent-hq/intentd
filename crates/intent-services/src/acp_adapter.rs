@@ -381,7 +381,7 @@ impl AcpAdapterCommand {
                     env,
                     cwd,
                     npx_dir,
-                    _codex_home: codex_home,
+                    codex_home,
                 }))
             })
             .await
@@ -424,6 +424,15 @@ impl AcpAdapterCommand {
         })
         .await
         .unwrap_or(false)
+    }
+
+    pub(crate) async fn codex_auth_renewed(&self) -> bool {
+        let Some(codex_home) = self.installed.as_ref().and_then(|p| p.codex_home.clone()) else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || codex_home.auth_renewed())
+            .await
+            .unwrap_or(false)
     }
 
     pub(crate) fn probe_session_meta(&self) -> Option<Value> {
@@ -649,7 +658,7 @@ struct PreparedInstalled {
     env: Vec<(OsString, Option<OsString>)>,
     cwd: PathBuf,
     npx_dir: Option<Arc<NpxLaunchDir>>,
-    _codex_home: Option<Arc<tempfile::TempDir>>,
+    codex_home: Option<Arc<crate::provider_models::IsolatedCodexHome>>,
 }
 
 impl PreparedInstalled {
