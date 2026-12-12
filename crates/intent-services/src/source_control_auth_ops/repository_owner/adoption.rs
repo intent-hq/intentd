@@ -680,6 +680,16 @@ impl crate::Services {
         &self,
         guard: GitlabCredentialGuard,
     ) -> Result<()> {
+        if let Some(reason) = self
+            .secrets
+            .forge_quarantine_reason(crate::settings::ForgeCredentialGroup::Gitlab)
+        {
+            tracing::warn!(
+                %reason,
+                "refusing quarantined GitLab credential during repository reconciliation"
+            );
+            return Ok(());
+        }
         let registry = self.settings_registry.as_deref().ok_or_else(unavailable)?;
         let host = self.gitlab_credential_gate.stored_source_host(
             registry,
