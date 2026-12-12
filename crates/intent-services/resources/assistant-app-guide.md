@@ -38,7 +38,9 @@ Selecting a workspace normally opens the conversation in the same
 window. If the window reaches its machine limit, Bench uses another window.
 The sidebar uses the same status markers as workspace tabs. Group by project
 beside Search creates collapsible repository sections. Search also matches
-repository names and direct agent names. Use New section to create a personal
+repository names, machine names, personal sections and direct agent names.
+Type a search and press Enter to open the first result. Use Up and Down to
+focus a different result, or Escape to clear search. Use New section to create a personal
 group. Use the workspace menu to move a workspace into it. You can rename,
 reorder or delete sections. Deleting a section keeps its workspaces.
 In a section menu, Group by title once moves matching workspaces into
