@@ -132,13 +132,22 @@ struct Fabrics {
     fabrics: Mutex<Vec<Registered>>,
     /// The number of the next bus, for its origin.
     next: AtomicU64,
-    /// Bumped on every connect and disconnect, so a reconnect's
-    /// confirmation that comes after the next change is ignored. Held while
-    /// the buses are told of a change, so a late confirmation cannot
-    /// overtake a disconnect.
-    epoch: Mutex<u64>,
+    /// The connection's state as the buses see it. Held while the buses are
+    /// told of a change, so a late confirmation cannot overtake a
+    /// disconnect, and while a new bus takes its first state.
+    link: Mutex<LinkState>,
     /// The connection, once [`NatsLink::connect`] has it.
     client: OnceLock<async_nats::Client>,
+}
+
+#[derive(Default)]
+struct LinkState {
+    /// Bumped on every connect and disconnect, so a reconnect's
+    /// confirmation that comes after the next change is ignored.
+    epoch: u64,
+    /// Connected, and the server has every subscription sent before the
+    /// connection's confirmation: the buses are told they are connected.
+    confirmed: bool,
 }
 
 #[derive(Clone)]
@@ -278,21 +287,23 @@ fn on_event(event: &async_nats::Event, fabrics: &Arc<Fabrics>, state: &watch::Se
     match event {
         async_nats::Event::Connected => {
             tracing::info!("NATS connected");
-            let mut epoch = fabrics.epoch.lock().expect("nats epoch");
-            *epoch += 1;
+            let mut link = fabrics.link.lock().expect("nats link state");
+            link.epoch += 1;
             state.send_replace(true);
             // No client yet: the first connection, before any bus.
             let Some(client) = fabrics.client.get().cloned() else {
+                link.confirmed = true;
                 fabrics.set_connected(true);
                 return;
             };
-            let epoch = *epoch;
+            let epoch = link.epoch;
             intent_core::spawn_daemon(confirm_reconnect(client, Arc::clone(fabrics), epoch));
         }
         async_nats::Event::Disconnected => {
             tracing::warn!("NATS disconnected: polling the event log until it is back");
-            let mut epoch = fabrics.epoch.lock().expect("nats epoch");
-            *epoch += 1;
+            let mut link = fabrics.link.lock().expect("nats link state");
+            link.epoch += 1;
+            link.confirmed = false;
             state.send_replace(false);
             fabrics.set_connected(false);
         }
@@ -327,8 +338,9 @@ async fn confirm_reconnect(client: async_nats::Client, fabrics: Arc<Fabrics>, ep
         ),
     }
     // A disconnect or another reconnect since: that one decides.
-    let current = fabrics.epoch.lock().expect("nats epoch");
-    if *current == epoch {
+    let mut link = fabrics.link.lock().expect("nats link state");
+    if link.epoch == epoch {
+        link.confirmed = true;
         fabrics.set_connected(true);
     }
 }
@@ -352,7 +364,11 @@ pub(crate) async fn start(
     // sent until the server has the subscription (the tail checks place
     // their durable events). While NATS is down the reconnect resubscribes,
     // and the log polls cover the gap.
-    if link.is_connected() {
+    let probe_epoch = {
+        let state = link.fabrics.link.lock().expect("nats link state");
+        link.is_connected().then_some(state.epoch)
+    };
+    if probe_epoch.is_some() {
         let confirmed = server_round_trip(&link.client);
         match tokio::time::timeout(SUBSCRIBE_CONFIRM_WAIT, confirmed).await {
             Ok(Ok(())) => {}
@@ -366,17 +382,24 @@ pub(crate) async fn start(
         }
     }
     let (tx, rx) = mpsc::channel(OUTBOUND_CAPACITY);
-    let fabric = SequencedFabric::new(BROADCAST_CAPACITY, tx, link.is_connected());
     let tenant: Arc<str> = tenant.into();
     let bus = link.fabrics.next.fetch_add(1, Ordering::Relaxed);
     let origin: Arc<str> = format!("{}/{bus}", link.origin).into();
-    link.fabrics.add(Registered {
-        tenant: Arc::clone(&tenant),
-        origin: Arc::clone(&origin),
-        fabric: fabric.downgrade(),
-    });
-    // A state change between `new` and `add` is not lost.
-    fabric.set_connected(link.is_connected());
+    // Connected once the server has this bus's subscription: the
+    // connection's confirmation covers it, or this bus's own round trip on
+    // the same connection did. Otherwise a reconnect's confirmation tells
+    // it later. Taken under the state lock, so no change is lost.
+    let fabric = {
+        let state = link.fabrics.link.lock().expect("nats link state");
+        let connected = state.confirmed || probe_epoch == Some(state.epoch);
+        let fabric = SequencedFabric::new(BROADCAST_CAPACITY, tx, connected);
+        link.fabrics.add(Registered {
+            tenant: Arc::clone(&tenant),
+            origin: Arc::clone(&origin),
+            fabric: fabric.downgrade(),
+        });
+        fabric
+    };
     intent_core::spawn_daemon(receive(
         subscriber,
         fabric.downgrade(),
