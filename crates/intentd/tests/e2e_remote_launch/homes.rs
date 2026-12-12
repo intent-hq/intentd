@@ -963,4 +963,92 @@ async fn an_initial_agent_on_a_machine_home_shares_the_home_checkout_and_runs_se
         !iso_home_work.join("agent.pid").exists(),
         "isolated initial agent must not run in the home checkout"
     );
+
+    // An explicit `workspace.create` `setupScript` overrides `.intent/config.json`
+    // for the shared machine home and still runs only once.
+    let override_log = scratch.path().join("override-setup.log");
+    let before_repo_runs = std::fs::read_to_string(&setup_log)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    id += 1;
+    let overridden = ok(
+        &mut rpc_ws,
+        id,
+        "workspace.create",
+        json!({
+            "repositoryPath": repo.to_string_lossy(),
+            "baseRef": branch,
+            "setupScript": format!("echo explicit >> '{}'", override_log.display()),
+            "initialAgent": {
+                "name": "Developer",
+                "model": "default",
+                "provider": "mock",
+                "prompt": "hello override",
+            },
+        }),
+    )
+    .await;
+    let ov_ws_id = overridden["workspace"]["id"].as_str().unwrap().to_owned();
+    let ov_home_id = overridden["workspace"]["home"]["homeId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ov_agent_id = overridden["initialAgent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ov_work = opened_home(&mut rpc_ws, &mut id, &ov_ws_id, &node_dir, &ov_home_id).await;
+    until(
+        "the overridden initial agent started in the home checkout",
+        || ov_work.join("agent.pid").is_file().then_some(()),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        id += 1;
+        let session = ok(
+            &mut rpc_ws,
+            id,
+            "agent.getSession",
+            json!({ "agentId": ov_agent_id }),
+        )
+        .await;
+        let messages = session["session"]["messages"]
+            .as_array()
+            .or_else(|| session["messages"].as_array())
+            .map(Vec::len)
+            .unwrap_or_default();
+        if messages >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the overridden initial agent turn never settled: {session}"
+        );
+        // timing-guard: poll while the overridden initial agent answers its first turn
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        agent_work(&ov_agent_id).is_none(),
+        "overridden initial agent should still share the machine home"
+    );
+    let override_runs: Vec<String> = std::fs::read_to_string(&override_log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        override_runs,
+        vec!["explicit"],
+        "explicit workspace.create setupScript should run once on the shared home"
+    );
+    let after_repo_runs = std::fs::read_to_string(&setup_log)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        after_repo_runs, before_repo_runs,
+        "repo config setupScript must not run when an explicit workspace.create setupScript overrides it"
+    );
 }

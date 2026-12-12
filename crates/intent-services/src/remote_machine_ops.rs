@@ -351,7 +351,8 @@ impl Services {
     }
 
     /// The workspace's setup script for its home checkout (nodes.md
-    /// "Workspace homes"): the repository's, else the workspace's.
+    /// "Workspace homes"): an execute-only `workspace.create` `setupScript`
+    /// override for this home, else the repository's, else the workspace's.
     ///
     /// # Errors
     ///
@@ -359,8 +360,11 @@ impl Services {
     pub async fn home_setup_command(
         &self,
         workspace_id: &WorkspaceId,
+        home_id: &intent_core::HomeId,
     ) -> Result<Option<intent_core::node_link::SetupCommand>> {
-        self.setup_command_with(workspace_id, None).await
+        let explicit = self.home_setups.setup_override(workspace_id, home_id);
+        self.setup_command_with(workspace_id, explicit.as_deref())
+            .await
     }
 
     async fn setup_command_with(
@@ -467,7 +471,9 @@ impl Services {
 
     /// Record the new workspace's home (when it has one), announce it and open it on its
     /// machine in the background (it opens again at the machine's next
-    /// bind when this fails).
+    /// bind when this fails). An execute-only `explicit_setup_script` from
+    /// `workspace.create` is kept in memory for this home's first open before
+    /// `open_home` can read it.
     ///
     /// # Errors
     ///
@@ -476,6 +482,7 @@ impl Services {
         &self,
         workspace_id: &WorkspaceId,
         home: Option<Box<intent_core::WorkspaceHome>>,
+        explicit_setup_script: Option<&str>,
     ) -> Result<()> {
         let Some(home) = home else {
             return Ok(());
@@ -485,6 +492,10 @@ impl Services {
         // the home"); a cloud home's start is its `starting` state.
         if home.node_id.is_some() {
             self.home_setups.opening(workspace_id, &home.home_id);
+        }
+        if let Some(script) = explicit_setup_script {
+            self.home_setups
+                .set_setup_override(workspace_id, &home.home_id, script);
         }
         self.publish_workspace_home_changed(workspace_id).await;
         let opener = self.clone();

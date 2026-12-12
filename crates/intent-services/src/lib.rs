@@ -25854,7 +25854,14 @@ impl WorkspaceApi for Services {
                     // and this branch never re-runs.
                     boxed_await(|| ensure_spec_note(&store, bus.as_ref(), &ws.id)).await?;
                     let has_home = home.is_some();
-                    boxed_await(|| services.record_workspace_home(&ws.id, home)).await?;
+                    boxed_await(|| {
+                        services.record_workspace_home(
+                            &ws.id,
+                            home,
+                            explicit_setup_script.as_deref(),
+                        )
+                    })
+                    .await?;
                     // Daemon-owned initial-agent orchestration (§5.1): when the
                     // request carries an `initialAgent`, always create the agent
                     // row (reference parity: `workspace.service.ts` persists the
