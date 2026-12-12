@@ -283,7 +283,9 @@ async fn the_paired_runner_is_not_a_row_of_the_ordered_list() {
             .iter()
             .map(|row| {
                 let mut key = row.clone();
-                key.as_object_mut().unwrap().remove("name");
+                let obj = key.as_object_mut().unwrap();
+                obj.remove("name");
+                obj.remove("role");
                 key
             })
             .collect()
@@ -291,7 +293,9 @@ async fn the_paired_runner_is_not_a_row_of_the_ordered_list() {
 
     let listed = backend.call("order", json!({})).await.unwrap();
     assert_eq!(keys(&listed), [local.clone(), studio.clone()], "{listed}");
-    let walk = crate::order::walk_order(&backend.services).await.unwrap();
+    let walk = crate::order::walk_order(&backend.services, false)
+        .await
+        .unwrap();
     assert_eq!(
         walk.len(),
         2,

@@ -10,11 +10,12 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 
 use intent_core::machine_load::{
-    rank_by_load, MachineStrategy, RowLoad, MACHINE_STRATEGY_STATE_KEY,
+    walk_order_for_strategy, MachineStrategy, RowLoad, MACHINE_STRATEGY_STATE_KEY,
 };
 use intent_core::machine_order::{
-    names_exactly, ordered, parse_saved, MachineOrderKey, MachineOrderRow, MachineOrderRows,
-    MACHINE_ORDER_STATE_KEY, ORDER_STALE_CODE,
+    names_exactly, ordered_with_roles, parse_saved, parse_saved_roles, role_entries, without_role,
+    MachineOrderKey, MachineOrderRow, MachineOrderRows, MachineRole, MachineRoleEntry,
+    MACHINE_ORDER_STATE_KEY, MACHINE_ROLES_STATE_KEY, ORDER_STALE_CODE,
 };
 use intent_core::{Error, Result};
 use intent_services::feature_api::Services;
@@ -34,7 +35,17 @@ pub(crate) async fn lock(svc: &Services) -> tokio::sync::MutexGuard<'_, ()> {
     }
 }
 
-/// The ordered list now.
+/// The saved role overrides.
+async fn saved_roles(svc: &Services) -> Result<HashMap<MachineOrderKey, MachineRole>> {
+    Ok(parse_saved_roles(
+        svc.store()
+            .get_setting(MACHINE_ROLES_STATE_KEY)
+            .await?
+            .as_deref(),
+    ))
+}
+
+/// The ordered list now, with each row's effective role.
 ///
 /// # Errors
 ///
@@ -46,7 +57,8 @@ pub async fn current(svc: &Services) -> Result<Vec<MachineOrderRow>> {
             .await?
             .as_deref(),
     );
-    Ok(ordered(&saved, &rows(svc).await?))
+    let roles = saved_roles(svc).await?;
+    Ok(ordered_with_roles(&saved, &roles, &rows(svc).await?))
 }
 
 /// The paired local runner's machine id. It is where "This computer" runs
@@ -93,19 +105,45 @@ pub async fn strategy(svc: &Services) -> Result<MachineStrategy> {
 }
 
 /// The rows a placement without a machine tries, in the saved strategy's
-/// order: the user's order, or under `leastBusy` ranked by each row's load
-/// now.
+/// order and respecting each row's [`MachineRole`]: when `include_on_request`
+/// is false, `OnRequest` rows are excluded; when true (platform-constrained),
+/// they are included after `Auto` and `Overflow`.
 ///
 /// # Errors
 ///
 /// When the store cannot be read.
-pub async fn walk_order(svc: &Services) -> Result<Vec<MachineOrderKey>> {
-    let keys: Vec<MachineOrderKey> = current(svc).await?.into_iter().map(|row| row.key).collect();
-    if strategy(svc).await? != MachineStrategy::LeastBusy {
-        return Ok(keys);
+pub async fn walk_order(svc: &Services, include_on_request: bool) -> Result<Vec<MachineOrderKey>> {
+    let pairs: Vec<(MachineOrderKey, MachineRole)> = current(svc)
+        .await?
+        .into_iter()
+        .map(|row| (row.key, row.role))
+        .collect();
+    let chosen = strategy(svc).await?;
+    if chosen != MachineStrategy::LeastBusy {
+        return Ok(walk_order_for_strategy(
+            chosen,
+            &pairs,
+            include_on_request,
+            |_| None,
+        ));
     }
     let loads = row_loads(svc).await?;
-    Ok(rank_by_load(&keys, |key| loads.get(key).copied()))
+    Ok(walk_order_for_strategy(
+        chosen,
+        &pairs,
+        include_on_request,
+        |key| loads.get(key).copied(),
+    ))
+}
+
+/// The effective role of "This computer" (`MachineOrderKey::Local`), or
+/// [`MachineRole::Auto`] when no override is saved.
+pub(crate) async fn local_role(svc: &Services) -> Result<MachineRole> {
+    let roles = saved_roles(svc).await?;
+    Ok(roles
+        .get(&MachineOrderKey::Local)
+        .copied()
+        .unwrap_or(MachineRole::Auto))
 }
 
 /// The load of each row whose load is known now: "This computer" and the
@@ -153,6 +191,46 @@ pub(crate) async fn set_strategy(svc: &Services, params: &Value) -> Result<Value
     Ok(json!({ "order": list, "strategy": chosen }))
 }
 
+/// `remoteMachines.setRole`: save `auto`, `overflow`, or `onRequest` for one
+/// current row of the list, then announce the list with its strategy.
+pub(crate) async fn set_role(svc: &Services, params: &Value) -> Result<Value> {
+    let raw_row = params
+        .get("row")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| Error::InvalidParams("row is required and must be an object".into()))?;
+    let row: MachineOrderKey = serde_json::from_value(raw_row.clone())
+        .map_err(|error| Error::InvalidParams(format!("row: {error}")))?;
+    let chosen: MachineRole = params
+        .get("role")
+        .filter(|value| value.is_string())
+        .ok_or_else(|| Error::InvalidParams("role is required and must be a string".into()))
+        .and_then(|value| {
+            serde_json::from_value(value.clone()).map_err(|_| {
+                Error::InvalidParams("role must be \"auto\", \"overflow\", or \"onRequest\"".into())
+            })
+        })?;
+    let _turn = lock(svc).await;
+    let now = current(svc).await?;
+    if !now.iter().any(|item| item.key == row) {
+        return Err(Error::remote_machine(
+            false,
+            "The machine list changed; reload it and try again.",
+            json!({ "code": ORDER_STALE_CODE, "order": now }),
+        ));
+    }
+    let mut roles = saved_roles(svc).await?;
+    if chosen == MachineRole::default_for(&row) {
+        roles.remove(&row);
+    } else {
+        roles.insert(row, chosen);
+    }
+    save_roles(svc, &roles).await?;
+    let list = current(svc).await?;
+    let strategy = strategy(svc).await?;
+    publish_list(svc, &list, strategy).await;
+    Ok(json!({ "order": list, "strategy": strategy }))
+}
+
 /// `remoteMachines.setOrder`: the whole list, naming exactly the current
 /// rows, else `order-stale` with the current list.
 pub(crate) async fn set_order(svc: &Services, params: &Value) -> Result<Value> {
@@ -164,13 +242,15 @@ pub(crate) async fn set_order(svc: &Services, params: &Value) -> Result<Value> {
         .map_err(|error| Error::InvalidParams(format!("order: {error}")))?;
     let _turn = lock(svc).await;
     let rows = rows(svc).await?;
-    let now = ordered(
+    let roles = saved_roles(svc).await?;
+    let now = ordered_with_roles(
         &parse_saved(
             svc.store()
                 .get_setting(MACHINE_ORDER_STATE_KEY)
                 .await?
                 .as_deref(),
         ),
+        &roles,
         &rows,
     );
     if !names_exactly(&order, &now) {
@@ -195,8 +275,17 @@ async fn save(svc: &Services, order: &[MachineOrderKey]) -> Result<()> {
         .await
 }
 
-/// Drop a removed machine or entry from the saved order, so a later add of
-/// the same id is appended at the end, then announce the list.
+async fn save_roles(svc: &Services, roles: &HashMap<MachineOrderKey, MachineRole>) -> Result<()> {
+    let encoded = serde_json::to_string(&role_entries(roles))
+        .map_err(|error| Error::Internal(format!("machine roles: {error}")))?;
+    svc.store()
+        .set_setting(MACHINE_ROLES_STATE_KEY, &encoded)
+        .await
+}
+
+/// Drop a removed machine or entry from the saved order and saved roles, so a
+/// later add of the same id is appended at the end with its default role, then
+/// announce the list.
 pub(crate) async fn forget(svc: &Services, removed: &MachineOrderKey) {
     let _turn = lock(svc).await;
     let pruned = svc
@@ -215,6 +304,15 @@ pub(crate) async fn forget(svc: &Services, removed: &MachineOrderKey) {
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "machine order: could not read the saved order"),
     }
+    match saved_roles(svc).await {
+        Ok(roles) if roles.contains_key(removed) => {
+            if let Err(error) = save_roles(svc, &without_role(&roles, removed)).await {
+                tracing::warn!(%error, "machine roles: could not drop a removed row");
+            }
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "machine roles: could not read the saved roles"),
+    }
     announce(svc).await;
 }
 
@@ -224,44 +322,47 @@ pub(crate) async fn publish(svc: &Services) {
     announce(svc).await;
 }
 
-/// Merge a transferred runner order and/or strategy into this host's current
-/// rows atomically under [`lock`] and announce the updated list.
+/// Merge a transferred runner order, strategy, and/or roles into this host's
+/// current rows atomically under [`lock`] and announce the updated list.
 pub(crate) async fn apply_transfer_order(
     svc: &Services,
     incoming_order: Option<&[MachineOrderKey]>,
     incoming_strategy: Option<MachineStrategy>,
+    incoming_roles: Option<&[MachineRoleEntry]>,
     cloud_id_map: &HashMap<String, String>,
-) -> Result<(bool, bool)> {
+) -> Result<(bool, bool, bool)> {
     let _turn = lock(svc).await;
     let mut order_applied = false;
     let mut strategy_applied = false;
+    let mut roles_applied = false;
+
+    let current_rows = current(svc).await?;
+    let valid_keys: Vec<MachineOrderKey> = current_rows.iter().map(|row| row.key.clone()).collect();
+    let map_key = |key: &MachineOrderKey| match key {
+        MachineOrderKey::Local => MachineOrderKey::Local,
+        MachineOrderKey::Machine { node_id } => MachineOrderKey::Machine {
+            node_id: node_id.clone(),
+        },
+        MachineOrderKey::Cloud { cloud_machine_id } => MachineOrderKey::Cloud {
+            cloud_machine_id: cloud_id_map
+                .get(cloud_machine_id)
+                .cloned()
+                .unwrap_or_else(|| cloud_machine_id.clone()),
+        },
+    };
 
     if let Some(incoming) = incoming_order {
         if !incoming.is_empty() {
-            let current_rows = current(svc).await?;
-            let valid_keys: Vec<MachineOrderKey> =
-                current_rows.iter().map(|row| row.key.clone()).collect();
             let mut merged: Vec<MachineOrderKey> = Vec::with_capacity(valid_keys.len());
             for key in incoming {
-                let mapped = match key {
-                    MachineOrderKey::Local => MachineOrderKey::Local,
-                    MachineOrderKey::Machine { node_id } => MachineOrderKey::Machine {
-                        node_id: node_id.clone(),
-                    },
-                    MachineOrderKey::Cloud { cloud_machine_id } => MachineOrderKey::Cloud {
-                        cloud_machine_id: cloud_id_map
-                            .get(cloud_machine_id)
-                            .cloned()
-                            .unwrap_or_else(|| cloud_machine_id.clone()),
-                    },
-                };
+                let mapped = map_key(key);
                 if valid_keys.contains(&mapped) && !merged.contains(&mapped) {
                     merged.push(mapped);
                 }
             }
-            for key in valid_keys {
-                if !merged.contains(&key) {
-                    merged.push(key);
+            for key in &valid_keys {
+                if !merged.contains(key) {
+                    merged.push(key.clone());
                 }
             }
             if !merged.is_empty() {
@@ -278,8 +379,31 @@ pub(crate) async fn apply_transfer_order(
         strategy_applied = true;
     }
 
+    if let Some(entries) = incoming_roles {
+        if !entries.is_empty() {
+            let mut roles = saved_roles(svc).await?;
+            let mut changed = false;
+            for entry in entries {
+                let mapped = map_key(&entry.row);
+                if !valid_keys.contains(&mapped) {
+                    continue;
+                }
+                if entry.role == MachineRole::default_for(&mapped) {
+                    roles.remove(&mapped);
+                } else {
+                    roles.insert(mapped, entry.role);
+                }
+                changed = true;
+            }
+            if changed {
+                save_roles(svc, &roles).await?;
+                roles_applied = true;
+            }
+        }
+    }
+
     announce(svc).await;
-    Ok((order_applied, strategy_applied))
+    Ok((order_applied, strategy_applied, roles_applied))
 }
 
 async fn announce(svc: &Services) {

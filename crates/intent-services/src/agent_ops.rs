@@ -7163,10 +7163,14 @@ impl Services {
     {
         use intent_core::machine_order::MachineOrderKey;
         use intent_core::placement::{AgentPlacement, AgentPlatform, PlacementTarget};
-        let order = self.ports.remote_launch().machine_order(self).await?;
+        let constrained = constraints.constrains_platform();
+        let order = self
+            .ports
+            .remote_launch()
+            .machine_order(self, constrained)
+            .await?;
         let mut first_refusal = None;
         let mut local_disabled = false;
-        let constrained = constraints.constrains_platform();
         for key in order {
             let row = format!("{key:?}");
             let placement = match key {

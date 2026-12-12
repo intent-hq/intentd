@@ -390,6 +390,7 @@ remoteMachines.order guest=refused member=allowed chat=none
 remoteMachines.refresh guest=refused member=refused chat=none
 remoteMachines.remove guest=refused member=refused chat=none
 remoteMachines.setOrder guest=refused member=refused chat=none
+remoteMachines.setRole guest=refused member=refused chat=none
 remoteMachines.setStrategy guest=refused member=refused chat=none
 remoteMachines.transferExport guest=refused member=refused chat=none
 remoteMachines.transferImport guest=refused member=refused chat=none

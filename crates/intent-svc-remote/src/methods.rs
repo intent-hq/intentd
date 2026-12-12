@@ -167,6 +167,7 @@ pub(crate) async fn call(
         "models" => models(feature, svc, &params).await,
         "order" => crate::order::order(svc).await,
         "setOrder" => crate::order::set_order(svc, &params).await,
+        "setRole" => crate::order::set_role(svc, &params).await,
         "setStrategy" => crate::order::set_strategy(svc, &params).await,
         "add" => add(feature, svc, &params).await,
         "claim" => crate::claim::claim(feature, svc, &params).await,

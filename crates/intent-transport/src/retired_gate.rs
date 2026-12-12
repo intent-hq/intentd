@@ -426,6 +426,7 @@ pub(crate) const RETIRED_UNGATED_METHODS: &[&str] = &[
     "remoteMachines.refresh",
     "remoteMachines.remove",
     "remoteMachines.setOrder",
+    "remoteMachines.setRole",
     "remoteMachines.setStrategy",
     "remoteMachines.transferExport",
     "remoteMachines.transferImport",

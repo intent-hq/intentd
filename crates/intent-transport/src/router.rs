@@ -2681,6 +2681,7 @@ async fn remote_machines_methods(
         "remoteMachines.refresh" => remote_machines(api, "refresh", params).await,
         "remoteMachines.order" => remote_machines(api, "order", params).await,
         "remoteMachines.setOrder" => remote_machines(api, "setOrder", params).await,
+        "remoteMachines.setRole" => remote_machines(api, "setRole", params).await,
         "remoteMachines.setStrategy" => remote_machines(api, "setStrategy", params).await,
         "remoteMachines.transferExport" => remote_machines(api, "transferExport", params).await,
         "remoteMachines.transferImport" => remote_machines(api, "transferImport", params).await,

@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use intent_core::machine_load::MachineStrategy;
-use intent_core::machine_order::MachineOrderKey;
+use intent_core::machine_order::{MachineOrderKey, MachineRoleEntry};
 use intent_core::machines::{
     CloudMachineSize, RemoteMachineState, CLOUD_PROVIDER_AGENT37, CLOUD_PROVIDER_E2B,
     CLOUD_PROVIDER_KINDS, CLOUD_PROVIDER_NORTHFLANK, CLOUD_PROVIDER_VERCEL,
@@ -200,10 +200,14 @@ pub(crate) async fn export(
         cloud_entries.push(Value::Object(entry));
     }
 
-    let order: Vec<MachineOrderKey> = crate::order::current(svc)
-        .await?
-        .into_iter()
-        .map(|row| row.key)
+    let current = crate::order::current(svc).await?;
+    let order: Vec<MachineOrderKey> = current.iter().map(|row| row.key.clone()).collect();
+    let roles: Vec<MachineRoleEntry> = current
+        .iter()
+        .map(|row| MachineRoleEntry {
+            row: row.key.clone(),
+            role: row.role,
+        })
         .collect();
     let strategy = crate::order::strategy(svc).await?;
 
@@ -214,6 +218,7 @@ pub(crate) async fn export(
         "cloudEntries": cloud_entries,
         "order": order,
         "strategy": strategy,
+        "roles": roles,
     }))
 }
 
@@ -539,10 +544,15 @@ pub(crate) async fn import(
         .get("strategy")
         .filter(|v| v.is_string())
         .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let (order_applied, strategy_applied) = crate::order::apply_transfer_order(
+    let incoming_roles: Option<Vec<MachineRoleEntry>> = params
+        .get("roles")
+        .filter(|v| v.is_array())
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let (order_applied, strategy_applied, roles_applied) = crate::order::apply_transfer_order(
         svc,
         incoming_order.as_deref(),
         incoming_strategy,
+        incoming_roles.as_deref(),
         &cloud_id_map,
     )
     .await?;
@@ -552,6 +562,7 @@ pub(crate) async fn import(
         "cloudEntries": cloud_results,
         "orderApplied": order_applied,
         "strategyApplied": strategy_applied,
+        "rolesApplied": roles_applied,
     });
 
     if let Some(saved_hosts) = params.get("savedHosts").filter(|v| v.is_array()) {

@@ -376,6 +376,7 @@ remoteMachines.order
 remoteMachines.refresh
 remoteMachines.remove
 remoteMachines.setOrder
+remoteMachines.setRole
 remoteMachines.setStrategy
 remoteMachines.transferExport
 remoteMachines.transferImport

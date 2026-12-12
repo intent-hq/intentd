@@ -244,6 +244,9 @@ pub(crate) fn with_runtime_capabilities(
                 // `remoteMachines.setStrategy`: the walk may rank the
                 // list by load (`leastBusy`).
                 capabilities["machineStrategy"] = json!(1);
+                // `remoteMachines.setRole`: per-row role (`auto`, `overflow`,
+                // `onRequest`) on the ordered machine list.
+                capabilities["machineRoles"] = json!(1);
                 // `isolated: true` on create routes: never a shared
                 // checkout (nodes.md "Isolated sub-agents").
                 capabilities["isolatedPlacement"] = json!(1);

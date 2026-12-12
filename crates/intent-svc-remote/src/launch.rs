@@ -799,6 +799,7 @@ async fn machines_availability(svc: &Services) -> Result<PlatformAvailability> {
 struct ExposedMachines<'a> {
     svc: &'a Services,
     feature: &'a crate::RemoteFeature,
+    include_on_request: bool,
 }
 
 /// What a failed refresh means for placement: a version gap, a revoked
@@ -829,7 +830,7 @@ impl PlacementMachines for ExposedMachines<'_> {
     /// hour old).
     fn machines(&self) -> BoxFuture<'_, Result<Vec<ExposedMachine>>> {
         Box::pin(async move {
-            let mut rows = ranked_machines(self.svc).await?;
+            let mut rows = ranked_machines(self.svc, self.include_on_request).await?;
             for row in &mut rows {
                 let attached = self
                     .feature
@@ -861,10 +862,35 @@ impl PlacementMachines for ExposedMachines<'_> {
 
 /// The exposed machines in the walk's order (the ordered machine list,
 /// ranked by load under `leastBusy`); a machine the list does not name yet
-/// keeps its `addedAt` place at the end.
-pub(crate) async fn ranked_machines(svc: &Services) -> Result<Vec<ExposedMachine>> {
+/// keeps its `addedAt` place at the end. When `include_on_request` is false,
+/// exposed machines with role `onRequest` (and the backend's local runner when
+/// `"local"` has role `onRequest`) are omitted.
+pub(crate) async fn ranked_machines(
+    svc: &Services,
+    include_on_request: bool,
+) -> Result<Vec<ExposedMachine>> {
     let mut rows = svc.store().list_exposed_machines().await?;
-    let order = crate::order::walk_order(svc).await?;
+    let order = crate::order::walk_order(svc, include_on_request).await?;
+    if !include_on_request {
+        let local_runner = crate::order::local_runner_id(svc);
+        let local_is_on_request = local_runner.is_some()
+            && crate::order::local_role(svc).await?
+                == intent_core::machine_order::MachineRole::OnRequest;
+        let current = crate::order::current(svc).await?;
+        rows.retain(|row| {
+            if local_runner.as_deref() == Some(row.id.as_str()) {
+                return !local_is_on_request;
+            }
+            !current.iter().any(|item| {
+                item.role == intent_core::machine_order::MachineRole::OnRequest
+                    && matches!(
+                        &item.key,
+                        intent_core::machine_order::MachineOrderKey::Machine { node_id }
+                            if node_id == &row.id
+                    )
+            })
+        });
+    }
     let rank = |id: &str| {
         order.iter().position(|key| {
             matches!(key, intent_core::machine_order::MachineOrderKey::Machine { node_id } if node_id == id)
@@ -1267,7 +1293,11 @@ impl RemoteLaunchPort for RemoteLaunch {
             if let Some(view) = crate::cloud::admit(feature, svc, placement, needs).await? {
                 return Ok(view);
             }
-            let source = ExposedMachines { svc, feature };
+            let source = ExposedMachines {
+                svc,
+                feature,
+                include_on_request: placement.node_id.is_some() || placement.constrains_platform(),
+            };
             let request = PlacementRequest {
                 placement,
                 provider: &needs.provider,
@@ -1351,8 +1381,9 @@ impl RemoteLaunchPort for RemoteLaunch {
     fn machine_order<'a>(
         &'a self,
         svc: &'a Services,
+        include_on_request: bool,
     ) -> BoxFuture<'a, Result<Vec<intent_core::machine_order::MachineOrderKey>>> {
-        Box::pin(crate::order::walk_order(svc))
+        Box::pin(crate::order::walk_order(svc, include_on_request))
     }
 
     fn place_sub_agent<'a>(

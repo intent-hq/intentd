@@ -379,6 +379,7 @@ read remoteMachines.order
 mutating remoteMachines.refresh
 mutating remoteMachines.remove
 mutating remoteMachines.setOrder
+mutating remoteMachines.setRole
 mutating remoteMachines.setStrategy
 forbidden-to-agent remoteMachines.transferExport
 forbidden-to-agent remoteMachines.transferImport

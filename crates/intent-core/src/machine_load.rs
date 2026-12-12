@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::machine_order::MachineOrderKey;
+use crate::machine_order::{MachineOrderKey, MachineRole};
 use crate::node_link::HostResources;
 
 /// The settings-table key holding the saved strategy.
@@ -122,26 +122,58 @@ impl RowLoad {
     }
 }
 
-/// `order` ranked for [`MachineStrategy::LeastBusy`]: rows with known load
-/// that are not busy (by pressure, in steps of 10 points, then by slots in
-/// use), then rows whose load is unknown, then cloud entries (a fresh
-/// sandbox each), then busy rows (by pressure, then slots). Each group keeps
-/// the user's order on ties. `load` gives a row's load, `None`
-/// when it is unknown; it is not asked for cloud entries.
+/// `order` ranked for [`MachineStrategy::LeastBusy`] using each key's default
+/// [`MachineRole`].
 #[must_use]
 pub fn rank_by_load<F>(order: &[MachineOrderKey], load: F) -> Vec<MachineOrderKey>
 where
     F: Fn(&MachineOrderKey) -> Option<RowLoad>,
 {
-    let mut ranked: Vec<((u8, u32, u32), &MachineOrderKey)> = order
+    let rows: Vec<(MachineOrderKey, MachineRole)> = order
         .iter()
-        .map(|key| {
-            let rank = match key {
-                MachineOrderKey::Cloud { .. } => (2, 0, 0),
-                _ => match load(key) {
-                    Some(row) if row.is_busy() => (3, row.pressure(), row.slots_percent()),
+        .map(|key| (key.clone(), MachineRole::default_for(key)))
+        .collect();
+    rank_by_load_with_roles(&rows, false, load)
+}
+
+/// `rows` ranked for [`MachineStrategy::LeastBusy`]: `Auto` non-busy, `Auto`
+/// unknown load, `Overflow` non-busy, `Overflow` unknown load, `Overflow`
+/// cloud entries (burst before busy machines), `Auto` busy, `Overflow` busy.
+/// When `include_on_request` is false (unconstrained placement), `OnRequest`
+/// rows are excluded; when true (platform-constrained placement), `OnRequest`
+/// rows follow in the same load order. Each group keeps the user's order on
+/// ties. `load` is not asked for cloud entries.
+#[must_use]
+pub fn rank_by_load_with_roles<F>(
+    rows: &[(MachineOrderKey, MachineRole)],
+    include_on_request: bool,
+    load: F,
+) -> Vec<MachineOrderKey>
+where
+    F: Fn(&MachineOrderKey) -> Option<RowLoad>,
+{
+    let mut ranked: Vec<((u8, u32, u32), &MachineOrderKey)> = rows
+        .iter()
+        .filter(|(_, role)| include_on_request || *role != MachineRole::OnRequest)
+        .map(|(key, role)| {
+            let rank = match (role, key) {
+                (MachineRole::Auto, MachineOrderKey::Cloud { .. }) => (0, 0, 0),
+                (MachineRole::Auto, _) => match load(key) {
+                    Some(row) if row.is_busy() => (5, row.pressure(), row.slots_percent()),
                     Some(row) => (0, row.pressure() / PRESSURE_STEP, row.slots_percent()),
                     None => (1, 0, 0),
+                },
+                (MachineRole::Overflow, MachineOrderKey::Cloud { .. }) => (4, 0, 0),
+                (MachineRole::Overflow, _) => match load(key) {
+                    Some(row) if row.is_busy() => (6, row.pressure(), row.slots_percent()),
+                    Some(row) => (2, row.pressure() / PRESSURE_STEP, row.slots_percent()),
+                    None => (3, 0, 0),
+                },
+                (MachineRole::OnRequest, MachineOrderKey::Cloud { .. }) => (9, 0, 0),
+                (MachineRole::OnRequest, _) => match load(key) {
+                    Some(row) if row.is_busy() => (10, row.pressure(), row.slots_percent()),
+                    Some(row) => (7, row.pressure() / PRESSURE_STEP, row.slots_percent()),
+                    None => (8, 0, 0),
                 },
             };
             (rank, key)
@@ -149,6 +181,40 @@ where
         .collect();
     ranked.sort_by_key(|(rank, _)| *rank);
     ranked.into_iter().map(|(_, key)| key.clone()).collect()
+}
+
+/// The rows a placement walk tries for `strategy`, honoring each row's
+/// [`MachineRole`]. Under [`MachineStrategy::Order`], `Auto` and `Overflow`
+/// keep the user's order; `OnRequest` rows are excluded when
+/// `include_on_request` is false and appended in user order when true.
+#[must_use]
+pub fn walk_order_for_strategy<F>(
+    strategy: MachineStrategy,
+    rows: &[(MachineOrderKey, MachineRole)],
+    include_on_request: bool,
+    load: F,
+) -> Vec<MachineOrderKey>
+where
+    F: Fn(&MachineOrderKey) -> Option<RowLoad>,
+{
+    match strategy {
+        MachineStrategy::LeastBusy => rank_by_load_with_roles(rows, include_on_request, load),
+        MachineStrategy::Order => {
+            let mut out: Vec<MachineOrderKey> = rows
+                .iter()
+                .filter(|(_, role)| *role != MachineRole::OnRequest)
+                .map(|(key, _)| key.clone())
+                .collect();
+            if include_on_request {
+                out.extend(
+                    rows.iter()
+                        .filter(|(_, role)| *role == MachineRole::OnRequest)
+                        .map(|(key, _)| key.clone()),
+                );
+            }
+            out
+        }
+    }
 }
 
 #[cfg(test)]

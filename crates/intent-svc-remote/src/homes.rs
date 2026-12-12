@@ -138,15 +138,24 @@ pub(crate) async fn choose_home(
         }
     }
     let mut too_old_only = None;
-    for row in crate::order::current(svc).await? {
-        let node_id = match row.key {
-            MachineOrderKey::Machine { node_id } => node_id,
+    let listed = crate::order::current(svc).await?;
+    let preferred = listed
+        .iter()
+        .filter(|row| row.role != intent_core::machine_order::MachineRole::OnRequest)
+        .chain(
+            listed
+                .iter()
+                .filter(|row| row.role == intent_core::machine_order::MachineRole::OnRequest),
+        );
+    for row in preferred {
+        let node_id = match &row.key {
+            MachineOrderKey::Machine { node_id } => node_id.as_str(),
             MachineOrderKey::Cloud { cloud_machine_id } => {
-                return Ok(crate::cloud::home::new_home(&cloud_machine_id, &row.name));
+                return Ok(crate::cloud::home::new_home(cloud_machine_id, &row.name));
             }
             MachineOrderKey::Local => continue,
         };
-        match machine_candidate(svc, &node_id).await {
+        match machine_candidate(svc, node_id).await {
             Candidate::Home(home) => return Ok(home),
             Candidate::TooOld(required) => {
                 too_old_only.get_or_insert(required);

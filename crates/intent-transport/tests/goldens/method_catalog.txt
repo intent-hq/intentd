@@ -398,6 +398,7 @@ router remoteMachines.order
 router remoteMachines.refresh
 router remoteMachines.remove
 router remoteMachines.setOrder
+router remoteMachines.setRole
 router remoteMachines.setStrategy
 router remoteMachines.transferExport
 router remoteMachines.transferImport
