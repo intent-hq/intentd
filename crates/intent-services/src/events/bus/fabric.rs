@@ -64,6 +64,17 @@ pub(crate) type RawSubscription = (
 /// must never send them off the process. The machine home-record tap
 /// ([`super::EventBus::subscribe_home_records`]) is not on the fabric at
 /// all; it stays an in-process channel on the bus.
+///
+/// Local-only loses nothing a client could receive today: both lanes'
+/// recipients (`events.subscribe`'s monitor recipient, `chat.subscribe`'s
+/// history recipient) come from the native repository wire, which needs the
+/// store's repository lifecycle observer, and a Postgres store (every
+/// process of a multi-process tenant) refuses it; `chat.subscribe` is also
+/// refused on a replica. Pinned by the orchestrator's
+/// `replica_mode::no_process_of_a_postgres_tenant_has_a_monitor_recipient`.
+/// Two changes need these lanes carried across processes first, with the
+/// receiving process re-checking authority itself: enabling the repository
+/// lifecycle observer on Postgres, or serving `chat.subscribe` on a replica.
 pub(crate) trait EventFabric: Send + Sync + 'static {
     /// Put one envelope on the ring for every live receiver.
     fn publish(&self, envelope: Arc<BroadcastEvent>);
