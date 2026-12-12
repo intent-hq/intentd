@@ -2553,7 +2553,7 @@ fn build_bounded_reply_json(
             (message_seqs, &[])
         };
 
-    let (kept_seqs, stage_oa, stage_om) = bound_reply_messages(
+    let (kept_seqs, stage_activity, stage_prefix_omitted) = bound_reply_messages(
         start_seq,
         end_seq,
         candidate_seqs,
@@ -2565,7 +2565,7 @@ fn build_bounded_reply_json(
 
     // Recompute `omittedMessages` over the FULL `message_seqs` (including any pre-folded
     // tool-only rows) so `messageCount` and `endSeq` never undercount or leave gaps.
-    let omitted_messages = if stage_om.is_some() {
+    let omitted_messages = if stage_prefix_omitted.is_some() {
         let (omitted_end_seq, omitted_count) = if let Some(&first_kept_seq) = kept_seqs.first() {
             let count = message_seqs.iter().filter(|&&s| s < first_kept_seq).count();
             let end = message_seqs
@@ -2587,42 +2587,58 @@ fn build_bounded_reply_json(
         None
     };
 
-    // Rebuild `omittedActivity` from pre-folded + Stage-1 omitted tool-only rows strictly
-    // after `first_kept_seq` (guaranteeing zero data loss AND strict disjointness from
-    // `omittedMessages`).
+    // Rebuild `omittedActivity` from pre-folded + Stage-1 omitted tool-only rows.
+    // Subsumption against `om.end_seq` applies ONLY when Stage 2 actually emitted
+    // `omittedMessages`; when `omittedMessages` is `None`, all pre-folded tool-only
+    // rows must remain represented in `omittedActivity` even if only 1 authored row
+    // is retained inline.
     let omitted_activity = if pre_folded_seqs.is_empty() {
-        stage_oa
-    } else if kept_seqs.len() <= 1 {
-        None
+        stage_activity
+    } else if let Some(ref om) = omitted_messages {
+        if kept_seqs.len() <= 1 {
+            None
+        } else {
+            let kept_set: HashSet<i64> = kept_seqs.iter().copied().collect();
+            let mut tool_seqs: Vec<i64> = pre_folded_seqs
+                .iter()
+                .copied()
+                .filter(|&s| s > om.end_seq)
+                .collect();
+            if stage_activity.is_some() {
+                for &s in candidate_seqs {
+                    if s > om.end_seq
+                        && !kept_set.contains(&s)
+                        && is_tool_only_map.get(&s).copied().unwrap_or(false)
+                    {
+                        tool_seqs.push(s);
+                    }
+                }
+            }
+            tool_seqs.sort_unstable();
+            tool_seqs.dedup();
+            (!tool_seqs.is_empty()).then(|| OmittedSeqRange {
+                start_seq: tool_seqs[0],
+                end_seq: *tool_seqs.last().expect("non-empty"),
+                message_count: tool_seqs.len(),
+            })
+        }
     } else {
-        let first_kept_seq = kept_seqs[0];
-        let kept_set: HashSet<i64> = kept_seqs.iter().copied().collect();
-        let mut tool_seqs: Vec<i64> = pre_folded_seqs
-            .iter()
-            .copied()
-            .filter(|&s| s > first_kept_seq)
-            .collect();
-        if stage_oa.is_some() {
+        let mut tool_seqs: Vec<i64> = pre_folded_seqs.to_vec();
+        if stage_activity.is_some() {
+            let kept_set: HashSet<i64> = kept_seqs.iter().copied().collect();
             for &s in candidate_seqs {
-                if s > first_kept_seq
-                    && !kept_set.contains(&s)
-                    && is_tool_only_map.get(&s).copied().unwrap_or(false)
-                {
+                if !kept_set.contains(&s) && is_tool_only_map.get(&s).copied().unwrap_or(false) {
                     tool_seqs.push(s);
                 }
             }
         }
         tool_seqs.sort_unstable();
         tool_seqs.dedup();
-        if tool_seqs.is_empty() {
-            None
-        } else {
-            Some(OmittedSeqRange {
-                start_seq: tool_seqs[0],
-                end_seq: *tool_seqs.last().expect("non-empty"),
-                message_count: tool_seqs.len(),
-            })
-        }
+        (!tool_seqs.is_empty()).then(|| OmittedSeqRange {
+            start_seq: tool_seqs[0],
+            end_seq: *tool_seqs.last().expect("non-empty"),
+            message_count: tool_seqs.len(),
+        })
     };
 
     let mut retained_vals: Vec<Value> = kept_seqs
@@ -3433,5 +3449,154 @@ mod tests {
                 v
             }
         }
+    }
+
+    #[test]
+    fn build_bounded_reply_json_preserves_prefolded_activity_with_and_without_omitted_messages() {
+        let agent = AgentId::from("a1");
+        let make_msg = |seq: i64, text: &str| AgentMessage {
+            id: format!("m-{seq}"),
+            agent_id: agent.clone(),
+            seq,
+            role: "assistant".to_string(),
+            content: json!([{ "type": "text", "text": text }]),
+            metadata: None,
+            app_message_id: None,
+            author: None,
+            created_at: "2026-12-12T00:00:00Z".to_string(),
+        };
+
+        // Case A: 70 prefolded tool-only rows (1..=70) + 1 authored final answer (71) fitting under budget.
+        let all_seqs_a: Vec<i64> = (1..=71).collect();
+        let mut msg_by_seq_a = HashMap::new();
+        msg_by_seq_a.insert(71, make_msg(71, "Final answer"));
+        let mut is_tool_a = HashMap::new();
+        for s in 1..=70 {
+            is_tool_a.insert(s, true);
+        }
+        is_tool_a.insert(71, false);
+        let mut prefolded_a = HashMap::new();
+        prefolded_a.insert("reply-a".to_string(), (vec![71], (1..=70).collect()));
+
+        let res_a = build_bounded_reply_json(
+            "reply-a",
+            1,
+            71,
+            None,
+            None,
+            &all_seqs_a,
+            None,
+            None,
+            None,
+            70,
+            0,
+            None,
+            &msg_by_seq_a,
+            &is_tool_a,
+            &prefolded_a,
+            10_000,
+            false,
+        );
+        assert!(res_a.get("omittedMessages").is_none());
+        assert_eq!(res_a["omittedActivity"]["startSeq"], 1);
+        assert_eq!(res_a["omittedActivity"]["endSeq"], 70);
+        assert_eq!(res_a["omittedActivity"]["messageCount"], 70);
+        assert_eq!(res_a["messages"].as_array().unwrap().len(), 1);
+
+        // Case B: Authored rows at 1, 31, 60, 65 with prefolded tool-only rows elsewhere;
+        // budget keeps only 60 and 65 -> omittedMessages covers 1..=59 (59 rows) and
+        // omittedActivity retains post-prefix tool rows 61..=64 (4 rows).
+        let all_seqs_b: Vec<i64> = (1..=65).collect();
+        let big = "x".repeat(4_000);
+        let small = "y".repeat(500);
+        let mut msg_by_seq_b = HashMap::new();
+        msg_by_seq_b.insert(1, make_msg(1, &big));
+        msg_by_seq_b.insert(31, make_msg(31, &big));
+        msg_by_seq_b.insert(60, make_msg(60, &small));
+        msg_by_seq_b.insert(65, make_msg(65, &small));
+        let authored = [1_i64, 31, 60, 65];
+        let mut is_tool_b = HashMap::new();
+        let mut folded_b = Vec::new();
+        for s in 1..=65 {
+            let is_t = !authored.contains(&s);
+            is_tool_b.insert(s, is_t);
+            if is_t {
+                folded_b.push(s);
+            }
+        }
+        let mut prefolded_b = HashMap::new();
+        prefolded_b.insert("reply-b".to_string(), (authored.to_vec(), folded_b));
+
+        let res_b = build_bounded_reply_json(
+            "reply-b",
+            1,
+            65,
+            None,
+            None,
+            &all_seqs_b,
+            None,
+            None,
+            None,
+            61,
+            0,
+            None,
+            &msg_by_seq_b,
+            &is_tool_b,
+            &prefolded_b,
+            2_500,
+            false,
+        );
+        assert_eq!(res_b["omittedMessages"]["startSeq"], 1);
+        assert_eq!(res_b["omittedMessages"]["endSeq"], 59);
+        assert_eq!(res_b["omittedMessages"]["messageCount"], 59);
+        assert_eq!(res_b["omittedActivity"]["startSeq"], 61);
+        assert_eq!(res_b["omittedActivity"]["endSeq"], 64);
+        assert_eq!(res_b["omittedActivity"]["messageCount"], 4);
+        assert_eq!(res_b["messages"].as_array().unwrap().len(), 2);
+
+        // Case C: 68 leading tool-only rows (1..=68) + 2 retained authored rows (69, 71)
+        // with tool-only row 70 between them, fitting under budget (no stage-2 omission):
+        // omittedMessages is None and omittedActivity preserves all 69 folded tool rows (1..=70).
+        let all_seqs_c: Vec<i64> = (1..=71).collect();
+        let mut msg_by_seq_c = HashMap::new();
+        msg_by_seq_c.insert(69, make_msg(69, "First authored"));
+        msg_by_seq_c.insert(71, make_msg(71, "Second authored"));
+        let authored_c = [69_i64, 71];
+        let mut is_tool_c = HashMap::new();
+        let mut folded_c = Vec::new();
+        for s in 1..=71 {
+            let is_t = !authored_c.contains(&s);
+            is_tool_c.insert(s, is_t);
+            if is_t {
+                folded_c.push(s);
+            }
+        }
+        let mut prefolded_c = HashMap::new();
+        prefolded_c.insert("reply-c".to_string(), (authored_c.to_vec(), folded_c));
+
+        let res_c = build_bounded_reply_json(
+            "reply-c",
+            1,
+            71,
+            None,
+            None,
+            &all_seqs_c,
+            None,
+            None,
+            None,
+            69,
+            0,
+            None,
+            &msg_by_seq_c,
+            &is_tool_c,
+            &prefolded_c,
+            10_000,
+            false,
+        );
+        assert!(res_c.get("omittedMessages").is_none());
+        assert_eq!(res_c["omittedActivity"]["startSeq"], 1);
+        assert_eq!(res_c["omittedActivity"]["endSeq"], 70);
+        assert_eq!(res_c["omittedActivity"]["messageCount"], 69);
+        assert_eq!(res_c["messages"].as_array().unwrap().len(), 2);
     }
 }
