@@ -73,6 +73,9 @@ distinguish workspaces when multiple hosts are listed.
 Rows keep their place until you switch workspaces. Then unread workspaces
 appear first in each section. Each group
 sorts by your last message to a top-level agent, newest first.
+In a personal section, clear search and choose Move up or Move down
+in a workspace menu to set a manual order within the read or unread group.
+Choose Most recent first in the section menu to reset the order.
 Until message times load, workspaces with unknown times follow known ones
 in reverse creation order.
 Older messages without author information count as yours.
@@ -117,7 +120,8 @@ shortcut. The expanded sidebar still shows both tools.
 With chat on the left and just a browser or terminal panel on the right,
 choose Collapse panel in the right header to hide it. Use Unzoom Panel
 in chat to bring it back. In a narrow window the focused browser or
-terminal covers chat. Widen the window to see both again.
+terminal covers chat. Widen the window to see both again. If you are typing in chat,
+revealing the terminal keeps the keyboard in chat.
 With multiple panels open, select Zoom Panel in a Bench panel header to
 hide the other panels without closing their tabs. Select Unzoom Panel to
 restore the split.
