@@ -528,3 +528,72 @@ async fn an_envelope_for_another_tenant_is_dropped() {
     intruder.flush().await.unwrap();
     assert_eq!(take(&mut b_rx, 1).await, ["ok@remote"]);
 }
+
+/// After a reconnect, the client resends the subscription on its own, and
+/// it can reach the server after another process's transient envelope
+/// (here a delaying proxy holds it back). That envelope never comes, so
+/// the reconnect's lost marker must come after it: placed once the server
+/// confirms the resubscribe, not on the `Connected` callback, where the
+/// baseline reset would hide the gap from the next envelope.
+#[tokio::test]
+async fn a_transient_envelope_in_the_resubscribe_window_is_received_or_reported() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let proxy = FaultProxy::start(server.addr()).await;
+    let log = Arc::new(FakeLog::default());
+    let tenant = tenant();
+    let a = start(log.clone(), &link(&server.url(), "proc-a").await, &tenant)
+        .await
+        .unwrap();
+    let b_link = link(&proxy.url(), "proc-b").await;
+    let b = start(log.clone(), &b_link, &tenant).await.unwrap();
+    let (mut b_rx, ..) = b.receiver();
+    a.publish(transient("before"));
+    assert_eq!(take(&mut b_rx, 1).await, ["before@remote"]);
+
+    proxy.set_down(true);
+    proxy.cut();
+    wait_connected(&b_link, false).await;
+    let delay = Duration::from_millis(300);
+    proxy.set_delay(delay);
+    proxy.set_down(false);
+    wait_connected(&b_link, true).await;
+    // Well inside the delayed resubscribe; the old marker is placed by now.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut earlier = Vec::new();
+    while let Ok(envelope) = b_rx.try_recv() {
+        earlier.push(label(&envelope));
+    }
+    a.publish(transient("window"));
+
+    // The server has the resubscribe by then; with the fix the marker shows
+    // the round trip is done.
+    tokio::time::sleep(delay * 4).await;
+    let mut later = Vec::new();
+    if !earlier.iter().any(|seen| seen == "LOST") {
+        while !later.iter().any(|seen| seen == "LOST") {
+            let envelope = tokio::time::timeout(wait(), b_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no marker after {earlier:?} / {later:?}"))
+                .expect("ring open");
+            later.push(label(&envelope));
+        }
+    }
+    a.publish(transient("after"));
+    while !later.iter().any(|seen| seen == "after@remote") {
+        let envelope = tokio::time::timeout(wait(), b_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no `after` in {earlier:?} / {later:?}"))
+            .expect("ring open");
+        later.push(label(&envelope));
+    }
+    let after = position(&later, "after");
+    assert!(
+        later[..after]
+            .iter()
+            .any(|seen| seen == "window@remote" || seen == "LOST"),
+        "`window` neither arrived nor was reported by a marker after it: \
+         before its publish {earlier:?}, after it {later:?}"
+    );
+}
