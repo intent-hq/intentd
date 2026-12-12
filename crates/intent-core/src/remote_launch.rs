@@ -707,7 +707,7 @@ pub fn sub_agent_notice(
         // also for a cloud sandbox that starts after.
         None if work.workspace => "starts from its parent's last commit".to_owned(),
         // A new sandbox: its copy is taken when it starts, not at create.
-        None if view.is_unlinked() => "starts from its parent's commits as they are when its sandbox starts (the parent's machine is asked to push them then)".to_owned(),
+        None if view.is_unlinked() => "starts from its parent's commits as they are when its sandbox starts (the parent's checkout is pushed then), or the workspace's last commit if the parent has pushed none".to_owned(),
         // Not copied yet, or the parent had pushed nothing.
         None => "starts from its parent's last pushed commit, or the workspace's last commit if the parent has pushed none".to_owned(),
     };
@@ -758,7 +758,7 @@ pub fn child_start_note(
             view.base_commit.get(..12).unwrap_or(&view.base_commit)
         ),
         None if !work.workspace && view.is_unlinked() => {
-            " as they were when your sandbox started".to_owned()
+            " as they were when your sandbox started (or the workspace's last commit if it had pushed none)".to_owned()
         }
         None => String::new(),
     };
