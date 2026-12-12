@@ -139,7 +139,9 @@ setting affects all browser tabs. It does not recover a page already lost.
 Use the microphone in Bench to review a voice request before sending it to
 Assistant. Switching tabs keeps the original target. Choose Use current tab
 to change the target within the connected workspace. Clear context omits
-workspace and tab references. Record again to retry.
+workspace and tab references. If the tab closes, the agent retires or the
+workspace is archived, Bench blocks sending with that context. Clear it
+or select a current tab before retrying. Record again to retry audio capture.
 You can set a desktop shortcut in the voice panel or leave it empty to disable it.
 The shortcut uses the most recently active Intent workspace window that
 is still open. Pressing it again keeps the current voice draft.
