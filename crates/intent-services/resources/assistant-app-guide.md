@@ -51,6 +51,9 @@ Choose Mute in Bench in a workspace menu to hide routine unread activity
 and followed updates. The workspace stays visible. Needs me still shows
 requests and approvals. Unmute to resume the previous follow setting.
 This does not mark messages read or change desktop notifications.
+Choose Snooze 1 hour in a workspace menu to pause routine unread indicators
+and followed updates. Requests and approvals stay in Needs me. Choose
+Bring back to end the pause early. Follow and mute settings stay unchanged.
 With search cleared, use a personal section menu to follow or mute its
 current workspaces together. A mixed setting turns on for all. Select it
 again to clear it for all. Undo restores the previous individual settings.
