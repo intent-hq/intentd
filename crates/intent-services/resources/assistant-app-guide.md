@@ -180,7 +180,8 @@ closes, the agent is unavailable or pending deletion, or the workspace is archiv
 or select a current tab before retrying. Record again to retry audio capture.
 You can set a desktop shortcut in the voice panel or leave it empty to disable it.
 The shortcut uses the most recently active Intent workspace window that
-is still open. Pressing it again keeps the current voice draft.
+is still open. If minimized, the window reopens and the review labels the
+source as Last active context. Pressing it again keeps the current voice draft.
 If the saved shortcut is unavailable at startup, open Assistant shortcut
 to replace it or clear the field and save.
 Older versions may differ.
