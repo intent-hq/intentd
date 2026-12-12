@@ -85,6 +85,9 @@ impl Pair {
         let fabric = [(NATS_URL_ENV, nats_url.as_str())];
         let a = Orch::start(&url, dir.path(), "orch-a", &fabric);
         a.logged("serving the tenant").await;
+        // Serving starts degraded when NATS takes over 2 s: wait for it, or
+        // a transient event sent before the link is up never arrives.
+        a.logged(CONNECTED).await;
         let b = Orch::start(
             &url,
             dir.path(),
@@ -96,6 +99,7 @@ impl Pair {
             ],
         );
         b.logged("serving the tenant as a replica").await;
+        b.logged(CONNECTED).await;
         Some(Self {
             base,
             database,
@@ -127,6 +131,15 @@ impl Pair {
         .expect("read the log")
     }
 
+    /// The log once a sentinel note, created through `client` after every
+    /// other write, is in it. A client that has the sentinel has read past
+    /// any late repeat of an earlier event, so [`Watcher::has_exactly`]
+    /// sees the repeat.
+    async fn settled_log(&self, client: &mut Client) -> Vec<String> {
+        create_note(client, &self.ws, "sentinel").await;
+        self.log_order().await
+    }
+
     /// Case 5: the fabric is on in both processes, and no fan-out went
     /// through a process-local gate.
     #[track_caller]
@@ -145,6 +158,11 @@ impl Pair {
             assert!(
                 gate_lines.is_empty(),
                 "{}: event fan-out reached a process-local gate: {gate_lines:?}",
+                orch.instance
+            );
+            assert!(
+                !text.contains("NATS is not reachable yet"),
+                "{} started without NATS:\n{text}",
                 orch.instance
             );
             assert!(
@@ -463,9 +481,9 @@ async fn both_clients_see_the_durable_events_in_log_order() {
     let ws = pair.ws.clone();
     let note_a = create_note(&mut on_a, &ws, "From A").await;
     let note_b = create_note(&mut on_b, &ws, "From B").await;
-    let (on_a, on_b) = concurrent_burst(&ws, on_a, on_b, (&note_a, &note_b), "burst").await;
-    let log = pair.log_order().await;
-    assert_eq!(log.len(), 2 + 2 * BURST, "{log:?}");
+    let (mut on_a, on_b) = concurrent_burst(&ws, on_a, on_b, (&note_a, &note_b), "burst").await;
+    let log = pair.settled_log(&mut on_a).await;
+    assert_eq!(log.len(), 2 + 2 * BURST + 1, "{log:?}");
     watch_a.has_exactly(&log).await;
     watch_b.has_exactly(&log).await;
 
@@ -588,11 +606,12 @@ async fn a_nats_outage_loses_and_repeats_no_durable_event() {
             })
             .await;
     }
-    let (on_a, on_b) = concurrent_burst(&ws, on_a, on_b, (&note_a, &note_b), "after").await;
+    let (on_a, mut on_b) = concurrent_burst(&ws, on_a, on_b, (&note_a, &note_b), "after").await;
 
-    // Every client has every durable event once, in log order.
-    let log = pair.log_order().await;
-    assert_eq!(log.len(), 2 + 2 * (2 * BURST + 1), "{log:?}");
+    // Every client has every durable event once, in log order (the
+    // sentinel, from the replica this time, closes the stream).
+    let log = pair.settled_log(&mut on_b).await;
+    assert_eq!(log.len(), 2 + 2 * (2 * BURST + 1) + 1, "{log:?}");
     for watcher in &mut watchers {
         watcher.has_exactly(&log).await;
     }
