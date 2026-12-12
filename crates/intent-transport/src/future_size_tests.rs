@@ -38,7 +38,9 @@ use crate::context::CapturedFrame;
 use crate::host::{handle_with_host_environment, HostMethod, HostRequest};
 use crate::host_ops::provider_discovery_op;
 use crate::reverse::{PrimaryReverseRegistry, ReverseChannel, ReverseTransport};
-use crate::router::{dispatch, gated_dispatch, handle_message, prepare_message};
+use crate::router::{
+    dispatch_future_size, gated_dispatch_future_size, handle_message, prepare_message,
+};
 use crate::rpc_limit::RpcLimiter;
 
 /// `host::handle_with_host_environment` (measured `6_552` bytes).
@@ -95,8 +97,8 @@ fn host_and_router_dispatcher_future_sizes_stay_within_budget() {
         &exec_runtime,
     ));
     let discovery_op = size_of_val(&provider_discovery_op(HashMap::new()));
-    let router_dispatch = size_of_val(&dispatch(&NoopApi, "workspace.list", &params));
-    let router_gated = size_of_val(&gated_dispatch(&NoopApi, "workspace.list", &params, false));
+    let router_dispatch = dispatch_future_size(&NoopApi, "workspace.list", &params);
+    let router_gated = gated_dispatch_future_size(&NoopApi, "workspace.list", &params, false);
     let router_prepare = size_of_val(&prepare_message(&NoopApi, "{}"));
     let router_handle = size_of_val(&handle_message(&NoopApi, "{}"));
 
