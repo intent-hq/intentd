@@ -56,6 +56,9 @@ current workspaces together. A mixed setting turns on for all. Select it
 again to clear it for all. Undo restores the previous individual settings.
 Workspaces added later keep their own settings.
 Unread text becomes bold immediately.
+On the Unread page, newly unread workspaces appear below the existing
+list. Reopen Unread to sort by your latest messages. Machine names help
+distinguish workspaces when multiple hosts are listed.
 Rows keep their place until you switch workspaces. Then unread workspaces
 appear first in each section. Each group
 sorts by your last message to a top-level agent, newest first.
