@@ -6359,10 +6359,23 @@ pub struct GitAgentCommitResult {
     pub hash: String,
     pub files: Vec<String>,
     pub file_count: i64,
-    /// A remote agent's commit only: whether its machine pushed the commit
-    /// to the backend before answering.
+    /// A remote agent's commit only: where the commit was when its machine
+    /// answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pushed: Option<bool>,
+    pub saved_to: Option<CommitSavedTo>,
+}
+
+/// Where a remote agent's `ws.git.commit` left the commit. Neither place is
+/// the forge: the helper never pushes to the GitHub or GitLab branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommitSavedTo {
+    /// The machine copied it to the workspace's store on the backend (the
+    /// agent's `head` ref).
+    WorkspaceStore,
+    /// That copy failed or ran out of time: only the agent's checkout on
+    /// its machine has the commit.
+    MachineOnly,
 }
 
 /// `git.checkMergeConflicts` result, mirroring the TS `ws.git.checkMergeConflicts`
