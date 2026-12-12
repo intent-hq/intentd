@@ -109,7 +109,9 @@ button in a workspace panel to create an agent when available. Closing a
 tab leaves the agent intact. Search and reopen shortcuts include active direct
 chats and their direct forks. Choose an agent name after the open tabs
 to reopen its tab. You can also focus that name and press Enter.
-Switching agents keeps the open tabs in place.
+Switching agents keeps the open tabs in place. With a closable agent tab
+focused, press Delete or Ctrl+Backspace (Command+Backspace on Mac) to close
+it without retiring the agent.
 With a workspace panel tab focused, use Left and Right to move focus,
 or Home and End to reach the first and last tabs. Press Enter or Space
 to open the focused tab. Use Alt+Shift+Left or Alt+Shift+Right to move
