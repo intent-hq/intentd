@@ -226,6 +226,47 @@ async fn a_started_bus_misses_no_envelope_on_a_slow_path_to_the_server() {
     assert_eq!(take(&mut b_rx, 2).await, ["a-delta@remote", "a1@remote"]);
 }
 
+/// A client subscribed to all the fabric's subjects takes the confirmation
+/// request, so the server never answers it: the bus starts after the wait
+/// and receives as usual.
+#[tokio::test]
+async fn a_bus_starts_without_the_confirmation_when_another_client_takes_the_request() {
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let tenant = tenant();
+    let listener = async_nats::connect(server.url()).await.unwrap();
+    let mut all = listener.subscribe("intentd.ev.v1.>").await.unwrap();
+    // The server's own answer shows it has the listener's subscription.
+    let unserved = listener.request("unserved", "".into()).await.unwrap_err();
+    assert_eq!(unserved.kind(), async_nats::RequestErrorKind::NoResponders);
+    let b = start(
+        Arc::new(FakeLog::default()),
+        &link(&server.url(), "proc-b").await,
+        &tenant,
+    )
+    .await
+    .unwrap();
+    // The request came after the subscribe on `b`'s connection, so the
+    // server has `b`'s subscription once the listener holds the request.
+    let taken = tokio::time::timeout(wait(), all.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        taken.subject.starts_with("intentd.ev.v1.q_"),
+        "{}",
+        taken.subject
+    );
+    let (mut b_rx, ..) = b.receiver();
+    let envelope = wire::encode("other", 1, &tenant, &event("ok"), None, true).unwrap();
+    listener
+        .publish(wire::subject(&tenant), envelope.into())
+        .await
+        .unwrap();
+    assert_eq!(take(&mut b_rx, 1).await, ["ok@remote"]);
+}
+
 /// Two buses of one tenant on one connection (a replica that claimed its
 /// tenant keeps serving beside the new owner): `no_echo` keeps NATS from
 /// returning their envelopes, so they hand them to each other in process,
@@ -353,7 +394,7 @@ async fn an_oversize_durable_envelope_goes_as_a_reference() {
     let tenant = tenant();
     let spy = async_nats::connect(server.url()).await.unwrap();
     let mut wire = spy.subscribe(wire::subject(&tenant)).await.unwrap();
-    spy.flush().await.unwrap();
+    server_round_trip(&spy).await.unwrap();
     let a = start(log.clone(), &link(&server.url(), "proc-a").await, &tenant)
         .await
         .unwrap();
