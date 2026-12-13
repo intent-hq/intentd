@@ -34,8 +34,9 @@ Under Window → Startup view (Experimental), Restore last views keeps each
 window’s previous view. Default or Bench sets the first regular window’s
 view on this computer. Both opens the other view on the same machine if
 it is missing. Other saved windows stay open. Older versions may differ.
-With no
-workspace selected it opens Assistant where available. Unread lists unread agent
+With no workspace selected, Bench opens Assistant where available. Choose
+Assistant to return to it from a workspace. While another workspace loads,
+a loading indicator replaces the previous panel. Unread lists unread agent
 chats without filtering the workspace sidebar. When creation is available,
 use the plus beside Search to open New Workspace on the current machine.
 The plus in the agent tab bar creates an agent. Open Settings at the bottom of
