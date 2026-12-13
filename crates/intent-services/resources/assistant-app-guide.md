@@ -1048,7 +1048,12 @@ checked as before, so a row that can't take the agent is skipped. With **Least b
 Workspace **Runner** picker lists **Auto (least busy)** first and preselects it, unless a runner was
 chosen there before. **Start on** for a proposed workspace lists it too, but keeps the proposing
 agent's own place preselected when the proposal names one. Picking a specific runner always starts
-the agent there. Older versions may differ. A backend started as an
+the agent there. Each runner row's menu also sets its **Runner role**: **Automatic** (default for
+machines and the host itself), **Overflow** (default for cloud entries — bursts when automatic
+runners are busy under **Least busy**, and follows list order under **Use runner order**), or **On
+request** (skipped by general automatic placement, while still matching platform-constrained or
+explicit requests). Members can open a row's menu to see its role read-only; older apps without role
+controls keep the daemon's defaults. Older versions may differ. A backend started as an
 orchestrator (`intentd serve --orchestrator`, experimental) runs every agent on those
 machines: its list has no **This computer** row, and **Settings → Providers** shows only
 the enable switches and profiles, with no **Test** button and no sign-in status. On an
