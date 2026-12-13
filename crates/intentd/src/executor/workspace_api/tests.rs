@@ -217,6 +217,71 @@ async fn git_commit_commits_the_agents_work_in_its_worktree() {
     );
 }
 
+/// The reply names where the commit is, and never calls it pushed: the
+/// helper does not push to the forge, and an agent read `pushed: true` as
+/// "on the GitHub branch" when the branch did not exist there.
+#[tokio::test]
+async fn git_commit_says_where_the_commit_was_saved() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    if intent_providers::resolve_on_path("git").is_none() {
+        eprintln!("skipping: git not on PATH");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet"]);
+    let commit = async |server: &WorkspaceMcpServer, name: &str| {
+        std::fs::write(dir.path().join(name), name).unwrap();
+        ok_json(
+            call(
+                server,
+                &format!(
+                    r#"return JSON.stringify(await ws.git.commit("{name}", {{ userRequested: true }}));"#
+                ),
+            )
+            .await,
+        )
+    };
+
+    let reaches_backend = Arc::new(AtomicBool::new(true));
+    let push: PushNow = {
+        let reaches_backend = reaches_backend.clone();
+        Arc::new(move |_| {
+            let reached = reaches_backend.load(Ordering::SeqCst);
+            Box::pin(async move { reached })
+        })
+    };
+    let pushing = server_with_setup(
+        &agent(),
+        &workspace(),
+        dir.path(),
+        (&gates(), None),
+        (HeadLink::default(), Some(push)),
+    )
+    .unwrap();
+    let copied = commit(&pushing, "copied.txt").await;
+    assert_eq!(copied["savedTo"], json!("workspaceStore"), "{copied}");
+    assert_eq!(copied.get("pushed"), None, "{copied}");
+
+    reaches_backend.store(false, Ordering::SeqCst);
+    let kept = commit(&pushing, "kept.txt").await;
+    assert_eq!(kept["savedTo"], json!("machineOnly"), "{kept}");
+    assert_eq!(kept["hash"], json!(git(dir.path(), &["rev-parse", "HEAD"])));
+    assert_eq!(kept.get("pushed"), None, "{kept}");
+
+    let unpushing = server(
+        &agent(),
+        &workspace(),
+        dir.path(),
+        &gates(),
+        HeadLink::default(),
+    )
+    .unwrap();
+    let plain = commit(&unpushing, "plain.txt").await;
+    assert_eq!(plain.get("savedTo"), None, "{plain}");
+    assert_eq!(plain.get("pushed"), None, "{plain}");
+}
+
 /// Hide the host's global and system git config and any inherited identity
 /// env, so only the repo's own config and the launch decide. Nextest runs
 /// each test in its own process.

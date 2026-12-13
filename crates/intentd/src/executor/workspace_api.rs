@@ -35,8 +35,8 @@ use intent_core::remote_launch::workspace_api::{
 };
 use intent_core::settings_file::AgentFeaturesSettings;
 use intent_core::{
-    AgentId, BoxFuture, Error, GitAgentCommitResult, NoteId, Result, TurnAttachment, Workspace,
-    WorkspaceApi, WorkspaceGitRootId, WorkspaceId,
+    AgentId, BoxFuture, CommitSavedTo, Error, GitAgentCommitResult, NoteId, Result, TurnAttachment,
+    Workspace, WorkspaceApi, WorkspaceGitRootId, WorkspaceId,
 };
 use intent_services::feature_api::file_ops;
 use intent_services::secret_requests::{exec_with_secrets, remote_unavailable, HeldSecrets};
@@ -1055,7 +1055,11 @@ impl WorkspaceApi for NodeApi {
                 // Its own task, so the push still finishes when the
                 // script's budget ends first.
                 let task = intent_core::caller::spawn_with_current_caller(push(*budget));
-                result.pushed = Some(task.await.unwrap_or(false));
+                result.saved_to = Some(if task.await.unwrap_or(false) {
+                    CommitSavedTo::WorkspaceStore
+                } else {
+                    CommitSavedTo::MachineOnly
+                });
             }
             Ok(result)
         })
@@ -1155,7 +1159,7 @@ fn commit(
         hash,
         file_count: i64::try_from(files.len()).unwrap_or(i64::MAX),
         files,
-        pushed: None,
+        saved_to: None,
     })
 }
 

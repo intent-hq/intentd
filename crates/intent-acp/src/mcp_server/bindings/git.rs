@@ -87,8 +87,8 @@ async fn commit(
         "files": r.files,
         "fileCount": r.file_count,
     });
-    if let Some(pushed) = r.pushed {
-        out["pushed"] = json!(pushed);
+    if let Some(saved_to) = r.saved_to {
+        out["savedTo"] = json!(saved_to);
     }
     Ok(out)
 }
