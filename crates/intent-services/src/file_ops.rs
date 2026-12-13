@@ -270,6 +270,34 @@ fn io_err(e: &std::io::Error) -> Error {
     Error::Internal(e.to_string())
 }
 
+/// The OS error number of a missing path where no `io::Error` carries one.
+const ENOENT: i32 = 2;
+
+/// [`io_err`] for an operation on the file `path`: a missing path reads as
+/// [`Error::PathNotFound`].
+fn path_err(path: &str) -> impl Fn(std::io::Error) -> Error + '_ {
+    not_found_err(path, false)
+}
+
+/// [`path_err`] for a listing of the folder `path`.
+fn folder_err(path: &str) -> impl Fn(std::io::Error) -> Error + '_ {
+    not_found_err(path, true)
+}
+
+fn not_found_err(path: &str, folder: bool) -> impl Fn(std::io::Error) -> Error + '_ {
+    move |e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Error::PathNotFound {
+                path: path.to_owned(),
+                folder,
+                os_error: e.raw_os_error().unwrap_or(ENOENT),
+            }
+        } else {
+            io_err(&e)
+        }
+    }
+}
+
 /// Resolve an attachment-registry `stored_path` against the canonical root
 /// with the within-workspace guard — shared by the `getAttachment` copy path
 /// and the `getAttachmentInfo` exists-probe so a tampered row can never read
@@ -289,7 +317,7 @@ pub fn resolve_attachment_source(canonical_root: &str, stored_path: &str) -> Res
 )]
 pub fn read(root: &str, path: &str) -> Result<Value> {
     let full = resolve_within(root, path)?;
-    let content = std::fs::read_to_string(&full).map_err(|e: std::io::Error| io_err(&e))?;
+    let content = std::fs::read_to_string(&full).map_err(path_err(path))?;
     Ok(Value::String(content))
 }
 
@@ -322,7 +350,7 @@ pub(crate) fn read_chunk(root: &str, path: &str, offset: u64, length: u64) -> Re
     }
     validate_chunk_length(length)?;
     let full = resolve_within(root, path)?;
-    let md = std::fs::metadata(&full).map_err(|e: std::io::Error| io_err(&e))?;
+    let md = std::fs::metadata(&full).map_err(path_err(path))?;
     if md.is_dir() {
         return Err(Error::InvalidParams(format!(
             "path is a directory — file.readChunk serves regular files: {path}"
@@ -1014,7 +1042,7 @@ fn sha256_hex(reader: &mut impl std::io::Read) -> std::io::Result<String> {
 pub fn list(root: &str, path: &str) -> Result<Value> {
     let full = resolve_within(root, path)?;
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(&full).map_err(|e: std::io::Error| io_err(&e))? {
+    for entry in std::fs::read_dir(&full).map_err(folder_err(path))? {
         let entry = entry.map_err(|e: std::io::Error| io_err(&e))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let kind = if entry
@@ -1051,7 +1079,7 @@ fn join_rel(base: &str, name: &str) -> String {
 pub(crate) fn tree(root: &str, path: &str) -> Result<Value> {
     let full = resolve_within(root, path)?;
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(&full).map_err(|e: std::io::Error| io_err(&e))? {
+    for entry in std::fs::read_dir(&full).map_err(folder_err(path))? {
         let entry = entry.map_err(|e: std::io::Error| io_err(&e))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let is_directory = entry
@@ -1072,14 +1100,18 @@ pub(crate) fn tree(root: &str, path: &str) -> Result<Value> {
 pub fn delete(root: &str, path: &str) -> Result<Value> {
     let full = resolve_within(root, path)?;
     if !full.exists() {
-        return Err(Error::Internal(format!("File not found: {path}")));
+        return Err(Error::PathNotFound {
+            path: path.to_owned(),
+            folder: false,
+            os_error: ENOENT,
+        });
     }
     if full.is_dir() {
         return Err(Error::Internal(format!(
             "Cannot delete directory with this method: {path}"
         )));
     }
-    std::fs::remove_file(&full).map_err(|e: std::io::Error| io_err(&e))?;
+    std::fs::remove_file(&full).map_err(path_err(path))?;
     Ok(json!({ "ok": true, "path": path, "deleted": true }))
 }
 
@@ -1290,6 +1322,36 @@ mod tests {
         }
     }
 
+    /// A missing file names its path and reads as "file not found", not as
+    /// an internal error with the OS text (the intent1 re-test read
+    /// "internal error: No such file or directory (os error 2)"). Its code
+    /// stays -32603, the file-op convention.
+    #[test]
+    fn a_missing_file_is_reported_as_not_found() {
+        let t = TempRoot::new();
+        for error in [
+            read(&t.root(), "missing.txt").unwrap_err(),
+            read_chunk(&t.root(), "missing.txt", 0, 10).unwrap_err(),
+            delete(&t.root(), "missing.txt").unwrap_err(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                "file not found: missing.txt (os error 2)"
+            );
+            assert_eq!(error.code(), -32603);
+        }
+        for error in [
+            list(&t.root(), "missing-dir").unwrap_err(),
+            tree(&t.root(), "missing-dir").unwrap_err(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                "folder not found: missing-dir (os error 2)"
+            );
+            assert_eq!(error.code(), -32603);
+        }
+    }
+
     #[test]
     fn chief_root_creates_configured_dir_owner_only() {
         let t = TempRoot::new();
@@ -1407,7 +1469,10 @@ mod tests {
         );
         mkdir(&root, "dir").unwrap();
         assert!(matches!(delete(&root, "dir"), Err(Error::Internal(_))));
-        assert!(matches!(delete(&root, "missing"), Err(Error::Internal(_))));
+        assert!(matches!(
+            delete(&root, "missing"),
+            Err(Error::PathNotFound { folder: false, .. })
+        ));
     }
 
     #[test]
@@ -1674,7 +1739,7 @@ mod tests {
         // Missing file → -32603 per the existing file-op convention.
         assert!(matches!(
             read_chunk(&root, "missing.bin", 0, 16),
-            Err(Error::Internal(_))
+            Err(Error::PathNotFound { folder: false, .. })
         ));
         // Empty root (unknown/pathless workspace) → ACCESS_DENIED, never the
         // CWD fallback: the empty-root guard fails closed, so this endpoint
