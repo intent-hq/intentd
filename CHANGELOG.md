@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.447] - 2026-12-13
+
+### 🚀 Features
+
+- *(acp)* Always say where ws.git.commit saved the commit ([#4416](https://github.com/intent-hq/intentd/pull/4416))
+
+
 ## [0.11.446] - 2026-12-13
 
 ### 🚀 Features
