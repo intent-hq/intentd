@@ -30,6 +30,8 @@ pub(crate) mod event;
 pub(crate) mod file;
 pub(crate) mod git;
 pub(crate) mod help;
+#[cfg(test)]
+mod help_methods_tests;
 pub(crate) mod hook;
 pub(crate) mod host;
 pub(crate) mod mcp;

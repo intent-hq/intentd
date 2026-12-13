@@ -882,7 +882,7 @@ fn help_lists_machines_providers_and_sign_in_without_routes() {
     );
     assert!(lines[4].starts_with("To run an agent on one, pass `placement"));
     assert!(text.contains("`profile-not-remote-compatible`"), "{text}");
-    assert!(text.contains("`ws.agent.setModel` can switch it"), "{text}");
+    assert!(text.contains("Only the user can switch it"), "{text}");
     assert_eq!(text.lines().last(), Some(REMOTE_LONG_COMMANDS_HINT));
     for secret in ["10.0.0.1", "100.64.0.1", "7443", &"ab".repeat(32), "d-gone"] {
         assert!(!text.contains(secret), "{secret} leaked: {text}");
@@ -1157,7 +1157,7 @@ fn stable_help_lists_identity_only_in_the_users_order() {
     );
     assert!(!reference.contains("`disconnected`"), "{reference}");
     assert!(reference.contains("To run an agent on one, pass `placement"));
-    assert!(reference.contains("`ws.agent.setModel` can switch it"));
+    assert!(reference.contains("Only the user can switch it"));
     assert_eq!(reference.lines().last(), Some(REMOTE_LONG_COMMANDS_HINT));
     for text in [&text, &reference] {
         for live in [
