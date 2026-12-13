@@ -478,13 +478,13 @@ setting. Progress shows while the model downloads; **Delete** removes it. Dictat
 with Local Whisper fails with a prompt to download the model until the selected one
 is ready. The first dictation after a restart takes a moment longer while the model
 loads. Local Whisper is available when Intent's background service runs on macOS,
-Linux, or Windows. On an orchestrator (experimental), it is off by default:
-the host owner can turn it on from the orchestrator machine over its local
-socket (`intentd settings voice.whisper.allowOnOrchestrator true` or
-`config.toml`), and the app shows it after reconnecting (older orchestrators
-do not support this opt-in). It is not offered with an older background
-service, and older versions may differ (earlier Windows services did not
-offer it).
+Linux, or Windows. On an orchestrator (experimental), it is on by default:
+the host owner can turn it off or back on from the orchestrator machine over
+its local socket (`intentd settings voice.whisper.allowOnOrchestrator false`
+or `config.toml`), and the app updates after reconnecting (older orchestrators
+did not offer it or required opting in, and hosted multi-tenant orchestrators
+keep it off). It is not offered with an older background service, and older
+versions may differ (earlier Windows services did not offer it).
 
 ## Suggest as you type
 

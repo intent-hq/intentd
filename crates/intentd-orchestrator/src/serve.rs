@@ -672,6 +672,15 @@ fn tenant_services(
     settings: Arc<SettingsRegistry>,
     replica: Option<ReplicaState>,
 ) -> Services {
+    // Multi-tenant hosts never run in-process Whisper inference or share a
+    // Whisper model directory across tenants.
+    settings
+        .pin_bool(
+            intent_core::settings_file::WHISPER_ON_ORCHESTRATOR_SETTING,
+            false,
+            "multi-tenant orchestrator",
+        )
+        .expect("voice.whisper.allowOnOrchestrator is a known boolean setting");
     let hooks_max_per_agent = settings.snapshot().effective.hooks.max_per_agent;
     // The handle's identity only: nothing reads or writes this path.
     let gitlab_pair = intent_core::FileSecretStore::with_backend(
@@ -1986,5 +1995,24 @@ mod tests {
         let (a, _) = tenant(root.path(), "a").await;
         assert!(a.orchestrator_mode());
         assert!(!a.secret_source().allows_host_credentials());
+    }
+
+    /// Multi-tenant orchestrators pin `voice.whisper.allowOnOrchestrator` off
+    /// so tenants never run in-process Whisper or share a model directory.
+    #[tokio::test]
+    async fn tenant_services_refuse_local_whisper_by_pin() {
+        use intent_core::WorkspaceApi as _;
+        let root = tempfile::tempdir().unwrap();
+        let (a, _) = tenant(root.path(), "a").await;
+        assert!(!a.effective_settings().voice.whisper.allow_on_orchestrator);
+        assert!(!a.local_whisper_capability());
+        let err = intent_core::spawn_daemon(async move { a.voice_whisper_models_list().await })
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::OrchestratorMode(_)),
+            "expected orchestrator-mode refusal: {err:?}"
+        );
     }
 }

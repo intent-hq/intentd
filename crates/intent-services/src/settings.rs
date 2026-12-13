@@ -2724,7 +2724,7 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "Local Whisper on an orchestrator",
             "Let a daemon in orchestrator mode run the whisper provider and keep its models on its own host; other modes ignore it. Changeable only over the local socket; takes effect at once, and connected apps see it when they reconnect",
             "voice",
-            false,
+            true,
         ),
         number(
             "voice.workspaceVocabulary.maxTerms",

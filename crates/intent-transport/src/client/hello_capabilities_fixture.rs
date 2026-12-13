@@ -52,7 +52,7 @@ const PROFILES: [Profile; 3] = [
         mode: DaemonMode::Orchestrator,
         startup_status: true,
         remote_machines: true,
-        local_whisper: false,
+        local_whisper: true,
     },
     Profile {
         id: "node",

@@ -216,7 +216,7 @@ async fn whisper_orchestrator_opt_in_changes_only_over_the_local_socket() {
         for (tcp, allowed) in [(Some(false), true), (Some(true), false), (None, false)] {
             let dir = crate::test_support::test_tempdir("whisper-opt-in-seat");
             let (svc, registry) = services_with_mode(&dir, mode, tcp).await;
-            let opted_in = || {
+            let allowed_flag = || {
                 registry
                     .snapshot()
                     .effective
@@ -224,9 +224,10 @@ async fn whisper_orchestrator_opt_in_changes_only_over_the_local_socket() {
                     .whisper
                     .allow_on_orchestrator
             };
+            assert!(allowed_flag(), "defaults on: {mode:?} {tcp:?}");
             let s = svc.clone();
             let update = as_daemon(async move {
-                s.settings_update(json!([{ "path": PATH, "value": true }]))
+                s.settings_update(json!([{ "path": PATH, "value": false }]))
                     .await
             })
             .await;
@@ -238,11 +239,11 @@ async fn whisper_orchestrator_opt_in_changes_only_over_the_local_socket() {
                     "{mode:?} {tcp:?}: {update:?}"
                 );
             }
-            assert_eq!(opted_in(), allowed, "{mode:?} {tcp:?}");
+            assert_eq!(allowed_flag(), !allowed, "{mode:?} {tcp:?}");
             let s = svc.clone();
             let reset = as_daemon(async move { s.settings_reset(PATH.into()).await }).await;
             assert_eq!(reset.is_ok(), allowed, "reset {mode:?} {tcp:?}: {reset:?}");
-            assert!(!opted_in(), "{mode:?} {tcp:?}");
+            assert!(allowed_flag(), "{mode:?} {tcp:?}");
             let s = svc.clone();
             let read = as_daemon(async move { s.settings_get(PATH.into()).await }).await;
             assert!(read.is_ok(), "reads stay open: {read:?}");
@@ -251,25 +252,31 @@ async fn whisper_orchestrator_opt_in_changes_only_over_the_local_socket() {
 }
 
 /// A regular daemon always offers local Whisper, a node never does, and an
-/// orchestrator follows `voice.whisper.allowOnOrchestrator`.
+/// orchestrator offers it by default and follows `voice.whisper.allowOnOrchestrator`.
 #[tokio::test]
 async fn local_whisper_follows_the_mode_and_the_orchestrator_opt_in() {
     use intent_core::settings_file::DaemonMode;
-    for (mode, opt_in, offered) in [
-        (DaemonMode::Regular, false, true),
-        (DaemonMode::Regular, true, true),
-        (DaemonMode::Orchestrator, false, false),
-        (DaemonMode::Orchestrator, true, true),
-        (DaemonMode::Node, false, false),
-        (DaemonMode::Node, true, false),
+    for (mode, setting, offered) in [
+        (DaemonMode::Regular, None, true),
+        (DaemonMode::Regular, Some(false), true),
+        (DaemonMode::Regular, Some(true), true),
+        (DaemonMode::Orchestrator, None, true),
+        (DaemonMode::Orchestrator, Some(false), false),
+        (DaemonMode::Orchestrator, Some(true), true),
+        (DaemonMode::Node, None, false),
+        (DaemonMode::Node, Some(false), false),
+        (DaemonMode::Node, Some(true), false),
     ] {
         let dir = crate::test_support::test_tempdir("whisper-opt-in-mode");
-        let extra = format!("[voice.whisper]\nallowOnOrchestrator = {opt_in}\n");
+        let extra = match setting {
+            Some(v) => format!("[voice.whisper]\nallowOnOrchestrator = {v}\n"),
+            None => String::new(),
+        };
         let (svc, _registry) = services_with_config(&dir, mode, Some(false), &extra).await;
         assert_eq!(
             WorkspaceApi::local_whisper_capability(svc.as_ref()),
             offered && intent_voice::whisper::BUILT,
-            "{mode:?} opt-in {opt_in}"
+            "{mode:?} setting {setting:?}"
         );
     }
 }
