@@ -68,32 +68,19 @@ fn failure_reason(err: &OneShotError) -> &'static str {
         | OneShotError::Exited(_)
         | OneShotError::Empty
         | OneShotError::InvalidEffort(_)
-        | OneShotError::ApplyEffort(_) => "error",
+        | OneShotError::ApplyEffort(_)
+        | OneShotError::Model(_)
+        | OneShotError::Executor(_) => "error",
     }
 }
 
-/// `agy acp` returns `stopReason: "end_turn"` even when the model request fails
-/// (for example an invalid `GEMINI_API_KEY`), streaming the failure as an
-/// `agent_message_chunk` starting with `⚠ agent executor error:`. Classify that
-/// output so `host.providerTestPrompt` rejects invalid keys instead of
-/// reporting `{ ok: true }`.
+/// Antigravity reports a failed model request as ordinary reply text
+/// ([`crate::one_shot_acp::executor_error`]). Classify it so
+/// `host.providerTestPrompt` rejects invalid keys instead of reporting
+/// `{ ok: true }`.
 fn antigravity_test_prompt_error(text: &str) -> Option<(&'static str, String)> {
-    let trimmed = text.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !(lower.starts_with("⚠ agent executor error:") || lower.starts_with("agent executor error:"))
-    {
-        return None;
-    }
-    let is_auth = lower.contains("api key not valid")
-        || lower.contains("api_key_invalid")
-        || lower.contains("invalid api key")
-        || lower.contains("authentication required")
-        || lower.contains("unauthenticated")
-        || lower.contains("permission_denied")
-        || lower.contains("error 401")
-        || lower.contains("error 403");
-    let reason = if is_auth { "auth-required" } else { "error" };
-    Some((reason, trimmed.to_owned()))
+    crate::one_shot_acp::executor_error(intent_providers::antigravity::PROVIDER_ID, text)
+        .map(|(auth, message)| (if auth { "auth-required" } else { "error" }, message))
 }
 
 /// A structured failure result: `{ ok: false, reason, message }`.

@@ -50,6 +50,17 @@ fn map_reply(provider: &str, machine: &str, reply: OneShotReply) -> Mapped {
         });
     match reply.outcome {
         OneShotOutcome::Ok => Mapped::Done(json!({ "text": reply.text.unwrap_or_default() })),
+        // A machine from before every provider served quick actions.
+        OneShotOutcome::Unavailable
+            if error.code == codes::GATE_CLOSED
+                && error
+                    .message
+                    .starts_with("completeOnce is not supported for the resolved provider") =>
+        {
+            Mapped::Done(unavailable(format!(
+                "{machine} runs an older Intent that cannot run {provider} quick actions: update Intent on {machine}"
+            )))
+        }
         OneShotOutcome::Unavailable => {
             Mapped::Done(unavailable(format!("{machine}: {}", error.message)))
         }
@@ -381,7 +392,7 @@ impl Services {
                             OneShotOutcome::Unavailable,
                             if value["reason"]
                                 .as_str()
-                                .is_some_and(|r| r.contains("not supported"))
+                                .is_some_and(|r| r.starts_with("unknown provider"))
                             {
                                 codes::GATE_CLOSED
                             } else {
@@ -656,6 +667,29 @@ mod tests {
         );
         let effort = complete(&services).await.unwrap_err();
         assert!(matches!(effort, Error::InvalidParams(_)), "{effort:?}");
+    }
+
+    /// A machine from before every provider ran quick actions refuses one
+    /// it cannot run: the user is told to update Intent there, not shown its
+    /// internal reason.
+    #[test]
+    fn an_older_machines_provider_refusal_asks_for_an_update() {
+        let reply = OneShotReply::refused(
+            uuid::Uuid::nil(),
+            OneShotOutcome::Unavailable,
+            codes::GATE_CLOSED,
+            "completeOnce is not supported for the resolved provider: opencode",
+        );
+        let Mapped::Done(value) = map_reply("opencode", "mac", reply) else {
+            panic!("an unavailable reply maps to an unavailable result");
+        };
+        assert_eq!(
+            value,
+            unavailable(
+                "mac runs an older Intent that cannot run opencode quick actions: update Intent on mac"
+                    .to_owned()
+            )
+        );
     }
 
     /// A machine handed a frame while its own gate is closed (it runs as an

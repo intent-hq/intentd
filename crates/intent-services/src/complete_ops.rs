@@ -36,8 +36,7 @@ use crate::enhance_ops::{
 };
 use crate::file_ops;
 use crate::one_shot_acp::{
-    run_one_shot_acp_with_tools, OneShotCommand, OneShotEffort, OneShotError, OneShotTools,
-    WEB_TOOL_NAMES,
+    OneShotCommand, OneShotEffort, OneShotError, OneShotTools, WEB_TOOL_NAMES,
 };
 use crate::Services;
 
@@ -873,86 +872,60 @@ impl Services {
         } else {
             OneShotTools::None
         };
-        let Some(provider) = intent_providers::find_provider(provider_id) else {
+        if intent_providers::find_provider(provider_id).is_none() {
             return Ok(unavailable(format!("unknown provider: {provider_id}")));
-        };
-        // `providers.paths` is keyed by the provider that OWNS the primary
-        // binary (`primary_binary_provider_id`), matching the agent-spawn
-        // resolution; an empty value counts as unset.
-        let explicit_path = self
-            .effective_settings()
-            .providers
-            .paths
-            .get(provider.primary_binary_provider_id())
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty());
-        let resolved_bin = resolve_one_shot_binary(provider, explicit_path.as_deref());
-        // npx discovery honors the test seam (`one_shot_npx`): `Some(inner)`
-        // pins the result so the unresolvable branch below is reachable
-        // hermetically on hosts where npx is installed.
-        let npx = match &self.one_shot_npx {
-            Some(pinned) => pinned.clone(),
-            None if provider_id == "codex" => intent_providers::find_codex_npx(),
-            None => intent_providers::find_npx(),
-        };
-        let Some(cmd) = one_shot_launch(provider, resolved_bin, npx, model) else {
-            return Ok(unavailable(missing_one_shot_adapter_message(provider_id)));
-        };
-        if let Err(err) = cmd.check_npx_version().await {
-            return Ok(unavailable(err.to_string()));
         }
-        // Fast mode follows the selection: a named profile reads its own
-        // `providers.fastMode` entry, never the base provider's.
-        let fast_mode_selection = profile
+        // Fast mode and the launch follow the selection: a named profile reads
+        // its own `providers.fastMode` entry and runs with its own overlay.
+        let selection = profile
             .as_ref()
             .map_or_else(|| provider_id.to_owned(), |p| p.provider_ref().to_owned());
-        let cmd = match cwd {
-            Some(dir) => cmd.cwd(dir),
-            None => cmd,
-        }
-        .with_profile(profile);
-        // Unit tests that pin a fake npx also use an isolated installed CLI.
-        // Production and WSS tests always use canonical host discovery.
-        #[cfg(all(test, unix))]
-        let fixture_home = tempfile::tempdir().expect("fixture installed home");
-        #[cfg(all(test, unix))]
-        let cmd = if self.one_shot_npx.is_some() {
-            if let Some(cli) =
-                intent_providers::installed_cli::InstalledCli::for_provider(provider_id)
-            {
-                cmd.prepare_with_context(crate::installed_cli::test_context_in(
-                    cli,
-                    fixture_home.path(),
-                ))
-                .await
-                .map_err(intent_core::Error::Internal)?
-            } else {
-                cmd
+        let cwd = cwd.unwrap_or_else(std::env::temp_dir);
+        // Started exactly as an agent turn starts this provider
+        // (`provider_launch`), with the adapter slot wait bounded by the
+        // caller's timeout.
+        let launched = match self
+            .launch_adapter(&crate::provider_launch::LaunchRequest {
+                selection: &selection,
+                model,
+                cwd: &cwd,
+                slot_wait: Duration::from_millis(timeout_ms),
+                isolate_codex_home: true,
+                serve_requests: true,
+                overlay: crate::provider_launch::Overlay::Given(profile.clone()),
+            })
+            .await
+        {
+            Ok(launched) => launched,
+            Err(crate::provider_launch::LaunchError::QueueTimeout { waited, limit }) => {
+                return Err(AttemptFailure {
+                    error: Error::AdapterBusy {
+                        provider: provider_id.to_string(),
+                        waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                        limit,
+                    },
+                    kind: FailureKind::Timeout,
+                })
             }
-        } else {
-            cmd
-        };
-        // Missing installed runtimes are an actionable unavailable result,
-        // rather than an internal wire error whose details would be hidden.
-        let cmd = match cmd.prepare_installed().await {
-            Ok(cmd) => cmd,
-            Err(reason) => return Ok(unavailable(reason)),
+            Err(crate::provider_launch::LaunchError::Unavailable(reason)) => {
+                return Ok(unavailable(reason))
+            }
+            Err(crate::provider_launch::LaunchError::Failed(error)) => return Err(error.into()),
         };
         let (turn_prompt, session_meta) =
             one_shot_session_shape(provider_id, prompt, system_prompt, tools);
-        match run_one_shot_acp_with_tools(
+        match crate::one_shot_acp::run_one_shot_on(
             Some((
                 provider_id,
                 Box::pin(async {
                     crate::fast_mode::preference(
                         &self.effective_settings().providers.fast_mode,
-                        &fast_mode_selection,
+                        &selection,
                     )
                 }),
             )),
-            cmd,
+            launched,
             &turn_prompt,
-            config_option_model(provider, model),
             session_meta,
             Duration::from_millis(timeout_ms),
             effort,
@@ -984,7 +957,9 @@ impl Services {
                 },
                 kind: FailureKind::Timeout,
             }),
-            Err(OneShotError::InvalidEffort(message)) => Err(Error::InvalidParams(message).into()),
+            Err(OneShotError::InvalidEffort(message) | OneShotError::Model(message)) => {
+                Err(Error::InvalidParams(message).into())
+            }
             Err(err) => Err(AttemptFailure {
                 kind: if is_quota_rejection(&err) {
                     FailureKind::Quota
@@ -1038,8 +1013,10 @@ impl From<Error> for AttemptFailure {
 /// classifier chat uses. Spawn and transport failures are local, like the
 /// variants [`intent_acp::is_quota_exceeded`] excludes.
 fn is_quota_rejection(err: &OneShotError) -> bool {
-    matches!(err, OneShotError::Rpc(_) | OneShotError::Exited(_))
-        && intent_acp::message_is_quota_exceeded(&err.to_string())
+    matches!(
+        err,
+        OneShotError::Rpc(_) | OneShotError::Exited(_) | OneShotError::Executor(_)
+    ) && intent_acp::message_is_quota_exceeded(&err.to_string())
 }
 
 mod remote;
@@ -1801,6 +1778,147 @@ rl.on('line', (line) => {
                 "reason": "claude-code: no adapter could be resolved (binary not found and npx unavailable)"
             }),
             "an unresolvable adapter is a typed unavailable result, never an error"
+        );
+    }
+
+    /// A fake ACP adapter at `dir/<name>` that reports, as its reply, the
+    /// model it was asked for over `session/set_model` and
+    /// `session/set_config_option`, the opencode config it was started with
+    /// and its arguments. `MOCK_REPLY` replaces the report.
+    #[cfg(unix)]
+    fn reporting_adapter(dir: &std::path::Path, name: &str, reply: Option<&str>) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join(format!("{name}.mjs"));
+        std::fs::write(
+            &script,
+            r"import readline from 'node:readline';
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+let setModel = null, configModel = null;
+readline.createInterface({ input: process.stdin, terminal: false }).on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (!msg.method || msg.id === undefined) return;
+  if (msg.method === 'initialize') return send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  if (msg.method === 'session/new') return send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's1' } });
+  if (msg.method === 'session/set_model') { setModel = msg.params.modelId; return send({ jsonrpc: '2.0', id: msg.id, result: {} }); }
+  if (msg.method === 'session/set_config_option') { configModel = msg.params.value; return send({ jsonrpc: '2.0', id: msg.id, result: {} }); }
+  if (msg.method === 'session/prompt') {
+    const text = process.env.MOCK_REPLY ?? JSON.stringify({ setModel, configModel, opencode: process.env.OPENCODE_CONFIG_CONTENT ?? null, args: process.argv.slice(2) });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+    return send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+  send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'method not found' } });
+});
+",
+        )
+        .expect("write adapter");
+        let bin = dir.join(name);
+        let env = reply.map_or_else(String::new, |r| format!("MOCK_REPLY={r:?} "));
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n{env}exec node {:?} \"$@\"\n",
+                script.to_string_lossy()
+            ),
+        )
+        .expect("write adapter wrapper");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    async fn quick_action_on(
+        provider: &str,
+        bin: &std::path::Path,
+        model: Option<&str>,
+    ) -> Result<Value> {
+        let (_tmp, services) = services_with_settings(&[
+            ("model.defaultProvider", serde_json::json!(provider)),
+            (
+                "providers.paths",
+                serde_json::json!({ intent_providers::provider_config(provider).primary_binary_provider_id(): bin }),
+            ),
+        ])
+        .await;
+        services
+            .agent_complete_once_op(
+                "hi".into(),
+                None,
+                model.map(str::to_owned),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+    }
+
+    /// Grok takes its model over `session/set_model`, as its agent sessions
+    /// do; a quick action used to send `session/set_config_option`, which
+    /// Grok ignores, and ran on its default model.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_quick_action_selects_its_model_with_set_model() {
+        let dir = crate::tests::test_tempdir("intentd-complete-grok-");
+        let bin = reporting_adapter(dir.path(), "grok", None);
+        let v = quick_action_on("grok", &bin, Some("grok-code"))
+            .await
+            .unwrap();
+        let report: Value = serde_json::from_str(v["text"].as_str().expect("reply")).unwrap();
+        assert_eq!(report["setModel"], "grok-code", "{v}");
+        assert_eq!(report["configModel"], Value::Null, "{v}");
+    }
+
+    /// `OpenCode` reads its model and permissions from the
+    /// `OPENCODE_CONFIG_CONTENT` its agent sessions start with; a quick
+    /// action used to start it without one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_quick_action_starts_with_its_agent_launch_config() {
+        let dir = crate::tests::test_tempdir("intentd-complete-opencode-");
+        let bin = reporting_adapter(dir.path(), "opencode", None);
+        let v = quick_action_on("opencode", &bin, Some("anthropic/claude-x"))
+            .await
+            .unwrap();
+        let report: Value = serde_json::from_str(v["text"].as_str().expect("reply")).unwrap();
+        let config: Value = serde_json::from_str(
+            report["opencode"]
+                .as_str()
+                .expect("OPENCODE_CONFIG_CONTENT is set"),
+        )
+        .unwrap();
+        assert_eq!(config["model"], "anthropic/claude-x", "{config}");
+    }
+
+    /// Antigravity reports a failed model request as ordinary text; a quick
+    /// action must fail instead of returning it as a commit message.
+    #[test]
+    fn antigravity_executor_errors_are_failures_and_quota_counts() {
+        use crate::one_shot_acp::executor_error;
+        assert_eq!(executor_error("antigravity", "feat: add x"), None);
+        assert_eq!(
+            executor_error("codex", "⚠ agent executor error: boom"),
+            None,
+            "only Antigravity reports failures as text"
+        );
+        let quota = "⚠ agent executor error: Error 429, Status: RESOURCE_EXHAUSTED, quota exceeded";
+        let (auth, text) = executor_error("antigravity", quota).expect("an executor error");
+        assert!(!auth);
+        assert!(is_quota_rejection(&OneShotError::Executor(text)));
+    }
+
+    /// Unsloth runs on a managed local model server, which needs a model to
+    /// start: without one, the quick action is unavailable, never plain
+    /// `OpenCode` on its own default model.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsloth_quick_action_without_a_model_is_unavailable() {
+        let dir = crate::tests::test_tempdir("intentd-complete-unsloth-");
+        let bin = reporting_adapter(dir.path(), "opencode", None);
+        let v = quick_action_on("unsloth", &bin, None).await.unwrap();
+        assert_eq!(v["available"], false, "{v}");
+        assert!(
+            v["reason"].as_str().unwrap_or_default().contains("unsloth"),
+            "{v}"
         );
     }
 
