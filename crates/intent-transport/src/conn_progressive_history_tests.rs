@@ -576,7 +576,7 @@ async fn progressive_history_first_enqueue_prioritizes_revocation_over_ready_cap
     })
     .await;
     let (tx, mut rx) = outbound_channel();
-    while tx.bulk_sender().try_send("occupied".into()).is_ok() {}
+    while tx.priority_sender().try_send("occupied".into()).is_ok() {}
     let mut forwarder = Box::pin(chat_subscription_loop(
         api,
         AgentId::from("a"),
@@ -616,7 +616,7 @@ async fn progressive_history_first_enqueue_prioritizes_revocation_over_ready_cap
     // the removal before making the outbound reservation ready, so this
     // exercises two ready branches rather than racing event delivery itself.
     tokio::task::yield_now().await;
-    assert_eq!(rx.bulk.try_recv().unwrap(), "occupied");
+    assert_eq!(rx.priority.try_recv().unwrap(), "occupied");
     assert_eq!(
         timeout(
             intentd_test_support::test_timeout(Duration::from_secs(10)),
@@ -769,7 +769,7 @@ async fn progressive_history_first_enqueue_cancels_on_closed_client() {
         pause: PausePoint::unshared("held history read"),
     });
     let (tx, rx) = outbound_channel();
-    while tx.bulk_sender().try_send("occupied".into()).is_ok() {}
+    while tx.priority_sender().try_send("occupied".into()).is_ok() {}
     let mut forwarder = Box::pin(chat_subscription_loop(
         api,
         AgentId::from("a"),

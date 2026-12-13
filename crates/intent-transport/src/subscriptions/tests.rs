@@ -544,7 +544,7 @@ mod conn_lifecycle {
         let sub = classify(raw).expect("frame classifies as a fast-path subscribe");
         assert!(handle_sub_fast_path(sub, api, bus, out_tx, subs).await);
         let reply: Value = serde_json::from_str(&rx.priority.recv().await.unwrap()).unwrap();
-        let push: Value = serde_json::from_str(&rx.bulk.recv().await.unwrap()).unwrap();
+        let push: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
         (reply, push)
     }
 
@@ -6204,7 +6204,7 @@ mod channel_membership {
             .as_str()
             .expect("subscription id")
             .to_string();
-        let push: Value = serde_json::from_str(&rx.bulk.recv().await.unwrap()).unwrap();
+        let push: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
         assert_eq!(push["params"]["seq"], 0, "{push}");
         Harness {
             bus,
