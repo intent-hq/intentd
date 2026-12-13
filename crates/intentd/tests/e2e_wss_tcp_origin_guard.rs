@@ -364,7 +364,7 @@ async fn tcp_client_refused_whisper_orchestrator_opt_in() {
         (
             10,
             "settings.update",
-            json!({ "changes": [{ "path": PATH, "value": true }] }),
+            json!({ "changes": [{ "path": PATH, "value": false }] }),
         ),
         (11, "settings.reset", json!({ "path": PATH })),
     ] {
@@ -381,19 +381,19 @@ async fn tcp_client_refused_whisper_orchestrator_opt_in() {
         );
     }
     let read = wss_rpc(&mut ws, 12, "settings.get", json!({ "path": PATH })).await;
-    assert_eq!(read["result"]["value"], false, "{read}");
+    assert_eq!(read["result"]["value"], true, "{read}");
 
-    // The local seat turns it on; the remote seat sees the new value.
+    // The local seat turns it off; the remote seat sees the new value.
     let update = uds_rpc(
         &socket,
         13,
         "settings.update",
-        json!({ "changes": [{ "path": PATH, "value": true }] }),
+        json!({ "changes": [{ "path": PATH, "value": false }] }),
     )
     .await;
     assert!(update.get("error").is_none(), "{update}");
     let read = wss_rpc(&mut ws, 14, "settings.get", json!({ "path": PATH })).await;
-    assert_eq!(read["result"]["value"], true, "{read}");
+    assert_eq!(read["result"]["value"], false, "{read}");
 
     daemon.child.kill_tree().ok();
 }

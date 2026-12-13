@@ -908,6 +908,15 @@ impl SettingsRegistry {
         self.pin_with_repository_write(path, value, flag, None)
     }
 
+    /// Pin a boolean setting without requiring callers to construct a JSON value.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::InvalidParams` if `path` is unknown or not a boolean setting.
+    pub fn pin_bool(&self, path: &str, value: bool, flag: &str) -> Result<()> {
+        self.pin(path, Value::Bool(value), flag)
+    }
+
     pub(crate) fn pin_with_repository_write(
         &self,
         path: &str,

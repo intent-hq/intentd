@@ -3834,10 +3834,10 @@ impl Services {
             .unwrap_or_else(|| intent_voice::whisper::DEFAULT_MODEL.to_string())
     }
 
-    /// Whether the owner let this orchestrator run local Whisper on its own
-    /// host (`voice.whisper.allowOnOrchestrator`, read live).
+    /// Whether this orchestrator may run local Whisper on its own host
+    /// (`voice.whisper.allowOnOrchestrator`, default `true`, read live).
     fn whisper_allowed_on_orchestrator(&self) -> bool {
-        self.settings_registry.as_ref().is_some_and(|registry| {
+        self.settings_registry.as_ref().is_none_or(|registry| {
             registry
                 .snapshot()
                 .effective
@@ -3848,14 +3848,14 @@ impl Services {
     }
 
     /// Local Whisper runs only where hello advertises `localWhisper`: a node
-    /// refuses, an orchestrator refuses until its owner opts in (tenants
-    /// never run inference or store models on a shared host), and a build
+    /// refuses, an orchestrator serves it unless `voice.whisper.allowOnOrchestrator`
+    /// is turned off (or pinned off on a multi-tenant host), and a build
     /// without the engine is `-32603`.
     fn require_local_whisper(&self) -> Result<()> {
         self.refuse_in_node_mode("local Whisper")?;
         if self.orchestrator_mode() && !self.whisper_allowed_on_orchestrator() {
             return Err(Error::OrchestratorMode(format!(
-                "local Whisper is off: this backend does not run voice models unless its owner turns on {}",
+                "local Whisper is off: {} is disabled on this orchestrator",
                 intent_core::settings_file::WHISPER_ON_ORCHESTRATOR_SETTING
             )));
         }
