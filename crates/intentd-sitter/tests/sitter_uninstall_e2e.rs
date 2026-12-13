@@ -346,11 +346,19 @@ fn derived_worktrees_location_runner_dir_inside_data_dir_is_preserved_even_with_
         stdout.contains(&derived_runner.display().to_string()),
         "uninstall notice must report preserved <worktreesLocation>/w: {stdout}"
     );
+    assert!(
+        stdout.contains(&fx.runner_dir.display().to_string()),
+        "uninstall notice must also report existing legacy ~/.intentd/w: {stdout}"
+    );
     assert!(!fx.data_dir.join("intentd.db").exists());
     assert!(!fx.data_dir.join("config.toml").exists());
     assert_eq!(
         fs::read_to_string(derived_runner.join("deadbeef").join("checkout.txt")).unwrap(),
         "keep-derived-runner"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.runner_dir.join("checkout.txt")).unwrap(),
+        "keep-runner"
     );
 }
 

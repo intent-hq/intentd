@@ -51,7 +51,7 @@ enum BinaryOrigin {
 struct PreservedPaths {
     workspaces_dir: Option<PathBuf>,
     workspaces_source: &'static str,
-    runner_work_dir: Option<PathBuf>,
+    runner_work_dirs: Vec<PathBuf>,
     external_config: Option<PathBuf>,
 }
 
@@ -62,8 +62,8 @@ impl PreservedPaths {
         if let Some(p) = self.workspaces_dir.as_deref() {
             out.push(p);
         }
-        if let Some(p) = self.runner_work_dir.as_deref() {
-            out.push(p);
+        for p in &self.runner_work_dirs {
+            out.push(p.as_path());
         }
         if let Some(p) = self.external_config.as_deref() {
             out.push(p);
@@ -510,13 +510,18 @@ fn print_preserved_notice(preserved: &PreservedPaths) {
         "  Any local repositories or folders you opened directly in Intent are also untouched."
     );
 
-    if let Some(runner_dir) = &preserved.runner_work_dir {
-        if runner_dir.exists() {
-            println!();
-            println!("Runner checkouts are kept (NOT deleted):");
+    let existing_runner_dirs: Vec<&PathBuf> = preserved
+        .runner_work_dirs
+        .iter()
+        .filter(|dir| dir.exists())
+        .collect();
+    if !existing_runner_dirs.is_empty() {
+        println!();
+        println!("Runner checkouts are kept (NOT deleted):");
+        for runner_dir in existing_runner_dirs {
             println!("  {}", runner_dir.display());
-            println!("  Remove that folder manually if you want to reclaim its disk space.");
         }
+        println!("  Remove that folder manually if you want to reclaim its disk space.");
     }
 
     if let Some(ext_cfg) = &preserved.external_config {
@@ -641,7 +646,8 @@ fn resolve_preserved_paths(paths: &SitterPaths, home: Option<&Path>) -> Preserve
         .map(|s| expand_tilde(s, home))
         .filter(|p| p.is_absolute());
 
-    let runner_work_dir =
+    let legacy_runner_dir = home.map(|h| h.join(".intentd").join("w"));
+    let active_runner_dir =
         if let Some(env_dir) = std::env::var_os(EXECUTOR_WORK_DIR_ENV).filter(|v| !v.is_empty()) {
             Some(PathBuf::from(env_dir))
         } else if let Some(dir) = configured_runner_dir {
@@ -649,13 +655,22 @@ fn resolve_preserved_paths(paths: &SitterPaths, home: Option<&Path>) -> Preserve
         } else if let Some(dir) = derived_runner_from_worktrees {
             Some(dir)
         } else {
-            home.map(|h| h.join(".intentd").join("w"))
+            legacy_runner_dir.clone()
         };
+    let mut runner_work_dirs = Vec::new();
+    if let Some(dir) = active_runner_dir {
+        runner_work_dirs.push(dir);
+    }
+    if let Some(legacy) = legacy_runner_dir {
+        if legacy.exists() && !runner_work_dirs.contains(&legacy) {
+            runner_work_dirs.push(legacy);
+        }
+    }
 
     PreservedPaths {
         workspaces_dir,
         workspaces_source,
-        runner_work_dir,
+        runner_work_dirs,
         external_config,
     }
 }
@@ -1107,7 +1122,7 @@ mod tests {
         let nested = PreservedPaths {
             workspaces_dir: Some(nested_ws.clone()),
             workspaces_source: "test",
-            runner_work_dir: None,
+            runner_work_dirs: Vec::new(),
             external_config: None,
         };
         assert_eq!(
@@ -1118,7 +1133,7 @@ mod tests {
         let same = PreservedPaths {
             workspaces_dir: Some(data.clone()),
             workspaces_source: "test",
-            runner_work_dir: None,
+            runner_work_dirs: Vec::new(),
             external_config: None,
         };
         assert_eq!(
