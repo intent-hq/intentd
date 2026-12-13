@@ -15724,6 +15724,7 @@ mod workspace_apply_proposal_tests {
                         "name": "Coordinator",
                         "notificationsMuted": false,
                     })),
+                    imported_session: None,
                     proposal_origin: None,
                     notice: None,
                     initial_agent_launch_failure: None,

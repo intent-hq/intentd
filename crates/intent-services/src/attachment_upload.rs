@@ -59,15 +59,26 @@ fn attachment_upload_idle_ttl() -> Duration {
         .map_or(ATTACHMENT_UPLOAD_IDLE_TTL, Duration::from_millis)
 }
 
+/// What a staged [`AttachmentUploadSession`] is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UploadPurpose {
+    /// A regular workspace attachment committed via `file.attachmentUpload.commit`.
+    WorkspaceAttachment,
+    /// An Intent app package consumed by `app.install { uploadId }` (§5.60).
+    AppPackage,
+    /// A pre-workspace creation attachment consumed by `workspace.create`
+    /// (§5.1 / §5.9, `workspaceCreateAtomic: 1`), bound to its creating principal.
+    WorkspaceCreate { owner_principal_id: Option<String> },
+}
+
 /// One in-flight staged attachment upload: everything `chunk`/`commit`/
 /// `abort` need between calls. Lives in [`Services::attachment_uploads`];
 /// in-memory only.
 pub(crate) struct AttachmentUploadSession {
-    /// The workspace the attachment is placed into; `None` for an
-    /// `app-package` upload (§5.60 "Package upload"), which has no
-    /// workspace, is consumed by `app.install` instead of `commit`, and is
-    /// open only to the administrator user.
+    /// The workspace the attachment is placed into; `None` for workspace-less
+    /// uploads (`app-package` and `workspace-create`).
     pub workspace_id: Option<WorkspaceId>,
+    pub purpose: UploadPurpose,
     pub file_name: String,
     pub mime_type: Option<String>,
     /// `<workspaces_root>/.attachment-upload-staging/<uploadId>/`.
@@ -435,7 +446,7 @@ impl Services {
     /// `idempotency` = `(key, sha256, expired_before)`: the key is bound to
     /// `(fileName, placed size, sha256)`, replacing a binding of the same
     /// key created at/before `expired_before`.
-    async fn place_attachment_registered_inner(
+    pub(crate) async fn place_attachment_registered_inner(
         &self,
         workspace_id: WorkspaceId,
         file_name: &str,
@@ -673,6 +684,7 @@ impl Services {
             } else {
                 let session = AttachmentUploadSession {
                     workspace_id: Some(workspace_id),
+                    purpose: UploadPurpose::WorkspaceAttachment,
                     file_name,
                     mime_type,
                     staging_dir: staging_dir.clone(),
@@ -810,20 +822,30 @@ impl Services {
     /// workspace. An unknown upload id is left to the caller's own lookup
     /// (its `NotFound` / idempotent-abort shape is unchanged).
     pub(crate) async fn require_upload_member(&self, upload_id: &str) -> Result<()> {
-        let workspace_id = self
+        let entry = self
             .attachment_uploads
             .lock()
             .expect("attachment upload registry poisoned")
             .get(upload_id)
-            .map(|s| s.workspace_id.clone());
-        match workspace_id {
-            Some(Some(workspace_id)) => self.require_member(&workspace_id).await,
+            .map(|s| (s.workspace_id.clone(), s.purpose.clone()));
+        match entry {
+            Some((Some(workspace_id), UploadPurpose::WorkspaceAttachment)) => {
+                self.require_member(&workspace_id).await
+            }
             // An app-package upload answers any other caller as an unknown
             // upload, so it cannot be probed (§5.60 "Package upload").
-            Some(None) if !app_package_caller_ok() => Err(Error::NotFound(format!(
-                "no attachment upload in progress: {upload_id}"
-            ))),
-            Some(None) | None => Ok(()),
+            Some((None, UploadPurpose::AppPackage)) if !app_package_caller_ok() => Err(
+                Error::NotFound(format!("no attachment upload in progress: {upload_id}")),
+            ),
+            // A workspace-create upload is bound to the principal who opened it.
+            Some((None, UploadPurpose::WorkspaceCreate { owner_principal_id }))
+                if !workspace_create_upload_owner_matches(owner_principal_id.as_deref()) =>
+            {
+                Err(Error::NotFound(format!(
+                    "no attachment upload in progress: {upload_id}"
+                )))
+            }
+            Some(_) | None => Ok(()),
         }
     }
 
@@ -833,7 +855,23 @@ impl Services {
             .lock()
             .expect("attachment upload registry poisoned")
             .get(upload_id)
-            .is_some_and(|s| s.workspace_id.is_none())
+            .is_some_and(|s| matches!(s.purpose, UploadPurpose::AppPackage))
+    }
+
+    /// Whether `upload_id` is a live `workspace-create` upload belonging to a
+    /// different principal (so abort answers `aborted: false` without leaking
+    /// existence).
+    pub(crate) fn is_foreign_workspace_create_upload(&self, upload_id: &str) -> bool {
+        self.attachment_uploads
+            .lock()
+            .expect("attachment upload registry poisoned")
+            .get(upload_id)
+            .is_some_and(|s| match &s.purpose {
+                UploadPurpose::WorkspaceCreate { owner_principal_id } => {
+                    !workspace_create_upload_owner_matches(owner_principal_id.as_deref())
+                }
+                _ => false,
+            })
     }
 
     /// Refuse an upload continuation that writes (`chunk` / `commit`) when
@@ -1040,9 +1078,15 @@ impl Services {
                 Error::NotFound(format!("no attachment upload in progress: {upload_id}"))
             })?;
             let Some(workspace_id) = session.workspace_id.clone() else {
-                return Err(Error::InvalidParams(format!(
-                    "upload {upload_id} is an app-package upload: use app.install"
-                )));
+                let target = match session.purpose {
+                    UploadPurpose::WorkspaceCreate { .. } => {
+                        format!(
+                            "upload {upload_id} is a workspace-create upload: use workspace.create"
+                        )
+                    }
+                    _ => format!("upload {upload_id} is an app-package upload: use app.install"),
+                };
+                return Err(Error::InvalidParams(target));
             };
             if session.committing {
                 return Err(Error::InvalidParams(format!(
@@ -1202,6 +1246,40 @@ impl Services {
 /// Maximum live `app-package` uploads per daemon (§5.60 "Package upload").
 pub(crate) const APP_PACKAGE_MAX_SESSIONS: usize = 2;
 
+/// Maximum live `workspace-create` uploads per daemon (§5.1 / §5.9).
+pub(crate) const WORKSPACE_CREATE_MAX_SESSIONS: usize = 16;
+
+/// Owning principal of a `workspace-create` staged upload (`None` for in-process
+/// `Caller::Daemon` calls).
+pub(crate) fn workspace_create_upload_owner() -> Option<String> {
+    match intent_core::current_caller() {
+        Some(intent_core::Caller::Wire { principal_id, .. }) => Some(principal_id.0),
+        _ => None,
+    }
+}
+
+/// True when the current caller may access a `workspace-create` upload owned by
+/// `owner_principal_id`. Agents never own or access pre-create uploads.
+pub(crate) fn workspace_create_upload_owner_matches(owner_principal_id: Option<&str>) -> bool {
+    if matches!(
+        intent_core::current_caller(),
+        Some(intent_core::Caller::Agent { .. })
+    ) {
+        return false;
+    }
+    workspace_create_upload_owner().as_deref() == owner_principal_id
+}
+
+/// A verified `workspace-create` upload claimed by `workspace.create`: the
+/// assembled file path, metadata, and RAII `UploadClaim`.
+pub(crate) struct WorkspaceCreateUploadClaim {
+    pub(crate) upload_id: String,
+    pub(crate) assembled_path: PathBuf,
+    pub(crate) size: u64,
+    pub(crate) mime_type: Option<String>,
+    pub(crate) _claim: UploadClaim,
+}
+
 /// The caller an `app-package` upload is open to: the administrator user,
 /// never an agent (§5.60 "Package upload").
 pub(crate) fn app_package_caller_ok() -> bool {
@@ -1352,7 +1430,7 @@ impl Services {
             expired_dirs = drain_expired_sessions(&mut uploads);
             let live = uploads
                 .values()
-                .filter(|s| s.workspace_id.is_none())
+                .filter(|s| matches!(s.purpose, UploadPurpose::AppPackage))
                 .count();
             if live >= APP_PACKAGE_MAX_SESSIONS {
                 Err(Error::InvalidParams(format!(
@@ -1364,6 +1442,7 @@ impl Services {
                     upload_id.clone(),
                     AttachmentUploadSession {
                         workspace_id: None,
+                        purpose: UploadPurpose::AppPackage,
                         file_name,
                         mime_type: None,
                         staging_dir: staging_dir.clone(),
@@ -1421,7 +1500,7 @@ impl Services {
             let session = uploads
                 .get_mut(upload_id)
                 .ok_or_else(|| format!("no app package upload in progress: {upload_id}"))?;
-            if session.workspace_id.is_some() {
+            if !matches!(session.purpose, UploadPurpose::AppPackage) {
                 return Err(format!("upload {upload_id} is not an app-package upload"));
             }
             if session.committing {
@@ -1501,6 +1580,205 @@ impl Services {
         if let Some(session) = session {
             let _ = tokio::fs::remove_dir_all(&session.staging_dir).await;
         }
+    }
+
+    /// `file.attachmentUpload.begin { purpose: "workspace-create" }` (§5.1 / §5.9):
+    /// open a pre-workspace staged attachment upload bound to the creating
+    /// principal, up to 1 GiB, consumed by `workspace.create`.
+    pub(crate) async fn file_workspace_create_upload_begin_op(
+        &self,
+        file_name: String,
+        size_bytes: u64,
+        sha256: String,
+        mime_type: Option<String>,
+    ) -> Result<serde_json::Value> {
+        if file_name.trim().is_empty() {
+            return Err(Error::InvalidParams(
+                "fileName must not be empty".to_string(),
+            ));
+        }
+        if crate::file_ops::sanitize_attachment_name(&file_name).is_none() {
+            return Err(Error::InvalidParams(format!(
+                "invalid attachment fileName: {file_name:?}"
+            )));
+        }
+        if size_bytes == 0 {
+            return Err(Error::InvalidParams(
+                "sizeBytes must be positive".to_string(),
+            ));
+        }
+        if size_bytes > ATTACHMENT_UPLOAD_MAX_TOTAL_BYTES {
+            return Err(Error::InvalidParams(format!(
+                "sizeBytes {size_bytes} exceeds the {ATTACHMENT_UPLOAD_MAX_TOTAL_BYTES} byte attachment cap"
+            )));
+        }
+        let sha = sha256.trim().to_ascii_lowercase();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::InvalidParams(
+                "sha256 must be 64 hex characters".to_string(),
+            ));
+        }
+        let owner_principal_id = workspace_create_upload_owner();
+        let upload_id = format!("upload-{}", uuid::Uuid::new_v4());
+        let staging_dir = self.attachment_upload_staging_root().join(&upload_id);
+        let expired_dirs;
+        let admitted = {
+            let mut uploads = self
+                .attachment_uploads
+                .lock()
+                .expect("attachment upload registry poisoned");
+            expired_dirs = drain_expired_sessions(&mut uploads);
+            let live = uploads
+                .values()
+                .filter(|s| matches!(s.purpose, UploadPurpose::WorkspaceCreate { .. }))
+                .count();
+            if live >= WORKSPACE_CREATE_MAX_SESSIONS {
+                Err(Error::InvalidParams(format!(
+                    "{live} workspace-create uploads are in progress (max \
+                     {WORKSPACE_CREATE_MAX_SESSIONS}) — complete or abort one before beginning another"
+                )))
+            } else {
+                uploads.insert(
+                    upload_id.clone(),
+                    AttachmentUploadSession {
+                        workspace_id: None,
+                        purpose: UploadPurpose::WorkspaceCreate { owner_principal_id },
+                        file_name,
+                        mime_type,
+                        staging_dir: staging_dir.clone(),
+                        declared_size: size_bytes,
+                        declared_sha256: sha,
+                        chunk_sizes: HashMap::new(),
+                        committing: false,
+                        last_activity: Instant::now(),
+                        idempotency_key: None,
+                        writes_in_flight: 0,
+                    },
+                );
+                Ok(())
+            }
+        };
+        for dir in expired_dirs {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+        admitted?;
+        self.sweep_orphaned_upload_staging_dirs().await;
+        if let Err(e) = tokio::fs::create_dir_all(&staging_dir).await {
+            self.attachment_uploads
+                .lock()
+                .expect("attachment upload registry poisoned")
+                .remove(&upload_id);
+            return Err(Error::Internal(format!(
+                "create workspace-create upload staging dir failed: {e}"
+            )));
+        }
+        Ok(serde_json::json!({
+            "uploadId": upload_id,
+            "maxChunkBytes": ATTACHMENT_UPLOAD_MAX_CHUNK_BYTES,
+        }))
+    }
+
+    /// Claim and verify a complete `workspace-create` upload for
+    /// `workspace.create`: validates ownership, completeness, contiguous seqs,
+    /// and SHA-256, returning an RAII [`WorkspaceCreateUploadClaim`] whose
+    /// drop releases `committing` on failure so the user can retry.
+    pub(crate) async fn workspace_create_upload_claim(
+        &self,
+        upload_id: &str,
+    ) -> Result<WorkspaceCreateUploadClaim> {
+        self.reclaim_upload_if_expired(upload_id).await?;
+        let (staging_dir, declared_size, declared_sha, mime_type, seqs) = {
+            let mut uploads = self
+                .attachment_uploads
+                .lock()
+                .expect("attachment upload registry poisoned");
+            let session = uploads.get_mut(upload_id).ok_or_else(|| {
+                Error::InvalidParams(format!(
+                    "no workspace-create upload in progress: {upload_id}"
+                ))
+            })?;
+            match &session.purpose {
+                UploadPurpose::WorkspaceCreate { owner_principal_id }
+                    if workspace_create_upload_owner_matches(owner_principal_id.as_deref()) => {}
+                UploadPurpose::WorkspaceCreate { .. } => {
+                    return Err(Error::InvalidParams(format!(
+                        "no workspace-create upload in progress: {upload_id}"
+                    )));
+                }
+                _ => {
+                    return Err(Error::InvalidParams(format!(
+                        "upload {upload_id} is not a workspace-create upload"
+                    )));
+                }
+            }
+            if session.committing {
+                return Err(Error::InvalidParams(format!(
+                    "upload {upload_id} is busy with another workspace.create — retry when it returns"
+                )));
+            }
+            if session.writes_in_flight > 0 {
+                return Err(Error::InvalidParams(format!(
+                    "upload {upload_id} is busy with a chunk write — wait for the chunk call to return"
+                )));
+            }
+            session.last_activity = Instant::now();
+            let received = session.received_bytes();
+            if received != session.declared_size {
+                return Err(Error::InvalidParams(format!(
+                    "upload {upload_id} incomplete: received {received} of {} declared bytes",
+                    session.declared_size
+                )));
+            }
+            let mut seqs: Vec<u64> = session.chunk_sizes.keys().copied().collect();
+            seqs.sort_unstable();
+            if seqs.first() != Some(&0) || seqs.last() != Some(&(seqs.len() as u64 - 1)) {
+                return Err(Error::InvalidParams(format!(
+                    "upload {upload_id} chunk sequence has gaps: got seqs {seqs:?}, expected contiguous from 0"
+                )));
+            }
+            session.committing = true;
+            (
+                session.staging_dir.clone(),
+                session.declared_size,
+                session.declared_sha256.clone(),
+                session.mime_type.clone(),
+                seqs,
+            )
+        };
+        let claim = UploadClaim {
+            uploads: std::sync::Arc::clone(&self.attachment_uploads),
+            upload_id: upload_id.to_owned(),
+        };
+        let assembled_path = staging_dir.join("assembled");
+        let assembled = assembled_path.clone();
+        let (claim, verified) = tokio::task::spawn_blocking(move || {
+            let verified = assemble_and_verify(
+                &staging_dir,
+                &seqs,
+                declared_size,
+                &declared_sha,
+                &assembled,
+            );
+            (claim, verified)
+        })
+        .await
+        .map_err(|e| {
+            Error::Internal(format!("workspace-create upload assembly task failed: {e}"))
+        })?;
+        verified?;
+        Ok(WorkspaceCreateUploadClaim {
+            upload_id: upload_id.to_owned(),
+            assembled_path,
+            size: declared_size,
+            mime_type,
+            _claim: claim,
+        })
+    }
+
+    /// Retire a consumed `workspace-create` upload after its file has been
+    /// placed into the new workspace.
+    pub(crate) async fn workspace_create_upload_finish(&self, upload_id: &str) {
+        self.app_package_upload_finish(upload_id).await;
     }
 }
 
@@ -2647,6 +2925,7 @@ mod tests {
                 last_activity: tokio::time::Instant::now(),
                 idempotency_key: None,
                 writes_in_flight: 0,
+                purpose: super::UploadPurpose::WorkspaceAttachment,
             },
         );
 

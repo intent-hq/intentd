@@ -297,6 +297,7 @@ impl WorkspaceApi for FakeApi {
             Ok(intent_core::WorkspaceCreateResult {
                 workspace: ws,
                 initial_agent: None,
+                imported_session: None,
                 proposal_origin: None,
                 notice: None,
                 initial_agent_launch_failure: None,
