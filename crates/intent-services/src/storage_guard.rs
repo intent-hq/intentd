@@ -1649,9 +1649,7 @@ impl Services {
     }
 
     pub(crate) fn resolved_runner_work_dir(&self) -> Option<PathBuf> {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|h| h.is_absolute());
+        let home = crate::settings_registry::current_home_dir();
         if let Some(registry) = self.settings_registry.as_deref() {
             return crate::try_runner_work_dir(&registry.snapshot(), home.as_deref());
         }

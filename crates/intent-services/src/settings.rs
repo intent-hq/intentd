@@ -9766,6 +9766,38 @@ mod tests {
             "{collision_err:?}"
         );
 
+        // Tilde paths in `workspace.worktreesLocation` and pinned `workspaces.root`
+        // both expand against the `home` passed to `resolve_runner_work_dir`.
+        let tilde_dir = tempfile::tempdir().expect("tilde tempdir");
+        let tilde_reg =
+            Arc::new(SettingsRegistry::load(tilde_dir.path().join("config.toml")).expect("load"));
+        tilde_reg
+            .apply(&[(
+                "workspace.worktreesLocation".to_string(),
+                json!("~/custom-wt"),
+            )])
+            .expect("apply tilde worktreesLocation");
+        assert_eq!(
+            crate::resolve_runner_work_dir(&tilde_reg.snapshot(), Some(tilde_dir.path()))
+                .expect("tilde worktreesLocation resolves against passed home"),
+            Some(tilde_dir.path().join("custom-wt").join("w"))
+        );
+        tilde_reg
+            .pin(
+                "workspaces.root",
+                json!("~/custom-wt/w"),
+                "INTENTD_WORKSPACES_DIR",
+            )
+            .expect("pin tilde workspaces.root");
+        let tilde_collision =
+            crate::resolve_runner_work_dir(&tilde_reg.snapshot(), Some(tilde_dir.path()))
+                .expect_err("tilde pinned workspaces.root colliding with ~/custom-wt/w must fail");
+        assert!(
+            matches!(tilde_collision, Error::InvalidParams(_))
+                && tilde_collision.to_string().contains("overlap"),
+            "{tilde_collision:?}"
+        );
+
         // Pinning `workspaces.root` must NOT mask an overlap between
         // `remoteAgents.workDir` and an explicitly configured `workspace.worktreesLocation`.
         svc.update(

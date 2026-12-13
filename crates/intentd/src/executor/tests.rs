@@ -3813,6 +3813,55 @@ fn worktrees_location_change_triggers_runner_work_dir_guard_when_work_dir_unset(
     );
 }
 
+#[test]
+fn worktrees_location_change_skips_runner_guard_when_explicit_work_dir_is_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let ws_a = dir.path().join("wt-a");
+    let ws_b = dir.path().join("wt-b");
+
+    // Simulate a pre-existing hand-edited invalid `remoteAgents.workDir` on disk.
+    std::fs::write(
+        &config_path,
+        format!(
+            "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"relative/runner\"\n",
+            ws_a.display()
+        ),
+    )
+    .unwrap();
+
+    let registry = intent_services::SettingsRegistry::load(&config_path).unwrap();
+    let retained = Arc::new(Mutex::new(HashMap::new()));
+    let guard_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let data_dir = dir.path().to_path_buf();
+        let retained = retained.clone();
+        let home = dir.path().to_path_buf();
+        let calls = guard_calls.clone();
+        registry
+            .install_runner_work_dir_guard(Arc::new(move |old, new| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                super::guard_runner_work_dir_change(&data_dir, &retained, Some(&home), old, new)
+            }))
+            .unwrap();
+    }
+
+    // Changing `workspace.worktreesLocation` while explicit `remoteAgents.workDir`
+    // is non-empty and unchanged must NOT invoke the runner guard (preserving
+    // `strict_runner_dir = false` tolerance).
+    registry
+        .apply(&[(
+            "workspace.worktreesLocation".to_string(),
+            serde_json::json!(ws_b.to_string_lossy()),
+        )])
+        .expect("updating worktreesLocation with unchanged explicit workDir must succeed");
+    assert_eq!(
+        guard_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "runner workDir guard must not fire when explicit remoteAgents.workDir is unchanged"
+    );
+}
+
 #[tokio::test]
 async fn unreadable_recovery_file_blocks_open_allocation_and_defers_cleanup() {
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};

@@ -516,10 +516,12 @@ impl SettingsRegistry {
         if let Some(gate) = self.repository_gate.get() {
             gate.before_settings_publication(&old, snapshot, write, auth)?;
         }
-        if old.effective.remote_agents.work_dir != snapshot.effective.remote_agents.work_dir
-            || old.effective.workspace.worktrees_location
-                != snapshot.effective.workspace.worktrees_location
-        {
+        let runner_dir_changed =
+            old.effective.remote_agents.work_dir != snapshot.effective.remote_agents.work_dir;
+        let worktrees_changed_while_runner_unset = old.effective.workspace.worktrees_location
+            != snapshot.effective.workspace.worktrees_location
+            && crate::settings::remote_agents_work_dir(&snapshot.effective).is_none();
+        if runner_dir_changed || worktrees_changed_while_runner_unset {
             if let Some(guard) = self.runner_work_dir_guard.get() {
                 guard(&old, snapshot)?;
             }
@@ -1438,6 +1440,32 @@ fn file_json(file: &SettingsFile) -> Result<Value> {
     serde_json::to_value(file).map_err(|e| Error::Internal(format!("settings serialize: {e}")))
 }
 
+/// Resolve the current process's home directory (`HOME`, falling back to
+/// `USERPROFILE` on Windows) when it is an absolute path.
+pub(crate) fn current_home_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    let raw = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    #[cfg(not(windows))]
+    let raw = std::env::var_os("HOME");
+    raw.map(std::path::PathBuf::from)
+        .filter(|h| h.is_absolute())
+}
+
+fn expand_abs_dir_with_home(
+    raw: &str,
+    home: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = match home.filter(|h| h.is_absolute()) {
+        Some(h) => intent_core::expand_tilde_with(trimmed, h),
+        None => std::path::PathBuf::from(trimmed),
+    };
+    path.is_absolute().then_some(path)
+}
+
 /// When `remoteAgents.workDir` is unset/empty and `workspace.worktreesLocation`
 /// resolves to a plain absolute path, returns that parent directory (whose `w`
 /// child is the implicit default runner work directory).
@@ -1469,9 +1497,7 @@ fn validate_runner_work_dir_against_workspaces(
     snapshot: &SettingsSnapshot,
     strict_runner_dir: bool,
 ) -> Result<()> {
-    let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|h| h.is_absolute());
+    let home = current_home_dir();
     let runner_dir = match intent_core::settings_file::resolve_remote_agents_work_dir(
         crate::settings::remote_agents_work_dir(&snapshot.effective),
         snapshot.effective.workspace.worktrees_location.as_deref(),
@@ -1486,7 +1512,7 @@ fn validate_runner_work_dir_against_workspaces(
     };
     let derived_wt_parent = derived_runner_worktrees_parent(snapshot, home.as_deref());
     let mut local_roots = Vec::new();
-    if let Some(local_root) = effective_local_workspaces_root(snapshot) {
+    if let Some(local_root) = effective_local_workspaces_root_with_home(snapshot, home.as_deref()) {
         local_roots.push(local_root);
     }
     // Even when `workspaces.root` is startup-pinned, also check an explicitly
@@ -1497,10 +1523,7 @@ fn validate_runner_work_dir_against_workspaces(
         .workspace
         .worktrees_location
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| std::path::PathBuf::from(intent_core::expand_tilde_string(s)))
-        .filter(|p| p.is_absolute())
+        .and_then(|s| expand_abs_dir_with_home(s, home.as_deref()))
     {
         if !local_roots.contains(&configured_loc) {
             local_roots.push(configured_loc);
@@ -1545,8 +1568,10 @@ pub fn resolve_runner_work_dir(
         home,
     )?;
     let derived_wt_parent = derived_runner_worktrees_parent(snapshot, home);
-    if let (Some(ref runner), Some(local_root)) = (&dir, effective_local_workspaces_root(snapshot))
-    {
+    if let (Some(ref runner), Some(local_root)) = (
+        &dir,
+        effective_local_workspaces_root_with_home(snapshot, home),
+    ) {
         let allowed_default_child = derived_wt_parent
             .as_deref()
             .is_some_and(|wt| intent_core::settings_file::paths_same_dir(&local_root, wt));
@@ -1581,8 +1606,9 @@ pub fn try_runner_work_dir(
 
 /// Resolve the effective local workspaces root for overlap checks from a
 /// settings snapshot (never panics under the hermetic test guard).
-pub(crate) fn effective_local_workspaces_root(
+fn effective_local_workspaces_root_with_home(
     snapshot: &SettingsSnapshot,
+    home: Option<&std::path::Path>,
 ) -> Option<std::path::PathBuf> {
     if snapshot.origin("workspaces.root") == Some(SettingOrigin::Flag) {
         snapshot
@@ -1590,18 +1616,18 @@ pub(crate) fn effective_local_workspaces_root(
             .workspaces
             .root
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| std::path::PathBuf::from(intent_core::expand_tilde_string(s)))
-            .filter(|p| p.is_absolute())
+            .and_then(|s| expand_abs_dir_with_home(s, home))
     } else {
-        let loc = snapshot
+        if let Some(dir) = snapshot
             .effective
             .workspace
             .worktrees_location
             .as_deref()
-            .unwrap_or_default();
-        crate::try_workspaces_provisioning_parent(false, loc)
+            .and_then(|s| expand_abs_dir_with_home(s, home))
+        {
+            return Some(dir);
+        }
+        crate::try_workspaces_provisioning_parent(false, "")
     }
 }
 

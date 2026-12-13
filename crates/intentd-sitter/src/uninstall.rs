@@ -586,16 +586,37 @@ fn resolve_preserved_paths(paths: &SitterPaths, home: Option<&Path>) -> Preserve
         .ok()
         .and_then(|text| text.parse::<toml::Table>().ok());
 
-    let configured_worktrees = parsed
+    let raw_worktrees = parsed
         .as_ref()
         .and_then(|t| t.get("workspace"))
         .and_then(toml::Value::as_table)
         .and_then(|w| w.get("worktreesLocation"))
         .and_then(toml::Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+
+    let configured_worktrees = raw_worktrees
         .map(|s| expand_tilde(s, home))
         .filter(|p| p.is_absolute());
+
+    let derived_runner_from_worktrees = raw_worktrees.and_then(|raw| {
+        if raw.contains('\0') {
+            return None;
+        }
+        let expanded = expand_tilde(raw, home);
+        if !expanded.is_absolute() {
+            return None;
+        }
+        let mut clean = PathBuf::new();
+        for comp in expanded.components() {
+            match comp {
+                std::path::Component::ParentDir => return None,
+                std::path::Component::CurDir => {}
+                other => clean.push(other.as_os_str()),
+            }
+        }
+        Some(clean.join("w"))
+    });
 
     let (workspaces_dir, workspaces_source) =
         if let Some(env_dir) = std::env::var_os(WORKSPACES_DIR_ENV).filter(|v| !v.is_empty()) {
@@ -624,6 +645,8 @@ fn resolve_preserved_paths(paths: &SitterPaths, home: Option<&Path>) -> Preserve
         if let Some(env_dir) = std::env::var_os(EXECUTOR_WORK_DIR_ENV).filter(|v| !v.is_empty()) {
             Some(PathBuf::from(env_dir))
         } else if let Some(dir) = configured_runner_dir {
+            Some(dir)
+        } else if let Some(dir) = derived_runner_from_worktrees {
             Some(dir)
         } else {
             home.map(|h| h.join(".intentd").join("w"))

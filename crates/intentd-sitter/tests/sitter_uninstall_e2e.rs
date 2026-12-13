@@ -312,6 +312,49 @@ fn nested_workspaces_and_runner_dirs_inside_data_dir_are_preserved() {
 }
 
 #[test]
+fn derived_worktrees_location_runner_dir_inside_data_dir_is_preserved_even_with_workspaces_env() {
+    let fx = Fixture::new(None);
+    let nested_wt = fx.data_dir.join("nested").join("worktrees");
+    let derived_runner = nested_wt.join("w");
+    fs::create_dir_all(derived_runner.join("deadbeef")).unwrap();
+    fs::write(
+        derived_runner.join("deadbeef").join("checkout.txt"),
+        "keep-derived-runner",
+    )
+    .unwrap();
+    fs::write(
+        fx.data_dir.join("config.toml"),
+        format!(
+            "[workspace]\nworktreesLocation = \"{}\"\n",
+            nested_wt.display()
+        ),
+    )
+    .unwrap();
+
+    // `INTENTD_WORKSPACES_DIR` overrides `workspaces_dir` to an external path,
+    // so only `runner_work_dir` (`<worktreesLocation>/w`) protects the nested
+    // runner checkouts inside `data_dir`.
+    let output = fx
+        .cmd(&["uninstall", "--yes"])
+        .env("INTENTD_WORKSPACES_DIR", &fx.workspaces_dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Cleaned data directory"), "{stdout}");
+    assert!(
+        stdout.contains(&derived_runner.display().to_string()),
+        "uninstall notice must report preserved <worktreesLocation>/w: {stdout}"
+    );
+    assert!(!fx.data_dir.join("intentd.db").exists());
+    assert!(!fx.data_dir.join("config.toml").exists());
+    assert_eq!(
+        fs::read_to_string(derived_runner.join("deadbeef").join("checkout.txt")).unwrap(),
+        "keep-derived-runner"
+    );
+}
+
+#[test]
 fn refuses_before_any_changes_when_data_dir_overlaps_workspaces_dir() {
     let fx = Fixture::new(None);
     let output = fx
