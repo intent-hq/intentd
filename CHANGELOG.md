@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.452] - 2026-12-13
+
+### 🐛 Bug Fixes
+
+- *(acp)* Filter ws.help() index and compact tool description by bridge ([#4428](https://github.com/intent-hq/intentd/pull/4428))
+
+
 ## [0.11.451] - 2026-12-13
 
 ### 🐛 Bug Fixes
