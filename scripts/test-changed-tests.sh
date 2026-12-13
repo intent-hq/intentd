@@ -2539,6 +2539,42 @@ g update-ref refs/remotes/origin/main "$base_sha"
 expect_ok
 expect_cargo "-p intent-app -p intent-svc-transfer --lib --bins --tests"
 
+case_name="test-only module imported by private #[cfg(test)] mod blocks includes those leaf callers"
+reset_repo
+setup_test_only_src
+write crates/intent-services/src/lib.rs $'mod prod;\nmod caller_a;\nmod nested_dir;\n#[cfg(test)]\nmod helper_leaf;\n#[cfg(test)]\nmod helper_shared;\n#[cfg(test)]\nmod helper_pub_caller;\n#[cfg(test)]\nmod helper_lib_used;\n#[cfg(test)]\nmod other_tests;\n#[cfg(test)]\nmod lib_inline {\n    fn f() { crate::helper_lib_used::run(); }\n}'
+write crates/intent-services/src/caller_a.rs $'pub fn prod() {}\n#[cfg(test)]\nmod tests {\n    use crate::helper_leaf::fixture;\n    #[test]\n    fn uses_leaf() { fixture(); }\n}'
+write crates/intent-services/src/nested_dir/mod.rs 'pub(crate) mod sub;'
+write crates/intent-services/src/nested_dir/sub.rs $'pub fn work() {}\n#[cfg(test)]\nmod unit {\n    #[test]\n    fn uses_leaf() { crate::helper_leaf::fixture(); }\n}'
+write crates/intent-services/src/prod.rs $'#[cfg(test)]\npub(crate) mod exposed_tests {\n    use crate::helper_pub_caller::f;\n}'
+write crates/intent-services/src/other_tests.rs $'use crate::helper_shared::setup;\n#[test]\nfn runs() { setup(); }'
+write crates/intent-services/src/helper_leaf.rs 'pub(crate) fn fixture() {}'
+write crates/intent-services/src/helper_shared.rs $'pub(crate) fn setup() {}\n#[test]\nfn helper_self_test() { setup(); }'
+write crates/intent-services/src/helper_pub_caller.rs 'pub(crate) fn f() {}'
+write crates/intent-services/src/helper_lib_used.rs 'pub(crate) fn run() {}'
+commit_all "test-only helper callers"
+g update-ref refs/remotes/origin/main HEAD
+edit crates/intent-services/src/helper_leaf.rs
+run_script
+expect_ok
+expect_cargo "-p intent-services --lib -E (binary_id(=intent-services)&test(/^(caller_a::tests|helper_leaf|nested_dir::sub::unit)::/))"
+[[ "$stdout" != *"intent-svc-transfer"* && "$stdout" != *"intent-app"* ]] || fail "$case_name fanned out: $stdout"
+
+# Shared helpers imported at top level of another test file, inside a non-private
+# test module, or referenced from lib.rs widen to whole --lib (still skipping
+# --bins, --tests, and reverse-dependency fan-out).
+for shared in helper_shared helper_pub_caller helper_lib_used; do
+  case_name="shared test-only helper ($shared) widens to whole --lib without fan-out"
+  g reset -q --hard HEAD
+  clear_logs
+  edit "crates/intent-services/src/$shared.rs"
+  run_script
+  expect_ok
+  expect_cargo "-p intent-services --lib"
+  [[ "$stdout" != *"intent-svc-transfer"* && "$stdout" != *"intent-app"* ]] || fail "$case_name fanned out: $stdout"
+done
+g update-ref refs/remotes/origin/main "$base_sha"
+
 # Prints, NUL-separated, every path under pathspecs $2... of checkout $1 that
 # differs from HEAD, staged or not (both sides of a rename), plus untracked
 # files.
@@ -2622,17 +2658,42 @@ real_tree_cases() {
     fail "$case_name: plan was"$'\n'"$stdout"
 
   case_name="real tree: editing only session_surface_goldens.rs or context_budget.rs skips services fan-out"
-  for golden in session_surface_goldens context_budget; do
-    real_case "crates/intent-services/src/$golden.rs"
-    grep -qE "^\[test-changed\] cargo nextest run -p intent-services --lib .*${golden}" <<<"$stdout" ||
-      fail "$case_name ($golden): missing narrowed intent-services --lib plan:"$'\n'"$stdout"
-    ! grep -qE '^\[test-changed\] cargo nextest run .*-p intent-services .*--bins' <<<"$stdout" ||
-      fail "$case_name ($golden): selected full intent-services targets:"$'\n'"$stdout"
-    [[ "$stdout" != *"intent-svc-"* ]] ||
-      fail "$case_name ($golden): fanned out to feature crates:"$'\n'"$stdout"
-    ! grep -qE '^\[test-changed\] cargo nextest run .*-p intent-app .*--lib' <<<"$stdout" ||
-      fail "$case_name ($golden): fanned out to intent-app --lib:"$'\n'"$stdout"
-  done
+  real_case crates/intent-services/src/session_surface_goldens.rs
+  grep -qE '^\[test-changed\] cargo nextest run -p intent-services --lib .*harness::v3_10::tests.*prompt_sections::tests.*session_surface_goldens' <<<"$stdout" ||
+    fail "$case_name (session_surface_goldens): expected session_surface_goldens + leaf callers:"$'\n'"$stdout"
+  ! grep -qE '^\[test-changed\] cargo nextest run .*-p intent-services .*--bins' <<<"$stdout" ||
+    fail "$case_name (session_surface_goldens): selected full intent-services targets:"$'\n'"$stdout"
+  [[ "$stdout" != *"intent-svc-"* ]] ||
+    fail "$case_name (session_surface_goldens): fanned out to feature crates:"$'\n'"$stdout"
+  ! grep -qE '^\[test-changed\] cargo nextest run .*-p intent-app .*--lib' <<<"$stdout" ||
+    fail "$case_name (session_surface_goldens): fanned out to intent-app --lib:"$'\n'"$stdout"
+
+  real_case crates/intent-services/src/context_budget.rs
+  grep -qE '^\[test-changed\] cargo nextest run -p intent-services --lib .*context_budget' <<<"$stdout" ||
+    fail "$case_name (context_budget): missing narrowed intent-services --lib plan:"$'\n'"$stdout"
+  ! grep -qE '^\[test-changed\] cargo nextest run .*-p intent-services .*--bins' <<<"$stdout" ||
+    fail "$case_name (context_budget): selected full intent-services targets:"$'\n'"$stdout"
+  [[ "$stdout" != *"intent-svc-"* ]] ||
+    fail "$case_name (context_budget): fanned out to feature crates:"$'\n'"$stdout"
+  ! grep -qE '^\[test-changed\] cargo nextest run .*-p intent-app .*--lib' <<<"$stdout" ||
+    fail "$case_name (context_budget): fanned out to intent-app --lib:"$'\n'"$stdout"
+
+  case_name="real tree: shared test helpers (test_tracing, testutil) widen to whole --lib without fan-out"
+  real_case crates/intent-services/src/test_tracing.rs
+  grep -qE '^\[test-changed\] cargo nextest run -p intent-services --lib ' <<<"$stdout" ||
+    fail "$case_name (test_tracing): missing intent-services --lib plan:"$'\n'"$stdout"
+  ! grep -qE '^\[test-changed\] cargo nextest run -p intent-services .*test_tracing' <<<"$stdout" ||
+    fail "$case_name (test_tracing): narrowed to test_tracing instead of whole --lib:"$'\n'"$stdout"
+  ! grep -qE '^\[test-changed\] cargo nextest run .*-p intent-services .*--bins' <<<"$stdout" ||
+    fail "$case_name (test_tracing): selected full intent-services targets:"$'\n'"$stdout"
+  [[ "$stdout" != *"intent-svc-"* ]] ||
+    fail "$case_name (test_tracing): fanned out to feature crates:"$'\n'"$stdout"
+  ! grep -qE '^\[test-changed\] cargo nextest run .*-p intent-app .*--lib' <<<"$stdout" ||
+    fail "$case_name (test_tracing): fanned out to intent-app --lib:"$'\n'"$stdout"
+
+  real_case crates/intent-git/src/testutil.rs
+  grep -qE '^\[test-changed\] cargo nextest run -p intent-git --lib$' <<<"$stdout" ||
+    fail "$case_name (testutil): expected whole -p intent-git --lib:"$'\n'"$stdout"
 
   case_name="real tree: session_surface_goldens.rs alongside a production edit keeps full fan-out"
   git -C "$real_repo" reset -q --hard

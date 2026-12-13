@@ -60,12 +60,14 @@
 #                                    declaring `mod <m>;` and no other test file
 #                                    #[path]-includes tests/<m>/ (else --tests)
 #   crates/<c>/tests/<dir>/**        -p <c> --tests
-#   crates/<c>/src/<m>.rs, or        -p <c> --lib -E 'binary_id(=<c>)&test(/^(<m>)::/)'
-#     crates/<c>/src/<m>/**          when src/lib.rs is testable and declares <m>
+#   crates/<c>/src/<m>.rs, or        -p <c> --lib -E 'binary_id(=<c>)&test(/^(<m>...)::/)'
+#     crates/<c>/src/<m>/**          (or -p <c> --lib when shared across unit tests)
+#                                    when src/lib.rs is testable and declares <m>
 #                                    only as a #[cfg(test)] (or #[cfg(all(test, ...))])
 #                                    module, with no other target or #[path]/include!
-#                                    loading it (skips reverse-dependency fan-out;
-#                                    source lints and .config/e2e-test-map.txt still run)
+#                                    loading it (skips --bins/--tests and reverse-
+#                                    dependency fan-out; source lints and
+#                                    .config/e2e-test-map.txt still run)
 #   crates/<c>/src/**                -p <c> --lib --bins --tests
 #                                    (--lib only when src/lib.rs exists);
 #                                    crates/intent-services/src/** also selects
@@ -931,11 +933,15 @@ dir_shared() {
   return 1
 }
 
-# Prints the top-level library module name when crates/$1/$2 (under src/) is
-# proven to compile only as a #[cfg(test)] (or #[cfg(all(test, ...))]) module
-# declared in crates/$1/src/lib.rs, with no non-test declaration, binary
-# target, manifest path, #[path], or include! loading it. Fails closed (returns
-# 1) whenever test-only status cannot be proven.
+# Prints selection record(s) for crates/$1/$2 (under src/) when it is proven to
+# compile only as a #[cfg(test)] (or #[cfg(all(test, ...))]) module declared in
+# crates/$1/src/lib.rs, with no non-test declaration, binary target, manifest
+# path, #[path], or include! loading it:
+#   - "<crate>\tlibmodule\t<m>" for <mod> plus any leaf private #[cfg(test)]
+#     inline test blocks in other src/ files that reference <mod>, or
+#   - "<crate>\tlib" when other unit tests reference <mod> outside a small set
+#     of leaf private #[cfg(test)] inline modules (shared test helpers).
+# Fails closed (returns 1) whenever test-only status cannot be proven.
 test_only_lib_module() {
   local crate=$1 sub=$2 rel mod lib="crates/$1/src/lib.rs"
   local ident_re='^[A-Za-z_][A-Za-z0-9_]*$'
@@ -1129,119 +1135,149 @@ def attr_path_values(attr):
         return []
     return [val for kind, val in attr if kind == "STR"]
 
-def target_conflicts(raw_path, base_dir):
+def parse_top_level_mods(tokens):
+    mods = []
+    brace_depth = 0
+    paren_depth = 0
+    bracket_depth = 0
+    pending_attrs = []
+    seen_pub = False
+    at_item_start = True
+    idx = 0
+    n_tok = len(tokens)
+    while idx < n_tok:
+        tok = tokens[idx]
+        if brace_depth > 0:
+            if tok == ("PUNCT", "{"):
+                brace_depth += 1
+            elif tok == ("PUNCT", "}"):
+                brace_depth -= 1
+                if brace_depth == 0:
+                    pending_attrs = []
+                    seen_pub = False
+                    at_item_start = True
+            idx += 1
+            continue
+        if tok == ("PUNCT", "("):
+            if at_item_start:
+                pending_attrs = []
+                seen_pub = False
+                at_item_start = False
+            paren_depth += 1
+            idx += 1
+            continue
+        if tok == ("PUNCT", ")"):
+            paren_depth = max(0, paren_depth - 1)
+            idx += 1
+            continue
+        if tok == ("PUNCT", "["):
+            if at_item_start:
+                pending_attrs = []
+                seen_pub = False
+                at_item_start = False
+            bracket_depth += 1
+            idx += 1
+            continue
+        if tok == ("PUNCT", "]"):
+            bracket_depth = max(0, bracket_depth - 1)
+            idx += 1
+            continue
+        if tok == ("PUNCT", ";") and paren_depth == 0 and bracket_depth == 0:
+            pending_attrs = []
+            seen_pub = False
+            at_item_start = True
+            idx += 1
+            continue
+        if tok == ("PUNCT", "{"):
+            pending_attrs = []
+            seen_pub = False
+            at_item_start = False
+            brace_depth = 1
+            idx += 1
+            continue
+        if at_item_start and paren_depth == 0 and bracket_depth == 0:
+            if tok == ("PUNCT", "#") and idx + 2 < n_tok and tokens[idx + 1] == ("PUNCT", "!") and tokens[idx + 2] == ("PUNCT", "["):
+                end = skip_group(tokens, idx + 2, "[", "]")
+                if end is None:
+                    return None
+                idx = end
+                continue
+            if tok == ("PUNCT", "#") and idx + 1 < n_tok and tokens[idx + 1] == ("PUNCT", "["):
+                end = skip_group(tokens, idx + 1, "[", "]")
+                if end is None:
+                    return None
+                pending_attrs.append(tokens[idx + 2 : end - 1])
+                idx = end
+                continue
+            if tok == ("IDENT", "pub"):
+                seen_pub = True
+                idx += 1
+                if idx < n_tok and tokens[idx] == ("PUNCT", "("):
+                    end = skip_group(tokens, idx, "(", ")")
+                    if end is None:
+                        return None
+                    idx = end
+                continue
+            if tok == ("IDENT", "mod") and idx + 2 < n_tok and tokens[idx + 1][0] == "IDENT" and tokens[idx + 2] in (("PUNCT", ";"), ("PUNCT", "{")):
+                mod_name = tokens[idx + 1][1]
+                name_idx = idx + 1
+                is_inline = (tokens[idx + 2][1] == "{")
+                if is_inline:
+                    end_idx = skip_group(tokens, idx + 2, "{", "}")
+                    if end_idx is None:
+                        return None
+                    mods.append((mod_name, True, seen_pub, pending_attrs, name_idx, idx + 2, end_idx))
+                    pending_attrs = []
+                    seen_pub = False
+                    at_item_start = True
+                    idx = end_idx
+                else:
+                    mods.append((mod_name, False, seen_pub, pending_attrs, name_idx, idx + 2, idx + 3))
+                    pending_attrs = []
+                    seen_pub = False
+                    at_item_start = True
+                    idx += 3
+                continue
+            pending_attrs = []
+            seen_pub = False
+            at_item_start = False
+        idx += 1
+    return mods
+
+def rel_from_src(raw_path, base_dir):
     norm = os.path.normpath(os.path.join(base_dir, raw_path))
-    rel_target = os.path.relpath(norm, src_dir).replace(os.sep, "/")
+    return os.path.relpath(norm, src_dir).replace(os.sep, "/")
+
+def target_conflicts(raw_path, base_dir):
+    rel_target = rel_from_src(raw_path, base_dir)
     if "/" not in rel:
         return rel_target == f"{mod}.rs"
     return rel_target == rel or rel_target.startswith(f"{mod}/")
 
 with open(lib_path, encoding="utf-8", errors="replace") as fh:
     lib_text = fh.read()
-tokens = tokenize(lib_text)
-if tokens is None:
+lib_tokens = tokenize(lib_text)
+if lib_tokens is None:
+    sys.exit(1)
+lib_mods = parse_top_level_mods(lib_tokens)
+if lib_mods is None:
     sys.exit(1)
 
 found_test_only = False
-brace_depth = 0
-paren_depth = 0
-bracket_depth = 0
-pending_attrs = []
-at_item_start = True
-idx = 0
-n_tok = len(tokens)
-while idx < n_tok:
-    tok = tokens[idx]
-    if brace_depth > 0:
-        if tok == ("PUNCT", "{"):
-            brace_depth += 1
-        elif tok == ("PUNCT", "}"):
-            brace_depth -= 1
-            if brace_depth == 0:
-                pending_attrs = []
-                at_item_start = True
-        idx += 1
-        continue
-    if tok == ("PUNCT", "("):
-        if at_item_start:
-            pending_attrs = []
-            at_item_start = False
-        paren_depth += 1
-        idx += 1
-        continue
-    if tok == ("PUNCT", ")"):
-        paren_depth = max(0, paren_depth - 1)
-        idx += 1
-        continue
-    if tok == ("PUNCT", "["):
-        if at_item_start:
-            pending_attrs = []
-            at_item_start = False
-        bracket_depth += 1
-        idx += 1
-        continue
-    if tok == ("PUNCT", "]"):
-        bracket_depth = max(0, bracket_depth - 1)
-        idx += 1
-        continue
-    if tok == ("PUNCT", ";") and paren_depth == 0 and bracket_depth == 0:
-        pending_attrs = []
-        at_item_start = True
-        idx += 1
-        continue
-    if tok == ("PUNCT", "{"):
-        pending_attrs = []
-        at_item_start = False
-        brace_depth = 1
-        idx += 1
-        continue
-    if at_item_start and paren_depth == 0 and bracket_depth == 0:
-        if tok == ("PUNCT", "#") and idx + 2 < n_tok and tokens[idx + 1] == ("PUNCT", "!") and tokens[idx + 2] == ("PUNCT", "["):
-            end = skip_group(tokens, idx + 2, "[", "]")
-            if end is None:
+mod_decl_indices = set()
+for mod_name, is_inline, _is_pub, attrs, name_idx, _s, _e in lib_mods:
+    paths = [p for a in attrs for p in attr_path_values(a)]
+    if paths:
+        if mod_name == mod:
+            sys.exit(1)
+        for p in paths:
+            if target_conflicts(p, src_dir):
                 sys.exit(1)
-            idx = end
-            continue
-        if tok == ("PUNCT", "#") and idx + 1 < n_tok and tokens[idx + 1] == ("PUNCT", "["):
-            end = skip_group(tokens, idx + 1, "[", "]")
-            if end is None:
-                sys.exit(1)
-            pending_attrs.append(tokens[idx + 2 : end - 1])
-            idx = end
-            continue
-        if tok == ("IDENT", "pub"):
-            idx += 1
-            if idx < n_tok and tokens[idx] == ("PUNCT", "("):
-                end = skip_group(tokens, idx, "(", ")")
-                if end is None:
-                    sys.exit(1)
-                idx = end
-            continue
-        if tok == ("IDENT", "mod") and idx + 2 < n_tok and tokens[idx + 1][0] == "IDENT" and tokens[idx + 2] in (("PUNCT", ";"), ("PUNCT", "{")):
-            mod_name = tokens[idx + 1][1]
-            is_inline = (tokens[idx + 2][1] == "{")
-            paths = [p for a in pending_attrs for p in attr_path_values(a)]
-            if paths:
-                if mod_name == mod:
-                    sys.exit(1)
-                for p in paths:
-                    if target_conflicts(p, src_dir):
-                        sys.exit(1)
-            elif mod_name == mod:
-                if is_inline or not any(attr_requires_test(a) for a in pending_attrs):
-                    sys.exit(1)
-                found_test_only = True
-            pending_attrs = []
-            if is_inline:
-                brace_depth = 1
-                at_item_start = False
-            else:
-                at_item_start = True
-            idx += 3
-            continue
-        pending_attrs = []
-        at_item_start = False
-    idx += 1
+    elif mod_name == mod:
+        if is_inline or not any(attr_requires_test(a) for a in attrs):
+            sys.exit(1)
+        found_test_only = True
+        mod_decl_indices.add(name_idx)
 
 if not found_test_only:
     sys.exit(1)
@@ -1256,15 +1292,19 @@ if os.path.isfile(manifest):
 
 mod_file = os.path.normpath(os.path.join(src_dir, f"{mod}.rs"))
 mod_dir_prefix = os.path.normpath(os.path.join(src_dir, mod)) + os.sep
+lib_norm = os.path.normpath(lib_path)
 main_rs = os.path.normpath(os.path.join(src_dir, "main.rs"))
 bin_dir_prefix = os.path.normpath(os.path.join(src_dir, "bin")) + os.sep
 path_re = re.compile(r"#\s*\[\s*path\s*=\s*(?:r#*\"([^\"]*)\"#*|\"([^\"]*)\")")
 inc_re = re.compile(r"\binclude!\s*\(\s*(?:r#*\"([^\"]*)\"#*|\"([^\"]*)\")")
 mod_re = re.compile(rf"\bmod\s+{re.escape(mod)}\b")
 
+all_pathed_rel = set()
+candidate_callers = []
 for sub_root in (src_dir, os.path.join(crate_dir, "tests")):
     if not os.path.isdir(sub_root):
         continue
+    in_src = (sub_root == src_dir)
     for walk_dir, _, filenames in os.walk(sub_root):
         for fname in filenames:
             if not fname.endswith(".rs"):
@@ -1274,7 +1314,8 @@ for sub_root in (src_dir, os.path.join(crate_dir, "tests")):
                 continue
             with open(fpath, encoding="utf-8", errors="replace") as fh:
                 ftext = fh.read()
-            if (fpath == main_rs or fpath.startswith(bin_dir_prefix)) and mod_re.search(ftext):
+            is_bin = (fpath == main_rs or fpath.startswith(bin_dir_prefix))
+            if is_bin and mod_re.search(ftext):
                 sys.exit(1)
             if "path" in ftext:
                 fdir = os.path.dirname(fpath)
@@ -1283,24 +1324,126 @@ for sub_root in (src_dir, os.path.join(crate_dir, "tests")):
                     bases.append(fpath[:-3])
                 for m in path_re.finditer(ftext):
                     raw_p = m.group(1) if m.group(1) is not None else m.group(2)
-                    if any(target_conflicts(raw_p, b) for b in bases):
-                        sys.exit(1)
+                    for b in bases:
+                        all_pathed_rel.add(rel_from_src(raw_p, b))
+                        if target_conflicts(raw_p, b):
+                            sys.exit(1)
             if "include!" in ftext:
                 fdir = os.path.dirname(fpath)
                 for m in inc_re.finditer(ftext):
                     raw_p = m.group(1) if m.group(1) is not None else m.group(2)
+                    all_pathed_rel.add(rel_from_src(raw_p, fdir))
                     if target_conflicts(raw_p, fdir):
                         sys.exit(1)
-' "$crate" "$rel" "$mod" </dev/null || return 1
-  printf '%s\n' "$mod"
+            if in_src and not is_bin and fpath != lib_norm and mod in ftext:
+                candidate_callers.append((fpath, ftext))
+
+def emit_whole_lib():
+    print(f"{crate}\tlib")
+    sys.exit(0)
+
+# Any use of <mod> inside lib.rs itself (outside its mod declaration) widens to --lib.
+for i, tok in enumerate(lib_tokens):
+    if i not in mod_decl_indices and tok == ("IDENT", mod):
+        emit_whole_lib()
+
+parsed_mods_cache = {lib_norm: lib_mods}
+ident_pat = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+def get_file_mods(path):
+    p = os.path.normpath(path)
+    if p in parsed_mods_cache:
+        return parsed_mods_cache[p]
+    with open(p, encoding="utf-8", errors="replace") as fh:
+        toks = tokenize(fh.read())
+    res = None if toks is None else parse_top_level_mods(toks)
+    parsed_mods_cache[p] = res
+    return res
+
+def resolve_plain_chain(caller_mod, target_file):
+    cur = lib_norm
+    dir_owner = True
+    for seg in caller_mod.split("::"):
+        if not ident_pat.match(seg):
+            return False
+        fmods = get_file_mods(cur)
+        if fmods is None:
+            return False
+        matches = [m for m in fmods if m[0] == seg]
+        if not matches:
+            return False
+        for _name, is_inline, _is_pub, attrs, _ni, _s, _e in matches:
+            if is_inline or any(attr_path_values(a) for a in attrs):
+                return False
+        base = os.path.dirname(cur) if (dir_owner or os.path.basename(cur) == "mod.rs") else cur[:-3]
+        c1 = os.path.normpath(os.path.join(base, f"{seg}.rs"))
+        c2 = os.path.normpath(os.path.join(base, seg, "mod.rs"))
+        e1, e2 = os.path.isfile(c1), os.path.isfile(c2)
+        if e1 == e2:
+            return False
+        cur = c1 if e1 else c2
+        dir_owner = False
+    return cur == os.path.normpath(target_file)
+
+extra_modules = set()
+for fpath, ftext in candidate_callers:
+    ftoks = tokenize(ftext)
+    if ftoks is None:
+        emit_whole_lib()
+    hits = [i for i, t in enumerate(ftoks) if t == ("IDENT", mod)]
+    if not hits:
+        continue
+    rel_f = os.path.relpath(fpath, src_dir).replace(os.sep, "/")
+    if rel_f in all_pathed_rel:
+        emit_whole_lib()
+    stem = rel_f[:-3]
+    if stem.endswith("/mod"):
+        stem = stem[:-4]
+    caller_mod = stem.replace("/", "::")
+    if not caller_mod or not resolve_plain_chain(caller_mod, fpath):
+        emit_whole_lib()
+    fmods = parse_top_level_mods(ftoks)
+    if fmods is None:
+        emit_whole_lib()
+    priv_test_blocks = [
+        (m_name, name_idx, s_idx, e_idx)
+        for m_name, is_inline, is_pub, attrs, name_idx, s_idx, e_idx in fmods
+        if is_inline and not is_pub and any(attr_requires_test(a) for a in attrs)
+    ]
+    matched_blocks = []
+    for h in hits:
+        owner = None
+        for blk in priv_test_blocks:
+            if blk[2] < h < blk[3]:
+                owner = blk
+                break
+        if owner is None:
+            emit_whole_lib()
+        if owner not in matched_blocks:
+            matched_blocks.append(owner)
+    for m_name, name_idx, s_idx, e_idx in matched_blocks:
+        # Ensure nothing in this file outside the private mod references it,
+        # and no #[macro_export] escapes module privacy.
+        for i, t in enumerate(ftoks):
+            if i != name_idx and not (s_idx <= i < e_idx) and t == ("IDENT", m_name):
+                emit_whole_lib()
+        if any(t == ("IDENT", "macro_export") for t in ftoks[s_idx:e_idx]):
+            emit_whole_lib()
+        extra_modules.add(f"{caller_mod}::{m_name}")
+    if len(extra_modules) > 8:
+        emit_whole_lib()
+
+for m in sorted({mod} | extra_modules):
+    print(f"{crate}\tlibmodule\t{m}")
+' "$crate" "$rel" "$mod" </dev/null
 }
 
 # Prints "<crate>\t<kind>[\t<test>]" for a path under crates/, kinds ranked
-# test|module|libmodule < tests < src < all; prints nothing for ignored paths.
-# A module record's third field is "<suite>:<module>"; a libmodule record's is
-# "<module>".
+# test|module|lib|libmodule < tests < src < all; prints nothing for ignored
+# paths. A module record's third field is "<suite>:<module>"; a libmodule
+# record's is "<module>".
 map_path() {
-  local path=$1 rest crate sub name suite mod
+  local path=$1 rest crate sub name suite
   [[ "$path" == crates/*/* ]] || return 0
   rest=${path#crates/}
   crate=${rest%%/*}
@@ -1326,9 +1469,7 @@ map_path() {
       fi
       ;;
     src/*)
-      if mod=$(test_only_lib_module "$crate" "$sub"); then
-        printf '%s\tlibmodule\t%s\n' "$crate" "$mod"
-      else
+      if ! test_only_lib_module "$crate" "$sub"; then
         printf '%s\tsrc\n' "$crate"
       fi
       ;;
