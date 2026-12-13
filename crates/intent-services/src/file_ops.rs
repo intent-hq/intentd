@@ -270,6 +270,9 @@ fn io_err(e: &std::io::Error) -> Error {
     Error::Internal(e.to_string())
 }
 
+/// The OS error number of a missing path where no `io::Error` carries one.
+const ENOENT: i32 = 2;
+
 /// [`io_err`] for an operation on the file `path`: a missing path reads as
 /// [`Error::PathNotFound`].
 fn path_err(path: &str) -> impl Fn(std::io::Error) -> Error + '_ {
@@ -287,6 +290,7 @@ fn not_found_err(path: &str, folder: bool) -> impl Fn(std::io::Error) -> Error +
             Error::PathNotFound {
                 path: path.to_owned(),
                 folder,
+                os_error: e.raw_os_error().unwrap_or(ENOENT),
             }
         } else {
             io_err(&e)
@@ -1099,6 +1103,7 @@ pub fn delete(root: &str, path: &str) -> Result<Value> {
         return Err(Error::PathNotFound {
             path: path.to_owned(),
             folder: false,
+            os_error: ENOENT,
         });
     }
     if full.is_dir() {
@@ -1329,14 +1334,20 @@ mod tests {
             read_chunk(&t.root(), "missing.txt", 0, 10).unwrap_err(),
             delete(&t.root(), "missing.txt").unwrap_err(),
         ] {
-            assert_eq!(error.to_string(), "file not found: missing.txt");
+            assert_eq!(
+                error.to_string(),
+                "file not found: missing.txt (os error 2)"
+            );
             assert_eq!(error.code(), -32603);
         }
         for error in [
             list(&t.root(), "missing-dir").unwrap_err(),
             tree(&t.root(), "missing-dir").unwrap_err(),
         ] {
-            assert_eq!(error.to_string(), "folder not found: missing-dir");
+            assert_eq!(
+                error.to_string(),
+                "folder not found: missing-dir (os error 2)"
+            );
             assert_eq!(error.code(), -32603);
         }
     }

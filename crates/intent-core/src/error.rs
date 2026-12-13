@@ -151,9 +151,14 @@ pub enum Error {
     /// A file operation's path does not exist: a file, or a `folder` for a
     /// listing. Surfaces like `Internal` (`-32603`, message "Internal
     /// error", the Display as `data`), the file-op convention, but reads as
-    /// what it is.
-    #[error("{} not found: {path}", if *folder { "folder" } else { "file" })]
-    PathNotFound { path: String, folder: bool },
+    /// what it is. The Display ends with the OS error, as the plain OS text
+    /// did: desktop apps recognize a missing path by that suffix.
+    #[error("{} not found: {path} (os error {os_error})", if *folder { "folder" } else { "file" })]
+    PathNotFound {
+        path: String,
+        folder: bool,
+        os_error: i32,
+    },
 
     /// The daemon is shutting down, so the operation was refused or cut off.
     /// Nothing about the request was wrong: the same call can succeed after
