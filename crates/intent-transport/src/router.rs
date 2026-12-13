@@ -1704,6 +1704,9 @@ async fn workspace_methods(
             if let Some(agent) = res.initial_agent {
                 result["initialAgent"] = agent;
             }
+            if let Some(imported) = res.imported_session {
+                result["importedSession"] = json!(imported);
+            }
             if let Some(origin) = res.proposal_origin {
                 result["proposalOrigin"] = json!(origin);
             }
@@ -6747,9 +6750,31 @@ async fn file_methods(
                         .await
                         .map_err(domain_to_rpc);
                 }
+                Some(Value::String(p)) if p == "workspace-create" => {
+                    if params.contains_key("workspaceId") {
+                        return Err(invalid_params(
+                            "a workspace-create upload has no workspaceId",
+                        ));
+                    }
+                    if params.contains_key("idempotencyKey") {
+                        return Err(invalid_params(
+                            "a workspace-create upload takes no idempotencyKey",
+                        ));
+                    }
+                    let file_name = require_str_param(params, "fileName")?;
+                    let size_bytes = require_u64(params, "sizeBytes")?;
+                    let sha256 = require_str_param(params, "sha256")?;
+                    let mime_type = opt_str(params, "mimeType");
+                    return api
+                        .file_workspace_create_upload_begin(
+                            file_name, size_bytes, sha256, mime_type,
+                        )
+                        .await
+                        .map_err(domain_to_rpc);
+                }
                 Some(_) => {
                     return Err(invalid_params(
-                        "purpose must be \"attachment\" or \"app-package\"",
+                        "purpose must be \"attachment\", \"app-package\", or \"workspace-create\"",
                     ));
                 }
             }

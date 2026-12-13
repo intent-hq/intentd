@@ -1635,8 +1635,20 @@ pub struct WorkspaceCreate {
     /// Validated and bounded by the service; persisted on the workspace row
     /// and returned as `Workspace.contextLinks`.
     pub context_links: Option<Vec<ContextLink>>,
+    /// Persisted PR number when no PR-kind `contextLinks` entry already supplies
+    /// one (§5.1, `workspaceCreateAtomic: 1`). Must be positive; disallowed with
+    /// `plainFolder: true`.
+    pub pr_number: Option<u64>,
+    /// When `true` on a local `skipIsolation: true` create (`!plainFolder`,
+    /// `!isNewRepo`), pull the source repository's branch before inserting the
+    /// workspace row (§5.1, `workspaceCreateAtomic: 1`). Not persisted.
+    pub pull_source_branch: Option<bool>,
     /// Initial agent payload (full shape; `prompt` also seeds the branch slug).
     pub initial_agent: Option<WorkspaceCreateInitialAgent>,
+    /// Import an existing provider session as the workspace's initial agent
+    /// inside this create op (§5.1, `workspaceCreateAtomic: 1`). Mutually
+    /// exclusive with `initialAgent`. Boxed to keep `WorkspaceCreate` compact.
+    pub import_session: Option<Box<WorkspaceCreateImportSession>>,
     /// Daemon-internal provenance echoed on the `workspace:created` event as
     /// `data.origin` (PROTOCOL §6.5). Never read from the wire
     /// (`#[serde(skip)]`) and never persisted: only in-process callers that
@@ -1726,11 +1738,66 @@ pub struct WorkspaceCreateInitialAgent {
     pub context_references: Option<serde_json::Value>,
     pub image_blocks: Option<serde_json::Value>,
     pub file_blocks: Option<serde_json::Value>,
+    /// Staged files/images to place into the new workspace's attachment
+    /// registry before the initial agent persists and starts its first turn
+    /// (§5.1, `workspaceCreateAtomic: 1`).
+    pub attachments: Option<Vec<WorkspaceCreateAttachment>>,
     pub metadata: Option<serde_json::Value>,
     /// Start the initial agent on another machine (the closed placement
     /// object of `agent.create`); omitted means local, `null` is `-32602`.
     #[serde(deserialize_with = "present_placement")]
     pub placement: Option<crate::placement::AgentPlacement>,
+}
+
+/// Whether a [`WorkspaceCreateAttachment`] becomes a canonical `fileBlocks`
+/// entry or a canonical `imageBlocks` entry on the initial turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkspaceCreateAttachmentKind {
+    #[default]
+    File,
+    Image,
+}
+
+/// One attachment carried inside `workspace.create` (§5.1,
+/// `workspaceCreateAtomic: 1`), placed into the new workspace's attachment
+/// registry before the initial agent starts its first turn.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WorkspaceCreateAttachment {
+    pub kind: WorkspaceCreateAttachmentKind,
+    pub file_name: String,
+    pub mime_type: Option<String>,
+    pub data: Option<String>,
+    pub source_path: Option<String>,
+    pub upload_id: Option<String>,
+}
+
+/// Wire input for `workspace.create`'s `importSession` (§5.1,
+/// `workspaceCreateAtomic: 1`): import an existing provider session as the
+/// workspace's initial agent and optionally send the first message with
+/// attachments in one RPC.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WorkspaceCreateImportSession {
+    pub provider: String,
+    pub session_id: String,
+    pub name: Option<String>,
+    pub prompt: Option<String>,
+    pub context_references: Option<serde_json::Value>,
+    pub image_blocks: Option<serde_json::Value>,
+    pub file_blocks: Option<serde_json::Value>,
+    pub attachments: Option<Vec<WorkspaceCreateAttachment>>,
+}
+
+/// Result summary for a `workspace.create { importSession }` (§5.1,
+/// `workspaceCreateAtomic: 1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCreateImportedSession {
+    pub session_id: String,
+    pub forked: bool,
+    pub message_count: usize,
 }
 
 /// A present `placement` must be the placement object: `null` is refused
@@ -1770,6 +1837,10 @@ pub struct WorkspaceCreateResult {
     pub workspace: Workspace,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_agent: Option<serde_json::Value>,
+    /// Outcome of `workspace.create { importSession }` (§5.1,
+    /// `workspaceCreateAtomic: 1`), paired with `initialAgent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_session: Option<WorkspaceCreateImportedSession>,
     /// What this request's wire `origin` did (PROTOCOL §5.1 "Proposal
     /// origin"): present whenever the request carried a well-formed
     /// `origin`, so a client knows the daemon handled the card and must not

@@ -73,6 +73,7 @@ pub(crate) mod app_ops;
 mod remote_artifacts;
 #[cfg(windows)]
 mod win_thread;
+mod workspace_create_attachments;
 pub use agent_rpc::RPC_CALL_PROPOSAL_KIND;
 mod agent_manager;
 mod agent_ops;
@@ -14464,6 +14465,16 @@ impl Services {
     /// `workspace_create_rejects_every_invalid_input_before_side_effects`
     /// test guards the ordering arm by arm.
     pub(crate) fn preflight_workspace_create(input: &WorkspaceCreate) -> Result<()> {
+        if input.pr_number == Some(0) {
+            return Err(Error::InvalidParams(
+                "prNumber must be a positive integer".to_string(),
+            ));
+        }
+        if input.initial_agent.is_some() && input.import_session.is_some() {
+            return Err(Error::InvalidParams(
+                "workspace.create: cannot specify both initialAgent and importSession".to_string(),
+            ));
+        }
         if let Some(model) = input
             .initial_agent
             .as_ref()
@@ -14637,6 +14648,84 @@ fn cleanup_detached_worktree(trash: &Path) -> bool {
         return false;
     }
     true
+}
+
+impl Services {
+    /// Best-effort rollback of filesystem artifacts created before
+    /// `insert_workspace_with_auto_commit` (for example when a pre-insert
+    /// `importSession` adapter call fails): detaches a provisioned git
+    /// worktree (and deletes its auto-generated branch) or standalone CoW/direct
+    /// checkout, removes the empty workspace directory, or removes a freshly
+    /// created empty plain folder. Never touches `skip_worktree`, remote, or
+    /// existing plain folders.
+    async fn cleanup_uninserted_workspace_checkout(
+        &self,
+        ws: &Workspace,
+        provisioned_checkout: bool,
+        branch_auto_generated: bool,
+        created_plain_folder: bool,
+        plain_target: Option<&plain_folder::PlainFolderTarget>,
+    ) {
+        if let (true, Some(plain_folder::PlainFolderTarget::New(path))) =
+            (created_plain_folder, plain_target)
+        {
+            let _ = std::fs::remove_dir(path);
+            return;
+        }
+        if !provisioned_checkout || ws.skip_worktree || ws.is_remote || ws.plain_folder {
+            return;
+        }
+        let Some(wt_str) = ws.worktree_path.as_deref() else {
+            return;
+        };
+        let worktree = PathBuf::from(wt_str);
+        let is_standalone = matches!(
+            ws.checkout_mode,
+            Some(intent_core::CheckoutMode::Cow | intent_core::CheckoutMode::Direct)
+        );
+        let repo_dir = ws
+            .repository_path
+            .as_deref()
+            .map_or_else(|| worktree.clone(), PathBuf::from);
+        let branch = ws.branch.clone();
+        let wt_for_lock = worktree.clone();
+        let repo_for_lock = repo_dir.clone();
+        let trash = self
+            .worktree_locks
+            .with_lock(&repo_dir, move || async move {
+                let task = tokio::task::spawn_blocking(move || {
+                    if is_standalone {
+                        cleanup_workspace_cow_checkout_locked(&wt_for_lock).0
+                    } else {
+                        cleanup_workspace_worktree_locked(
+                            &repo_for_lock,
+                            &wt_for_lock,
+                            &branch,
+                            branch_auto_generated,
+                        )
+                        .0
+                    }
+                });
+                task.await.ok().flatten()
+            })
+            .await;
+        if let Some(trash_path) = trash {
+            let _ = tokio::task::spawn_blocking(move || {
+                cleanup_detached_worktree(&trash_path);
+            })
+            .await;
+            if let Some(parent) = worktree.parent().map(Path::to_path_buf) {
+                self.worktree_locks
+                    .with_lock(&repo_dir, move || async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = std::fs::remove_dir(&parent);
+                        })
+                        .await;
+                    })
+                    .await;
+            }
+        }
+    }
 }
 
 /// Startup sweep for orphaned worktree trash directories (monorepo#473). If
@@ -23014,6 +23103,31 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn file_workspace_create_upload_begin(
+        &self,
+        file_name: String,
+        size_bytes: u64,
+        sha256: String,
+        mime_type: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            if matches!(
+                intent_core::current_caller(),
+                Some(intent_core::Caller::Agent { .. })
+            ) {
+                return Err(Error::Forbidden(
+                    "Agents cannot open workspace-create uploads".into(),
+                ));
+            }
+            self.require_workspace_creator(
+                "file.attachmentUpload.begin with purpose workspace-create",
+            )
+            .await?;
+            self.file_workspace_create_upload_begin_op(file_name, size_bytes, sha256, mime_type)
+                .await
+        })
+    }
+
     fn file_attachment_upload_chunk(
         &self,
         upload_id: String,
@@ -23044,8 +23158,11 @@ impl WorkspaceApi for Services {
         upload_id: String,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
-            // Any other caller sees an app-package upload as unknown.
-            if self.is_app_package_upload(&upload_id) && !attachment_upload::app_package_caller_ok()
+            // Any other caller sees an app-package or foreign workspace-create
+            // upload as unknown.
+            if (self.is_app_package_upload(&upload_id)
+                && !attachment_upload::app_package_caller_ok())
+                || self.is_foreign_workspace_create_upload(&upload_id)
             {
                 return Ok(serde_json::json!({ "uploadId": upload_id, "aborted": false }));
             }
@@ -24087,8 +24204,10 @@ impl WorkspaceApi for Services {
                     // it — so the id derived below goes straight to the
                     // persist half as an argument.
                     let mut explicit_initial_checkout = false;
+                    let mut raw_initial_attachments = None;
                     let mut planned_initial_agent = match input.initial_agent.take() {
-                        Some(agent) => {
+                        Some(mut agent) => {
+                            raw_initial_attachments = agent.attachments.take();
                             let prompt = agent
                                 .prompt
                                 .as_deref()
@@ -24238,6 +24357,97 @@ impl WorkspaceApi for Services {
                         }
                         None => None,
                     };
+                    let mut planned_import_session = match input.import_session.take() {
+                        Some(mut import_req) => {
+                            services.validate_import_session_preflight(
+                                "workspace.create",
+                                &import_req.provider,
+                                &import_req.session_id,
+                            )?;
+                            crate::agent_ops::validate_file_blocks(
+                                "workspace.create",
+                                import_req.file_blocks.as_ref(),
+                            )?;
+                            crate::agent_ops::validate_image_blocks(
+                                "workspace.create",
+                                import_req.image_blocks.as_ref(),
+                            )?;
+                            boxed_await(|| {
+                                services.validate_image_block_refs(
+                                    "workspace.create",
+                                    import_req.image_blocks.as_ref(),
+                                )
+                            })
+                            .await?;
+                            let raw_import_attachments = import_req.attachments.take();
+                            let prompt = import_req
+                                .prompt
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            Some((import_req, prompt, raw_import_attachments))
+                        }
+                        None => None,
+                    };
+                    // Creation-time attachments (§5.1 / §5.9): validated,
+                    // decoded/claimed, and checked against remote prompt frame
+                    // limits HERE before any directory, checkout, or row exists.
+                    let prepared_attachments = if let Some((ref plan, ref prompt, ref image_blocks)) =
+                        planned_initial_agent
+                    {
+                        boxed_await(|| {
+                            services.prepare_create_attachments(
+                                "workspace.create",
+                                raw_initial_attachments,
+                                plan.remote.is_some(),
+                                image_blocks.as_ref(),
+                                prompt.as_deref().unwrap_or_default(),
+                            )
+                        })
+                        .await?
+                    } else if let Some((ref import_req, ref prompt, ref mut raw_import_attachments)) =
+                        planned_import_session
+                    {
+                        let raw = raw_import_attachments.take();
+                        boxed_await(|| {
+                            services.prepare_create_attachments(
+                                "workspace.create",
+                                raw,
+                                false,
+                                import_req.image_blocks.as_ref(),
+                                prompt.as_deref().unwrap_or_default(),
+                            )
+                        })
+                        .await?
+                    } else {
+                        workspace_create_attachments::PreparedCreateAttachments::default()
+                    };
+                    if !prepared_attachments.is_empty() {
+                        let has_fs_root = input.repository_checkout.is_some()
+                            || input
+                                .repository_path
+                                .as_deref()
+                                .is_some_and(|p| !p.trim().is_empty())
+                            || input
+                                .worktree_path
+                                .as_deref()
+                                .is_some_and(|p| !p.trim().is_empty())
+                            || input
+                                .path
+                                .as_deref()
+                                .is_some_and(|p| !p.trim().is_empty())
+                            || input
+                                .github_url
+                                .as_deref()
+                                .is_some_and(|p| !p.trim().is_empty());
+                        if !has_fs_root {
+                            return Err(Error::InvalidParams(
+                                "workspace.create: attachments require a workspace with a repository or folder"
+                                    .to_string(),
+                            ));
+                        }
+                    }
                     // On an orchestrator the workspace's files live on its
                     // home (nodes.md "Workspace homes"): chosen here, before
                     // any workspace effect, so no machine fails the create.
@@ -24273,6 +24483,43 @@ impl WorkspaceApi for Services {
                         workspaces_root_pinned,
                         &worktrees_location,
                     )?;
+                    // Optional in-place source branch pull (§5.1,
+                    // `workspaceCreateAtomic: 1`): runs after parent/plain-folder
+                    // pre-side-effect checks and before insert so a pull conflict
+                    // leaves no workspace row behind.
+                    if input.pull_source_branch == Some(true)
+                        && input.skip_isolation == Some(true)
+                        && plain_target.is_none()
+                        && !input.is_new_repo.unwrap_or(false)
+                    {
+                        let pull_repo = input
+                            .repository_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .map(str::to_string);
+                        let pull_branch = input
+                            .branch
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|b| !b.is_empty())
+                            .or_else(|| {
+                                input
+                                    .base_ref
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|b| !b.is_empty())
+                            })
+                            .map(str::to_string);
+                        if let (Some(repo), Some(branch)) = (pull_repo, pull_branch) {
+                            if Path::new(&repo).join(".git").exists() {
+                                boxed_await(|| {
+                                    services.pull_source_branch_for_create(&repo, &branch)
+                                })
+                                .await?;
+                            }
+                        }
+                    }
                     // Workspace id derivation (TS `generateLocalSlug` parity):
                     // slug from the initial-agent prompt when possible, else a
                     // random adjective-animal pair; uniquified with a `-N`
@@ -24280,12 +24527,18 @@ impl WorkspaceApi for Services {
                     // tombstone, or leftover directory) so the on-disk
                     // directory reflects intent and deleted ids are never
                     // recycled.
+                    let slug_prompt = planned_initial_agent
+                        .as_ref()
+                        .and_then(|(_, prompt, _)| prompt.as_deref())
+                        .or_else(|| {
+                            planned_import_session
+                                .as_ref()
+                                .and_then(|(_, prompt, _)| prompt.as_deref())
+                        });
                     let id_reservation = boxed_await(|| {
                         derive_workspace_id(
                             &store,
-                            planned_initial_agent
-                                .as_ref()
-                                .and_then(|(_, prompt, _)| prompt.as_deref()),
+                            slug_prompt,
                             &workspaces_root,
                             &services.in_flight_workspace_ids,
                         )
@@ -24966,6 +25219,11 @@ impl WorkspaceApi for Services {
                         let slug = planned_initial_agent
                             .as_ref()
                             .and_then(|(_, prompt, _)| prompt.as_deref())
+                            .or_else(|| {
+                                planned_import_session
+                                    .as_ref()
+                                    .and_then(|(_, prompt, _)| prompt.as_deref())
+                            })
                             .and_then(intent_core::slug::extract_local_slug)
                             .unwrap_or_else(intent_core::slug::generate_workspace_slug);
                         // Branch prefix fallback: repo config > global setting
@@ -25064,11 +25322,12 @@ impl WorkspaceApi for Services {
                         skip_worktree: input.skip_isolation.unwrap_or(false),
                         is_remote: input.is_remote.unwrap_or(false),
                         default_model: input.default_model,
-                        // PR linkage from a pr-kind contextLink: number/url
+                        // PR linkage from a pr-kind contextLink (or caller
+                        // `prNumber` when no PR link is present): number/url
                         // come from the link itself (kept even when the forge
                         // lookup failed); status + snapshot only from a
                         // successful lookup.
-                        pr_number: pr_link.as_ref().map(|l| l.number),
+                        pr_number: pr_link.as_ref().map(|l| l.number).or(input.pr_number),
                         pr_url: pr_link.as_ref().map(|l| l.url.clone()),
                         pr_status: linked_pr.as_ref().map(pr_ops::derive_pr_status),
                         active_pull_request: linked_pr.as_ref().map(pr_ops::build_pr_info),
@@ -25118,6 +25377,7 @@ impl WorkspaceApi for Services {
                         .filter(|p| !p.is_empty())
                         .map(PathBuf::from);
                     let workspaces_root_pathbuf = workspaces_root.clone();
+                    let mut provisioned_checkout = false;
                     if let Some(checkout) = &native_checkout {
                         let path = repo_dir.clone().ok_or_else(|| Error::Internal("native checkout path missing".into()))?;
                         boxed_await(|| {
@@ -25131,6 +25391,7 @@ impl WorkspaceApi for Services {
                         .await?;
                         ws.worktree_path = Some(path.to_string_lossy().into_owned());
                         ws.checkout_mode = Some(intent_core::CheckoutMode::Direct);
+                        provisioned_checkout = true;
                     } else if let Some((cache_path, hydration_url)) = cache_hydration {
                         // Cache hydration (PROTOCOL §5.1): provision a
                         // **standalone** checkout from the repo cache at the
@@ -25377,6 +25638,7 @@ impl WorkspaceApi for Services {
                             ws.worktree_path =
                                 Some(checkout_path.to_string_lossy().to_string());
                             ws.checkout_mode = Some(mode);
+                            provisioned_checkout = true;
                             if ws.base_commit_sha.is_none() {
                                 // A PR-derived branch checks out at the PR
                                 // head, not the base — record the merge-base
@@ -25725,6 +25987,7 @@ impl WorkspaceApi for Services {
                                 ws.worktree_path =
                                     Some(wt_path.to_string_lossy().to_string());
                                 ws.checkout_mode = Some(mode);
+                                provisioned_checkout = true;
                                 if ws.base_commit_sha.is_none() {
                                     // A PR-derived branch checks out at the
                                     // PR head, not the base — record the
@@ -25809,6 +26072,58 @@ impl WorkspaceApi for Services {
                             }
                         }
                     }
+                    // Session import (§5.1 `importSession`): run the provider
+                    // adapter against the provisioned checkout BEFORE the row
+                    // insert so a missing session strands no workspace row or
+                    // provisioned worktree/branch on disk.
+                    let imported_session_data = match planned_import_session {
+                        Some((import_req, prompt, _)) => {
+                            let Some(worktree) =
+                                crate::git_ops::worktree_path(&ws).filter(|p| p.is_dir())
+                            else {
+                                boxed_await(|| {
+                                    services.cleanup_uninserted_workspace_checkout(
+                                        &ws,
+                                        provisioned_checkout,
+                                        branch_auto_generated,
+                                        created_plain_folder,
+                                        plain_target.as_ref(),
+                                    )
+                                })
+                                .await;
+                                return Err(Error::InvalidParams(
+                                    "importSession: workspace has no checkout folder to import into"
+                                        .into(),
+                                ));
+                            };
+                            let imported = match boxed_await(|| {
+                                services.run_import_session_adapter(
+                                    &import_req.provider,
+                                    &import_req.session_id,
+                                    &worktree,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(imported) => imported,
+                                Err(e) => {
+                                    boxed_await(|| {
+                                        services.cleanup_uninserted_workspace_checkout(
+                                            &ws,
+                                            provisioned_checkout,
+                                            branch_auto_generated,
+                                            created_plain_folder,
+                                            plain_target.as_ref(),
+                                        )
+                                    })
+                                    .await;
+                                    return Err(e);
+                                }
+                            };
+                            Some((import_req, prompt, imported))
+                        }
+                        None => None,
+                    };
                     if let Some(checkout) = &native_checkout {
                         boxed_await(|| checkout.insert(ws.clone(), global_auto_commit)).await?;
                     } else if let Err(e) = boxed_await(|| {
@@ -26003,10 +26318,41 @@ impl WorkspaceApi for Services {
                         .await;
                         services.kick_auto_start(&ws.id, true);
                     }
+                    let placed_attachments = if prepared_attachments.is_empty() {
+                        workspace_create_attachments::PlacedCreateAttachments {
+                            file_blocks: Vec::new(),
+                            image_blocks: Vec::new(),
+                        }
+                    } else {
+                        match boxed_await(|| {
+                            services.place_prepared_create_attachments(
+                                &ws.id,
+                                prepared_attachments,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(placed) => placed,
+                            Err(e) => {
+                                record_setup_skipped(&services.workspace_setup_states, &ws.id);
+                                return Err(e);
+                            }
+                        }
+                    };
                     let mut initial_agent = None;
+                    let mut imported_session = None;
                     let mut notice = None;
                     let mut initial_agent_launch_failure = None;
                     if let Some((mut plan, prompt, image_blocks)) = planned_initial_agent {
+                        let image_blocks = workspace_create_attachments::merge_placed_blocks(
+                            image_blocks,
+                            placed_attachments.image_blocks,
+                        );
+                        plan.image_blocks = image_blocks.clone();
+                        plan.file_blocks = workspace_create_attachments::merge_placed_blocks(
+                            plan.file_blocks.take(),
+                            placed_attachments.file_blocks,
+                        );
                         // Harness-owned commits: same derivation as
                         // `agent.create` — the initial agent opts out of the
                         // idle subscriber when the workspace's effective
@@ -26136,49 +26482,104 @@ impl WorkspaceApi for Services {
                                 || created_image_blocks.is_some()
                                 || created_file_blocks.is_some());
                         if has_content {
-                            let options = crate::agent_manager::TurnOptions {
-                                image_blocks: created_image_blocks.clone(),
-                                file_blocks: created_file_blocks.clone(),
-                                context_references: created_context_refs,
-                                message_metadata: message_metadata.clone(),
-                                ..crate::agent_manager::TurnOptions::default()
-                            };
-                            let send = match services.agent_manager() {
-                                Some(manager) => {
-                                    boxed_await(|| {
-                                        manager.send_message(
-                                            child,
-                                            ws.id.clone(),
-                                            prompt_text,
-                                            None,
-                                            options,
-                                        )
-                                    })
-                                    .await
-                                }
-                                None => {
-                                    boxed_await(|| {
-                                        services.agent_send_message_op(
-                                            child,
-                                            prompt_text,
-                                            None,
-                                            created_image_blocks,
-                                            created_file_blocks,
-                                            message_metadata,
-                                        )
-                                    })
-                                    .await
-                                }
-                            };
-                            if let Err(e) = send {
-                                tracing::warn!(
-                                    workspace = %ws.id.as_str(),
-                                    error = %e,
-                                    "workspace.create: failed to start initial agent turn"
-                                );
-                            }
+                            boxed_await(|| {
+                                services.deliver_workspace_create_initial_message(
+                                    ws.id.clone(),
+                                    child,
+                                    prompt_text,
+                                    created_image_blocks,
+                                    created_file_blocks,
+                                    created_context_refs,
+                                    message_metadata,
+                                )
+                            })
+                            .await;
                         }
                         initial_agent = created.get("agent").cloned();
+                    } else if let Some((import_req, prompt, imported)) = imported_session_data {
+                        let intent_core::WorkspaceCreateImportSession {
+                            provider: import_provider,
+                            session_id: import_session_id,
+                            name: import_name,
+                            prompt: _,
+                            context_references: import_context_references,
+                            image_blocks: import_image_blocks,
+                            file_blocks: import_file_blocks,
+                            attachments: _,
+                        } = *import_req;
+                        let merged_image_blocks =
+                            workspace_create_attachments::merge_placed_blocks(
+                                import_image_blocks.filter(|v| !v.is_null()),
+                                placed_attachments.image_blocks,
+                            );
+                        let merged_file_blocks =
+                            workspace_create_attachments::merge_placed_blocks(
+                                import_file_blocks.filter(|v| !v.is_null()),
+                                placed_attachments.file_blocks,
+                            );
+                        let context_refs = import_context_references.filter(|v| !v.is_null());
+                        let has_prompt = prompt.is_some();
+                        let mut prompt_text = prompt.unwrap_or_default();
+                        let sender = TurnSender::current();
+                        let message_metadata = match boxed_await(|| {
+                            services.attribute_turn_sender(
+                                &sender,
+                                TurnTarget::Workspace(&ws.id),
+                                TurnText::Caller(&mut prompt_text),
+                                None,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(metadata) => metadata,
+                            Err(e) => {
+                                record_setup_skipped(&services.workspace_setup_states, &ws.id);
+                                return Err(e);
+                            }
+                        };
+                        let (agent, summary) = match boxed_await(|| {
+                            services.persist_imported_session_agent(
+                                ws.id.clone(),
+                                import_provider,
+                                import_session_id,
+                                import_name,
+                                imported,
+                                true,
+                                context_refs.clone(),
+                                merged_image_blocks.clone(),
+                                merged_file_blocks.clone(),
+                            )
+                        })
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(e) => {
+                                record_setup_skipped(&services.workspace_setup_states, &ws.id);
+                                return Err(e);
+                            }
+                        };
+                        let child = AgentId::from(
+                            agent.get("id").and_then(serde_json::Value::as_str).unwrap_or_default(),
+                        );
+                        let has_content = has_prompt
+                            || merged_image_blocks.is_some()
+                            || merged_file_blocks.is_some();
+                        if has_content {
+                            boxed_await(|| {
+                                services.deliver_workspace_create_initial_message(
+                                    ws.id.clone(),
+                                    child,
+                                    prompt_text,
+                                    merged_image_blocks,
+                                    merged_file_blocks,
+                                    context_refs,
+                                    message_metadata,
+                                )
+                            })
+                            .await;
+                        }
+                        initial_agent = Some(agent);
+                        imported_session = Some(summary);
                     }
                     // Execute the effective setup script resolved above (fire-and-forget)
                     // in a "Setup" terminal. Execution is non-blocking (tokio::spawn) and
@@ -26257,6 +26658,7 @@ impl WorkspaceApi for Services {
                     Ok(WorkspaceCreateResult {
                         workspace: ws,
                         initial_agent,
+                        imported_session,
                         proposal_origin: None,
                         notice,
                         initial_agent_launch_failure,
@@ -26333,7 +26735,15 @@ impl WorkspaceApi for Services {
                     error = %failure.message,
                     "workspace.create: the initial agent could not start on its machine"
                 );
-                let intent_core::InitialAgentLaunchFailure { message, data } = failure;
+                let intent_core::InitialAgentLaunchFailure { message, mut data } = failure;
+                if let Some(obj) = data.as_object_mut() {
+                    if let Ok(ws_val) = serde_json::to_value(&result.workspace) {
+                        obj.insert("workspace".to_string(), ws_val);
+                    }
+                    if let Some(agent_val) = result.initial_agent.take() {
+                        obj.insert("initialAgent".to_string(), agent_val);
+                    }
+                }
                 return Err(Error::remote_machine(true, message, data));
             }
             Ok(result)

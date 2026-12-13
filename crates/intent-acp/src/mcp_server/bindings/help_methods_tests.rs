@@ -189,19 +189,6 @@ fn callable(path: &str, is_chief: bool, is_sub_agent: bool) -> bool {
             && super::rpc::documents_replaced_binding(&format!("ws.{path}(")))
 }
 
-/// Known gaps, left for a follow-up: the `ws.help()` index and the compact
-/// harness 1.0-3.9 tool description are still cut from the unfiltered
-/// description, so they list `ws.rpc.*` to Assistant sub-agents and
-/// `ws.crossWorkspace.*` to the top-level Assistant. Remove a row once its
-/// surface uses `workspace_api_description_for_bridge`.
-fn known_gap(surface: &str, reference: &Reference) -> bool {
-    let Reference::Namespace(ns) = reference else {
-        return false;
-    };
-    matches!(surface, "ws.help(\"\")" | "tool description")
-        && matches!(ns.as_str(), "rpc" | "crossWorkspace")
-}
-
 /// Lists every function on the live `ws` and reads `ws.help()` plus
 /// `ws.help(name)` for each top-level name.
 const PROBE: &str = r"
@@ -331,7 +318,7 @@ async fn every_ws_method_named_in_help_exists_at_runtime() {
                                     live.iter().any(|p| p.starts_with(&format!("{ns}."))),
                                 ),
                             };
-                            if !ok && !known_gap(&surface, &reference) {
+                            if !ok {
                                 missing.insert(format!(
                                     "ws.{shown} in {surface} (harness {version}, chief={chief}, \
                                      subAgent={sub_agent}, truncating={truncating})"

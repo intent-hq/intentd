@@ -434,6 +434,17 @@ impl Services {
         if REPO_PATH_METHODS.contains(&method) && !names_checkout(&worktree, params) {
             return Ok(None);
         }
+        // Creation attachments on an orchestrator are stored locally on the
+        // orchestrator so `workspace.create` never stalls waiting for a cold
+        // cloud home to boot: when a cloud home has no running sandbox yet and
+        // the orchestrator already holds the requested attachment, serve it
+        // straight from the orchestrator without triggering a 10s wait.
+        let has_local_attachment = self
+            .orchestrator_holds_attachment_for_call(workspace_id, &worktree, method, params)
+            .await;
+        if has_local_attachment && home.cloud_machine_id.is_some() && home.node_id.is_none() {
+            return Ok(None);
+        }
         if method == EXEC_STREAM {
             return self
                 .home_exec_stream(workspace_id, &worktree, params)
@@ -508,8 +519,28 @@ impl Services {
                     None => return Ok(Some(Ok(cancelled_search(method, &request_id)))),
                 }
             }
-            None => call.await?,
+            None => match call.await {
+                Ok(reply) => reply,
+                Err(_) if has_local_attachment => return Ok(None),
+                Err(error) => return Err(error),
+            },
         };
+        if has_local_attachment {
+            let missing_on_home = match &result {
+                Err(error) => {
+                    error.code == -32602
+                        || (error.code == -32603
+                            && matches!(method, "file.read" | "file.readChunk" | "file.stat"))
+                }
+                Ok(val) if method == "file.exists" => {
+                    val.get("exists").and_then(Value::as_bool) == Some(false)
+                }
+                Ok(_) => false,
+            };
+            if missing_on_home {
+                return Ok(None);
+            }
+        }
         let result = match result {
             Ok(found) if method == "search.codebase" => {
                 Ok(self.restream_search(workspace_id, found)?)
@@ -519,6 +550,70 @@ impl Services {
         Ok(Some(result.map_err(|error| {
             HomeCallFailure::Home(older_machine_root(error, root_named))
         })))
+    }
+
+    /// True when `method` reads an attachment that the orchestrator already
+    /// holds locally for `workspace_id` (e.g. attachments placed during
+    /// `workspace.create`). Used so orchestrator reads succeed even before the
+    /// home holds a copy or while a cloud home is still starting.
+    async fn orchestrator_holds_attachment_for_call(
+        &self,
+        workspace_id: &WorkspaceId,
+        worktree: &Path,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> bool {
+        if method == "file.getAttachmentInfo" {
+            let Some(id) = params
+                .get("attachmentId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                return false;
+            };
+            return self
+                .store
+                .get_attachment(id)
+                .await
+                .is_ok_and(|rec| rec.workspace_id == *workspace_id);
+        }
+        if matches!(
+            method,
+            "file.read" | "file.readChunk" | "file.exists" | "file.stat"
+        ) {
+            let Some(raw) = params
+                .get("path")
+                .or_else(|| params.get("filePath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            else {
+                return false;
+            };
+            let Some(rel) = checkout_relative(worktree, raw) else {
+                return false;
+            };
+            let under_attachments = Path::new(&rel)
+                .strip_prefix(crate::file_ops::ATTACHMENTS_DIR)
+                .is_ok_and(|rest| {
+                    rest.components().count() == 1
+                        && rest
+                            .components()
+                            .all(|part| matches!(part, Component::Normal(_)))
+                });
+            if !under_attachments {
+                return false;
+            }
+            let root = worktree.to_string_lossy();
+            let Ok(target) = crate::file_ops::resolve_within(&root, &rel) else {
+                return false;
+            };
+            return tokio::fs::metadata(&target)
+                .await
+                .is_ok_and(|meta| meta.is_file());
+        }
+        false
     }
 
     /// The registered root a call's `gitRootId` names, resolved as a local

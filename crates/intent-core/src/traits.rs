@@ -9903,6 +9903,26 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `file.attachmentUpload.begin { purpose: "workspace-create" }`: open a
+    /// pre-workspace staged attachment upload consumed by `workspace.create`
+    /// (§5.1 / §5.9, `workspaceCreateAtomic: 1`). No workspace, no
+    /// `idempotencyKey`; requires workspace-creator authority and not an agent;
+    /// bound to the calling principal. Returns `{ uploadId, maxChunkBytes }`.
+    fn file_workspace_create_upload_begin(
+        &self,
+        file_name: String,
+        size_bytes: u64,
+        sha256: String,
+        mime_type: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (file_name, size_bytes, sha256, mime_type);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::file_workspace_create_upload_begin not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `file.attachmentUpload.chunk`: stage one seq-numbered base64 slice of
     /// the payload; retrying a seq is idempotent and chunks may arrive in
     /// any order (PROTOCOL §5.9). Returns `{ uploadId, seq, receivedBytes }`.
