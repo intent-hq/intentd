@@ -1052,3 +1052,105 @@ async fn an_initial_agent_on_a_machine_home_shares_the_home_checkout_and_runs_se
         "repo config setupScript must not run when an explicit workspace.create setupScript overrides it"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_checkout_defaults_to_worktrees_location_w_when_work_dir_unset() {
+    if intent_providers::resolve_on_path("node").is_none()
+        || intent_providers::resolve_on_path("git").is_none()
+    {
+        eprintln!("skipping worktreesLocation default runner workDir e2e: node or git not on PATH");
+        return;
+    }
+    let scratch = common::test_tempdir_in("/tmp", "itd-wt-runner-");
+    let repo = scratch.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "initial"]);
+
+    let head_dir = scratch.path().join("head");
+    std::fs::create_dir_all(&head_dir).unwrap();
+    let (_head, port, cfg, ws_id) =
+        start_backend_seeded(&head_dir, &repo, &[], true, async |_, _| {}).await;
+    let mut rpc_ws = connect(port, cfg.clone()).await;
+    let backend = ok(&mut rpc_ws, 1, "remoteMachines.backendInfo", json!({})).await;
+    let backend_id = backend["backendId"].as_str().unwrap().to_owned();
+    let mut events = connect(port, cfg.clone()).await;
+    ok(
+        &mut events,
+        2,
+        "events.subscribe",
+        json!({ "eventTypes": ["agent:*"], "workspaceId": ws_id }),
+    )
+    .await;
+
+    let node_dir = scratch.path().join("node");
+    let machine_home = scratch.path().join("machine-home");
+    let custom_wt = scratch.path().join("ext drive").join("worktrees");
+    std::fs::create_dir_all(&node_dir).unwrap();
+    std::fs::create_dir_all(&machine_home).unwrap();
+    // Un-pin `INTENTD_EXECUTOR_WORK_DIR` so the machine resolves its runner
+    // work dir from settings, and configure `workspace.worktreesLocation`
+    // without setting `remoteAgents.workDir`.
+    let machine = start_machine_with(
+        &node_dir,
+        &backend_id,
+        &[
+            ("INTENTD_EXECUTOR_WORK_DIR", ""),
+            ("HOME", machine_home.to_str().unwrap()),
+        ],
+    )
+    .await;
+    let mut machine_ws = connect(machine.port, client_config(&machine.fingerprint)).await;
+    ok(
+        &mut machine_ws,
+        10,
+        "settings.update",
+        json!({
+            "changes": [{
+                "path": "workspace.worktreesLocation",
+                "value": custom_wt.to_string_lossy(),
+            }]
+        }),
+    )
+    .await;
+
+    ok(
+        &mut rpc_ws,
+        3,
+        "remoteMachines.add",
+        add_params(&machine, "WT Default Node"),
+    )
+    .await;
+
+    let agent_id = super::secrets::create_agent(&mut rpc_ws, &ws_id, "Check workDir", 20).await;
+    super::forge_push::sh_ok(&mut rpc_ws, &mut events, (&ws_id, &agent_id), "true", 100).await;
+
+    let expected_base = custom_wt.join("w");
+    let has_checkout_under = |base: &Path| -> bool {
+        std::fs::read_dir(base)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .any(|cred_dir| {
+                std::fs::read_dir(cred_dir.path())
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .any(|agent_dir| agent_dir.path().join("work").join(".git").exists())
+            })
+    };
+    assert!(
+        has_checkout_under(&expected_base),
+        "remote agent checkout must land under <worktreesLocation>/w ({})",
+        expected_base.display()
+    );
+    assert!(
+        !has_checkout_under(&machine_home.join(".intentd").join("w")),
+        "remote agent checkout must not fall back to ~/.intentd/w when workspace.worktreesLocation is set"
+    );
+    drop(machine);
+}

@@ -516,7 +516,10 @@ impl SettingsRegistry {
         if let Some(gate) = self.repository_gate.get() {
             gate.before_settings_publication(&old, snapshot, write, auth)?;
         }
-        if old.effective.remote_agents.work_dir != snapshot.effective.remote_agents.work_dir {
+        if old.effective.remote_agents.work_dir != snapshot.effective.remote_agents.work_dir
+            || old.effective.workspace.worktrees_location
+                != snapshot.effective.workspace.worktrees_location
+        {
             if let Some(guard) = self.runner_work_dir_guard.get() {
                 guard(&old, snapshot)?;
             }
@@ -1435,9 +1438,33 @@ fn file_json(file: &SettingsFile) -> Result<Value> {
     serde_json::to_value(file).map_err(|e| Error::Internal(format!("settings serialize: {e}")))
 }
 
+/// When `remoteAgents.workDir` is unset/empty and `workspace.worktreesLocation`
+/// resolves to a plain absolute path, returns that parent directory (whose `w`
+/// child is the implicit default runner work directory).
+fn derived_runner_worktrees_parent(
+    snapshot: &SettingsSnapshot,
+    home: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if crate::settings::remote_agents_work_dir(&snapshot.effective).is_some() {
+        return None;
+    }
+    let raw = snapshot
+        .effective
+        .workspace
+        .worktrees_location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    intent_core::settings_file::resolve_remote_agents_work_dir(Some(raw), None, home)
+        .ok()
+        .flatten()
+}
+
 /// Validate `remoteAgents.workDir` and ensure it does not overlap the host's
 /// local workspaces directory (`workspaces.root` pin, `workspace.worktreesLocation`,
-/// or default `~/intent/workspaces`) in either direction.
+/// or default `~/intent/workspaces`) in either direction, except for the
+/// implicit `<workspace.worktreesLocation>/w` default derived when
+/// `remoteAgents.workDir` is unset.
 fn validate_runner_work_dir_against_workspaces(
     snapshot: &SettingsSnapshot,
     strict_runner_dir: bool,
@@ -1447,6 +1474,7 @@ fn validate_runner_work_dir_against_workspaces(
         .filter(|h| h.is_absolute());
     let runner_dir = match intent_core::settings_file::resolve_remote_agents_work_dir(
         crate::settings::remote_agents_work_dir(&snapshot.effective),
+        snapshot.effective.workspace.worktrees_location.as_deref(),
         home.as_deref(),
     ) {
         Ok(dir) => dir,
@@ -1456,6 +1484,7 @@ fn validate_runner_work_dir_against_workspaces(
     let Some(runner_dir) = runner_dir else {
         return Ok(());
     };
+    let derived_wt_parent = derived_runner_worktrees_parent(snapshot, home.as_deref());
     let mut local_roots = Vec::new();
     if let Some(local_root) = effective_local_workspaces_root(snapshot) {
         local_roots.push(local_root);
@@ -1478,6 +1507,12 @@ fn validate_runner_work_dir_against_workspaces(
         }
     }
     for local_root in local_roots {
+        if derived_wt_parent
+            .as_deref()
+            .is_some_and(|wt| intent_core::settings_file::paths_same_dir(&local_root, wt))
+        {
+            continue;
+        }
         if intent_core::settings_file::paths_overlap(&runner_dir, &local_root) {
             return Err(Error::InvalidParams(format!(
                 "remoteAgents.workDir ({}) must not overlap with the local workspaces \
@@ -1492,7 +1527,9 @@ fn validate_runner_work_dir_against_workspaces(
 
 /// Resolve the effective runner work directory from a settings snapshot,
 /// checking both validity (absolute after tilde expansion, no NUL) and
-/// non-overlap with the host's local workspaces directory.
+/// non-overlap with the host's local workspaces directory (allowing the
+/// implicit `<workspace.worktreesLocation>/w` default against that same
+/// `worktreesLocation`).
 ///
 /// # Errors
 ///
@@ -1504,11 +1541,17 @@ pub fn resolve_runner_work_dir(
 ) -> Result<Option<std::path::PathBuf>> {
     let dir = intent_core::settings_file::resolve_remote_agents_work_dir(
         crate::settings::remote_agents_work_dir(&snapshot.effective),
+        snapshot.effective.workspace.worktrees_location.as_deref(),
         home,
     )?;
+    let derived_wt_parent = derived_runner_worktrees_parent(snapshot, home);
     if let (Some(ref runner), Some(local_root)) = (&dir, effective_local_workspaces_root(snapshot))
     {
-        if intent_core::settings_file::paths_overlap(runner, &local_root) {
+        let allowed_default_child = derived_wt_parent
+            .as_deref()
+            .is_some_and(|wt| intent_core::settings_file::paths_same_dir(&local_root, wt));
+        if !allowed_default_child && intent_core::settings_file::paths_overlap(runner, &local_root)
+        {
             return Err(Error::InvalidParams(format!(
                 "remoteAgents.workDir ({}) must not overlap with the local workspaces \
                  directory ({}); choose separate sibling folders",
@@ -1529,6 +1572,7 @@ pub fn try_runner_work_dir(
 ) -> Option<std::path::PathBuf> {
     intent_core::settings_file::resolve_remote_agents_work_dir(
         crate::settings::remote_agents_work_dir(&snapshot.effective),
+        snapshot.effective.workspace.worktrees_location.as_deref(),
         home,
     )
     .ok()

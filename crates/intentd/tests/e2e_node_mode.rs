@@ -689,3 +689,85 @@ async fn node_mode_remote_agents_work_dir_setting_pin_and_overlap_guard() {
     );
     restarted.stop(&mut uds).await;
 }
+
+#[tokio::test]
+async fn wss_remote_agents_work_dir_defaults_to_worktrees_location_w() {
+    let dir = common::test_tempdir_in("/tmp", "itd-wt-wd-");
+    let workspaces_dir = dir.path().join("workspaces");
+    let wt_location = dir.path().join("ext drive").join("worktrees");
+    let sibling_runner = dir.path().join("explicit-runner");
+    std::fs::create_dir_all(&workspaces_dir).expect("mkdir workspaces");
+    common::enable_ws_api(dir.path());
+
+    let mut cmd = common::hermetic_serve_command(dir.path());
+    cmd.env("INTENTD_WORKSPACES_DIR", &workspaces_dir)
+        .env("INTENTD_ASSERT_HERMETIC_ROOT", "1")
+        .env("INTENTD_AUTH_TOKEN", TOKEN)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    common::hermetic_fixture_identity(&mut cmd, dir.path());
+    cmd.env_remove("INTENTD_EXECUTOR_WORK_DIR");
+    let mut daemon = Daemon {
+        child: GuardedChild::spawn(&mut cmd).expect("spawn regular daemon"),
+        data_dir: dir.path().to_path_buf(),
+    };
+    let mut uds = daemon.ready().await;
+
+    let status = common::await_wss_status(&dir.path().join("intentd.sock")).await;
+    let port = u16::try_from(status["result"]["port"].as_u64().unwrap()).unwrap();
+    let fp = status["result"]["fingerprint"].as_str().unwrap().to_owned();
+    let url = format!("wss://localhost:{port}/ws?token={TOKEN}");
+    let mut ws = common::wss_connect_with_retry(port, client_config(&fp), &url).await;
+
+    // Setting `workspace.worktreesLocation` while `remoteAgents.workDir` is
+    // empty succeeds: the implicit runner default `<worktreesLocation>/w` is
+    // allowed against that same `worktreesLocation`.
+    assert_ok(
+        &wss_call(
+            &mut ws,
+            1,
+            "settings.update",
+            json!({ "changes": [{ "path": "workspace.worktreesLocation", "value": wt_location.to_string_lossy() }] }),
+        )
+        .await,
+        "set workspace.worktreesLocation with empty remoteAgents.workDir",
+    );
+
+    // Explicitly setting `remoteAgents.workDir` to `<worktreesLocation>/w`
+    // still fails the explicit overlap guard with -32602.
+    let explicit_w = wss_call(
+        &mut ws,
+        2,
+        "settings.update",
+        json!({ "changes": [{ "path": "remoteAgents.workDir", "value": wt_location.join("w").to_string_lossy() }] }),
+    )
+    .await;
+    assert_eq!(
+        explicit_w["error"]["code"], -32602,
+        "explicit <worktreesLocation>/w must fail overlap guard: {explicit_w}"
+    );
+
+    // Setting a disjoint explicit `remoteAgents.workDir` and then clearing it
+    // back to empty (falling back to `<worktreesLocation>/w`) succeeds.
+    assert_ok(
+        &wss_call(
+            &mut ws,
+            3,
+            "settings.update",
+            json!({ "changes": [{ "path": "remoteAgents.workDir", "value": sibling_runner.to_string_lossy() }] }),
+        )
+        .await,
+        "set disjoint remoteAgents.workDir",
+    );
+    assert_ok(
+        &wss_call(
+            &mut ws,
+            4,
+            "settings.update",
+            json!({ "changes": [{ "path": "remoteAgents.workDir", "value": "" }] }),
+        )
+        .await,
+        "clear remoteAgents.workDir back to default",
+    );
+    daemon.stop(&mut uds).await;
+}

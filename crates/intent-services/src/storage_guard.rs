@@ -815,6 +815,22 @@ fn looks_like_runner_dir(dir: &Path) -> bool {
     false
 }
 
+/// Whether `dir` is a runner work base directory containing at least one
+/// 8-hex credential subdirectory matching [`looks_like_runner_dir`]. Protects
+/// a former `<workspaces_root>/w` (or nested runner base) from being flagged as
+/// an orphaned workspace even after `remoteAgents.workDir` moves elsewhere.
+fn looks_like_runner_base(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) && looks_like_runner_dir(&entry.path()) {
+            return true;
+        }
+    }
+    false
+}
+
 fn run_blocking_scan(
     inputs: &ScanInputs,
 ) -> (
@@ -1155,15 +1171,19 @@ fn run_blocking_scan(
                 let ws = ws_by_id.get(&name).copied();
                 // Always skip any directory enclosing or equal to `runner_work_dir`
                 // (even if it matches a known workspace), and skip unknown
-                // directories inside `runner_work_dir` or matching runner markers.
+                // directories matching the default `w` runner subdir, inside
+                // `runner_work_dir`, or matching runner markers.
                 if inputs
                     .runner_work_dir
                     .as_deref()
                     .is_some_and(|runner| intent_core::settings_file::path_contains(&p, runner))
                     || (ws.is_none()
-                        && (inputs.runner_work_dir.as_deref().is_some_and(|runner| {
-                            intent_core::settings_file::paths_overlap(&p, runner)
-                        }) || looks_like_runner_dir(&p)))
+                        && (name == "w"
+                            || inputs.runner_work_dir.as_deref().is_some_and(|runner| {
+                                intent_core::settings_file::paths_overlap(&p, runner)
+                            })
+                            || looks_like_runner_dir(&p)
+                            || looks_like_runner_base(&p)))
                 {
                     continue;
                 }
@@ -1639,6 +1659,7 @@ impl Services {
             std::env::var_os("INTENTD_EXECUTOR_WORK_DIR").map(|v| v.to_string_lossy().into_owned());
         intent_core::settings_file::resolve_remote_agents_work_dir(
             env_dir.as_deref(),
+            None,
             home.as_deref(),
         )
         .ok()
@@ -2712,6 +2733,22 @@ mod runner_work_dir_guard_tests {
         let ws_art = runner_in_ws.join("target");
         std::fs::create_dir_all(&ws_art).unwrap();
         std::fs::write(ws_art.join("a.bin"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+
+        // Case 5: default `<workspaces_root>/w` runner base with checkouts AND
+        // another former nested runner base, both still protected even after
+        // `runner_work_dir` has moved away to an unrelated directory.
+        let default_w_agent = ws_root.join("w").join("11223344").join("aabbccddeeff");
+        let default_w_art = default_w_agent.join("work").join("target");
+        std::fs::create_dir_all(&default_w_art).unwrap();
+        std::fs::write(default_w_agent.join(".agent"), "agent-w").unwrap();
+        std::fs::write(default_w_art.join("w.bin"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+
+        let old_nested_base = ws_root.join("old-runner-base");
+        let old_nested_agent = old_nested_base.join("55667788").join("112233445566");
+        let old_nested_art = old_nested_agent.join("work").join("target");
+        std::fs::create_dir_all(&old_nested_art).unwrap();
+        std::fs::write(old_nested_agent.join(".agent"), "agent-old").unwrap();
+        std::fs::write(old_nested_art.join("old.bin"), vec![0u8; 2 * 1024 * 1024]).unwrap();
         let archived_ws = Workspace {
             id: WorkspaceId::from("ws-archived"),
             title: "Archived".to_string(),
@@ -2741,12 +2778,14 @@ mod runner_work_dir_guard_tests {
                 auto_cleanup_include_archived_workspaces: true,
             },
         });
-        // Case 1, 2, 3 must produce zero items (ws-archived is only tested in scan 2).
+        // Case 1, 2, 3, 5 must produce zero items (ws-archived is only tested in scan 2).
         for item in &inv.items {
             assert!(
                 !item.path.contains("runner-work")
                     && !item.path.contains("cafebabe")
-                    && !item.path.contains("0123abcd"),
+                    && !item.path.contains("0123abcd")
+                    && !item.path.contains("11223344")
+                    && !item.path.contains("old-runner-base"),
                 "runner dir flagged by storage guard: {item:?}"
             );
         }

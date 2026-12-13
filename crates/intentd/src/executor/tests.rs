@@ -3714,6 +3714,105 @@ fn unreadable_recovery_file_preserved_across_restart_and_recovers_when_readable(
         .expect("workDir change succeeds once recovery file is readable and migrated");
 }
 
+#[test]
+fn worktrees_location_change_triggers_runner_work_dir_guard_when_work_dir_unset() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let executor_dir = dir.path().join("executor");
+    let cred_id = "cred-wt-guard";
+    let root = executor_dir.join(cred_id);
+    let ws_a = dir.path().join("wt-a");
+    let ws_b = dir.path().join("wt-b");
+    let derived_a = ws_a.join("w");
+    let derived_b = ws_b.join("w");
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let legacy_home = storage::work_dir(&derived_a, cred_id)
+        .join("homes")
+        .join("h-wt");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(legacy_home.join("work"))
+        .unwrap();
+    std::fs::write(legacy_home.join("workspace"), "ws-wt").unwrap();
+
+    // `remoteAgents.workDir` is unset, so effective runner work dir is `<ws_a>/w`.
+    std::fs::write(
+        &config_path,
+        format!("[workspace]\nworktreesLocation = \"{}\"\n", ws_a.display()),
+    )
+    .unwrap();
+
+    let registry = intent_services::SettingsRegistry::load(&config_path).unwrap();
+    assert_eq!(
+        intent_services::resolve_runner_work_dir(&registry.snapshot(), Some(dir.path())).unwrap(),
+        Some(derived_a.clone())
+    );
+    let retained = Arc::new(Mutex::new(HashMap::new()));
+    {
+        let data_dir = dir.path().to_path_buf();
+        let retained = retained.clone();
+        let home = dir.path().to_path_buf();
+        registry
+            .install_runner_work_dir_guard(Arc::new(move |old, new| {
+                super::guard_runner_work_dir_change(&data_dir, &retained, Some(&home), old, new)
+            }))
+            .unwrap();
+    }
+
+    // Lock both `legacy_home` and `root` so migrating `h-wt` fails.
+    let mut locked_home = std::fs::metadata(&legacy_home).unwrap().permissions();
+    locked_home.set_mode(0o500);
+    std::fs::set_permissions(&legacy_home, locked_home).unwrap();
+    let mut locked_root = std::fs::metadata(&root).unwrap().permissions();
+    locked_root.set_mode(0o500);
+    std::fs::set_permissions(&root, locked_root).unwrap();
+
+    // Changing `workspace.worktreesLocation` while `remoteAgents.workDir` is unset
+    // changes the effective runner dir (`<ws_a>/w` -> `<ws_b>/w`), so the guard
+    // must fire and refuse the switch while `h-wt` cannot be durably tracked.
+    let err = registry
+        .apply(&[(
+            "workspace.worktreesLocation".to_string(),
+            serde_json::json!(ws_b.to_string_lossy()),
+        )])
+        .expect_err("worktreesLocation switch must invoke runner workDir guard");
+    assert!(err.to_string().contains("durably tracked"), "{err}");
+
+    // Restore permissions -> switch succeeds and migrates `h-wt` to a pointer.
+    let mut restored_home = std::fs::metadata(&legacy_home).unwrap().permissions();
+    restored_home.set_mode(0o700);
+    std::fs::set_permissions(&legacy_home, restored_home).unwrap();
+    let mut restored_root = std::fs::metadata(&root).unwrap().permissions();
+    restored_root.set_mode(0o700);
+    std::fs::set_permissions(&root, restored_root).unwrap();
+
+    registry
+        .apply(&[(
+            "workspace.worktreesLocation".to_string(),
+            serde_json::json!(ws_b.to_string_lossy()),
+        )])
+        .expect("worktreesLocation switch succeeds once legacy home is migrated");
+    assert_eq!(
+        intent_services::resolve_runner_work_dir(&registry.snapshot(), Some(dir.path())).unwrap(),
+        Some(derived_b.clone())
+    );
+    let storage = storage::Storage::open(&root, None)
+        .unwrap()
+        .with_work_base(Some(&derived_b));
+    assert_eq!(
+        storage.existing_home_worktree(&intent_core::HomeId::from("h-wt")),
+        Some(legacy_home.join("work"))
+    );
+}
+
 #[tokio::test]
 async fn unreadable_recovery_file_blocks_open_allocation_and_defers_cleanup() {
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
