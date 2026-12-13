@@ -12,6 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use intent_core::{AgentId, Caller, WorkspaceApi, WorkspaceId};
@@ -75,62 +76,116 @@ fn executable(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-/// An isolated child avoids process-global HOME/PATH/auth caches racing other
-/// lib tests. It gets only fixture binaries, a fake login shell, and scratch
-/// settings/state. Its current Cargo-built test binary is the only Rust program.
+/// The import worker child, with its stdout and stderr in `worker.log`.
+struct ImportWorker {
+    child: GuardedChild,
+    root: PathBuf,
+}
+
+impl ImportWorker {
+    /// An isolated child avoids process-global HOME/PATH/auth caches racing other
+    /// lib tests. It gets only fixture binaries, a fake login shell, and scratch
+    /// settings/state. Its current Cargo-built test binary is the only Rust program.
+    fn spawn(root: &Path, contract: &Value, fault: &str) -> Self {
+        write_json(&root.join("contract.json"), contract);
+        let bin = root.join(".augment/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let sentinel =
+            "#!/bin/sh\nprintf 'unexpected provider launch' > \"$HOME/provider-launched\"\nexit 91\n";
+        for provider in ["auggie", "codex-acp"] {
+            executable(&bin.join(provider), sentinel);
+        }
+        let shell = root.join("shell");
+        executable(
+            &shell,
+            "#!/bin/sh\nprintf '__INTENT_PATH_S__%s__INTENT_PATH_E__' \"$PATH\"\n",
+        );
+        let log = std::fs::File::create(root.join("worker.log")).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env_clear()
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root)
+            .env("XDG_DATA_HOME", root)
+            .env("PATH", &bin)
+            .env("SHELL", shell)
+            .env("TMPDIR", root)
+            .env("TRANSFER_SELECTION_WORKER", root)
+            .env("TRANSFER_SELECTION_FAULT", fault)
+            .env("INTENTD_ASSERT_BOUND_CALLER", "1")
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        // Coverage children write distinct profiles, preserving nextest's file
+        // placeholders, without inheriting credentials or provider configuration.
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        Self {
+            child: GuardedChild::spawn(&mut command).unwrap(),
+            root: root.to_path_buf(),
+        }
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.root.join("worker.log")).unwrap()
+    }
+
+    /// Block until the worker has logged `line`. Fails with the log when the
+    /// worker exits, or a whole step budget passes, without it.
+    fn wait_for_log(&mut self, line: &str) {
+        let deadline = Instant::now() + intentd_test_support::STEP_CEILING;
+        loop {
+            // fixed-deadline: allow — poll interval; `deadline` bounds the wait
+            let exited = self
+                .child
+                .wait_with_timeout(Duration::from_millis(20))
+                .unwrap();
+            let log = self.log();
+            if log.contains(line) {
+                return;
+            }
+            assert!(
+                exited.is_none() && Instant::now() < deadline,
+                "import worker never logged {line:?} (exit {exited:?}):\n{log}"
+            );
+        }
+    }
+
+    /// The observed cases, once the worker exits within `budget`. A failure
+    /// carries the worker log, whose last `progress` line is the step the
+    /// worker stopped in.
+    fn finish(mut self, budget: Duration) -> Result<Value, String> {
+        let failure = match self.child.wait_with_timeout(budget).unwrap() {
+            Some(status) if status.success() => None,
+            Some(status) => Some(format!("failed ({status})")),
+            None => Some(format!("did not finish within {budget:?}")),
+        };
+        if let Some(failure) = failure {
+            return Err(format!("import worker {failure}:\n{}", self.log()));
+        }
+        assert!(
+            !self.root.join("provider-launched").exists(),
+            "a provider was launched"
+        );
+        Ok(read_json(&self.root.join("cases.json")))
+    }
+}
+
 fn run_imports(root: &Path, contract: &Value, fault: &str) -> Result<Value, String> {
-    write_json(&root.join("contract.json"), contract);
-    let bin = root.join(".augment/bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let sentinel =
-        "#!/bin/sh\nprintf 'unexpected provider launch' > \"$HOME/provider-launched\"\nexit 91\n";
-    for provider in ["auggie", "codex-acp"] {
-        executable(&bin.join(provider), sentinel);
-    }
-    let shell = root.join("shell");
-    executable(
-        &shell,
-        "#!/bin/sh\nprintf '__INTENT_PATH_S__%s__INTENT_PATH_E__' \"$PATH\"\n",
+    ImportWorker::spawn(root, contract, fault).finish(intentd_test_support::TEST_BUDGET)
+}
+
+/// Log one worker step, stamped with the time since the worker started.
+/// A worker that ran out of time once left only "running 1 test" (intentd
+/// merge-group run 48764664468): stuck or slow, and in which case, was unknown.
+fn progress(started: Instant, step: &str) {
+    eprintln!(
+        "[import worker +{:.3}s] {step}",
+        started.elapsed().as_secs_f64()
     );
-    let log_path = root.join("worker.log");
-    let log = std::fs::File::create(&log_path).unwrap();
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command
-        .args(["--exact", TEST_NAME, "--nocapture"])
-        .env_clear()
-        .env("HOME", root)
-        .env("XDG_CONFIG_HOME", root)
-        .env("XDG_DATA_HOME", root)
-        .env("PATH", &bin)
-        .env("SHELL", shell)
-        .env("TMPDIR", root)
-        .env("TRANSFER_SELECTION_WORKER", root)
-        .env("TRANSFER_SELECTION_FAULT", fault)
-        .env("INTENTD_ASSERT_BOUND_CALLER", "1")
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone().unwrap())
-        .stderr(log);
-    // Coverage children write distinct profiles, preserving nextest's file
-    // placeholders, without inheriting credentials or provider configuration.
-    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
-        command.env("LLVM_PROFILE_FILE", profile);
-    }
-    let mut child = GuardedChild::spawn(&mut command).unwrap();
-    let status = child
-        .wait_with_timeout(intentd_test_support::TEST_BUDGET)
-        .unwrap();
-    if !status.is_some_and(|status| status.success()) {
-        return Err(format!(
-            "import worker failed ({status:?}):\n{}",
-            std::fs::read_to_string(log_path).unwrap()
-        ));
-    }
-    assert!(
-        !root.join("provider-launched").exists(),
-        "a provider was launched"
-    );
-    Ok(read_json(&root.join("cases.json")))
 }
 
 /// Migrate one destination database for the whole worker run and close it,
@@ -648,26 +703,38 @@ async fn template_copy_matches_a_fresh_destination() {
 #[test]
 fn public_import_matches_contract() {
     if let Some(root) = std::env::var_os("TRANSFER_SELECTION_WORKER") {
+        let started = Instant::now();
         let root = PathBuf::from(root);
         let contract = read_json(&root.join("contract.json"));
         let fault = std::env::var("TRANSFER_SELECTION_FAULT").unwrap();
+        let cases = contract["cases"].as_array().unwrap();
+        progress(started, &format!("started, {} cases", cases.len()));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap();
-        let cases = runtime.block_on(intent_core::with_caller(Caller::Daemon, async {
+        let observed = runtime.block_on(intent_core::with_caller(Caller::Daemon, async {
             let template_dir = test_tempdir("transfer-selection-template-");
             let template = migrated_template(template_dir.path()).await;
+            progress(started, "template database ready");
             let mut observations = Vec::new();
-            for case in contract["cases"].as_array().unwrap() {
+            for (index, case) in cases.iter().enumerate() {
+                let id = case["id"].as_str().unwrap();
+                progress(started, &format!("case {}/{} {id}", index + 1, cases.len()));
+                if fault.strip_prefix("stall-in:") == Some(id) {
+                    // Stands in for an import that never returns.
+                    std::future::pending::<()>().await;
+                }
                 let temporary = test_tempdir("transfer-selection-case-");
                 observations
                     .push(import_case(temporary.path(), &template, &contract, case, &fault).await);
             }
+            progress(started, "all cases finished");
             Value::Array(observations)
         }));
-        write_json(&root.join("cases.json"), &cases);
+        write_json(&root.join("cases.json"), &observed);
+        progress(started, "wrote cases.json");
         return;
     }
     let fixtures = fixture_root();
@@ -720,8 +787,9 @@ fn rejects_legacy_alias_regression_and_cleans_failure() {
         )
         .unwrap_err();
     }
+    // The whole assertion text: a progress line also names the case.
     assert!(
-        failure.contains("acp:direct:codex=true") && failure.contains("public provider"),
+        failure.contains("\"acp:direct:codex=true\": public provider"),
         "{failure}"
     );
     assert!(
@@ -729,6 +797,36 @@ fn rejects_legacy_alias_regression_and_cleans_failure() {
         "failed import temporary root leaked: {}",
         root.display()
     );
+}
+
+#[test]
+fn timed_out_worker_reports_the_case_it_stopped_in() {
+    let contract = read_json(&fixture_root().join("contract.json"));
+    let cases = contract["cases"].as_array().unwrap();
+    let line = |index: usize| {
+        let id = cases[index]["id"].as_str().unwrap();
+        format!("case {}/{} {id}", index + 1, cases.len())
+    };
+    let temporary = test_tempdir("transfer-selection-stall-");
+    let fault = format!("stall-in:{}", cases[1]["id"].as_str().unwrap());
+    let mut worker = ImportWorker::spawn(temporary.path(), &contract, &fault);
+    worker.wait_for_log(&line(1));
+    // The worker is stuck in its second case, so any budget runs out.
+    let failure = worker.finish(Duration::ZERO).unwrap_err();
+
+    assert!(failure.contains("did not finish within"), "{failure}");
+    for index in [0, 1] {
+        let logged = failure
+            .lines()
+            .find(|logged| logged.ends_with(&line(index)))
+            .unwrap_or_else(|| panic!("no line for {}:\n{failure}", line(index)));
+        let seconds = logged
+            .strip_prefix("[import worker +")
+            .and_then(|rest| rest.split_once("s] "))
+            .and_then(|(seconds, _)| seconds.parse::<f64>().ok());
+        assert!(seconds.is_some(), "no time since worker start: {logged}");
+    }
+    assert!(!failure.contains(&line(2)), "{failure}");
 }
 
 #[test]
