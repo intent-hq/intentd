@@ -76,6 +76,18 @@ fn execution_authorization_errors_preserve_typed_codes_and_drop_provider_bodies(
     assert_eq!(legacy.data, Some(Value::String("original".into())));
     let legacy = super::domain_to_rpc(Error::GitAuthorization("original".into()));
     assert_eq!(legacy.data, Some(Value::String("original".into())));
+    // A missing file keeps the file-op wire shape: -32603 "Internal error"
+    // with its message as the data string.
+    let missing = super::domain_to_rpc(Error::PathNotFound {
+        path: "a.txt".into(),
+        folder: false,
+    });
+    assert_eq!(missing.code, -32603);
+    assert_eq!(missing.message, "Internal error");
+    assert_eq!(
+        missing.data,
+        Some(Value::String("file not found: a.txt".into()))
+    );
 }
 
 fn sample_ws() -> Workspace {

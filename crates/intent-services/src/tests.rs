@@ -34492,7 +34492,7 @@ mod file_ops_service {
             assert!(matches!(
                 svc.file_read_chunk(ws.clone(), path.into(), 0, 16, None, Some(root_id.clone()))
                     .await,
-                Err(Error::Internal(_))
+                Err(Error::Internal(_) | Error::PathNotFound { .. })
             ));
         }
         assert!(matches!(
@@ -34505,7 +34505,7 @@ mod file_ops_service {
                 matches!(
                     svc.file_read(ws.clone(), path.into(), None, Some(root_id.clone()))
                         .await,
-                    Err(Error::Internal(_))
+                    Err(Error::Internal(_) | Error::PathNotFound { .. })
                 ),
                 "{path}"
             );

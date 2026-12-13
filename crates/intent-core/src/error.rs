@@ -148,6 +148,13 @@ pub enum Error {
     #[error("internal error: {0}")]
     Internal(String),
 
+    /// A file operation's path does not exist: a file, or a `folder` for a
+    /// listing. Surfaces like `Internal` (`-32603`, message "Internal
+    /// error", the Display as `data`), the file-op convention, but reads as
+    /// what it is.
+    #[error("{} not found: {path}", if *folder { "folder" } else { "file" })]
+    PathNotFound { path: String, folder: bool },
+
     /// The daemon is shutting down, so the operation was refused or cut off.
     /// Nothing about the request was wrong: the same call can succeed after
     /// the daemon restarts. Renders like `Internal` and surfaces as `-32603`;
@@ -1043,6 +1050,7 @@ impl Error {
                 | CloneErrorCategory::Other => -32603,
             },
             Error::Internal(_)
+            | Error::PathNotFound { .. }
             | Error::ShuttingDown
             | Error::BaseRefreshFailed(_)
             | Error::GitAuthorization(_)
