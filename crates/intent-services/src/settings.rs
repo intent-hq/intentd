@@ -118,6 +118,154 @@ pub(crate) fn forge_token_secret_siblings(path: &str) -> &'static [&'static str]
     }
 }
 
+/// Forge credential groups whose token and sibling metadata must move together.
+/// When a secret-store mutation on any account in a group times out or leaves a
+/// partial rollback, the group enters quarantine until every in-flight mutation
+/// settles and an explicit write/revoke reconciles the group cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ForgeCredentialGroup {
+    Github,
+    Gitlab,
+}
+
+impl ForgeCredentialGroup {
+    pub(crate) fn for_account(account: &str) -> Option<Self> {
+        if account == intent_sourcecontrol::gitlab_token::SECRET_ACCOUNT
+            || account == intent_sourcecontrol::gitlab_token::REFRESH_SECRET_ACCOUNT
+            || account == intent_sourcecontrol::gitlab_token::EXPIRES_AT_SECRET_ACCOUNT
+        {
+            Some(Self::Gitlab)
+        } else if account == crate::github_auth_ops::SECRET_ACCOUNT
+            || account == crate::source_control_auth_ops::GITHUB_TOKEN_METHOD_ACCOUNT
+        {
+            Some(Self::Github)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn accounts(self) -> &'static [&'static str] {
+        match self {
+            Self::Github => &[
+                crate::github_auth_ops::SECRET_ACCOUNT,
+                crate::source_control_auth_ops::GITHUB_TOKEN_METHOD_ACCOUNT,
+            ],
+            Self::Gitlab => &[
+                intent_sourcecontrol::gitlab_token::SECRET_ACCOUNT,
+                intent_sourcecontrol::gitlab_token::REFRESH_SECRET_ACCOUNT,
+                intent_sourcecontrol::gitlab_token::EXPIRES_AT_SECRET_ACCOUNT,
+            ],
+        }
+    }
+}
+
+#[derive(Default)]
+struct ForgeQuarantineState {
+    generation: u64,
+    reason: Option<String>,
+}
+
+/// Wrapper returned by [`crate::Services::secret_source`] so leaf-crate forge
+/// token resolvers never read a quarantined forge credential directly out of
+/// the backing store while non-forge accounts remain unaffected.
+pub(crate) struct QuarantinedForgeSecretStore {
+    inner: intent_core::SharedSecretStore,
+    secrets: AsyncSecretStore,
+}
+
+impl QuarantinedForgeSecretStore {
+    pub(crate) fn new(inner: intent_core::SharedSecretStore, secrets: AsyncSecretStore) -> Self {
+        Self { inner, secrets }
+    }
+}
+
+impl SecretStore for QuarantinedForgeSecretStore {
+    fn load(&self, account: &str) -> Result<Option<String>> {
+        if let Some(group) = ForgeCredentialGroup::for_account(account) {
+            if let Some(reason) = self.secrets.forge_quarantine_reason(group) {
+                return Err(Error::Internal(format!(
+                    "forge credential quarantined: {reason}"
+                )));
+            }
+        }
+        self.inner.load(account)
+    }
+
+    fn store(&self, account: &str, value: &str) -> Result<()> {
+        self.inner.store(account, value)
+    }
+
+    fn delete(&self, account: &str) -> Result<()> {
+        self.inner.delete(account)
+    }
+
+    fn restore_if_unchanged(
+        &self,
+        guard: &str,
+        written: &[&str],
+        restore: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        self.inner.restore_if_unchanged(guard, written, restore)
+    }
+
+    fn allows_host_credentials(&self) -> bool {
+        self.inner.allows_host_credentials()
+    }
+
+    fn quarantine_reason(&self, account: &str) -> Option<String> {
+        ForgeCredentialGroup::for_account(account)
+            .and_then(|group| self.secrets.forge_quarantine_reason(group))
+    }
+}
+
+/// Wraps a [`intent_sourcecontrol::gitlab_auth::GitlabWriteObserver`] so
+/// `mutate_forge_group` knows whether `before_write()` passed and physical
+/// store mutations may have started. A pre-write refusal (for example a stale
+/// reservation losing to a newer writer) leaves `started` false and never
+/// quarantines the winning credential.
+struct QuarantineTrackingObserver {
+    inner: Arc<dyn intent_sourcecontrol::gitlab_auth::GitlabWriteObserver>,
+    started: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl QuarantineTrackingObserver {
+    fn wrap(
+        inner: Arc<dyn intent_sourcecontrol::gitlab_auth::GitlabWriteObserver>,
+    ) -> (
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<dyn intent_sourcecontrol::gitlab_auth::GitlabWriteObserver>,
+    ) {
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wrapped: Arc<dyn intent_sourcecontrol::gitlab_auth::GitlabWriteObserver> =
+            Arc::new(Self {
+                inner,
+                started: started.clone(),
+            });
+        (started, wrapped)
+    }
+}
+
+impl intent_sourcecontrol::gitlab_auth::GitlabWriteObserver for QuarantineTrackingObserver {
+    fn before_write(&self) -> intent_sourcecontrol::Result<()> {
+        self.inner.before_write()?;
+        self.started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn verified_user(&self, user: Option<intent_sourcecontrol::GitlabUser>) {
+        self.inner.verified_user(user);
+    }
+
+    fn persisted_credential(&self, access: &str, refresh: Option<&str>, expires_at: Option<u64>) {
+        self.inner.persisted_credential(access, refresh, expires_at);
+    }
+
+    fn settled(&self, outcome: intent_sourcecontrol::gitlab_auth::GitlabWriteOutcome) {
+        self.inner.settled(outcome);
+    }
+}
+
 /// Abstraction over secret persistence (the sensitive-setting analog of the
 /// transport's `TokenStore`), defined in `intent-core` so leaf crates can take
 /// the tenant's store. Production uses the file-backed
@@ -220,6 +368,11 @@ struct AsyncState {
     mutations: Vec<Arc<SecretMutation>>,
     next_mutation: u64,
     next_owner: u64,
+    /// Generation-tracked quarantine per forge credential group. A timed-out or
+    /// partially failed mutation quarantines the group so auth classification
+    /// refuses to trust partial state until an explicit reconciliation settles
+    /// all detached writes and completes cleanly.
+    forge_quarantine: HashMap<ForgeCredentialGroup, ForgeQuarantineState>,
 }
 
 /// Results remain attached to the originating operation until it acknowledges
@@ -230,6 +383,7 @@ struct SecretMutation {
     account: String,
     state: tokio::sync::Mutex<MutationState>,
     timed_out: std::sync::atomic::AtomicBool,
+    finalized: std::sync::atomic::AtomicBool,
     settling: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     after_capture: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -321,6 +475,7 @@ impl AsyncSecretStore {
                 mutations: Vec::new(),
                 next_mutation: 0,
                 next_owner: 0,
+                forge_quarantine: HashMap::new(),
             })),
             mutation_tasks: Arc::new(crate::delivery_tasks::DeliveryTasks::default()),
             mutation_owner: None,
@@ -437,6 +592,95 @@ impl AsyncSecretStore {
             }
         }
         Ok(())
+    }
+
+    /// Mark a forge credential group as quarantined (bumping its generation and
+    /// dropping cached entries for every account in the group).
+    pub(crate) fn quarantine_forge_credential(
+        &self,
+        group: ForgeCredentialGroup,
+        reason: impl Into<String>,
+    ) -> u64 {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = state.forge_quarantine.entry(group).or_default();
+        entry.generation += 1;
+        entry.reason = Some(reason.into());
+        let generation = entry.generation;
+        for account in group.accounts() {
+            state.entries.remove(*account);
+        }
+        generation
+    }
+
+    pub(crate) fn forge_quarantine_reason(&self, group: ForgeCredentialGroup) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forge_quarantine
+            .get(&group)
+            .and_then(|entry| entry.reason.clone())
+    }
+
+    pub(crate) fn is_forge_quarantined(&self, group: ForgeCredentialGroup) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forge_quarantine
+            .get(&group)
+            .is_some_and(|entry| entry.reason.is_some())
+    }
+
+    pub(crate) fn forge_quarantine_generation(&self, group: ForgeCredentialGroup) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forge_quarantine
+            .get(&group)
+            .map_or(0, |entry| entry.generation)
+    }
+
+    /// Clear quarantine for `group` only while its generation still matches
+    /// `expected_generation` and no timed-out mutation for the group remains
+    /// unsettled.
+    pub(crate) fn clear_forge_quarantine_if_generation(
+        &self,
+        group: ForgeCredentialGroup,
+        expected_generation: u64,
+    ) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let has_unsettled = state.mutations.iter().any(|record| {
+            ForgeCredentialGroup::for_account(&record.account) == Some(group)
+                && record.timed_out.load(std::sync::atomic::Ordering::SeqCst)
+                && !record.finalized.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        if has_unsettled {
+            return false;
+        }
+        let Some(entry) = state.forge_quarantine.get_mut(&group) else {
+            return false;
+        };
+        if entry.generation != expected_generation || entry.reason.is_none() {
+            return false;
+        }
+        entry.reason = None;
+        entry.generation += 1;
+        true
+    }
+
+    /// Settle every detached mutation across all accounts of `group` before a
+    /// reconciling write or revoke touches the group.
+    pub(crate) async fn settle_forge_group(&self, group: ForgeCredentialGroup) -> Result<bool> {
+        let mut observed = false;
+        for account in group.accounts() {
+            observed |= self.settle_detached(account).await?;
+        }
+        Ok(observed)
     }
 
     /// Override the [`settle_detached`](Self::settle_detached) cap so a test can
@@ -656,6 +900,9 @@ impl AsyncSecretStore {
                 result: Some(result),
                 outcome,
             };
+            record
+                .finalized
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         match &*state {
             MutationState::Finalized { outcome, .. } => outcome.clone(),
@@ -681,6 +928,17 @@ impl AsyncSecretStore {
         account: &str,
         write: impl FnOnce() -> Result<()> + Send + 'static,
     ) -> Result<()> {
+        self.mutate_tracked(account, write).await.0
+    }
+
+    /// Execute a backing mutation and return `(result, timeout_generation)`
+    /// where `timeout_generation` is `Some(gen)` iff this call hit
+    /// `write_timeout` and quarantined a forge credential group.
+    async fn mutate_tracked(
+        &self,
+        account: &str,
+        write: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> (Result<()>, Option<u64>) {
         let record = {
             let mut state = self
                 .state
@@ -694,6 +952,7 @@ impl AsyncSecretStore {
                 account: account.into(),
                 state: tokio::sync::Mutex::new(MutationState::Unstarted(Some(Box::new(write)))),
                 timed_out: std::sync::atomic::AtomicBool::new(false),
+                finalized: std::sync::atomic::AtomicBool::new(false),
                 settling: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 after_capture: Mutex::new(None),
@@ -725,7 +984,7 @@ impl AsyncSecretStore {
             }).is_none() {
                 // The private record was never observable. In particular, do
                 // not acknowledge here: that would re-lock AsyncState.
-                return Err(Error::Internal("daemon is shutting down".into()));
+                return (Err(Error::Internal("daemon is shutting down".into())), None);
             }
             state.mutations.push(record.clone());
             record
@@ -740,21 +999,67 @@ impl AsyncSecretStore {
         }
         if let Ok(result) = timeout(self.write_timeout, self.mutation_result(&record)).await {
             self.acknowledge(&record);
-            result
+            (result, None)
         } else {
             record
                 .timed_out
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            let timeout_gen = ForgeCredentialGroup::for_account(account).map(|group| {
+                self.quarantine_forge_credential(
+                    group,
+                    format!(
+                        "secret-store write timed out for {account}; stored credential state is unknown"
+                    ),
+                )
+            });
             self.warn_timeout(account, "secret-store write timed out");
             if let Some(expired) = &self.mutation_timeout {
                 expired.notify_one();
                 let result = self.mutation_result(&record).await;
                 self.acknowledge(&record);
-                return result;
+                return (result, timeout_gen);
             }
-            Err(Error::Internal(format!(
-                "secret-store write timed out for {account}"
-            )))
+            (
+                Err(Error::Internal(format!(
+                    "secret-store write timed out for {account}"
+                ))),
+                timeout_gen,
+            )
+        }
+    }
+
+    /// Execute an atomic/whole-group forge persistence or revocation closure,
+    /// settling any detached mutations on that group first and clearing
+    /// quarantine only if the group write completes cleanly at the exact
+    /// expected generation. Synchronous errors quarantine only once
+    /// `write_started` flips true (after pre-write ownership/fence checks pass),
+    /// so a stale rejected writer never quarantines a winning credential.
+    async fn mutate_forge_group(
+        &self,
+        group: ForgeCredentialGroup,
+        account: &str,
+        write_started: Arc<std::sync::atomic::AtomicBool>,
+        write: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        self.settle_forge_group(group).await?;
+        let gen_before = self.forge_quarantine_generation(group);
+        let (result, timeout_gen) = self.mutate_tracked(account, write).await;
+        match result {
+            Ok(()) => {
+                let expected_gen = timeout_gen.unwrap_or(gen_before);
+                self.clear_forge_quarantine_if_generation(group, expected_gen);
+                Ok(())
+            }
+            Err(err) => {
+                if timeout_gen.is_none() && write_started.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.quarantine_forge_credential(
+                        group,
+                        format!("forge credential mutation failed for {account}: {err}"),
+                    );
+                }
+                Err(err)
+            }
         }
     }
 
@@ -787,18 +1092,25 @@ impl AsyncSecretStore {
         lease: Option<intent_sourcecontrol::device_flow::IdentityLease>,
     ) -> Result<()> {
         let write = grant.into_persistence(lease);
+        let write_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mark_started = write_started.clone();
         #[cfg(test)]
-        let write = {
-            let before = self.before_github_persistence.lock().unwrap().take();
-            move || {
-                if let Some(before) = before {
-                    before()?;
-                }
-                write()
+        let before = self.before_github_persistence.lock().unwrap().take();
+        let write = move || {
+            #[cfg(test)]
+            if let Some(before) = before {
+                before()?;
             }
+            mark_started.store(true, std::sync::atomic::Ordering::SeqCst);
+            write()
         };
-        self.mutate(crate::github_auth_ops::SECRET_ACCOUNT, write)
-            .await
+        self.mutate_forge_group(
+            ForgeCredentialGroup::Github,
+            crate::github_auth_ops::SECRET_ACCOUNT,
+            write_started,
+            write,
+        )
+        .await
     }
 
     /// The primary GitLab poll retains the opaque pair write and its actual
@@ -843,8 +1155,13 @@ impl AsyncSecretStore {
         observer: Option<Arc<dyn intent_sourcecontrol::gitlab_auth::GitlabWriteObserver>>,
     ) -> Result<()> {
         if let Some(observer) = observer {
-            self.mutate_gitlab(grant.into_persistence_observed(lease, observer))
-                .await
+            let (write_started, observer) = QuarantineTrackingObserver::wrap(observer);
+            self.mutate_gitlab_with_started(
+                write_started,
+                false,
+                grant.into_persistence_observed(lease, observer),
+            )
+            .await
         } else {
             self.persist_gitlab_grant(grant, lease).await
         }
@@ -858,9 +1175,14 @@ impl AsyncSecretStore {
         observer: Option<Arc<dyn intent_sourcecontrol::gitlab_auth::GitlabWriteObserver>>,
     ) -> Result<()> {
         if let Some(observer) = observer {
-            self.mutate_gitlab(intent_sourcecontrol::gitlab_auth::pat_persistence_observed(
-                store, token, lease, observer,
-            ))
+            let (write_started, observer) = QuarantineTrackingObserver::wrap(observer);
+            self.mutate_gitlab_with_started(
+                write_started,
+                false,
+                intent_sourcecontrol::gitlab_auth::pat_persistence_observed(
+                    store, token, lease, observer,
+                ),
+            )
             .await
         } else {
             self.persist_gitlab_pat(store, token, lease).await
@@ -874,7 +1196,10 @@ impl AsyncSecretStore {
         observer: Option<Arc<dyn intent_sourcecontrol::gitlab_auth::GitlabWriteObserver>>,
     ) -> Result<()> {
         if let Some(observer) = observer {
-            self.mutate_gitlab(
+            let (write_started, observer) = QuarantineTrackingObserver::wrap(observer);
+            self.mutate_gitlab_with_started(
+                write_started,
+                false,
                 intent_sourcecontrol::gitlab_auth::token_revocation_observed(
                     store, lease, observer,
                 ),
@@ -889,39 +1214,67 @@ impl AsyncSecretStore {
         &self,
         write: impl FnOnce() -> Result<()> + Send + 'static,
     ) -> Result<()> {
+        self.mutate_gitlab_with_started(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            true,
+            write,
+        )
+        .await
+    }
+
+    async fn mutate_gitlab_with_started(
+        &self,
+        write_started: Arc<std::sync::atomic::AtomicBool>,
+        mark_on_entry: bool,
+        write: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> Result<()> {
         // A write made under a lease (the GitLab refresh) keeps guarding it
         // on the blocking writer (`intent_store::LeaseWriteGuards`).
         let guards = intent_store::LeaseWriteGuards::current();
-        let write = move || guards.sync_scope(write);
+        let mark_started = write_started.clone();
         #[cfg(test)]
-        let write = {
-            let before = self.before_gitlab_persistence.lock().unwrap().take();
-            move || {
-                if let Some(before) = before {
-                    before()?;
-                }
-                write()
+        let before = self.before_gitlab_persistence.lock().unwrap().take();
+        let write = move || {
+            #[cfg(test)]
+            if let Some(before) = before {
+                before()?;
             }
+            if mark_on_entry {
+                mark_started.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            guards.sync_scope(write)
         };
-        self.mutate(intent_sourcecontrol::gitlab_token::SECRET_ACCOUNT, write)
-            .await
+        self.mutate_forge_group(
+            ForgeCredentialGroup::Gitlab,
+            intent_sourcecontrol::gitlab_token::SECRET_ACCOUNT,
+            write_started,
+            write,
+        )
+        .await
     }
 
     pub(crate) async fn delete(&self, account: &str) -> Result<()> {
+        self.delete_tracked(account).await.0
+    }
+
+    pub(crate) async fn delete_tracked(&self, account: &str) -> (Result<()>, Option<u64>) {
         let inner = self.inner.clone();
         let owned_account = account.to_string();
         let operation = self.clone();
-        self.mutate(account, move || {
-            let _lease = operation
-                .repository_write
-                .as_ref()
-                .map(|write| write.lease());
-            operation.check_repository_write(&owned_account)?;
-            inner.delete(&owned_account)
-        })
-        .await?;
-        self.set_cached(account, None);
-        Ok(())
+        let (result, timeout_gen) = self
+            .mutate_tracked(account, move || {
+                let _lease = operation
+                    .repository_write
+                    .as_ref()
+                    .map(|write| write.lease());
+                operation.check_repository_write(&owned_account)?;
+                inner.delete(&owned_account)
+            })
+            .await;
+        if result.is_ok() {
+            self.set_cached(account, None);
+        }
+        (result, timeout_gen)
     }
 
     /// Undo this operation's write of `guard` (see
@@ -996,12 +1349,26 @@ impl AsyncSecretStore {
                 .settling
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let _observer = SettlementObserver(&record.settling);
-            match timeout(deadline.saturating_duration_since(Instant::now()), self.finish_mutation(&record)).await {
-                Ok(Ok(())) => {},
-                Ok(Err(error)) => tracing::warn!(%account, %error, "timed-out secret-store mutation failed"),
-                Err(_) => return Err(Error::Internal(format!(
-                    "secret-store mutation on {account} still running after {:.0?}; the stored credential state is unknown — reconcile it (re-authenticate) before retrying", self.settle_timeout
-                ))),
+            match timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                self.finish_mutation(&record),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%account, %error, "timed-out secret-store mutation failed");
+                }
+                Err(_) => {
+                    let message = format!(
+                        "secret-store mutation on {account} still running after {:.0?}; the stored credential state is unknown — reconcile it (re-authenticate) before retrying",
+                        self.settle_timeout
+                    );
+                    if let Some(group) = ForgeCredentialGroup::for_account(account) {
+                        self.quarantine_forge_credential(group, message.clone());
+                    }
+                    return Err(Error::Internal(message));
+                }
             }
         }
         Ok(observed)
@@ -3948,6 +4315,12 @@ impl SecretSettingsUpdate {
                     }
                     Ok(_) => continue,
                     Err(error) => {
+                        secrets.quarantine_forge_credential(
+                            ForgeCredentialGroup::Github,
+                            format!(
+                                "settings.update GitHub rollback could not acquire credential ownership: {error}"
+                            ),
+                        );
                         tracing::error!(%error, "settings.update GitHub rollback could not acquire credential ownership");
                         failed = true;
                         continue;
@@ -3976,6 +4349,14 @@ impl SecretSettingsUpdate {
                         "settings.update secret rollback skipped: a newer write replaced this one"
                     ),
                     Err(error) => {
+                        if let Some(group) = ForgeCredentialGroup::for_account(path) {
+                            secrets.quarantine_forge_credential(
+                                group,
+                                format!(
+                                    "settings.update secret rollback failed for {path}: {error}"
+                                ),
+                            );
+                        }
                         tracing::error!(path, %error, "settings.update secret rollback failed");
                         failed = true;
                     }
@@ -4328,7 +4709,9 @@ impl<'a> SettingsService<'a> {
                     .any(|(p, v)| p == def.path && v.as_deref() == Some(&desired))
                     && forge_token_secret_siblings(def.path)
                         .iter()
-                        .all(|sibling| prior.iter().any(|(p, v)| p == sibling && v.is_none()));
+                        .all(|sibling| prior.iter().any(|(p, v)| p == sibling && v.is_none()))
+                    && ForgeCredentialGroup::for_account(def.path)
+                        .is_none_or(|group| !self.secrets().is_forge_quarantined(group));
                 if unchanged {
                     continue;
                 }
@@ -4564,13 +4947,25 @@ impl<'a> SettingsService<'a> {
         if siblings.is_empty() {
             return self.secrets().store(path, value).await;
         }
+        let group = ForgeCredentialGroup::for_account(path);
+        if let Some(group) = group {
+            self.secrets().settle_forge_group(group).await?;
+        }
+        let was_quarantined = group.is_some_and(|g| self.secrets().is_forge_quarantined(g));
+        let start_gen = group.map(|g| self.secrets().forge_quarantine_generation(g));
         let mut prior = Vec::with_capacity(siblings.len() + 1);
         for account in std::iter::once(path).chain(siblings.iter().copied()) {
             prior.push((account, self.secrets().load_fresh(account).await?));
         }
         let failure = match self.secrets().store(path, value).await {
             Ok(()) => match self.clear_forge_token_secret_siblings(path).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if let (Some(group), Some(gen)) = (group, start_gen) {
+                        self.secrets()
+                            .clear_forge_quarantine_if_generation(group, gen);
+                    }
+                    return Ok(());
+                }
                 Err(e) => e,
             },
             // A synchronous store error mutated nothing; a timed-out write may
@@ -4592,6 +4987,7 @@ impl<'a> SettingsService<'a> {
                 return Err(settle_err);
             }
         }
+        let gen_after_settle = group.map(|g| self.secrets().forge_quarantine_generation(g));
         // Put the token and its siblings back only while the token is still
         // the one stored above: a newer token (another process's included)
         // stands, with its own siblings.
@@ -4604,15 +5000,30 @@ impl<'a> SettingsService<'a> {
             .restore_if_unchanged(path, vec![value.to_owned()], restore)
             .await
         {
-            Ok(true) => Err(failure),
-            Ok(false) => {
-                tracing::info!(
-                    account = %path,
-                    "settings.update secret rollback skipped after forge token write error: a newer write replaced this one"
-                );
+            Ok(restored) => {
+                if !restored {
+                    tracing::info!(
+                        account = %path,
+                        "settings.update secret rollback skipped after forge token write error: a newer write replaced this one"
+                    );
+                }
+                if !was_quarantined {
+                    if let (Some(group), Some(gen)) = (group, gen_after_settle) {
+                        self.secrets()
+                            .clear_forge_quarantine_if_generation(group, gen);
+                    }
+                }
                 Err(failure)
             }
             Err(restore_err) => {
+                if let Some(group) = group {
+                    self.secrets().quarantine_forge_credential(
+                        group,
+                        format!(
+                            "settings.update secret rollback failed after forge token write error ({failure}): {restore_err}"
+                        ),
+                    );
+                }
                 tracing::error!(
                     account = %path,
                     error = %restore_err,
@@ -4656,23 +5067,51 @@ impl<'a> SettingsService<'a> {
             } else {
                 None
             };
+            let forge_group = ForgeCredentialGroup::for_account(def.path);
+            if let Some(group) = forge_group {
+                self.secrets().settle_forge_group(group).await?;
+            }
+            let was_quarantined =
+                forge_group.is_some_and(|g| self.secrets().is_forge_quarantined(g));
+            let start_gen = forge_group.map(|g| self.secrets().forge_quarantine_generation(g));
             // Siblings are cleared even when the token itself is absent: a
             // device grant's refresh token / expiry can outlive its access
             // token, and a reset must not leave that metadata orphaned.
             // Presence is read from the backing store, not the TTL cache: the
             // GitLab device flow stores behind the cache, and a cached
             // "absent" would skip the delete while the siblings still go.
-            let mut changed = false;
+            let mut changed = was_quarantined;
             for sibling in forge_token_secret_siblings(def.path) {
                 if self.secrets().load_fresh(sibling).await?.is_some() {
                     changed = true;
                 }
             }
-            if self.secrets().load_fresh(def.path).await?.is_some() {
-                self.secrets().delete(def.path).await?;
-                changed = true;
+            let deleted_token =
+                if was_quarantined || self.secrets().load_fresh(def.path).await?.is_some() {
+                    self.secrets().delete(def.path).await?;
+                    changed = true;
+                    true
+                } else {
+                    false
+                };
+            if let Err(err) = self.clear_forge_token_secret_siblings(def.path).await {
+                if deleted_token {
+                    if let Some(group) = forge_group {
+                        self.secrets().quarantine_forge_credential(
+                            group,
+                            format!(
+                                "settings.reset failed while clearing forge credential siblings for {}: {err}",
+                                def.path
+                            ),
+                        );
+                    }
+                }
+                return Err(err);
             }
-            self.clear_forge_token_secret_siblings(def.path).await?;
+            if let (Some(group), Some(gen)) = (forge_group, start_gen) {
+                self.secrets()
+                    .clear_forge_quarantine_if_generation(group, gen);
+            }
             changed
         } else if let Some(reg) = self.registry_for(def.path) {
             if matches!(reg.origin(def.path), Some(SettingOrigin::Default)) {
@@ -5982,7 +6421,7 @@ mod tests {
             if account == self.park_delete_for {
                 self.pause.pause_blocking();
                 self.inner.delete(account)?;
-                self.done.send(()).unwrap();
+                let _ = self.done.send(());
                 return Ok(());
             }
             self.inner.delete(account)
@@ -6766,6 +7205,10 @@ mod tests {
             Some("glr_device"),
             "the cache must reflect the restored sibling"
         );
+        assert!(
+            !secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab),
+            "a clean in-cap rollback must clear the transient timeout quarantine"
+        );
     }
 
     /// Regression (intentd#2042 review, bounded settle): a sibling delete
@@ -6800,11 +7243,11 @@ mod tests {
         let secrets = AsyncSecretStore::with_timings(
             parked,
             Duration::from_secs(2),
-            Duration::from_millis(30),
+            Duration::from_secs(1),
             Duration::from_secs(60),
             Duration::from_secs(60),
         )
-        .with_settle_timeout(Duration::from_millis(50));
+        .with_settle_timeout(Duration::from_millis(100));
         let svc = SettingsService::new(&store, &secrets, None);
 
         let entries = json!([{ "path": SECRET_ACCOUNT, "value": "glpat-pasted" }]);
@@ -6848,6 +7291,14 @@ mod tests {
             Some("1"),
             "the sibling clear stops at the first failure, so later siblings are untouched"
         );
+        assert!(
+            secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab),
+            "a past-cap sibling delete must quarantine the GitLab credential group"
+        );
+        assert!(
+            !secrets.is_forge_quarantined(ForgeCredentialGroup::Github),
+            "quarantining GitLab must not affect GitHub"
+        );
 
         pause.release();
         tokio::task::spawn_blocking(move || {
@@ -6867,6 +7318,265 @@ mod tests {
             raw_secrets.load(REFRESH_SECRET_ACCOUNT).unwrap().as_deref(),
             None,
             "the late delete landed after the update had already given up"
+        );
+        assert!(
+            secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab),
+            "settling the late delete without an explicit reconciliation must keep quarantine active"
+        );
+    }
+
+    /// Regression (#5554): a quarantined forge credential must not be skipped as
+    /// unchanged when the caller retries the same token value, must refuse to
+    /// clear quarantine while a detached write is still parked, and must clear
+    /// quarantine once the parked write settles and reconciliation completes.
+    #[tokio::test]
+    async fn forge_quarantine_reconciles_on_same_value_retry_and_reset_only_after_settle() {
+        use intent_sourcecontrol::gitlab_token::{
+            EXPIRES_AT_SECRET_ACCOUNT, REFRESH_SECRET_ACCOUNT, SECRET_ACCOUNT,
+        };
+
+        let dir = crate::test_support::test_tempdir("settings-gitlab-quarantine-reconcile");
+        let store = Store::open(&dir.path().join("state.db"))
+            .await
+            .expect("open store");
+        let raw_secrets = InMemorySecretStore::default();
+        raw_secrets.store(SECRET_ACCOUNT, "glo_device").unwrap();
+        raw_secrets
+            .store(REFRESH_SECRET_ACCOUNT, "glr_device")
+            .unwrap();
+        raw_secrets.store(EXPIRES_AT_SECRET_ACCOUNT, "1").unwrap();
+        let pause = intentd_test_support::PausePoint::new("sibling secret delete");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let parked: Arc<dyn SecretStore> = Arc::new(ParkedDeleteSecretStore {
+            inner: raw_secrets.clone(),
+            park_delete_for: REFRESH_SECRET_ACCOUNT,
+            pause: pause.clone(),
+            done: done_tx,
+        });
+        let secrets = AsyncSecretStore::with_timings(
+            parked,
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+        .with_settle_timeout(Duration::from_millis(100));
+        let svc = SettingsService::new(&store, &secrets, None);
+
+        let entries = json!([{ "path": SECRET_ACCOUNT, "value": "glpat-pasted" }]);
+        assert!(svc.update(&entries).await.is_err());
+        pause.wait_reached().await;
+        assert!(secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab));
+
+        // While the detached delete is still parked, retrying the same token
+        // value or resetting must fail to settle and leave quarantine active.
+        assert!(
+            svc.update(&entries).await.is_err(),
+            "same-value retry must not skip reconciliation while quarantined"
+        );
+        assert!(secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab));
+        assert!(
+            svc.reset_with_change(SECRET_ACCOUNT).await.is_err(),
+            "reset must not clear quarantine while a detached delete is still parked"
+        );
+        assert!(secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab));
+
+        // Release the parked delete and open the pause point so the subsequent
+        // retry can finish clearing siblings cleanly.
+        pause.open();
+        tokio::task::spawn_blocking(move || {
+            done_rx.recv_timeout(intentd_test_support::test_timeout(Duration::from_secs(5)))
+        })
+        .await
+        .unwrap()
+        .expect("the parked delete must finish");
+
+        // Now retrying the exact same value reconciles the partial state:
+        // it settles the late delete, re-writes the PAT, clears expiresAt, and
+        // clears quarantine.
+        svc.update(&entries)
+            .await
+            .expect("retrying the same token value after settle must reconcile");
+        assert!(
+            !secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab),
+            "clean reconciliation must clear quarantine"
+        );
+        assert_eq!(
+            raw_secrets.load(SECRET_ACCOUNT).unwrap().as_deref(),
+            Some("glpat-pasted")
+        );
+        assert_eq!(raw_secrets.load(REFRESH_SECRET_ACCOUNT).unwrap(), None);
+        assert_eq!(raw_secrets.load(EXPIRES_AT_SECRET_ACCOUNT).unwrap(), None);
+    }
+
+    /// Regression (#5554): a clean rollback of a failed retry against an
+    /// already-quarantined credential must preserve the pre-existing quarantine,
+    /// whereas an explicit reset clears both orphaned siblings and quarantine.
+    #[tokio::test]
+    async fn forge_quarantine_survives_failed_retry_rollback_and_clears_on_reset() {
+        use intent_sourcecontrol::gitlab_token::{
+            EXPIRES_AT_SECRET_ACCOUNT, REFRESH_SECRET_ACCOUNT, SECRET_ACCOUNT,
+        };
+
+        struct FailDeleteOnFlag {
+            inner: InMemorySecretStore,
+            fail_delete_for: &'static str,
+            fail: std::sync::atomic::AtomicBool,
+        }
+        impl SecretStore for FailDeleteOnFlag {
+            fn load(&self, account: &str) -> Result<Option<String>> {
+                self.inner.load(account)
+            }
+            fn store(&self, account: &str, value: &str) -> Result<()> {
+                self.inner.store(account, value)
+            }
+            fn delete(&self, account: &str) -> Result<()> {
+                if account == self.fail_delete_for
+                    && self.fail.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(Error::Internal("injected sibling delete error".into()));
+                }
+                self.inner.delete(account)
+            }
+            fn restore_if_unchanged(
+                &self,
+                guard: &str,
+                written: &[&str],
+                restore: &[(&str, Option<&str>)],
+            ) -> Result<bool> {
+                self.inner.restore_if_unchanged(guard, written, restore)
+            }
+        }
+
+        let dir = crate::test_support::test_tempdir("settings-gitlab-quarantine-rollback");
+        let store = Store::open(&dir.path().join("state.db"))
+            .await
+            .expect("open store");
+        let raw_secrets = InMemorySecretStore::default();
+        raw_secrets.store(SECRET_ACCOUNT, "glpat-partial").unwrap();
+        raw_secrets.store(EXPIRES_AT_SECRET_ACCOUNT, "1").unwrap();
+        let backend = Arc::new(FailDeleteOnFlag {
+            inner: raw_secrets.clone(),
+            fail_delete_for: REFRESH_SECRET_ACCOUNT,
+            fail: std::sync::atomic::AtomicBool::new(true),
+        });
+        let secrets = AsyncSecretStore::new(backend.clone());
+        secrets.quarantine_forge_credential(
+            ForgeCredentialGroup::Gitlab,
+            "prior timed-out write left partial metadata",
+        );
+        let svc = SettingsService::new(&store, &secrets, None);
+
+        let entries = json!([{ "path": SECRET_ACCOUNT, "value": "glpat-retry" }]);
+        assert!(svc.update(&entries).await.is_err());
+        assert!(
+            secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab),
+            "rolling back a failed retry must not clear a pre-existing quarantine"
+        );
+
+        backend
+            .fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let (_, changed) = svc
+            .reset_with_change(SECRET_ACCOUNT)
+            .await
+            .expect("reset must reconcile quarantined credential");
+        assert!(changed);
+        assert!(
+            !secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab),
+            "clean reset must clear quarantine"
+        );
+        assert_eq!(raw_secrets.load(SECRET_ACCOUNT).unwrap(), None);
+        assert_eq!(raw_secrets.load(REFRESH_SECRET_ACCOUNT).unwrap(), None);
+        assert_eq!(raw_secrets.load(EXPIRES_AT_SECRET_ACCOUNT).unwrap(), None);
+    }
+
+    /// Regression (#5554): a synchronous mid-write failure inside a multi-step
+    /// forge group mutation (`mutate_gitlab` / `mutate_forge_group`) must
+    /// quarantine the affected forge group until a clean group write or revoke
+    /// reconciles it.
+    #[tokio::test]
+    async fn forge_quarantine_set_when_group_mutation_fails_synchronously_and_clears_on_clean_write(
+    ) {
+        use intent_sourcecontrol::gitlab_token::{
+            EXPIRES_AT_SECRET_ACCOUNT, REFRESH_SECRET_ACCOUNT, SECRET_ACCOUNT,
+        };
+
+        struct RejectBeforeWrite;
+        impl intent_sourcecontrol::gitlab_auth::GitlabWriteObserver for RejectBeforeWrite {
+            fn before_write(&self) -> intent_sourcecontrol::Result<()> {
+                Err(intent_sourcecontrol::Error::AdmissionRetired)
+            }
+            fn verified_user(&self, _: Option<intent_sourcecontrol::GitlabUser>) {}
+            fn persisted_credential(&self, _: &str, _: Option<&str>, _: Option<u64>) {}
+            fn settled(&self, _: intent_sourcecontrol::gitlab_auth::GitlabWriteOutcome) {}
+        }
+
+        let raw_secrets = Arc::new(InMemorySecretStore::default());
+        raw_secrets.store(SECRET_ACCOUNT, "glo_device").unwrap();
+        raw_secrets
+            .store(REFRESH_SECRET_ACCOUNT, "glr_device")
+            .unwrap();
+        raw_secrets.store(EXPIRES_AT_SECRET_ACCOUNT, "1").unwrap();
+        let secrets = AsyncSecretStore::new(raw_secrets.clone());
+
+        let partial_store = raw_secrets.clone();
+        let err = secrets
+            .mutate_gitlab(move || {
+                partial_store.store(SECRET_ACCOUNT, "glpat-partial")?;
+                Err(Error::Internal("injected sibling clear failure".into()))
+            })
+            .await
+            .expect_err("mid-write failure must surface");
+        assert!(matches!(err, Error::Internal(_)), "got {err:?}");
+        assert!(
+            secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab),
+            "a synchronous partial failure in mutate_forge_group must quarantine GitLab"
+        );
+        assert!(
+            !secrets.is_forge_quarantined(ForgeCredentialGroup::Github),
+            "quarantining GitLab must not affect GitHub"
+        );
+
+        let clean_store = raw_secrets.clone();
+        secrets
+            .mutate_gitlab(move || {
+                clean_store.delete(SECRET_ACCOUNT)?;
+                clean_store.delete(REFRESH_SECRET_ACCOUNT)?;
+                clean_store.delete(EXPIRES_AT_SECRET_ACCOUNT)
+            })
+            .await
+            .expect("clean group revoke must reconcile and clear quarantine");
+        assert!(
+            !secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab),
+            "clean group mutation must clear quarantine"
+        );
+        assert_eq!(raw_secrets.load(SECRET_ACCOUNT).unwrap(), None);
+        assert_eq!(raw_secrets.load(REFRESH_SECRET_ACCOUNT).unwrap(), None);
+        assert_eq!(raw_secrets.load(EXPIRES_AT_SECRET_ACCOUNT).unwrap(), None);
+
+        // A pre-write observer refusal (e.g. a stale reservation rejected
+        // before touching the store) must NOT quarantine an intact credential.
+        let dir = crate::test_support::test_tempdir("settings-gitlab-prewrite-refusal");
+        let store = Store::open(&dir.path().join("state.db"))
+            .await
+            .expect("open store");
+        let file_store = intent_core::FileSecretStore::with_path(dir.path().join("secrets.json"));
+        let gate = crate::source_control_auth_ops::new_gitlab_credential_gate(store);
+        let guard = gate.lock().await;
+        let refusal = secrets
+            .persist_gitlab_pat_observed(
+                file_store,
+                intent_sourcecontrol::SecretString::from("glpat-stale".to_string()),
+                guard.lease(),
+                Some(Arc::new(RejectBeforeWrite)),
+            )
+            .await
+            .expect_err("pre-write refusal must surface");
+        assert!(matches!(refusal, Error::Internal(_)), "got {refusal:?}");
+        assert!(
+            !secrets.is_forge_quarantined(ForgeCredentialGroup::Gitlab),
+            "a pre-write refusal that never touched the store must not quarantine GitLab"
         );
     }
 

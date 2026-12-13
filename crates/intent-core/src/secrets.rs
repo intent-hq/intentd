@@ -181,6 +181,10 @@ impl SecretStore for PrefixedSecretStore {
     fn allows_host_credentials(&self) -> bool {
         self.inner.allows_host_credentials()
     }
+
+    fn quarantine_reason(&self, account: &str) -> Option<String> {
+        self.inner.quarantine_reason(&self.account(account))
+    }
 }
 
 /// Abstraction over secret persistence, shared by every crate that reads or
@@ -251,6 +255,14 @@ pub trait SecretStore: Send + Sync {
     fn allows_host_credentials(&self) -> bool {
         true
     }
+    /// If `account` belongs to a credential group whose backing-store state is
+    /// quarantined (for example after a timed-out or partial multi-key write),
+    /// return the quarantine reason. Shared credential resolvers treat `Some`
+    /// as a terminal refusal and must not fall back to host env or CLI
+    /// credentials.
+    fn quarantine_reason(&self, _account: &str) -> Option<String> {
+        None
+    }
 }
 
 /// A [`SecretStore`] that denies host-wide credential fallbacks (see
@@ -282,6 +294,10 @@ impl SecretStore for WithoutHostCredentials {
 
     fn allows_host_credentials(&self) -> bool {
         false
+    }
+
+    fn quarantine_reason(&self, account: &str) -> Option<String> {
+        self.0.quarantine_reason(account)
     }
 }
 

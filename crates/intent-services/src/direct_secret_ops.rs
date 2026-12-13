@@ -124,9 +124,22 @@ impl Services {
                 }
                 result = &mut worker => result,
             };
-            let mut result = joined.unwrap_or_else(|error| Err(Error::Internal(format!(
-                "credential operation failed: {error}; state may be unknown"
-            ))));
+            let mut result = joined.unwrap_or_else(|error| {
+                if github {
+                    operation.secrets.quarantine_forge_credential(
+                        crate::settings::ForgeCredentialGroup::Github,
+                        format!("GitHub credential operation failed: {error}"),
+                    );
+                } else if gitlab {
+                    operation.secrets.quarantine_forge_credential(
+                        crate::settings::ForgeCredentialGroup::Gitlab,
+                        format!("GitLab credential operation failed: {error}"),
+                    );
+                }
+                Err(Error::Internal(format!(
+                    "credential operation failed: {error}; state may be unknown"
+                )))
+            });
             if let Some(write) = original_write.as_ref().filter(|write| write.native_retirement_pending()) {
                 // The worker and its secret-store lease have settled. Retain
                 // logical mutation ownership, but release every primary gate
