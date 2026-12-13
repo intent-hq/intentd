@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.451] - 2026-12-13
+
+### 🐛 Bug Fixes
+
+- A missing file or folder reads as not found, not an internal error ([#4430](https://github.com/intent-hq/intentd/pull/4430))
+
+
 ## [0.11.450] - 2026-12-13
 
 ### 🚀 Features
