@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.446] - 2026-12-13
+
+### 🚀 Features
+
+- *(voice)* Enable local Whisper by default on orchestrators ([#4414](https://github.com/intent-hq/intentd/pull/4414))
+
+
 ## [0.11.445] - 2026-12-13
 
 ### 🐛 Bug Fixes
