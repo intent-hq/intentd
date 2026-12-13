@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.448] - 2026-12-13
+
+### 🐛 Bug Fixes
+
+- *(host-exec)* Bound ws.host.exec timeouts to eval budget and tighten post-timeout reap ([#4417](https://github.com/intent-hq/intentd/pull/4417))
+
+
 ## [0.11.447] - 2026-12-13
 
 ### 🚀 Features
