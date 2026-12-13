@@ -2201,6 +2201,13 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             None,
         ),
         object(
+            "providers.order",
+            "Provider order",
+            "Display order for enabled providers in settings and model pickers",
+            "providers",
+            Some(json!([])),
+        ),
+        object(
             "providers.fastMode",
             "Fast mode",
             "Per-provider Fast mode preference, applied before the next turn when supported by the selected model and account",
@@ -5500,6 +5507,7 @@ mod tests {
     fn proposable_settings_are_pinned() {
         let expected: &[&str] = &[
             "providers.enabled",
+            "providers.order",
             "providers.fastMode",
             "model.default",
             "model.defaultProvider",

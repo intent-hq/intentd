@@ -114,6 +114,9 @@ pub struct ProvidersSettings {
     pub active: Option<String>,
     /// `providers.enabled` — providers offered to users (id → enabled).
     pub enabled: Option<BTreeMap<String, bool>>,
+    /// `providers.order` — display order for enabled base providers in
+    /// Settings and model pickers.
+    pub order: Vec<String>,
     /// `providers.paths` — per-provider CLI path overrides.
     pub paths: BTreeMap<String, String>,
     /// Session-only Fast mode preference keyed by `claude-code` / `codex` or
@@ -2028,6 +2031,21 @@ impl SettingsFile {
                 "only claude-code and codex (or one of their named profiles) support Fast mode",
             ));
         }
+        let mut seen_order = std::collections::BTreeSet::new();
+        for id in &self.providers.order {
+            if id.is_empty() || id.trim() != id || id.contains('@') {
+                return Err(bad(
+                    "providers.order",
+                    "entries must be non-empty trimmed base provider ids without `@`",
+                ));
+            }
+            if !seen_order.insert(id.as_str()) {
+                return Err(bad(
+                    "providers.order",
+                    &format!("duplicate provider id `{id}`"),
+                ));
+            }
+        }
         let v = self.notifications.volume;
         if !(0.0..=1.0).contains(&v) {
             return Err(bad(
@@ -2398,6 +2416,8 @@ pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# intentd configuration (non-secret
 [providers]
 # Enabled providers -- providers offered to users (id -> enabled).
 # enabled = { claude-code = true }
+# Provider order -- display order for enabled providers in settings and model pickers.
+# order = ["claude-code", "codex"]
 # Provider paths -- per-provider CLI path overrides.
 paths = {}
 
@@ -2957,6 +2977,7 @@ mod tests {
         let d = SettingsFile::default();
         assert_eq!(d.providers.active, None);
         assert_eq!(d.providers.enabled, None);
+        assert!(d.providers.order.is_empty());
         assert!(d.providers.paths.is_empty());
         assert_eq!(d.model.default, None);
         assert_eq!(d.model.default_provider, None);
@@ -3436,6 +3457,39 @@ mod tests {
             .quick_actions
             .provider_settings
             .contains_key("claude-code"));
+    }
+
+    #[test]
+    fn provider_order_parses_and_validates() {
+        let parsed = SettingsFile::parse_str(
+            "[providers]\norder = [\"codex\", \"claude-code\", \"future-provider\"]\n",
+        )
+        .expect("valid provider order parses");
+        assert_eq!(
+            parsed.providers.order,
+            vec![
+                "codex".to_string(),
+                "claude-code".to_string(),
+                "future-provider".to_string()
+            ]
+        );
+
+        for bad in [
+            "[providers]\norder = \"codex\"\n",
+            "[providers]\norder = [123]\n",
+            "[providers]\norder = [\"\"]\n",
+            "[providers]\norder = [\"   \"]\n",
+            "[providers]\norder = [\" codex\"]\n",
+            "[providers]\norder = [\"codex \"]\n",
+            "[providers]\norder = [\"codex@work\"]\n",
+            "[providers]\norder = [\"codex\", \"claude-code\", \"codex\"]\n",
+        ] {
+            let err = SettingsFile::parse_str(bad).expect_err(&format!("must reject: {bad}"));
+            assert!(
+                err.to_string().contains("providers.order"),
+                "error should name providers.order: {err}"
+            );
+        }
     }
 
     #[test]

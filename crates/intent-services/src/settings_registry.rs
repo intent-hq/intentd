@@ -70,6 +70,7 @@ pub(crate) const KNOWN_PATHS: &[&str] = &[
     "labs.intentApps",
     "providers.active",
     "providers.enabled",
+    "providers.order",
     "providers.paths",
     "providers.fastMode",
     "model.default",
@@ -2295,6 +2296,61 @@ mod tests {
             .reload("[providers.fastMode]\ncodex = \"yes\"\n")
             .is_err());
         assert_eq!(reg.get("providers.fastMode"), Some(json!({"codex":true})));
+    }
+
+    #[test]
+    fn provider_order_persistence_atomic_validation_and_reset() {
+        let (_dir, path) = temp_config(Some(""));
+        let reg = SettingsRegistry::load(&path).unwrap();
+        assert_eq!(reg.get("providers.order"), Some(json!([])));
+        let order = json!(["codex", "claude-code", "future-provider"]);
+        reg.apply(&set("providers.order", order.clone())).unwrap();
+        assert_eq!(
+            SettingsRegistry::load(&path)
+                .unwrap()
+                .get("providers.order"),
+            Some(order.clone())
+        );
+        let before = std::fs::read_to_string(&path).unwrap();
+        for invalid in [
+            json!({}),
+            json!(true),
+            json!("codex"),
+            json!([123]),
+            json!([""]),
+            json!(["  "]),
+            json!([" codex"]),
+            json!(["codex@work"]),
+            json!(["codex", "claude-code", "codex"]),
+        ] {
+            assert!(reg
+                .apply(&[
+                    ("git.autoCommit".into(), json!(false)),
+                    ("providers.order".into(), invalid),
+                ])
+                .is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+            assert_eq!(reg.get("providers.order"), Some(order.clone()));
+        }
+        reg.apply(&set("providers.order", Value::Null)).unwrap();
+        assert_eq!(reg.get("providers.order"), Some(json!([])));
+        assert_eq!(reg.origin("providers.order"), Some(SettingOrigin::Default));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("order"));
+        let changed = reg
+            .reload("[providers]\norder = [\"opencode\", \"codex\"]\n")
+            .unwrap();
+        assert!(changed.changed.contains("providers.order"));
+        assert_eq!(
+            reg.get("providers.order"),
+            Some(json!(["opencode", "codex"]))
+        );
+        assert!(reg
+            .reload("[providers]\norder = [\"codex\", \"codex\"]\n")
+            .is_err());
+        assert_eq!(
+            reg.get("providers.order"),
+            Some(json!(["opencode", "codex"]))
+        );
     }
 
     #[test]
