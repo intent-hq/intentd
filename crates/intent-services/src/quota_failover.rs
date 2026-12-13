@@ -192,6 +192,13 @@ fn is_quota_notice_row(message: &intent_core::AgentMessage) -> bool {
                 .unwrap_or(""),
         );
     }
+    is_quota_notice_text(&text)
+}
+
+/// Whether streamed assistant text is empty or only a provider's short quota
+/// notice (e.g. Claude Code's "You've hit your weekly limit · resets …" or
+/// "You've reached your Fable limit…").
+pub(crate) fn is_quota_notice_text(text: &str) -> bool {
     let text = text.trim();
     text.is_empty()
         || (text.chars().count() <= QUOTA_NOTICE_MAX_CHARS
@@ -892,14 +899,30 @@ impl Services {
             // Announced once the agent produces output (or completes a turn)
             // on `target` ([`Self::complete_remote_failover`]); undone if the
             // node cannot run it ([`Self::fail_remote_failover`]).
-            self.pending_remote_failovers.lock().unwrap().insert(
+            // When chaining from an unconfirmed failover (primary → backup 1 →
+            // backup 2), keep the original `from` and `previous_return_state`
+            // so the eventual notice bridges the last committed turn to the
+            // working backup without leaving a gap for `failover_chain_announces`.
+            let mut pending_map = self.pending_remote_failovers.lock().unwrap();
+            let (chained_from, chained_return_state) = match pending_map.get(agent_id) {
+                Some(existing)
+                    if existing.kind == RemoteSwitchKind::Failover && existing.to == from =>
+                {
+                    (
+                        existing.from.clone(),
+                        existing.previous_return_state.clone(),
+                    )
+                }
+                _ => (from, previous_return_state),
+            };
+            pending_map.insert(
                 agent_id.clone(),
                 PendingRemoteFailover {
                     kind: RemoteSwitchKind::Failover,
-                    from,
+                    from: chained_from,
                     to: target.to_owned(),
                     model: session.model.clone(),
-                    previous_return_state,
+                    previous_return_state: chained_return_state,
                     node_name: view.node_name,
                     profiles: profiles.to_vec(),
                 },
@@ -1015,6 +1038,20 @@ impl Services {
             .lock()
             .unwrap()
             .contains_key(agent_id)
+    }
+
+    /// Whether a remote agent is launching onto a switched identity (a user
+    /// `agent.setModel` switch, a quota failover, or a timed return home)
+    /// that must open a fresh provider session rather than reload the
+    /// previous account's recorded session on the same machine.
+    #[must_use]
+    pub fn remote_identity_switch_pending(
+        &self,
+        agent_id: &AgentId,
+        session: &intent_core::AgentSession,
+    ) -> bool {
+        self.remote_model_switch_pending(agent_id, session)
+            || self.remote_failover_pending(agent_id, session)
     }
 
     /// The node runs the remote agent on its new configuration — it produced
