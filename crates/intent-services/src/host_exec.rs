@@ -473,6 +473,19 @@ fn kill_group(pid: u32, sig: nix::sys::signal::Signal) {
     let _ = killpg(Pid::from_raw(pid.cast_signed()), sig);
 }
 
+/// Whether no process remains in process group `pid` (`killpg(pgid, 0)`
+/// returns `ESRCH`).
+#[cfg(unix)]
+fn process_group_empty(pid: u32) -> bool {
+    use nix::errno::Errno;
+    use nix::sys::signal::killpg;
+    use nix::unistd::Pid;
+    matches!(
+        killpg(Pid::from_raw(pid.cast_signed()), None),
+        Err(Errno::ESRCH)
+    )
+}
+
 /// Execute one `host.exec` request end-to-end: validate policy + `cwd`, spawn,
 /// wait (with `timeoutMs`), reap the process group on timeout, and collect
 /// stdout/stderr. Returns the `{ stdout, stderr, exitCode, timedOut? }` JSON.
@@ -527,6 +540,9 @@ async fn run_prepared(
 
     let mut stdout_buf = Vec::new();
     let mut stderr_buf = Vec::new();
+    // Drain stdout and stderr to EOF before reaping the direct child so its
+    // pid/pgid stays kernel-pinned if the leader exits early while a same-group
+    // subprocess still holds the pipes open.
     let wait_fut = async {
         let stdout_task = async {
             if let Some(r) = stdout_reader.as_mut() {
@@ -538,8 +554,8 @@ async fn run_prepared(
                 let _ = r.read_to_end(&mut stderr_buf).await;
             }
         };
-        let ((), (), status) = tokio::join!(stdout_task, stderr_task, child.wait());
-        status
+        tokio::join!(stdout_task, stderr_task);
+        child.wait().await
     };
 
     let deadline = async {
@@ -561,48 +577,66 @@ async fn run_prepared(
         // Reap the whole process group: SIGTERM → grace → SIGKILL,
         // plus a snapshot-before-kill descendant sweep for anything
         // that escaped into its own process group
-        // (`intent_acp::descendant_sweep`). On non-Unix explicitly kill
-        // the direct child before awaiting it: kill_on_drop cannot help
-        // while this scope is still waiting for that child to exit.
+        // (`intent_acp::descendant_sweep`). Because `wait_fut` does not reap
+        // `child` until both pipes close, `pid` stays pinned as our process
+        // group even when the direct leader already exited while a same-group
+        // subprocess held stdout/stderr open. On non-Unix explicitly kill the
+        // direct child before awaiting it: kill_on_drop cannot help while this
+        // scope is still waiting for that child to exit.
+        #[cfg(unix)]
+        let reaped: Option<std::io::Result<std::process::ExitStatus>> = {
+            let mut waited = None;
+            if let Some(pid) = pid {
+                let descendants = intent_acp::descendant_pids(pid).await;
+                kill_group(pid, nix::sys::signal::Signal::SIGTERM);
+                let grace_deadline = tokio::time::Instant::now() + TERM_GRACE;
+                if let Ok(status) = tokio::time::timeout_at(grace_deadline, child.wait()).await {
+                    waited = Some(status);
+                    // The leader exited (or was already a zombie), so wait out
+                    // any remaining grace only while other same-group members
+                    // are still alive, then SIGKILL survivors in the group.
+                    let mut empty = process_group_empty(pid);
+                    while !empty && tokio::time::Instant::now() < grace_deadline {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        empty = process_group_empty(pid);
+                    }
+                    if !empty {
+                        kill_group(pid, nix::sys::signal::Signal::SIGKILL);
+                    }
+                } else {
+                    kill_group(pid, nix::sys::signal::Signal::SIGKILL);
+                    if let Ok(status) =
+                        tokio::time::timeout(Duration::from_millis(50), child.wait()).await
+                    {
+                        waited = Some(status);
+                    }
+                }
+                if let Some(leaf) = &leaf {
+                    leaf.kill();
+                }
+                intent_acp::sweep_escaped_descendants(&descendants).await;
+            } else if let Some(leaf) = &leaf {
+                leaf.kill();
+            }
+            waited
+        };
+        #[cfg(not(unix))]
         let reaped: Option<std::io::Result<std::process::ExitStatus>> =
             if let Ok(Some(status)) = child.try_wait() {
+                if let Some(leaf) = &leaf {
+                    leaf.kill();
+                }
                 Some(Ok(status))
             } else {
-                #[cfg(unix)]
-                {
-                    let mut waited = None;
-                    if let Some(pid) = pid {
-                        let descendants = intent_acp::descendant_pids(pid).await;
-                        kill_group(pid, nix::sys::signal::Signal::SIGTERM);
-                        if let Ok(status) = tokio::time::timeout(TERM_GRACE, child.wait()).await {
-                            waited = Some(status);
-                        } else {
-                            kill_group(pid, nix::sys::signal::Signal::SIGKILL);
-                            if let Ok(status) =
-                                tokio::time::timeout(Duration::from_millis(50), child.wait()).await
-                            {
-                                waited = Some(status);
-                            }
-                        }
-                        if let Some(leaf) = &leaf {
-                            leaf.kill();
-                        }
-                        intent_acp::sweep_escaped_descendants(&descendants).await;
-                    }
-                    waited
+                let _ = pid;
+                child.start_kill().map_err(|error| {
+                    HostExecError::internal(format!("command cancellation failed: {error}"))
+                })?;
+                if let Some(leaf) = &leaf {
+                    leaf.kill();
                 }
-                #[cfg(not(unix))]
-                {
-                    let _ = pid;
-                    child.start_kill().map_err(|error| {
-                        HostExecError::internal(format!("command cancellation failed: {error}"))
-                    })?;
-                    None
-                }
+                None
             };
-        if let Some(leaf) = &leaf {
-            leaf.kill();
-        }
         // On shutdown / home-call stop, keep owning the child until its exit
         // is observed (re-killing every `REAP_WAIT`) so a stopped home call is
         // never counted as cleaned up while its command still runs. On an
@@ -1361,6 +1395,68 @@ mod tests {
                 .unwrap_or("")
                 .contains("partial-out"),
             "partial stdout before timeout must survive: {result}"
+        );
+        store.close().await;
+    }
+
+    /// Regression: when the direct child exits early while a background
+    /// subprocess in the same process group still holds stdout/stderr open
+    /// (and traps SIGTERM), timeout cleanup must still signal the process
+    /// group through SIGTERM -> SIGKILL so the subprocess does not survive
+    /// orphaned on platforms without cgroup containment (e.g. macOS).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_already_exited_leader_still_reaps_same_group_subprocess() {
+        let tmp = crate::test_support::test_tempdir("intentd-exec-exited-leader-");
+        let store = intent_store::Store::open(&tmp.path().join("store.db"))
+            .await
+            .unwrap();
+        let services = crate::Services::new_isolated(store.clone());
+        let pid_file = tmp.path().join("sub.pid");
+        let args = parse_args(&map(&json!({
+            "command": "sh",
+            "args": [
+                "-c",
+                "sh -c 'trap \"\" TERM; echo $$ > \"$1\"; exec sleep 60' sub \"$1\" & exit 0",
+                "exited-leader",
+                pid_file,
+            ],
+            "timeoutMs": 1_000,
+        })))
+        .unwrap();
+        let result = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            run_default(&services, args),
+        )
+        .await
+        .expect("timed-out exited-leader command must finish reaping promptly")
+        .unwrap();
+        assert_eq!(result["timedOut"], json!(true), "{result}");
+        let sub_pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("subprocess must have written its pid before timeout")
+            .trim()
+            .parse()
+            .expect("valid subprocess pid");
+        let nix_pid = nix::unistd::Pid::from_raw(sub_pid);
+        let dead = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(2)),
+            async {
+                loop {
+                    if nix::sys::signal::kill(nix_pid, None).is_err() {
+                        break true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            },
+        )
+        .await
+        .unwrap_or(false);
+        if !dead {
+            let _ = nix::sys::signal::kill(nix_pid, nix::sys::signal::Signal::SIGKILL);
+        }
+        assert!(
+            dead,
+            "same-group subprocess {sub_pid} must be reaped even when the leader already exited"
         );
         store.close().await;
     }

@@ -9058,7 +9058,8 @@ mod tests {
     #[tokio::test]
     async fn slow_host_exec_with_large_timeout_returns_timed_out_and_keeps_hook_scheduled() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
-        let svc = svc.with_hook_eval_timeout(Duration::from_secs(6));
+        let svc =
+            svc.with_hook_eval_timeout(intentd_test_support::test_timeout(Duration::from_secs(4)));
         start_hook_jobs(&svc);
         let code = r#"
             if (!(hookState && hookState.armed)) {
@@ -9117,7 +9118,8 @@ mod tests {
     #[tokio::test]
     async fn slow_host_exec_without_timeout_returns_timed_out_and_keeps_hook_scheduled() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
-        let svc = svc.with_hook_eval_timeout(Duration::from_secs(6));
+        let svc =
+            svc.with_hook_eval_timeout(intentd_test_support::test_timeout(Duration::from_secs(4)));
         start_hook_jobs(&svc);
         let code = r#"
             if (!(hookState && hookState.armed)) {
