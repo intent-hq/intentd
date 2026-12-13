@@ -342,6 +342,13 @@ fn main() {
         config.define("CMAKE_CXX_COMPILER", "icpx");
     }
 
+    // intent-hq local change: drop pre-existing CMake configure state so a
+    // restored cache or upgraded cross-toolchain (e.g. cargo-zigbuild) cannot
+    // point CMakeSystem.cmake at nonexistent compiler wrappers.
+    let cmake_build_dir = out.join("build");
+    let _ = std::fs::remove_file(cmake_build_dir.join("CMakeCache.txt"));
+    let _ = std::fs::remove_dir_all(cmake_build_dir.join("CMakeFiles"));
+
     let destination = config.build();
 
     add_link_search_path(&out.join("build")).unwrap();
@@ -415,6 +422,9 @@ fn get_cpp_link_stdlib(target: &str) -> Option<&'static str> {
 
 fn add_link_search_path(dir: &std::path::Path) -> std::io::Result<()> {
     if dir.is_dir() {
+        if dir.file_name().and_then(|n| n.to_str()) == Some("CMakeFiles") {
+            return Ok(());
+        }
         println!("cargo:rustc-link-search={}", dir.display());
         for entry in std::fs::read_dir(dir)? {
             add_link_search_path(&entry?.path())?;

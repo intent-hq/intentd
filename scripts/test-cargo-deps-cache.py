@@ -7,6 +7,8 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import subprocess
+import tarfile
 import threading
 import tempfile
 import unittest
@@ -383,6 +385,177 @@ class ArtifactFilterAndRoundTripTests(unittest.TestCase):
                 for p in cache.collect_external_paths(repo / "target", "", "debug", cache.workspace_crate_names(repo))
             }
             self.assertEqual(kept, {"libserde-0123456789abcdef.rlib", "serde_derive-0123456789abcdef.dll"})
+
+    def test_cargo_zigbuild_and_cmake_versions_change_cache_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = make_fixture_repo(root / "repo")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+
+            def write_tool(name: str, output: str) -> None:
+                tool = bin_dir / name
+                tool.write_text(f"#!/bin/sh\necho '{output}'\n", encoding="utf-8")
+                tool.chmod(0o755)
+
+            env = {
+                "CARGO_HOME": str(root / "cargo-home"),
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+            }
+            write_tool("cargo-zigbuild", "cargo-zigbuild 0.24.1")
+            write_tool("zig", "0.17.1")
+            write_tool("cmake", "cmake version 3.31.6")
+            k_24 = cache.compute_key(repo, "daemon-dist", "aarch64-unknown-linux-musl", "dist", repo / "target", env)
+
+            write_tool("cargo-zigbuild", "cargo-zigbuild 0.25.0")
+            k_25 = cache.compute_key(repo, "daemon-dist", "aarch64-unknown-linux-musl", "dist", repo / "target", env)
+            self.assertNotEqual(k_24, k_25)
+
+            write_tool("zig", "0.17.2")
+            k_zig = cache.compute_key(repo, "daemon-dist", "aarch64-unknown-linux-musl", "dist", repo / "target", env)
+            self.assertNotEqual(k_25, k_zig)
+
+            write_tool("cmake", "cmake version 4.0.0")
+            k_cmake = cache.compute_key(repo, "daemon-dist", "aarch64-unknown-linux-musl", "dist", repo / "target", env)
+            self.assertNotEqual(k_zig, k_cmake)
+
+    def test_cmake_configure_state_excluded_on_save_and_pruned_on_restore(self):
+        for use_zstd in (False, True):
+            if use_zstd and not cache.has_zstd():
+                continue
+            with self.subTest(use_zstd=use_zstd), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo = make_fixture_repo(root / "repo")
+                src_target = root / "target-src"
+                dst_target = root / "target-dst"
+                out_dir = src_target / "aarch64-unknown-linux-musl/dist/build/whisper-rs-sys-0123456789abcdef/out"
+                (out_dir / "build/src").mkdir(parents=True)
+                (out_dir / "build/CMakeFiles/3.31.6").mkdir(parents=True)
+                (out_dir / "bindings.rs").write_text("pub fn whisper() {}\n", encoding="utf-8")
+                (out_dir / "build/src/libwhisper.a").write_bytes(b"static-lib")
+                (out_dir / "build/CMakeCache.txt").write_text(
+                    "CMAKE_TOOLCHAIN_FILE:FILEPATH=/home/runner/.cache/cargo-zigbuild/0.24.1/toolchain.cmake\n",
+                    encoding="utf-8",
+                )
+                (out_dir / "build/CMakeFiles/3.31.6/CMakeSystem.cmake").write_text(
+                    'include("/home/runner/.cache/cargo-zigbuild/0.24.1/toolchain.cmake")\n',
+                    encoding="utf-8",
+                )
+
+                rel_paths = cache.collect_external_paths(
+                    src_target, "aarch64-unknown-linux-musl", "dist", cache.workspace_crate_names(repo)
+                )
+                archive = root / ("deps.tar.zst" if use_zstd else "deps.tar.gz")
+                cache.make_archive(src_target, rel_paths, archive, use_zstd=use_zstd)
+                cache.extract_archive(archive, dst_target, use_zstd=use_zstd)
+
+                dst_out = dst_target / "aarch64-unknown-linux-musl/dist/build/whisper-rs-sys-0123456789abcdef/out"
+                self.assertTrue((dst_out / "bindings.rs").is_file())
+                self.assertTrue((dst_out / "build/src/libwhisper.a").is_file())
+                self.assertFalse((dst_out / "build/CMakeCache.txt").exists())
+                self.assertFalse((dst_out / "build/CMakeFiles").exists())
+
+        # Defense in depth: even if a pre-existing archive contains CMake state,
+        # cmd_restore prunes CMakeCache.txt and CMakeFiles while keeping libraries.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = make_fixture_repo(root / "repo")
+            src_target = root / "target-legacy"
+            dst_target = root / "target-restored"
+            out_dir = src_target / "aarch64-unknown-linux-musl/dist/build/whisper-rs-sys-0123456789abcdef/out"
+            (out_dir / "build/src").mkdir(parents=True)
+            (out_dir / "build/CMakeFiles/3.31.6").mkdir(parents=True)
+            (out_dir / "build/src/libwhisper.a").write_bytes(b"static-lib")
+            (out_dir / "build/CMakeCache.txt").write_text("stale\n", encoding="utf-8")
+            (out_dir / "build/CMakeFiles/3.31.6/CMakeSystem.cmake").write_text("stale\n", encoding="utf-8")
+
+            legacy_archive = root / "legacy.tar.gz"
+            with tarfile.open(legacy_archive, "w:gz") as tf:
+                tf.add(src_target / "aarch64-unknown-linux-musl", arcname="aarch64-unknown-linux-musl")
+
+            with FakeWebDav() as dav:
+                env = {
+                    "INTENT_SCCACHE_ENDPOINT": dav.url,
+                    "INTENT_SCCACHE_TOKEN": dav.token,
+                    "CARGO_HOME": str(root / "cargo-home"),
+                }
+                key = cache.compute_key(repo, "daemon-dist", "aarch64-unknown-linux-musl", "dist", dst_target, env)
+                dav.store[f"/{cache.DEFAULT_PREFIX}/{key}.tar.gz"] = legacy_archive.read_bytes()
+                rargs = cache.parse_args(
+                    [
+                        "restore",
+                        "--flavor",
+                        "daemon-dist",
+                        "--target",
+                        "aarch64-unknown-linux-musl",
+                        "--profile",
+                        "dist",
+                        "--target-dir",
+                        str(dst_target),
+                    ]
+                )
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(cache.cmd_restore(repo, rargs, env), 0)
+                self.assertIn("restored ", out.getvalue())
+
+            dst_out = dst_target / "aarch64-unknown-linux-musl/dist/build/whisper-rs-sys-0123456789abcdef/out"
+            self.assertTrue((dst_out / "build/src/libwhisper.a").is_file())
+            self.assertFalse((dst_out / "build/CMakeCache.txt").exists())
+            self.assertFalse((dst_out / "build/CMakeFiles").exists())
+
+    def test_normalize_vendor_mtimes_stable_across_shallow_clones_and_changes_on_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin = make_fixture_repo(root / "origin")
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "t",
+                "GIT_AUTHOR_EMAIL": "t@t",
+                "GIT_COMMITTER_NAME": "t",
+                "GIT_COMMITTER_EMAIL": "t@t",
+            }
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=origin, env=git_env, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=origin, env=git_env, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "init"],
+                cwd=origin,
+                env={**git_env, "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"},
+                check=True,
+            )
+            shallow1 = root / "shallow1"
+            subprocess.run(
+                ["git", "clone", "-q", "--depth=1", f"file://{origin}", str(shallow1)],
+                env=git_env,
+                check=True,
+            )
+            cache.normalize_vendor_mtimes(shallow1)
+            mtime1 = int((shallow1 / "vendor/whisper-rs-sys/build.rs").stat().st_mtime)
+
+            # Unrelated commit with a newer timestamp; shallow clone sees only HEAD.
+            (origin / "crates/intentd/Cargo.toml").write_text('[package]\nname = "intentd"\nversion = "0.11.446"\n', encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=origin, env=git_env, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "bump"],
+                cwd=origin,
+                env={**git_env, "GIT_AUTHOR_DATE": "2026-06-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-06-01T00:00:00Z"},
+                check=True,
+            )
+            shallow2 = root / "shallow2"
+            subprocess.run(
+                ["git", "clone", "-q", "--depth=1", f"file://{origin}", str(shallow2)],
+                env=git_env,
+                check=True,
+            )
+            cache.normalize_vendor_mtimes(shallow2)
+            mtime2 = int((shallow2 / "vendor/whisper-rs-sys/build.rs").stat().st_mtime)
+            self.assertEqual(mtime1, mtime2)
+
+            # Editing a vendor/ file produces a different deterministic mtime.
+            (shallow2 / "vendor/whisper-rs-sys/build.rs").write_text("fn main() { /* edited */ }\n", encoding="utf-8")
+            cache.normalize_vendor_mtimes(shallow2)
+            mtime3 = int((shallow2 / "vendor/whisper-rs-sys/build.rs").stat().st_mtime)
+            self.assertNotEqual(mtime2, mtime3)
 
 
 if __name__ == "__main__":
