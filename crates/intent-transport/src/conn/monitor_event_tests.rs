@@ -116,7 +116,7 @@ impl Document {
     async fn event(&mut self) -> crate::OutboundFrame {
         tokio::time::timeout(
             intentd_test_support::test_timeout(Duration::from_secs(10)),
-            self.rx.bulk.recv(),
+            self.rx.recv(),
         )
         .await
         .unwrap()
