@@ -1450,7 +1450,7 @@ pub(super) fn help_index(
 }
 
 // Keep label discovery in runtime help so frozen session descriptions stay byte-identical.
-const LABEL_HELP: &str = "  ws.app.workspaces.listLabels({ backend? }?) → { backend, labels }  // Start here for Bench groups or workspace labels. Returns distinct { label, count } entries including archived workspaces and pinned. Defaults to local. For other requested machines use ws.rpc.backends() and call once per backend id. Labels are separate from tags.
+pub(super) const LABEL_HELP: &str = "  ws.app.workspaces.listLabels({ backend? }?) → { backend, labels }  // Start here for Bench groups or workspace labels. Returns distinct { label, count } entries including archived workspaces and pinned. Defaults to local. For other requested machines use ws.rpc.backends() and call once per backend id. Labels are separate from tags.
   ws.app.workspaces.setLabel(id, label, { backend? }?) → pending-approval  // Assistant only. Uses ws.rpc.call for workspace.update. Wait for approval before claiming success. Replaces the workspace label, including pinned. Pass null to clear. Discover names with ws.app.workspaces.listLabels() and filter via {filter:{label}}. Labels are distinct from tags.";
 
 /// `ws.help("<namespace>")` — one namespace's full doc lines, cut verbatim

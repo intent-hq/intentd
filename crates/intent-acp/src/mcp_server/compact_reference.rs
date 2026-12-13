@@ -245,7 +245,7 @@ pub(crate) fn doc_line_path(line: &str) -> Option<&str> {
         .then_some(path)
 }
 
-fn namespaces_of(desc: &str) -> Vec<Namespace<'_>> {
+fn namespaces_of<'a>(desc: &'a str, extra: &'a str) -> Vec<Namespace<'a>> {
     let mut out: Vec<Namespace<'_>> = desc
         .lines()
         .skip_while(|l| !l.starts_with("Namespaces"))
@@ -273,7 +273,10 @@ fn namespaces_of(desc: &str) -> Vec<Namespace<'_>> {
             })
         })
         .collect();
-    for path in api_lines(desc).filter_map(doc_line_path) {
+    for path in api_lines(desc)
+        .chain(extra.lines())
+        .filter_map(doc_line_path)
+    {
         let owner = out
             .iter_mut()
             .filter(|ns| {
@@ -338,6 +341,10 @@ pub(crate) const CHIEF_OMITTED_NAMESPACES: &[&str] = &["host", "discussion"];
 
 impl CompactReference {
     pub(crate) fn build(inputs: &WorkspaceApiDocsInputs<'_>) -> Self {
+        Self::with_methods(inputs, "")
+    }
+
+    pub(super) fn with_methods(inputs: &WorkspaceApiDocsInputs<'_>, extra: &str) -> Self {
         let bridge_desc = |is_chief: bool, features: &AgentFeaturesSettings| {
             let desc = tools::workspace_api_description_for_bridge(
                 is_chief,
@@ -362,10 +369,10 @@ impl CompactReference {
             };
             descs.push(bridge_desc(false, &project));
         }
-        let mut namespaces = namespaces_of(&descs[0]);
+        let mut namespaces = namespaces_of(&descs[0], extra);
         for extra in descs[1..]
             .iter()
-            .flat_map(|desc| namespaces_of(desc))
+            .flat_map(|desc| namespaces_of(desc, ""))
             .filter(|ns| !CHIEF_OMITTED_NAMESPACES.contains(&ns.key))
             .filter(|ns| inputs.is_sub_agent || ns.key != "crossWorkspace")
         {
@@ -479,10 +486,19 @@ fn extras(inputs: &WorkspaceApiDocsInputs<'_>) -> String {
 /// The tool description: the whole reference for a provider that shows
 /// long descriptions, else the preamble and a pointer to the system prompt.
 pub(crate) fn tool_description(inputs: &WorkspaceApiDocsInputs<'_>) -> String {
-    if inputs.truncating_provider {
+    render_tool(inputs.truncating_provider, || {
+        CompactReference::build(inputs)
+    })
+}
+
+pub(super) fn render_tool(
+    truncating: bool,
+    reference: impl FnOnce() -> CompactReference,
+) -> String {
+    if truncating {
         format!("{PREAMBLE}{PROMPT_POINTER}")
     } else {
-        format!("{PREAMBLE}\n{}", CompactReference::build(inputs).body())
+        format!("{PREAMBLE}\n{}", reference().body())
     }
 }
 

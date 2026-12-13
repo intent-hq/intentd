@@ -186,6 +186,49 @@ impl WorkspaceApiDocs for WorkspaceApiDocsV3_21 {
     }
 }
 
+/// Harness 3.24 adds the top-level Assistant's label helpers to its capability map.
+pub struct WorkspaceApiDocsV3_24 {
+    label_help: &'static str,
+}
+
+pub static WORKSPACE_API_DOCS_V3_24: WorkspaceApiDocsV3_24 = WorkspaceApiDocsV3_24 {
+    label_help: tools::LABEL_HELP,
+};
+
+impl WorkspaceApiDocsV3_24 {
+    pub(super) fn reference(
+        &self,
+        inputs: &WorkspaceApiDocsInputs<'_>,
+    ) -> super::compact_reference::CompactReference {
+        let extra = if inputs.is_chief && !inputs.is_sub_agent {
+            self.label_help
+        } else {
+            ""
+        };
+        super::compact_reference::CompactReference::with_methods(inputs, extra)
+    }
+}
+
+impl WorkspaceApiDocs for WorkspaceApiDocsV3_24 {
+    fn tool_description(&self, inputs: &WorkspaceApiDocsInputs<'_>) -> String {
+        super::compact_reference::render_tool(inputs.truncating_provider, || self.reference(inputs))
+    }
+
+    fn prompt_reference(&self, inputs: &WorkspaceApiDocsInputs<'_>) -> Option<String> {
+        inputs
+            .truncating_provider
+            .then(|| self.reference(inputs).body())
+    }
+
+    fn prompt_section(&self, reference: &str) -> String {
+        WORKSPACE_API_DOCS_V3_21.prompt_section(reference)
+    }
+
+    fn help(&self, text: String) -> String {
+        WORKSPACE_API_DOCS_V3_21.help(text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// 3.21's rewrite only works while the frozen text still carries the
