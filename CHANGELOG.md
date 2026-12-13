@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.450] - 2026-12-13
+
+### 🚀 Features
+
+- *(executor)* Default remoteAgents.workDir to <workspace.worktreesLocation>/w ([#4423](https://github.com/intent-hq/intentd/pull/4423))
+- *(complete-once)* Serve quick actions on every ACP provider ([#4420](https://github.com/intent-hq/intentd/pull/4420))
+
+
 ## [0.11.449] - 2026-12-13
 
 ### 🚀 Features
