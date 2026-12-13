@@ -32597,7 +32597,7 @@ impl WorkspaceApi for Services {
                     hash: outcome.hash,
                     files: outcome.files,
                     file_count,
-                    saved_to: None,
+                    saved_to: intent_core::CommitSavedTo::Workspace,
                 })
             };
             let owner = tasks

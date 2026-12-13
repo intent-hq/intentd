@@ -304,7 +304,7 @@ impl WorkspaceApi for FakeApi {
                 hash: "def456".to_string(),
                 files: vec!["a.txt".to_string(), "b.txt".to_string()],
                 file_count: 2,
-                saved_to: None,
+                saved_to: intent_core::CommitSavedTo::Workspace,
             })
         })
     }
@@ -1297,6 +1297,7 @@ async fn git_commit_returns_file_count_shape() {
     let v = body(&resp);
     assert_eq!(v["hash"], json!("def456"));
     assert_eq!(v["fileCount"], json!(2));
+    assert_eq!(v["savedTo"], json!("workspace"));
     let calls = api.agent_commit_calls.lock().unwrap();
     assert_eq!(calls[0].1.as_deref(), Some("agent-9"));
     assert!(calls[0].2);

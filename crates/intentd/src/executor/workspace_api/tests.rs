@@ -278,7 +278,7 @@ async fn git_commit_says_where_the_commit_was_saved() {
     )
     .unwrap();
     let plain = commit(&unpushing, "plain.txt").await;
-    assert_eq!(plain.get("savedTo"), None, "{plain}");
+    assert_eq!(plain["savedTo"], json!("machineOnly"), "{plain}");
     assert_eq!(plain.get("pushed"), None, "{plain}");
 }
 
