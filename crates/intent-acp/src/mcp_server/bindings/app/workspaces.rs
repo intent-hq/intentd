@@ -21,6 +21,7 @@ pub(crate) const PRELUDE: &str = r"
     ws.app.workspaces = {
         list: (options) => host({ method: 'app.workspaces.list', args: options || {} }),
         listLabels: async ({ backend = 'local' } = {}) => {
+            if (!ws.rpc?.call) throw new Error('Workspace label helpers require the top-level Assistant');
             if (typeof backend !== 'string' || !backend.trim()) throw new Error('Expected a backend id');
             const read = async (method, params) => {
                 const reply = await ws.rpc.call(method, params, { backend });
@@ -49,6 +50,7 @@ pub(crate) const PRELUDE: &str = r"
             return { backend, labels: Array.from(labels.values()).sort((a,b) => a.label.toLowerCase().localeCompare(b.label.toLowerCase())) };
         },
         setLabel: (id, label, options) => {
+            if (!ws.rpc?.call) throw new Error('Workspace label helpers require the top-level Assistant');
             if (typeof id !== 'string' || !id.trim() || id === '__chief__') throw new Error('Expected a workspace id');
             if (label !== null && (typeof label !== 'string' || !label.trim())) throw new Error('Expected a label or null to clear');
             return ws.rpc.call('workspace.update', { workspaceId: id, label: label === null ? null : label.trim() }, options);

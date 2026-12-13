@@ -1195,7 +1195,10 @@ pub(crate) fn workspace_api_description_for_bridge(
                 !line.starts_with("ws.workspace.proposeSibling(")
                     && !line.starts_with("ws.workspace.applyProposal(")
                     && !line.starts_with("ws.rpc.")
+                    && !line.starts_with("ws.app.workspaces.listLabels(")
+                    && !line.starts_with("ws.app.workspaces.setLabel(")
             })
+            .map(|line| line.trim_end_matches(" (workspace labels: listLabels, setLabel)"))
             .collect::<Vec<_>>()
             .join("\n"),
     )
@@ -1469,12 +1472,13 @@ pub(super) fn help_namespace(
         .trim_end_matches('*')
         .trim_end_matches('.');
     let desc = workspace_api_description_for_bridge(is_chief, features, is_sub_agent);
-    if is_chief
-        && matches!(
-            ns,
-            "labels" | "label" | "workspace.labels" | "app.labels" | "app.workspaces.labels"
-        )
-    {
+    if matches!(
+        ns,
+        "labels" | "label" | "workspace.labels" | "app.labels" | "app.workspaces.labels"
+    ) {
+        if !is_chief || is_sub_agent {
+            return Err("Workspace label helpers require the top-level Assistant".into());
+        }
         return Ok(desc
             .lines()
             .filter(|line| {
@@ -3107,9 +3111,6 @@ mod tests {
         }
     }
 
-    // help_index returns the bridge description's own Namespaces block: every
-    // bridge index namespace appears, and gated-off or pruned namespaces are
-    // omitted.
     #[test]
     fn assistant_labels_are_discoverable() {
         let features = all_gates_open();
@@ -3118,8 +3119,17 @@ mod tests {
         assert!(help.contains("workspaces.listLabels("));
         assert!(help.contains("workspaces.setLabel("));
         assert!(help_namespace(false, &features, false, "labels").is_err());
+        let delegated = super::workspace_api_description_for_bridge(true, &features, true);
+        assert!(!delegated.contains("listLabels"));
+        assert!(!delegated.contains("setLabel"));
+        assert!(help_namespace(true, &features, true, "labels")
+            .unwrap_err()
+            .contains("top-level Assistant"));
     }
 
+    // help_index returns the bridge description's own Namespaces block: every
+    // bridge index namespace appears, and gated-off or pruned namespaces are
+    // omitted.
     #[test]
     fn help_index_mirrors_namespace_index() {
         let features = all_gates_open();
