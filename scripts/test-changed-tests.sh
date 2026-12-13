@@ -2334,6 +2334,211 @@ g update-ref refs/remotes/origin/main "$base_sha"
 [[ "$stderr" == *"[test-changed] $frozen_note; run them before 'make test': make test-select E='$frozen_expr'"* ]] ||
   fail "$case_name stderr: $stderr"
 
+# Test-only src/ modules (declared only as #[cfg(test)] / #[cfg(all(test, ...))]
+# in src/lib.rs, with no other target or #[path]/include! loading them): editing
+# them runs only their own library unit tests (plus source lints and any
+# e2e-test-map.txt entries) and skips reverse-dependency fan-out (intentd#4428
+# edited session_surface_goldens.rs and ran 12,154 tests across intent-services,
+# intent-svc-* and intent-app). Any non-test src/ edit or unproven file keeps
+# normal crate and reverse-dependency fan-out.
+setup_test_only_src() {
+  write crates/intent-services/src/lib.rs $'//! fixture library root\nmod prod;\n\n#[cfg(test)]\nmod session_surface_goldens;\n\n#[cfg(all(\n    test,\n    unix,\n))]\n#[allow(dead_code)]\n/// doc comment between attribute and mod\nmod context_budget;\n\n#[cfg(unix)]\n#[cfg(test)]\npub(crate) mod multi_cfg_tests;\n\n#[cfg(any(test, feature = "test-hooks"))]\npub mod test_support;\n\n#[cfg(not(test))]\nmod non_test_only;\n\n#[cfg(test)]\nmod dual_mod;\n#[cfg(not(test))]\nmod dual_mod;\n\n#[cfg(test)]\nmod dir_tests;\n\n#[cfg(test)]\nmod shared_dir;\n\n// #[cfg(test)]\nmod commented_cfg;\n\n/* #[cfg(test)] */\nmod block_commented_cfg;\n\n#[cfg_attr(test, allow(dead_code))]\nmod cfg_attr_mod;\n\n#[cfg(feature = "test")]\nmod feature_named_test;\n\nmod nested {\n    #[cfg(test)]\n    mod nested_test;\n}\n\n#[cfg(test)]\nmod inline_only {}\n\n#[cfg(test)]\nmod also_pathed;\n\n#[cfg(test)]\nmod also_included;\n\n#[cfg(test)]\nmod in_main;\n\n#[cfg(all(test, unix))]\n#[path = "tests/special.rs"]\nmod special_tests;\n\n#[cfg(test)]\nmod tests;'
+  write crates/intent-services/src/prod.rs $'#[path = "also_pathed.rs"]\nmod reused;\n#[path = "shared_dir/item.rs"]\nmod shared_item;\nfn load() { include!("also_included.rs"); }'
+  write crates/intent-services/src/session_surface_goldens.rs
+  write crates/intent-services/src/context_budget.rs
+  write crates/intent-services/src/multi_cfg_tests.rs
+  write crates/intent-services/src/test_support.rs
+  write crates/intent-services/src/non_test_only.rs
+  write crates/intent-services/src/dual_mod.rs
+  write crates/intent-services/src/dir_tests/mod.rs
+  write crates/intent-services/src/dir_tests/sub.rs
+  write crates/intent-services/src/shared_dir/mod.rs
+  write crates/intent-services/src/shared_dir/item.rs
+  write crates/intent-services/src/commented_cfg.rs
+  write crates/intent-services/src/block_commented_cfg.rs
+  write crates/intent-services/src/cfg_attr_mod.rs
+  write crates/intent-services/src/feature_named_test.rs
+  write crates/intent-services/src/nested_test.rs
+  write crates/intent-services/src/inline_only.rs
+  write crates/intent-services/src/also_pathed.rs
+  write crates/intent-services/src/also_included.rs
+  write crates/intent-services/src/in_main.rs
+  write crates/intent-services/src/main.rs 'mod in_main;'
+  write crates/intent-services/src/undeclared.rs
+  write crates/intent-services/src/data.json '{}'
+  write crates/intent-services/src/tests.rs
+  write crates/intent-services/src/tests/special.rs
+  write crates/intent-services/tests/fixtures/sample.json '{}'
+  write crates/intent-core/src/lib.rs $'mod core_prod;\n#[cfg(test)]\nmod core_goldens;'
+  write crates/intent-core/src/core_prod.rs
+  write crates/intent-core/src/core_goldens.rs
+  write crates/intent-svc-transfer/src/lib.rs $'mod transfer_prod;\n#[cfg(test)]\nmod transfer_roundtrip;'
+  write crates/intent-svc-transfer/src/transfer_prod.rs
+  write crates/intent-svc-transfer/src/transfer_roundtrip.rs
+  commit_all "test-only src fixture"
+  g update-ref refs/remotes/origin/main HEAD
+}
+
+case_name="test-only src module alone selects only its library unit tests and skips fan-out"
+reset_repo
+setup_test_only_src
+edit crates/intent-services/src/session_surface_goldens.rs
+DRY_RUN=1 run_script
+expect_ok
+expect_plan "-p intent-services --lib -E '(binary_id(=intent-services)&test(/^(session_surface_goldens)::/))'"
+[[ -z "$cargo_log" ]] || fail "$case_name dry run invoked cargo: $cargo_log"
+[[ "$stdout" != *"note:"* ]] || fail "$case_name printed unexpected note: $stdout"
+run_script
+expect_ok
+expect_cargo "-p intent-services --lib -E (binary_id(=intent-services)&test(/^(session_surface_goldens)::/))"
+clear_logs
+run_script --instrumented
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+cov_expected="$repo: INTENTD_TEST_TIMEOUT_MULTIPLIER=3 llvm-cov --no-report nextest -p intent-services --lib --no-tests=warn -E ((binary_id(=intent-services)&test(/^(session_surface_goldens)::/))) and (not test(/^auggie_context_e2e::/))"
+[[ "$cargo_log" == "$cov_expected" ]] || fail "$case_name (instrumented): cargo argv was"$'\n'"$cargo_log"$'\n'"expected"$'\n'"$cov_expected"
+
+case_name="multiple test-only src modules share one narrowed library filterset without fan-out"
+reset_repo
+setup_test_only_src
+edit crates/intent-services/src/session_surface_goldens.rs
+edit crates/intent-services/src/context_budget.rs
+edit crates/intent-services/src/multi_cfg_tests.rs
+edit crates/intent-services/src/dir_tests/sub.rs
+edit crates/intent-services/src/tests.rs
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_cargo "-p intent-services --lib -E (binary_id(=intent-services)&test(/^(context_budget|dir_tests|multi_cfg_tests|session_surface_goldens|tests)::/))"
+[[ "$stdout" != *"intent-svc-transfer"* && "$stdout" != *"intent-app"* ]] || fail "$case_name fanned out: $stdout"
+
+case_name="test-only src module still runs source lints and --print-lints"
+reset_repo
+setup_test_only_src
+lint_fixture
+edit crates/intent-services/src/session_surface_goldens.rs
+run_script --base HEAD
+expect_ok
+expect_cargo "$lint_core_plan" "-p intent-services --lib --test note_write_path_lint -E (binary_id(=intent-services)&test(/^(session_surface_goldens)::/))|binary_id(=intent-services::note_write_path_lint)" "$lint_intentd_plan"
+[[ "$stdout" == *"$lint_note"* ]] || fail "$case_name did not note source lints: $stdout"
+[[ "$stdout" != *"intent-svc-transfer"* && "$stdout" != *"intent-app"* ]] || fail "$case_name fanned out: $stdout"
+clear_logs
+run_script --print-lints --base HEAD
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+[[ "$stdout" == "$all_lints" ]] || fail "$case_name --print-lints printed"$'\n'"$stdout"
+
+case_name="test-only src module alongside a production edit keeps full crate and fan-out"
+reset_repo
+setup_test_only_src
+edit crates/intent-services/src/session_surface_goldens.rs
+edit crates/intent-services/src/prod.rs
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_cargo "-p intent-app -p intent-services -p intent-svc-transfer --lib --bins --tests"
+[[ "$stdout" == *"note: crates/intent-services/src changed; its feature crates and intent-app (intent-svc-transfer, intent-app) run too"* ]] ||
+  fail "$case_name lost fan-out note: $stdout"
+
+case_name="test-only src module alongside a tests fixture keeps both --lib module and --tests"
+reset_repo
+setup_test_only_src
+edit crates/intent-services/src/session_surface_goldens.rs
+edit crates/intent-services/tests/fixtures/sample.json
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_cargo "-p intent-services --lib --tests -E (binary_id(=intent-services)&test(/^(session_surface_goldens)::/))|kind(test)"
+[[ "$stdout" != *"intent-svc-transfer"* && "$stdout" != *"intent-app"* ]] || fail "$case_name fanned out: $stdout"
+
+case_name="whole lib selection alongside a tests fixture runs --lib --tests"
+reset_repo
+setup_intent_js
+edit crates/intent-js/src/engine.rs
+edit crates/alpha/tests/fixtures/data.json
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_cargo "-p alpha --lib --tests" "-p intent-js --lib --bins --tests" "-p intent-services --lib"
+
+case_name="unproven src files fail closed to full crate and fan-out"
+for path in \
+  crates/intent-services/src/test_support.rs \
+  crates/intent-services/src/non_test_only.rs \
+  crates/intent-services/src/dual_mod.rs \
+  crates/intent-services/src/shared_dir/item.rs \
+  crates/intent-services/src/commented_cfg.rs \
+  crates/intent-services/src/block_commented_cfg.rs \
+  crates/intent-services/src/cfg_attr_mod.rs \
+  crates/intent-services/src/feature_named_test.rs \
+  crates/intent-services/src/nested_test.rs \
+  crates/intent-services/src/inline_only.rs \
+  crates/intent-services/src/also_pathed.rs \
+  crates/intent-services/src/also_included.rs \
+  crates/intent-services/src/in_main.rs \
+  crates/intent-services/src/tests/special.rs \
+  crates/intent-services/src/undeclared.rs \
+  crates/intent-services/src/data.json; do
+  reset_repo
+  setup_test_only_src
+  edit "$path"
+  run_script
+  g update-ref refs/remotes/origin/main "$base_sha"
+  expect_ok
+  expect_cargo "-p intent-app -p intent-services -p intent-svc-transfer --lib --bins --tests"
+done
+
+case_name="deleted test-only src module fails closed to full crate and fan-out"
+reset_repo
+setup_test_only_src
+rm "$repo/crates/intent-services/src/session_surface_goldens.rs"
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_cargo "-p intent-app -p intent-services -p intent-svc-transfer --lib --bins --tests"
+
+case_name="test-only src module in a crate with [lib] test = false fails closed"
+reset_repo
+setup_test_only_src
+write crates/intent-services/Cargo.toml $'[package]\nname = "intent-services"\n\n[lib]\ntest = false\n\n[target."cfg(unix)".dependencies]\nintent-core.workspace = true'
+commit_all "untestable lib"
+g update-ref refs/remotes/origin/main HEAD
+edit crates/intent-services/src/session_surface_goldens.rs
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_cargo "-p intent-app -p intent-services -p intent-svc-transfer --lib --bins --tests"
+
+case_name="test-only src module in intent-core skips workspace reverse-dependency fan-out"
+reset_repo
+setup_test_only_src
+edit crates/intent-core/src/core_goldens.rs
+run_script
+expect_ok
+expect_cargo "-p intent-core --lib -E (binary_id(=intent-core)&test(/^(core_goldens)::/))"
+[[ "$stdout" != *"reverse dependencies"* ]] || fail "$case_name fanned out: $stdout"
+edit crates/intent-core/src/core_prod.rs
+clear_logs
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_cargo "$core_rdeps_lib" "-p intentd --bins --tests"
+
+case_name="test-only src module in a feature crate skips intent-app fan-out"
+reset_repo
+setup_test_only_src
+edit crates/intent-svc-transfer/src/transfer_roundtrip.rs
+run_script
+expect_ok
+expect_cargo "-p intent-svc-transfer --lib -E (binary_id(=intent-svc-transfer)&test(/^(transfer_roundtrip)::/))"
+[[ "$stdout" != *"intent-app"* ]] || fail "$case_name fanned out: $stdout"
+edit crates/intent-svc-transfer/src/transfer_prod.rs
+clear_logs
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_cargo "-p intent-app -p intent-svc-transfer --lib --bins --tests"
+
 # Prints, NUL-separated, every path under pathspecs $2... of checkout $1 that
 # differs from HEAD, staged or not (both sides of a rename), plus untracked
 # files.
@@ -2415,6 +2620,30 @@ real_tree_cases() {
   real_case crates/intent-services/src/lib.rs
   [[ "$stdout" == *"[test-changed] cargo nextest run -p intent-transport --lib -E '(binary_id(=intent-transport)&test(/^(events::tests::emit_path_taxonomy)::/))'"* ]] ||
     fail "$case_name: plan was"$'\n'"$stdout"
+
+  case_name="real tree: editing only session_surface_goldens.rs or context_budget.rs skips services fan-out"
+  for golden in session_surface_goldens context_budget; do
+    real_case "crates/intent-services/src/$golden.rs"
+    grep -qE "^\[test-changed\] cargo nextest run -p intent-services --lib .*${golden}" <<<"$stdout" ||
+      fail "$case_name ($golden): missing narrowed intent-services --lib plan:"$'\n'"$stdout"
+    ! grep -qE '^\[test-changed\] cargo nextest run .*-p intent-services .*--bins' <<<"$stdout" ||
+      fail "$case_name ($golden): selected full intent-services targets:"$'\n'"$stdout"
+    [[ "$stdout" != *"intent-svc-"* ]] ||
+      fail "$case_name ($golden): fanned out to feature crates:"$'\n'"$stdout"
+    ! grep -qE '^\[test-changed\] cargo nextest run .*-p intent-app .*--lib' <<<"$stdout" ||
+      fail "$case_name ($golden): fanned out to intent-app --lib:"$'\n'"$stdout"
+  done
+
+  case_name="real tree: session_surface_goldens.rs alongside a production edit keeps full fan-out"
+  git -C "$real_repo" reset -q --hard
+  git -C "$real_repo" clean -fdq
+  clear_logs
+  echo "// changed" >>"$real_repo/crates/intent-services/src/session_surface_goldens.rs"
+  echo "// changed" >>"$real_repo/crates/intent-services/src/lib.rs"
+  RUN_CWD="$real_repo" DRY_RUN=1 run_script --base HEAD
+  expect_ok
+  [[ "$stdout" == *"-p intent-app -p intent-services -p intent-svc-"*"--lib --bins --tests"* ]] ||
+    fail "$case_name: lost full fan-out:"$'\n'"$stdout"
 
   # The goldens are named by test path, not checked by --check-map: a rename
   # of either one fails here instead of silently selecting nothing.
