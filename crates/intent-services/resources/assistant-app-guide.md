@@ -49,7 +49,8 @@ up on missed workspace refreshes. The browser preview only lists its connected h
 Selecting a workspace normally opens the conversation in the same
 window. If the window reaches its machine limit, Bench uses another window.
 The sidebar uses the same status markers as workspace tabs. Outside search,
-new workspaces appear after the pointer and keyboard focus leave the list.
+new workspaces appear after a brief pause in list navigation. Remote groups
+can appear before Bench finishes sorting them by recent messages.
 Unread counts continue updating. Group by project
 beside Search creates collapsible repository sections. Search also matches
 repository names, machine names, personal sections and direct agent names.
