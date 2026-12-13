@@ -1663,7 +1663,10 @@ impl UnslothServerManager {
         if self.is_shutting_down() {
             return Err(shutting_down_error());
         }
-        let mut state = self.state.lock().await;
+        // A startup holds the state for its whole wait: busy means not ready.
+        let Ok(mut state) = self.state.try_lock() else {
+            return Ok(None);
+        };
         let Some(server) = state.as_mut() else {
             return Ok(None);
         };
@@ -3996,6 +3999,17 @@ mod tests {
 
         fn stub_log(dir: &Path) -> String {
             std::fs::read_to_string(dir.join("stub.log")).unwrap_or_default()
+        }
+
+        /// A ready-only lookup never waits on a startup: while one holds the
+        /// server state (it can for up to the model-ready budget), the
+        /// answer is "not ready" at once.
+        #[tokio::test]
+        async fn ready_endpoint_does_not_wait_on_a_startup() {
+            let mgr = UnslothServerManager::with_config(UnslothConfig::default());
+            assert!(mgr.ready_endpoint(REPO).await.unwrap().is_none());
+            let _startup = mgr.state.lock().await;
+            assert!(mgr.ready_endpoint(REPO).await.unwrap().is_none());
         }
 
         #[tokio::test]
