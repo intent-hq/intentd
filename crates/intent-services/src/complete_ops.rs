@@ -41,10 +41,6 @@ use crate::one_shot_acp::{
 };
 use crate::Services;
 
-/// Providers served by the ephemeral ACP one-shot runner. Every other
-/// provider (and unset/undecidable settings) resolves the gate closed.
-const ACP_ONE_SHOT_PROVIDERS: &[&str] = &["claude-code", "codex", "pi"];
-
 /// System prompt for a claude-code one-shot whose caller supplied none. The
 /// adapter treats an absent (or empty) `_meta.systemPrompt` as "use the
 /// `claude_code` preset", which is exactly the agentic context a utility
@@ -192,11 +188,8 @@ fn resolve_quick_action_effort(
 /// resolve the same way as the default-model triple. A bare value pairs with
 /// the effective provider; a legacy compound `{provider}:{model}` value
 /// (pre-wire-rejection, user-authored TOML is never rejected) splits on read:
-/// the prefix names the provider to run on when it is registered AND can
-/// serve one-shots (auggie or [`ACP_ONE_SHOT_PROVIDERS`]) — a registered but
-/// one-shot-incapable prefix (e.g. `grok:m`) drops the rung so stale
-/// settings degrade gracefully to the CLI default instead of routing to a
-/// hard `{ available: false }` — the remainder is the bare model. Either
+/// the prefix names the provider to run on when it is registered (every
+/// registered provider serves one-shots) — the remainder is the bare model. Either
 /// shape is provider-guarded — the CLI must never be fed a foreign model id
 /// — via `agent.create`'s asymmetric cached-catalog evidence rule
 /// ([`ensure_bare_model_matches_provider`]): the model is dropped only when
@@ -236,11 +229,6 @@ fn resolve_quick_action_model(
                     // A remainder still carrying `:` is not a bare id; the
                     // rung drops rather than feeding a compound to the CLI.
                     .filter(|_| !bare.is_empty() && !bare.contains(':'))
-                    // A routed provider that cannot serve one-shots drops
-                    // the rung (falls through) rather than routing to a
-                    // hard `{ available: false }` — stale settings keep
-                    // degrading gracefully, as pre-split colon rungs did.
-                    .filter(|p| p == "auggie" || ACP_ONE_SHOT_PROVIDERS.contains(&p.as_str()))
                     .map(|p| (p, bare.to_string()))
             }
             None => effective_provider.map(|p| (p.to_string(), configured.to_string())),
@@ -885,11 +873,6 @@ impl Services {
         } else {
             OneShotTools::None
         };
-        if !ACP_ONE_SHOT_PROVIDERS.contains(&provider_id) {
-            return Ok(unavailable(format!(
-                "completeOnce is not supported for the resolved provider: {provider_id}"
-            )));
-        }
         let Some(provider) = intent_providers::find_provider(provider_id) else {
             return Ok(unavailable(format!("unknown provider: {provider_id}")));
         };
@@ -1795,26 +1778,6 @@ rl.on('line', (line) => {
     }
 
     #[tokio::test]
-    async fn complete_once_unavailable_for_provider_without_one_shot_support() {
-        // opencode has no one-shot route: a typed unavailable result, never an
-        // internal error.
-        let (_tmp, services) =
-            services_with_settings(&[("model.defaultProvider", serde_json::json!("opencode"))])
-                .await;
-        let v = services
-            .agent_complete_once_op("hi".into(), None, None, None, None, None, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            v,
-            serde_json::json!({
-                "available": false,
-                "reason": "completeOnce is not supported for the resolved provider: opencode"
-            })
-        );
-    }
-
-    #[tokio::test]
     async fn complete_once_unavailable_when_adapter_unresolvable() {
         // The unresolvable-adapter branch, asserted hermetically: claude-code
         // is npx-only, so with npx pinned absent (the `one_shot_npx` seam —
@@ -2590,24 +2553,21 @@ rl.on('line', (line) => {
     }
 
     #[test]
-    fn quick_action_compound_rung_with_non_one_shot_provider_drops() {
-        // A registered prefix whose provider cannot serve one-shots (not
-        // auggie / ACP_ONE_SHOT_PROVIDERS) drops the rung and falls through
-        // — the pre-split behavior for colon rungs — instead of routing to a
-        // hard `{ available: false }`.
+    fn quick_action_compound_rung_routes_to_any_registered_provider() {
+        // Every registered provider serves one-shots, so a legacy compound
+        // prefix routes to its own provider, with or without an effective one.
         let catalog = empty_catalog();
-        for legacy in ["grok:m", "droid:m", "opencode:m"] {
+        for (legacy, provider) in [
+            ("grok:m", "grok"),
+            ("droid:m", "droid"),
+            ("opencode:m", "opencode"),
+        ] {
             let settings = quick_action_settings(&[("commit", legacy)]);
             assert_eq!(
                 commit_model(&settings, &catalog, Some("auggie")),
-                cli_default("auggie"),
-                "{legacy} must fall through to the CLI default"
+                on(provider, "m")
             );
-            assert_eq!(
-                commit_model(&settings, &catalog, None),
-                None,
-                "{legacy} with no effective provider must close the gate"
-            );
+            assert_eq!(commit_model(&settings, &catalog, None), on(provider, "m"));
         }
     }
 

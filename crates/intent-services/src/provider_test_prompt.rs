@@ -8,13 +8,11 @@
 //! [`crate::one_shot_acp::run_one_shot_acp`]); this module owns only the
 //! structured result contract and the auth-verdict cache coupling.
 //!
-//! Unlike `completeOnce` (curated to `ACP_ONE_SHOT_PROVIDERS` because its
-//! *answer* is the product), the test prompt covers the whole catalog:
-//! every provider is driven through the same ACP adapter and launch args
+//! Like `completeOnce`, the test prompt covers the whole catalog: every
+//! provider is driven through the same ACP adapter and launch args
 //! (`build_provider_args`) that real agent sessions spawn, and only turn
 //! *completion* matters — so any adapter a live session can use, the probe
-//! can exercise. Providers outside the completeOnce set are intentionally
-//! best-effort: a provider whose adapter cannot complete a bare one-shot
+//! can exercise. A provider whose adapter cannot complete a bare one-shot
 //! turn surfaces a structured failure, never a wire error. `unsloth` opts
 //! out because its first prompt can trigger a long model download/load cycle.
 //!

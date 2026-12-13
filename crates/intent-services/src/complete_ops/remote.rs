@@ -86,12 +86,6 @@ impl Services {
         if let Some(id) = &workspace_id {
             self.store.get_workspace(id).await?;
         }
-        let base = intent_providers::base_provider_id(selection);
-        if base != "auggie" && !super::ACP_ONE_SHOT_PROVIDERS.contains(&base) {
-            return Ok(unavailable(format!(
-                "completeOnce is not supported for the resolved provider: {base}"
-            )));
-        }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let home = crate::provider_profiles::canonical_selection(selection);
         let mut current = home.clone();
