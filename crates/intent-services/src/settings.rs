@@ -3413,7 +3413,7 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
         string(
             "remoteAgents.workDir",
             "Runner work directory",
-            "Base directory for remote agent checkouts and workspace homes when this machine runs work for another host (empty uses ~/.intentd/w; INTENTD_EXECUTOR_WORK_DIR overrides; must not overlap the local workspaces directory)",
+            "Base directory for remote agent checkouts and workspace homes when this machine runs work for another host (empty uses <workspace.worktreesLocation>/w when configured, else ~/.intentd/w; INTENTD_EXECUTOR_WORK_DIR overrides; an explicit path must not overlap the local workspaces directory)",
             "remoteAgents",
             Some(""),
         ),
@@ -9683,6 +9683,51 @@ mod tests {
             .await
             .expect("clear workDir");
         assert_eq!(remote_agents_work_dir(&registry.snapshot().effective), None);
+        assert_eq!(
+            crate::resolve_runner_work_dir(&registry.snapshot(), Some(dir.path()))
+                .expect("default under worktreesLocation/w resolves"),
+            Some(ws_dir.join("w"))
+        );
+        assert_eq!(
+            crate::try_runner_work_dir(&registry.snapshot(), Some(dir.path())),
+            Some(ws_dir.join("w"))
+        );
+
+        // Explicitly setting `remoteAgents.workDir` to `<worktreesLocation>/w`
+        // is still rejected by the explicit overlap guard.
+        let explicit_w_err = svc
+            .update(&json!([{
+                "path": "remoteAgents.workDir",
+                "value": ws_dir.join("w").to_string_lossy(),
+            }]))
+            .await
+            .expect_err("explicit <worktreesLocation>/w must still be rejected");
+        assert!(
+            matches!(explicit_w_err, Error::InvalidParams(_))
+                && explicit_w_err.to_string().contains("overlap"),
+            "{explicit_w_err:?}"
+        );
+
+        // Clearing `workspace.worktreesLocation` too falls back to `<home>/.intentd/w`.
+        svc.update(&json!([{ "path": "workspace.worktreesLocation", "value": "" }]))
+            .await
+            .expect("clear worktreesLocation");
+        assert_eq!(
+            crate::resolve_runner_work_dir(&registry.snapshot(), Some(dir.path()))
+                .expect("fallback to ~/.intentd/w resolves"),
+            Some(dir.path().join(".intentd").join("w"))
+        );
+        svc.update(&json!([{
+            "path": "workspace.worktreesLocation",
+            "value": ws_dir.to_string_lossy(),
+        }]))
+        .await
+        .expect("re-set worktreesLocation with unset workDir");
+        assert_eq!(
+            crate::resolve_runner_work_dir(&registry.snapshot(), Some(dir.path()))
+                .expect("default back under worktreesLocation/w"),
+            Some(ws_dir.join("w"))
+        );
 
         // Live config reload rejects invalid or overlapping `remoteAgents.workDir`
         // and preserves last-good.
@@ -9699,6 +9744,66 @@ mod tests {
         assert!(
             registry.reload(&overlap_toml).is_err(),
             "reload must reject overlapping workDir"
+        );
+
+        // Pinning `workspaces.root` to `<worktreesLocation>/w` collides with the
+        // implicit `<worktreesLocation>/w` default and must be rejected.
+        let collision_dir = tempfile::tempdir().expect("collision tempdir");
+        let collision_ws = collision_dir.path().join("ws");
+        let collision_reg = Arc::new(
+            SettingsRegistry::load(collision_dir.path().join("config.toml")).expect("load"),
+        );
+        collision_reg
+            .pin(
+                "workspaces.root",
+                json!(collision_ws.join("w").to_string_lossy()),
+                "INTENTD_WORKSPACES_DIR",
+            )
+            .expect("pin workspaces.root to ws/w");
+        let collision_err = collision_reg
+            .apply(&[(
+                "workspace.worktreesLocation".to_string(),
+                json!(collision_ws.to_string_lossy()),
+            )])
+            .expect_err(
+                "derived <worktreesLocation>/w must reject collision with pinned workspaces.root",
+            );
+        assert!(
+            matches!(collision_err, Error::InvalidParams(_))
+                && collision_err.to_string().contains("overlap"),
+            "{collision_err:?}"
+        );
+
+        // Tilde paths in `workspace.worktreesLocation` and pinned `workspaces.root`
+        // both expand against the `home` passed to `resolve_runner_work_dir`.
+        let tilde_dir = tempfile::tempdir().expect("tilde tempdir");
+        let tilde_reg =
+            Arc::new(SettingsRegistry::load(tilde_dir.path().join("config.toml")).expect("load"));
+        tilde_reg
+            .apply(&[(
+                "workspace.worktreesLocation".to_string(),
+                json!("~/custom-wt"),
+            )])
+            .expect("apply tilde worktreesLocation");
+        assert_eq!(
+            crate::resolve_runner_work_dir(&tilde_reg.snapshot(), Some(tilde_dir.path()))
+                .expect("tilde worktreesLocation resolves against passed home"),
+            Some(tilde_dir.path().join("custom-wt").join("w"))
+        );
+        tilde_reg
+            .pin(
+                "workspaces.root",
+                json!("~/custom-wt/w"),
+                "INTENTD_WORKSPACES_DIR",
+            )
+            .expect("pin tilde workspaces.root");
+        let tilde_collision =
+            crate::resolve_runner_work_dir(&tilde_reg.snapshot(), Some(tilde_dir.path()))
+                .expect_err("tilde pinned workspaces.root colliding with ~/custom-wt/w must fail");
+        assert!(
+            matches!(tilde_collision, Error::InvalidParams(_))
+                && tilde_collision.to_string().contains("overlap"),
+            "{tilde_collision:?}"
         );
 
         // Pinning `workspaces.root` must NOT mask an overlap between

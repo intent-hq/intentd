@@ -1500,7 +1500,9 @@ pub struct RemoteAgentsSettings {
     pub allow_homes: bool,
     /// `remoteAgents.workDir` — base directory for remote agent checkouts and
     /// workspace homes (`<workDir>/<8 hex of the credential>/...`). Empty or
-    /// omitted uses `~/.intentd/w`; overridden by `INTENTD_EXECUTOR_WORK_DIR`.
+    /// omitted uses `<workspace.worktreesLocation>/w` when configured as a
+    /// valid plain absolute path, else `~/.intentd/w`; overridden by
+    /// `INTENTD_EXECUTOR_WORK_DIR`.
     pub work_dir: Option<String>,
     /// `remoteAgents.purgeIdleAfterDays` — purge remote agent checkouts and
     /// workspace homes on this machine after this many idle days. Defaults to
@@ -1528,9 +1530,49 @@ impl RemoteAgentsSettings {
     }
 }
 
+/// Validate and clean an absolute directory setting (tilde-expanded against
+/// `abs_home`), rejecting NUL bytes, non-absolute paths, and `..` segments.
+fn normalize_plain_abs_dir(
+    raw: &str,
+    abs_home: Option<&std::path::Path>,
+    setting_name: &str,
+) -> crate::Result<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+
+    if raw.contains('\0') {
+        return Err(crate::Error::InvalidParams(format!(
+            "{setting_name} must not contain NUL bytes"
+        )));
+    }
+    let expanded = match abs_home {
+        Some(h) => crate::expand_tilde_with(raw, h),
+        None => PathBuf::from(raw),
+    };
+    if !expanded.is_absolute() {
+        return Err(crate::Error::InvalidParams(format!(
+            "{setting_name} must be an absolute path, got `{raw}`"
+        )));
+    }
+    let mut clean = PathBuf::new();
+    for comp in expanded.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(crate::Error::InvalidParams(format!(
+                    "{setting_name} must not contain `..` segments, got `{raw}`"
+                )));
+            }
+            Component::CurDir => {}
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    Ok(clean)
+}
+
 /// Resolve the base directory for runner checkouts (`remoteAgents.workDir` or
 /// `INTENTD_EXECUTOR_WORK_DIR`), expanding `~` against `home` for configured
-/// values and falling back to `<home>/.intentd/w` when unset.
+/// values. When `configured` is empty or unset, defaults to
+/// `<worktrees_location>/w` when `worktrees_location` resolves to a valid plain
+/// absolute path, and otherwise falls back to `<home>/.intentd/w`.
 ///
 /// The returned path is stripped of redundant `.` segments and trailing slashes
 /// and rejects `..` parent-directory segments so pointer readers (`read_home`,
@@ -1538,44 +1580,26 @@ impl RemoteAgentsSettings {
 ///
 /// # Errors
 ///
-/// Returns `Error::InvalidParams` when a non-empty configured path contains a
-/// NUL byte, contains `..` segments, or does not resolve to an absolute path.
+/// Returns `Error::InvalidParams` when a non-empty configured
+/// `remoteAgents.workDir` contains a NUL byte, contains `..` segments, or does
+/// not resolve to an absolute path.
 pub fn resolve_remote_agents_work_dir(
     configured: Option<&str>,
+    worktrees_location: Option<&str>,
     home: Option<&std::path::Path>,
 ) -> crate::Result<Option<std::path::PathBuf>> {
     use std::path::{Component, PathBuf};
 
     let abs_home = home.filter(|h| h.is_absolute());
-    let trimmed = configured.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(raw) = trimmed {
-        if raw.contains('\0') {
-            return Err(crate::Error::InvalidParams(
-                "remoteAgents.workDir must not contain NUL bytes".into(),
-            ));
+    if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return normalize_plain_abs_dir(raw, abs_home, "remoteAgents.workDir").map(Some);
+    }
+    if let Some(raw_wt) = worktrees_location.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(clean_wt) =
+            normalize_plain_abs_dir(raw_wt, abs_home, "workspace.worktreesLocation")
+        {
+            return Ok(Some(clean_wt.join("w")));
         }
-        let expanded = match abs_home {
-            Some(h) => crate::expand_tilde_with(raw, h),
-            None => PathBuf::from(raw),
-        };
-        if !expanded.is_absolute() {
-            return Err(crate::Error::InvalidParams(format!(
-                "remoteAgents.workDir must be an absolute path, got `{raw}`"
-            )));
-        }
-        let mut clean = PathBuf::new();
-        for comp in expanded.components() {
-            match comp {
-                Component::ParentDir => {
-                    return Err(crate::Error::InvalidParams(format!(
-                        "remoteAgents.workDir must not contain `..` segments, got `{raw}`"
-                    )));
-                }
-                Component::CurDir => {}
-                other => clean.push(other.as_os_str()),
-            }
-        }
-        return Ok(Some(clean));
     }
     Ok(abs_home.map(|h| {
         let mut clean = PathBuf::new();
@@ -1633,6 +1657,15 @@ pub fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
     let na = normalize_for_overlap(a);
     let nb = normalize_for_overlap(b);
     crate::canonical_path_starts_with(&na, &nb) || crate::canonical_path_starts_with(&nb, &na)
+}
+
+/// Whether `a` and `b` refer to the same directory after symlink-aware
+/// normalization.
+#[must_use]
+pub fn paths_same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let na = normalize_for_overlap(a);
+    let nb = normalize_for_overlap(b);
+    crate::canonical_path_starts_with(&na, &nb) && crate::canonical_path_starts_with(&nb, &na)
 }
 
 /// `remoteAgents.permission` values.
@@ -2924,8 +2957,9 @@ idleGraceSeconds = 120
 [remoteAgents]
 # Runner work directory -- base directory for remote agent checkouts and
 # workspace homes when this host runs work for another host (empty/absent uses
-# ~/.intentd/w; INTENTD_EXECUTOR_WORK_DIR overrides; must not overlap the local
-# workspaces directory; short space-free paths are recommended).
+# <workspace.worktreesLocation>/w when configured, else ~/.intentd/w;
+# INTENTD_EXECUTOR_WORK_DIR overrides; an explicit path must not overlap the
+# local workspaces directory; short space-free paths are recommended).
 # workDir = "/path/to/runner-work"
 # Purge idle runner workspaces (days) -- remove idle remote agent checkouts and
 # workspace homes on this machine after this many days (0 turns it off; a
@@ -4777,32 +4811,75 @@ mod tests {
         );
         let home = std::path::Path::new("/home/tester");
         assert_eq!(
-            resolve_remote_agents_work_dir(None, Some(home)).unwrap(),
+            resolve_remote_agents_work_dir(None, None, Some(home)).unwrap(),
             Some(std::path::PathBuf::from("/home/tester/.intentd/w"))
         );
         assert_eq!(
-            resolve_remote_agents_work_dir(Some("  "), Some(home)).unwrap(),
+            resolve_remote_agents_work_dir(Some("  "), Some("  "), Some(home)).unwrap(),
             Some(std::path::PathBuf::from("/home/tester/.intentd/w"))
         );
+        // When `remoteAgents.workDir` is empty/unset, a configured
+        // `workspace.worktreesLocation` supplies `<worktreesLocation>/w`.
         assert_eq!(
-            resolve_remote_agents_work_dir(Some("/mnt/nvme/./runner/"), Some(home)).unwrap(),
+            resolve_remote_agents_work_dir(
+                None,
+                Some("/Volumes/Clement 2TB/./worktrees/"),
+                Some(home),
+            )
+            .unwrap(),
+            Some(std::path::PathBuf::from("/Volumes/Clement 2TB/worktrees/w"))
+        );
+        assert_eq!(
+            resolve_remote_agents_work_dir(Some("  "), Some("~/worktrees"), Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/home/tester/worktrees/w"))
+        );
+        assert_eq!(
+            resolve_remote_agents_work_dir(None, Some("/mnt/ext/worktrees"), None).unwrap(),
+            Some(std::path::PathBuf::from("/mnt/ext/worktrees/w"))
+        );
+        // Invalid `workspace.worktreesLocation` falls back to `<home>/.intentd/w`
+        // rather than failing resolution.
+        for bad_wt in ["relative/wt", "/mnt/a/../wt", "/bad\0wt"] {
+            assert_eq!(
+                resolve_remote_agents_work_dir(None, Some(bad_wt), Some(home)).unwrap(),
+                Some(std::path::PathBuf::from("/home/tester/.intentd/w")),
+                "invalid worktreesLocation `{bad_wt}` must fall back to ~/.intentd/w"
+            );
+        }
+        assert_eq!(
+            resolve_remote_agents_work_dir(None, Some("~/wt"), None).unwrap(),
+            None
+        );
+        // Explicit `remoteAgents.workDir` wins over `workspace.worktreesLocation`.
+        assert_eq!(
+            resolve_remote_agents_work_dir(
+                Some("/mnt/nvme/./runner/"),
+                Some("/Volumes/Clement 2TB/worktrees"),
+                Some(home),
+            )
+            .unwrap(),
             Some(std::path::PathBuf::from("/mnt/nvme/runner"))
         );
         // Tilde expansion uses the passed `home`, never leaking process $HOME.
         assert_eq!(
-            resolve_remote_agents_work_dir(Some("~/runner"), Some(home)).unwrap(),
+            resolve_remote_agents_work_dir(Some("~/runner"), None, Some(home)).unwrap(),
             Some(std::path::PathBuf::from("/home/tester/runner"))
         );
         assert_eq!(
-            resolve_remote_agents_work_dir(Some("~"), Some(home)).unwrap(),
+            resolve_remote_agents_work_dir(Some("~"), None, Some(home)).unwrap(),
             Some(std::path::PathBuf::from("/home/tester"))
         );
-        assert!(resolve_remote_agents_work_dir(Some("~/runner"), None).is_err());
-        assert!(resolve_remote_agents_work_dir(Some("relative/path"), Some(home)).is_err());
-        assert!(resolve_remote_agents_work_dir(Some("/mnt/a/../runner"), Some(home)).is_err());
-        assert!(resolve_remote_agents_work_dir(Some("~/../runner"), Some(home)).is_err());
-        assert!(resolve_remote_agents_work_dir(Some("/bad\0path"), Some(home)).is_err());
-        assert_eq!(resolve_remote_agents_work_dir(None, None).unwrap(), None);
+        assert!(resolve_remote_agents_work_dir(Some("~/runner"), None, None).is_err());
+        assert!(resolve_remote_agents_work_dir(Some("relative/path"), None, Some(home)).is_err());
+        assert!(
+            resolve_remote_agents_work_dir(Some("/mnt/a/../runner"), None, Some(home)).is_err()
+        );
+        assert!(resolve_remote_agents_work_dir(Some("~/../runner"), None, Some(home)).is_err());
+        assert!(resolve_remote_agents_work_dir(Some("/bad\0path"), None, Some(home)).is_err());
+        assert_eq!(
+            resolve_remote_agents_work_dir(None, None, None).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -4830,12 +4907,15 @@ mod tests {
         let child = a.join("runner");
         let sibling = dir.path().join("intent2");
         assert!(paths_overlap(&a, &a));
+        assert!(paths_same_dir(&a, &a));
         assert!(paths_overlap(&a, &child));
         assert!(paths_overlap(&child, &a));
+        assert!(!paths_same_dir(&a, &child));
         assert!(path_contains(&a, &child));
         assert!(!path_contains(&child, &a));
         assert!(!paths_overlap(&a, &sibling));
         assert!(!paths_overlap(&sibling, &a));
+        assert!(!paths_same_dir(&a, &sibling));
 
         #[cfg(unix)]
         {

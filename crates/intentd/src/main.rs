@@ -3094,7 +3094,11 @@ async fn cmd_serve_owned(
     // `None` under the hermetic test guard with no workspaces dir; the fields
     // then stay absent.
     let workspaces_disk_root = if node_mode {
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        #[cfg(windows)]
+        let home_raw = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        #[cfg(not(windows))]
+        let home_raw = std::env::var_os("HOME");
+        let home = home_raw.map(std::path::PathBuf::from);
         intent_services::try_runner_work_dir(&boot_settings, home.as_deref())
     } else {
         let workspaces_root_pinned =

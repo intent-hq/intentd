@@ -2494,6 +2494,7 @@ mod tests {
         let raw_with_dots = format!("{}/./sub/", parent.path().display());
         let resolved = intent_core::settings_file::resolve_remote_agents_work_dir(
             Some(&raw_with_dots),
+            None,
             Some(parent.path()),
         )
         .unwrap();
@@ -2506,6 +2507,29 @@ mod tests {
         let hd = storage.home_dir(&WorkspaceId::from("ws1"), &h1).unwrap();
         assert_eq!(storage.existing_worktree(&a1), Some(wt));
         assert_eq!(storage.existing_home_worktree(&h1), Some(hd.join(WORK)));
+
+        // Derived `<workspace.worktreesLocation>/w` (including spaces) also
+        // round-trips through pointer readers.
+        let wt_loc = parent.path().join("ext drive").join("worktrees");
+        let resolved_default = intent_core::settings_file::resolve_remote_agents_work_dir(
+            None,
+            Some(&wt_loc.to_string_lossy()),
+            Some(parent.path()),
+        )
+        .unwrap();
+        assert_eq!(resolved_default, Some(wt_loc.join("w")));
+        let root2 = parent.path().join("node2");
+        let storage2 = Storage::open(&root2, None)
+            .unwrap()
+            .with_work_base(resolved_default.as_deref());
+        let a2 = AgentId::from("agent-wt-default");
+        let h2 = HomeId::from("home-wt-default");
+        let wt2 = storage2.agent_worktree(&a2).unwrap();
+        let hd2 = storage2.home_dir(&WorkspaceId::from("ws2"), &h2).unwrap();
+        assert!(wt2.starts_with(wt_loc.join("w")));
+        assert!(hd2.starts_with(wt_loc.join("w")));
+        assert_eq!(storage2.existing_worktree(&a2), Some(wt2));
+        assert_eq!(storage2.existing_home_worktree(&h2), Some(hd2.join(WORK)));
     }
 
     #[test]
