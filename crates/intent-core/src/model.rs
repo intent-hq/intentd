@@ -6379,7 +6379,8 @@ pub struct GitPullResult {
 }
 
 /// `git.agentCommit` service result (the `ok` flag is added by the transport).
-/// Mirrors the TS `ws.git.agentCommit` payload `{ hash, files, fileCount }`.
+/// Mirrors the TS `ws.git.agentCommit` payload `{ hash, files, fileCount }`;
+/// only the agent-facing `ws.git.commit` reply also carries `savedTo`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitAgentCommitResult {
