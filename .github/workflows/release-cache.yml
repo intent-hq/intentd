@@ -23,11 +23,11 @@ name: Warm release Rust caches
     - scripts/ensure-cmake.py
     - scripts/download_retry.py
     - scripts/install-dist.sh
+    - scripts/cargo-deps-cache.py
     - scripts/zigbuild-x86-64-musl.sh
     - scripts/build-intent-passkey.sh
     - scripts/apt-foreign-arch.sh
     - vendor/**
-    - scripts/cargo-deps-cache.py
     - .github/workflows/release-cache.yml
     - .github/workflows/release-sitter.yml
     - scripts/*release*cache*.py

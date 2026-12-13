@@ -37,13 +37,14 @@ import urllib.parse
 import urllib.request
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DEFAULT_PREFIX = "cargo-deps/v1"
 HTTP_TIMEOUT = 120
 HEAD_TIMEOUT = 20
 IO_DEADLINE_SECS = 180
 MAX_ARCHIVE_BYTES = 3 * 1024 * 1024 * 1024
 EXTERNAL_DEPS_SUFFIXES = (".rlib", ".rmeta", ".so", ".dylib", ".dll", ".lib", ".exp", ".a", ".d")
+CMAKE_STALE_NAMES = ("CMakeCache.txt", "CMakeFiles")
 BUILD_ENV_KEYS = (
     "CARGO_PROFILE_DEV_DEBUG",
     "CARGO_PROFILE_TEST_DEBUG",
@@ -52,6 +53,8 @@ BUILD_ENV_KEYS = (
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
     "CARGO_LLVM_COV_TARGET_DIR",
+    "CARGO_ZIGBUILD_CACHE_DIR",
+    "XDG_CACHE_HOME",
     "CC",
     "CXX",
     "CFLAGS",
@@ -177,8 +180,20 @@ def rust_channel(repo_root: Path) -> str:
     return str(doc.get("toolchain", {}).get("channel", ""))
 
 
+def _tool_version_line(cmd: str, args: list[str], search_path: str | None) -> str:
+    resolved = shutil.which(cmd, path=search_path)
+    if not resolved:
+        return ""
+    try:
+        out = subprocess.check_output([resolved, *args], stderr=subprocess.DEVNULL, text=True, timeout=5)
+        return out.splitlines()[0].strip() if out else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def host_native_fingerprint(env: dict[str, str]) -> dict[str, object]:
     """Capture host compiler and system -dev library presence so caches never cross incompatible runner images."""
+    search_path = env.get("PATH")
     os_release = ""
     etc_os = Path("/etc/os-release")
     if etc_os.is_file():
@@ -191,7 +206,7 @@ def host_native_fingerprint(env: dict[str, str]) -> dict[str, object]:
         os_release = f"{vals.get('ID', '')}:{vals.get('VERSION_ID', '')}"
 
     cc_ver = ""
-    cc_cmd = env.get("CC") or ("cc" if shutil.which("cc") else "")
+    cc_cmd = env.get("CC") or (shutil.which("cc", path=search_path) or "")
     if cc_cmd:
         try:
             out = subprocess.check_output([cc_cmd, "--version"], stderr=subprocess.DEVNULL, text=True, timeout=5)
@@ -199,10 +214,17 @@ def host_native_fingerprint(env: dict[str, str]) -> dict[str, object]:
         except (OSError, subprocess.SubprocessError):
             pass
 
+    cmake_ver = _tool_version_line("cmake", ["--version"], search_path)
+    zigbuild_ver = _tool_version_line("cargo-zigbuild", ["--version"], search_path)
+    zig_ver = _tool_version_line("zig", ["version"], search_path) or _tool_version_line(
+        "python-zig", ["version"], search_path
+    )
+
     pkg_config_pkgs: list[str] = []
-    if shutil.which("pkg-config"):
+    pkg_config_cmd = shutil.which("pkg-config", path=search_path)
+    if pkg_config_cmd:
         try:
-            out = subprocess.check_output(["pkg-config", "--list-all"], stderr=subprocess.DEVNULL, text=True, timeout=5)
+            out = subprocess.check_output([pkg_config_cmd, "--list-all"], stderr=subprocess.DEVNULL, text=True, timeout=5)
             pkg_config_pkgs = sorted({line.split()[0] for line in out.splitlines() if line.strip()})
         except (OSError, subprocess.SubprocessError):
             pass
@@ -215,6 +237,9 @@ def host_native_fingerprint(env: dict[str, str]) -> dict[str, object]:
     return {
         "os_release": os_release,
         "cc": cc_ver,
+        "cmake": cmake_ver,
+        "cargo_zigbuild": zigbuild_ver,
+        "zig": zig_ver,
         "pkg_config": pkg_config_pkgs,
         "headers": headers,
         "runner_env": env.get("RUNNER_ENVIRONMENT", ""),
@@ -258,25 +283,35 @@ def compute_key(
 
 
 def normalize_vendor_mtimes(repo_root: Path) -> None:
-    """Set vendor/ file mtimes to vendor/'s git commit timestamp so Cargo reuses restored fingerprints."""
-    vendor_dir = repo_root / "vendor"
-    if not vendor_dir.is_dir():
+    """Set vendor/ file mtimes to a deterministic timestamp derived from vendor/ contents."""
+    files = vendor_files(repo_root)
+    if not files:
         return
-    try:
-        raw = subprocess.check_output(
-            ["git", "log", "-1", "--format=%ct", "--", "vendor"],
-            cwd=repo_root,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-        ts = int(raw)
-    except (OSError, subprocess.CalledProcessError, ValueError):
-        return
-    for path in vendor_files(repo_root):
+    digest = hash_vendor(repo_root)
+    ts = 1_700_000_000 + (int(digest[:8], 16) % 10_000_000)
+    for path in files:
         try:
             os.utime(path, (ts, ts))
         except OSError:
             pass
+
+
+def prune_cmake_state(target_dir: Path, target: str, profile: str) -> None:
+    """Remove runner-specific CMake configure state from restored build/ directories."""
+    for root in profile_roots(target_dir, target, profile):
+        build_dir = root / "build"
+        if not build_dir.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(build_dir):
+            base = Path(dirpath)
+            if "CMakeCache.txt" in filenames:
+                try:
+                    (base / "CMakeCache.txt").unlink()
+                except OSError:
+                    pass
+            if "CMakeFiles" in dirnames:
+                dirnames.remove("CMakeFiles")
+                shutil.rmtree(base / "CMakeFiles", ignore_errors=True)
 
 
 def profile_roots(target_dir: Path, target: str, profile: str) -> list[Path]:
@@ -350,6 +385,13 @@ def run_pipeline(
         return up.returncode, down.returncode, out or b"", up_err_fh.read(), down_err_fh.read()
 
 
+def _exclude_cmake_state(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    parts = Path(tarinfo.name.replace("\\", "/")).parts
+    if any(part in CMAKE_STALE_NAMES for part in parts):
+        return None
+    return tarinfo
+
+
 def make_archive(target_dir: Path, rel_paths: list[Path], dest: Path, use_zstd: bool) -> None:
     if use_zstd:
         # Stream tar directly into zstd for speed and low memory overhead.
@@ -358,7 +400,18 @@ def make_archive(target_dir: Path, rel_paths: list[Path], dest: Path, use_zstd: 
             list_file.write_bytes(b"\0".join(p.as_posix().encode("utf-8") for p in rel_paths) + b"\0")
             with open(dest, "wb") as out_fh:
                 tar_rc, zstd_rc, _, tar_err, zstd_err = run_pipeline(
-                    ["tar", "-cf", "-", "-C", str(target_dir), "--null", "-T", str(list_file)],
+                    [
+                        "tar",
+                        "--exclude=CMakeCache.txt",
+                        "--exclude=CMakeFiles",
+                        "-cf",
+                        "-",
+                        "-C",
+                        str(target_dir),
+                        "--null",
+                        "-T",
+                        str(list_file),
+                    ],
                     ["zstd", "-q", "-3", "-T0"],
                     out_fh=out_fh,
                 )
@@ -371,7 +424,7 @@ def make_archive(target_dir: Path, rel_paths: list[Path], dest: Path, use_zstd: 
     else:
         with tarfile.open(dest, "w:gz", compresslevel=3) as tf:
             for rel in rel_paths:
-                tf.add(target_dir / rel, arcname=rel.as_posix())
+                tf.add(target_dir / rel, arcname=rel.as_posix(), filter=_exclude_cmake_state)
 
 
 def validate_tar_member(name: str) -> None:
@@ -565,6 +618,7 @@ def cmd_restore(repo_root: Path, args: argparse.Namespace, env: dict[str, str]) 
                     continue
                 size_mb = archive_path.stat().st_size / (1024 * 1024)
                 extract_archive(archive_path, target_dir, use_zstd)
+                prune_cmake_state(target_dir, args.target, args.profile)
                 elapsed = time.monotonic() - started
                 notice(f"restored {key} ({size_mb:.1f} MiB in {elapsed:.1f}s)")
                 return 0

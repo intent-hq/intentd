@@ -158,7 +158,6 @@ def generate():
         'on': {
             'push': {'branches': ['main'], 'paths': [
                 'Cargo.lock', '**/Cargo.toml', *NATIVE_PATHS,
-                'scripts/cargo-deps-cache.py',
                 '.github/workflows/release-cache.yml',
                 '.github/workflows/release-sitter.yml', 'scripts/*release*cache*.py', 'scripts/optional-intel-release.py',
             ]},
