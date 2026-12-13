@@ -1265,12 +1265,34 @@ pub fn compact_workspace_api_description(
 /// runtime. Specialist model options are spliced in AFTER the cut (the same
 /// [`inject_model_options`] block the full rendering uses), so the prompt
 /// copy carries them even though delegate continuation lines are dropped.
+#[cfg(test)]
 pub fn condensed_workspace_api_description(
     is_chief: bool,
     features: &AgentFeaturesSettings,
     model_options: &[SpecialistModelOptions],
 ) -> String {
-    let full = workspace_api_description(is_chief, features);
+    condense(
+        &workspace_api_description(is_chief, features),
+        model_options,
+    )
+}
+
+/// The condensed reference cut from the bridge's own
+/// description ([`workspace_api_description_for_bridge`]), so a sub-agent or
+/// the top-level Assistant is not shown methods its `ws` does not install.
+pub(crate) fn condensed_workspace_api_description_for_bridge(
+    is_chief: bool,
+    features: &AgentFeaturesSettings,
+    model_options: &[SpecialistModelOptions],
+    is_sub_agent: bool,
+) -> String {
+    condense(
+        &workspace_api_description_for_bridge(is_chief, features, is_sub_agent),
+        model_options,
+    )
+}
+
+fn condense(full: &str, model_options: &[SpecialistModelOptions]) -> String {
     let mut out = String::with_capacity(full.len() / 2);
     let mut in_api = false;
     for line in full.lines() {
