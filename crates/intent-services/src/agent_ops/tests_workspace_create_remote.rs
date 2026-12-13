@@ -421,19 +421,22 @@ async fn a_failed_start_keeps_the_workspace_and_reports_the_initial_agent() {
     assert_eq!(launched.len(), 1);
     let ws = launched[0].workspace_id.clone();
     let agent_id = launched[0].agent_id.clone();
+    assert_eq!(failure.data["code"], "launch-failed");
+    assert_eq!(failure.data["retryable"], false);
+    assert_eq!(failure.data["workspaceId"], ws.as_str());
     assert_eq!(
-        failure.data,
-        json!({
-            "code": "launch-failed",
-            "retryable": false,
-            "workspaceId": ws.as_str(),
-            "launch": { "agentId": agent_id.as_str(), "state": "failed" },
-            "cause": {
-                "code": "remote-launch-failed",
-                "message": "internal error: base ref write failed",
-            },
-        }),
+        failure.data["launch"],
+        json!({ "agentId": agent_id.as_str(), "state": "failed" })
     );
+    assert_eq!(
+        failure.data["cause"],
+        json!({
+            "code": "remote-launch-failed",
+            "message": "internal error: base ref write failed",
+        })
+    );
+    assert_eq!(failure.data["workspace"]["id"], ws.as_str());
+    assert_eq!(failure.data["initialAgent"]["id"], agent_id.as_str());
     assert!(
         failure.message.contains("Mac Studio"),
         "{}",

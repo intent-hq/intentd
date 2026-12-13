@@ -170,6 +170,10 @@ pub(crate) fn server_json(
     // `workspace.create { parentWorkspaceId }` and lineage access for
     // `ws.crossWorkspace.*`.
     capabilities["workspaceLineage"] = json!(1);
+    // Single-RPC workspace creation (§5.1 / §5.9): creation-time attachments,
+    // `importSession`, `prNumber`, `pullSourceBranch`, and `launch-failed`
+    // kept `workspace` / `initialAgent`.
+    capabilities["workspaceCreateAtomic"] = json!(1);
     // Only daemon-composed sends carry a cross-workspace sender
     // (`lineage_message` / `chief_message`, `fromWorkspaceId`; §5.17).
     capabilities["lineageSenderVerified"] = json!(1);

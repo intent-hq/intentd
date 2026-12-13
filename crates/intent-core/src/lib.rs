@@ -215,11 +215,12 @@ pub use model::{
     TaskStatus, TaskSubtask, TaskUpdateNoteStatusResult, TaskUpdateResult, TaskUpdateStatusResult,
     TokenUsage, TokenUsageCrossFilterRow, TokenUsageTotals, TopChangedFile, UsageCost, Workspace,
     WorkspaceActivity, WorkspaceAgentInfo, WorkspaceAgentSummary, WorkspaceAttention,
-    WorkspaceCreate, WorkspaceCreateInitialAgent, WorkspaceCreateOrigin,
-    WorkspaceCreateOriginRequest, WorkspaceCreateProposalOutcome, WorkspaceCreateResult,
-    WorkspaceDiskUsage, WorkspaceDisplayStatus, WorkspaceEventSummary, WorkspaceGitRoot,
-    WorkspaceGitRootSource, WorkspaceListFilter, WorkspaceSetupState, WorkspaceSetupStatus,
-    WorkspaceStatus, WorkspaceTask, WorkspaceTaskStats, WorkspaceUpdate,
+    WorkspaceCreate, WorkspaceCreateAttachment, WorkspaceCreateAttachmentKind,
+    WorkspaceCreateImportSession, WorkspaceCreateImportedSession, WorkspaceCreateInitialAgent,
+    WorkspaceCreateOrigin, WorkspaceCreateOriginRequest, WorkspaceCreateProposalOutcome,
+    WorkspaceCreateResult, WorkspaceDiskUsage, WorkspaceDisplayStatus, WorkspaceEventSummary,
+    WorkspaceGitRoot, WorkspaceGitRootSource, WorkspaceListFilter, WorkspaceSetupState,
+    WorkspaceSetupStatus, WorkspaceStatus, WorkspaceTask, WorkspaceTaskStats, WorkspaceUpdate,
     PROPOSAL_ORIGIN_NOT_RESOLVED, SUPPORTED_ASSET_MIME_TYPES,
 };
 pub use model::{
