@@ -943,6 +943,7 @@ pub(crate) fn is_auth_required_error(code: i64, message: &str) -> bool {
         .collect();
     normalized.contains("auth required")
         || normalized.contains("authentication required")
+        || normalized.contains("authentication failed")
         // Claude ACP wraps expired OAuth credentials in JSON-RPC -32603,
         // not 401. Match its explicit failure, not unrelated expired sessions.
         || normalized.contains(

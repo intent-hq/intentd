@@ -133,6 +133,10 @@ pub(crate) fn server_json(
     if intent_core::apps::APPS_PRIVILEGED {
         capabilities["intentAppsPrivileged"] = json!(1);
     }
+    // Daemon-side condensed timeline pagination (§5.5 / §7.1):
+    // `agent.getCondensedTimeline`, `agent.getCondensedGroup`, and
+    // `chat.subscribe { timeline: "condensed" }`.
+    capabilities["condensedTimeline"] = json!(1);
     // agent.importableSessions.list / agent.importSession (§5.5).
     capabilities["sessionImport"] = json!(1);
     // Conversation goal (§5.5): the `goal` session field, `agent.setGoal`,
@@ -166,6 +170,10 @@ pub(crate) fn server_json(
     // `workspace.create { parentWorkspaceId }` and lineage access for
     // `ws.crossWorkspace.*`.
     capabilities["workspaceLineage"] = json!(1);
+    // Single-RPC workspace creation (§5.1 / §5.9): creation-time attachments,
+    // `importSession`, `prNumber`, `pullSourceBranch`, and `launch-failed`
+    // kept `workspace` / `initialAgent`.
+    capabilities["workspaceCreateAtomic"] = json!(1);
     // Only daemon-composed sends carry a cross-workspace sender
     // (`lineage_message` / `chief_message`, `fromWorkspaceId`; §5.17).
     capabilities["lineageSenderVerified"] = json!(1);
@@ -295,7 +303,7 @@ fn connection_server_json(is_local: bool, version: &str) -> Value {
         std::env::consts::OS,
         std::env::consts::ARCH,
         version,
-        crate::BUILD_COMMIT,
+        crate::build_commit(),
         is_local,
     );
     #[cfg(feature = "repository-test-fixtures")]

@@ -23,6 +23,9 @@ struct FakeRuntime {
     responses: AtomicUsize,
     /// Prompts still to reject with a provider quota error, before output.
     quota_failures: AtomicUsize,
+    /// Optional custom JSON-RPC error for quota rejections (defaults to a
+    /// `rate_limit_error` payload when `None`).
+    quota_error: Mutex<Option<intent_acp::JsonRpcError>>,
     /// What a quota-rejected prompt streams before its error: assistant
     /// text and, optionally, one completed tool call's command.
     before_quota: Mutex<Option<(String, Option<String>)>>,
@@ -64,6 +67,7 @@ impl FakeRuntime {
             stops: AtomicUsize::new(0),
             responses: AtomicUsize::new(0),
             quota_failures: AtomicUsize::new(0),
+            quota_error: Mutex::new(None),
             before_quota: Mutex::new(None),
             exited: Mutex::new(None),
             final_stops: AtomicUsize::new(0),
@@ -153,13 +157,16 @@ impl AgentRuntime for FakeRuntime {
                     self.stream_before_quota(session_id, &text, command.as_deref());
                 }
                 self.entered.notify_one();
-                return Err(AcpError::Rpc(intent_acp::JsonRpcError {
-                    code: -32603,
-                    message: "Internal error".into(),
-                    data: Some(json!(
-                        "{\"type\":\"rate_limit_error\",\"message\":\"usage limit reached\"}"
-                    )),
-                }));
+                let rpc = self.quota_error.lock().unwrap().clone().unwrap_or_else(|| {
+                    intent_acp::JsonRpcError {
+                        code: -32603,
+                        message: "Internal error".into(),
+                        data: Some(json!(
+                            "{\"type\":\"rate_limit_error\",\"message\":\"usage limit reached\"}"
+                        )),
+                    }
+                });
+                return Err(AcpError::Rpc(rpc));
             }
             if self
                 .final_stops

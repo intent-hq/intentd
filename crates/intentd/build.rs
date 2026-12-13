@@ -38,16 +38,27 @@ fn emit_git_rerun_paths() {
     }
 }
 
+fn should_embed_git_head(profile: Option<&str>) -> bool {
+    profile == Some("release")
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed={BUILD_COMMIT_OVERRIDE}");
-    emit_git_rerun_paths();
 
-    let build_commit = std::env::var(BUILD_COMMIT_OVERRIDE)
+    let override_commit = std::env::var(BUILD_COMMIT_OVERRIDE)
         .ok()
-        .filter(|value| valid_commit(value))
-        .or_else(|| {
-            git_output(&["rev-parse", "--verify", "HEAD"]).filter(|value| valid_commit(value))
-        });
+        .filter(|value| valid_commit(value));
+
+    let build_commit = if let Some(commit) = override_commit {
+        Some(commit)
+    } else if should_embed_git_head(std::env::var("PROFILE").ok().as_deref()) {
+        // Watch git HEAD only for release builds so dev/CI test commits do not
+        // invalidate this crate's Cargo and sccache fingerprints.
+        emit_git_rerun_paths();
+        git_output(&["rev-parse", "--verify", "HEAD"]).filter(|value| valid_commit(value))
+    } else {
+        None
+    };
 
     if let Some(build_commit) = build_commit {
         println!("cargo:rustc-env={EMBEDDED_BUILD_COMMIT}={build_commit}");
@@ -56,7 +67,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::git_rerun_paths_with;
+    use super::{git_rerun_paths_with, should_embed_git_head};
 
     #[test]
     fn symbolic_head_watches_branch_ref_and_packed_refs() {
@@ -93,5 +104,12 @@ mod tests {
     #[test]
     fn missing_git_metadata_has_no_paths() {
         assert!(git_rerun_paths_with(|_| None).is_empty());
+    }
+
+    #[test]
+    fn git_head_stamping_is_release_only_by_default() {
+        assert!(should_embed_git_head(Some("release")));
+        assert!(!should_embed_git_head(Some("debug")));
+        assert!(!should_embed_git_head(None));
     }
 }

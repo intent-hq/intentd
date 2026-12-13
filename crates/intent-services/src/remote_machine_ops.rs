@@ -55,28 +55,34 @@ pub fn cloud_machine_key_account(provider: &str) -> String {
     format!("cloudMachines.{provider}.apiKey")
 }
 
-/// A new workspace's initial agent that waits for a new sandbox of its
-/// cloud home's entry, placed with no checkout, asks to work in the home
-/// checkout (nodes.md "The home checkout" 1): its start keeps that only
-/// when its sandbox becomes the home.
-pub(crate) fn share_new_cloud_home(
+/// A new workspace's initial agent placed without an explicit `checkout`
+/// shares the workspace's new home checkout (nodes.md "The home checkout" 1):
+/// - an exposed machine home on the same machine (`home.node_id == Some(view.node_id)`),
+/// - a cloud home whose entry matches the unlinked cloud agent (kept only when
+///   its sandbox becomes the home).
+///
+/// `explicit_checkout` is captured from the caller's `placement.checkout`
+/// before `admit_remote_initial_agent` consumes `plan.placement`.
+pub(crate) fn share_new_home(
     home: &intent_core::WorkspaceHome,
     plan: &mut crate::agent_ops::AgentCreatePlan,
+    explicit_checkout: bool,
 ) {
-    let explicit = plan
-        .placement
-        .as_ref()
-        .is_some_and(|placement| placement.checkout.is_some());
     let Some(view) = plan.remote.as_mut() else {
         return;
     };
-    if !explicit
-        && home.node_id.is_none()
+    if explicit_checkout {
+        return;
+    }
+    let shares_cloud = home.node_id.is_none()
         && view.is_cloud()
         && view.is_unlinked()
         && home.cloud_machine_id.is_some()
-        && view.placement.cloud_machine_id == home.cloud_machine_id
-    {
+        && view.placement.cloud_machine_id == home.cloud_machine_id;
+    let shares_machine = !view.is_cloud()
+        && !view.node_id.is_empty()
+        && home.node_id.as_deref() == Some(view.node_id.as_str());
+    if shares_cloud || shares_machine {
         view.home_checkout = Some(home.home_id.clone());
     }
 }
@@ -345,7 +351,8 @@ impl Services {
     }
 
     /// The workspace's setup script for its home checkout (nodes.md
-    /// "Workspace homes"): the repository's, else the workspace's.
+    /// "Workspace homes"): an execute-only `workspace.create` `setupScript`
+    /// override for this home, else the repository's, else the workspace's.
     ///
     /// # Errors
     ///
@@ -353,8 +360,11 @@ impl Services {
     pub async fn home_setup_command(
         &self,
         workspace_id: &WorkspaceId,
+        home_id: &intent_core::HomeId,
     ) -> Result<Option<intent_core::node_link::SetupCommand>> {
-        self.setup_command_with(workspace_id, None).await
+        let explicit = self.home_setups.setup_override(workspace_id, home_id);
+        self.setup_command_with(workspace_id, explicit.as_deref())
+            .await
     }
 
     async fn setup_command_with(
@@ -461,7 +471,9 @@ impl Services {
 
     /// Record the new workspace's home (when it has one), announce it and open it on its
     /// machine in the background (it opens again at the machine's next
-    /// bind when this fails).
+    /// bind when this fails). An execute-only `explicit_setup_script` from
+    /// `workspace.create` is kept in memory for this home's first open before
+    /// `open_home` can read it.
     ///
     /// # Errors
     ///
@@ -470,6 +482,7 @@ impl Services {
         &self,
         workspace_id: &WorkspaceId,
         home: Option<Box<intent_core::WorkspaceHome>>,
+        explicit_setup_script: Option<&str>,
     ) -> Result<()> {
         let Some(home) = home else {
             return Ok(());
@@ -479,6 +492,10 @@ impl Services {
         // the home"); a cloud home's start is its `starting` state.
         if home.node_id.is_some() {
             self.home_setups.opening(workspace_id, &home.home_id);
+        }
+        if let Some(script) = explicit_setup_script {
+            self.home_setups
+                .set_setup_override(workspace_id, &home.home_id, script);
         }
         self.publish_workspace_home_changed(workspace_id).await;
         let opener = self.clone();

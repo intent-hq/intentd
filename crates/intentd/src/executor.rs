@@ -128,8 +128,9 @@ pub(crate) fn reconcile_providers(
 pub(crate) struct ExecutorDeps {
     pub data_dir: PathBuf,
     /// Resolves the base of the agents' and workspace homes' work dirs
-    /// (`remoteAgents.workDir` / `INTENTD_EXECUTOR_WORK_DIR` / `~/.intentd/w`);
-    /// returning `Ok(None)` keeps checkouts in the data dir.
+    /// (`remoteAgents.workDir` / `INTENTD_EXECUTOR_WORK_DIR` /
+    /// `<workspace.worktreesLocation>/w` / `~/.intentd/w`); returning
+    /// `Ok(None)` keeps checkouts in the data dir.
     pub work_base: storage::WorkBaseResolver,
     /// This daemon's id: a bind must name it as `nodeId`.
     pub node_id: String,

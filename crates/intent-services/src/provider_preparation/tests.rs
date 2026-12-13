@@ -40,7 +40,7 @@ fn fixture_receipt(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(&package).unwrap();
     std::fs::write(
         package.join("package.json"),
-        r#"{"name":"pi-acp","version":"0.0.34","bin":"entry.js"}"#,
+        r#"{"name":"pi-acp","version":"0.0.36","bin":"entry.js"}"#,
     )
     .unwrap();
     std::fs::write(
@@ -58,7 +58,7 @@ fn fixture_receipt(dir: &Path) -> PathBuf {
     let receipt = dir.join("fixture-receipt.json");
     std::fs::write(
         &receipt,
-        serde_json::to_vec(&serde_json::json!({"root":root,"name":"pi-acp","version":"0.0.34"}))
+        serde_json::to_vec(&serde_json::json!({"root":root,"name":"pi-acp","version":"0.0.36"}))
             .unwrap(),
     )
     .unwrap();

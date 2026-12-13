@@ -124,6 +124,16 @@ async fn services_with_mode(
     mode: intent_core::settings_file::DaemonMode,
     tcp: Option<bool>,
 ) -> (Arc<Services>, Arc<SettingsRegistry>) {
+    services_with_config(dir, mode, tcp, "").await
+}
+
+/// [`services_with_mode`] with `extra` TOML after the `[daemon]` table.
+async fn services_with_config(
+    dir: &tempfile::TempDir,
+    mode: intent_core::settings_file::DaemonMode,
+    tcp: Option<bool>,
+    extra: &str,
+) -> (Arc<Services>, Arc<SettingsRegistry>) {
     use intent_core::settings_file::DaemonMode;
     let config_path = dir.path().join("config.toml");
     let wire = match mode {
@@ -131,7 +141,11 @@ async fn services_with_mode(
         DaemonMode::Node => "node",
         DaemonMode::Orchestrator => "orchestrator",
     };
-    std::fs::write(&config_path, format!("[daemon]\nmode = \"{wire}\"\n")).unwrap();
+    std::fs::write(
+        &config_path,
+        format!("[daemon]\nmode = \"{wire}\"\n{extra}"),
+    )
+    .unwrap();
     let store = Store::open(&dir.path().join("state.db")).await.unwrap();
     let registry = Arc::new(SettingsRegistry::load(config_path).unwrap());
     let services = Arc::new(
@@ -192,6 +206,78 @@ async fn daemon_mode_changes_only_over_the_local_socket() {
         let s = svc.clone();
         let read = as_daemon(async move { s.settings_get("daemon.mode".into()).await }).await;
         assert!(read.is_ok(), "reads stay open: {read:?}");
+    }
+}
+
+#[tokio::test]
+async fn whisper_orchestrator_opt_in_changes_only_over_the_local_socket() {
+    use intent_core::settings_file::{DaemonMode, WHISPER_ON_ORCHESTRATOR_SETTING as PATH};
+    for mode in [DaemonMode::Regular, DaemonMode::Orchestrator] {
+        for (tcp, allowed) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let dir = crate::test_support::test_tempdir("whisper-opt-in-seat");
+            let (svc, registry) = services_with_mode(&dir, mode, tcp).await;
+            let allowed_flag = || {
+                registry
+                    .snapshot()
+                    .effective
+                    .voice
+                    .whisper
+                    .allow_on_orchestrator
+            };
+            assert!(allowed_flag(), "defaults on: {mode:?} {tcp:?}");
+            let s = svc.clone();
+            let update = as_daemon(async move {
+                s.settings_update(json!([{ "path": PATH, "value": false }]))
+                    .await
+            })
+            .await;
+            if allowed {
+                assert!(update.is_ok(), "{mode:?} {tcp:?}: {update:?}");
+            } else {
+                assert!(
+                    matches!(&update, Err(Error::Forbidden(msg)) if msg.contains(PATH)),
+                    "{mode:?} {tcp:?}: {update:?}"
+                );
+            }
+            assert_eq!(allowed_flag(), !allowed, "{mode:?} {tcp:?}");
+            let s = svc.clone();
+            let reset = as_daemon(async move { s.settings_reset(PATH.into()).await }).await;
+            assert_eq!(reset.is_ok(), allowed, "reset {mode:?} {tcp:?}: {reset:?}");
+            assert!(allowed_flag(), "{mode:?} {tcp:?}");
+            let s = svc.clone();
+            let read = as_daemon(async move { s.settings_get(PATH.into()).await }).await;
+            assert!(read.is_ok(), "reads stay open: {read:?}");
+        }
+    }
+}
+
+/// A regular daemon always offers local Whisper, a node never does, and an
+/// orchestrator offers it by default and follows `voice.whisper.allowOnOrchestrator`.
+#[tokio::test]
+async fn local_whisper_follows_the_mode_and_the_orchestrator_opt_in() {
+    use intent_core::settings_file::DaemonMode;
+    for (mode, setting, offered) in [
+        (DaemonMode::Regular, None, true),
+        (DaemonMode::Regular, Some(false), true),
+        (DaemonMode::Regular, Some(true), true),
+        (DaemonMode::Orchestrator, None, true),
+        (DaemonMode::Orchestrator, Some(false), false),
+        (DaemonMode::Orchestrator, Some(true), true),
+        (DaemonMode::Node, None, false),
+        (DaemonMode::Node, Some(false), false),
+        (DaemonMode::Node, Some(true), false),
+    ] {
+        let dir = crate::test_support::test_tempdir("whisper-opt-in-mode");
+        let extra = match setting {
+            Some(v) => format!("[voice.whisper]\nallowOnOrchestrator = {v}\n"),
+            None => String::new(),
+        };
+        let (svc, _registry) = services_with_config(&dir, mode, Some(false), &extra).await;
+        assert_eq!(
+            WorkspaceApi::local_whisper_capability(svc.as_ref()),
+            offered && intent_voice::whisper::BUILT,
+            "{mode:?} setting {setting:?}"
+        );
     }
 }
 

@@ -113,6 +113,17 @@ impl NatsServer {
     ///
     /// When the server is required and missing, or does not start.
     pub async fn start() -> Option<Self> {
+        Self::start_with_config("").await
+    }
+
+    /// [`Self::start`] with `config` as the server's configuration file
+    /// (for example `authorization` with subject permissions). The command
+    /// line still sets the address, port and log.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::start`], or when the configuration cannot be written.
+    pub async fn start_with_config(config: &str) -> Option<Self> {
         let required = std::env::var(REQUIRE_NATS_ENV).as_deref() == Ok("1");
         let binary = match locate(
             std::env::var_os(NATS_SERVER_ENV),
@@ -125,7 +136,7 @@ impl NatsServer {
                 return None;
             }
         };
-        Some(Self::start_binary(&binary).await)
+        Some(Self::start_binary_with_config(&binary, config).await)
     }
 
     /// Start `binary` as above.
@@ -134,6 +145,10 @@ impl NatsServer {
     ///
     /// When the server cannot be spawned or does not start listening in time.
     pub async fn start_binary(binary: &Path) -> Self {
+        Self::start_binary_with_config(binary, "").await
+    }
+
+    async fn start_binary_with_config(binary: &Path, config: &str) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("intentd-nats-")
             .tempdir()
@@ -141,8 +156,14 @@ impl NatsServer {
         record_test_tempdir(dir.path());
         let stderr = std::fs::File::create(dir.path().join("stderr.log"))
             .expect("create the nats-server stderr file");
+        let mut command = Command::new(binary);
+        if !config.is_empty() {
+            let path = dir.path().join("nats-server.conf");
+            std::fs::write(&path, config).expect("write the nats-server configuration");
+            command.arg("--config").arg(path);
+        }
         let child = GuardedChild::spawn(
-            Command::new(binary)
+            command
                 .args(["--addr", "127.0.0.1", "--port", "-1"])
                 .arg("--ports_file_dir")
                 .arg(dir.path())

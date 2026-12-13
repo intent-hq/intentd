@@ -10947,6 +10947,8 @@ async fn worst_case_agent_list_row(
     row.turn_in_flight = true;
     row.last_stream_activity_at = Some(ts.clone());
     row.session_corrupted = true;
+    row.stop_reason_error_code = Some("quota-exceeded".into());
+    row.stop_reason_provider_id = Some("claude-code@profile-1".into());
     row.effective_permission_policy = Some("interactive".into());
     row.retired_at = Some(ts);
     row.cap_list_previews();
@@ -52341,6 +52343,7 @@ async fn models_list_codex_reports_warning_kind_only_for_known_causes() {
             Some(ModelWarningKind::PrerequisiteMissing),
             Some("prerequisite-missing"),
         ),
+        (Some(ModelWarningKind::AuthRequired), Some("auth-required")),
         (None, None),
     ] {
         let (_t, svc, _ws) = setup().await;

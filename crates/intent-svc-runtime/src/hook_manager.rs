@@ -9048,4 +9048,117 @@ mod tests {
         let row = svc.hook_get_op(&ws, &hook.hook_id).await.unwrap();
         assert_eq!(row["code"], json!(hook.code));
     }
+
+    /// Regression: a hook whose `ws.host.exec` requests a timeout near or
+    /// above the hook's eval budget (even when the child traps SIGTERM) must
+    /// cap `timeoutMs` against the remaining budget, reap within the reserve,
+    /// return `{ timedOut: true }`, and keep the hook scheduled instead of
+    /// evicting it with `javascript execution timed out`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_host_exec_with_large_timeout_returns_timed_out_and_keeps_hook_scheduled() {
+        let (_tmp, _root, svc, ws, owner) = setup().await;
+        let svc =
+            svc.with_hook_eval_timeout(intentd_test_support::test_timeout(Duration::from_secs(4)));
+        start_hook_jobs(&svc);
+        let code = r#"
+            if (!(hookState && hookState.armed)) {
+                return { dispatch: false, state: { armed: true } };
+            }
+            const run = await ws.host.exec({
+                command: "sh",
+                args: ["-c", "trap '' TERM; sleep 60"],
+                timeoutMs: 50_000,
+            });
+            if (run.timedOut) {
+                return { dispatch: false, state: { armed: true, timedOut: true } };
+            }
+            return { dispatch: true, message: "unexpected" };
+        "#;
+        let scheduled = svc
+            .hook_schedule_op(
+                &ws,
+                &owner,
+                &json!({
+                    "name": "slow-host-exec-bounded",
+                    "delayMs": 600_000,
+                    "code": code,
+                }),
+            )
+            .await
+            .expect("schedule armed hook");
+        let hook_id = HookId::from(scheduled["hook"]["hookId"].as_str().unwrap());
+        svc.hook_run_now_op(&ws, &hook_id).await.expect("runNow");
+        let after = wait_for_hook(&svc, &hook_id, |h| {
+            h.state == HookState::Evicted || (h.state == HookState::Scheduled && h.run_count >= 2)
+        })
+        .await;
+        assert_eq!(
+            after.state,
+            HookState::Scheduled,
+            "hook must stay scheduled instead of being evicted: last_error={:?}",
+            after.last_error
+        );
+        let state: Value = serde_json::from_str(after.last_state.as_deref().unwrap()).unwrap();
+        assert_eq!(state, json!({ "armed": true, "timedOut": true }));
+        assert!(
+            after
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("timed out")),
+            "active hook should record the exec timeout warning: {:?}",
+            after.last_error
+        );
+    }
+
+    /// Omitting `timeoutMs` on a slow `ws.host.exec` inside a bounded hook
+    /// must also inherit the remaining-budget ceiling rather than waiting
+    /// unbounded until the eval timer evicts the hook.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_host_exec_without_timeout_returns_timed_out_and_keeps_hook_scheduled() {
+        let (_tmp, _root, svc, ws, owner) = setup().await;
+        let svc =
+            svc.with_hook_eval_timeout(intentd_test_support::test_timeout(Duration::from_secs(4)));
+        start_hook_jobs(&svc);
+        let code = r#"
+            if (!(hookState && hookState.armed)) {
+                return { dispatch: false, state: { armed: true } };
+            }
+            const run = await ws.host.exec({
+                command: "sleep",
+                args: ["60"],
+            });
+            if (run.timedOut) {
+                return { dispatch: false, state: { armed: true, timedOut: true } };
+            }
+            return { dispatch: true, message: "unexpected" };
+        "#;
+        let scheduled = svc
+            .hook_schedule_op(
+                &ws,
+                &owner,
+                &json!({
+                    "name": "unbounded-host-exec-bounded",
+                    "delayMs": 600_000,
+                    "code": code,
+                }),
+            )
+            .await
+            .expect("schedule armed hook");
+        let hook_id = HookId::from(scheduled["hook"]["hookId"].as_str().unwrap());
+        svc.hook_run_now_op(&ws, &hook_id).await.expect("runNow");
+        let after = wait_for_hook(&svc, &hook_id, |h| {
+            h.state == HookState::Evicted || (h.state == HookState::Scheduled && h.run_count >= 2)
+        })
+        .await;
+        assert_eq!(
+            after.state,
+            HookState::Scheduled,
+            "hook must stay scheduled instead of being evicted: last_error={:?}",
+            after.last_error
+        );
+        let state: Value = serde_json::from_str(after.last_state.as_deref().unwrap()).unwrap();
+        assert_eq!(state, json!({ "armed": true, "timedOut": true }));
+    }
 }

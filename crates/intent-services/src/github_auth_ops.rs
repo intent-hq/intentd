@@ -268,6 +268,10 @@ pub(crate) async fn run_poll_loop(
     }
     owner.secrets.finish_operation().await;
     if let Err(error) = result {
+        owner.secrets.quarantine_forge_credential(
+            crate::settings::ForgeCredentialGroup::Github,
+            format!("GitHub poll worker failed: {error}"),
+        );
         tracing::warn!(%error, "GitHub poll worker failed; credential state may be unknown");
         // Do not synthesize an authorize/failure event from a worker panic.
         // Physical completion is now known, but skipped reconciliation is not.
@@ -437,21 +441,47 @@ async fn run_poll_algorithm(
 /// provenance marker) through the services secret-store seam
 /// (cache-coherent with `settings.*`, test-injectable).
 pub(crate) async fn delete_stored_token(secrets: &crate::settings::AsyncSecretStore) -> Result<()> {
-    secrets.delete(SECRET_ACCOUNT).await?;
+    let group = crate::settings::ForgeCredentialGroup::Github;
+    secrets.settle_forge_group(group).await?;
+    let mut expected_gen = secrets.forge_quarantine_generation(group);
+    let (token_result, token_timeout_gen) = secrets.delete_tracked(SECRET_ACCOUNT).await;
+    if let Some(gen) = token_timeout_gen {
+        expected_gen = gen;
+    }
+    token_result?;
     intent_sourcecontrol::cache_scope::invalidate_authorization();
-    secrets
-        .delete(crate::source_control_auth_ops::GITHUB_TOKEN_METHOD_ACCOUNT)
-        .await
+    let (marker_result, marker_timeout_gen) = secrets
+        .delete_tracked(crate::source_control_auth_ops::GITHUB_TOKEN_METHOD_ACCOUNT)
+        .await;
+    if let Some(gen) = marker_timeout_gen {
+        expected_gen = gen;
+    }
+    if let Err(err) = marker_result {
+        secrets.quarantine_forge_credential(
+            group,
+            format!("GitHub token provenance delete failed after token delete: {err}"),
+        );
+        return Err(err);
+    }
+    secrets.clear_forge_quarantine_if_generation(group, expected_gen);
+    Ok(())
 }
 
 /// Load the stored `sourceControl.github.token` for the gist identity proof
 /// (`github.identityProof.*`). Only the **stored** device-flow token counts —
 /// the env / `gh` fallbacks of the resolution chain are deliberately not
 /// consulted, so the proof is always made with the account the user signed
-/// in with. An absent or blank token is [`IdentityProofErrorKind::NotConnected`].
+/// in with. An absent, blank, or quarantined token is
+/// [`IdentityProofErrorKind::NotConnected`].
 pub(crate) async fn load_stored_token(
     secrets: &crate::settings::AsyncSecretStore,
 ) -> Result<String> {
+    if let Some(reason) =
+        secrets.forge_quarantine_reason(crate::settings::ForgeCredentialGroup::Github)
+    {
+        tracing::warn!(%reason, "refusing quarantined GitHub credential for identity proof");
+        return Err(Error::IdentityProof(IdentityProofErrorKind::NotConnected));
+    }
     secrets
         .load(SECRET_ACCOUNT)
         .await?

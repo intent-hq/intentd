@@ -8,13 +8,11 @@
 //! [`crate::one_shot_acp::run_one_shot_acp`]); this module owns only the
 //! structured result contract and the auth-verdict cache coupling.
 //!
-//! Unlike `completeOnce` (curated to `ACP_ONE_SHOT_PROVIDERS` because its
-//! *answer* is the product), the test prompt covers the whole catalog:
-//! every provider is driven through the same ACP adapter and launch args
+//! Like `completeOnce`, the test prompt covers the whole catalog: every
+//! provider is driven through the same ACP adapter and launch args
 //! (`build_provider_args`) that real agent sessions spawn, and only turn
 //! *completion* matters — so any adapter a live session can use, the probe
-//! can exercise. Providers outside the completeOnce set are intentionally
-//! best-effort: a provider whose adapter cannot complete a bare one-shot
+//! can exercise. A provider whose adapter cannot complete a bare one-shot
 //! turn surfaces a structured failure, never a wire error. `unsloth` opts
 //! out because its first prompt can trigger a long model download/load cycle.
 //!
@@ -70,32 +68,19 @@ fn failure_reason(err: &OneShotError) -> &'static str {
         | OneShotError::Exited(_)
         | OneShotError::Empty
         | OneShotError::InvalidEffort(_)
-        | OneShotError::ApplyEffort(_) => "error",
+        | OneShotError::ApplyEffort(_)
+        | OneShotError::Model(_)
+        | OneShotError::Executor(_) => "error",
     }
 }
 
-/// `agy acp` returns `stopReason: "end_turn"` even when the model request fails
-/// (for example an invalid `GEMINI_API_KEY`), streaming the failure as an
-/// `agent_message_chunk` starting with `⚠ agent executor error:`. Classify that
-/// output so `host.providerTestPrompt` rejects invalid keys instead of
-/// reporting `{ ok: true }`.
+/// Antigravity reports a failed model request as ordinary reply text
+/// ([`crate::one_shot_acp::executor_error`]). Classify it so
+/// `host.providerTestPrompt` rejects invalid keys instead of reporting
+/// `{ ok: true }`.
 fn antigravity_test_prompt_error(text: &str) -> Option<(&'static str, String)> {
-    let trimmed = text.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !(lower.starts_with("⚠ agent executor error:") || lower.starts_with("agent executor error:"))
-    {
-        return None;
-    }
-    let is_auth = lower.contains("api key not valid")
-        || lower.contains("api_key_invalid")
-        || lower.contains("invalid api key")
-        || lower.contains("authentication required")
-        || lower.contains("unauthenticated")
-        || lower.contains("permission_denied")
-        || lower.contains("error 401")
-        || lower.contains("error 403");
-    let reason = if is_auth { "auth-required" } else { "error" };
-    Some((reason, trimmed.to_owned()))
+    crate::one_shot_acp::executor_error(intent_providers::antigravity::PROVIDER_ID, text)
+        .map(|(auth, message)| (if auth { "auth-required" } else { "error" }, message))
 }
 
 /// A structured failure result: `{ ok: false, reason, message }`.

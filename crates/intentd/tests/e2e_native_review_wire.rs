@@ -201,7 +201,7 @@ impl FixtureMetadata {
             arch: std::env::consts::ARCH.into(),
             has_display: self.has_display,
             version: env!("CARGO_PKG_VERSION").into(),
-            build_commit: intent_transport::BUILD_COMMIT.map(str::to_owned),
+            build_commit: intent_transport::build_commit().map(str::to_owned),
             uptime_seconds: self.started.elapsed().as_secs(),
             local_ips: intent_transport::server::collect_local_ips(),
             tc_address: None,

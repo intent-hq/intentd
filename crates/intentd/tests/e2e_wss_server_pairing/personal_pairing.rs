@@ -204,7 +204,7 @@ async fn personal_pairing_reuses_uds_owner_member_guest_credentials_after_daemon
                 .is_some(),
             "daemon and sidecar must exit before restart"
         );
-        eprintln!("personal pairing restart round {run}: build={:?}, pid={}, TLS fingerprint preserved, same owner/member/guest credentials", intent_transport::BUILD_COMMIT, daemon.id());
+        eprintln!("personal pairing restart round {run}: build={:?}, pid={}, TLS fingerprint preserved, same owner/member/guest credentials", option_env!("INTENTD_EMBEDDED_BUILD_COMMIT"), daemon.id());
     }
     let rows: Vec<(String,)> = sqlx::query_as("SELECT token_hash FROM principal_credential")
         .fetch_all(store.read_pool())
@@ -294,7 +294,7 @@ async fn member_removal_real_uds_operation_rejects_old_devices_after_restart() {
         );
         assert_eq!(
             hello["result"]["server"]["buildCommit"].as_str(),
-            intent_transport::BUILD_COMMIT
+            option_env!("INTENTD_EMBEDDED_BUILD_COMMIT")
         );
         let info = uds_rpc(&socket, 1, "pairing.getSelfInfo", json!({})).await;
         let fp = info["result"]["fingerprint"].as_str().unwrap().to_owned();
@@ -367,6 +367,6 @@ async fn member_removal_real_uds_operation_rejects_old_devices_after_restart() {
         for token in tokens.into_iter().chain([TOKEN, guest_token]) {
             assert!(!log.contains(token), "daemon must not log credentials");
         }
-        eprintln!("member removal restart round {run}: build={:?}, pid={}, durable revocation rejects old WSS and tunnel bearers",intent_transport::BUILD_COMMIT,daemon.id());
+        eprintln!("member removal restart round {run}: build={:?}, pid={}, durable revocation rejects old WSS and tunnel bearers",option_env!("INTENTD_EMBEDDED_BUILD_COMMIT"),daemon.id());
     }
 }

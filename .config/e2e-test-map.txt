@@ -111,6 +111,10 @@ crates/intent-node-link/src/*                        intent-transport::lib     n
 crates/intent-core/src/remote_launch.rs              intentd::suite_e2e        e2e_remote_launch
 crates/intent-nodes/src/northflank*                  intentd::suite_e2e        e2e_remote_launch::cloud::northflank
 crates/intent-nodes/src/cloud*                       intentd::suite_e2e        e2e_remote_launch::cloud
+# ws.git.commit's reply (`savedTo`) is built by the binding and read from a
+# remote agent's turn.
+crates/intent-acp/src/mcp_server/bindings/git.rs     intentd::suite_e2e        e2e_remote_launch::push_on_commit
+crates/intent-acp/src/mcp_server/bindings/git.rs     intentd::suite_e2e        e2e_remote_launch::forge_push
 
 # The shared agent egress registry and the secret / exec bindings are proved
 # by the secret-value egress contract in intent-services.
@@ -189,6 +193,11 @@ crates/intent-services/src/auto_retire.rs             intentd-orchestrator::job_
 # The purge's lost-lease test (Postgres, two processes) lives in
 # intentd-orchestrator.
 crates/intent-services/src/retire.rs                  intentd-orchestrator::lifecycle_gates
+
+# The NATS event fabric between two orchestrator processes: the two-binary
+# e2e (owner and replica clients, a NATS outage) and the two-bus test.
+crates/intent-services/src/events/bus/*               intentd-orchestrator::replica_two_process_e2e  nats_events
+crates/intent-services/src/events/bus/*               intentd-orchestrator::nats_fabric
 
 # PR refresh and PR monitor jobs: the WSS PR-monitor suite (including the
 # adaptive automatic-refresh and monitor tier tests) drives both keyed jobs

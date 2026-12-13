@@ -6,12 +6,12 @@ guide first for the cross-package workflow (submodule PR → monorepo bump, conv
 commits). This file covers conventions specific to `packages/intentd`, the
 Rust backend daemon.
 
-**Assistant app guide:** a user-facing change updates the affected section of
+**Assistant app guide:**
 [`crates/intent-services/resources/assistant-app-guide.md`](crates/intent-services/resources/assistant-app-guide.md)
-in the same change, merging after any frontend PR it describes. Describe current behavior
-without app version numbers; merged behavior described this way is not unreleased. Do not
-promote unfinished or Labs-only features as normal options. Before opening a PR,
-record the affected guide section or explain why there is no user-help impact. Full rule:
+covers only major features and workflows. Update it for a new or removed major feature,
+or when a human asks; most changes need no guide edit and no "no user-help impact" note.
+Describe current behavior without app version numbers, and do not present Labs-only or
+unfinished features as normal options. Full rule:
 [root `AGENTS.md`](https://github.com/intent-hq/intent/blob/main/AGENTS.md).
 
 > **Merge permission**: never merge a PR or arm auto-merge without explicit permission

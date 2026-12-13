@@ -13,7 +13,7 @@ use intent_store::Store;
 use serde_json::{json, Value};
 
 use crate::settings_registry::{SettingsDocumentStore, SettingsWrite, StoredSettings};
-use crate::settings_store_follower::{poll_once, FollowOutcome};
+use crate::settings_store_follower::{poll_once, FollowOutcome, StoreSettingsFollower};
 use crate::{InMemorySecretStore, PreparedReloadAdmission, Services, SettingsRegistry};
 
 /// One shared in-memory document, as a tenant's row would be.
@@ -453,4 +453,85 @@ fn a_backend_secret_handle_writes_no_file_and_scopes_derived_stores() {
     let sibling = file.derived(dir.path().join("sibling.json"), "ignored");
     sibling.store("a", "b").unwrap();
     assert!(dir.path().join("sibling.json").exists());
+}
+
+/// A `settings:changed` on the bus, as another process's arrives over the
+/// NATS fabric.
+fn another_process_changed_settings(bus: &crate::EventBus, revision: u64) {
+    let _ = bus.publish_transient(&intent_store::NewEvent {
+        workspace_id: intent_core::WorkspaceId::from_string(String::new()),
+        timestamp: intent_core::now_iso(),
+        event_type: intent_core::events::SETTINGS_CHANGED.to_string(),
+        actor: crate::system_actor(),
+        session_id: None,
+        correlation_id: None,
+        parent_event_id: None,
+        metadata: None,
+        data: json!({ "changes": [], "revision": revision }),
+    });
+}
+
+/// Wait until `svc`'s registry holds `revision`.
+async fn holds_revision(svc: &Services, revision: u64) {
+    let registry = svc.settings_registry().unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+        async {
+            while registry.store_revision() != revision {
+                // timing-guard: poll interval while the follower adopts
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the follower never adopted revision {revision} (holds {})",
+            registry.store_revision()
+        )
+    });
+}
+
+/// A `settings:changed` on the bus wakes the follower: another process's
+/// write is adopted at once, with the poll an hour away.
+#[tokio::test]
+async fn a_settings_changed_event_wakes_the_follower_before_its_poll() {
+    let dir = crate::test_support::test_tempdir("settings-follower-wake");
+    let doc = MemoryDocument::default();
+    let (svc, bus) = tenant_services(&dir, &doc).await;
+    let mut follower =
+        StoreSettingsFollower::start(svc.clone(), std::time::Duration::from_secs(3600));
+
+    let other = registry(&doc);
+    other.apply(&set("git.autoCommit", json!(false))).unwrap();
+    another_process_changed_settings(&bus, 1);
+    holds_revision(&svc, 1).await;
+    assert_eq!(
+        svc.settings_registry().unwrap().get("git.autoCommit"),
+        Some(json!(false))
+    );
+
+    // A second change wakes it again: its own adoption's event did not
+    // leave it stuck.
+    other.apply(&set("git.autoCommit", json!(true))).unwrap();
+    another_process_changed_settings(&bus, 2);
+    holds_revision(&svc, 2).await;
+    follower.shutdown().await;
+}
+
+/// Without any event (no fabric, or one lost), the poll still adopts
+/// another process's write.
+#[tokio::test]
+async fn without_an_event_the_poll_still_adopts_another_writers_revision() {
+    let dir = crate::test_support::test_tempdir("settings-follower-poll");
+    let doc = MemoryDocument::default();
+    let (svc, _bus) = tenant_services(&dir, &doc).await;
+    let mut follower =
+        StoreSettingsFollower::start(svc.clone(), std::time::Duration::from_millis(50));
+
+    registry(&doc)
+        .apply(&set("git.autoCommit", json!(false)))
+        .unwrap();
+    holds_revision(&svc, 1).await;
+    follower.shutdown().await;
 }

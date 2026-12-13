@@ -68,6 +68,8 @@ pub(crate) fn validate_create_shape(input: &WorkspaceCreate) -> Result<()> {
         ("branch", nonblank(input.branch.as_deref())),
         ("worktreePath", nonblank(input.worktree_path.as_deref())),
         ("isRemote", input.is_remote == Some(true)),
+        ("prNumber", input.pr_number.is_some()),
+        ("pullSourceBranch", input.pull_source_branch == Some(true)),
     ];
     if let Some((name, _)) = git_only.iter().find(|(_, set)| *set) {
         return Err(invalid(format!(

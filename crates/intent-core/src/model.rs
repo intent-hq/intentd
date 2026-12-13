@@ -1635,8 +1635,20 @@ pub struct WorkspaceCreate {
     /// Validated and bounded by the service; persisted on the workspace row
     /// and returned as `Workspace.contextLinks`.
     pub context_links: Option<Vec<ContextLink>>,
+    /// Persisted PR number when no PR-kind `contextLinks` entry already supplies
+    /// one (§5.1, `workspaceCreateAtomic: 1`). Must be positive; disallowed with
+    /// `plainFolder: true`.
+    pub pr_number: Option<u64>,
+    /// When `true` on a local `skipIsolation: true` create (`!plainFolder`,
+    /// `!isNewRepo`), pull the source repository's branch before inserting the
+    /// workspace row (§5.1, `workspaceCreateAtomic: 1`). Not persisted.
+    pub pull_source_branch: Option<bool>,
     /// Initial agent payload (full shape; `prompt` also seeds the branch slug).
     pub initial_agent: Option<WorkspaceCreateInitialAgent>,
+    /// Import an existing provider session as the workspace's initial agent
+    /// inside this create op (§5.1, `workspaceCreateAtomic: 1`). Mutually
+    /// exclusive with `initialAgent`. Boxed to keep `WorkspaceCreate` compact.
+    pub import_session: Option<Box<WorkspaceCreateImportSession>>,
     /// Daemon-internal provenance echoed on the `workspace:created` event as
     /// `data.origin` (PROTOCOL §6.5). Never read from the wire
     /// (`#[serde(skip)]`) and never persisted: only in-process callers that
@@ -1726,11 +1738,66 @@ pub struct WorkspaceCreateInitialAgent {
     pub context_references: Option<serde_json::Value>,
     pub image_blocks: Option<serde_json::Value>,
     pub file_blocks: Option<serde_json::Value>,
+    /// Staged files/images to place into the new workspace's attachment
+    /// registry before the initial agent persists and starts its first turn
+    /// (§5.1, `workspaceCreateAtomic: 1`).
+    pub attachments: Option<Vec<WorkspaceCreateAttachment>>,
     pub metadata: Option<serde_json::Value>,
     /// Start the initial agent on another machine (the closed placement
     /// object of `agent.create`); omitted means local, `null` is `-32602`.
     #[serde(deserialize_with = "present_placement")]
     pub placement: Option<crate::placement::AgentPlacement>,
+}
+
+/// Whether a [`WorkspaceCreateAttachment`] becomes a canonical `fileBlocks`
+/// entry or a canonical `imageBlocks` entry on the initial turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkspaceCreateAttachmentKind {
+    #[default]
+    File,
+    Image,
+}
+
+/// One attachment carried inside `workspace.create` (§5.1,
+/// `workspaceCreateAtomic: 1`), placed into the new workspace's attachment
+/// registry before the initial agent starts its first turn.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WorkspaceCreateAttachment {
+    pub kind: WorkspaceCreateAttachmentKind,
+    pub file_name: String,
+    pub mime_type: Option<String>,
+    pub data: Option<String>,
+    pub source_path: Option<String>,
+    pub upload_id: Option<String>,
+}
+
+/// Wire input for `workspace.create`'s `importSession` (§5.1,
+/// `workspaceCreateAtomic: 1`): import an existing provider session as the
+/// workspace's initial agent and optionally send the first message with
+/// attachments in one RPC.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WorkspaceCreateImportSession {
+    pub provider: String,
+    pub session_id: String,
+    pub name: Option<String>,
+    pub prompt: Option<String>,
+    pub context_references: Option<serde_json::Value>,
+    pub image_blocks: Option<serde_json::Value>,
+    pub file_blocks: Option<serde_json::Value>,
+    pub attachments: Option<Vec<WorkspaceCreateAttachment>>,
+}
+
+/// Result summary for a `workspace.create { importSession }` (§5.1,
+/// `workspaceCreateAtomic: 1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCreateImportedSession {
+    pub session_id: String,
+    pub forked: bool,
+    pub message_count: usize,
 }
 
 /// A present `placement` must be the placement object: `null` is refused
@@ -1770,6 +1837,10 @@ pub struct WorkspaceCreateResult {
     pub workspace: Workspace,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_agent: Option<serde_json::Value>,
+    /// Outcome of `workspace.create { importSession }` (§5.1,
+    /// `workspaceCreateAtomic: 1`), paired with `initialAgent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_session: Option<WorkspaceCreateImportedSession>,
     /// What this request's wire `origin` did (PROTOCOL §5.1 "Proposal
     /// origin"): present whenever the request carried a well-formed
     /// `origin`, so a client knows the daemon handled the card and must not
@@ -4119,6 +4190,8 @@ pub const AGENT_LIST_ROW_KEYS: &[&str] = &[
     "digestTruncated",
     "stopReason",
     "stopReasonTimestamp",
+    "stopReasonErrorCode",
+    "stopReasonProviderId",
     "sessionCorrupted",
     "pendingDeleteAt",
     "retiredAt",
@@ -4838,6 +4911,17 @@ pub struct AgentSession {
     /// on both `AgentSession` and `AgentLite`; omitted when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason_timestamp: Option<String>,
+    /// Machine-readable terminal failure classification persisted alongside
+    /// `stop_reason` (currently `"quota-exceeded"` only; PROTOCOL §5.5). Set
+    /// alongside `stop_reason`, cleared wherever `stop_reason` clears (turn
+    /// begin, `agent.retry`), and omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason_error_code: Option<String>,
+    /// Exhausted provider or profile selection persisted alongside
+    /// `stop_reason_error_code` (PROTOCOL §5.5). Cleared wherever `stop_reason`
+    /// clears, and omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason_provider_id: Option<String>,
     /// Derived-on-emit corrupted/poisoned-session flag (monorepo#940): `true`
     /// when the session is parked in `error` AND the failure classifies as
     /// session-fatal (provider block or deterministic prompt rejection) or the
@@ -4968,6 +5052,8 @@ impl Default for AgentSession {
             metadata: None,
             stop_reason: None,
             stop_reason_timestamp: None,
+            stop_reason_error_code: None,
+            stop_reason_provider_id: None,
             session_corrupted: false,
             pending_delete_at: None,
             retired_at: None,
@@ -5519,6 +5605,16 @@ pub struct AgentLite {
     /// Top-level `stopReasonTimestamp`; omitted when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason_timestamp: Option<String>,
+    /// Machine-readable failure classification; see
+    /// [`AgentSession::stop_reason_error_code`]. Top-level
+    /// `stopReasonErrorCode`; omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason_error_code: Option<String>,
+    /// Exhausted provider/profile selection; see
+    /// [`AgentSession::stop_reason_provider_id`]. Top-level
+    /// `stopReasonProviderId`; omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason_provider_id: Option<String>,
     /// Derived-on-emit corrupted/poisoned-session flag (monorepo#940); see
     /// [`AgentSession::session_corrupted`]. Overlaid by the service projection
     /// (`agent.list`/`agent.get`); omitted from the wire when `false`.
@@ -5732,6 +5828,8 @@ impl AgentLite {
             file_blocks: session.file_blocks,
             stop_reason: session.stop_reason,
             stop_reason_timestamp: session.stop_reason_timestamp,
+            stop_reason_error_code: session.stop_reason_error_code,
+            stop_reason_provider_id: session.stop_reason_provider_id,
             session_corrupted: session.session_corrupted,
             pending_delete_at: session.pending_delete_at,
             using_earlier_profile_settings: false,
@@ -6352,17 +6450,32 @@ pub struct GitPullResult {
 }
 
 /// `git.agentCommit` service result (the `ok` flag is added by the transport).
-/// Mirrors the TS `ws.git.agentCommit` payload `{ hash, files, fileCount }`.
+/// Mirrors the TS `ws.git.agentCommit` payload `{ hash, files, fileCount }`;
+/// only the agent-facing `ws.git.commit` reply also carries `savedTo`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitAgentCommitResult {
     pub hash: String,
     pub files: Vec<String>,
     pub file_count: i64,
-    /// A remote agent's commit only: whether its machine pushed the commit
-    /// to the backend before answering.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pushed: Option<bool>,
+    /// Where the commit was when the helper answered.
+    pub saved_to: CommitSavedTo,
+}
+
+/// Where `ws.git.commit` left the commit. None of these is the forge: the
+/// helper never pushes to the GitHub or GitLab branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommitSavedTo {
+    /// A local agent's commit: it is in the workspace's checkout on the
+    /// backend.
+    Workspace,
+    /// The machine copied it to the workspace's store on the backend (the
+    /// agent's `head` ref).
+    WorkspaceStore,
+    /// That copy failed or ran out of time: only the agent's checkout on
+    /// its machine has the commit.
+    MachineOnly,
 }
 
 /// `git.checkMergeConflicts` result, mirroring the TS `ws.git.checkMergeConflicts`

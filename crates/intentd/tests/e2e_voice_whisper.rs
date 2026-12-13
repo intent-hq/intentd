@@ -1,7 +1,9 @@
 //! Local Whisper over the wire on a spawned daemon (§5.41): hello advertises
 //! `localWhisper`, `voice.whisperModels.*` report and manage model files in
 //! `INTENTD_WHISPER_MODELS_DIR`, and `voice.transcribe { provider: "whisper" }`
-//! fails with the documented codes until a usable model is on disk.
+//! fails with the documented codes until a usable model is on disk. An
+//! orchestrator serves it by default unless `voice.whisper.allowOnOrchestrator`
+//! is turned off.
 //!
 //! With `INTENT_WHISPER_E2E_MODEL` (the real `ggml-tiny.bin`) and
 //! `INTENT_WHISPER_E2E_WAV` (16-bit speech WAV) set, the last leg transcribes
@@ -226,6 +228,115 @@ async fn local_whisper_models_and_transcribe_over_the_wire() {
             std::fs::write(out, serde_json::to_string_pretty(&reply).unwrap()).unwrap();
         }
         eprintln!("whisper transcript: {text}");
+    }
+
+    let _ = daemon.kill_tree();
+}
+
+async fn hello(socket: &Path, id: i64) -> Value {
+    uds_rpc(
+        socket,
+        id,
+        "client.hello",
+        json!({ "clientId": "whisper-e2e", "name": "E2E", "capabilities": {} }),
+    )
+    .await
+}
+
+async fn set_orchestrator_opt_in(socket: &Path, id: i64, value: bool) {
+    let update = uds_rpc(
+        socket,
+        id,
+        "settings.update",
+        json!({ "changes": [{ "path": "voice.whisper.allowOnOrchestrator", "value": value }] }),
+    )
+    .await;
+    assert!(update.get("error").is_none(), "{update}");
+}
+
+#[track_caller]
+fn assert_orchestrator_refusal(reply: &Value) {
+    assert_eq!(reply["error"]["code"], -32003, "{reply}");
+    assert_eq!(
+        reply["error"]["data"]["code"], "orchestrator-mode",
+        "{reply}"
+    );
+    assert!(
+        reply
+            .to_string()
+            .contains("voice.whisper.allowOnOrchestrator"),
+        "the refusal names the setting: {reply}"
+    );
+}
+
+/// An orchestrator advertises and serves local Whisper by default, and reads
+/// `voice.whisper.allowOnOrchestrator` live in both directions so the owner
+/// can turn it off or back on without a restart.
+/// `INTENT_WHISPER_ORCHESTRATOR_E2E_OUT` receives the replies of each step.
+#[tokio::test]
+async fn orchestrator_serves_local_whisper_by_default_and_honors_opt_out() {
+    if !intent_voice::whisper::BUILT {
+        eprintln!("skipping: built without local-whisper");
+        return;
+    }
+    #[cfg(unix)]
+    let dir = common::test_tempdir_in("/tmp", "itd-whisper-orch-");
+    #[cfg(windows)]
+    let dir = common::test_tempdir("itd-whisper-orch-");
+    let models_dir: PathBuf = dir.path().join("models");
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[daemon]\nmode = \"orchestrator\"\n",
+    )
+    .unwrap();
+    let mut daemon = spawn_daemon(dir.path(), &models_dir);
+    let socket = dir.path().join("intentd.sock");
+    common::await_daemon_listening(daemon.child_mut(), &socket, &dir.path().join("daemon.log"))
+        .await;
+
+    // On by default: capability advertised, and both doors are open.
+    let hello_on = hello(&socket, 1).await;
+    let server = &hello_on["result"]["server"];
+    assert_eq!(server["daemonMode"], "orchestrator", "{hello_on}");
+    assert_eq!(server["capabilities"]["localWhisper"], 1, "{hello_on}");
+    let list_on = uds_rpc(&socket, 2, "voice.whisperModels.list", json!({})).await;
+    assert_eq!(list_on["result"]["selected"], "base", "{list_on}");
+    assert_eq!(row(&list_on, "base")["state"], "absent", "{list_on}");
+    let transcribe_on = transcribe(&socket, 3, &silence_wav(), "audio/wav").await;
+    assert_eq!(
+        transcribe_on["error"]["data"]["code"], "voice-whisper-model-missing",
+        "{transcribe_on}"
+    );
+
+    // The owner turns it off over the local socket: refused without a restart.
+    set_orchestrator_opt_in(&socket, 4, false).await;
+    let hello_off = hello(&socket, 5).await;
+    assert!(
+        hello_off["result"]["server"]["capabilities"]["localWhisper"].is_null(),
+        "{hello_off}"
+    );
+    let list_off = uds_rpc(&socket, 6, "voice.whisperModels.list", json!({})).await;
+    assert_orchestrator_refusal(&list_off);
+    let transcribe_off = transcribe(&socket, 7, &silence_wav(), "audio/wav").await;
+    assert_orchestrator_refusal(&transcribe_off);
+
+    // Turning it back on opens both doors again.
+    set_orchestrator_opt_in(&socket, 8, true).await;
+    let hello_back_on = hello(&socket, 9).await;
+    assert_eq!(
+        hello_back_on["result"]["server"]["capabilities"]["localWhisper"], 1,
+        "{hello_back_on}"
+    );
+    let list_back_on = uds_rpc(&socket, 10, "voice.whisperModels.list", json!({})).await;
+    assert_eq!(list_back_on["result"]["selected"], "base", "{list_back_on}");
+
+    if let Some(out) = std::env::var_os("INTENT_WHISPER_ORCHESTRATOR_E2E_OUT") {
+        let report = json!({
+            "defaultOn": { "hello": hello_on["result"]["server"], "list": list_on, "transcribe": transcribe_on },
+            "turnedOff": { "hello": hello_off["result"]["server"], "list": list_off, "transcribe": transcribe_off },
+            "backOn": { "hello": hello_back_on["result"]["server"], "list": list_back_on },
+        });
+        std::fs::write(out, serde_json::to_string_pretty(&report).unwrap()).unwrap();
     }
 
     let _ = daemon.kill_tree();

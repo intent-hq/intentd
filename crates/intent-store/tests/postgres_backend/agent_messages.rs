@@ -1674,3 +1674,110 @@ message_test!(split_append_moves_staged_bodies, |store, tenant| {
         json!([{ "type": "text", "text": "before" }, heavy])
     );
 });
+
+message_test!(
+    timeline_meta_write_echo_and_request_lookup,
+    |store, tenant| {
+        let a1 = agent("a1");
+        let c1 = agent("c1");
+        store
+            .append_agent_message(
+                &a1,
+                "user",
+                &json!([{"type":"text","text": format!("Check CI for {tenant}")}]),
+                "2026-04-02T00:00:00Z",
+            )
+            .await
+            .unwrap();
+        store
+            .append_agent_message_with_metadata(
+                &a1,
+                "user",
+                &json!([{"type":"text","text":"Hook fired"}]),
+                Some(&json!({"type":"hook_wake","hookId":"h1","hookName":"CI Poll","reason":"dispatched"})),
+                "2026-04-02T00:00:05Z",
+            )
+            .await
+            .unwrap();
+        store
+            .append_agent_message(
+                &a1,
+                "assistant",
+                &json!([{"type":"text","text":"Rate limit exceeded"}]),
+                "2026-04-02T00:00:08Z",
+            )
+            .await
+            .unwrap();
+        store
+            .append_agent_message(
+                &a1,
+                "system",
+                &json!([{"type":"text","text":"Provider error: Rate limit exceeded","meta":{"kind":"turn-failure"}}]),
+                "2026-04-02T00:00:09Z",
+            )
+            .await
+            .unwrap();
+        store
+            .append_agent_message_with_metadata(
+                &c1,
+                "user",
+                &json!([{"type":"text","text":"Parent instruction"}]),
+                Some(
+                    &json!({"type":"agent_message","fromAgentId":"a1","fromAgentName":"Agent a1"}),
+                ),
+                "2026-04-02T00:00:10Z",
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(store.ensure_agent_timeline_meta(&a1).await.unwrap(), 0);
+        let metas = store
+            .get_agent_timeline_meta_range(&a1, 0, 3)
+            .await
+            .unwrap();
+        assert_eq!(metas.len(), 4);
+        assert_eq!(
+            metas[0].entry_kind,
+            intent_core::condensed_timeline::TimelineEntryKind::Request
+        );
+        assert_eq!(
+            metas[1].entry_kind,
+            intent_core::condensed_timeline::TimelineEntryKind::AutoHook
+        );
+        assert!(metas[2].has_flag(intent_core::condensed_timeline::timeline_flags::IS_FAILURE_ECHO));
+        assert_eq!(
+            metas[3].entry_kind,
+            intent_core::condensed_timeline::TimelineEntryKind::NoticeTurnFailure
+        );
+
+        let reqs = store
+            .find_agent_timeline_request_seqs_before(&a1, 4, 10)
+            .await
+            .unwrap();
+        assert_eq!(reqs, vec![0]);
+        assert_eq!(
+            store
+                .find_agent_timeline_next_request_seq(&a1, 0)
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            store
+                .find_agent_timeline_next_request_seq(&a1, 1)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let c1_metas = store
+            .get_agent_timeline_meta_range(&c1, 0, 0)
+            .await
+            .unwrap();
+        assert_eq!(c1_metas.len(), 1);
+        assert_eq!(
+            c1_metas[0].entry_kind,
+            intent_core::condensed_timeline::TimelineEntryKind::ParentRequest
+        );
+    }
+);

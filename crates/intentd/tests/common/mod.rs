@@ -746,6 +746,12 @@ pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Pat
     if !resume_is_caller_owned {
         cmd.env(RESUME_ON_START_TEST_DEFAULT_ENV, "off");
     }
+    let prewarm_is_caller_owned = cmd.get_envs().any(|(key, value)| {
+        key == std::ffi::OsStr::new(PROVIDER_DISCOVERY_PREWARM_TEST_ENV) && value.is_some()
+    });
+    if !prewarm_is_caller_owned {
+        cmd.env(PROVIDER_DISCOVERY_PREWARM_TEST_ENV, "off");
+    }
     intentd_test_support::apply_test_egress(cmd);
     clear_inherited_git_config(cmd);
     let gh_config_dir = data_dir.join("gh-config");
@@ -1052,6 +1058,20 @@ pub const RESUME_ON_START_TEST_DEFAULT_ENV: &str =
 /// reset; call on every boot that should resume.
 pub fn opt_into_resume_on_start(cmd: &mut std::process::Command) {
     cmd.env(RESUME_ON_START_TEST_DEFAULT_ENV, "on");
+}
+
+/// Daemon env seam (defined in `intent_services`, read in `intentd` `main.rs`;
+/// an invalid value fails daemon startup) governing post-bind startup
+/// prewarming of provider discovery caches. [`hermetic_fixture_identity`] pins
+/// it to `off` for every fixture daemon so unrelated e2e suites do not spawn
+/// background CLI probes or race with mutable fake binaries.
+pub const PROVIDER_DISCOVERY_PREWARM_TEST_ENV: &str =
+    intent_services::PROVIDER_DISCOVERY_PREWARM_TEST_ENV;
+
+/// Opt a fixture daemon back into post-bind startup provider discovery
+/// prewarming. Survives a later [`hermetic_fixture_identity`] reset.
+pub fn opt_into_provider_discovery_prewarm(cmd: &mut std::process::Command) {
+    cmd.env(PROVIDER_DISCOVERY_PREWARM_TEST_ENV, "on");
 }
 
 /// The pinned-TLS WebSocket client stream type shared by the WSS e2e suites.

@@ -84,10 +84,11 @@ impl WorkspaceApiDocsV1 {
     pub(crate) fn condensed(inputs: &WorkspaceApiDocsInputs<'_>) -> String {
         Self::shape(
             inputs,
-            tools::condensed_workspace_api_description(
+            tools::condensed_workspace_api_description_for_bridge(
                 inputs.is_chief,
                 inputs.features,
                 inputs.model_options,
+                inputs.is_sub_agent,
             ),
         )
     }
@@ -96,8 +97,11 @@ impl WorkspaceApiDocsV1 {
 impl WorkspaceApiDocs for WorkspaceApiDocsV1 {
     fn tool_description(&self, inputs: &WorkspaceApiDocsInputs<'_>) -> String {
         if inputs.truncating_provider {
-            let compact =
-                tools::compact_workspace_api_description(inputs.is_chief, inputs.features);
+            let compact = tools::compact_workspace_api_description(
+                inputs.is_chief,
+                inputs.features,
+                inputs.is_sub_agent,
+            );
             if inputs.plain_folder {
                 tools::plain_folder_description(&compact)
             } else {

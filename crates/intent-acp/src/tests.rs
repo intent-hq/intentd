@@ -3398,7 +3398,7 @@ mod mcp_tests {
                     hash: "deadbeef".to_string(),
                     files: vec!["a.txt".to_string()],
                     file_count: 1,
-                    pushed: None,
+                    saved_to: intent_core::CommitSavedTo::Workspace,
                 })
             })
         }
@@ -11778,6 +11778,8 @@ mod wsapi4_bindings_tests {
             file_blocks: None,
             stop_reason: None,
             stop_reason_timestamp: None,
+            stop_reason_error_code: None,
+            stop_reason_provider_id: None,
             session_corrupted: false,
             pending_delete_at: None,
             using_earlier_profile_settings: false,
@@ -15569,6 +15571,8 @@ mod workspace_apply_proposal_tests {
             file_blocks: None,
             stop_reason: None,
             stop_reason_timestamp: None,
+            stop_reason_error_code: None,
+            stop_reason_provider_id: None,
             session_corrupted: false,
             pending_delete_at: None,
             using_earlier_profile_settings: false,
@@ -15720,6 +15724,7 @@ mod workspace_apply_proposal_tests {
                         "name": "Coordinator",
                         "notificationsMuted": false,
                     })),
+                    imported_session: None,
                     proposal_origin: None,
                     notice: None,
                     initial_agent_launch_failure: None,

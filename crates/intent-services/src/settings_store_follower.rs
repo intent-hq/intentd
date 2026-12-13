@@ -11,8 +11,12 @@
 //! newer (the registry holds the revision it wrote), so there is no
 //! self-write guard to keep.
 //!
-//! Today one process owns a tenant, so nothing else writes its document;
-//! the follower is what lets a later replica see another replica's writes.
+//! The poll is the fallback. Every write publishes `settings:changed`, and
+//! on an orchestrator with the NATS fabric every process of the tenant gets
+//! the other processes' events, so the follower also polls as soon as one
+//! (or a [`Delivery::Lagged`] that may have hidden one) reaches its bus:
+//! another process's change lands in well under one interval. Without the
+//! fabric, or when an event is lost, the next poll still brings it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,10 +25,12 @@ use intent_core::Result;
 use tokio::task::JoinHandle;
 
 use crate::config_watcher::PreparedReloadAdmission;
+use crate::events::{Delivery, Subscription, SubscriptionFilter};
 use crate::settings_registry::{SettingsChanged, SettingsRegistry};
 use crate::Services;
 
-/// How often the orchestrator re-reads a tenant's settings revision.
+/// How often the orchestrator re-reads a tenant's settings revision when no
+/// `settings:changed` wakes it first: the fallback.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// What one [`poll_once`] did.
@@ -111,12 +117,16 @@ pub struct StoreSettingsFollower {
 }
 
 impl StoreSettingsFollower {
-    /// Follow `services`' settings every `interval`. A file-backed (or
+    /// Follow `services`' settings: on each `settings:changed` on its bus,
+    /// and every `interval` without one. A file-backed (or
     /// missing) registry has nothing to follow: the task ends at once.
     #[must_use]
     pub fn start(services: Services, interval: Duration) -> Self {
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        let task = intent_core::spawn_daemon(follow(services, interval, stopped));
+        // Subscribed before the task runs: a change published right after
+        // the start still wakes it.
+        let changes = settings_changes(&services);
+        let task = intent_core::spawn_daemon(follow(services, interval, changes, stopped));
         Self {
             stop,
             task: Some(task),
@@ -167,6 +177,7 @@ impl Drop for StoreSettingsFollower {
 async fn follow(
     services: Services,
     interval: Duration,
+    mut changes: Option<Subscription>,
     mut stopped: tokio::sync::watch::Receiver<bool>,
 ) {
     if store_registry(&services).is_none() {
@@ -177,10 +188,13 @@ async fn follow(
             biased;
             _ = stopped.changed() => return,
             () = tokio::time::sleep(interval) => {}
+            () = next_change(&mut changes) => {}
         }
         if *stopped.borrow() {
             return;
         }
+        // One poll answers every change queued so far.
+        drain(&mut changes);
         let admission = PreparedReloadAdmission::new(stopped.clone());
         match poll_once(&services, admission).await {
             Ok(FollowOutcome::Current) => {}
@@ -191,5 +205,44 @@ async fn follow(
                 tracing::warn!(%error, "settings follow-up failed; keeping last-good settings");
             }
         }
+    }
+}
+
+/// `settings:changed` on `services`' bus: this process's own writes and
+/// adoptions too (their poll finds the registry current), and every other
+/// process's on a networked fabric. `None` without a bus.
+fn settings_changes(services: &Services) -> Option<Subscription> {
+    services.event_bus.as_ref().map(|bus| {
+        bus.subscribe(SubscriptionFilter {
+            event_types: vec![intent_core::events::SETTINGS_CHANGED.to_string()],
+            ..Default::default()
+        })
+    })
+}
+
+/// Resolves when `changes` has a `settings:changed` or a lag marker (it may
+/// have dropped one). Pends forever without a bus or once the bus is gone,
+/// leaving the poll.
+async fn next_change(changes: &mut Option<Subscription>) {
+    let Some(subscription) = changes.as_mut() else {
+        return std::future::pending().await;
+    };
+    loop {
+        match subscription.recv_delivery().await {
+            Some(Delivery::Batch(_) | Delivery::Lagged(_)) => return,
+            Some(_) => {}
+            None => {
+                *changes = None;
+                return std::future::pending().await;
+            }
+        }
+    }
+}
+
+/// Drop the deliveries already queued on `changes`: the poll about to run
+/// reads past all of them.
+fn drain(changes: &mut Option<Subscription>) {
+    if let Some(subscription) = changes.as_mut() {
+        while subscription.try_recv_delivery().is_some() {}
     }
 }

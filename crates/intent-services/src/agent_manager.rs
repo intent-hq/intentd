@@ -4388,6 +4388,16 @@ impl AgentManager {
 
     /// Live `unsloth` agents per model they were spawned on, leaving out
     /// `except`.
+    /// The endpoint of a ready managed Unsloth server for `repo_id`, for a
+    /// launch with no agent behind it (a quick action); `None` when none is
+    /// ready. Never starts one or makes room.
+    pub(crate) async fn ready_unsloth_endpoint(
+        &self,
+        repo_id: &str,
+    ) -> Result<Option<intent_providers::UnslothEndpoint>> {
+        self.unsloth.ready_endpoint(repo_id).await
+    }
+
     pub(crate) fn unsloth_agents_by_model(
         &self,
         except: Option<&AgentId>,
@@ -4653,68 +4663,18 @@ impl AgentManager {
             );
         }
 
+        crate::provider_launch::check_provider_cli_for_spawn(
+            &self.services,
+            opts.provider,
+            opts.provider_binary,
+            opts.profile_env,
+        )
+        .await?;
         // For pi, MCP delivery rides a bundled pi extension: pi-acp has no
         // MCP CLI flag and does not wire `session/new` `mcpServers` into the
         // pi process, so the spawn env routes pi-acp's pi spawn through a
         // wrapper script adding `-e <extension>` (PI_ACP_PI_COMMAND) and the
         // extension dials the same bridge endpoint (INTENTD_MCP_BRIDGE_ADDR).
-        //
-        // Fail fast before spawning when the `pi` CLI the wrapper would exec
-        // is missing or known-too-old for the pinned pi-acp adapter
-        // (monorepo#1662) — a clear error instead of a silent hang. The probe
-        // is blocking (subprocess, ≤3s budget), so it runs off the runtime.
-        if opts.provider.mcp_via_pi_extension {
-            let status = tokio::task::spawn_blocking(crate::pi_cli::probe_pi_cli)
-                .await
-                .map_err(|e| Error::Internal(format!("pi CLI probe task failed: {e}")))?;
-            crate::pi_cli::check_pi_cli_for_spawn(&status)?;
-        }
-        // Refuse the Grok agent host channel posing as `cursor-agent` (its
-        // `--version` answers `grok …`). Blocking probe (≤3s), off the runtime.
-        if opts.provider.id == "cursor" {
-            // A `providers.paths.cursor` override that is the Grok agent host
-            // is refused with the discovery row's reason — never replaced by
-            // another `cursor-agent` found on PATH.
-            let override_path = self
-                .services
-                .effective_settings()
-                .providers
-                .paths
-                .get("cursor")
-                .cloned();
-            crate::cursor_cli::check_cursor_override_for_spawn(override_path.as_deref())?;
-            let binary = opts.provider_binary.map(Path::to_path_buf);
-            let status = tokio::task::spawn_blocking(move || match binary {
-                Some(path) => crate::cursor_cli::probe_cursor_cli_at(Some(path)),
-                None => crate::cursor_cli::probe_cursor_cli(override_path.as_deref()),
-            })
-            .await
-            .map_err(|e| Error::Internal(format!("Cursor CLI probe task failed: {e}")))?;
-            crate::cursor_cli::check_cursor_cli_for_spawn(&status)?;
-        }
-        // DeepSeek Harness: refuse a `dsh` that is not DSH, or one whose
-        // composed profile would still upload sessions (`dsh_cli`), judged
-        // under this launch's profile overlay. Blocking probe; cached.
-        if opts.provider.id == intent_providers::dsh::PROVIDER_ID {
-            let override_path = self
-                .services
-                .effective_settings()
-                .providers
-                .paths
-                .get(intent_providers::dsh::PROVIDER_ID)
-                .cloned();
-            let binary = opts
-                .provider_binary
-                .map(Path::to_path_buf)
-                .or_else(|| crate::provider_models::dsh_binary(override_path.as_deref()));
-            let profile = opts.profile_env.cloned();
-            let status = tokio::task::spawn_blocking(move || {
-                crate::dsh_cli::probe_dsh_cli_at(binary, profile.as_ref())
-            })
-            .await
-            .map_err(|e| Error::Internal(format!("DSH CLI probe task failed: {e}")))?;
-            crate::dsh_cli::check_dsh_cli_for_spawn(&status)?;
-        }
         let pi_extension = pi_extension_delivery(opts.provider, &config_dir)?;
 
         // For providers that consume MCP servers from the ACP session setup
@@ -9824,6 +9784,10 @@ impl AgentManager {
                 Some(_) => Value::String(ts.clone()),
                 None => Value::Null,
             };
+            if reason.is_none() {
+                data["stopReasonErrorCode"] = Value::Null;
+                data["stopReasonProviderId"] = Value::Null;
+            }
         }
         let event = NewEvent {
             workspace_id: workspace_id.clone(),
@@ -13842,27 +13806,8 @@ impl AgentManager {
         if let Some(npx) = resolved.npx_fallback_binary.clone() {
             if !self.contains(agent_id) {
                 boxed_await(|| crate::npx_cli::check_npx_version(&npx)).await?;
-                // A provider CLI run from its npm package (OpenCode, Grok, ...)
-                // is a stub until its install script runs: drop a cached
-                // install left unfinished so this launch installs it again.
-                if let Some(package) = resolved
-                    .npx_fallback_package
-                    .filter(|p| resolved.provider.fallback_npx_package == Some(*p))
-                {
-                    let cli = crate::provider_cli_launch::ProviderCli::Npx {
-                        npx,
-                        package: package.to_owned(),
-                    };
-                    let command = resolved.provider.command;
-                    boxed_await(|| async move {
-                        cli.remove_unfinished_install(
-                            command,
-                            crate::provider_cli_launch::UNFINISHED_INSTALL_GRACE,
-                        )
-                        .await
-                    })
-                    .await;
-                }
+                let (provider, package) = (resolved.provider, resolved.npx_fallback_package);
+                boxed_await(|| remove_unfinished_fallback_install(&provider, npx, package)).await;
             }
         }
         // unsloth spawn gate (spec "Proposed design" §4): before the child
@@ -16304,35 +16249,35 @@ fn push_file_blocks(blocks: &mut Vec<ContentBlock>, file_blocks: Option<&Value>)
 /// Resolved spawn inputs for an agent: the provider config plus the owned model,
 /// cwd, provider binary path (when resolved), and extra env the borrowing
 /// [`SpawnOptions`] reference during a spawn.
-struct ResolvedSpawn {
-    provider: ProviderConfig,
+pub(crate) struct ResolvedSpawn {
+    pub(crate) provider: ProviderConfig,
     /// The selection identity the session runs under
     /// ([`crate::provider_profiles::canonical_selection`]): the canonical
     /// provider id, or the profile reference `<base>@<profileId>` whose
     /// overlay the spawn applies. Process reuse, the model-change notice and
     /// native-session ownership compare this, so a switch between profiles
     /// (or a profile and Default) always starts a fresh process.
-    selection: String,
-    model: Option<String>,
+    pub(crate) selection: String,
+    pub(crate) model: Option<String>,
     /// The session's persisted `reasoningEffort` (PROTOCOL §5.5, Option B),
     /// threaded into `SpawnOptions.reasoning_effort` so the codex spawn path
     /// keeps emitting `-c model_reasoning_effort=…` for sessions whose
     /// compound `{base}/{effort}` model id was split by migration 0080.
-    reasoning_effort: Option<String>,
-    cwd: PathBuf,
-    provider_binary: Option<PathBuf>,
-    extra_env: BTreeMap<String, String>,
+    pub(crate) reasoning_effort: Option<String>,
+    pub(crate) cwd: PathBuf,
+    pub(crate) provider_binary: Option<PathBuf>,
+    pub(crate) extra_env: BTreeMap<String, String>,
     /// When `provider_binary` is None and the provider has a `fallback_npx_package`,
     /// this is the resolved npx path. Otherwise None.
-    npx_fallback_binary: Option<PathBuf>,
+    pub(crate) npx_fallback_binary: Option<PathBuf>,
     /// The package name to pass to npx when `npx_fallback_binary` is set.
-    npx_fallback_package: Option<&'static str>,
+    pub(crate) npx_fallback_package: Option<&'static str>,
     /// Unsloth-managed server endpoint for the `unsloth` provider, filled in
     /// by [`AgentManager::ensure_started`] via
     /// [`crate::unsloth_server::UnslothServerManager::ensure_endpoint`]
     /// before a fresh child spawns. Always `None` for other providers (and
     /// straight out of [`resolve_spawn`], which never starts the server).
-    unsloth_endpoint: Option<intent_providers::UnslothEndpoint>,
+    pub(crate) unsloth_endpoint: Option<intent_providers::UnslothEndpoint>,
 }
 
 /// Exercise the real first-turn resolver without starting a provider process.
@@ -16582,10 +16527,33 @@ fn resolve_spawn(
     )
 }
 
+/// A provider CLI run from its npm fallback package (`OpenCode`, Grok, ...) is
+/// a stub until its install script runs: drop a cached install left
+/// unfinished so this launch installs it again. A no-op for npx-only adapter
+/// packages and launches without a fallback package.
+pub(crate) async fn remove_unfinished_fallback_install(
+    provider: &ProviderConfig,
+    npx: PathBuf,
+    package: Option<&'static str>,
+) {
+    let Some(package) = package.filter(|p| provider.fallback_npx_package == Some(*p)) else {
+        return;
+    };
+    let cli = crate::provider_cli_launch::ProviderCli::Npx {
+        npx,
+        package: package.to_owned(),
+    };
+    cli.remove_unfinished_install(
+        provider.command,
+        crate::provider_cli_launch::UNFINISHED_INSTALL_GRACE,
+    )
+    .await;
+}
+
 /// The provider half of [`resolve_spawn`]: launch configuration and binaries
 /// for `provider_id` (a base id), shared with the scratch adapter that
 /// lists and imports sessions without an agent.
-fn resolve_spawn_parts(
+pub(crate) fn resolve_spawn_parts(
     provider_id: &str,
     selection: String,
     model: Option<String>,
@@ -16980,7 +16948,7 @@ pub(crate) fn test_selection_for_command(command: &str) -> String {
 /// env, Intent wiring, the profile overlay over captured credentials), frozen
 /// to the installed context, which re-asserts the selected executable and
 /// enforced policy.
-fn prepare_installed_launch(
+pub(crate) fn prepare_installed_launch(
     context: &crate::installed_cli::InstalledContext,
     spawn_opts: &SpawnOptions<'_>,
 ) -> Result<intent_acp::spawn::PreparedProvider> {
@@ -17099,7 +17067,7 @@ fn read_provider_path_setting(
 /// transport-host precedence (`configured_auggie_path` /
 /// `resolve_auggie_override`). The gate's fail-fast error recommends
 /// `context.auggiePath`, so the spawn path must honor it.
-fn auggie_explicit_path_setting(
+pub(crate) fn auggie_explicit_path_setting(
     settings: &intent_core::settings_file::SettingsFile,
 ) -> Option<String> {
     settings
@@ -19758,6 +19726,23 @@ mod quota_failure_stamp_tests {
     }
 }
 
+/// Structured terminal-failure classification persisted alongside `stop_reason`
+/// and mirrored onto `agent:failed` / `agent:status-changed` (PROTOCOL §5.5 / §6.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TerminalErrorClassification {
+    pub error_code: String,
+    pub provider_id: Option<String>,
+}
+
+impl TerminalErrorClassification {
+    pub(crate) fn quota_exceeded(provider_id: Option<String>) -> Self {
+        Self {
+            error_code: QUOTA_EXCEEDED_ERROR_CODE.to_string(),
+            provider_id,
+        }
+    }
+}
+
 /// Where a quota-classified terminal failure takes its `providerId` from —
 /// the provider whose allowance actually ran out depends on WHICH step failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19773,10 +19758,42 @@ pub(crate) enum FailedProviderSource {
     SpawnAttempt,
 }
 
+/// Resolve the terminal failure's machine-readable classification ONCE per
+/// failure so `persist_terminal_error_status`, `agent:failed`, and
+/// `agent:status-changed` agree on the exact `(error_code, provider_id)` pair.
+///
+/// Always consumes `spawn_attempt_provider` on `SpawnAttempt` (quota or not)
+/// so no record outlives its attempt.
+async fn resolve_terminal_error_classification(
+    mgr: &AgentManager,
+    agent_id: &AgentId,
+    workspace_id: &WorkspaceId,
+    error_msg: &str,
+    provider_source: FailedProviderSource,
+) -> Option<TerminalErrorClassification> {
+    let spawn_attempt = match provider_source {
+        FailedProviderSource::SpawnAttempt => {
+            mgr.spawn_attempt_provider.lock().unwrap().remove(agent_id)
+        }
+        FailedProviderSource::CommittedTurn => None,
+    };
+    if !intent_acp::message_is_quota_exceeded(error_msg) {
+        return None;
+    }
+    let provider_id = match provider_source {
+        FailedProviderSource::CommittedTurn => {
+            crate::agent_session::session_provider_id(&mgr.services, workspace_id, agent_id).await
+        }
+        FailedProviderSource::SpawnAttempt => spawn_attempt,
+    };
+    Some(TerminalErrorClassification::quota_exceeded(provider_id))
+}
+
 /// Publish the terminal `agent:failed` + `agent:stream:end` event pair for a
 /// failure the streaming path did NOT already surface. The error message
 /// deliberately excludes recent stderr to avoid leaking secrets (API keys,
 /// tokens, file paths) to subscribed clients; stderr stays server-side in logs.
+#[cfg(test)]
 async fn publish_terminal_failure_events(
     mgr: &AgentManager,
     agent_id: &AgentId,
@@ -19784,6 +19801,35 @@ async fn publish_terminal_failure_events(
     error_msg: &str,
     turn_id: Option<&str>,
     provider_source: FailedProviderSource,
+    authorization: Option<&intent_core::execution::ExecutionAuthorizationFailure>,
+) {
+    let classification = resolve_terminal_error_classification(
+        mgr,
+        agent_id,
+        workspace_id,
+        error_msg,
+        provider_source,
+    )
+    .await;
+    publish_terminal_failure_events_with_classification(
+        mgr,
+        agent_id,
+        workspace_id,
+        error_msg,
+        turn_id,
+        classification.as_ref(),
+        authorization,
+    )
+    .await;
+}
+
+async fn publish_terminal_failure_events_with_classification(
+    mgr: &AgentManager,
+    agent_id: &AgentId,
+    workspace_id: &WorkspaceId,
+    error_msg: &str,
+    turn_id: Option<&str>,
+    classification: Option<&TerminalErrorClassification>,
     authorization: Option<&intent_core::execution::ExecutionAuthorizationFailure>,
 ) {
     use intent_core::events::{AGENT_FAILED, AGENT_STREAM_END};
@@ -19805,33 +19851,9 @@ async fn publish_terminal_failure_events(
         failed_data["turnId"] = json!(tid);
         end_data["turnId"] = json!(tid);
     }
-    // Same additive quota signal the streaming path stamps, so the two
-    // `agent:failed` publishers agree on the wire shape. Classified from the
-    // flattened text rather than an `AcpError`: by the time a failure reaches
-    // this publisher it has been through the `session/prompt failed: …` wrap
-    // boundary (or was never an ACP error at all — a spawn or a pre-turn
-    // persist failure), and the message-level classifier is the only surface
-    // left. The committed-turn store read is deliberately inside the branch: a
-    // terminal failure that is not a quota rejection costs exactly what it did
-    // before. A spawn-attempt record is consumed on EVERY failed spawn, quota
-    // or not: the terminal publisher runs once per failed attempt, and a
-    // record that outlived its attempt must not linger for an agent that is
-    // never retried nor be able to label an unrelated later failure.
-    let spawn_attempt = match provider_source {
-        FailedProviderSource::SpawnAttempt => {
-            mgr.spawn_attempt_provider.lock().unwrap().remove(agent_id)
-        }
-        FailedProviderSource::CommittedTurn => None,
-    };
-    if intent_acp::message_is_quota_exceeded(error_msg) {
-        let provider_id = match provider_source {
-            FailedProviderSource::CommittedTurn => {
-                crate::agent_session::session_provider_id(&mgr.services, workspace_id, agent_id)
-                    .await
-            }
-            FailedProviderSource::SpawnAttempt => spawn_attempt,
-        };
-        stamp_quota_failure(&mut failed_data, provider_id.as_deref());
+    if let Some(c) = classification {
+        debug_assert_eq!(c.error_code, QUOTA_EXCEEDED_ERROR_CODE);
+        stamp_quota_failure(&mut failed_data, c.provider_id.as_deref());
     }
     crate::agent_session::trace_stream_lifecycle(
         turn_id,
@@ -19892,6 +19914,9 @@ pub(crate) struct PersistedTerminalError {
     /// Whether the failure classifies the session as corrupted/poisoned
     /// (monorepo#940), surfaced as `sessionCorrupted` on the wire.
     session_corrupted: bool,
+    /// Structured terminal-failure classification persisted alongside
+    /// `stop_reason` (PROTOCOL §5.5 / §6.5).
+    classification: Option<TerminalErrorClassification>,
     /// Timestamp persisted as `stop_reason_timestamp` alongside the status.
     ts: String,
     /// Whether the store write landed; `agent:status-changed` is only
@@ -19911,6 +19936,23 @@ pub(crate) async fn persist_terminal_error_status_via_services(
     agent_id: &AgentId,
     workspace_id: &WorkspaceId,
     error_text: &str,
+) -> PersistedTerminalError {
+    persist_terminal_error_status_via_services_with_classification(
+        services,
+        agent_id,
+        workspace_id,
+        error_text,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn persist_terminal_error_status_via_services_with_classification(
+    services: &Services,
+    agent_id: &AgentId,
+    workspace_id: &WorkspaceId,
+    error_text: &str,
+    classification: Option<TerminalErrorClassification>,
 ) -> PersistedTerminalError {
     // monorepo#840: record the identical-failure streak BEFORE persisting so
     // `session_poisoned` sees a consistent (status, streak) pair as soon as
@@ -19941,13 +19983,17 @@ pub(crate) async fn persist_terminal_error_status_via_services(
     }
     let status_persisted = match services
         .store
-        .set_agent_session_status(
+        .set_agent_session_status_with_error_classification(
             workspace_id,
             agent_id,
             AgentStatus::Error,
             false,
             &ts,
             Some(Some(error_text.to_string())),
+            classification.as_ref().map(|c| c.error_code.as_str()),
+            classification
+                .as_ref()
+                .and_then(|c| c.provider_id.as_deref()),
         )
         .await
     {
@@ -19961,6 +20007,7 @@ pub(crate) async fn persist_terminal_error_status_via_services(
         error_text: error_text.to_string(),
         streak,
         session_corrupted,
+        classification,
         ts,
         status_persisted,
     }
@@ -19974,9 +20021,26 @@ async fn persist_terminal_error_status(
     workspace_id: &WorkspaceId,
     error_text: &str,
 ) -> PersistedTerminalError {
-    mgr.note_saving_status(agent_id, AgentStatus::Error);
-    persist_terminal_error_status_via_services(&mgr.services, agent_id, workspace_id, error_text)
+    persist_terminal_error_status_with_classification(mgr, agent_id, workspace_id, error_text, None)
         .await
+}
+
+async fn persist_terminal_error_status_with_classification(
+    mgr: &AgentManager,
+    agent_id: &AgentId,
+    workspace_id: &WorkspaceId,
+    error_text: &str,
+    classification: Option<TerminalErrorClassification>,
+) -> PersistedTerminalError {
+    mgr.note_saving_status(agent_id, AgentStatus::Error);
+    persist_terminal_error_status_via_services_with_classification(
+        &mgr.services,
+        agent_id,
+        workspace_id,
+        error_text,
+        classification,
+    )
+    .await
 }
 
 /// Publish the canonical Error transition only after its store write landed.
@@ -19994,8 +20058,9 @@ pub(crate) async fn publish_terminal_error_status_via_services(
     // Emit agent:status-changed with stopReason + stopReasonTimestamp so live
     // subscribers get the canonical fields (the timestamp matches the value
     // persisted alongside stop_reason by `set_agent_session_status`).
-    // `sessionCorrupted: true` is included only when the failure classifies as
-    // corrupted/poisoned (absent otherwise, matching the serialized projections).
+    // `sessionCorrupted: true` and `stopReasonErrorCode` /
+    // `stopReasonProviderId` are included only when classified (absent
+    // otherwise, matching the serialized projections).
     let mut data = json!({
         "agentId": agent_id.0,
         "status": "error",
@@ -20005,6 +20070,12 @@ pub(crate) async fn publish_terminal_error_status_via_services(
     });
     if error.session_corrupted {
         data["sessionCorrupted"] = json!(true);
+    }
+    if let Some(c) = error.classification.as_ref() {
+        data["stopReasonErrorCode"] = json!(c.error_code);
+        if let Some(provider_id) = c.provider_id.as_deref() {
+            data["stopReasonProviderId"] = json!(provider_id);
+        }
     }
     let event = NewEvent {
         workspace_id: workspace_id.clone(),
@@ -20466,14 +20537,29 @@ async fn handle_terminal_spawn_failure(
     // Durable-before-observable (monorepo#2009): the Error + stop_reason store
     // write completes before the terminal pair reaches the bus, so a client
     // reading agent.getSession on agent:stream:end sees the persisted `error`.
-    let persist = persist_terminal_error_status(mgr, agent_id, workspace_id, &error_text).await;
-    publish_terminal_failure_events(
+    let classification = resolve_terminal_error_classification(
+        mgr,
+        agent_id,
+        workspace_id,
+        &error_text,
+        FailedProviderSource::SpawnAttempt,
+    )
+    .await;
+    let persist = persist_terminal_error_status_with_classification(
+        mgr,
+        agent_id,
+        workspace_id,
+        &error_text,
+        classification.clone(),
+    )
+    .await;
+    publish_terminal_failure_events_with_classification(
         mgr,
         agent_id,
         workspace_id,
         &error_text,
         options.turn_id.as_deref(),
-        FailedProviderSource::SpawnAttempt,
+        classification.as_ref(),
         error.execution_authorization(),
     )
     .await;
@@ -20519,13 +20605,13 @@ async fn handle_drain_persist_failure(
     // Durable-before-observable (monorepo#2009): persist Error + stop_reason
     // before the terminal pair reaches the bus.
     let persist = persist_terminal_error_status(mgr, agent_id, workspace_id, &error_text).await;
-    publish_terminal_failure_events(
+    publish_terminal_failure_events_with_classification(
         mgr,
         agent_id,
         workspace_id,
         &error_text,
         options.turn_id.as_deref(),
-        FailedProviderSource::CommittedTurn,
+        None,
         None,
     )
     .await;
@@ -21370,7 +21456,24 @@ async fn handle_terminal_turn_failure(
     // skip the new failure's own persist or mis-describe it on the wire.
     let persist = match mgr.services.take_pending_terminal_error(agent_id) {
         Some(precomputed) if precomputed.error_text == error_text => precomputed,
-        _ => persist_terminal_error_status(mgr, agent_id, workspace_id, &error_text).await,
+        _ => {
+            let classification = resolve_terminal_error_classification(
+                mgr,
+                agent_id,
+                workspace_id,
+                &error_text,
+                FailedProviderSource::CommittedTurn,
+            )
+            .await;
+            persist_terminal_error_status_with_classification(
+                mgr,
+                agent_id,
+                workspace_id,
+                &error_text,
+                classification,
+            )
+            .await
+        }
     };
     // A terminal failure ends the turn — surface an attention request the
     // failed turn raised mid-flight before the failed pair reaches the bus
@@ -21380,13 +21483,13 @@ async fn handle_terminal_turn_failure(
         .flush_deferred_attention(agent_id, workspace_id)
         .await;
     if !turn_failure_events_already_emitted(error) {
-        publish_terminal_failure_events(
+        publish_terminal_failure_events_with_classification(
             mgr,
             agent_id,
             workspace_id,
             &error_text,
             options.turn_id.as_deref(),
-            FailedProviderSource::CommittedTurn,
+            persist.classification.as_ref(),
             error.execution_authorization(),
         )
         .await;

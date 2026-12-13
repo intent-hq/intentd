@@ -176,6 +176,9 @@ fn run_cursor_version_probe(path: &std::path::Path) -> Option<String> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
+    if crate::discovery_cache::is_discovery_shutting_down() {
+        return None;
+    }
     let mut cmd = Command::new(path);
     cmd.arg("--version")
         .envs(
@@ -210,7 +213,11 @@ fn run_cursor_version_probe(path: &std::path::Path) -> Option<String> {
                     .map(str::to_owned);
             }
             Ok(Some(_)) | Err(_) => break None,
-            Ok(None) if start.elapsed() >= Duration::from_secs(3) => {
+            Ok(None)
+                if start.elapsed() >= Duration::from_secs(3)
+                    || crate::discovery_cache::is_discovery_shutting_down() =>
+            {
+                kill_cursor_group(pgid);
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;

@@ -81,16 +81,13 @@ async fn commit(
         )
         .await
         .map_err(map_err)?;
-    let mut out = json!({
+    Ok(json!({
         "ok": true,
         "hash": r.hash,
         "files": r.files,
         "fileCount": r.file_count,
-    });
-    if let Some(pushed) = r.pushed {
-        out["pushed"] = json!(pushed);
-    }
-    Ok(out)
+        "savedTo": r.saved_to,
+    }))
 }
 
 async fn register_root(

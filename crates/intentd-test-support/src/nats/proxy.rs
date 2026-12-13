@@ -20,6 +20,8 @@ struct Faults {
     down: bool,
     paused: bool,
     delay: Duration,
+    /// Extra hold on chunks toward the server only.
+    to_server_delay: Duration,
     /// Bytes per [`SLOW_TICK`] forwarded to the client, when set.
     slow_reader: Option<usize>,
 }
@@ -37,6 +39,9 @@ struct Faults {
 ///   kernel buffers, as on a stalled network path.
 /// - [`set_delay`](Self::set_delay): hold each chunk this long before
 ///   forwarding it, in both directions.
+/// - [`set_to_server_delay`](Self::set_to_server_delay): hold each chunk
+///   toward the server this long, on top of `set_delay` (a slow uplink: the
+///   client's commands reach the server late, its replies do not).
 /// - [`set_slow_reader`](Self::set_slow_reader): forward at most this many
 ///   bytes per 10 ms toward the client, so the server sees a slow consumer.
 ///
@@ -102,6 +107,12 @@ impl FaultProxy {
     /// Hold each forwarded chunk for `delay` (zero turns it off).
     pub fn set_delay(&self, delay: Duration) {
         self.faults.send_modify(|f| f.delay = delay);
+    }
+
+    /// Hold each chunk toward the server for `delay` more (zero turns it
+    /// off); chunks toward the client are not held by it.
+    pub fn set_to_server_delay(&self, delay: Duration) {
+        self.faults.send_modify(|f| f.to_server_delay = delay);
     }
 
     /// Forward at most `bytes_per_tick` bytes per 10 ms toward the client
@@ -216,7 +227,13 @@ async fn forward(
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
-        let delay = faults.borrow().delay;
+        let delay = {
+            let faults = faults.borrow();
+            match direction {
+                Direction::ToServer => faults.delay + faults.to_server_delay,
+                Direction::ToClient => faults.delay,
+            }
+        };
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
@@ -353,6 +370,23 @@ mod tests {
             started.elapsed()
         );
         proxy.set_delay(Duration::ZERO);
+        assert_eq!(roundtrip(&mut stream, b"fast").await, b"fast");
+    }
+
+    #[tokio::test]
+    async fn to_server_delay_holds_only_the_uplink() {
+        let proxy = FaultProxy::start(echo_server().await).await;
+        let mut stream = TcpStream::connect(proxy.addr()).await.unwrap();
+        proxy.set_to_server_delay(Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        assert_eq!(roundtrip(&mut stream, b"up").await, b"up");
+        // Held once, toward the echo server.
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "{:?}",
+            started.elapsed()
+        );
+        proxy.set_to_server_delay(Duration::ZERO);
         assert_eq!(roundtrip(&mut stream, b"fast").await, b"fast");
     }
 

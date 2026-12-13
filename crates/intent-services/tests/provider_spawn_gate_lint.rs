@@ -47,6 +47,8 @@ const COMPLETE: Gate = Gate::Fn("complete_ops.rs", "complete_once_on_route");
 const MACHINE: Gate = Gate::Fn("complete_ops/remote.rs", "machine_one_shot");
 const ENHANCE: Gate = Gate::Fn("enhance_ops.rs", "agent_enhance_prompt_op");
 const SCRATCH: Gate = Gate::Fn("agent_manager/scratch_adapter.rs", "open_scratch_adapter");
+// The shared launch of quick actions and the scratch adapter.
+const LAUNCH: Gate = Gate::Fn("provider_launch.rs", "launch_adapter");
 const SPAWN: Gate = Gate::Fn("agent_manager.rs", "create_agent");
 const PREPARE: Gate = Gate::Fn("lib.rs", "prepare_provider_adapters");
 const REPORT: Gate = Gate::Fn("executor_capabilities.rs", "executor_provider_capabilities");
@@ -100,7 +102,7 @@ const SITES: &[(&str, Spawn)] = &[
     ),
     (
         "dsh_cli.rs",
-        Spawn::Provider(&[DISCOVERY, REPORT, STATUSES, MODELS, SPAWN]),
+        Spawn::Provider(&[DISCOVERY, REPORT, STATUSES, MODELS, SPAWN, LAUNCH]),
     ),
     ("enhance_ops.rs", Spawn::Provider(&[ENHANCE, MACHINE])),
     (

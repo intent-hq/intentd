@@ -2106,5 +2106,242 @@ async fn a_retry_still_recovers_a_real_failure_after_an_unrecorded_turn_start() 
     );
 }
 
+/// A remote backup that streams only Claude Code's text-only Fable limit
+/// notice before failing with `-32603` must neither confirm the remote
+/// failover (no premature "continuing on <backup>" banner) nor falsely mark
+/// the backup as working in the shared quota cache; it stays exhausted and
+/// surfaces a `quota-exceeded` failure on the backup.
+#[intent_test_macros::daemon_test]
+async fn a_remote_backup_streaming_only_a_quota_notice_is_not_confirmed_or_marked_working() {
+    let ws = WorkspaceId::from("ws-remote-backup-limit-notice");
+    let id = AgentId::from("agent-remote-backup-limit-notice");
+    let fable_notice = "You've reached your Fable limit. Switch to another model, or manage \
+        usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue.";
+    let primary = FakeRuntime::new();
+    primary.quota_failures.store(1, Ordering::SeqCst);
+    let backup_run = FakeRuntime::new();
+    backup_run.quota_failures.store(1, Ordering::SeqCst);
+    *backup_run.before_quota.lock().unwrap() = Some((fable_notice.into(), None));
+    *backup_run.quota_error.lock().unwrap() = Some(intent_acp::JsonRpcError {
+        code: -32603,
+        message: format!("node-turn-failed: JSON-RPC error -32603: Internal error: {fable_notice}"),
+        data: None,
+    });
+    let port = ScriptedRemote::new(vec![
+        Launch::Runs(primary.clone()),
+        Launch::Runs(backup_run.clone()),
+    ]);
+    let (_tmp, mgr, backup) = remote_agent_with_backup_env(
+        port.clone(),
+        &id,
+        &ws,
+        json!([{ "key": "ANTHROPIC_API_KEY", "kind": "set", "value": "sk-backup-1" }]),
+    )
+    .await;
+    let mut sub = mgr
+        .services
+        .event_bus
+        .as_ref()
+        .unwrap()
+        .subscribe(crate::events::SubscriptionFilter::default());
+
+    send(&mgr, &id, &ws, "hello").await;
+    backup_run.wait_prompts(1).await;
+    wait_idle(&mgr, &id).await;
+
+    let mut failed_events = Vec::new();
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(100)),
+        sub.recv(),
+    )
+    .await
+    {
+        for event in batch {
+            if event.event_type == intent_core::events::AGENT_FAILED {
+                failed_events.push(event);
+            }
+        }
+    }
+    assert_eq!(failed_events.len(), 1, "{failed_events:#?}");
+    assert_eq!(failed_events[0].data["errorCode"], json!("quota-exceeded"));
+    assert_eq!(failed_events[0].data["providerId"], json!(backup));
+
+    let session = mgr
+        .services
+        .store
+        .get_agent_session_with_transcript(&id)
+        .await
+        .unwrap();
+    assert_eq!(session.status, AgentStatus::Error);
+    assert_eq!(session.provider.as_deref(), Some(backup.as_str()));
+    assert!(
+        mgr.services.exhausted_providers().contains(&backup),
+        "backup must be marked exhausted in the shared quota cache"
+    );
+    assert!(
+        !mgr.services.provider_quota_cache.is_known_working(&backup),
+        "limit-notice text must not mark the backup as working"
+    );
+    let messages = mgr
+        .services
+        .store
+        .get_agent_messages(&id, None)
+        .await
+        .unwrap();
+    assert!(
+        failover_rows(&messages).is_empty(),
+        "a backup that only printed a limit notice before failing must not persist a premature failover banner: {messages:#?}"
+    );
+}
+
+/// When remote backup 1 streams only a Fable limit notice and fails with
+/// quota, failover chains to backup 2 and writes a single `provider_failover`
+/// notice bridging the original provider to backup 2 (no premature backup-1
+/// banner and no stray `model_changed` row).
+#[intent_test_macros::daemon_test]
+async fn a_remote_backup_hitting_fable_limit_chains_cleanly_to_the_next_backup() {
+    let ws = WorkspaceId::from("ws-remote-backup-chain-fable");
+    let id = AgentId::from("agent-remote-backup-chain-fable");
+    let fable_notice = "You've reached your Fable limit. Switch to another model, or manage \
+        usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue.";
+    let primary = FakeRuntime::new();
+    primary.quota_failures.store(1, Ordering::SeqCst);
+    let backup1_run = FakeRuntime::new();
+    backup1_run.quota_failures.store(1, Ordering::SeqCst);
+    *backup1_run.before_quota.lock().unwrap() = Some((fable_notice.into(), None));
+    *backup1_run.quota_error.lock().unwrap() = Some(intent_acp::JsonRpcError {
+        code: -32603,
+        message: format!("node-turn-failed: JSON-RPC error -32603: Internal error: {fable_notice}"),
+        data: None,
+    });
+    let backup2_run = FakeRuntime::new();
+    let port = ScriptedRemote::new(vec![
+        Launch::Runs(primary.clone()),
+        Launch::Runs(backup1_run.clone()),
+        Launch::Runs(backup2_run.clone()),
+    ]);
+    let (_tmp, mgr, backup1) = remote_agent_with_backup_env(
+        port.clone(),
+        &id,
+        &ws,
+        json!([{ "key": "ANTHROPIC_API_KEY", "kind": "set", "value": "sk-backup-1" }]),
+    )
+    .await;
+    let backup2 = mgr
+        .services
+        .provider_profiles_create_impl(json!({
+            "baseProviderId": "claude-code",
+            "name": "Backup 2",
+            "backup": true,
+            "env": [{ "key": "ANTHROPIC_API_KEY", "kind": "set", "value": "sk-backup-2" }],
+        }))
+        .await
+        .expect("create second backup")["profile"]["providerRef"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    send(&mgr, &id, &ws, "hello").await;
+    backup2_run.wait_prompts(1).await;
+    backup2_run.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+
+    assert_eq!(port.asked.load(Ordering::SeqCst), 3);
+    assert_eq!(backup1_run.prompts.lock().unwrap().len(), 1);
+    let session = mgr
+        .services
+        .store
+        .get_agent_session_with_transcript(&id)
+        .await
+        .unwrap();
+    assert_eq!(session.provider.as_deref(), Some(backup2.as_str()));
+    assert_ne!(session.status, AgentStatus::Error);
+    assert!(mgr.services.exhausted_providers().contains(&backup1));
+    assert!(!mgr.services.provider_quota_cache.is_known_working(&backup1));
+
+    let messages = mgr
+        .services
+        .store
+        .get_agent_messages(&id, None)
+        .await
+        .unwrap();
+    let rows = failover_rows(&messages);
+    assert_eq!(rows.len(), 1, "{messages:#?}");
+    let md = rows[0].metadata.as_ref().unwrap();
+    assert_eq!(md["fromProvider"], json!("claude-code"));
+    assert_eq!(md["toProvider"], json!(backup2));
+    assert!(
+        !messages.iter().any(|m| {
+            m.metadata.as_ref().and_then(|md| md["type"].as_str()) == Some("model_changed")
+        }),
+        "chained remote failover must not emit a stray model_changed row: {messages:#?}"
+    );
+}
+
+/// A remote backup that rejects with a quota error before any output must
+/// chain to the next backup rather than being misread as a node start failure
+/// (`remote-failover-unavailable: ... couldn't start there`).
+#[intent_test_macros::daemon_test]
+async fn a_remote_backup_with_pre_output_quota_failure_chains_to_the_next_backup() {
+    let ws = WorkspaceId::from("ws-remote-backup-pre-output-quota");
+    let id = AgentId::from("agent-remote-backup-pre-output-quota");
+    let primary = FakeRuntime::new();
+    primary.quota_failures.store(1, Ordering::SeqCst);
+    let backup1_run = FakeRuntime::new();
+    backup1_run.quota_failures.store(1, Ordering::SeqCst);
+    let backup2_run = FakeRuntime::new();
+    let port = ScriptedRemote::new(vec![
+        Launch::Runs(primary.clone()),
+        Launch::Runs(backup1_run.clone()),
+        Launch::Runs(backup2_run.clone()),
+    ]);
+    let (_tmp, mgr, _backup1) = remote_agent_with_backup_env(
+        port.clone(),
+        &id,
+        &ws,
+        json!([{ "key": "ANTHROPIC_API_KEY", "kind": "set", "value": "sk-backup-1" }]),
+    )
+    .await;
+    let backup2 = mgr
+        .services
+        .provider_profiles_create_impl(json!({
+            "baseProviderId": "claude-code",
+            "name": "Backup 2",
+            "backup": true,
+            "env": [{ "key": "ANTHROPIC_API_KEY", "kind": "set", "value": "sk-backup-2" }],
+        }))
+        .await
+        .expect("create second backup")["profile"]["providerRef"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    send(&mgr, &id, &ws, "hello").await;
+    backup2_run.wait_prompts(1).await;
+    backup2_run.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+
+    assert_eq!(port.asked.load(Ordering::SeqCst), 3);
+    let session = mgr
+        .services
+        .store
+        .get_agent_session_with_transcript(&id)
+        .await
+        .unwrap();
+    assert_eq!(session.provider.as_deref(), Some(backup2.as_str()));
+    assert_ne!(session.status, AgentStatus::Error);
+    let messages = mgr
+        .services
+        .store
+        .get_agent_messages(&id, None)
+        .await
+        .unwrap();
+    let rows = failover_rows(&messages);
+    assert_eq!(rows.len(), 1, "{messages:#?}");
+    let md = rows[0].metadata.as_ref().unwrap();
+    assert_eq!(md["fromProvider"], json!("claude-code"));
+    assert_eq!(md["toProvider"], json!(backup2));
+}
+
 #[path = "turn_interleaving_tests.rs"]
 mod turn_interleaving_tests;

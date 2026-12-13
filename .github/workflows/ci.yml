@@ -621,6 +621,13 @@ jobs:
       # backoff, before the first build (see the workflow env comment).
       - name: Fetch locked crates (retries crates.io network errors)
         run: python3 -I -B scripts/fetch-locked-crates.py
+      - name: Restore prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor check-lint --profile debug
       # release-plz runs `cargo package --workspace` at the last release tag,
       # so a manifest cargo refuses to package passes every other check, is
       # cut into a release, and then blocks every later release: intentd#3867
@@ -684,6 +691,13 @@ jobs:
         env:
           INTENTD_ASSERT_BOUND_CALLER: "1"
         run: cargo test --workspace --test '*_lint'
+      - name: Save prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py save --flavor check-lint --profile debug
       - uses: ./.github/actions/cargo-tools
         with:
           tools: cargo-shear
@@ -771,6 +785,13 @@ jobs:
           toolchain: ${{ steps.toolchain.outputs.channel }}
       - name: Fetch locked crates (retries crates.io network errors)
         run: python3 -I -B scripts/fetch-locked-crates.py
+      - name: Restore prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor check-contracts --profile debug
       - name: Acquire the shared transfer selection contract
         uses: ./.github/actions/transfer-selection-fixtures
       - name: Real import and public session contract
@@ -957,6 +978,13 @@ jobs:
         run: |
           echo "pwsh: $(command -v pwsh) ($(pwsh --version)); XDG_CACHE_HOME=$XDG_CACHE_HOME; ulimit -s: $(ulimit -s)"
           cargo test -p intentd-sitter --test 'install_ps1_*'
+      - name: Save prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py save --flavor check-contracts --profile debug
   # GitLab auth, invitations and checkout need explicit cold mock authority
   # (the repository-test-fixtures feature). Ordinary/default daemon builds
   # never register these transports; keep the feature lane mandatory in the
@@ -1007,6 +1035,13 @@ jobs:
           toolchain: ${{ steps.toolchain.outputs.channel }}
       - name: Fetch locked crates (retries crates.io network errors)
         run: python3 -I -B scripts/fetch-locked-crates.py
+      - name: Restore prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor check-contracts --profile debug
       - name: GitLab auth, invitations and checkout over real sockets with explicit test transports
         env:
           INTENTD_ASSERT_BOUND_CALLER: "1"
@@ -1890,6 +1925,13 @@ jobs:
       - uses: ./.github/actions/cargo-tools
         with:
           tools: cargo-llvm-cov nextest
+      - name: Restore prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor coverage-llvm-cov --profile debug --target-dir target/llvm-cov-target
       # Proves coverage-report.sh on a real crate: a truncated .profraw is
       # dropped instead of ejecting a green run (run 42133300480), and an
       # empty or unreadable profile set fails as a labelled tooling fault.
@@ -1925,6 +1967,13 @@ jobs:
         run: |
           cd ${{ github.workspace }}
           GENERATE_LCOV=1 ./scripts/coverage-e2e.sh 40
+      - name: Save prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py save --flavor coverage-llvm-cov --profile debug --target-dir target/llvm-cov-target
       - name: Verify tests left the real ~/intent untouched
         if: ${{ !cancelled() && steps.home-intent.outcome == 'success' }}
         run: python3 -I -B scripts/home-intent-guard.py verify "$RUNNER_TEMP/home-intent-e2e.json"
@@ -2076,6 +2125,13 @@ jobs:
       - uses: ./.github/actions/cargo-tools
         with:
           tools: cargo-llvm-cov nextest
+      - name: Restore prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor coverage-llvm-cov --profile debug --target-dir target/llvm-cov-target
       # The NATS fixture tests fail here, not skip, without nats-server.
       - uses: ./.github/actions/nats-server
       - name: Acquire the shared transfer selection contract
@@ -2099,6 +2155,14 @@ jobs:
         run: |
           cd ${{ github.workspace }}
           ./scripts/coverage-all.sh
+      - name: Save prebuilt Cargo dependencies
+        if: ${{ matrix.shard == 1 }}
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py save --flavor coverage-llvm-cov --profile debug --target-dir target/llvm-cov-target
       - name: Verify tests left the real ~/intent untouched
         if: ${{ !cancelled() && steps.home-intent.outcome == 'success' }}
         run: python3 -I -B scripts/home-intent-guard.py verify "$RUNNER_TEMP/home-intent-all.json"
@@ -2334,6 +2398,14 @@ jobs:
       - name: Fetch locked crates (retries crates.io network errors)
         if: steps.select.outputs.has_selection == 'true'
         run: python3 -I -B scripts/fetch-locked-crates.py
+      - name: Restore prebuilt Cargo dependencies
+        if: steps.select.outputs.has_selection == 'true'
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor coverage-llvm-cov --profile debug --target-dir target/llvm-cov-target
       - uses: actions/setup-node@v7
         if: steps.select.outputs.has_selection == 'true'
         with:
@@ -2388,6 +2460,14 @@ jobs:
         env:
           INTENTD_ASSERT_BOUND_CALLER: "1"
         run: ./scripts/changed-tests.sh --instrumented --base "$BASE_SHA"
+      - name: Save prebuilt Cargo dependencies
+        if: steps.select.outputs.has_selection == 'true'
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py save --flavor coverage-llvm-cov --profile debug --target-dir target/llvm-cov-target
       - name: Verify tests left the real ~/intent untouched
         if: ${{ !cancelled() && steps.home-intent.outcome == 'success' }}
         run: python3 -I -B scripts/home-intent-guard.py verify "$RUNNER_TEMP/home-intent-changed.json"
@@ -2761,6 +2841,7 @@ jobs:
           python3 -B scripts/test-ci-cargo-network.py
           python3 -I -B scripts/test-release-plz-rerun.py
           python3 -B scripts/test-setup-sccache.py
+          python3 -I -B scripts/test-cargo-deps-cache.py
           python3 -I -B scripts/test-download-retry.py
           python3 -I -B scripts/test-install-nats-server.py
           python3 -I -B scripts/test-coverage-storage.py
@@ -3218,6 +3299,13 @@ jobs:
           tools: nextest
       - name: Fetch locked crates (retries crates.io network errors)
         run: python3 -I -B scripts/fetch-locked-crates.py
+      - name: Restore prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor store-postgres --profile debug
       # embedded_migrations: its Postgres migrator case builds only with the
       # feature (stale embedded set after a migration rename, intentd#3861).
       - name: Postgres backend tests
@@ -3226,6 +3314,13 @@ jobs:
       # helpers) build only with the feature, so no other job runs them.
       - name: Postgres unit tests
         run: cargo nextest run -p intent-store --features postgres --lib -E 'test(/^postgres::/)'
+      - name: Save prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py save --flavor store-postgres --profile debug
 
   store-postgres-orchestrator:
     if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
@@ -3277,6 +3372,13 @@ jobs:
           tools: nextest
       - name: Fetch locked crates (retries crates.io network errors)
         run: python3 -I -B scripts/fetch-locked-crates.py
+      - name: Restore prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor store-postgres --profile debug
       # tests/nats_fabric.rs: two processes' buses on one NATS server. The
       # NATS tests fail here, not skip, without nats-server.
       - uses: ./.github/actions/nats-server
@@ -3349,12 +3451,26 @@ jobs:
           components: clippy
       - name: Fetch locked crates (retries crates.io network errors)
         run: python3 -I -B scripts/fetch-locked-crates.py
+      - name: Restore prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor store-postgres-clippy --profile debug
       - name: Clippy (postgres feature)
         run: ./scripts/ci-lld-retry.sh cargo clippy -p intent-store --features postgres --all-targets -- -D warnings
       # Clippy lints only this crate (`--no-deps`): the other members are linted
       # by check-lint, in the feature set they ship with.
       - name: Clippy (orchestrator, postgres feature)
         run: ./scripts/ci-lld-retry.sh cargo clippy -p intentd-orchestrator --features postgres --all-targets --no-deps -- -D warnings
+      - name: Save prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py save --flavor store-postgres-clippy --profile debug
 
 
   # intent-passkey (the WebAuthn sidecar, its own Cargo workspace under

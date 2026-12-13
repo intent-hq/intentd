@@ -585,3 +585,58 @@ async fn replica_shutdown_with_stuck_write_runs_all_later_steps_and_aborts_task(
         "shutdown_group_persistence must still run after store_tasks times out"
     );
 }
+
+/// Neither private monitor lane (`BroadcastEvent::Monitor`,
+/// `BroadcastEvent::HistoryChanged`) has a recipient on any process of a
+/// Postgres tenant, owner or replica: both recipients hang off the native
+/// repository wire, which needs the store's repository lifecycle observer,
+/// and a Postgres store refuses it. So the lanes' process-local delivery
+/// drops nothing a client could receive (design note N0 §7). A change that
+/// gives Postgres the observer must first carry the lanes across processes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_process_of_a_postgres_tenant_has_a_monitor_recipient() {
+    use intent_core::repository_request::RepositoryWireEntry;
+    let Some(pool) = pool().await else { return };
+    let run = run_id();
+    let tenant = format!("replica-monitor-lanes-{run}");
+    let dir = tempfile::tempdir().unwrap();
+    common::request_writes_from_env();
+    let owner = serve_tenant(
+        pool.clone(),
+        &tenant,
+        &dir.path().join("a"),
+        &format!("orch-a-{run}"),
+        lease_timing(),
+        keyring(),
+        OrchestratorOnly::for_tests(),
+    )
+    .await
+    .expect("serve the owner");
+    let served = replica(
+        &pool,
+        &tenant,
+        &dir.path().join("b"),
+        &format!("orch-b-{run}"),
+    )
+    .await;
+    for (role, services) in [("owner", owner.services()), ("replica", served.services())] {
+        // As `listen::start_client_listeners` installs it.
+        let api = Arc::new(services.clone());
+        assert!(
+            api.initialize_repository_wire().await.is_err(),
+            "the {role} has no native repository wire on Postgres"
+        );
+        for entry in [
+            RepositoryWireEntry::Bearer,
+            RepositoryWireEntry::AdmittedLocal,
+        ] {
+            assert!(
+                api.repository_read_connection(entry).is_none(),
+                "the {role} builds no repository read connection, so no monitor \
+                 or history recipient"
+            );
+        }
+    }
+    served.shutdown().await;
+    owner.fence().fire("test: done");
+}

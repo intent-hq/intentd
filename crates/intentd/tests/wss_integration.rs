@@ -637,7 +637,7 @@ async fn wss_client_hello_and_drafts_round_trip() {
         env!("CARGO_PKG_VERSION"),
         "client.hello exposes the daemon package version"
     );
-    match intent_transport::BUILD_COMMIT {
+    match intent_transport::build_commit() {
         Some(build_commit) => assert_eq!(
             sess[0]["result"]["server"]["buildCommit"], build_commit,
             "client.hello exposes the daemon build commit when available"
@@ -13633,30 +13633,42 @@ async fn wss_agent_complete_once_unavailable_when_adapter_unresolvable() {
     srv.ws.stop().await;
 }
 
+/// A fake ACP adapter (the deterministic one-shot fixture) usable as any
+/// provider's binary through `providers.paths`.
+#[cfg(unix)]
+fn mock_one_shot_adapter(dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = format!(
+        "{}/tests/fixtures/mock-quick-action-effort.mjs",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let bin = dir.join("mock-acp");
+    std::fs::write(&bin, format!("#!/bin/sh\nexec node {fixture:?}\n")).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
 #[cfg(unix)]
 #[intent_test_macros::daemon_test]
-async fn wss_agent_complete_once_unavailable_when_provider_has_no_one_shot() {
-    // Routing gate: claude-code / codex / pi run the ephemeral ACP route, but
-    // a provider with no one-shot support returns a typed
-    // `{ available: false, reason }` result instead of an error.
-    let (_auggie_dir, bin) = fake_auggie_script("gated-complete", "printf '🤖\\nnever-runs\\n'");
-    let srv = start_with_auggie(WsOptions::default(), Some(bin)).await;
+async fn wss_agent_complete_once_runs_any_acp_provider_with_effort() {
+    // Quick actions are not limited to claude-code / codex / pi: opencode
+    // takes the ephemeral ACP route and gets the requested effort.
+    let dir = test_tempdir("wss-complete-once-opencode-");
+    let bin = mock_one_shot_adapter(dir.path());
+    let srv = start(WsOptions::default()).await;
     srv.set_setting("model.defaultProvider", serde_json::json!("opencode"));
+    srv.set_setting("providers.paths", serde_json::json!({ "opencode": bin }));
     let resp = wss_call(
         srv.port,
         srv.cfg.clone(),
-        r#"{"jsonrpc":"2.0","id":44,"method":"agent.completeOnce","params":{"prompt":"slug"}}"#,
+        r#"{"jsonrpc":"2.0","id":44,"method":"agent.completeOnce","params":{"prompt":"slug","reasoningEffort":"high"}}"#,
     )
     .await;
     assert_eq!(resp["id"], 44);
     assert_eq!(resp["jsonrpc"], "2.0");
-    assert_eq!(
-        resp["result"],
-        serde_json::json!({
-            "available": false,
-            "reason": "completeOnce is not supported for the resolved provider: opencode"
-        })
-    );
+    let text: Value = serde_json::from_str(resp["result"]["text"].as_str().unwrap_or_default())
+        .unwrap_or_else(|_| panic!("opencode must answer: {resp}"));
+    assert_eq!(text["effort"], "high", "{resp}");
     srv.ws.stop().await;
 }
 
@@ -13693,8 +13705,14 @@ async fn wss_agent_complete_once_gate_follows_model_default_provider() {
     let (_auggie_dir, bin) = fake_auggie_script("prefix-complete", "printf '🤖\\nvia-prefix\\n'");
     let srv = start_with_auggie(WsOptions::default(), Some(bin)).await;
 
-    // Direction 1: an opencode default provider (no one-shot route) → the
-    // auggie CLI path is not taken, regardless of `model.default`.
+    // Direction 1: an opencode default provider → its ACP route, not the
+    // auggie CLI path, regardless of `model.default`.
+    let adapter_dir = test_tempdir("wss-complete-once-gate-");
+    let adapter = mock_one_shot_adapter(adapter_dir.path());
+    srv.set_setting(
+        "providers.paths",
+        serde_json::json!({ "opencode": adapter }),
+    );
     srv.set_setting("model.defaultProvider", serde_json::json!("opencode"));
     srv.set_setting("model.default", serde_json::json!("some-model"));
     let resp = wss_call(
@@ -13704,13 +13722,10 @@ async fn wss_agent_complete_once_gate_follows_model_default_provider() {
     )
     .await;
     assert_eq!(resp["id"], 45);
-    assert_eq!(
-        resp["result"],
-        serde_json::json!({
-            "available": false,
-            "reason": "completeOnce is not supported for the resolved provider: opencode"
-        }),
-        "non-auggie model.defaultProvider routes away from the auggie CLI"
+    let text = resp["result"]["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("\"effort\"") && !text.contains("via-prefix"),
+        "non-auggie model.defaultProvider routes away from the auggie CLI: {resp}"
     );
 
     // Direction 2: an auggie default provider takes the CLI path. The

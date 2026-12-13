@@ -175,6 +175,13 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Restore prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor sitter-release --target "${{ matrix.target }}" --profile release
       - name: Build (cargo)
         if: ${{ !matrix.zigbuild }}
         shell: bash
@@ -183,6 +190,13 @@ jobs:
         if: ${{ matrix.zigbuild }}
         shell: bash
         run: cargo zigbuild --release -p intentd-sitter --target "$TARGET"
+      - name: Save prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py save --flavor sitter-release --target "${{ matrix.target }}" --profile release
       - name: Package (unix tar.xz)
         if: ${{ runner.os != 'Windows' }}
         shell: bash

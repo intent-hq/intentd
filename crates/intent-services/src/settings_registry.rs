@@ -70,6 +70,7 @@ pub(crate) const KNOWN_PATHS: &[&str] = &[
     "labs.intentApps",
     "providers.active",
     "providers.enabled",
+    "providers.order",
     "providers.paths",
     "providers.fastMode",
     "model.default",
@@ -129,6 +130,7 @@ pub(crate) const KNOWN_PATHS: &[&str] = &[
     "voice.openai.model",
     "voice.fal.model",
     "voice.whisper.model",
+    "voice.whisper.allowOnOrchestrator",
     "voice.workspaceVocabulary.maxTerms",
     "autocomplete.enabled",
     "autocomplete.service",
@@ -515,7 +517,12 @@ impl SettingsRegistry {
         if let Some(gate) = self.repository_gate.get() {
             gate.before_settings_publication(&old, snapshot, write, auth)?;
         }
-        if old.effective.remote_agents.work_dir != snapshot.effective.remote_agents.work_dir {
+        let runner_dir_changed =
+            old.effective.remote_agents.work_dir != snapshot.effective.remote_agents.work_dir;
+        let worktrees_changed_while_runner_unset = old.effective.workspace.worktrees_location
+            != snapshot.effective.workspace.worktrees_location
+            && crate::settings::remote_agents_work_dir(&snapshot.effective).is_none();
+        if runner_dir_changed || worktrees_changed_while_runner_unset {
             if let Some(guard) = self.runner_work_dir_guard.get() {
                 guard(&old, snapshot)?;
             }
@@ -905,6 +912,15 @@ impl SettingsRegistry {
     /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
     pub fn pin(&self, path: &str, value: Value, flag: &str) -> Result<()> {
         self.pin_with_repository_write(path, value, flag, None)
+    }
+
+    /// Pin a boolean setting without requiring callers to construct a JSON value.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::InvalidParams` if `path` is unknown or not a boolean setting.
+    pub fn pin_bool(&self, path: &str, value: bool, flag: &str) -> Result<()> {
+        self.pin(path, Value::Bool(value), flag)
     }
 
     pub(crate) fn pin_with_repository_write(
@@ -1425,18 +1441,67 @@ fn file_json(file: &SettingsFile) -> Result<Value> {
     serde_json::to_value(file).map_err(|e| Error::Internal(format!("settings serialize: {e}")))
 }
 
+/// Resolve the current process's home directory (`HOME`, falling back to
+/// `USERPROFILE` on Windows) when it is an absolute path.
+pub(crate) fn current_home_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    let raw = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    #[cfg(not(windows))]
+    let raw = std::env::var_os("HOME");
+    raw.map(std::path::PathBuf::from)
+        .filter(|h| h.is_absolute())
+}
+
+fn expand_abs_dir_with_home(
+    raw: &str,
+    home: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = match home.filter(|h| h.is_absolute()) {
+        Some(h) => intent_core::expand_tilde_with(trimmed, h),
+        None => std::path::PathBuf::from(trimmed),
+    };
+    path.is_absolute().then_some(path)
+}
+
+/// When `remoteAgents.workDir` is unset/empty and `workspace.worktreesLocation`
+/// resolves to a plain absolute path, returns that parent directory (whose `w`
+/// child is the implicit default runner work directory).
+fn derived_runner_worktrees_parent(
+    snapshot: &SettingsSnapshot,
+    home: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if crate::settings::remote_agents_work_dir(&snapshot.effective).is_some() {
+        return None;
+    }
+    let raw = snapshot
+        .effective
+        .workspace
+        .worktrees_location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    intent_core::settings_file::resolve_remote_agents_work_dir(Some(raw), None, home)
+        .ok()
+        .flatten()
+}
+
 /// Validate `remoteAgents.workDir` and ensure it does not overlap the host's
 /// local workspaces directory (`workspaces.root` pin, `workspace.worktreesLocation`,
-/// or default `~/intent/workspaces`) in either direction.
+/// or default `~/intent/workspaces`) in either direction, except for the
+/// implicit `<workspace.worktreesLocation>/w` default derived when
+/// `remoteAgents.workDir` is unset.
 fn validate_runner_work_dir_against_workspaces(
     snapshot: &SettingsSnapshot,
     strict_runner_dir: bool,
 ) -> Result<()> {
-    let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|h| h.is_absolute());
+    let home = current_home_dir();
     let runner_dir = match intent_core::settings_file::resolve_remote_agents_work_dir(
         crate::settings::remote_agents_work_dir(&snapshot.effective),
+        snapshot.effective.workspace.worktrees_location.as_deref(),
         home.as_deref(),
     ) {
         Ok(dir) => dir,
@@ -1446,8 +1511,9 @@ fn validate_runner_work_dir_against_workspaces(
     let Some(runner_dir) = runner_dir else {
         return Ok(());
     };
+    let derived_wt_parent = derived_runner_worktrees_parent(snapshot, home.as_deref());
     let mut local_roots = Vec::new();
-    if let Some(local_root) = effective_local_workspaces_root(snapshot) {
+    if let Some(local_root) = effective_local_workspaces_root_with_home(snapshot, home.as_deref()) {
         local_roots.push(local_root);
     }
     // Even when `workspaces.root` is startup-pinned, also check an explicitly
@@ -1458,16 +1524,19 @@ fn validate_runner_work_dir_against_workspaces(
         .workspace
         .worktrees_location
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| std::path::PathBuf::from(intent_core::expand_tilde_string(s)))
-        .filter(|p| p.is_absolute())
+        .and_then(|s| expand_abs_dir_with_home(s, home.as_deref()))
     {
         if !local_roots.contains(&configured_loc) {
             local_roots.push(configured_loc);
         }
     }
     for local_root in local_roots {
+        if derived_wt_parent
+            .as_deref()
+            .is_some_and(|wt| intent_core::settings_file::paths_same_dir(&local_root, wt))
+        {
+            continue;
+        }
         if intent_core::settings_file::paths_overlap(&runner_dir, &local_root) {
             return Err(Error::InvalidParams(format!(
                 "remoteAgents.workDir ({}) must not overlap with the local workspaces \
@@ -1482,7 +1551,9 @@ fn validate_runner_work_dir_against_workspaces(
 
 /// Resolve the effective runner work directory from a settings snapshot,
 /// checking both validity (absolute after tilde expansion, no NUL) and
-/// non-overlap with the host's local workspaces directory.
+/// non-overlap with the host's local workspaces directory (allowing the
+/// implicit `<workspace.worktreesLocation>/w` default against that same
+/// `worktreesLocation`).
 ///
 /// # Errors
 ///
@@ -1494,11 +1565,19 @@ pub fn resolve_runner_work_dir(
 ) -> Result<Option<std::path::PathBuf>> {
     let dir = intent_core::settings_file::resolve_remote_agents_work_dir(
         crate::settings::remote_agents_work_dir(&snapshot.effective),
+        snapshot.effective.workspace.worktrees_location.as_deref(),
         home,
     )?;
-    if let (Some(ref runner), Some(local_root)) = (&dir, effective_local_workspaces_root(snapshot))
-    {
-        if intent_core::settings_file::paths_overlap(runner, &local_root) {
+    let derived_wt_parent = derived_runner_worktrees_parent(snapshot, home);
+    if let (Some(ref runner), Some(local_root)) = (
+        &dir,
+        effective_local_workspaces_root_with_home(snapshot, home),
+    ) {
+        let allowed_default_child = derived_wt_parent
+            .as_deref()
+            .is_some_and(|wt| intent_core::settings_file::paths_same_dir(&local_root, wt));
+        if !allowed_default_child && intent_core::settings_file::paths_overlap(runner, &local_root)
+        {
             return Err(Error::InvalidParams(format!(
                 "remoteAgents.workDir ({}) must not overlap with the local workspaces \
                  directory ({}); choose separate sibling folders",
@@ -1519,6 +1598,7 @@ pub fn try_runner_work_dir(
 ) -> Option<std::path::PathBuf> {
     intent_core::settings_file::resolve_remote_agents_work_dir(
         crate::settings::remote_agents_work_dir(&snapshot.effective),
+        snapshot.effective.workspace.worktrees_location.as_deref(),
         home,
     )
     .ok()
@@ -1527,8 +1607,9 @@ pub fn try_runner_work_dir(
 
 /// Resolve the effective local workspaces root for overlap checks from a
 /// settings snapshot (never panics under the hermetic test guard).
-pub(crate) fn effective_local_workspaces_root(
+fn effective_local_workspaces_root_with_home(
     snapshot: &SettingsSnapshot,
+    home: Option<&std::path::Path>,
 ) -> Option<std::path::PathBuf> {
     if snapshot.origin("workspaces.root") == Some(SettingOrigin::Flag) {
         snapshot
@@ -1536,18 +1617,18 @@ pub(crate) fn effective_local_workspaces_root(
             .workspaces
             .root
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| std::path::PathBuf::from(intent_core::expand_tilde_string(s)))
-            .filter(|p| p.is_absolute())
+            .and_then(|s| expand_abs_dir_with_home(s, home))
     } else {
-        let loc = snapshot
+        if let Some(dir) = snapshot
             .effective
             .workspace
             .worktrees_location
             .as_deref()
-            .unwrap_or_default();
-        crate::try_workspaces_provisioning_parent(false, loc)
+            .and_then(|s| expand_abs_dir_with_home(s, home))
+        {
+            return Some(dir);
+        }
+        crate::try_workspaces_provisioning_parent(false, "")
     }
 }
 
@@ -2285,6 +2366,61 @@ mod tests {
             .reload("[providers.fastMode]\ncodex = \"yes\"\n")
             .is_err());
         assert_eq!(reg.get("providers.fastMode"), Some(json!({"codex":true})));
+    }
+
+    #[test]
+    fn provider_order_persistence_atomic_validation_and_reset() {
+        let (_dir, path) = temp_config(Some(""));
+        let reg = SettingsRegistry::load(&path).unwrap();
+        assert_eq!(reg.get("providers.order"), Some(json!([])));
+        let order = json!(["codex", "claude-code", "future-provider"]);
+        reg.apply(&set("providers.order", order.clone())).unwrap();
+        assert_eq!(
+            SettingsRegistry::load(&path)
+                .unwrap()
+                .get("providers.order"),
+            Some(order.clone())
+        );
+        let before = std::fs::read_to_string(&path).unwrap();
+        for invalid in [
+            json!({}),
+            json!(true),
+            json!("codex"),
+            json!([123]),
+            json!([""]),
+            json!(["  "]),
+            json!([" codex"]),
+            json!(["codex@work"]),
+            json!(["codex", "claude-code", "codex"]),
+        ] {
+            assert!(reg
+                .apply(&[
+                    ("git.autoCommit".into(), json!(false)),
+                    ("providers.order".into(), invalid),
+                ])
+                .is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+            assert_eq!(reg.get("providers.order"), Some(order.clone()));
+        }
+        reg.apply(&set("providers.order", Value::Null)).unwrap();
+        assert_eq!(reg.get("providers.order"), Some(json!([])));
+        assert_eq!(reg.origin("providers.order"), Some(SettingOrigin::Default));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("order"));
+        let changed = reg
+            .reload("[providers]\norder = [\"opencode\", \"codex\"]\n")
+            .unwrap();
+        assert!(changed.changed.contains("providers.order"));
+        assert_eq!(
+            reg.get("providers.order"),
+            Some(json!(["opencode", "codex"]))
+        );
+        assert!(reg
+            .reload("[providers]\norder = [\"codex\", \"codex\"]\n")
+            .is_err());
+        assert_eq!(
+            reg.get("providers.order"),
+            Some(json!(["opencode", "codex"]))
+        );
     }
 
     #[test]

@@ -293,8 +293,9 @@ API:
   ws.agent.reportBlocker(reason) → { ok, kind, reason, savedAt }  // Report an infrastructure/environment problem you cannot resolve (broken sandbox, failing environment, missing credentials) — call it BEFORE ending your turn. `reason` is required. Available to every agent; if you have a linked task it moves to `blocked`.
   ws.agent.retire(reason?) → { ok, agentId, retired, retiredAt, reason? }  // Soft-retire YOUR OWN agent session; this is TERMINAL for you. The call marks you retired immediately (emits `agent:retired`) and nothing after it runs, so say goodbye / hand off first (report to your parent or coordinator, update your task note). Your conversation history is preserved and stays searchable, but you become inert: excluded from agent lists, unable to receive messages or start turns. Only the user can undo this (`agent.restore`). Self-retire only: no target parameter, other agents can never be retired this way. Refused (also from hooks) while you are the workspace's last active top-level agent. The optional `reason` rides the event and the daemon log.
 
-  ws.git.commit(message, { gitRootId?, files?, userRequested? }) → { ok, hash, files, fileCount }  // The commit helper. Auto-stages only your changes and is mainly for explicit user-requested checkpoint commits.
+  ws.git.commit(message, { gitRootId?, files?, userRequested? }) → { ok, hash, files, fileCount, savedTo }  // The commit helper. Auto-stages only your changes and is mainly for explicit user-requested checkpoint commits.
     If workspace auto-commit is disabled, set `userRequested=true` to confirm the user asked for the commit.
+    The helper never pushes to GitHub or GitLab: say a commit is on the remote branch only after your own `git push`. `savedTo` says where the commit is: `"workspace"` in the workspace's checkout on the user's backend (you run there), `"workspaceStore"` copied from your machine to the workspace's store on the backend, `"machineOnly"` only in your checkout on your machine (the copy failed; it is tried again when your turn ends).
     `gitRootId` targets a registered secondary git root (see `ws.git.listRoots`) instead of the workspace worktree; empty/whitespace is treated as absent, and an unknown or foreign id is rejected. `files` paths are relative to the target root. Without `files`, a `userRequested` commit takes only the already-staged paths, an agent-initiated commit on the primary worktree takes only YOUR attributed changes, and an agent-initiated commit on a secondary root is refused (attribution only covers the primary worktree — pass an explicit `files` list).
     For status/stage/diff/merge-check and every other git read or write, run the plain `git` CLI instead.
   ws.git.registerRoot(path) → { id, workspaceId, path, source, repoOwner?, repoName?, branch?, ... }  // Register a secondary git repository (submodule checkout, sibling clone) for the workspace's git root tracking. `path` must be an existing git repo root (has a `.git` entry); a relative path resolves against the workspace worktree, and the result is canonicalized and may live anywhere on the host. The workspace's own primary root is rejected (tracked implicitly). Idempotent by canonical path — re-registering merges attribution and upgrades an auto-detected row to `source: "agent"`.
@@ -636,8 +637,9 @@ API:
   ws.agent.reportBlocker(reason) → { ok, kind, reason, savedAt }  // Report an infrastructure/environment problem you cannot resolve (broken sandbox, failing environment, missing credentials) — call it BEFORE ending your turn. `reason` is required. Available to every agent; if you have a linked task it moves to `blocked`.
   ws.agent.retire(reason?) → { ok, agentId, retired, retiredAt, reason? }  // Soft-retire YOUR OWN agent session; this is TERMINAL for you. The call marks you retired immediately (emits `agent:retired`) and nothing after it runs, so say goodbye / hand off first (report to your parent or coordinator, update your task note). Your conversation history is preserved and stays searchable, but you become inert: excluded from agent lists, unable to receive messages or start turns. Only the user can undo this (`agent.restore`). Self-retire only: no target parameter, other agents can never be retired this way. Refused (also from hooks) while you are the workspace's last active top-level agent. The optional `reason` rides the event and the daemon log.
 
-  ws.git.commit(message, { gitRootId?, files?, userRequested? }) → { ok, hash, files, fileCount }  // The commit helper. Auto-stages only your changes and is mainly for explicit user-requested checkpoint commits.
+  ws.git.commit(message, { gitRootId?, files?, userRequested? }) → { ok, hash, files, fileCount, savedTo }  // The commit helper. Auto-stages only your changes and is mainly for explicit user-requested checkpoint commits.
     If workspace auto-commit is disabled, set `userRequested=true` to confirm the user asked for the commit.
+    The helper never pushes to GitHub or GitLab: say a commit is on the remote branch only after your own `git push`. `savedTo` says where the commit is: `"workspace"` in the workspace's checkout on the user's backend (you run there), `"workspaceStore"` copied from your machine to the workspace's store on the backend, `"machineOnly"` only in your checkout on your machine (the copy failed; it is tried again when your turn ends).
     `gitRootId` targets a registered secondary git root (see `ws.git.listRoots`) instead of the workspace worktree; empty/whitespace is treated as absent, and an unknown or foreign id is rejected. `files` paths are relative to the target root. Without `files`, a `userRequested` commit takes only the already-staged paths, an agent-initiated commit on the primary worktree takes only YOUR attributed changes, and an agent-initiated commit on a secondary root is refused (attribution only covers the primary worktree — pass an explicit `files` list).
     For status/stage/diff/merge-check and every other git read or write, run the plain `git` CLI instead.
   ws.git.registerRoot(path) → { id, workspaceId, path, source, repoOwner?, repoName?, branch?, ... }  // Register a secondary git repository (submodule checkout, sibling clone) for the workspace's git root tracking. `path` must be an existing git repo root (has a `.git` entry); a relative path resolves against the workspace worktree, and the result is canonicalized and may live anywhere on the host. The workspace's own primary root is rejected (tracked implicitly). Idempotent by canonical path — re-registering merges attribution and upgrades an auto-detected row to `source: "agent"`.
@@ -1223,18 +1225,20 @@ pub const WORKSPACE_API_SYSTEM_PROMPT_HEADING: &str = "# Workspace API Reference
 /// silently truncates long tool descriptions
 /// (`ProviderConfig::truncates_tool_descriptions`; claude-code cuts at ~2k
 /// chars — anthropics/claude-code#53933). Derived from the SAME
-/// [`workspace_api_description`] assembly as the full text — chief-ness and
-/// `[agentFeatures]` gating apply identically, no second source — by cutting
-/// at the end of the `Namespaces` index block and swapping the index header
-/// for one that points at the full reference in the system prompt (see
+/// [`workspace_api_description_for_bridge`] assembly as the full text —
+/// chief-ness, `[agentFeatures]` gating, and sub-agent / Assistant bridge
+/// filtering apply identically, no second source — by cutting at the end of
+/// the `Namespaces` index block and swapping the index header for one that
+/// points at the full reference in the system prompt (see
 /// [`WORKSPACE_API_SYSTEM_PROMPT_HEADING`]) and `ws.help()`. Specialist
 /// model options are NOT injected here (they sit in the delegate docs past
 /// the cut); the system-prompt copy carries them instead.
 pub fn compact_workspace_api_description(
     is_chief: bool,
     features: &AgentFeaturesSettings,
+    is_sub_agent: bool,
 ) -> String {
-    let full = workspace_api_description(is_chief, features);
+    let full = workspace_api_description_for_bridge(is_chief, features, is_sub_agent);
     let Some(header_start) = full.find(NAMESPACE_INDEX_HEADER) else {
         // Unreachable while the drift test pins the header into both static
         // variants; degrade to the full text rather than panic.
@@ -1265,12 +1269,34 @@ pub fn compact_workspace_api_description(
 /// runtime. Specialist model options are spliced in AFTER the cut (the same
 /// [`inject_model_options`] block the full rendering uses), so the prompt
 /// copy carries them even though delegate continuation lines are dropped.
+#[cfg(test)]
 pub fn condensed_workspace_api_description(
     is_chief: bool,
     features: &AgentFeaturesSettings,
     model_options: &[SpecialistModelOptions],
 ) -> String {
-    let full = workspace_api_description(is_chief, features);
+    condense(
+        &workspace_api_description(is_chief, features),
+        model_options,
+    )
+}
+
+/// The condensed reference cut from the bridge's own
+/// description ([`workspace_api_description_for_bridge`]), so a sub-agent or
+/// the top-level Assistant is not shown methods its `ws` does not install.
+pub(crate) fn condensed_workspace_api_description_for_bridge(
+    is_chief: bool,
+    features: &AgentFeaturesSettings,
+    model_options: &[SpecialistModelOptions],
+    is_sub_agent: bool,
+) -> String {
+    condense(
+        &workspace_api_description_for_bridge(is_chief, features, is_sub_agent),
+        model_options,
+    )
+}
+
+fn condense(full: &str, model_options: &[SpecialistModelOptions]) -> String {
     let mut out = String::with_capacity(full.len() / 2);
     let mut in_api = false;
     for line in full.lines() {
@@ -1401,11 +1427,17 @@ fn first_sentence_end(comment: &str) -> Option<usize> {
 }
 
 /// `ws.help()` — the runtime docs index. Returns the `Namespaces` block of
-/// the assembled description (header + entries), so chief-ness and
-/// `[agentFeatures]` gating apply exactly as they do to the advertised tool
-/// description, plus a hint on how to fetch one namespace's full docs.
-pub(super) fn help_index(is_chief: bool, features: &AgentFeaturesSettings) -> String {
-    let desc = workspace_api_description(is_chief, features);
+/// the bridge's assembled description
+/// ([`workspace_api_description_for_bridge`]), so chief-ness,
+/// `[agentFeatures]` gating, and sub-agent / Assistant bridge filtering apply
+/// exactly as they do to the advertised tool description, plus a hint on how
+/// to fetch one namespace's full docs.
+pub(super) fn help_index(
+    is_chief: bool,
+    features: &AgentFeaturesSettings,
+    is_sub_agent: bool,
+) -> String {
+    let desc = workspace_api_description_for_bridge(is_chief, features, is_sub_agent);
     let block: Vec<&str> = desc
         .lines()
         .skip_while(|l| !l.starts_with("Namespaces"))
@@ -2397,49 +2429,57 @@ mod tests {
             feature_sets.push(features);
         }
         for is_chief in [false, true] {
-            for features in &feature_sets {
-                let full = workspace_api_description(is_chief, features);
-                let compact = compact_workspace_api_description(is_chief, features);
-                let header_start = full.find(NAMESPACE_INDEX_HEADER).unwrap();
-                let index_end = full[header_start..]
-                    .find("\n\n")
-                    .map_or(full.len(), |i| header_start + i);
-                let mut expected = String::new();
-                expected.push_str(&full[..header_start]);
-                expected.push_str(NAMESPACE_INDEX_HEADER_COMPACT);
-                expected.push_str(&full[header_start + NAMESPACE_INDEX_HEADER.len()..index_end]);
-                expected.push('\n');
-                assert_eq!(
-                    compact, expected,
-                    "chief={is_chief}: compact description drifted from the full assembly"
-                );
-                assert!(
-                    !compact.contains("\nAPI:"),
-                    "chief={is_chief}: compact description must cut before the API sections"
-                );
-                // Implementation-independent cut-placement guards (the
-                // `expected` splice above mirrors the production algorithm, so
-                // by itself it cannot catch a mis-placed cut): every index
-                // entry line of the full description survives verbatim, and
-                // the compact text ends exactly at the index's last entry.
-                let index_lines: Vec<&str> = full[..index_end]
-                    .lines()
-                    .filter(|l| l.starts_with("  ws."))
-                    .collect();
-                assert!(
-                    !index_lines.is_empty(),
-                    "chief={is_chief}: full description has no index entry lines"
-                );
-                for line in &index_lines {
+            for is_sub_agent in [false, true] {
+                for features in &feature_sets {
+                    let full = super::workspace_api_description_for_bridge(
+                        is_chief,
+                        features,
+                        is_sub_agent,
+                    );
+                    let compact =
+                        compact_workspace_api_description(is_chief, features, is_sub_agent);
+                    let header_start = full.find(NAMESPACE_INDEX_HEADER).unwrap();
+                    let index_end = full[header_start..]
+                        .find("\n\n")
+                        .map_or(full.len(), |i| header_start + i);
+                    let mut expected = String::new();
+                    expected.push_str(&full[..header_start]);
+                    expected.push_str(NAMESPACE_INDEX_HEADER_COMPACT);
+                    expected
+                        .push_str(&full[header_start + NAMESPACE_INDEX_HEADER.len()..index_end]);
+                    expected.push('\n');
+                    assert_eq!(
+                        compact, expected,
+                        "chief={is_chief} sub_agent={is_sub_agent}: compact description drifted from the bridge assembly"
+                    );
                     assert!(
-                        compact.contains(&format!("\n{line}\n")),
-                        "chief={is_chief}: compact description dropped index line {line:?}"
+                        !compact.contains("\nAPI:"),
+                        "chief={is_chief} sub_agent={is_sub_agent}: compact description must cut before the API sections"
+                    );
+                    // Implementation-independent cut-placement guards (the
+                    // `expected` splice above mirrors the production algorithm, so
+                    // by itself it cannot catch a mis-placed cut): every index
+                    // entry line of the full description survives verbatim, and
+                    // the compact text ends exactly at the index's last entry.
+                    let index_lines: Vec<&str> = full[..index_end]
+                        .lines()
+                        .filter(|l| l.starts_with("  ws."))
+                        .collect();
+                    assert!(
+                        !index_lines.is_empty(),
+                        "chief={is_chief} sub_agent={is_sub_agent}: bridge description has no index entry lines"
+                    );
+                    for line in &index_lines {
+                        assert!(
+                            compact.contains(&format!("\n{line}\n")),
+                            "chief={is_chief} sub_agent={is_sub_agent}: compact description dropped index line {line:?}"
+                        );
+                    }
+                    assert!(
+                        compact.ends_with(&format!("{}\n", index_lines.last().unwrap())),
+                        "chief={is_chief} sub_agent={is_sub_agent}: compact description must end at the last index entry"
                     );
                 }
-                assert!(
-                    compact.ends_with(&format!("{}\n", index_lines.last().unwrap())),
-                    "chief={is_chief}: compact description must end at the last index entry"
-                );
             }
         }
     }
@@ -2465,14 +2505,17 @@ mod tests {
             feature_sets.push((format!("case-{i}-{prefixes:?}"), features));
         }
         for is_chief in [false, true] {
-            for (label, features) in &feature_sets {
-                let compact = compact_workspace_api_description(is_chief, features);
-                assert!(
-                    compact.len() <= BUDGET,
-                    "chief={is_chief} {label}: compact description is {} bytes, over the \
-                     {BUDGET}-byte truncation budget",
-                    compact.len()
-                );
+            for is_sub_agent in [false, true] {
+                for (label, features) in &feature_sets {
+                    let compact =
+                        compact_workspace_api_description(is_chief, features, is_sub_agent);
+                    assert!(
+                        compact.len() <= BUDGET,
+                        "chief={is_chief} sub_agent={is_sub_agent} {label}: compact description is {} bytes, over the \
+                         {BUDGET}-byte truncation budget",
+                        compact.len()
+                    );
+                }
             }
         }
     }
@@ -3064,12 +3107,13 @@ mod tests {
         }
     }
 
-    // help_index returns the description's own Namespaces block: every index
-    // namespace appears, and gated-off namespaces are omitted.
+    // help_index returns the bridge description's own Namespaces block: every
+    // bridge index namespace appears, and gated-off or pruned namespaces are
+    // omitted.
     #[test]
     fn assistant_labels_are_discoverable() {
         let features = all_gates_open();
-        assert!(help_index(true, &features).contains("listLabels"));
+        assert!(help_index(true, &features, false).contains("listLabels"));
         let help = help_namespace(true, &features, false, "labels").unwrap();
         assert!(help.contains("workspaces.listLabels("));
         assert!(help.contains("workspaces.setLabel("));
@@ -3078,24 +3122,33 @@ mod tests {
 
     #[test]
     fn help_index_mirrors_namespace_index() {
-        for (is_chief, desc) in [
-            (false, WORKSPACE_API_DESCRIPTION),
-            (true, WORKSPACE_API_DESCRIPTION_CHIEF),
-        ] {
-            let index = help_index(is_chief, &all_gates_open());
-            assert!(index.starts_with("Namespaces"));
-            for ns in index_namespaces(desc) {
-                assert!(
-                    index.contains(&format!("ws.{ns}.*")),
-                    "chief={is_chief}: help_index is missing `ws.{ns}.*`"
-                );
+        let features = all_gates_open();
+        for is_chief in [false, true] {
+            for is_sub_agent in [false, true] {
+                let bridge =
+                    super::workspace_api_description_for_bridge(is_chief, &features, is_sub_agent);
+                let index = help_index(is_chief, &features, is_sub_agent);
+                assert!(index.starts_with("Namespaces"));
+                for ns in index_namespaces(&bridge) {
+                    assert!(
+                        index.contains(&format!("ws.{ns}.*")),
+                        "chief={is_chief} sub_agent={is_sub_agent}: help_index is missing `ws.{ns}.*`"
+                    );
+                }
+                if is_chief && !is_sub_agent {
+                    assert!(index.contains("ws.rpc.*"));
+                    assert!(!index.contains("ws.crossWorkspace."));
+                } else if is_chief && is_sub_agent {
+                    assert!(!index.contains("ws.rpc."));
+                    assert!(index.contains("ws.crossWorkspace.*"));
+                }
             }
         }
         let features = AgentFeaturesSettings {
             host_exec: false,
             ..AgentFeaturesSettings::default()
         };
-        let gated = help_index(false, &features);
+        let gated = help_index(false, &features, false);
         assert!(!gated.contains("ws.host."));
         assert!(gated.contains("ws.note.*"));
     }
@@ -3964,8 +4017,8 @@ const run = async (s, out) => {{
                 for description in [
                     workspace_api_description(is_chief, &features).into_owned(),
                     condensed_workspace_api_description(is_chief, &features, &[]),
-                    compact_workspace_api_description(is_chief, &features),
-                    help_index(is_chief, &features),
+                    compact_workspace_api_description(is_chief, &features, false),
+                    help_index(is_chief, &features, false),
                 ] {
                     assert!(description.contains("ws.pr.*"));
                     assert!(description.contains("ws.mr.*"));

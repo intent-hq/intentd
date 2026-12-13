@@ -76,6 +76,20 @@ fn execution_authorization_errors_preserve_typed_codes_and_drop_provider_bodies(
     assert_eq!(legacy.data, Some(Value::String("original".into())));
     let legacy = super::domain_to_rpc(Error::GitAuthorization("original".into()));
     assert_eq!(legacy.data, Some(Value::String("original".into())));
+    // A missing file keeps the file-op wire shape: -32603 "Internal error"
+    // with its message as the data string, still ending with the OS error
+    // that desktop apps match (`/\(os error [23]\)$/`).
+    let missing = super::domain_to_rpc(Error::PathNotFound {
+        path: "a.txt".into(),
+        folder: false,
+        os_error: 2,
+    });
+    assert_eq!(missing.code, -32603);
+    assert_eq!(missing.message, "Internal error");
+    assert_eq!(
+        missing.data,
+        Some(Value::String("file not found: a.txt (os error 2)".into()))
+    );
 }
 
 fn sample_ws() -> Workspace {
@@ -283,6 +297,7 @@ impl WorkspaceApi for FakeApi {
             Ok(intent_core::WorkspaceCreateResult {
                 workspace: ws,
                 initial_agent: None,
+                imported_session: None,
                 proposal_origin: None,
                 notice: None,
                 initial_agent_launch_failure: None,
@@ -1575,7 +1590,7 @@ impl WorkspaceApi for FakeApi {
                 hash: hash.to_string(),
                 files,
                 file_count,
-                pushed: None,
+                saved_to: intent_core::CommitSavedTo::Workspace,
             })
         })
     }
@@ -6102,6 +6117,11 @@ async fn git_agent_commit_returns_ok_hash_files_and_count() {
     assert_eq!(v["result"]["hash"], serde_json::json!("def456"));
     assert_eq!(v["result"]["files"], serde_json::json!(["a.ts", "b.ts"]));
     assert_eq!(v["result"]["fileCount"], serde_json::json!(2));
+    assert_eq!(
+        v["result"].get("savedTo"),
+        None,
+        "app clients' reply is unchanged"
+    );
 }
 
 #[tokio::test]

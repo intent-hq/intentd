@@ -458,7 +458,7 @@ impl StatusControl {
             has_display: false,
             max_agents: count(counts.max_agents),
             version: self.daemon_version().to_owned(),
-            build_commit: intent_transport::BUILD_COMMIT.map(str::to_owned),
+            build_commit: intent_transport::build_commit().map(str::to_owned),
             uptime_seconds: self.started.elapsed().as_secs(),
             local_ips,
             tc_address: None,

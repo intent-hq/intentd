@@ -244,16 +244,22 @@ saved scripts. They cannot edit script commands, control raw terminals, run host
 commands, change credentials, or manage sharing. Host membership retains its existing
 authority. Role downgrades apply to subsequent operations on open connections.
 
-Guests (Participant or Manager) can open previews of the workspace's running service
-scripts: a `daemon.localhost` or loopback link to a port that a running service script
+Guests (Participant or Manager) can open browsers in a shared workspace: the **Browsers**
+sidebar section, the new-browser button and **Open URL** in the command palette. Their
+recent URLs are their own. Guests also see the workspace's shared browser tabs (the
+owner's and agents') and can navigate them to public websites and the workspace's
+running services; other pages, such as `file:` links or addresses on the owner's local
+network, are refused with a notice in the tab. Closing a shared tab hides it only for
+the guest. Agents never drive a guest's browser. Guests can also open previews of the
+workspace's running service scripts: a `daemon.localhost` or loopback link to a port that a running service script
 of that workspace listens on opens in the workspace browser. Other ports, and ports of
 stopped services, are refused, and an open preview closes when its service stops or
 stops serving the port. A service that bridges to the daemon itself, such as an app or
 stack dev sandbox, is never shared with guests. Workspace owners and host members keep full reach to the host's
-local ports. Older versions may differ: there, port forwarding needs the workspace owner
-or a host member.
+local ports. Older versions may differ: there, browsers and port forwarding need the workspace
+owner or a host member.
 
-<!-- Sources: packages/intentd/crates/intent-transport/src/{ws,tunnel}.rs; packages/intentd/crates/intent-svc-runtime/src/served_ports.rs; packages/intentd/crates/intent-svc-runtime/src/script_ops.rs. -->
+<!-- Sources: packages/cloudlands-fe/src/lib/components/workspace/multi-select-sidebar-tabs.ts; packages/cloudlands-fe/src/lib/components/CommandPalette.svelte; packages/cloudlands-fe/src/store/renderer/slices/panel-layout/sagas/browser-tab-registry-saga.ts; packages/intentd/crates/intent-svc-runtime/src/browser_tabs.rs; packages/intentd/crates/intent-transport/src/{ws,tunnel}.rs; packages/intentd/crates/intent-svc-runtime/src/served_ports.rs; packages/intentd/crates/intent-svc-runtime/src/script_ops.rs. -->
 
 A guest who joined a workspace by invite can leave it from the workspace sidebar's
 **…** menu → **Leave…** (at the bottom of the menu), or from **Settings →
@@ -638,8 +644,13 @@ setting. Progress shows while the model downloads; **Delete** removes it. Dictat
 with Local Whisper fails with a prompt to download the model until the selected one
 is ready. The first dictation after a restart takes a moment longer while the model
 loads. Local Whisper is available when Intent's background service runs on macOS,
-Linux, or Windows; it is not offered on an orchestrator or with an older background
-service. Older versions may differ (earlier Windows services did not offer it).
+Linux, or Windows. On an orchestrator (experimental), it is on by default:
+the host owner can turn it off or back on from the orchestrator machine over
+its local socket (`intentd settings voice.whisper.allowOnOrchestrator false`
+or `config.toml`), and the app updates after reconnecting (older orchestrators
+did not offer it or required opting in, and hosted multi-tenant orchestrators
+keep it off). It is not offered with an older background service, and older
+versions may differ (earlier Windows services did not offer it).
 
 ## Suggest as you type
 
@@ -772,6 +783,16 @@ in the Settings sidebar's Agents group. Create one at
 existing specialist to edit its behavior. Global defaults and a specialist's
 instructions are different scopes. Some agent feature changes apply only to newly
 created sessions; do not promise they alter running conversations.
+
+<!-- Sources: packages/intentd/crates/intent-services/src/{model_catalog.rs,provider_models/mod.rs,provider_models/parse.rs}; packages/cloudlands-fe/src/lib/components/chat/input/{ModelPicker.svelte,ModelPickerEmptyState.svelte,model-picker-provider-errors.ts}; packages/cloudlands-fe/src/store/renderer/slices/provider-models/sagas/provider-models-saga.ts. -->
+
+When a provider's model list fails because its sign-in expired or is missing, the model
+picker shows **Sign-in required** with a **Log in** button for host owners (opening
+**Settings → Providers** for named profiles) and keeps the raw diagnostic under
+**Details**. Retryable empty warning-only model lists retry once after the daemon's
+one-minute failure cache, and reopening the picker after a minute asks again so an
+external sign-in or renewed Codex token loads models without clicking Refresh; older
+versions may show only the raw error and stay empty until refreshed manually.
 
 Quick action models live under **Settings → Providers → Quick Actions**
 (`/settings?tab=providers#utility-default-model`). **Commit message** and **PR
@@ -1176,10 +1197,12 @@ first other row that can take it, and its commits come back on its own refs. The
 uncommitted changes are not copied, so it commits what the sub-agent needs first; older versions
 may differ (they copied them too). Only the files are separate: agents on the same computer still share its ports and dev servers. On **This
 computer** it runs in a second Intent process that the app starts; it uses the same sign-ins.
-Its agents show **This computer (isolated)** as their machine, but it is part of **This
-computer**: it has no row in the runner list, and **Start on** does not offer it. Older versions
-may differ: they list it as a row or offer it in **Start on**, and removing that row is safe (the
-next isolated sub-agent adds it again). Pending frontend release (not in
+It is part of **This computer**: it has no row in the runner list, **Start on** does not offer
+it, and to the host's owner its agents and script runs are named after the host itself. Those
+agents' rows show no machine badge unless that process cannot be reached or refused access.
+Other members see **This computer (isolated)** as those agents' machine. Older versions may
+differ: they show that name to everyone, list it as a row or offer it in **Start on**, and
+removing that row is safe (the next isolated sub-agent adds it again). Pending frontend release (not in
 current builds): below the list, the owner can turn **Use runner order** off to prefer the
 least busy runner. Reordering controls are hidden while the switch is off. An agent started without a **Start on**
 choice tries the rows from the least loaded: connected machines and the host itself are compared by
@@ -2140,7 +2163,9 @@ under the agent's message instead of above the composer. While the agent works, 
 when it finishes, the work folds behind **Worked for** above the final reply, for example
 **Worked for 3m 12s**. Select either row to read the full trace. Turns from an older
 daemon show **Worked** with no time. A prompt stays
-pinned at the top while you read its reply.
+pinned at the top while you read its reply. To see every step instead, turn off
+**Settings → Appearance → Condensed conversation** (older versions may differ: they have
+no such switch).
 
 Automatic updates from hooks, scripts, PRs, and other agents collapse into one
 muted row with the update count and latest title. Select it to list every update,
@@ -3007,9 +3032,12 @@ secondary git roots. While checking for changes, the clicked link shows an
 inline loading indicator until the target opens. Unchanged files,
 binary/media/PDF files, plain-folder workspaces, links to a specific line, and
 explicit file-editor actions open a file panel instead. HTML files (`.html` and
-`.htm`) opened in a file panel use a read-only preview with their inline styles
-and embedded images and fonts. The preview blocks scripts and external
-resources. Turn off **HTML preview** in the panel menu to view or edit the
+`.htm`) opened in a file panel use a read-only preview that runs the page's
+scripts in an isolated frame. A previewed page can load scripts, styles,
+images, fonts and data from `https` servers, and can send data to them. Plain
+`http` and `ws` addresses and files next to the HTML (such as `./app.js`) do
+not load. Forms, popups, dialogs, downloads, links to other pages, cookies and
+local storage do not work. Turn off **HTML preview** in the panel menu to view or edit the
 source. Links to a specific line open the source directly. Files that exceed
 the preview limits open in source view. Older versions may differ.
 

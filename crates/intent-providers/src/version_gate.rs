@@ -259,46 +259,46 @@ mod tests {
 
     #[test]
     fn older_version_gates_as_too_old() {
-        let gate = gate_output("0.80.3");
-        assert_eq!(gate, PiCliGate::TooOld("0.80.3".to_string()));
+        let gate = gate_output("0.98.3");
+        assert_eq!(gate, PiCliGate::TooOld("0.98.3".to_string()));
         assert!(gate.gates());
-        assert_eq!(gate_output("0.79.9"), PiCliGate::TooOld("0.79.9".into()));
-        // Missing patch defaults to 0: 0.80 < 0.81.0.
-        assert_eq!(gate_output("pi 0.80"), PiCliGate::TooOld("0.80.0".into()));
+        assert_eq!(gate_output("0.81.0"), PiCliGate::TooOld("0.81.0".into()));
+        // Missing patch defaults to 0: 0.98 < 0.99.0.
+        assert_eq!(gate_output("pi 0.98"), PiCliGate::TooOld("0.98.0".into()));
     }
 
     #[test]
-    fn previous_minimum_lacks_model_specific_thinking_rpc() {
-        for version in ["0.80.4", "0.80.5", "0.80.99"] {
+    fn previous_minimum_lacks_extension_prompt_disposition() {
+        for version in ["0.81.0", "0.98.0", "0.98.99"] {
             let gate = gate_output(version);
             assert_eq!(gate, PiCliGate::TooOld(version.into()));
             let reason = pi_gate_reason(&gate).expect("old Pi must explain how to upgrade");
             assert!(reason.contains(version), "{reason}");
-            assert!(reason.contains("Pi CLI 0.81.0+"), "{reason}");
+            assert!(reason.contains("Pi CLI 0.99.0+"), "{reason}");
         }
     }
 
     #[test]
     fn exact_minimum_version_is_ok() {
-        let gate = gate_output("0.81.0");
+        let gate = gate_output("0.99.0");
         assert_eq!(gate, PiCliGate::Ok);
         assert!(!gate.gates());
     }
 
     #[test]
     fn newer_versions_are_ok() {
-        assert_eq!(gate_output("0.81.1"), PiCliGate::Ok);
-        assert_eq!(gate_output("0.82.0"), PiCliGate::Ok);
+        assert_eq!(gate_output("0.99.1"), PiCliGate::Ok);
+        assert_eq!(gate_output("0.100.0"), PiCliGate::Ok);
         assert_eq!(gate_output("1.0.0"), PiCliGate::Ok);
     }
 
     #[test]
     fn tolerant_parsing_accepts_common_version_formats() {
-        assert_eq!(gate_output("v0.81.0"), PiCliGate::Ok);
-        assert_eq!(gate_output("pi 0.81.0"), PiCliGate::Ok);
+        assert_eq!(gate_output("v0.99.0"), PiCliGate::Ok);
+        assert_eq!(gate_output("pi 0.99.0"), PiCliGate::Ok);
         assert_eq!(gate_output("pi version v1.2.3"), PiCliGate::Ok);
-        assert_eq!(gate_output("0.81.0-beta.1"), PiCliGate::Ok);
-        assert_eq!(gate_output("  0.81.0\n"), PiCliGate::Ok);
+        assert_eq!(gate_output("0.99.0-beta.1"), PiCliGate::Ok);
+        assert_eq!(gate_output("  0.99.0\n"), PiCliGate::Ok);
     }
 
     #[test]

@@ -181,6 +181,8 @@ class ServerStartup(unittest.TestCase):
         calls = []
         written, output = run_main(SELF_HOSTED, exits=(2,), calls=calls)
         self.assertNotIn('RUSTC_WRAPPER', written)
+        self.assertNotIn('CMAKE_C_COMPILER_LAUNCHER', written)
+        self.assertNotIn('CMAKE_CXX_COMPILER_LAUNCHER', written)
         self.assertEqual(len(calls), cache.STARTUP_ATTEMPTS)
         self.assertIn('::warning::', output)
         self.assertIn('uncached', output)
@@ -294,7 +296,8 @@ class SelfHostedCache(unittest.TestCase):
         value = cache.configuration(SELF_HOSTED)
         self.assertEqual(value, {'SCCACHE_WEBDAV_ENDPOINT': 'https://cache.example.com',
                                  'SCCACHE_WEBDAV_TOKEN': 'intent-secret', 'SCCACHE_WEBDAV_RW_MODE': 'READ_WRITE',
-                                 'RUSTC_WRAPPER': 'sccache', 'CARGO_INCREMENTAL': '0', 'SCCACHE_GHA_ENABLED': 'false'})
+                                 'RUSTC_WRAPPER': 'sccache', 'CARGO_INCREMENTAL': '0', 'SCCACHE_GHA_ENABLED': 'false',
+                                 'CMAKE_C_COMPILER_LAUNCHER': 'sccache', 'CMAKE_CXX_COMPILER_LAUNCHER': 'sccache'})
 
     def test_inherited_values_are_overwritten(self):
         env = {**INHERITED, **SELF_HOSTED}

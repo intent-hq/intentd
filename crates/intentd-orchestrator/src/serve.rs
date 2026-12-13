@@ -612,11 +612,39 @@ fn install_receive_hooks(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// How often, in milliseconds, a tenant's settings follower polls when no
+/// `settings:changed` wakes it first. Unset, blank, `0` or not a number:
+/// [`DEFAULT_POLL_INTERVAL`]. Tests set a long poll, so a change that
+/// arrives can only have come through the event.
+pub const SETTINGS_POLL_ENV: &str = "INTENTD_SETTINGS_POLL_MS";
+
+/// The settings follower's poll from [`SETTINGS_POLL_ENV`].
+fn settings_poll_interval() -> Duration {
+    parse_settings_poll(std::env::var(SETTINGS_POLL_ENV).ok().as_deref())
+}
+
+fn parse_settings_poll(raw: Option<&str>) -> Duration {
+    match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None => DEFAULT_POLL_INTERVAL,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(ms) if ms > 0 => Duration::from_millis(ms),
+            _ => {
+                tracing::warn!(
+                    value = raw,
+                    "{SETTINGS_POLL_ENV} is not a positive number of milliseconds; \
+                     polling every {DEFAULT_POLL_INTERVAL:?}"
+                );
+                DEFAULT_POLL_INTERVAL
+            }
+        },
+    }
+}
+
 /// Follow the tenant's settings for other processes' writes until its
 /// fence fires ([`intent_services::settings_store_follower`]).
 fn follow_settings(services: &Services, fence: &TenantFence) -> SettingsFollowerSlot {
     let slot = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
-        StoreSettingsFollower::start(services.clone(), DEFAULT_POLL_INTERVAL),
+        StoreSettingsFollower::start(services.clone(), settings_poll_interval()),
     ))));
     let fence = fence.clone();
     let stopper = slot.clone();
@@ -644,6 +672,15 @@ fn tenant_services(
     settings: Arc<SettingsRegistry>,
     replica: Option<ReplicaState>,
 ) -> Services {
+    // Multi-tenant hosts never run in-process Whisper inference or share a
+    // Whisper model directory across tenants.
+    settings
+        .pin_bool(
+            intent_core::settings_file::WHISPER_ON_ORCHESTRATOR_SETTING,
+            false,
+            "multi-tenant orchestrator",
+        )
+        .expect("voice.whisper.allowOnOrchestrator is a known boolean setting");
     let hooks_max_per_agent = settings.snapshot().effective.hooks.max_per_agent;
     // The handle's identity only: nothing reads or writes this path.
     let gitlab_pair = intent_core::FileSecretStore::with_backend(
@@ -809,7 +846,7 @@ pub async fn serve_replica_with(
         Some(replica.clone()),
     );
     let settings_follower = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
-        StoreSettingsFollower::start(services.clone(), DEFAULT_POLL_INTERVAL),
+        StoreSettingsFollower::start(services.clone(), settings_poll_interval()),
     ))));
     let watcher = tokio::spawn(watch_lease(
         store,
@@ -1540,6 +1577,22 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn the_settings_poll_defaults_unless_set_to_a_positive_millisecond_count() {
+        assert_eq!(parse_settings_poll(None), DEFAULT_POLL_INTERVAL);
+        for raw in ["", " ", "0", "-5", "2s", "1.5"] {
+            assert_eq!(
+                parse_settings_poll(Some(raw)),
+                DEFAULT_POLL_INTERVAL,
+                "{raw:?}"
+            );
+        }
+        assert_eq!(
+            parse_settings_poll(Some(" 3600000 ")),
+            Duration::from_secs(3600)
+        );
+    }
+
     const CREDENTIALS: &[&str] = &[
         "sourceControl.github.token",
         "sourceControl.gitlab.token",
@@ -1942,5 +1995,24 @@ mod tests {
         let (a, _) = tenant(root.path(), "a").await;
         assert!(a.orchestrator_mode());
         assert!(!a.secret_source().allows_host_credentials());
+    }
+
+    /// Multi-tenant orchestrators pin `voice.whisper.allowOnOrchestrator` off
+    /// so tenants never run in-process Whisper or share a model directory.
+    #[tokio::test]
+    async fn tenant_services_refuse_local_whisper_by_pin() {
+        use intent_core::WorkspaceApi as _;
+        let root = tempfile::tempdir().unwrap();
+        let (a, _) = tenant(root.path(), "a").await;
+        assert!(!a.effective_settings().voice.whisper.allow_on_orchestrator);
+        assert!(!a.local_whisper_capability());
+        let err = intent_core::spawn_daemon(async move { a.voice_whisper_models_list().await })
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::OrchestratorMode(_)),
+            "expected orchestrator-mode refusal: {err:?}"
+        );
     }
 }

@@ -48,10 +48,13 @@ pub(super) const REAP_BATCH_ROWS: i64 = 1000;
 /// `discussion_agent_grant` per conversation, `agent_flipped_completion` per
 /// task); `pr_monitor_message_provenance` goes with its message, batch by
 /// batch.
-const AGENT_PURGE: [&str; 13] = [
+const AGENT_PURGE: [&str; 14] = [
     "DELETE FROM agent_message_payload WHERE tenant_id = $1 \
      AND (message_id, block_ordinal, kind) IN (SELECT p.message_id, p.block_ordinal, p.kind \
        FROM agent_message_payload p WHERE p.tenant_id = $1 AND p.agent_id = $2 LIMIT $3)",
+    "DELETE FROM agent_message_timeline_meta WHERE tenant_id = $1 \
+     AND (agent_id, seq) IN (SELECT tm.agent_id, tm.seq \
+       FROM agent_message_timeline_meta tm WHERE tm.tenant_id = $1 AND tm.agent_id = $2 LIMIT $3)",
     "DELETE FROM agent_message WHERE tenant_id = $1 \
      AND id IN (SELECT m.id FROM agent_message m \
        WHERE m.tenant_id = $1 AND m.agent_id = $2 LIMIT $3)",

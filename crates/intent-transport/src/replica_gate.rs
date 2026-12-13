@@ -128,6 +128,15 @@ pub const REPLICA_PROCESS_READS: &[(&str, &str)] = &[(
 /// listener and tunnel state), `invite.*` (the `/invite` challenge flow
 /// lives in one process), `workspace.invite.create` and `host.invite.create`
 /// (the link names the owner's listener).
+///
+/// `chat.subscribe` is refused (it is not on this list). Its history
+/// recipient (`BroadcastEvent::HistoryChanged`) is a
+/// process-local bus lane: serving it here first needs that lane carried
+/// across processes, with this process re-checking authority itself (see
+/// the event fabric's "Local-only lanes"). `events.subscribe` is served,
+/// but builds no monitor recipient on a Postgres tenant (no native
+/// repository wire), so the process-local `BroadcastEvent::Monitor` lane
+/// misses no client here.
 pub const REPLICA_OUTSIDE_ROUTER: &[(&str, ReplicaDecision, &str)] = &[
     (
         "chat.unsubscribe",

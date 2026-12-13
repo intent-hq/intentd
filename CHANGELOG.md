@@ -2,6 +2,191 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.453] - 2026-12-13
+
+### 🚀 Features
+
+- *(workspace)* Make workspace.create a single atomic RPC ([#4435](https://github.com/intent-hq/intentd/pull/4435))
+
+### ⚡ Performance
+
+- *(transport)* Send chat.subscribe seq-0 on priority lane and spawn drafts.get ([#4434](https://github.com/intent-hq/intentd/pull/4434))
+
+
+## [0.11.452] - 2026-12-13
+
+### 🐛 Bug Fixes
+
+- *(acp)* Filter ws.help() index and compact tool description by bridge ([#4428](https://github.com/intent-hq/intentd/pull/4428))
+
+
+## [0.11.451] - 2026-12-13
+
+### 🐛 Bug Fixes
+
+- A missing file or folder reads as not found, not an internal error ([#4430](https://github.com/intent-hq/intentd/pull/4430))
+
+
+## [0.11.450] - 2026-12-13
+
+### 🚀 Features
+
+- *(executor)* Default remoteAgents.workDir to <workspace.worktreesLocation>/w ([#4423](https://github.com/intent-hq/intentd/pull/4423))
+- *(complete-once)* Serve quick actions on every ACP provider ([#4420](https://github.com/intent-hq/intentd/pull/4420))
+
+
+## [0.11.449] - 2026-12-13
+
+### 🚀 Features
+
+- *(settings)* Add providers.order setting ([#4424](https://github.com/intent-hq/intentd/pull/4424))
+
+### 🐛 Bug Fixes
+
+- Name only callable ws methods in agent help text ([#4419](https://github.com/intent-hq/intentd/pull/4419))
+
+
+## [0.11.448] - 2026-12-13
+
+### 🐛 Bug Fixes
+
+- *(host-exec)* Bound ws.host.exec timeouts to eval budget and tighten post-timeout reap ([#4417](https://github.com/intent-hq/intentd/pull/4417))
+
+
+## [0.11.447] - 2026-12-13
+
+### 🚀 Features
+
+- *(acp)* Always say where ws.git.commit saved the commit ([#4416](https://github.com/intent-hq/intentd/pull/4416))
+
+
+## [0.11.446] - 2026-12-13
+
+### 🚀 Features
+
+- *(voice)* Enable local Whisper by default on orchestrators ([#4414](https://github.com/intent-hq/intentd/pull/4414))
+
+
+## [0.11.445] - 2026-12-13
+
+### 🐛 Bug Fixes
+
+- *(secrets)* Quarantine forge credentials after timed-out secret-store writes ([#4409](https://github.com/intent-hq/intentd/pull/4409))
+- *(quota-failover)* Classify Fable limit text, defer limit-notice confirmation, and disable recorded session reload on remote failover ([#4404](https://github.com/intent-hq/intentd/pull/4404))
+- *(acp)* Name where ws.git.commit saved the commit ([#4391](https://github.com/intent-hq/intentd/pull/4391))
+
+### 🧪 Testing
+
+- *(transfer)* Log import worker progress per case on timeout ([#4397](https://github.com/intent-hq/intentd/pull/4397))
+
+
+## [0.11.444] - 2026-12-12
+
+### 🐛 Bug Fixes
+
+- *(events)* Place the NATS reconnect's lost marker once the server has the resubscribes ([#4411](https://github.com/intent-hq/intentd/pull/4411))
+
+
+## [0.11.443] - 2026-12-12
+
+### 🚀 Features
+
+- *(discovery)* Prewarm provider discovery caches at daemon startup ([#4407](https://github.com/intent-hq/intentd/pull/4407))
+
+### 🐛 Bug Fixes
+
+- *(remote)* Share new machine home checkout with initial agent and skip duplicate local setup ([#4406](https://github.com/intent-hq/intentd/pull/4406))
+
+
+## [0.11.442] - 2026-12-12
+
+### 🧪 Testing
+
+- *(events)* Prove the NATS fabric under the fleet subject permissions ([#4403](https://github.com/intent-hq/intentd/pull/4403))
+
+
+## [0.11.441] - 2026-12-12
+
+### 🚀 Features
+
+- *(services)* Settings follower wakes on settings:changed over the NATS fabric ([#4387](https://github.com/intent-hq/intentd/pull/4387))
+- *(agent)* Persist stopReasonErrorCode and stopReasonProviderId across restarts ([#4399](https://github.com/intent-hq/intentd/pull/4399))
+
+### 🧪 Testing
+
+- *(orchestrator)* Pin that monitor and history lanes have no cross-process recipient ([#4389](https://github.com/intent-hq/intentd/pull/4389))
+
+
+## [0.11.440] - 2026-12-12
+
+### 🐛 Bug Fixes
+
+- *(models)* Emit auth-required warningKind and retry Codex probe after in-home renewal ([#4395](https://github.com/intent-hq/intentd/pull/4395))
+
+
+## [0.11.439] - 2026-12-12
+
+### 🚀 Features
+
+- *(voice)* Allow local Whisper on orchestrator with local opt-in ([#4393](https://github.com/intent-hq/intentd/pull/4393))
+
+### 🐛 Bug Fixes
+
+- *(events)* Wait for NATS server to confirm subscription before bus starts ([#4392](https://github.com/intent-hq/intentd/pull/4392))
+
+### 🧪 Testing
+
+- *(auto-commit)* Wait for the job to finish before counting auto-commits ([#4360](https://github.com/intent-hq/intentd/pull/4360))
+
+
+## [0.11.438] - 2026-12-12
+
+### 🚀 Features
+
+- *(chat)* Implement daemon-side condensed timeline pagination and subscriptions ([#4390](https://github.com/intent-hq/intentd/pull/4390))
+
+
+## [0.11.437] - 2026-12-12
+
+### 🐛 Bug Fixes
+
+- A new sandbox's notice says its copy is taken when it starts ([#4383](https://github.com/intent-hq/intentd/pull/4383))
+
+
+## [0.11.436] - 2026-12-12
+
+### 🐛 Bug Fixes
+
+- *(providers)* Bump pi-acp to 0.0.36 and PI_CLI_MIN_VERSION to 0.99.0 ([#4382](https://github.com/intent-hq/intentd/pull/4382))
+
+### 📚 Documentation
+
+- *(guide)* Say HTML file previews run scripts ([#4339](https://github.com/intent-hq/intentd/pull/4339))
+
+### ⚡ Performance
+
+- *(build)* Cache prebuilt Cargo deps, cache CMake builds with sccache, and stamp git HEAD in leaf binaries ([#4371](https://github.com/intent-hq/intentd/pull/4371))
+
+### 🧪 Testing
+
+- *(transport)* Add future-size budgets for request dispatchers ([#4385](https://github.com/intent-hq/intentd/pull/4385))
+
+
+## [0.11.435] - 2026-12-12
+
+### 📚 Documentation
+
+- *(guide)* Say the condensed view can be turned off ([#4384](https://github.com/intent-hq/intentd/pull/4384))
+
+
+## [0.11.434] - 2026-12-12
+
+### 📚 Documentation
+
+- *(guide)* Agents on the local runner show as on the host ([#4356](https://github.com/intent-hq/intentd/pull/4356))
+- *(guide)* Guests can open browsers in shared workspaces ([#4363](https://github.com/intent-hq/intentd/pull/4363))
+
+
 ## [0.11.433] - 2026-12-12
 
 ### 🚀 Features

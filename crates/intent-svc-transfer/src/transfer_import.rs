@@ -1546,6 +1546,8 @@ fn transform_rows(
                             )),
                         );
                         map.insert("stop_reason_timestamp".into(), serde_json::json!(now));
+                        map.insert("stop_reason_error_code".into(), serde_json::Value::Null);
+                        map.insert("stop_reason_provider_id".into(), serde_json::Value::Null);
                     }
                 }
             }

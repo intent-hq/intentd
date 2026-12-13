@@ -139,15 +139,53 @@ async fn a_top_level_remote_agent_pushes_the_workspace_branch_and_its_sub_agent_
         "{out}"
     );
 
-    // A plain `git push` lands on `main` at "GitHub".
-    let redirect = format!("url.file://{}.insteadOf={ORIGIN}", github.display());
+    // From here `origin` reaches "GitHub", so a push to it would land there.
     sh_ok(
         &mut rpc_ws,
         &mut events,
         pusher,
         &format!(
-            "git -c user.name=E2E -c user.email=e2e@example.invalid commit --quiet --allow-empty -m pushed-by-agent && git -c '{redirect}' push --quiet"
+            "git config url.file://{}.insteadOf {ORIGIN}",
+            github.display()
         ),
+        230,
+    )
+    .await;
+
+    // `ws.git.commit` saves the commit in the workspace's store on the
+    // backend and says so. It is not a forge push: "GitHub" still has no
+    // branch, and the reply does not call the commit pushed.
+    let code = r#"wsapi await ws.file.write("saved.txt", "s"); const c = await ws.git.commit("saved-by-helper", { userRequested: true }); return JSON.stringify({ marker: "saved-1", c });"#;
+    let reply = agent_turn(&mut rpc_ws, &mut events, pusher, code, "saved-1", 250)
+        .await
+        .replace('\\', "");
+    assert!(reply.contains(r#""savedTo":"workspaceStore""#), "{reply}");
+    assert!(!reply.contains(r#""pushed""#), "{reply}");
+    assert_eq!(
+        git(
+            &scratch.path().join("repo"),
+            &[
+                "log",
+                "-1",
+                "--format=%s",
+                &format!("refs/intent/ws/{ws_id}/agents/{parent}/head"),
+            ],
+        )
+        .trim(),
+        "saved-by-helper"
+    );
+    assert_eq!(
+        try_rev(&github, "refs/heads/main"),
+        None,
+        "the helper pushed to the forge"
+    );
+
+    // A plain `git push` lands on `main` at "GitHub".
+    sh_ok(
+        &mut rpc_ws,
+        &mut events,
+        pusher,
+        "git -c user.name=E2E -c user.email=e2e@example.invalid commit --quiet --allow-empty -m pushed-by-agent && git push --quiet",
         300,
     )
     .await;

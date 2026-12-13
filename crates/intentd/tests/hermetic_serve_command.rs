@@ -415,6 +415,81 @@ fn pty_wrapper_always_pins_resume_off() {
     }
 }
 
+const PREWARM: &str = common::PROVIDER_DISCOVERY_PREWARM_TEST_ENV;
+
+#[test]
+fn both_constructors_pin_provider_discovery_prewarm_off() {
+    for fixed in [false, true] {
+        let dir = common::test_tempdir("serve-contract-prewarm-");
+        let cmd = fixture_command(dir.path(), fixed);
+        assert_eq!(
+            explicit_env(&cmd, PREWARM),
+            EnvSetting::Set(OsStr::new("off"))
+        );
+    }
+}
+
+#[test]
+fn provider_discovery_prewarm_opt_in_survives_a_later_identity_reset() {
+    let dir = common::test_tempdir("serve-contract-prewarm-opt-in-");
+    let mut cmd = fixture_command(dir.path(), false);
+    common::opt_into_provider_discovery_prewarm(&mut cmd);
+    common::hermetic_fixture_identity(&mut cmd, dir.path());
+    assert_eq!(
+        explicit_env(&cmd, PREWARM),
+        EnvSetting::Set(OsStr::new("on"))
+    );
+    assert_eq!(identity_contract(&cmd, dir.path()), Ok(()));
+}
+
+#[test]
+fn identity_reset_after_env_clear_restores_provider_discovery_prewarm_off() {
+    let dir = common::test_tempdir("serve-contract-prewarm-clear-");
+    let mut cmd = fixture_command(dir.path(), false);
+    common::opt_into_provider_discovery_prewarm(&mut cmd);
+    cmd.env_clear();
+    assert_eq!(explicit_env(&cmd, PREWARM), EnvSetting::Inherited);
+    common::hermetic_fixture_identity(&mut cmd, dir.path());
+    assert_eq!(
+        explicit_env(&cmd, PREWARM),
+        EnvSetting::Set(OsStr::new("off"))
+    );
+}
+
+#[test]
+fn identity_reset_repins_provider_discovery_prewarm_after_an_explicit_removal() {
+    let dir = common::test_tempdir("serve-contract-prewarm-removed-");
+    let mut cmd = fixture_command(dir.path(), false);
+    cmd.env_remove(PREWARM);
+    common::hermetic_fixture_identity(&mut cmd, dir.path());
+    assert_eq!(
+        explicit_env(&cmd, PREWARM),
+        EnvSetting::Set(OsStr::new("off"))
+    );
+}
+
+#[test]
+fn harness_and_daemon_share_the_provider_discovery_prewarm_seam_name() {
+    assert_eq!(
+        PREWARM,
+        intent_services::PROVIDER_DISCOVERY_PREWARM_TEST_ENV
+    );
+}
+
+#[test]
+fn pty_wrapper_always_pins_provider_discovery_prewarm_off() {
+    let dir = common::test_tempdir("pty-prewarm-contract-");
+    for preset in [None, Some("on")] {
+        let mut cmd = portable_pty::CommandBuilder::new("never-executed");
+        match preset {
+            Some(value) => cmd.env(PREWARM, value),
+            None => cmd.env_remove(PREWARM),
+        }
+        common::hermetic_pty_fixture_identity(&mut cmd, dir.path());
+        assert_eq!(cmd.get_env(PREWARM), Some(OsStr::new("off")), "{preset:?}");
+    }
+}
+
 const RUNNER_GIT_CONFIG: [&str; 2] = ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"];
 
 #[test]

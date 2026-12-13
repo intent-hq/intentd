@@ -165,6 +165,9 @@ fn probe_command(path: &Path) -> std::process::Command {
 fn run_version_probe(path: &Path) -> Option<String> {
     use std::os::unix::process::CommandExt;
 
+    if crate::discovery_cache::is_discovery_shutting_down() {
+        return None;
+    }
     let mut cmd = probe_command(path);
     cmd.process_group(0);
     let mut child = cmd.spawn().ok()?;
@@ -207,7 +210,7 @@ fn wait_unreaped(pid: u32, deadline: Instant) -> bool {
         if unsafe { info.assume_init().si_pid() } != 0 {
             return true;
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || crate::discovery_cache::is_discovery_shutting_down() {
             return false;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -256,6 +259,9 @@ fn read_until(mut stdout: std::process::ChildStdout, deadline: Instant) -> Optio
 fn run_version_probe(path: &Path) -> Option<String> {
     use std::io::Read;
 
+    if crate::discovery_cache::is_discovery_shutting_down() {
+        return None;
+    }
     let mut child = probe_command(path).spawn().ok()?;
     let start = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -272,7 +278,10 @@ fn run_version_probe(path: &Path) -> Option<String> {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
             Ok(Some(_)) | Err(_) => return None,
-            Ok(None) if start.elapsed() >= PROBE_TIMEOUT => {
+            Ok(None)
+                if start.elapsed() >= PROBE_TIMEOUT
+                    || crate::discovery_cache::is_discovery_shutting_down() =>
+            {
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;

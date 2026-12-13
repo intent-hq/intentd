@@ -114,6 +114,9 @@ pub struct ProvidersSettings {
     pub active: Option<String>,
     /// `providers.enabled` — providers offered to users (id → enabled).
     pub enabled: Option<BTreeMap<String, bool>>,
+    /// `providers.order` — display order for enabled base providers in
+    /// Settings and model pickers.
+    pub order: Vec<String>,
     /// `providers.paths` — per-provider CLI path overrides.
     pub paths: BTreeMap<String, String>,
     /// Session-only Fast mode preference keyed by `claude-code` / `codex` or
@@ -799,12 +802,32 @@ pub struct VoiceFalSettings {
 }
 
 /// `[voice.whisper]` — local Whisper tuning (`voice.whisper.*`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct VoiceWhisperSettings {
     /// `voice.whisper.model` — downloaded ggml model used for transcription.
     pub model: VoiceWhisperModel,
+    /// `voice.whisper.allowOnOrchestrator` — an orchestrator runs local
+    /// Whisper on its own host (on by default; changeable only over the local
+    /// UDS seat; read live).
+    pub allow_on_orchestrator: bool,
 }
+
+impl Default for VoiceWhisperSettings {
+    fn default() -> Self {
+        Self {
+            model: VoiceWhisperModel::default(),
+            allow_on_orchestrator: true,
+        }
+    }
+}
+
+/// Wire path of the `voice.whisper.allowOnOrchestrator` setting.
+pub const WHISPER_ON_ORCHESTRATOR_SETTING: &str = "voice.whisper.allowOnOrchestrator";
+
+/// The settings only the local UDS seat may write: they decide what this
+/// host runs, so a remote owner cannot change them.
+pub const LOCAL_SEAT_SETTINGS: &[&str] = &[DAEMON_MODE_SETTING, WHISPER_ON_ORCHESTRATOR_SETTING];
 
 /// `voice.whisper.model` values (the intent-voice Whisper catalog).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1477,7 +1500,9 @@ pub struct RemoteAgentsSettings {
     pub allow_homes: bool,
     /// `remoteAgents.workDir` — base directory for remote agent checkouts and
     /// workspace homes (`<workDir>/<8 hex of the credential>/...`). Empty or
-    /// omitted uses `~/.intentd/w`; overridden by `INTENTD_EXECUTOR_WORK_DIR`.
+    /// omitted uses `<workspace.worktreesLocation>/w` when configured as a
+    /// valid plain absolute path, else `~/.intentd/w`; overridden by
+    /// `INTENTD_EXECUTOR_WORK_DIR`.
     pub work_dir: Option<String>,
     /// `remoteAgents.purgeIdleAfterDays` — purge remote agent checkouts and
     /// workspace homes on this machine after this many idle days. Defaults to
@@ -1505,9 +1530,49 @@ impl RemoteAgentsSettings {
     }
 }
 
+/// Validate and clean an absolute directory setting (tilde-expanded against
+/// `abs_home`), rejecting NUL bytes, non-absolute paths, and `..` segments.
+fn normalize_plain_abs_dir(
+    raw: &str,
+    abs_home: Option<&std::path::Path>,
+    setting_name: &str,
+) -> crate::Result<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+
+    if raw.contains('\0') {
+        return Err(crate::Error::InvalidParams(format!(
+            "{setting_name} must not contain NUL bytes"
+        )));
+    }
+    let expanded = match abs_home {
+        Some(h) => crate::expand_tilde_with(raw, h),
+        None => PathBuf::from(raw),
+    };
+    if !expanded.is_absolute() {
+        return Err(crate::Error::InvalidParams(format!(
+            "{setting_name} must be an absolute path, got `{raw}`"
+        )));
+    }
+    let mut clean = PathBuf::new();
+    for comp in expanded.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(crate::Error::InvalidParams(format!(
+                    "{setting_name} must not contain `..` segments, got `{raw}`"
+                )));
+            }
+            Component::CurDir => {}
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    Ok(clean)
+}
+
 /// Resolve the base directory for runner checkouts (`remoteAgents.workDir` or
 /// `INTENTD_EXECUTOR_WORK_DIR`), expanding `~` against `home` for configured
-/// values and falling back to `<home>/.intentd/w` when unset.
+/// values. When `configured` is empty or unset, defaults to
+/// `<worktrees_location>/w` when `worktrees_location` resolves to a valid plain
+/// absolute path, and otherwise falls back to `<home>/.intentd/w`.
 ///
 /// The returned path is stripped of redundant `.` segments and trailing slashes
 /// and rejects `..` parent-directory segments so pointer readers (`read_home`,
@@ -1515,44 +1580,26 @@ impl RemoteAgentsSettings {
 ///
 /// # Errors
 ///
-/// Returns `Error::InvalidParams` when a non-empty configured path contains a
-/// NUL byte, contains `..` segments, or does not resolve to an absolute path.
+/// Returns `Error::InvalidParams` when a non-empty configured
+/// `remoteAgents.workDir` contains a NUL byte, contains `..` segments, or does
+/// not resolve to an absolute path.
 pub fn resolve_remote_agents_work_dir(
     configured: Option<&str>,
+    worktrees_location: Option<&str>,
     home: Option<&std::path::Path>,
 ) -> crate::Result<Option<std::path::PathBuf>> {
     use std::path::{Component, PathBuf};
 
     let abs_home = home.filter(|h| h.is_absolute());
-    let trimmed = configured.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(raw) = trimmed {
-        if raw.contains('\0') {
-            return Err(crate::Error::InvalidParams(
-                "remoteAgents.workDir must not contain NUL bytes".into(),
-            ));
+    if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return normalize_plain_abs_dir(raw, abs_home, "remoteAgents.workDir").map(Some);
+    }
+    if let Some(raw_wt) = worktrees_location.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(clean_wt) =
+            normalize_plain_abs_dir(raw_wt, abs_home, "workspace.worktreesLocation")
+        {
+            return Ok(Some(clean_wt.join("w")));
         }
-        let expanded = match abs_home {
-            Some(h) => crate::expand_tilde_with(raw, h),
-            None => PathBuf::from(raw),
-        };
-        if !expanded.is_absolute() {
-            return Err(crate::Error::InvalidParams(format!(
-                "remoteAgents.workDir must be an absolute path, got `{raw}`"
-            )));
-        }
-        let mut clean = PathBuf::new();
-        for comp in expanded.components() {
-            match comp {
-                Component::ParentDir => {
-                    return Err(crate::Error::InvalidParams(format!(
-                        "remoteAgents.workDir must not contain `..` segments, got `{raw}`"
-                    )));
-                }
-                Component::CurDir => {}
-                other => clean.push(other.as_os_str()),
-            }
-        }
-        return Ok(Some(clean));
     }
     Ok(abs_home.map(|h| {
         let mut clean = PathBuf::new();
@@ -1610,6 +1657,15 @@ pub fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
     let na = normalize_for_overlap(a);
     let nb = normalize_for_overlap(b);
     crate::canonical_path_starts_with(&na, &nb) || crate::canonical_path_starts_with(&nb, &na)
+}
+
+/// Whether `a` and `b` refer to the same directory after symlink-aware
+/// normalization.
+#[must_use]
+pub fn paths_same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let na = normalize_for_overlap(a);
+    let nb = normalize_for_overlap(b);
+    crate::canonical_path_starts_with(&na, &nb) && crate::canonical_path_starts_with(&nb, &na)
 }
 
 /// `remoteAgents.permission` values.
@@ -2008,6 +2064,21 @@ impl SettingsFile {
                 "only claude-code and codex (or one of their named profiles) support Fast mode",
             ));
         }
+        let mut seen_order = std::collections::BTreeSet::new();
+        for id in &self.providers.order {
+            if id.is_empty() || id.trim() != id || id.contains('@') {
+                return Err(bad(
+                    "providers.order",
+                    "entries must be non-empty trimmed base provider ids without `@`",
+                ));
+            }
+            if !seen_order.insert(id.as_str()) {
+                return Err(bad(
+                    "providers.order",
+                    &format!("duplicate provider id `{id}`"),
+                ));
+            }
+        }
         let v = self.notifications.volume;
         if !(0.0..=1.0).contains(&v) {
             return Err(bad(
@@ -2378,6 +2449,8 @@ pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# intentd configuration (non-secret
 [providers]
 # Enabled providers -- providers offered to users (id -> enabled).
 # enabled = { claude-code = true }
+# Provider order -- display order for enabled providers in settings and model pickers.
+# order = ["claude-code", "codex"]
 # Provider paths -- per-provider CLI path overrides.
 paths = {}
 
@@ -2588,6 +2661,10 @@ model = "gpt-4o-transcribe"
 # "base", "base.en", "small", "small.en", or "large-v3-turbo-q5_0". Download it
 # in Settings first.
 model = "base"
+# Local Whisper on an orchestrator -- let a daemon in orchestrator mode run
+# the "whisper" provider and keep its models on this host. Changeable only
+# over the local socket.
+allowOnOrchestrator = true
 
 [voice.workspaceVocabulary]
 # Workspace vocabulary max terms -- cap on the auto-derived workspace
@@ -2880,8 +2957,9 @@ idleGraceSeconds = 120
 [remoteAgents]
 # Runner work directory -- base directory for remote agent checkouts and
 # workspace homes when this host runs work for another host (empty/absent uses
-# ~/.intentd/w; INTENTD_EXECUTOR_WORK_DIR overrides; must not overlap the local
-# workspaces directory; short space-free paths are recommended).
+# <workspace.worktreesLocation>/w when configured, else ~/.intentd/w;
+# INTENTD_EXECUTOR_WORK_DIR overrides; an explicit path must not overlap the
+# local workspaces directory; short space-free paths are recommended).
 # workDir = "/path/to/runner-work"
 # Purge idle runner workspaces (days) -- remove idle remote agent checkouts and
 # workspace homes on this machine after this many days (0 turns it off; a
@@ -2933,6 +3011,7 @@ mod tests {
         let d = SettingsFile::default();
         assert_eq!(d.providers.active, None);
         assert_eq!(d.providers.enabled, None);
+        assert!(d.providers.order.is_empty());
         assert!(d.providers.paths.is_empty());
         assert_eq!(d.model.default, None);
         assert_eq!(d.model.default_provider, None);
@@ -2982,6 +3061,7 @@ mod tests {
         assert_eq!(d.voice.language, None);
         assert_eq!(d.voice.openai.model, VoiceOpenAiModel::Gpt4oTranscribe);
         assert_eq!(d.voice.whisper.model, VoiceWhisperModel::Base);
+        assert!(d.voice.whisper.allow_on_orchestrator);
         assert_eq!(
             d.voice.workspace_vocabulary.max_terms,
             DEFAULT_VOICE_WORKSPACE_VOCABULARY_MAX_TERMS
@@ -3411,6 +3491,39 @@ mod tests {
             .quick_actions
             .provider_settings
             .contains_key("claude-code"));
+    }
+
+    #[test]
+    fn provider_order_parses_and_validates() {
+        let parsed = SettingsFile::parse_str(
+            "[providers]\norder = [\"codex\", \"claude-code\", \"future-provider\"]\n",
+        )
+        .expect("valid provider order parses");
+        assert_eq!(
+            parsed.providers.order,
+            vec![
+                "codex".to_string(),
+                "claude-code".to_string(),
+                "future-provider".to_string()
+            ]
+        );
+
+        for bad in [
+            "[providers]\norder = \"codex\"\n",
+            "[providers]\norder = [123]\n",
+            "[providers]\norder = [\"\"]\n",
+            "[providers]\norder = [\"   \"]\n",
+            "[providers]\norder = [\" codex\"]\n",
+            "[providers]\norder = [\"codex \"]\n",
+            "[providers]\norder = [\"codex@work\"]\n",
+            "[providers]\norder = [\"codex\", \"claude-code\", \"codex\"]\n",
+        ] {
+            let err = SettingsFile::parse_str(bad).expect_err(&format!("must reject: {bad}"));
+            assert!(
+                err.to_string().contains("providers.order"),
+                "error should name providers.order: {err}"
+            );
+        }
     }
 
     #[test]
@@ -4698,32 +4811,75 @@ mod tests {
         );
         let home = std::path::Path::new("/home/tester");
         assert_eq!(
-            resolve_remote_agents_work_dir(None, Some(home)).unwrap(),
+            resolve_remote_agents_work_dir(None, None, Some(home)).unwrap(),
             Some(std::path::PathBuf::from("/home/tester/.intentd/w"))
         );
         assert_eq!(
-            resolve_remote_agents_work_dir(Some("  "), Some(home)).unwrap(),
+            resolve_remote_agents_work_dir(Some("  "), Some("  "), Some(home)).unwrap(),
             Some(std::path::PathBuf::from("/home/tester/.intentd/w"))
         );
+        // When `remoteAgents.workDir` is empty/unset, a configured
+        // `workspace.worktreesLocation` supplies `<worktreesLocation>/w`.
         assert_eq!(
-            resolve_remote_agents_work_dir(Some("/mnt/nvme/./runner/"), Some(home)).unwrap(),
+            resolve_remote_agents_work_dir(
+                None,
+                Some("/Volumes/Clement 2TB/./worktrees/"),
+                Some(home),
+            )
+            .unwrap(),
+            Some(std::path::PathBuf::from("/Volumes/Clement 2TB/worktrees/w"))
+        );
+        assert_eq!(
+            resolve_remote_agents_work_dir(Some("  "), Some("~/worktrees"), Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/home/tester/worktrees/w"))
+        );
+        assert_eq!(
+            resolve_remote_agents_work_dir(None, Some("/mnt/ext/worktrees"), None).unwrap(),
+            Some(std::path::PathBuf::from("/mnt/ext/worktrees/w"))
+        );
+        // Invalid `workspace.worktreesLocation` falls back to `<home>/.intentd/w`
+        // rather than failing resolution.
+        for bad_wt in ["relative/wt", "/mnt/a/../wt", "/bad\0wt"] {
+            assert_eq!(
+                resolve_remote_agents_work_dir(None, Some(bad_wt), Some(home)).unwrap(),
+                Some(std::path::PathBuf::from("/home/tester/.intentd/w")),
+                "invalid worktreesLocation `{bad_wt}` must fall back to ~/.intentd/w"
+            );
+        }
+        assert_eq!(
+            resolve_remote_agents_work_dir(None, Some("~/wt"), None).unwrap(),
+            None
+        );
+        // Explicit `remoteAgents.workDir` wins over `workspace.worktreesLocation`.
+        assert_eq!(
+            resolve_remote_agents_work_dir(
+                Some("/mnt/nvme/./runner/"),
+                Some("/Volumes/Clement 2TB/worktrees"),
+                Some(home),
+            )
+            .unwrap(),
             Some(std::path::PathBuf::from("/mnt/nvme/runner"))
         );
         // Tilde expansion uses the passed `home`, never leaking process $HOME.
         assert_eq!(
-            resolve_remote_agents_work_dir(Some("~/runner"), Some(home)).unwrap(),
+            resolve_remote_agents_work_dir(Some("~/runner"), None, Some(home)).unwrap(),
             Some(std::path::PathBuf::from("/home/tester/runner"))
         );
         assert_eq!(
-            resolve_remote_agents_work_dir(Some("~"), Some(home)).unwrap(),
+            resolve_remote_agents_work_dir(Some("~"), None, Some(home)).unwrap(),
             Some(std::path::PathBuf::from("/home/tester"))
         );
-        assert!(resolve_remote_agents_work_dir(Some("~/runner"), None).is_err());
-        assert!(resolve_remote_agents_work_dir(Some("relative/path"), Some(home)).is_err());
-        assert!(resolve_remote_agents_work_dir(Some("/mnt/a/../runner"), Some(home)).is_err());
-        assert!(resolve_remote_agents_work_dir(Some("~/../runner"), Some(home)).is_err());
-        assert!(resolve_remote_agents_work_dir(Some("/bad\0path"), Some(home)).is_err());
-        assert_eq!(resolve_remote_agents_work_dir(None, None).unwrap(), None);
+        assert!(resolve_remote_agents_work_dir(Some("~/runner"), None, None).is_err());
+        assert!(resolve_remote_agents_work_dir(Some("relative/path"), None, Some(home)).is_err());
+        assert!(
+            resolve_remote_agents_work_dir(Some("/mnt/a/../runner"), None, Some(home)).is_err()
+        );
+        assert!(resolve_remote_agents_work_dir(Some("~/../runner"), None, Some(home)).is_err());
+        assert!(resolve_remote_agents_work_dir(Some("/bad\0path"), None, Some(home)).is_err());
+        assert_eq!(
+            resolve_remote_agents_work_dir(None, None, None).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -4751,12 +4907,15 @@ mod tests {
         let child = a.join("runner");
         let sibling = dir.path().join("intent2");
         assert!(paths_overlap(&a, &a));
+        assert!(paths_same_dir(&a, &a));
         assert!(paths_overlap(&a, &child));
         assert!(paths_overlap(&child, &a));
+        assert!(!paths_same_dir(&a, &child));
         assert!(path_contains(&a, &child));
         assert!(!path_contains(&child, &a));
         assert!(!paths_overlap(&a, &sibling));
         assert!(!paths_overlap(&sibling, &a));
+        assert!(!paths_same_dir(&a, &sibling));
 
         #[cfg(unix)]
         {

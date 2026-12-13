@@ -98,6 +98,8 @@ pub enum ModelWarningKind {
     PrerequisiteMissing,
     /// The probe, or its wait for a free adapter slot, timed out.
     Timeout,
+    /// The provider CLI or adapter reported that authentication is required or expired.
+    AuthRequired,
 }
 
 impl ModelWarningKind {
@@ -108,6 +110,7 @@ impl ModelWarningKind {
             Self::CliMissing => "cli-missing",
             Self::PrerequisiteMissing => "prerequisite-missing",
             Self::Timeout => "timeout",
+            Self::AuthRequired => "auth-required",
         }
     }
 }

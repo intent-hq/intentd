@@ -1745,6 +1745,94 @@ fn isolated_codex_home_seeds_auth_but_never_mcp_servers() {
 }
 
 #[test]
+fn isolated_codex_home_detects_in_home_auth_renewal_without_touching_user_auth() {
+    let user = tempfile::tempdir().unwrap();
+    let user_auth = user.path().join("auth.json");
+    let original = r#"{"tokens":{"access_token":"expired"}}"#;
+    std::fs::write(&user_auth, original).unwrap();
+
+    let home = super::isolated_codex_home(Some(user.path())).unwrap();
+    assert!(!home.auth_renewed());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(home.path().join("auth.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let renewed = r#"{"tokens":{"access_token":"fresh-token"}}"#;
+    std::fs::write(home.path().join("auth.json"), renewed).unwrap();
+
+    assert!(home.auth_renewed());
+    // User's real auth.json is never mutated by the probe.
+    assert_eq!(std::fs::read_to_string(&user_auth).unwrap(), original);
+}
+
+#[test]
+fn isolated_codex_home_ignores_invalid_or_empty_renewed_auth() {
+    let user = tempfile::tempdir().unwrap();
+    let user_auth = user.path().join("auth.json");
+    let original = r#"{"tokens":{"access_token":"original"}}"#;
+    std::fs::write(&user_auth, original).unwrap();
+
+    let home = super::isolated_codex_home(Some(user.path())).unwrap();
+    for bad in ["", "{truncated", "[]", "null", "{}"] {
+        std::fs::write(home.path().join("auth.json"), bad).unwrap();
+        assert!(!home.auth_renewed(), "must reject {bad:?}");
+        assert_eq!(std::fs::read_to_string(&user_auth).unwrap(), original);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn isolated_codex_home_detects_renewal_for_symlinked_user_auth_without_modifying_target() {
+    let target_dir = tempfile::tempdir().unwrap();
+    let target_auth = target_dir.path().join("real-auth.json");
+    let original = r#"{"tokens":{"access_token":"symlink-original"}}"#;
+    std::fs::write(&target_auth, original).unwrap();
+
+    let user = tempfile::tempdir().unwrap();
+    let link = user.path().join("auth.json");
+    std::os::unix::fs::symlink(&target_auth, &link).unwrap();
+
+    let home = super::isolated_codex_home(Some(user.path())).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("auth.json")).unwrap(),
+        original
+    );
+    assert!(!home.auth_renewed());
+    std::fs::write(
+        home.path().join("auth.json"),
+        r#"{"tokens":{"access_token":"renewed"}}"#,
+    )
+    .unwrap();
+    assert!(home.auth_renewed());
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(std::fs::read_to_string(&target_auth).unwrap(), original);
+}
+
+#[test]
+fn isolated_codex_home_ignores_renewal_when_no_user_auth_existed() {
+    let user = tempfile::tempdir().unwrap();
+    let home = super::isolated_codex_home(Some(user.path())).unwrap();
+    std::fs::write(
+        home.path().join("auth.json"),
+        r#"{"tokens":{"access_token":"probe-created"}}"#,
+    )
+    .unwrap();
+
+    assert!(!home.auth_renewed());
+    assert!(!user.path().join("auth.json").exists());
+}
+
+#[test]
 fn isolated_codex_home_seeds_only_allowlisted_config_scalars() {
     let user = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -2620,6 +2708,37 @@ fn auth_required_detection_recognizes_claude_expired_oauth() {
 }
 
 #[test]
+fn auth_required_detection_recognizes_codex_workspace_config_401() {
+    let message = r#"Internal error: {"details":"failed to load workspace requirements: cloud config: authentication failed (HTTP 401)"}"#;
+    assert!(is_auth_required_error(-32603, message));
+}
+
+#[test]
+fn finish_sets_auth_required_warning_kind_for_auth_rpc_errors() {
+    use crate::model_catalog::ModelWarningKind;
+    let codex_401 = finish(
+        "codex",
+        Err(ProbeError::Rpc(intent_acp::JsonRpcError {
+            code: -32603,
+            message: r#"Internal error: {"details":"failed to load workspace requirements: cloud config: authentication failed (HTTP 401)"}"#.into(),
+            data: None,
+        })),
+    );
+    assert!(codex_401.models.is_none());
+    assert_eq!(codex_401.warning_kind, Some(ModelWarningKind::AuthRequired));
+
+    let non_auth = finish(
+        "codex",
+        Err(ProbeError::Rpc(intent_acp::JsonRpcError {
+            code: -32603,
+            message: "Internal error: unexpected EOF".into(),
+            data: None,
+        })),
+    );
+    assert_eq!(non_auth.warning_kind, None);
+}
+
+#[test]
 fn auth_required_detection_rejects_unrelated_expiry() {
     for message in [
         "Internal error",
@@ -2750,6 +2869,10 @@ fn cursor_outcome_maps_auth_required_and_empty() {
     assert_eq!(
         auth.warning.as_deref(),
         Some("cursor: authentication required")
+    );
+    assert_eq!(
+        auth.warning_kind,
+        Some(crate::model_catalog::ModelWarningKind::AuthRequired)
     );
     let empty = super::cursor_fetch_outcome(Err(super::ProbeError::Empty));
     assert_eq!(empty.warning.as_deref(), Some("cursor: no models reported"));

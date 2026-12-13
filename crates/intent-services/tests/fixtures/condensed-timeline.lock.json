@@ -1,0 +1,7 @@
+{
+  "lockVersion": 1,
+  "sourceRepository": "intent-hq/intent",
+  "sourcePath": "docs/protocol/fixtures/condensed-timeline/v1",
+  "sourceCommit": "17caf9ae72871125d752de9638b293959ff5f0e2",
+  "casesSha256": "6bf2b16d63eebc1ecba626f96823f8c7445ffb7e3b717a6c4d9cd47c2a9408a8"
+}

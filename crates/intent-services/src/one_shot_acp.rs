@@ -3,7 +3,7 @@
 //! kill the child.
 //!
 //! This is the provider-neutral engine behind `agent.completeOnce` for
-//! providers served by an ACP adapter (claude-code / codex / pi): a quick
+//! providers served by an ACP adapter (every provider but auggie): a quick
 //! action gets a full reply without ever creating a persistent agent session.
 //! The launch description, staged npx-aware timeouts, spawn, exit
 //! observation, and process-group reaping are shared with the model probe via
@@ -50,7 +50,7 @@ use tokio::sync::mpsc;
 
 use crate::acp_adapter::{
     adapter_slots, exited_detail, initialize_params, observe_exit_status, spawn_adapter_in,
-    AcpAdapterCommand, AdapterSlots, SpawnError,
+    AdapterSlots, SetupTimeouts, SpawnError,
 };
 
 use crate::agent_session::{discover_thought_level, ThoughtLevelOption};
@@ -93,6 +93,59 @@ pub(crate) struct OneShotEffort {
     pub saved: Vec<String>,
 }
 
+/// How a one-shot selects its model after `session/new`.
+pub(crate) enum ModelStep<'a> {
+    /// Best-effort `session/set_config_option { configId: "model" }`.
+    ConfigOption(Option<&'a str>),
+    /// The agent session mechanism for this provider
+    /// ([`crate::agent_manager::apply_session_model`]).
+    Provider {
+        provider: &'a intent_providers::ProviderConfig,
+        model: Option<&'a str>,
+    },
+}
+
+/// What the one-shot driver needs to know about the launched adapter.
+pub(crate) struct OneShotLaunch<'a> {
+    /// The `session/new` `cwd`.
+    pub cwd: std::path::PathBuf,
+    pub is_codex: bool,
+    pub timeouts: SetupTimeouts,
+    pub model: ModelStep<'a>,
+    /// The base provider id, when known: some providers report a failed
+    /// model request as ordinary text (see [`executor_error`]).
+    pub provider_id: Option<&'a str>,
+}
+
+/// `agy acp` returns `stopReason: "end_turn"` even when the model request fails
+/// (for example an invalid `GEMINI_API_KEY` or a quota error), streaming the
+/// failure as an `agent_message_chunk` starting with `⚠ agent executor error:`.
+/// Returns whether it is an auth failure and the trimmed text.
+pub(crate) fn executor_error(provider_id: &str, text: &str) -> Option<(bool, String)> {
+    if provider_id != "antigravity" {
+        return None;
+    }
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("⚠ agent executor error:") || lower.starts_with("agent executor error:"))
+    {
+        return None;
+    }
+    let is_auth = [
+        "api key not valid",
+        "api_key_invalid",
+        "invalid api key",
+        "authentication required",
+        "unauthenticated",
+        "permission_denied",
+        "error 401",
+        "error 403",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    Some((is_auth, trimmed.to_owned()))
+}
+
 /// Machine-readable one-shot failure reasons. The caller maps these onto the
 /// `agent.completeOnce` contract (`{ available: false, reason }` vs an error).
 #[derive(Debug)]
@@ -105,6 +158,11 @@ pub(crate) enum OneShotError {
     InvalidEffort(String),
     /// Explicit effort could not be applied; do not send the prompt.
     ApplyEffort(String),
+    /// The selected model must apply and could not; no prompt was sent.
+    Model(String),
+    /// The turn ended normally but its text is the adapter's report of a
+    /// failed model request (Antigravity's `agent executor error`).
+    Executor(String),
     /// The adapter process could not be spawned.
     Spawn(String),
     /// A request failed at the transport level or timed out.
@@ -130,7 +188,10 @@ impl std::fmt::Display for OneShotError {
                 "timed out after {waited_ms}ms waiting for a free adapter slot \
                  (limit {limit}); no completion was started"
             ),
-            OneShotError::InvalidEffort(e) | OneShotError::ApplyEffort(e) => f.write_str(e),
+            OneShotError::InvalidEffort(e)
+            | OneShotError::ApplyEffort(e)
+            | OneShotError::Model(e) => f.write_str(e),
+            OneShotError::Executor(e) => write!(f, "adapter reported an error: {e}"),
             OneShotError::Spawn(e) => write!(f, "failed to spawn adapter: {e}"),
             OneShotError::Transport(e) => write!(f, "one-shot transport failed: {e}"),
             OneShotError::Rpc(e) => write!(f, "adapter returned an error: {e}"),
@@ -224,6 +285,7 @@ pub(crate) async fn run_one_shot_acp_in(
 /// [`run_one_shot_acp`] with a tool policy, returning the turn's tool calls
 /// with the text. `session_meta` must make the same tools available; with
 /// [`OneShotTools::None`] this is exactly [`run_one_shot_acp`].
+#[cfg(test)]
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn run_one_shot_acp_with_tools(
     fast_mode: Option<FastModePreference<'_>>,
@@ -271,14 +333,20 @@ async fn run_one_shot_acp_with_tools_in(
             SpawnError::Spawn(detail) => OneShotError::Spawn(detail),
         })?;
 
+    let launch = OneShotLaunch {
+        cwd: cmd.working_dir(),
+        is_codex: cmd.is_codex(),
+        timeouts: cmd.setup_timeouts(),
+        model: ModelStep::ConfigOption(config_option_model),
+        provider_id: None,
+    };
     let result = drive_one_shot(
         fast_mode,
         &adapter.conn,
         &mut adapter.notifications,
         &mut adapter.requests,
-        &cmd,
+        &launch,
         prompt,
-        config_option_model,
         session_meta,
         prompt_timeout,
         effort,
@@ -294,19 +362,68 @@ async fn run_one_shot_acp_with_tools_in(
     result
 }
 
+/// [`run_one_shot_acp_with_tools`] on an adapter started by the shared launch
+/// path ([`crate::provider_launch`]): the model is applied with the agent
+/// session mechanism for this provider, and Antigravity's streamed executor
+/// errors fail the turn. The adapter is killed before returning.
+pub(crate) async fn run_one_shot_on(
+    fast_mode: Option<FastModePreference<'_>>,
+    mut adapter: crate::provider_launch::LaunchedAdapter,
+    prompt: &str,
+    session_meta: Option<Value>,
+    prompt_timeout: Duration,
+    effort: &OneShotEffort,
+    tools: OneShotTools,
+) -> Result<OneShotOutput, OneShotError> {
+    let provider = adapter.provider;
+    let model = adapter.model.clone();
+    let launch = OneShotLaunch {
+        cwd: adapter.cwd.clone(),
+        is_codex: provider.id == "codex",
+        timeouts: adapter.timeouts,
+        model: ModelStep::Provider {
+            provider: &provider,
+            model: model.as_deref(),
+        },
+        provider_id: Some(provider.id),
+    };
+    let result = drive_one_shot(
+        fast_mode,
+        adapter.process.connection(),
+        &mut adapter.notifications,
+        &mut adapter.requests,
+        &launch,
+        prompt,
+        session_meta,
+        prompt_timeout,
+        effort,
+        tools,
+    )
+    .await;
+    let result = match result {
+        Ok(output) => Ok(output),
+        Err(err) if attributable(&err) => Err(match adapter.process.exit_detail().await {
+            Some(detail) => OneShotError::Exited(detail),
+            None => err,
+        }),
+        Err(err) => Err(err),
+    };
+    adapter.process.kill().await;
+    result
+}
+
 /// `initialize` → `session/new` (both under the launch's staged setup cap) →
 /// best-effort model application → one `session/prompt` bounded by
 /// `prompt_timeout`, accumulating `agent_message_chunk` text while answering
 /// agent→client requests concurrently through every phase.
 #[expect(clippy::too_many_arguments)]
-async fn drive_one_shot(
+pub(crate) async fn drive_one_shot(
     fast_mode: Option<FastModePreference<'_>>,
     conn: &Connection,
     notifications: &mut mpsc::UnboundedReceiver<intent_acp::IncomingNotification>,
     requests: &mut mpsc::UnboundedReceiver<IncomingRequest>,
-    cmd: &AcpAdapterCommand,
+    launch: &OneShotLaunch<'_>,
     prompt: &str,
-    config_option_model: Option<&str>,
     session_meta: Option<Value>,
     prompt_timeout: Duration,
     effort: &OneShotEffort,
@@ -325,20 +442,20 @@ async fn drive_one_shot(
         &mut responder,
         requests,
         tokio::time::timeout(
-            cmd.setup_timeout(),
+            launch.timeouts.overall,
             setup_session(
                 conn,
-                cmd.working_dir(),
+                launch.cwd.clone(),
                 session_meta,
-                cmd.initialize_timeout(),
-                cmd.session_new_timeout(),
+                launch.timeouts.initialize,
+                launch.timeouts.session_new,
             ),
         ),
     )
     .await
     .unwrap_or(Err(OneShotError::SetupTimeout))?;
 
-    if cmd.is_codex() {
+    if launch.is_codex {
         serve_requests_while(
             &mut responder,
             requests,
@@ -346,29 +463,57 @@ async fn drive_one_shot(
                 conn,
                 &session_id,
                 "Intent utility",
-                cmd.session_new_timeout(),
+                launch.timeouts.session_new,
             ),
         )
         .await
         .map_err(map_acp_error)?;
     }
 
-    if let Some(model) = config_option_model {
-        if let Some(response) = apply_config_option_model(
-            &mut responder,
-            requests,
-            &session_id,
-            model,
-            cmd.session_new_timeout(),
-        )
-        .await
-        {
-            crate::fast_mode::refresh_options(&mut config_options, Some(&response));
-            // A valid replacement list without thought_level clears the old
-            // selector. Missing/malformed lists preserve it for old adapters.
-            if let Some(options) = parse_config_options(&response) {
-                thought_level = discover_thought_level(Some(&options));
-            }
+    let model_response = match &launch.model {
+        ModelStep::ConfigOption(Some(model)) => {
+            apply_config_option_model(
+                &mut responder,
+                requests,
+                &session_id,
+                model,
+                launch.timeouts.session_new,
+            )
+            .await
+        }
+        ModelStep::ConfigOption(None) => None,
+        ModelStep::Provider { provider, model } => {
+            let advertised = config_options.clone();
+            serve_requests_while(
+                &mut responder,
+                requests,
+                tokio::time::timeout(
+                    launch.timeouts.session_new,
+                    crate::agent_manager::apply_session_model(
+                        conn,
+                        provider,
+                        &session_id,
+                        *model,
+                        advertised.as_ref(),
+                    ),
+                ),
+            )
+            .await
+            .map_err(|_| OneShotError::Transport("model selection timed out".into()))?
+            .map_err(|e| match e {
+                // The provider cannot apply this model: the caller's error.
+                intent_core::Error::InvalidParams(message)
+                | intent_core::Error::InvalidInput(message) => OneShotError::Model(message),
+                other => OneShotError::Transport(other.to_string()),
+            })?
+        }
+    };
+    if let Some(response) = model_response {
+        crate::fast_mode::refresh_options(&mut config_options, Some(&response));
+        // A valid replacement list without thought_level clears the old
+        // selector. Missing/malformed lists preserve it for old adapters.
+        if let Some(options) = parse_config_options(&response) {
+            thought_level = discover_thought_level(Some(&options));
         }
     }
     apply_effort(
@@ -377,7 +522,7 @@ async fn drive_one_shot(
         &session_id,
         thought_level.as_ref(),
         effort,
-        cmd.session_new_timeout(),
+        launch.timeouts.session_new,
     )
     .await?;
     // Fast preferences are sampled after both model and effort selection.
@@ -453,6 +598,11 @@ async fn drive_one_shot(
             }
             if text.trim().is_empty() {
                 Err(OneShotError::Empty)
+            } else if let Some((_, report)) = launch
+                .provider_id
+                .and_then(|provider| executor_error(provider, &text))
+            {
+                Err(OneShotError::Executor(report))
             } else {
                 Ok(OneShotOutput {
                     text,
@@ -860,14 +1010,7 @@ async fn attribute_early_exit(
     child: &mut tokio::process::Child,
     conn: &Connection,
 ) -> OneShotError {
-    if matches!(
-        err,
-        OneShotError::Spawn(_)
-            | OneShotError::Rpc(_)
-            | OneShotError::QueueTimeout { .. }
-            | OneShotError::InvalidEffort(_)
-            | OneShotError::ApplyEffort(_)
-    ) {
+    if !attributable(&err) {
         return err;
     }
     let status = observe_exit_status(child, conn).await;
@@ -875,6 +1018,22 @@ async fn attribute_early_exit(
         Some(detail) => OneShotError::Exited(detail),
         None => err,
     }
+}
+
+/// Whether an adapter exit may explain `err`: RPC errors pass through
+/// untouched (auth detection keys off `Rpc`), as do failures decided before
+/// or apart from the process.
+fn attributable(err: &OneShotError) -> bool {
+    !matches!(
+        err,
+        OneShotError::Spawn(_)
+            | OneShotError::Rpc(_)
+            | OneShotError::QueueTimeout { .. }
+            | OneShotError::InvalidEffort(_)
+            | OneShotError::ApplyEffort(_)
+            | OneShotError::Model(_)
+            | OneShotError::Executor(_)
+    )
 }
 
 fn map_acp_error(err: intent_acp::AcpError) -> OneShotError {

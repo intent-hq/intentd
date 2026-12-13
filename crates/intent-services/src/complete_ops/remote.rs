@@ -50,6 +50,17 @@ fn map_reply(provider: &str, machine: &str, reply: OneShotReply) -> Mapped {
         });
     match reply.outcome {
         OneShotOutcome::Ok => Mapped::Done(json!({ "text": reply.text.unwrap_or_default() })),
+        // A machine from before every provider served quick actions.
+        OneShotOutcome::Unavailable
+            if error.code == codes::GATE_CLOSED
+                && error
+                    .message
+                    .starts_with("completeOnce is not supported for the resolved provider") =>
+        {
+            Mapped::Done(unavailable(format!(
+                "{machine} runs an older Intent that cannot run {provider} quick actions: update Intent on {machine}"
+            )))
+        }
         OneShotOutcome::Unavailable => {
             Mapped::Done(unavailable(format!("{machine}: {}", error.message)))
         }
@@ -85,12 +96,6 @@ impl Services {
         // here too, before any machine is picked.
         if let Some(id) = &workspace_id {
             self.store.get_workspace(id).await?;
-        }
-        let base = intent_providers::base_provider_id(selection);
-        if base != "auggie" && !super::ACP_ONE_SHOT_PROVIDERS.contains(&base) {
-            return Ok(unavailable(format!(
-                "completeOnce is not supported for the resolved provider: {base}"
-            )));
         }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let home = crate::provider_profiles::canonical_selection(selection);
@@ -387,7 +392,7 @@ impl Services {
                             OneShotOutcome::Unavailable,
                             if value["reason"]
                                 .as_str()
-                                .is_some_and(|r| r.contains("not supported"))
+                                .is_some_and(|r| r.starts_with("unknown provider"))
                             {
                                 codes::GATE_CLOSED
                             } else {
@@ -662,6 +667,64 @@ mod tests {
         );
         let effort = complete(&services).await.unwrap_err();
         assert!(matches!(effort, Error::InvalidParams(_)), "{effort:?}");
+    }
+
+    /// A machine from before every provider ran quick actions refuses one
+    /// it cannot run: the user is told to update Intent there, not shown its
+    /// internal reason.
+    #[test]
+    fn an_older_machines_provider_refusal_asks_for_an_update() {
+        let reply = OneShotReply::refused(
+            uuid::Uuid::nil(),
+            OneShotOutcome::Unavailable,
+            codes::GATE_CLOSED,
+            "completeOnce is not supported for the resolved provider: opencode",
+        );
+        let Mapped::Done(value) = map_reply("opencode", "mac", reply) else {
+            panic!("an unavailable reply maps to an unavailable result");
+        };
+        assert_eq!(
+            value,
+            unavailable(
+                "mac runs an older Intent that cannot run opencode quick actions: update Intent on mac"
+                    .to_owned()
+            )
+        );
+    }
+
+    /// A dedicated machine (node mode) runs its backend's quick actions for
+    /// any provider, through the same launch as its agents.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_node_mode_machine_runs_a_quick_action_for_any_provider() {
+        let dir = crate::tests::test_tempdir("intentd-machine-one-shot-");
+        let bin = super::super::tests::reporting_adapter(dir.path(), "opencode", Some("done"));
+        let (_tmp, services) = super::super::tests::services_with_settings(&[(
+            "providers.paths",
+            json!({ "opencode": bin }),
+        )])
+        .await;
+        let reply = services
+            .with_node_mode(true)
+            .machine_one_shot(
+                OneShot {
+                    request_id: uuid::Uuid::nil(),
+                    operation: OneShotOperation::Complete,
+                    input: OneShotInput::Complete(OneShotCompleteInput {
+                        provider_id: "opencode".into(),
+                        prompt: "hi".into(),
+                        system_prompt: None,
+                        model: None,
+                        effort: None,
+                    }),
+                    profile_env: None,
+                    timeout_ms: 30_000,
+                },
+                None,
+            )
+            .await;
+        assert_eq!(reply.outcome, OneShotOutcome::Ok, "{:?}", reply.error);
+        assert_eq!(reply.text.as_deref(), Some("done"));
     }
 
     /// A machine handed a frame while its own gate is closed (it runs as an

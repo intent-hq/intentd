@@ -24,6 +24,8 @@ agent.editAndRegenerate refuse
 agent.editQueuedMessage refuse
 agent.enhancePrompt refuse
 agent.get refuse
+agent.getCondensedGroup refuse
+agent.getCondensedTimeline refuse
 agent.getConversation refuse
 agent.getCreationPreferences refuse
 agent.getMessageBlock refuse

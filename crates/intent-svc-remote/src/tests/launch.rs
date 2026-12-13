@@ -688,6 +688,194 @@ async fn launch_sets_explicit_load_recorded_session_for_claude_and_non_claude() 
     f.node.shutdown();
 }
 
+/// A same-machine quota failover opens a fresh provider session on the backup
+/// instead of reloading the exhausted account's recorded session: head sets
+/// `loadRecordedSession: false` and omits `sessionMeta.load` on the backup
+/// launch even though `view.launched_on` names the same machine.
+#[tokio::test]
+async fn same_machine_quota_failover_disables_load_recorded_session() {
+    use intent_services::feature_api::agent_manager::{AgentManager, BusEventSink, TurnOptions};
+
+    let (f, mut link, _machine) = fixture().await;
+    let manager = Arc::new(AgentManager::new(
+        f.services.clone(),
+        Arc::new(BusEventSink::new(f.backend.bus.clone())),
+        4,
+    ));
+    f.services.attach_agent_manager(&manager);
+
+    let created = intent_core::caller::with_caller(
+        intent_core::caller::Caller::Daemon,
+        f.services.provider_profiles_create(json!({
+            "baseProviderId": "claude-code",
+            "name": "Backup",
+            "backup": true,
+            "env": [
+                { "key": "ANTHROPIC_API_KEY", "kind": "set", "value": "sk-backup-remote" },
+            ],
+        })),
+    )
+    .await
+    .expect("create backup profile");
+    let backup_ref = created["profile"]["providerRef"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let view = f.admit(r#"{"target":"remote"}"#).await.unwrap();
+    let agent = f.agent_with(&view, "claude-code").await;
+    f.port()
+        .launch(
+            &f.services,
+            RemoteLaunchRequest {
+                workspace_id: workspace(),
+                agent_id: agent.clone(),
+                view,
+            },
+        )
+        .await
+        .unwrap();
+    let store = f.services.store();
+    let mut session = store
+        .get_agent_session_with_transcript(&agent)
+        .await
+        .unwrap();
+    session.system_prompt = Some("FAILOVER-FRESH-SESSION-MARKER".into());
+    store
+        .update_agent_session(&workspace(), &session)
+        .await
+        .unwrap();
+
+    let mut sub = f
+        .backend
+        .bus
+        .subscribe(intent_services::events::SubscriptionFilter::default());
+
+    manager
+        .send_message(
+            agent.clone(),
+            workspace(),
+            "hello remote failover".into(),
+            None,
+            TurnOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Primary launch on this machine -> mark Started so `view.launched_on`
+    //    records this node_id, then reject the first turn with the text-only
+    //    Fable limit error.
+    let first_launch = link
+        .expect(|frame| match frame {
+            LinkFrame::Launch(command) if command.agent_id == agent => Some(command),
+            _ => None,
+        })
+        .await;
+    assert_eq!(first_launch.load_recorded_session, Some(false));
+    link.journal(JournalRecord {
+        seq: NodeCounter(1),
+        owner: agent.clone().into(),
+        workspace_id: workspace(),
+        turn_id: None,
+        recorded_at: intent_core::now_iso(),
+        body: JournalBody::Started {
+            base_commit: f.base.clone(),
+        },
+    })
+    .await;
+    let first_turn = link
+        .expect(|frame| match frame {
+            LinkFrame::Prompt {
+                agent_id, turn_id, ..
+            } if agent_id == agent => Some(turn_id),
+            _ => None,
+        })
+        .await;
+    let fable_error = "node-turn-failed: JSON-RPC error -32603: Internal error: You've reached \
+        your Fable limit. Switch to another model, or manage usage credits at \
+        https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue.";
+    link.journal(turn_ended(2, &agent, &first_turn, Some(fable_error)))
+        .await;
+
+    // 2. Failover tears down the primary run and relaunches on the SAME
+    //    machine under the backup profile.
+    let stop_id = link.stop_for(&agent).await;
+    link.journal(exited(3, &agent)).await;
+    link.ack_stop(stop_id, &agent, StopOutcome::Stopped).await;
+
+    let backup_launch = link
+        .expect(|frame| match frame {
+            LinkFrame::Launch(command) if command.agent_id == agent => Some(command),
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        f.view(&agent).await.launched_on.as_deref(),
+        Some(f.node.status().node_id.as_str()),
+        "the agent is relaunching on the same machine"
+    );
+    assert_eq!(
+        backup_launch.load_recorded_session,
+        Some(false),
+        "remote quota failover must not reload the previous account's recorded session"
+    );
+    assert_eq!(
+        backup_launch
+            .session_meta
+            .as_ref()
+            .and_then(|m| m.load.as_ref()),
+        None,
+        "remote quota failover must omit session_meta.load"
+    );
+    assert_eq!(
+        backup_launch
+            .profile_env
+            .as_ref()
+            .map(|p| p.0["providerRef"].as_str()),
+        Some(Some(backup_ref.as_str())),
+        "backup launch must carry the backup profile"
+    );
+
+    // 3. Complete the backup turn cleanly so the worker shuts down cleanly.
+    link.journal(JournalRecord {
+        seq: NodeCounter(4),
+        owner: agent.clone().into(),
+        workspace_id: workspace(),
+        turn_id: None,
+        recorded_at: intent_core::now_iso(),
+        body: JournalBody::Started {
+            base_commit: f.base.clone(),
+        },
+    })
+    .await;
+    let backup_turn = link
+        .expect(|frame| match frame {
+            LinkFrame::Prompt {
+                agent_id, turn_id, ..
+            } if agent_id == agent => Some(turn_id),
+            _ => None,
+        })
+        .await;
+    link.journal(note(5, &agent, "answered on backup")).await;
+    link.journal(turn_ended(6, &agent, &backup_turn, None))
+        .await;
+    tokio::time::timeout(wait(), async {
+        loop {
+            let events = sub.recv().await.expect("subscription open");
+            if events.iter().any(|event| {
+                event.event_type == intent_core::events::AGENT_IDLE
+                    && event.data["agentId"] == agent.as_str()
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("backup turn settles");
+
+    f.node.shutdown();
+}
+
 /// The placement change `Started` records is announced as `agent:updated`,
 /// so the agent channel pushes the agent's list row with `isolated`
 /// instead of leaving it at `pending` until the agent is opened (remote

@@ -276,6 +276,11 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             message: "Internal error".to_string(),
             data: Some(Value::String(msg)),
         },
+        ref e @ Error::PathNotFound { .. } => RpcErr {
+            code: -32603,
+            message: "Internal error".to_string(),
+            data: Some(Value::String(e.to_string())),
+        },
         // Optimistic-concurrency conflict: -32005 carrying the current entity
         // under `data.current` so the client can reconcile (PROTOCOL §4, §5.6).
         Error::Conflict { current } => RpcErr {
@@ -1698,6 +1703,9 @@ async fn workspace_methods(
             let mut result = json!({ "workspace": res.workspace });
             if let Some(agent) = res.initial_agent {
                 result["initialAgent"] = agent;
+            }
+            if let Some(imported) = res.imported_session {
+                result["importedSession"] = json!(imported);
             }
             if let Some(origin) = res.proposal_origin {
                 result["proposalOrigin"] = json!(origin);
@@ -3415,6 +3423,108 @@ async fn agent_methods(
             let ws = opt_workspace_id(params);
             match api.agent_get(agent_id, ws).await {
                 Ok(agent) => Ok(json!({ "agent": agent })),
+                Err(Error::NotFound(_)) => Err(not_found("Agent not found")),
+                Err(e) => Err(domain_to_rpc(e)),
+            }
+        }
+        "agent.getCondensedTimeline" => {
+            let agent_id = require_agent_id(params)?;
+            let ws = opt_workspace_id(params);
+            let limit = match params.get("limit") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_i64() {
+                    Some(i) => Some(i),
+                    _ => return Err(invalid_params("limit must be an integer")),
+                },
+            };
+            let next_token = opt_str_strict(params, "nextToken")?.filter(|s| !s.trim().is_empty());
+            let around_message_id =
+                opt_str_strict(params, "aroundMessageId")?.filter(|s| !s.trim().is_empty());
+            let around_seq = match params.get("aroundSeq") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_i64() {
+                    Some(i) if i >= 0 => Some(i),
+                    None if v.as_u64().is_some() => Some(i64::MAX),
+                    _ => return Err(invalid_params("aroundSeq must be a non-negative integer")),
+                },
+            };
+            let include_in_progress = match params.get("includeInProgress") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(invalid_params("includeInProgress must be a boolean"));
+                }
+            };
+            let request = intent_core::condensed_timeline::CondensedTimelineRequest {
+                agent_id,
+                workspace_id: ws,
+                limit,
+                next_token,
+                around_message_id,
+                around_seq,
+                include_in_progress,
+            };
+            match api.agent_get_condensed_timeline(request).await {
+                Ok(v) => Ok(v),
+                Err(Error::NotFound(_)) => Err(not_found("Agent not found")),
+                Err(e) => Err(domain_to_rpc(e)),
+            }
+        }
+        "agent.getCondensedGroup" => {
+            let agent_id = require_agent_id(params)?;
+            let ws = opt_workspace_id(params);
+            let start_seq = match params.get("startSeq").and_then(Value::as_i64) {
+                Some(i) if i >= 0 => i,
+                _ => return Err(invalid_params("startSeq must be a non-negative integer")),
+            };
+            let end_seq = match params.get("endSeq").and_then(Value::as_i64) {
+                Some(i) if i >= start_seq => i,
+                _ => return Err(invalid_params("endSeq must be an integer >= startSeq")),
+            };
+            let detail = match params.get("detail") {
+                None | Some(Value::Null) => {
+                    intent_core::condensed_timeline::CondensedGroupDetail::Headers
+                }
+                Some(Value::String(s)) if s == "headers" => {
+                    intent_core::condensed_timeline::CondensedGroupDetail::Headers
+                }
+                Some(Value::String(s)) if s == "messages" => {
+                    intent_core::condensed_timeline::CondensedGroupDetail::Messages
+                }
+                Some(_) => {
+                    return Err(invalid_params("detail must be \"headers\" or \"messages\""));
+                }
+            };
+            let limit = match params.get("limit") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_i64() {
+                    Some(i) => Some(i),
+                    _ => return Err(invalid_params("limit must be an integer")),
+                },
+            };
+            let next_token = opt_str_strict(params, "nextToken")?.filter(|s| !s.trim().is_empty());
+            let around_message_id =
+                opt_str_strict(params, "aroundMessageId")?.filter(|s| !s.trim().is_empty());
+            let include_bookkeeping = match params.get("includeBookkeeping") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(invalid_params("includeBookkeeping must be a boolean"));
+                }
+            };
+            let request = intent_core::condensed_timeline::CondensedGroupRequest {
+                agent_id,
+                start_seq,
+                end_seq,
+                detail,
+                limit,
+                next_token,
+                around_message_id,
+                include_bookkeeping,
+                workspace_id: ws,
+            };
+            match api.agent_get_condensed_group(request).await {
+                Ok(v) => Ok(v),
                 Err(Error::NotFound(_)) => Err(not_found("Agent not found")),
                 Err(e) => Err(domain_to_rpc(e)),
             }
@@ -6639,9 +6749,31 @@ async fn file_methods(
                         .await
                         .map_err(domain_to_rpc);
                 }
+                Some(Value::String(p)) if p == "workspace-create" => {
+                    if params.contains_key("workspaceId") {
+                        return Err(invalid_params(
+                            "a workspace-create upload has no workspaceId",
+                        ));
+                    }
+                    if params.contains_key("idempotencyKey") {
+                        return Err(invalid_params(
+                            "a workspace-create upload takes no idempotencyKey",
+                        ));
+                    }
+                    let file_name = require_str_param(params, "fileName")?;
+                    let size_bytes = require_u64(params, "sizeBytes")?;
+                    let sha256 = require_str_param(params, "sha256")?;
+                    let mime_type = opt_str(params, "mimeType");
+                    return api
+                        .file_workspace_create_upload_begin(
+                            file_name, size_bytes, sha256, mime_type,
+                        )
+                        .await
+                        .map_err(domain_to_rpc);
+                }
                 Some(_) => {
                     return Err(invalid_params(
-                        "purpose must be \"attachment\" or \"app-package\"",
+                        "purpose must be \"attachment\", \"app-package\", or \"workspace-create\"",
                     ));
                 }
             }
@@ -8414,6 +8546,25 @@ mod response_profile_tests {
         assert!(!notification.oversized_replacement);
         assert!(!notification.encode_failed);
     }
+}
+
+#[cfg(all(test, debug_assertions))]
+pub(crate) fn dispatch_future_size(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> usize {
+    std::mem::size_of_val(&dispatch(api, method, params))
+}
+
+#[cfg(all(test, debug_assertions))]
+pub(crate) fn gated_dispatch_future_size(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+    scoped: bool,
+) -> usize {
+    std::mem::size_of_val(&gated_dispatch(api, method, params, scoped))
 }
 
 mod catalog_lists;

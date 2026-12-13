@@ -1442,6 +1442,32 @@ async fn plain_folder_workspace_never_auto_commits() {
     );
 }
 
+/// Wait until the workspace's `git.auto-commit` job row is gone: every
+/// enqueued agent was handled and the last run recorded its result. An
+/// `agent:idle` publish writes the row before it returns, so the row cannot
+/// be absent before the work starts.
+async fn wait_auto_commit_job_gone(svc: &Services, ws: &WorkspaceId, what: &str) {
+    use std::time::Duration;
+
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            while svc
+                .store()
+                .job_status(AUTO_COMMIT_JOB, ws.as_str())
+                .await
+                .unwrap()
+                .is_some()
+            {
+                // timing-guard: poll interval while waiting for the runner
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
 /// Regression: a lagged event bus must not drop an `agent:idle` auto-commit,
 /// and must not commit twice for one idle (neither replaying an already-handled
 /// idle nor re-handling a queued live copy after a replay).
@@ -1553,40 +1579,20 @@ async fn a_lagged_bus_does_not_drop_an_auto_commit() {
         .await;
     commit_hold.release();
 
-    // Wait for target's and queued's commits to land, then publish sentinel.
-    tokio::time::timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(10)),
-        async {
-            loop {
-                let commits = intent_git::history::history(&repo.dir, 10).unwrap();
-                if commits.iter().any(|c| c.message.contains("Target"))
-                    && commits.iter().any(|c| c.message.contains("Queued"))
-                {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        },
-    )
-    .await
-    .expect("lagged auto-commit for target (and queued) must land");
+    // A commit is visible in git before its run moves the attribution rows,
+    // publishes its events and logs, so wait for the job row to go: it is
+    // removed only when a run ends with no member left.
+    wait_auto_commit_job_gone(&svc, &ws, "blocker, target and queued runs must finish").await;
+    let commits = intent_git::history::history(&repo.dir, 10).unwrap();
+    assert!(
+        commits.iter().any(|c| c.message.contains("Target"))
+            && commits.iter().any(|c| c.message.contains("Queued")),
+        "lagged auto-commit for target (and queued) must land; history: {commits:#?}"
+    );
 
     svc.publish_agent_idle_for_test(&ws, &AgentId::from("agent-sentinel"))
         .await;
-    tokio::time::timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(10)),
-        async {
-            loop {
-                let commits = intent_git::history::history(&repo.dir, 10).unwrap();
-                if commits.iter().any(|c| c.message.contains("Sentinel")) {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        },
-    )
-    .await
-    .expect("sentinel auto-commit must land");
+    wait_auto_commit_job_gone(&svc, &ws, "sentinel run must finish").await;
 
     let commits = intent_git::history::history(&repo.dir, 10).unwrap();
     for (_, name, _) in agents {

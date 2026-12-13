@@ -1655,6 +1655,34 @@ impl UnslothServerManager {
     /// reuse/attach early-return paths below return before `resolve_binary`
     /// runs, so a changed override takes effect on the next cold start or
     /// model switch, not while a healthy managed server is being reused.
+    /// The endpoint of a ready server for `repo_id`; `None` when none is
+    /// ready (none running, another model, or still starting). Never starts,
+    /// adopts, waits on or replaces a server: a launch with no agent behind
+    /// it (a quick action) only uses one an agent already brought up.
+    pub(crate) async fn ready_endpoint(&self, repo_id: &str) -> Result<Option<UnslothEndpoint>> {
+        if self.is_shutting_down() {
+            return Err(shutting_down_error());
+        }
+        // A startup holds the state for its whole wait: busy means not ready.
+        let Ok(mut state) = self.state.try_lock() else {
+            return Ok(None);
+        };
+        let Some(server) = state.as_mut() else {
+            return Ok(None);
+        };
+        let Some(endpoint) = server.endpoint.clone() else {
+            return Ok(None);
+        };
+        if server.repo_id != repo_id || !server.is_alive() {
+            return Ok(None);
+        }
+        let ready = server.child.is_some()
+            || self
+                .adopted_endpoint_still_ready(server.port, &endpoint)
+                .await;
+        Ok(ready.then_some(endpoint))
+    }
+
     pub async fn ensure_endpoint(
         &self,
         repo_id: &str,
@@ -3971,6 +3999,17 @@ mod tests {
 
         fn stub_log(dir: &Path) -> String {
             std::fs::read_to_string(dir.join("stub.log")).unwrap_or_default()
+        }
+
+        /// A ready-only lookup never waits on a startup: while one holds the
+        /// server state (it can for up to the model-ready budget), the
+        /// answer is "not ready" at once.
+        #[tokio::test]
+        async fn ready_endpoint_does_not_wait_on_a_startup() {
+            let mgr = UnslothServerManager::with_config(UnslothConfig::default());
+            assert!(mgr.ready_endpoint(REPO).await.unwrap().is_none());
+            let _startup = mgr.state.lock().await;
+            assert!(mgr.ready_endpoint(REPO).await.unwrap().is_none());
         }
 
         #[tokio::test]

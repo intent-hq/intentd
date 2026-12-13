@@ -66,6 +66,17 @@ pub(crate) async fn resolve_source_control(
     override_uri: Option<&str>,
     secrets: &intent_core::SharedSecretStore,
 ) -> Result<Arc<dyn SourceControl>> {
+    if let Some(reason) = secrets.quarantine_reason(intent_sourcecontrol::token::SECRET_ACCOUNT) {
+        tracing::warn!(
+            %reason,
+            "refusing quarantined GitHub credential during source-control resolution"
+        );
+        return Err(map_sc_err(intent_sourcecontrol::Error::NotConfigured(
+            format!(
+                "GitHub credential is quarantined ({reason}); reconnect or revoke to reconcile"
+            ),
+        )));
+    }
     if let Some(sc) = injected {
         return Ok(sc);
     }

@@ -87,16 +87,25 @@ pub enum OutputAnnounce {
     No,
 }
 
+#[derive(Default)]
+struct State {
+    entries: HashMap<WorkspaceId, Entry>,
+    /// Execute-only `workspace.create` `setupScript` override for a workspace's
+    /// newly recorded home (never persisted; applies only to that `home_id`
+    /// until the home opens or setup finishes, or the workspace is forgotten).
+    setup_overrides: HashMap<WorkspaceId, (HomeId, String)>,
+}
+
 /// Every home's opening this backend lifetime has seen, by workspace.
 /// Shared across `Services` clones. Each change returns whether the home's
 /// `setup` changed, so the caller announces it. Memory stays bounded: one
 /// entry per workspace, a ready home keeps no output, and a deleted or
 /// archived workspace's entry is forgotten.
 #[derive(Clone, Default)]
-pub struct HomeSetups(Arc<Mutex<HashMap<WorkspaceId, Entry>>>);
+pub struct HomeSetups(Arc<Mutex<State>>);
 
 impl HomeSetups {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<WorkspaceId, Entry>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -109,17 +118,66 @@ impl HomeSetups {
         default: T,
         f: impl FnOnce(&mut Entry) -> T,
     ) -> T {
-        let mut map = self.lock();
-        match map.get_mut(workspace_id).filter(|e| e.is(home_id)) {
+        let mut state = self.lock();
+        match state
+            .entries
+            .get_mut(workspace_id)
+            .filter(|e| e.is(home_id))
+        {
             Some(entry) => f(entry),
             None => default,
+        }
+    }
+
+    /// Remember an execute-only `workspace.create` `setupScript` override for
+    /// `home_id` before its first open. Blank scripts are ignored.
+    pub fn set_setup_override(&self, workspace_id: &WorkspaceId, home_id: &HomeId, script: &str) {
+        let mut state = self.lock();
+        let trimmed = script.trim();
+        if trimmed.is_empty() {
+            state.setup_overrides.remove(workspace_id);
+        } else {
+            state
+                .setup_overrides
+                .insert(workspace_id.clone(), (home_id.clone(), trimmed.to_owned()));
+        }
+    }
+
+    /// The execute-only `workspace.create` `setupScript` override recorded for
+    /// `home_id`, if any.
+    #[must_use]
+    pub fn setup_override(&self, workspace_id: &WorkspaceId, home_id: &HomeId) -> Option<String> {
+        self.lock()
+            .setup_overrides
+            .get(workspace_id)
+            .filter(|(stored_home, _)| stored_home == home_id)
+            .map(|(_, script)| script.clone())
+    }
+
+    /// Drop the execute-only `setupScript` override for `home_id`.
+    pub fn clear_setup_override(&self, workspace_id: &WorkspaceId, home_id: &HomeId) {
+        let mut state = self.lock();
+        if state
+            .setup_overrides
+            .get(workspace_id)
+            .is_some_and(|(stored_home, _)| stored_home == home_id)
+        {
+            state.setup_overrides.remove(workspace_id);
         }
     }
 
     /// `home_id` is being opened for the first time (a new home at
     /// `workspace.create`): `pending`, with no output yet.
     pub fn opening(&self, workspace_id: &WorkspaceId, home_id: &HomeId) {
-        self.lock().insert(
+        let mut state = self.lock();
+        if state
+            .setup_overrides
+            .get(workspace_id)
+            .is_some_and(|(stored_home, _)| stored_home != home_id)
+        {
+            state.setup_overrides.remove(workspace_id);
+        }
+        state.entries.insert(
             workspace_id.clone(),
             Entry {
                 home_id: home_id.clone(),
@@ -155,20 +213,37 @@ impl HomeSetups {
     /// (setup records that still come move it on).
     #[must_use = "true when the home's setup changed: announce it"]
     pub fn opened(&self, workspace_id: &WorkspaceId, home_id: &HomeId) -> bool {
-        self.with(workspace_id, home_id, false, |entry| {
-            if entry.open != Open::Reopened || entry.status.state != RemoteSetupState::Pending {
-                return false;
+        let mut state = self.lock();
+        let changed = match state
+            .entries
+            .get_mut(workspace_id)
+            .filter(|e| e.is(home_id))
+        {
+            Some(entry)
+                if entry.open == Open::Reopened
+                    && entry.status.state == RemoteSetupState::Pending =>
+            {
+                entry.set(RemoteSetupStatus {
+                    state: RemoteSetupState::Completed,
+                    finished_at: Some(intent_core::now_iso()),
+                    ..RemoteSetupStatus::pending()
+                });
+                entry.open = Open::AssumedReady;
+                entry.output = String::new();
+                entry.truncated = false;
+                true
             }
-            entry.set(RemoteSetupStatus {
-                state: RemoteSetupState::Completed,
-                finished_at: Some(intent_core::now_iso()),
-                ..RemoteSetupStatus::pending()
-            });
-            entry.open = Open::AssumedReady;
-            entry.output = String::new();
-            entry.truncated = false;
-            true
-        })
+            _ => false,
+        };
+        if changed
+            && state
+                .setup_overrides
+                .get(workspace_id)
+                .is_some_and(|(stored_home, _)| stored_home == home_id)
+        {
+            state.setup_overrides.remove(workspace_id);
+        }
+        changed
     }
 
     /// The machine could not open the home (or could not be reached, or its
@@ -221,34 +296,47 @@ impl HomeSetups {
         home_id: &HomeId,
         finished: HomeSetupFinished,
     ) -> bool {
-        self.with(workspace_id, home_id, false, |entry| {
-            if !entry.takes_records() {
-                return false;
-            }
-            let started_at = (entry.status.state == RemoteSetupState::Running)
-                .then(|| entry.status.started_at.clone())
-                .flatten();
-            let ready = matches!(
-                finished.state,
-                RemoteSetupState::Completed | RemoteSetupState::Skipped
-            );
-            entry.set(RemoteSetupStatus {
-                state: finished.state,
-                exit_code: finished.exit_code,
-                error: finished
-                    .error
-                    .as_deref()
-                    .map(RemoteSetupStatus::capped_error),
-                started_at,
-                finished_at: Some(finished.finished_at),
-                ..RemoteSetupStatus::pending()
-            });
-            if ready {
-                entry.output = String::new();
-                entry.truncated = false;
-            }
-            true
-        })
+        let mut state = self.lock();
+        if state
+            .setup_overrides
+            .get(workspace_id)
+            .is_some_and(|(stored_home, _)| stored_home == home_id)
+        {
+            state.setup_overrides.remove(workspace_id);
+        }
+        let Some(entry) = state
+            .entries
+            .get_mut(workspace_id)
+            .filter(|e| e.is(home_id))
+        else {
+            return false;
+        };
+        if !entry.takes_records() {
+            return false;
+        }
+        let started_at = (entry.status.state == RemoteSetupState::Running)
+            .then(|| entry.status.started_at.clone())
+            .flatten();
+        let ready = matches!(
+            finished.state,
+            RemoteSetupState::Completed | RemoteSetupState::Skipped
+        );
+        entry.set(RemoteSetupStatus {
+            state: finished.state,
+            exit_code: finished.exit_code,
+            error: finished
+                .error
+                .as_deref()
+                .map(RemoteSetupStatus::capped_error),
+            started_at,
+            finished_at: Some(finished.finished_at),
+            ..RemoteSetupStatus::pending()
+        });
+        if ready {
+            entry.output = String::new();
+            entry.truncated = false;
+        }
+        true
     }
 
     /// Keep a `setupOutput` chunk (`seq` 0 starts the output over), and say
@@ -321,7 +409,9 @@ impl HomeSetups {
     /// Forget the workspace's home opening: the workspace was deleted or
     /// archived.
     pub fn forget(&self, workspace_id: &WorkspaceId) {
-        self.lock().remove(workspace_id);
+        let mut state = self.lock();
+        state.entries.remove(workspace_id);
+        state.setup_overrides.remove(workspace_id);
     }
 
     /// The home's `setup`, with its output on a detail read.
@@ -332,8 +422,8 @@ impl HomeSetups {
         home_id: &HomeId,
         detail: bool,
     ) -> Option<RemoteSetupStatus> {
-        let map = self.lock();
-        let entry = map.get(workspace_id).filter(|e| e.is(home_id))?;
+        let state = self.lock();
+        let entry = state.entries.get(workspace_id).filter(|e| e.is(home_id))?;
         let mut status = entry.status.clone();
         if detail {
             status.output = Some(entry.output.clone());
@@ -623,5 +713,47 @@ mod tests {
         home.home_id = HomeId::from("home-2");
         setups.attach(&ws, &mut home, false);
         assert!(serde_json::to_value(&home).unwrap().get("setup").is_none());
+    }
+
+    #[test]
+    fn setup_override_is_scoped_to_one_home_and_cleared_on_finish_or_forget() {
+        let (ws, home) = ids();
+        let other = HomeId::from("home-2");
+        let setups = HomeSetups::default();
+
+        setups.set_setup_override(&ws, &home, "  echo custom  ");
+        assert_eq!(
+            setups.setup_override(&ws, &home).as_deref(),
+            Some("echo custom")
+        );
+        assert_eq!(setups.setup_override(&ws, &other), None);
+
+        // Opening the same home keeps its override; opening another home drops it.
+        setups.opening(&ws, &home);
+        assert_eq!(
+            setups.setup_override(&ws, &home).as_deref(),
+            Some("echo custom")
+        );
+        // Setup finish clears it.
+        assert!(setups.setup_finished(&ws, &home, finished(RemoteSetupState::Completed, Some(0))));
+        assert_eq!(setups.setup_override(&ws, &home), None);
+
+        // Explicit clear and forget also drop it; blank overrides clear.
+        setups.set_setup_override(&ws, &home, "echo two");
+        setups.clear_setup_override(&ws, &other);
+        assert_eq!(
+            setups.setup_override(&ws, &home).as_deref(),
+            Some("echo two")
+        );
+        setups.clear_setup_override(&ws, &home);
+        assert_eq!(setups.setup_override(&ws, &home), None);
+
+        setups.set_setup_override(&ws, &home, "echo three");
+        setups.opening(&ws, &other);
+        assert_eq!(setups.setup_override(&ws, &home), None);
+
+        setups.set_setup_override(&ws, &other, "echo four");
+        setups.forget(&ws);
+        assert_eq!(setups.setup_override(&ws, &other), None);
     }
 }

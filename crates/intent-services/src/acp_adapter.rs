@@ -381,7 +381,7 @@ impl AcpAdapterCommand {
                     env,
                     cwd,
                     npx_dir,
-                    _codex_home: codex_home,
+                    codex_home,
                 }))
             })
             .await
@@ -424,6 +424,15 @@ impl AcpAdapterCommand {
         })
         .await
         .unwrap_or(false)
+    }
+
+    pub(crate) async fn codex_auth_renewed(&self) -> bool {
+        let Some(codex_home) = self.installed.as_ref().and_then(|p| p.codex_home.clone()) else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || codex_home.auth_renewed())
+            .await
+            .unwrap_or(false)
     }
 
     pub(crate) fn probe_session_meta(&self) -> Option<Value> {
@@ -552,6 +561,7 @@ impl AcpAdapterCommand {
     /// Pin the `session/new` `cwd` (and a resolved binary's working
     /// directory; see [`Self::working_dir`]). Callers that leave this unset
     /// get the system temp dir.
+    #[cfg(all(test, unix))]
     pub(crate) fn cwd(mut self, dir: PathBuf) -> Self {
         self.cwd = Some(dir);
         self
@@ -641,6 +651,43 @@ impl AcpAdapterCommand {
             self.initialize_timeout() + self.session_new_timeout() + SETUP_BUDGET_GRACE
         })
     }
+
+    /// This launch's setup budgets as one value.
+    pub(crate) fn setup_timeouts(&self) -> SetupTimeouts {
+        SetupTimeouts {
+            initialize: self.initialize_timeout(),
+            session_new: self.session_new_timeout(),
+            overall: self.setup_timeout(),
+        }
+    }
+}
+
+/// The staged setup budgets of an ephemeral adapter launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SetupTimeouts {
+    pub initialize: Duration,
+    pub session_new: Duration,
+    pub overall: Duration,
+}
+
+impl SetupTimeouts {
+    /// The budgets of a launch that is `extended` (an npx run or a cold-start
+    /// binary) or not, as [`AcpAdapterCommand`] picks them.
+    pub(crate) fn for_launch(extended: bool) -> Self {
+        if extended {
+            Self {
+                initialize: NPX_INITIALIZE_TIMEOUT,
+                session_new: NPX_SESSION_NEW_TIMEOUT,
+                overall: NPX_OVERALL_TIMEOUT,
+            }
+        } else {
+            Self {
+                initialize: INITIALIZE_TIMEOUT,
+                session_new: SESSION_NEW_TIMEOUT,
+                overall: OVERALL_TIMEOUT,
+            }
+        }
+    }
 }
 
 struct PreparedInstalled {
@@ -649,7 +696,7 @@ struct PreparedInstalled {
     env: Vec<(OsString, Option<OsString>)>,
     cwd: PathBuf,
     npx_dir: Option<Arc<NpxLaunchDir>>,
-    _codex_home: Option<Arc<tempfile::TempDir>>,
+    codex_home: Option<Arc<crate::provider_models::IsolatedCodexHome>>,
 }
 
 impl PreparedInstalled {

@@ -62,6 +62,8 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("agent.editQueuedMessage", OwnerOnly),
     ("agent.enhancePrompt", OwnerOnly),
     ("agent.get", ReadOnly),
+    ("agent.getCondensedGroup", ReadOnly),
+    ("agent.getCondensedTimeline", ReadOnly),
     ("agent.getConversation", ReadOnly),
     ("agent.getCreationPreferences", ReadOnly),
     ("agent.getMessageBlock", ReadOnly),

@@ -1035,6 +1035,12 @@ impl SpawnedAgent {
         &mut self.child
     }
 
+    /// The child process and its connection together, to observe an exit
+    /// while reading the connection's recent stderr.
+    pub fn child_and_connection(&mut self) -> (&mut Child, &Connection) {
+        (&mut self.child, &self.connection)
+    }
+
     /// Kill the child process and, on unix, its whole process group — the
     /// child is its own group leader (`process_group(0)` in [`build_command`]),
     /// so `killpg` terminates grandchildren a bare `kill()` would orphan (the

@@ -160,8 +160,9 @@ pub trait WorkspaceApi: Send + Sync {
     }
 
     /// Whether hello advertises `localWhisper: 1`: this build carries the
-    /// in-process Whisper engine and the daemon is not an orchestrator
-    /// (tenants never run inference on the shared host). `false` by default.
+    /// in-process Whisper engine and the daemon is a regular one, or an
+    /// orchestrator where `voice.whisper.allowOnOrchestrator` is on (default
+    /// `true`, pinned off on multi-tenant hosts). `false` by default.
     fn local_whisper_capability(&self) -> bool {
         false
     }
@@ -2329,6 +2330,56 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::agent_get_conversation not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `agent.getCondensedTimeline` (PROTOCOL §5.5): paginates an agent's
+    /// transcript by visual condensed timeline items (`request`, `reply`,
+    /// `updates`, `notice`) bounded by `SLIM_PAGE_BUDGET_BYTES`.
+    fn agent_get_condensed_timeline(
+        &self,
+        request: crate::condensed_timeline::CondensedTimelineRequest,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = request;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_get_condensed_timeline not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `agent.getCondensedGroup` (PROTOCOL §5.5): lazy two-level expansion of
+    /// a collapsed `updates` stub, `omittedActivity`, or `omittedMessages`
+    /// range (`detail: "headers"` or `"messages"`).
+    fn agent_get_condensed_group(
+        &self,
+        request: crate::condensed_timeline::CondensedGroupRequest,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = request;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_get_condensed_group not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// Internal condensed `chat.subscribe` settlement / `sinceSeq` resume reader
+    /// (PROTOCOL §7.1). Re-projects only the tail request scope and returns
+    /// either `{ frameKind: "timeline_delta", timelineDelta: { ... } }` when
+    /// the tail scope fits within `SLIM_PAGE_BUDGET_BYTES` (and contains
+    /// `since_seq` if provided), or `{ frameKind: "snapshot", snapshot: { ... } }`
+    /// (`resumed: false`) when a bounded reset/repage snapshot is required.
+    fn agent_get_condensed_tail_delta(
+        &self,
+        agent_id: AgentId,
+        since_seq: Option<i64>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (agent_id, since_seq, limit);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_get_condensed_tail_delta not implemented".to_string(),
             ))
         })
     }
@@ -9848,6 +9899,26 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::file_app_package_upload_begin not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `file.attachmentUpload.begin { purpose: "workspace-create" }`: open a
+    /// pre-workspace staged attachment upload consumed by `workspace.create`
+    /// (§5.1 / §5.9, `workspaceCreateAtomic: 1`). No workspace, no
+    /// `idempotencyKey`; requires workspace-creator authority and not an agent;
+    /// bound to the calling principal. Returns `{ uploadId, maxChunkBytes }`.
+    fn file_workspace_create_upload_begin(
+        &self,
+        file_name: String,
+        size_bytes: u64,
+        sha256: String,
+        mime_type: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (file_name, size_bytes, sha256, mime_type);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::file_workspace_create_upload_begin not implemented".to_string(),
             ))
         })
     }

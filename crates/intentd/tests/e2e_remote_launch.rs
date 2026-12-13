@@ -352,6 +352,17 @@ async fn spawn_machine(dir: &Path, env: &[(&str, &str)]) -> (common::DaemonGuard
             std::fs::File::create(dir.join("machine.log")).unwrap(),
         ));
     common::hermetic_fixture_identity(&mut serve, dir);
+    if let Some((_, val)) = env
+        .iter()
+        .rev()
+        .find(|(k, _)| *k == "INTENTD_EXECUTOR_WORK_DIR")
+    {
+        if val.is_empty() {
+            serve.env_remove("INTENTD_EXECUTOR_WORK_DIR");
+        } else {
+            serve.env("INTENTD_EXECUTOR_WORK_DIR", val);
+        }
+    }
     let daemon = common::DaemonGuard::process_only(
         common::spawn_guarded(&mut serve).expect("spawn the machine's intentd serve"),
     );

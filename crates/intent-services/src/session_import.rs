@@ -585,54 +585,89 @@ impl Services {
         Ok(out)
     }
 
-    /// `agent.importSession`.
-    ///
-    /// # Errors
-    /// `-32602` for an unknown provider or a workspace without a checkout,
-    /// `-32602 not-found` for a session the provider does not have.
-    pub async fn agent_import_session_op(&self, params: ImportSessionParams) -> Result<Value> {
-        self.refuse_in_orchestrator_mode("agent.importSession")?;
-        let ImportSessionParams {
-            workspace_id,
-            provider,
-            session_id,
-            name,
-        } = params;
-        Self::require_administrator("agent.importSession")?;
-        self.require_workspace_operator(&workspace_id, "agent.importSession")
-            .await?;
+    /// Pre-side-effect validation shared by `agent.importSession` and
+    /// `workspace.create { importSession }`.
+    pub(crate) fn validate_import_session_preflight(
+        &self,
+        method: &'static str,
+        provider: &str,
+        session_id: &str,
+    ) -> Result<()> {
+        self.refuse_in_orchestrator_mode(method)?;
+        Self::require_administrator(method)?;
         if session_id.trim().is_empty() {
             return Err(Error::InvalidParams("sessionId: required".into()));
         }
-        self.import_candidates(Some(&provider))?;
+        self.import_candidates(Some(provider))?;
         if provider != "mock" {
             crate::agent_ops::ensure_provider_available_checked(
-                "agent.importSession",
-                &provider,
+                method,
+                provider,
                 &self.effective_settings(),
                 false,
             )?;
         }
-        let workspace = self.store.get_workspace(&workspace_id).await?;
-        let worktree = crate::git_ops::worktree_path(&workspace)
-            .filter(|p| p.is_dir())
-            .ok_or_else(|| {
-                Error::InvalidParams(format!(
-                    "workspaceId: workspace {workspace_id} has no checkout folder to import into"
-                ))
-            })?;
+        let _ = self.require_import_manager()?;
+        Ok(())
+    }
+
+    /// Run the provider scratch-adapter import against `worktree` without
+    /// touching the workspace store. Used by `agent.importSession` and by
+    /// `workspace.create { importSession }` before inserting the workspace row.
+    pub(crate) async fn run_import_session_adapter(
+        &self,
+        provider: &str,
+        session_id: &str,
+        worktree: &Path,
+    ) -> Result<Imported> {
         let manager = self.require_import_manager()?;
-        let mut adapter = manager.open_scratch_adapter(&provider, &worktree).await?;
+        let mut adapter = manager.open_scratch_adapter(provider, worktree).await?;
         let outcome = self
-            .import_on_adapter(&mut adapter, &provider, &session_id, &worktree)
+            .import_on_adapter(&mut adapter, provider, session_id, worktree)
             .await;
         adapter.close().await;
-        let imported = outcome?;
+        outcome
+    }
+
+    /// Persist an already-imported provider session into `workspace_id` as an
+    /// agent session (marking `isInitialAgent` / `isFirstWorkspaceAgent` when
+    /// created by `workspace.create`). Returns `(agent_lite, session_id, forked, message_count)`.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn persist_imported_session_agent(
+        &self,
+        workspace_id: WorkspaceId,
+        provider: String,
+        source_session_id: String,
+        name: Option<String>,
+        imported: Imported,
+        as_initial_agent: bool,
+        context_references: Option<Value>,
+        image_blocks: Option<Value>,
+        file_blocks: Option<Value>,
+    ) -> Result<(Value, intent_core::WorkspaceCreateImportedSession)> {
         let title = name
             .map(|n| n.trim().to_owned())
             .filter(|n| !n.is_empty())
             .or_else(|| imported.title.clone())
             .unwrap_or_else(|| "Imported session".to_owned());
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "importedSession".to_owned(),
+            json!({
+                "provider": provider,
+                "sourceSessionId": source_session_id,
+                "sessionId": imported.session_id,
+                "forked": imported.forked,
+                "sourceCwd": imported.source_cwd,
+                // The first turn tells the agent it was moved into
+                // Intent (`AgentManager::apply_import_handoff`).
+                "handoffPending": true,
+            }),
+        );
+        if as_initial_agent {
+            meta.insert("isInitialAgent".to_owned(), json!(true));
+            meta.insert("isFirstWorkspaceAgent".to_owned(), json!(true));
+        }
         let created = self
             .agent_create_op(
                 workspace_id.clone(),
@@ -645,16 +680,11 @@ impl Services {
                 AgentCreateExtra {
                     provider: Some(provider.clone()),
                     name_explicitly_set: Some(true),
-                    metadata: Some(json!({ "importedSession": {
-                        "provider": provider,
-                        "sourceSessionId": session_id,
-                        "sessionId": imported.session_id,
-                        "forked": imported.forked,
-                        "sourceCwd": imported.source_cwd,
-                        // The first turn tells the agent it was moved into
-                        // Intent (`AgentManager::apply_import_handoff`).
-                        "handoffPending": true,
-                    }})),
+                    metadata: Some(Value::Object(meta)),
+                    context_references,
+                    image_blocks,
+                    file_blocks,
+                    is_background: Some(false),
                     ..AgentCreateExtra::default()
                 },
             )
@@ -697,11 +727,61 @@ impl Services {
         )
         .await;
         let agent = self.agent_get_op(agent_id, Some(workspace_id)).await?;
+        let agent_val = serde_json::to_value(&agent).map_err(|e| Error::Internal(e.to_string()))?;
+        Ok((
+            agent_val,
+            intent_core::WorkspaceCreateImportedSession {
+                session_id: imported.session_id,
+                forked: imported.forked,
+                message_count: inserted.len(),
+            },
+        ))
+    }
+
+    /// `agent.importSession`.
+    ///
+    /// # Errors
+    /// `-32602` for an unknown provider or a workspace without a checkout,
+    /// `-32602 not-found` for a session the provider does not have.
+    pub async fn agent_import_session_op(&self, params: ImportSessionParams) -> Result<Value> {
+        let ImportSessionParams {
+            workspace_id,
+            provider,
+            session_id,
+            name,
+        } = params;
+        self.validate_import_session_preflight("agent.importSession", &provider, &session_id)?;
+        self.require_workspace_operator(&workspace_id, "agent.importSession")
+            .await?;
+        let workspace = self.store.get_workspace(&workspace_id).await?;
+        let worktree = crate::git_ops::worktree_path(&workspace)
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| {
+                Error::InvalidParams(format!(
+                    "workspaceId: workspace {workspace_id} has no checkout folder to import into"
+                ))
+            })?;
+        let imported = self
+            .run_import_session_adapter(&provider, &session_id, &worktree)
+            .await?;
+        let (agent, summary) = self
+            .persist_imported_session_agent(
+                workspace_id,
+                provider,
+                session_id,
+                name,
+                imported,
+                false,
+                None,
+                None,
+                None,
+            )
+            .await?;
         Ok(json!({
             "agent": agent,
-            "sessionId": imported.session_id,
-            "forked": imported.forked,
-            "messageCount": inserted.len(),
+            "sessionId": summary.session_id,
+            "forked": summary.forked,
+            "messageCount": summary.message_count,
         }))
     }
 
@@ -834,7 +914,7 @@ pub(crate) fn import_handoff_note(
 }
 
 /// What the adapter step produced for the agent.
-struct Imported {
+pub(crate) struct Imported {
     session_id: String,
     source_cwd: Option<String>,
     forked: bool,

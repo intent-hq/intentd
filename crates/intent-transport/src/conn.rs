@@ -10,7 +10,8 @@
 //! ([`OutboundSender`] / [`OutboundReceiver`], priority lane first).
 
 use intent_core::events::{
-    AGENT_UPDATED, NOTE_CREATED, NOTE_DELETED, NOTE_UPDATED, WORKSPACE_UPDATED,
+    AGENT_MESSAGE, AGENT_STREAM_END, AGENT_TOOL_CALL, AGENT_UPDATED, CHAT_STREAM_DELTA,
+    NOTE_CREATED, NOTE_DELETED, NOTE_UPDATED, WORKSPACE_UPDATED,
 };
 use intent_core::{
     AgentId, ClientId, Event, NoteId, WorkspaceApi, WorkspaceId, SLIM_PAGE_BUDGET_BYTES,
@@ -60,21 +61,24 @@ pub(crate) const BULK_CAPACITY: usize = 256;
 /// Per-connection outbound frame queue, split into two lanes:
 ///
 /// - **priority** — JSON-RPC responses (fast-path and dispatcher), error
-///   frames, and daemon-initiated reverse-RPC requests. Latency-critical:
-///   a client awaiting `host.status` must not sit behind megabytes of event
-///   traffic.
-/// - **bulk** — `events.event` notifications and `subscription.push`
-///   snapshot/delta frames pushed by forwarder tasks. High-volume,
-///   throughput-bound.
+///   frames, daemon-initiated reverse-RPC requests, and `chat.subscribe` seq-0
+///   snapshots. Latency-critical: a client awaiting `host.status` or opening a
+///   chat transcript must not sit behind megabytes of event traffic or be
+///   preempted by unrelated background catalog RPCs.
+/// - **bulk** — `events.event` notifications and non-initial `subscription.push`
+///   frames (live streaming deltas, progressive history, recovery snapshots)
+///   pushed by forwarder tasks. High-volume, throughput-bound.
 ///
 /// The transports drain both lanes through [`OutboundReceiver::recv`], which
 /// always empties the priority lane before taking a bulk frame, so an RPC
 /// response overtakes queued event traffic even on a saturated link. Frames
 /// within one lane keep FIFO order, which preserves the per-subscription
-/// invariants (response before first push, strictly monotonic `seq`): each
-/// subscription's frames all travel on the bulk lane in publish order, and
-/// its `{ subscriptionId }` response is enqueued on the priority lane before
-/// the forwarder is spawned.
+/// invariants (response before first push, strictly monotonic `seq`): the
+/// `{ subscriptionId }` response is enqueued on the priority lane before the
+/// forwarder is spawned, a `chat.subscribe` seq-0 snapshot follows it on the
+/// priority lane before the forwarder enters its live loop, and every
+/// subsequent delta travels on the bulk lane (which only drains once priority
+/// is empty).
 #[derive(Clone)]
 pub(crate) struct OutboundSender {
     priority: mpsc::Sender<crate::OutboundFrame>,
@@ -163,6 +167,7 @@ impl OutboundSender {
 pub(crate) struct OutboundReceiver {
     pub(crate) priority: mpsc::Receiver<crate::OutboundFrame>,
     pub(crate) bulk: mpsc::Receiver<crate::OutboundFrame>,
+    stashed_bulk: Option<crate::OutboundFrame>,
     priority_open: bool,
     bulk_open: bool,
 }
@@ -173,9 +178,13 @@ impl OutboundReceiver {
     }
     /// Next frame to write, priority lane first. Empties the priority lane
     /// before taking a bulk frame; when both lanes are idle, waits on both
-    /// (biased toward priority). Returns `None` once every sender is dropped
-    /// and both lanes are drained. Cancel-safe: no frame is lost when the
-    /// caller races this against other select arms.
+    /// (biased toward priority). If a sender enqueues on priority and then on
+    /// bulk between polling the two select arms, the post-bulk synchronous
+    /// `priority.try_recv()` check catches the priority frame and stashes the
+    /// bulk frame in FIFO order so cross-lane order (`ACK -> seq-0 -> seq-1+`)
+    /// is never inverted. Returns `None` once every sender is dropped and both
+    /// lanes are drained. Cancel-safe: no frame is lost when the caller races
+    /// this against other select arms.
     pub(crate) async fn recv(&mut self) -> Option<crate::OutboundFrame> {
         self.recv_with_bulk_gate(&mut None).await
     }
@@ -184,12 +193,18 @@ impl OutboundReceiver {
         &mut self,
         gate: &mut Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Option<crate::OutboundFrame> {
+        async fn wait_gate(gate: &mut Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+            match gate {
+                Some(gate) => gate.wait_for(|open| *open).await.is_ok(),
+                None => true,
+            }
+        }
         async fn bulk(
             rx: &mut mpsc::Receiver<crate::OutboundFrame>,
             gate: &mut Option<tokio::sync::watch::Receiver<bool>>,
         ) -> Option<crate::OutboundFrame> {
-            if let Some(gate) = gate {
-                gate.wait_for(|open| *open).await.ok()?;
+            if !wait_gate(gate).await {
+                return None;
             }
             rx.recv().await
         }
@@ -202,6 +217,41 @@ impl OutboundReceiver {
                     Err(mpsc::error::TryRecvError::Disconnected) => self.priority_open = false,
                 }
             }
+            if self.stashed_bulk.is_some() {
+                if self.priority_open {
+                    tokio::select! {
+                        biased;
+                        frame = self.priority.recv() => match frame {
+                            Some(frame) => return Some(frame),
+                            None => self.priority_open = false,
+                        },
+                        open = wait_gate(gate) => {
+                            if !open {
+                                self.stashed_bulk = None;
+                                self.bulk_open = false;
+                                continue;
+                            }
+                            match self.priority.try_recv() {
+                                Ok(frame) => return Some(frame),
+                                Err(mpsc::error::TryRecvError::Empty) => {
+                                    return self.stashed_bulk.take();
+                                }
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    self.priority_open = false;
+                                    return self.stashed_bulk.take();
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if !wait_gate(gate).await {
+                    self.stashed_bulk = None;
+                    self.bulk_open = false;
+                    continue;
+                }
+                return self.stashed_bulk.take();
+            }
             match (self.priority_open, self.bulk_open) {
                 (true, true) => {
                     tokio::select! {
@@ -211,7 +261,25 @@ impl OutboundReceiver {
                             None => self.priority_open = false,
                         },
                         frame = bulk(&mut self.bulk, gate) => match frame {
-                            Some(frame) => return Some(frame),
+                            Some(bulk_frame) => {
+                                // A sender that enqueues on priority and then
+                                // on bulk between polling the two select arms
+                                // is visible in priority now; return priority
+                                // first and keep this bulk frame at the head.
+                                match self.priority.try_recv() {
+                                    Ok(priority_frame) => {
+                                        self.stashed_bulk = Some(bulk_frame);
+                                        return Some(priority_frame);
+                                    }
+                                    Err(mpsc::error::TryRecvError::Empty) => {
+                                        return Some(bulk_frame);
+                                    }
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        self.priority_open = false;
+                                        return Some(bulk_frame);
+                                    }
+                                }
+                            }
                             None => self.bulk_open = false,
                         },
                     }
@@ -251,6 +319,7 @@ pub(crate) fn outbound_channel_with_capacity(
         OutboundReceiver {
             priority: priority_rx,
             bulk: bulk_rx,
+            stashed_bulk: None,
             priority_open: true,
             bulk_open: true,
         },
@@ -560,7 +629,7 @@ pub(crate) fn process_frame<'a>(
 }
 
 #[expect(clippy::too_many_arguments)]
-async fn process_captured_frame(
+pub(crate) async fn process_captured_frame(
     context: &crate::context::CapturedFrame,
     raw: &str,
     api: &Arc<dyn WorkspaceApi>,
@@ -1185,6 +1254,53 @@ async fn process_captured_frame(
             };
         }
         if let Some(req) = drafts::classify(value) {
+            if matches!(req.method, drafts::DraftMethod::Get) {
+                // `drafts.get` only reads the current `client_id` binding and
+                // hits SQLite; run it off the connection read loop so a DB read
+                // never delays dispatching subsequent frames (e.g.
+                // `chat.subscribe`).
+                let Ok(slot) = out_tx.reserve_priority().await else {
+                    return false;
+                };
+                let permit = match limiter.try_acquire() {
+                    Ok(permit) => permit,
+                    Err(overloaded) => {
+                        drop(slot);
+                        return reject_overloaded(&method, rpc_id, out_tx, overloaded).await;
+                    }
+                };
+                let api = Arc::clone(api);
+                let mut client_id = client_id.clone();
+                let context = context.clone();
+                let (rpc_id, method) = (rpc_id.clone(), method.clone());
+                tokio::spawn(async move {
+                    let _request_guard = request_guard;
+                    context
+                        .run(async {
+                            finish_slow_path_rpc(
+                                permit,
+                                panic_guard::guard_frame(
+                                    &method,
+                                    rpc_id,
+                                    crate::stack_frame::boxed_await(|| {
+                                        fast_path_scoped(
+                                            api.as_ref(),
+                                            &method,
+                                            drafts::handle(req, api.as_ref(), &mut client_id),
+                                        )
+                                    }),
+                                ),
+                                slot,
+                            )
+                            .await;
+                        })
+                        .await;
+                });
+                return true;
+            }
+            // `drafts.set` / `drafts.clear` stay inline so lazy `client_id`
+            // minting and write-before-read ordering hold for a following
+            // `drafts.get`.
             let frame = panic_guard::guard_frame(
                 &method,
                 rpc_id.clone(),
@@ -2176,6 +2292,8 @@ pub(crate) async fn handle_sub_fast_path(
                     limit,
                     agent_id,
                     since_message_id,
+                    since_seq,
+                    timeline,
                     delta_encoding,
                     progressive_history,
                     projection,
@@ -2229,7 +2347,7 @@ pub(crate) async fn handle_sub_fast_path(
                 subscriptions::trace_chat_subscribe(
                     &agent_id,
                     &subscription_id,
-                    since_message_id.is_some(),
+                    since_message_id.is_some() || since_seq.is_some(),
                 );
                 if id.present {
                     let frame = events::success_frame(
@@ -2251,6 +2369,8 @@ pub(crate) async fn handle_sub_fast_path(
                         api.clone(),
                         AgentId::from(agent_id),
                         since_message_id,
+                        since_seq,
+                        timeline,
                         delta_encoding,
                         projection,
                         subscription,
@@ -2605,6 +2725,8 @@ async fn forward_chat_subscription(
     api: Arc<dyn WorkspaceApi>,
     agent_id: AgentId,
     since_message_id: Option<String>,
+    since_seq: Option<i64>,
+    timeline: subscriptions::ChatTimelineMode,
     delta_encoding: subscriptions::DeltaEncoding,
     projection: Option<intent_core::ConversationProjection>,
     subscription: Subscription,
@@ -2616,10 +2738,12 @@ async fn forward_chat_subscription(
     progressive_history: bool,
 ) {
     let scope = agent_id.as_str().to_string();
-    let reason = chat_subscription_loop(
+    let reason = chat_subscription_loop_with_timeline(
         api,
         agent_id,
         since_message_id,
+        since_seq,
+        timeline,
         delta_encoding,
         projection,
         subscription,
@@ -2671,16 +2795,53 @@ async fn wait_for_chat_initial<T>(
     }
 }
 
+#[cfg(test)]
+#[expect(clippy::too_many_arguments)]
+async fn chat_subscription_loop(
+    api: Arc<dyn WorkspaceApi>,
+    agent_id: AgentId,
+    since_message_id: Option<String>,
+    delta_encoding: subscriptions::DeltaEncoding,
+    projection: Option<intent_core::ConversationProjection>,
+    subscription: Subscription,
+    membership: Option<(events::MembershipGate, Subscription)>,
+    subscription_id: String,
+    out_tx: OutboundSender,
+    timer: subscriptions::SnapshotTimer,
+    limit: usize,
+    progressive_history: bool,
+) -> &'static str {
+    chat_subscription_loop_with_timeline(
+        api,
+        agent_id,
+        since_message_id,
+        None,
+        subscriptions::ChatTimelineMode::Raw,
+        delta_encoding,
+        projection,
+        subscription,
+        membership,
+        subscription_id,
+        out_tx,
+        timer,
+        limit,
+        progressive_history,
+    )
+    .await
+}
+
 /// The snapshot-then-tail loop behind [`forward_chat_subscription`], returning
 /// the fixed-vocabulary reason it exited for the lifecycle record:
 /// `client_closed` (the outbound lane is gone), `bus_closed`, or
 /// `membership_revoked` (the subscriber was removed from the agent's
 /// workspace, multiplayer w3).
 #[expect(clippy::too_many_arguments)]
-async fn chat_subscription_loop(
+async fn chat_subscription_loop_with_timeline(
     api: Arc<dyn WorkspaceApi>,
     agent_id: AgentId,
     since_message_id: Option<String>,
+    since_seq: Option<i64>,
+    timeline: subscriptions::ChatTimelineMode,
     delta_encoding: subscriptions::DeltaEncoding,
     projection: Option<intent_core::ConversationProjection>,
     mut subscription: Subscription,
@@ -2691,8 +2852,14 @@ async fn chat_subscription_loop(
     limit: usize,
     progressive_history: bool,
 ) -> &'static str {
-    // Everything this forwarder emits travels on the bulk lane; conflation
-    // needs `reserve` / `try_reserve` on it, so hold the lane sender directly.
+    // Send the initial seq-0 snapshot on the priority lane so large concurrent
+    // RPC responses (e.g. `specialist.list`, `settings.list`) cannot preempt
+    // the initial transcript behind the bulk queue. Everything after seq-0
+    // (progressive history, live streaming deltas, recovery snapshots) stays on
+    // the bulk lane. Ordering is preserved: `{ subscriptionId }` was queued on
+    // priority before this task spawned, seq-0 follows it on priority, and the
+    // writer always empties priority before taking any seq-1+ bulk frame.
+    let priority_tx = out_tx.priority_sender();
     let out_tx = out_tx.bulk_sender();
     let (mut gate, mut membership_events) = match membership {
         Some((gate, sub)) => (Some(gate), Some(sub)),
@@ -2724,6 +2891,12 @@ async fn chat_subscription_loop(
         None
     };
     let initial = async {
+        if timeline == subscriptions::ChatTimelineMode::Condensed {
+            let snapshot =
+                subscriptions::condensed_chat_snapshot(api.as_ref(), &agent_id, since_seq, limit)
+                    .await;
+            return Ok((snapshot, None));
+        }
         let mut initial_history = None;
         let mut snapshot = if progressive_history && since_message_id.is_none() {
             Value::Null
@@ -2783,8 +2956,8 @@ async fn chat_subscription_loop(
     subscriptions::stamp_delta_encoding(&mut snapshot, delta_encoding);
     let frame = subscriptions::build_snapshot_push(&subscription_id, 0, &snapshot);
     match wait_for_chat_initial(
-        out_tx.reserve(),
-        &out_tx,
+        priority_tx.reserve(),
+        &priority_tx,
         &mut gate,
         &mut membership_events,
         agent_workspace.as_deref(),
@@ -2795,17 +2968,18 @@ async fn chat_subscription_loop(
         Ok(Err(_)) => return "client_closed",
         Err(reason) => return reason,
     }
+    drop(priority_tx);
     // Logged only after the frame is queued, so a full/closed lane never
     // leaves a snapshot record overstating progress (the `client_closed`
     // exit above is that path's terminal record).
     subscriptions::trace_chat_snapshot(agent_id.as_str(), &subscription_id, &snapshot);
     timer.snapshot_emitted();
     let mut state = subscriptions::ChatDeltaState::new(&agent_id, delta_encoding, projection);
-    // Mid-turn resume (CS-0 D5): if the snapshot carried an in-flight message,
-    // seed the delta state from it so the next chunk continues the streamed text
-    // (full-text deltas append server-side; incremental deltas append
-    // client-side onto the snapshot's text) instead of restarting from empty.
     state.seed_from_snapshot(&snapshot);
+    let mut condensed_reconcile = CondensedReconcileTracker::default();
+    if timeline == subscriptions::ChatTimelineMode::Condensed {
+        condensed_reconcile.observe_container(&snapshot);
+    }
     // Backpressure conflation (see `crate::conflate`): built chunk deltas are
     // conflatable per block — full-text deltas merge latest-wins (each
     // carries the FULL accumulated text, D2, so the newest supersedes);
@@ -2897,8 +3071,8 @@ async fn chat_subscription_loop(
             // client is not left stale until the next event happens to arrive.
             () = tokio::time::sleep(CHAT_RECOVERY_RETRY), if pending_recovery.is_some() => {
                 if !attempt_chat_recovery(
-                    api.as_ref(), &agent_id, &subscription_id, delta_encoding, projection,
-                    &mut seq, &out_tx, &mut state, &mut pending_recovery, limit, progressive_history,
+                    api.as_ref(), &agent_id, &subscription_id, timeline, delta_encoding, projection,
+                    &mut seq, &out_tx, &mut state, &mut pending_recovery, &mut condensed_reconcile, limit, progressive_history,
                 ).await {
                     return "client_closed";
                 }
@@ -2926,8 +3100,8 @@ async fn chat_subscription_loop(
                     // supersedes them — and each delivery re-attempts the read.
                     Delivery::Batch(_) if pending_recovery.is_some() => {
                         if !attempt_chat_recovery(
-                            api.as_ref(), &agent_id, &subscription_id, delta_encoding, projection,
-                            &mut seq, &out_tx, &mut state, &mut pending_recovery, limit, progressive_history,
+                            api.as_ref(), &agent_id, &subscription_id, timeline, delta_encoding, projection,
+                            &mut seq, &out_tx, &mut state, &mut pending_recovery, &mut condensed_reconcile, limit, progressive_history,
                         ).await {
                             return "client_closed";
                         }
@@ -2949,8 +3123,8 @@ async fn chat_subscription_loop(
                         buffer = ConflationBuffer::new();
                         pending_recovery = Some(0);
                         if !attempt_chat_recovery(
-                            api.as_ref(), &agent_id, &subscription_id, delta_encoding, projection,
-                            &mut seq, &out_tx, &mut state, &mut pending_recovery, limit, progressive_history,
+                            api.as_ref(), &agent_id, &subscription_id, timeline, delta_encoding, projection,
+                            &mut seq, &out_tx, &mut state, &mut pending_recovery, &mut condensed_reconcile, limit, progressive_history,
                         ).await {
                             return "client_closed";
                         }
@@ -2988,8 +3162,8 @@ async fn chat_subscription_loop(
                             pending_recovery.unwrap_or(0).saturating_add(skipped),
                         );
                         if !attempt_chat_recovery(
-                            api.as_ref(), &agent_id, &subscription_id, delta_encoding, projection,
-                            &mut seq, &out_tx, &mut state, &mut pending_recovery, limit, progressive_history,
+                            api.as_ref(), &agent_id, &subscription_id, timeline, delta_encoding, projection,
+                            &mut seq, &out_tx, &mut state, &mut pending_recovery, &mut condensed_reconcile, limit, progressive_history,
                         ).await {
                             return "client_closed";
                         }
@@ -3015,8 +3189,8 @@ async fn chat_subscription_loop(
                     buffer = ConflationBuffer::new();
                     pending_recovery = Some(0);
                     if !attempt_chat_recovery(
-                        api.as_ref(), &agent_id, &subscription_id, delta_encoding, projection,
-                        &mut seq, &out_tx, &mut state, &mut pending_recovery, limit, progressive_history,
+                        api.as_ref(), &agent_id, &subscription_id, timeline, delta_encoding, projection,
+                        &mut seq, &out_tx, &mut state, &mut pending_recovery, &mut condensed_reconcile, limit, progressive_history,
                     ).await {
                         return "client_closed";
                     }
@@ -3053,6 +3227,166 @@ async fn chat_subscription_loop(
                         if !gate.allows(&event).await {
                             continue;
                         }
+                    }
+                    if timeline == subscriptions::ChatTimelineMode::Condensed {
+                        match event.event_type.as_str() {
+                            CHAT_STREAM_DELTA | AGENT_TOOL_CALL => {
+                                if state.is_superseded_message(&event) {
+                                    if !emit_condensed_settlement(
+                                        api.as_ref(),
+                                        &agent_id,
+                                        &subscription_id,
+                                        delta_encoding,
+                                        projection,
+                                        &mut seq,
+                                        &out_tx,
+                                        &mut buffer,
+                                        &mut state,
+                                        &mut pending_recovery,
+                                        &mut condensed_reconcile,
+                                        limit,
+                                        true,
+                                    )
+                                    .await
+                                    {
+                                        return "client_closed";
+                                    }
+                                    if pending_recovery.is_some() {
+                                        break;
+                                    }
+                                }
+                                let conflatable = conflate::chat_event_conflatable(&event);
+                                let Some(delta) = state.live_delta(&event) else {
+                                    continue;
+                                };
+                                condensed_reconcile.note_live_stream_event();
+                                if conflatable {
+                                    if let Some((key, item)) = ChatItem::from_delta(&delta) {
+                                        let (sid, s) = (&subscription_id, &mut seq);
+                                        match conflate::offer(&mut buffer, key, item, &out_tx, |item| {
+                                            let frame = item.into_frame(sid, *s);
+                                            *s += 1;
+                                            crate::context::chat_frame(frame)
+                                        }) {
+                                            Enqueue::Closed => return "client_closed",
+                                            Enqueue::Sent | Enqueue::Buffered => continue,
+                                            Enqueue::Overflow(item) => {
+                                                let drained = buffer
+                                                    .drain_all(&out_tx, |item| {
+                                                        let frame = item.into_frame(&subscription_id, seq);
+                                                        seq += 1;
+                                                        crate::context::chat_frame(frame)
+                                                    })
+                                                    .await;
+                                                if !drained {
+                                                    return "client_closed";
+                                                }
+                                                let frame = item.into_frame(&subscription_id, seq);
+                                                seq += 1;
+                                                if out_tx.send(crate::context::chat_frame(frame)).await.is_err() {
+                                                    return "client_closed";
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                let drained = buffer
+                                    .drain_all(&out_tx, |item| {
+                                        let frame = item.into_frame(&subscription_id, seq);
+                                        seq += 1;
+                                        crate::context::chat_frame(frame)
+                                    })
+                                    .await;
+                                if !drained {
+                                    return "client_closed";
+                                }
+                                for part in subscriptions::split_chat_delta(delta, SLIM_PAGE_BUDGET_BYTES) {
+                                    let frame = subscriptions::build_delta_push(&subscription_id, seq, &part);
+                                    seq += 1;
+                                    if out_tx.send(crate::context::chat_frame(frame)).await.is_err() {
+                                        return "client_closed";
+                                    }
+                                }
+                            }
+                            AGENT_STREAM_END => {
+                                if !emit_condensed_settlement(
+                                    api.as_ref(),
+                                    &agent_id,
+                                    &subscription_id,
+                                    delta_encoding,
+                                    projection,
+                                    &mut seq,
+                                    &out_tx,
+                                    &mut buffer,
+                                    &mut state,
+                                    &mut pending_recovery,
+                                    &mut condensed_reconcile,
+                                    limit,
+                                    true,
+                                )
+                                .await
+                                {
+                                    return "client_closed";
+                                }
+                                if pending_recovery.is_some() {
+                                    break;
+                                }
+                            }
+                            AGENT_MESSAGE => {
+                                if event.data.get("role").and_then(Value::as_str) == Some("assistant") {
+                                    continue;
+                                }
+                                if !emit_condensed_settlement(
+                                    api.as_ref(),
+                                    &agent_id,
+                                    &subscription_id,
+                                    delta_encoding,
+                                    projection,
+                                    &mut seq,
+                                    &out_tx,
+                                    &mut buffer,
+                                    &mut state,
+                                    &mut pending_recovery,
+                                    &mut condensed_reconcile,
+                                    limit,
+                                    false,
+                                )
+                                .await
+                                {
+                                    return "client_closed";
+                                }
+                                if pending_recovery.is_some() {
+                                    break;
+                                }
+                            }
+                            _ if subscriptions::is_condensed_promoted_update(&event) => {
+                                if !emit_condensed_settlement(
+                                    api.as_ref(),
+                                    &agent_id,
+                                    &subscription_id,
+                                    delta_encoding,
+                                    projection,
+                                    &mut seq,
+                                    &out_tx,
+                                    &mut buffer,
+                                    &mut state,
+                                    &mut pending_recovery,
+                                    &mut condensed_reconcile,
+                                    limit,
+                                    false,
+                                )
+                                .await
+                                {
+                                    return "client_closed";
+                                }
+                                if pending_recovery.is_some() {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        continue;
                     }
                     let conflatable = conflate::chat_event_conflatable(&event);
                     let Some(delta) = state.delta(api.as_ref(), &event).await else {
@@ -3132,8 +3466,63 @@ const CHAT_RECOVERY_RETRY: std::time::Duration = std::time::Duration::from_secs(
 /// emit it at the next `seq`, reseed the mapper, and clear the pending flag.
 /// On a failed read the recovery stays pending for the caller to re-attempt.
 /// Returns `false` only when the outbound lane is closed (caller returns).
+/// Tracks the per-subscriber condensed reconciliation boundary so that if a
+/// newer request scope lands before an older scope's settlement is processed
+/// (e.g. under outbound backpressure), `emit_condensed_settlement` upgrades
+/// from a tail-only `timeline_delta` to a bounded `snapshot` (`resumed: false`)
+/// covering both scopes instead of leaving the older scope unreconciled.
+#[derive(Default)]
+struct CondensedReconcileTracker {
+    last_settled_seq: Option<i64>,
+    unsettled_scope_seq: Option<i64>,
+}
+
+impl CondensedReconcileTracker {
+    fn observe_container(&mut self, container: &Value) {
+        let mut max_persisted: Option<i64> = None;
+        if let Some(items) = container.get("items").and_then(Value::as_array) {
+            for item in items {
+                if item.get("kind").and_then(Value::as_str) == Some("reply")
+                    && item.get("isStreaming") == Some(&Value::Bool(true))
+                {
+                    continue;
+                }
+                if let Some(end_seq) = item.get("endSeq").and_then(Value::as_i64) {
+                    max_persisted = Some(max_persisted.map_or(end_seq, |cur| cur.max(end_seq)));
+                }
+            }
+        }
+        if let Some(s) = max_persisted {
+            self.last_settled_seq = Some(s);
+        } else if let Some(total) = container.get("totalMessages").and_then(Value::as_i64) {
+            self.last_settled_seq = (total > 0).then_some(total - 1);
+        }
+        if container.get("turnInFlight") == Some(&Value::Bool(true)) {
+            self.unsettled_scope_seq = Some(self.last_settled_seq.unwrap_or(0));
+        } else {
+            self.unsettled_scope_seq = None;
+        }
+    }
+
+    fn note_live_stream_event(&mut self) {
+        if self.unsettled_scope_seq.is_none() {
+            self.unsettled_scope_seq = Some(self.last_settled_seq.unwrap_or(0));
+        }
+    }
+
+    fn covers_replace_from(&self, replace_from: i64) -> bool {
+        if self.unsettled_scope_seq.is_some_and(|u| replace_from > u) {
+            return false;
+        }
+        match self.last_settled_seq {
+            Some(settled) => replace_from <= settled.saturating_add(1),
+            None => replace_from == 0,
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
-async fn attempt_chat_recovery(
+async fn emit_condensed_settlement(
     api: &dyn WorkspaceApi,
     agent_id: &AgentId,
     subscription_id: &str,
@@ -3141,22 +3530,131 @@ async fn attempt_chat_recovery(
     projection: Option<intent_core::ConversationProjection>,
     seq: &mut u64,
     out_tx: &mpsc::Sender<crate::OutboundFrame>,
+    buffer: &mut ConflationBuffer<ChatItem>,
     state: &mut subscriptions::ChatDeltaState,
     pending_recovery: &mut Option<u64>,
+    reconcile: &mut CondensedReconcileTracker,
+    limit: usize,
+    reset_turn: bool,
+) -> bool {
+    let drained = buffer
+        .drain_all(out_tx, |item| {
+            let frame = item.into_frame(subscription_id, *seq);
+            *seq += 1;
+            crate::context::chat_frame(frame)
+        })
+        .await;
+    if !drained {
+        return false;
+    }
+    if reset_turn {
+        state.reset_turn();
+    }
+    match subscriptions::condensed_chat_settlement(api, agent_id, limit).await {
+        Some(subscriptions::CondensedSettlement::TimelineDelta(td)) => {
+            let replace_from = td
+                .get("replaceFromSeq")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if !reconcile.covers_replace_from(replace_from) {
+                // Tail advanced into a newer request scope before the subscriber
+                // reconciled its prior unsettled boundary; emit a bounded reset
+                // snapshot so the earlier scope cannot remain stale or missing.
+                let Some(mut snap) =
+                    subscriptions::condensed_chat_recovery_snapshot(api, agent_id, limit).await
+                else {
+                    *pending_recovery = Some(0);
+                    return true;
+                };
+                subscriptions::stamp_delta_encoding(&mut snap, delta_encoding);
+                snap["resumed"] = Value::Bool(false);
+                let frame = subscriptions::build_snapshot_push(subscription_id, *seq, &snap);
+                *seq += 1;
+                if out_tx
+                    .send(crate::context::chat_frame(frame))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                *state = subscriptions::ChatDeltaState::new(agent_id, delta_encoding, projection);
+                state.seed_from_snapshot(&snap);
+                reconcile.observe_container(&snap);
+                return true;
+            }
+            let frame = subscriptions::build_timeline_delta_push(subscription_id, *seq, &td);
+            *seq += 1;
+            if out_tx
+                .send(crate::context::chat_frame(frame))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            if !reset_turn {
+                if let Some(items) = td.get("items") {
+                    state.seed_condensed_items_history(items);
+                }
+            }
+            reconcile.observe_container(&td);
+            true
+        }
+        Some(subscriptions::CondensedSettlement::ResetSnapshot(mut snap)) => {
+            subscriptions::stamp_delta_encoding(&mut snap, delta_encoding);
+            let frame = subscriptions::build_snapshot_push(subscription_id, *seq, &snap);
+            *seq += 1;
+            if out_tx
+                .send(crate::context::chat_frame(frame))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            *state = subscriptions::ChatDeltaState::new(agent_id, delta_encoding, projection);
+            state.seed_from_snapshot(&snap);
+            reconcile.observe_container(&snap);
+            true
+        }
+        None => {
+            tracing::warn!(
+                agent = %agent_id,
+                "condensed chat settlement read failed; scheduling recovery snapshot"
+            );
+            *pending_recovery = Some(0);
+            true
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn attempt_chat_recovery(
+    api: &dyn WorkspaceApi,
+    agent_id: &AgentId,
+    subscription_id: &str,
+    timeline: subscriptions::ChatTimelineMode,
+    delta_encoding: subscriptions::DeltaEncoding,
+    projection: Option<intent_core::ConversationProjection>,
+    seq: &mut u64,
+    out_tx: &mpsc::Sender<crate::OutboundFrame>,
+    state: &mut subscriptions::ChatDeltaState,
+    pending_recovery: &mut Option<u64>,
+    reconcile: &mut CondensedReconcileTracker,
     limit: usize,
     progressive_history: bool,
 ) -> bool {
     crate::context::begin_chat_history_generation();
-    let Some(mut snapshot) =
+    let Some(mut snapshot) = (if timeline == subscriptions::ChatTimelineMode::Condensed {
+        subscriptions::condensed_chat_recovery_snapshot(api, agent_id, limit).await
+    } else {
         subscriptions::chat_recovery_snapshot(api, agent_id, projection, limit).await
-    else {
+    }) else {
         tracing::warn!(
             agent = %agent_id,
             "chat recovery read failed; keeping recovery pending"
         );
         return true;
     };
-    if progressive_history {
+    if progressive_history && timeline != subscriptions::ChatTimelineMode::Condensed {
         subscriptions::stamp_history_complete(&mut snapshot, limit);
     }
     subscriptions::stamp_delta_encoding(&mut snapshot, delta_encoding);
@@ -3175,6 +3673,9 @@ async fn attempt_chat_recovery(
     }
     *state = subscriptions::ChatDeltaState::new(agent_id, delta_encoding, projection);
     state.seed_from_snapshot(&snapshot);
+    if timeline == subscriptions::ChatTimelineMode::Condensed {
+        reconcile.observe_container(&snapshot);
+    }
     *pending_recovery = None;
     true
 }
@@ -4060,6 +4561,580 @@ mod tests {
             "the raw priority sender observes the close too"
         );
     }
+
+    #[tokio::test]
+    async fn chat_subscribe_seq0_uses_priority_lane_and_deltas_stay_on_bulk() {
+        struct OneMessageApi;
+        impl WorkspaceApi for OneMessageApi {
+            fn agent_get_conversation(
+                &self,
+                agent_id: AgentId,
+                _limit: Option<i64>,
+                _workspace_id: Option<WorkspaceId>,
+                _page_token: Option<String>,
+                _around_message_id: Option<String>,
+                _around_index: Option<i64>,
+                _projection: Option<intent_core::ConversationProjection>,
+                _include_in_progress: bool,
+            ) -> intent_core::BoxFuture<'_, intent_core::Result<Value>> {
+                Box::pin(async move {
+                    Ok(json!({
+                        "agentId": agent_id.as_str(),
+                        "messages": [
+                            { "id": "m1", "role": "user", "contentBlocks": [{ "id": "m1:0", "type": "text", "text": "hello" }], "timestamp": "2026-01-01T00:00:00Z" }
+                        ],
+                        "totalMessages": 1,
+                        "truncated": false,
+                        "nextToken": null,
+                        "turnInFlight": false
+                    }))
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("store.db"))
+            .await
+            .unwrap();
+        let api: Arc<dyn WorkspaceApi> = Arc::new(OneMessageApi);
+        let bus = EventBus::new(store.clone());
+        let (tx, mut rx) = outbound_channel();
+        let reverse = ReverseChannel::new(tx.priority_sender());
+        let primary = crate::reverse::PrimaryReverseRegistry::new();
+        let guard = primary.register(reverse.clone(), crate::reverse::ReverseTransport::Wss);
+        let limiter = RpcLimiter::unlimited();
+        let mut subs = ConnSubs::default();
+        let mut client = None;
+
+        // Pre-fill bulk with an unrelated notification before subscribing.
+        tx.send_bulk("bulk-before".to_string()).await.unwrap();
+
+        let sub_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "chat.subscribe",
+            "params": { "agentId": "agent-1" }
+        })
+        .to_string();
+        assert!(
+            process_frame(
+                &sub_frame,
+                &api,
+                &bus,
+                &tx,
+                &mut subs,
+                &reverse,
+                &guard,
+                None,
+                None,
+                &mut client,
+                true,
+                &limiter,
+            )
+            .await
+        );
+
+        // Wait until both the `{ subscriptionId }` ACK and the spawned
+        // forwarder's seq-0 snapshot are queued on the priority lane while
+        // `"bulk-before"` sits in bulk, then drain through the combined
+        // `rx.recv()` to prove priority overtakes bulk in FIFO order.
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+            async {
+                let p = tx.priority_sender();
+                while p.max_capacity() - p.capacity() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            },
+        )
+        .await
+        .expect("ACK and seq-0 queued on priority lane");
+
+        let ack: Value = serde_json::from_str(
+            &tokio::time::timeout(
+                intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+                rx.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        )
+        .unwrap();
+        let sub_id = ack["result"]["subscriptionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // seq-0 snapshot must land on the priority lane ahead of queued bulk frames.
+        let seq0: Value = serde_json::from_str(
+            &tokio::time::timeout(
+                intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+                rx.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(seq0["method"], "subscription.push");
+        assert_eq!(seq0["params"]["subscriptionId"], sub_id);
+        assert_eq!(seq0["params"]["kind"], "snapshot");
+        assert_eq!(seq0["params"]["seq"], 0);
+
+        // Live streaming deltas stay on the bulk lane behind earlier bulk traffic.
+        let _ = bus.publish_transient(&intent_store::NewEvent {
+            workspace_id: WorkspaceId::from("ws-1"),
+            timestamp: intent_core::now_iso(),
+            event_type: CHAT_STREAM_DELTA.into(),
+            actor: intent_core::EventActor {
+                actor_type: intent_core::ActorType::Agent,
+                ..Default::default()
+            },
+            session_id: Some("agent-1".into()),
+            correlation_id: None,
+            parent_event_id: None,
+            metadata: None,
+            data: json!({
+                "agentId": "agent-1",
+                "messageId": "m2",
+                "blockIndex": 0,
+                "blockId": "m2:0",
+                "blockType": "text",
+                "content": "hi"
+            }),
+        });
+
+        assert_eq!(
+            tokio::time::timeout(
+                intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+                rx.recv(),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("bulk-before")
+        );
+        let delta: Value = serde_json::from_str(
+            &tokio::time::timeout(
+                intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+                rx.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(delta["method"], "subscription.push");
+        assert_eq!(delta["params"]["subscriptionId"], sub_id);
+        assert_eq!(delta["params"]["kind"], "delta");
+        assert_eq!(delta["params"]["seq"], 1);
+        assert!(rx.priority.try_recv().is_err());
+
+        drop(subs);
+        bus.shutdown().await.unwrap();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn outbound_receiver_preserves_priority_before_bulk_across_gate_and_stash() {
+        let (tx, mut rx) = outbound_channel();
+        // Simulate a stashed bulk frame (as produced when priority + bulk land
+        // between select arm polls) plus a closed bulk gate: priority must
+        // still drain ahead of the stashed bulk frame, and bulk FIFO must keep
+        // the stashed frame ahead of newer bulk frames once the gate opens.
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let mut gate = Some(gate_rx);
+        rx.stashed_bulk = Some("seq-1".to_string().into());
+        tx.send_priority("seq-0".into()).await.unwrap();
+        tx.send_bulk("seq-2".into()).await.unwrap();
+
+        assert_eq!(
+            rx.recv_with_bulk_gate(&mut gate).await.as_deref(),
+            Some("seq-0")
+        );
+
+        // With the gate closed, a new priority frame still preempts stashed_bulk.
+        tx.send_priority("ping-reply".into()).await.unwrap();
+        assert_eq!(
+            rx.recv_with_bulk_gate(&mut gate).await.as_deref(),
+            Some("ping-reply")
+        );
+
+        // Once the gate opens, stashed_bulk ("seq-1") comes out ahead of "seq-2".
+        gate_tx.send(true).unwrap();
+        assert_eq!(
+            rx.recv_with_bulk_gate(&mut gate).await.as_deref(),
+            Some("seq-1")
+        );
+        assert_eq!(
+            rx.recv_with_bulk_gate(&mut gate).await.as_deref(),
+            Some("seq-2")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outbound_receiver_preserves_priority_before_bulk_under_concurrent_senders() {
+        const ITERATIONS: usize = 500;
+        let (tx, mut rx) = outbound_channel();
+        let producer = tokio::spawn(async move {
+            for i in 0..ITERATIONS {
+                tx.send_priority(format!("seq-0:{i}")).await.unwrap();
+                tx.send_bulk(format!("seq-1:{i}")).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut seen_seq0 = vec![false; ITERATIONS];
+        let mut received = 0usize;
+        while received < ITERATIONS * 2 {
+            let frame = tokio::time::timeout(
+                intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+                rx.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if let Some(rest) = frame.strip_prefix("seq-0:") {
+                let idx: usize = rest.parse().unwrap();
+                seen_seq0[idx] = true;
+            } else if let Some(rest) = frame.strip_prefix("seq-1:") {
+                let idx: usize = rest.parse().unwrap();
+                assert!(
+                    seen_seq0[idx],
+                    "cross-lane inversion: seq-1:{idx} arrived before seq-0:{idx}"
+                );
+            } else {
+                panic!("unexpected frame: {frame:?}");
+            }
+            received += 1;
+        }
+        producer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drafts_get_does_not_block_connection_read_loop() {
+        struct BlockedDraftGetApi {
+            pause: Arc<intentd_test_support::PausePoint>,
+        }
+        impl WorkspaceApi for BlockedDraftGetApi {
+            fn draft_get(
+                &self,
+                workspace_id: WorkspaceId,
+                agent_id: AgentId,
+                client_id: ClientId,
+            ) -> intent_core::BoxFuture<'_, intent_core::Result<Option<intent_core::Draft>>>
+            {
+                let pause = Arc::clone(&self.pause);
+                Box::pin(async move {
+                    pause.pause().await;
+                    Ok(Some(intent_core::Draft {
+                        workspace_id,
+                        agent_id,
+                        client_id,
+                        text: "hello draft".into(),
+                        attachments: None,
+                        updated_at: "2026-01-01T00:00:00Z".into(),
+                    }))
+                })
+            }
+
+            fn agent_get_conversation(
+                &self,
+                agent_id: AgentId,
+                _limit: Option<i64>,
+                _workspace_id: Option<WorkspaceId>,
+                _page_token: Option<String>,
+                _around_message_id: Option<String>,
+                _around_index: Option<i64>,
+                _projection: Option<intent_core::ConversationProjection>,
+                _include_in_progress: bool,
+            ) -> intent_core::BoxFuture<'_, intent_core::Result<Value>> {
+                Box::pin(async move {
+                    Ok(json!({
+                        "agentId": agent_id.as_str(),
+                        "messages": [],
+                        "totalMessages": 0,
+                        "truncated": false,
+                        "nextToken": null,
+                        "turnInFlight": false
+                    }))
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("store.db"))
+            .await
+            .unwrap();
+        let pause = intentd_test_support::PausePoint::new("draft_get");
+        let api: Arc<dyn WorkspaceApi> = Arc::new(BlockedDraftGetApi {
+            pause: Arc::clone(&pause),
+        });
+        let bus = EventBus::new(store.clone());
+        let (tx, mut rx) = outbound_channel();
+        let reverse = ReverseChannel::new(tx.priority_sender());
+        let primary = crate::reverse::PrimaryReverseRegistry::new();
+        let guard = primary.register(reverse.clone(), crate::reverse::ReverseTransport::Wss);
+        let limiter = RpcLimiter::unlimited();
+        let mut subs = ConnSubs::default();
+        let mut client = Some(ClientId::from_string("client-1"));
+
+        let draft_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "drafts.get",
+            "params": { "workspaceId": "ws-1", "agentId": "agent-1" }
+        })
+        .to_string();
+        // `process_frame` must return immediately without awaiting `draft_get`.
+        let ok = tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+            process_frame(
+                &draft_frame,
+                &api,
+                &bus,
+                &tx,
+                &mut subs,
+                &reverse,
+                &guard,
+                None,
+                None,
+                &mut client,
+                true,
+                &limiter,
+            ),
+        )
+        .await
+        .expect("drafts.get must not block the connection read loop");
+        assert!(ok);
+        pause.wait_reached().await;
+
+        // A following `chat.subscribe` dispatches and answers while `drafts.get` is still blocked.
+        let sub_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "chat.subscribe",
+            "params": { "agentId": "agent-1" }
+        })
+        .to_string();
+        assert!(
+            process_frame(
+                &sub_frame,
+                &api,
+                &bus,
+                &tx,
+                &mut subs,
+                &reverse,
+                &guard,
+                None,
+                None,
+                &mut client,
+                true,
+                &limiter,
+            )
+            .await
+        );
+        let ack: Value = serde_json::from_str(
+            &tokio::time::timeout(
+                intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+                rx.priority.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ack["id"], 2);
+        assert!(ack["result"]["subscriptionId"].is_string());
+
+        let seq0: Value = serde_json::from_str(
+            &tokio::time::timeout(
+                intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+                rx.priority.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(seq0["method"], "subscription.push");
+        assert_eq!(seq0["params"]["seq"], 0);
+
+        // Now release `draft_get` and verify its reply lands cleanly.
+        pause.release();
+        let draft_reply: Value = serde_json::from_str(
+            &tokio::time::timeout(
+                intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+                rx.priority.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(draft_reply["id"], 1);
+        assert_eq!(draft_reply["result"]["text"], "hello draft");
+
+        drop(subs);
+        bus.shutdown().await.unwrap();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn drafts_set_then_get_preserves_lazy_client_id_and_write_order() {
+        struct MemoryDraftApi {
+            drafts: std::sync::Mutex<HashMap<(String, String, String), intent_core::Draft>>,
+        }
+        impl WorkspaceApi for MemoryDraftApi {
+            fn ensure_client(
+                &self,
+                _client_id: ClientId,
+            ) -> intent_core::BoxFuture<'_, intent_core::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn draft_set(
+                &self,
+                workspace_id: WorkspaceId,
+                agent_id: AgentId,
+                client_id: ClientId,
+                text: String,
+                attachments: Option<Value>,
+            ) -> intent_core::BoxFuture<'_, intent_core::Result<Option<String>>> {
+                self.drafts.lock().unwrap().insert(
+                    (
+                        workspace_id.0.clone(),
+                        agent_id.0.clone(),
+                        client_id.as_str().to_string(),
+                    ),
+                    intent_core::Draft {
+                        workspace_id,
+                        agent_id,
+                        client_id,
+                        text,
+                        attachments,
+                        updated_at: "2026-01-01T00:00:00Z".into(),
+                    },
+                );
+                Box::pin(async { Ok(Some("2026-01-01T00:00:00Z".into())) })
+            }
+
+            fn draft_get(
+                &self,
+                workspace_id: WorkspaceId,
+                agent_id: AgentId,
+                client_id: ClientId,
+            ) -> intent_core::BoxFuture<'_, intent_core::Result<Option<intent_core::Draft>>>
+            {
+                let draft = self
+                    .drafts
+                    .lock()
+                    .unwrap()
+                    .get(&(workspace_id.0, agent_id.0, client_id.as_str().to_string()))
+                    .cloned();
+                Box::pin(async move { Ok(draft) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("store.db"))
+            .await
+            .unwrap();
+        let api: Arc<dyn WorkspaceApi> = Arc::new(MemoryDraftApi {
+            drafts: std::sync::Mutex::new(HashMap::new()),
+        });
+        let bus = EventBus::new(store.clone());
+        let (tx, mut rx) = outbound_channel();
+        let reverse = ReverseChannel::new(tx.priority_sender());
+        let primary = crate::reverse::PrimaryReverseRegistry::new();
+        let guard = primary.register(reverse.clone(), crate::reverse::ReverseTransport::Wss);
+        let limiter = RpcLimiter::unlimited();
+        let mut subs = ConnSubs::default();
+        let mut client = None;
+
+        let set_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "drafts.set",
+            "params": { "workspaceId": "ws-1", "agentId": "agent-1", "text": "saved" }
+        })
+        .to_string();
+        assert!(
+            process_frame(
+                &set_frame,
+                &api,
+                &bus,
+                &tx,
+                &mut subs,
+                &reverse,
+                &guard,
+                None,
+                None,
+                &mut client,
+                true,
+                &limiter,
+            )
+            .await
+        );
+        assert!(
+            client.is_some(),
+            "drafts.set lazily minted client_id inline"
+        );
+
+        let get_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "drafts.get",
+            "params": { "workspaceId": "ws-1", "agentId": "agent-1" }
+        })
+        .to_string();
+        assert!(
+            process_frame(
+                &get_frame,
+                &api,
+                &bus,
+                &tx,
+                &mut subs,
+                &reverse,
+                &guard,
+                None,
+                None,
+                &mut client,
+                true,
+                &limiter,
+            )
+            .await
+        );
+
+        let set_reply: Value = serde_json::from_str(
+            &tokio::time::timeout(
+                intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+                rx.priority.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(set_reply["id"], 1);
+        assert_eq!(set_reply["result"]["ok"], true);
+
+        let get_reply: Value = serde_json::from_str(
+            &tokio::time::timeout(
+                intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+                rx.priority.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(get_reply["id"], 2);
+        assert_eq!(get_reply["result"]["text"], "saved");
+
+        bus.shutdown().await.unwrap();
+        store.close().await;
+    }
 }
 
 #[cfg(test)]
@@ -4069,3 +5144,6 @@ mod terminal_replay_tests;
 #[cfg(test)]
 #[path = "conn_progressive_history_tests.rs"]
 mod progressive_history_tests;
+
+#[cfg(test)]
+mod condensed_timeline_tests;

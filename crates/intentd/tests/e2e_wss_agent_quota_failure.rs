@@ -327,7 +327,19 @@ fn workspace_seed(id: &intent_core::WorkspaceId) -> intent_core::Workspace {
 /// `agent_name` and the temp data dir keep the three scenarios independent;
 /// the agent is created with an explicit `provider: "mock"` so a stamped
 /// `providerId` has a known expected value.
-async fn failed_event_data(test: &str, agent_name: &str, error_data: &str) -> Option<Value> {
+struct FailedWssOutcome {
+    failed: Value,
+    status_changed: Value,
+    session: Value,
+    agent_get: Value,
+    agent_list_row: Value,
+}
+
+async fn failed_event_outcome(
+    test: &str,
+    agent_name: &str,
+    error_data: &str,
+) -> Option<FailedWssOutcome> {
     let script = gate(test)?;
     let tmp = temp_data_dir();
     let data_dir = tmp.path().to_path_buf();
@@ -400,6 +412,8 @@ async fn failed_event_data(test: &str, agent_name: &str, error_data: &str) -> Op
     .await;
     assert_eq!(sent["success"], true, "sendMessage ok: {sent}");
 
+    let mut failed = None;
+    let mut status_changed = None;
     for _ in 0..200 {
         let frame = wss_event(&mut sub, 30).await;
         let event = &frame["params"]["event"];
@@ -407,10 +421,50 @@ async fn failed_event_data(test: &str, agent_name: &str, error_data: &str) -> Op
             continue;
         }
         if event["type"] == "agent:failed" {
-            return Some(event["data"].clone());
+            failed = Some(event["data"].clone());
+        } else if event["type"] == "agent:status-changed"
+            && event["data"]["status"].as_str() == Some("error")
+        {
+            status_changed = Some(event["data"].clone());
+        }
+        if failed.is_some() && status_changed.is_some() {
+            break;
         }
     }
-    panic!("no agent:failed event observed for {test}");
+    let failed = failed.unwrap_or_else(|| panic!("no agent:failed event observed for {test}"));
+    let status_changed = status_changed
+        .unwrap_or_else(|| panic!("no error agent:status-changed observed for {test}"));
+    let session = wss_rpc(
+        &mut rpc,
+        12,
+        "agent.getSession",
+        json!({ "workspaceId": ws_id, "agentId": agent_id }),
+    )
+    .await["session"]
+        .clone();
+    let agent_get = wss_rpc(
+        &mut rpc,
+        13,
+        "agent.get",
+        json!({ "workspaceId": ws_id, "agentId": agent_id }),
+    )
+    .await["agent"]
+        .clone();
+    let list = wss_rpc(&mut rpc, 14, "agent.list", json!({ "workspaceId": ws_id })).await;
+    let agent_list_row = list["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|row| row["id"].as_str() == Some(agent_id.as_str()))
+        .expect("agent row in agent.list")
+        .clone();
+    Some(FailedWssOutcome {
+        failed,
+        status_changed,
+        session,
+        agent_get,
+        agent_list_row,
+    })
 }
 
 /// Seed a workspace plus an idle `mock` agent whose `last_turn_provider`
@@ -527,6 +581,7 @@ async fn startup_quota_failure_names_the_attempted_provider_over_wss() {
     assert_eq!(sent["success"], true, "sendMessage ok: {sent}");
 
     let mut data = None;
+    let mut status_changed = None;
     for _ in 0..200 {
         let frame = wss_event(&mut sub, 30).await;
         let event = &frame["params"]["event"];
@@ -535,10 +590,18 @@ async fn startup_quota_failure_names_the_attempted_provider_over_wss() {
         }
         if event["type"] == "agent:failed" {
             data = Some(event["data"].clone());
+        } else if event["type"] == "agent:status-changed"
+            && event["data"]["status"].as_str() == Some("error")
+        {
+            status_changed = Some(event["data"].clone());
+        }
+        if data.is_some() && status_changed.is_some() {
             break;
         }
     }
     let data = data.unwrap_or_else(|| panic!("no agent:failed event observed for {test}"));
+    let status_changed = status_changed
+        .unwrap_or_else(|| panic!("no error agent:status-changed observed for {test}"));
 
     assert_base_failure_shape(&data, "startup quota");
     // Precondition: the failure really came from session setup, not a prompt.
@@ -556,6 +619,48 @@ async fn startup_quota_failure_names_the_attempted_provider_over_wss() {
         "providerId names the provider whose session/new was rejected, \
          not the stale last_turn_provider: {data}"
     );
+    assert_eq!(status_changed["stopReasonErrorCode"], "quota-exceeded");
+    assert_eq!(status_changed["stopReasonProviderId"], "mock");
+
+    // Rehydration projections preserve the exact attempted provider, not last_turn_provider.
+    let session = wss_rpc(
+        &mut rpc,
+        12,
+        "agent.getSession",
+        json!({ "workspaceId": ws_id, "agentId": agent_id }),
+    )
+    .await["session"]
+        .clone();
+    let agent_get = wss_rpc(
+        &mut rpc,
+        13,
+        "agent.get",
+        json!({ "workspaceId": ws_id, "agentId": agent_id }),
+    )
+    .await["agent"]
+        .clone();
+    let list_row = wss_rpc(&mut rpc, 14, "agent.list", json!({ "workspaceId": ws_id })).await
+        ["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|row| row["id"].as_str() == Some(agent_id.as_str()))
+        .expect("listed row")
+        .clone();
+    for (label, wire) in [
+        ("agent.getSession", &session),
+        ("agent.get", &agent_get),
+        ("agent.list", &list_row),
+    ] {
+        assert_eq!(
+            wire["stopReasonErrorCode"], "quota-exceeded",
+            "{label} persists stopReasonErrorCode: {wire}"
+        );
+        assert_eq!(
+            wire["stopReasonProviderId"], "mock",
+            "{label} persists attempted providerId, not last_turn_provider: {wire}"
+        );
+    }
 }
 
 /// Assert the fields that exist on EVERY `agent:failed`, quota or not: the
@@ -590,7 +695,7 @@ fn assert_base_failure_shape(data: &Value, agent_name_hint: &str) {
 /// created with an explicit `provider: "mock"`, so that is the expected value.
 #[tokio::test]
 async fn quota_failure_stamps_error_code_and_provider_over_wss() {
-    let Some(data) = failed_event_data(
+    let Some(outcome) = failed_event_outcome(
         "WSS quota-exceeded agent:failed E2E",
         "WSS-QUOTA-EXCEEDED",
         QUOTA_429_BODY,
@@ -599,8 +704,9 @@ async fn quota_failure_stamps_error_code_and_provider_over_wss() {
     else {
         return;
     };
+    let data = &outcome.failed;
 
-    assert_base_failure_shape(&data, "quota");
+    assert_base_failure_shape(data, "quota");
     // The rendered prose is unchanged by the stamp: it still carries the
     // provider's own rejection detail, so a human reading the event learns
     // exactly what they learned before.
@@ -625,6 +731,25 @@ async fn quota_failure_stamps_error_code_and_provider_over_wss() {
         provider_id, "mock",
         "stamped providerId names the provider the failing turn ran on: {data}"
     );
+    assert_eq!(
+        outcome.status_changed["stopReasonErrorCode"],
+        "quota-exceeded"
+    );
+    assert_eq!(outcome.status_changed["stopReasonProviderId"], "mock");
+    for (label, wire) in [
+        ("agent.getSession", &outcome.session),
+        ("agent.get", &outcome.agent_get),
+        ("agent.list", &outcome.agent_list_row),
+    ] {
+        assert_eq!(
+            wire["stopReasonErrorCode"], "quota-exceeded",
+            "{label} persists stopReasonErrorCode: {wire}"
+        );
+        assert_eq!(
+            wire["stopReasonProviderId"], "mock",
+            "{label} persists stopReasonProviderId: {wire}"
+        );
+    }
 }
 
 /// QUOTA-2: an ordinary terminal failure — a `400 invalid_request_error` with
@@ -637,7 +762,7 @@ async fn quota_failure_stamps_error_code_and_provider_over_wss() {
 /// value would NOT satisfy.
 #[tokio::test]
 async fn ordinary_failure_omits_quota_fields_over_wss() {
-    let Some(data) = failed_event_data(
+    let Some(outcome) = failed_event_outcome(
         "WSS ordinary-failure quota-field absence E2E",
         "WSS-QUOTA-ABSENT",
         ORDINARY_FAILURE_BODY,
@@ -646,8 +771,9 @@ async fn ordinary_failure_omits_quota_fields_over_wss() {
     else {
         return;
     };
+    let data = &outcome.failed;
 
-    assert_base_failure_shape(&data, "ordinary");
+    assert_base_failure_shape(data, "ordinary");
     assert!(
         data.get("errorCode").is_none(),
         "non-quota failure omits errorCode entirely (not null): {data}"
@@ -656,6 +782,21 @@ async fn ordinary_failure_omits_quota_fields_over_wss() {
         data.get("providerId").is_none(),
         "non-quota failure omits providerId entirely (not null): {data}"
     );
+    for (label, wire) in [
+        ("agent:status-changed", &outcome.status_changed),
+        ("agent.getSession", &outcome.session),
+        ("agent.get", &outcome.agent_get),
+        ("agent.list", &outcome.agent_list_row),
+    ] {
+        assert!(
+            wire.get("stopReasonErrorCode").is_none(),
+            "{label} omits stopReasonErrorCode on ordinary failure: {wire}"
+        );
+        assert!(
+            wire.get("stopReasonProviderId").is_none(),
+            "{label} omits stopReasonProviderId on ordinary failure: {wire}"
+        );
+    }
 }
 
 /// QUOTA-3: a LOCAL resource exhaustion must never read as a PROVIDER quota.
@@ -673,7 +814,7 @@ async fn ordinary_failure_omits_quota_fields_over_wss() {
 /// carries the exact strerror wording, and the daemon must leave it unstamped.
 #[tokio::test]
 async fn local_disk_quota_failure_is_not_a_provider_quota_over_wss() {
-    let Some(data) = failed_event_data(
+    let Some(outcome) = failed_event_outcome(
         "WSS local disk-quota denylist E2E",
         "WSS-QUOTA-DISK",
         DISK_QUOTA_BODY,
@@ -682,8 +823,9 @@ async fn local_disk_quota_failure_is_not_a_provider_quota_over_wss() {
     else {
         return;
     };
+    let data = &outcome.failed;
 
-    assert_base_failure_shape(&data, "disk quota");
+    assert_base_failure_shape(data, "disk quota");
     // Precondition for the assertion below: the trap text really did reach the
     // event, so the denylist (not a lucky mismatch) is what kept it unstamped.
     let error = data["error"].as_str().unwrap_or_default();
@@ -699,4 +841,6 @@ async fn local_disk_quota_failure_is_not_a_provider_quota_over_wss() {
         data.get("providerId").is_none(),
         "a local disk-quota failure carries no providerId stamp: {data}"
     );
+    assert!(outcome.session.get("stopReasonErrorCode").is_none());
+    assert!(outcome.session.get("stopReasonProviderId").is_none());
 }

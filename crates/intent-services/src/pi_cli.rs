@@ -141,6 +141,9 @@ pub(crate) fn run_version_probe(path: &std::path::Path) -> Option<String> {
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
+    if crate::discovery_cache::is_discovery_shutting_down() {
+        return None;
+    }
     let mut child = Command::new(path)
         .arg("--version")
         .stdin(Stdio::null())
@@ -169,7 +172,9 @@ pub(crate) fn run_version_probe(path: &std::path::Path) -> Option<String> {
                 return Some(first_line.to_string());
             }
             Ok(None) => {
-                if start.elapsed() >= timeout {
+                if start.elapsed() >= timeout
+                    || crate::discovery_cache::is_discovery_shutting_down()
+                {
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;

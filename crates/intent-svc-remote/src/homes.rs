@@ -516,7 +516,7 @@ async fn home_open_frame(
         Error::InvalidParams("a workspace home needs a workspace with a git repository".into())
     })?;
     let base = crate::launch::checkout_base(svc, workspace_id).await?;
-    let setup = svc.home_setup_command(workspace_id).await?;
+    let setup = svc.home_setup_command(workspace_id, home_id).await?;
     let remote = AgentRemote::home(workspace_id.as_str(), home_id.as_str())?;
     let (repo_key, submodules) = {
         let checkout = checkout.clone();
@@ -559,6 +559,8 @@ pub(crate) async fn settle_open(
     };
     match reply.outcome {
         HomeOpenOutcome::Ready => {
+            svc.home_setups()
+                .clear_setup_override(workspace_id, home_id);
             // Only a detached or starting home is attached here: a moving
             // one keeps its state until the move ends.
             for from in [HomeState::Starting, HomeState::Detached] {
