@@ -4388,19 +4388,14 @@ impl AgentManager {
 
     /// Live `unsloth` agents per model they were spawned on, leaving out
     /// `except`.
-    /// The endpoint of the managed Unsloth server already running (or
-    /// starting) for `repo_id`, for a launch with no agent behind it (a quick
-    /// action); `None` when none is. Never starts one or makes room.
-    pub(crate) async fn running_unsloth_endpoint(
+    /// The endpoint of a ready managed Unsloth server for `repo_id`, for a
+    /// launch with no agent behind it (a quick action); `None` when none is
+    /// ready. Never starts one or makes room.
+    pub(crate) async fn ready_unsloth_endpoint(
         &self,
         repo_id: &str,
-        settings: &intent_core::settings_file::SettingsFile,
     ) -> Result<Option<intent_providers::UnslothEndpoint>> {
-        let unsloth_cli_override = read_provider_path_setting(settings, "unsloth");
-        self.unsloth
-            .join_endpoint(repo_id, unsloth_cli_override.as_deref(), &|_, _| {})
-            .await
-            .transpose()
+        self.unsloth.ready_endpoint(repo_id).await
     }
 
     pub(crate) fn unsloth_agents_by_model(

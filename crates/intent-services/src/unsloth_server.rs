@@ -1655,6 +1655,31 @@ impl UnslothServerManager {
     /// reuse/attach early-return paths below return before `resolve_binary`
     /// runs, so a changed override takes effect on the next cold start or
     /// model switch, not while a healthy managed server is being reused.
+    /// The endpoint of a ready server for `repo_id`; `None` when none is
+    /// ready (none running, another model, or still starting). Never starts,
+    /// adopts, waits on or replaces a server: a launch with no agent behind
+    /// it (a quick action) only uses one an agent already brought up.
+    pub(crate) async fn ready_endpoint(&self, repo_id: &str) -> Result<Option<UnslothEndpoint>> {
+        if self.is_shutting_down() {
+            return Err(shutting_down_error());
+        }
+        let mut state = self.state.lock().await;
+        let Some(server) = state.as_mut() else {
+            return Ok(None);
+        };
+        let Some(endpoint) = server.endpoint.clone() else {
+            return Ok(None);
+        };
+        if server.repo_id != repo_id || !server.is_alive() {
+            return Ok(None);
+        }
+        let ready = server.child.is_some()
+            || self
+                .adopted_endpoint_still_ready(server.port, &endpoint)
+                .await;
+        Ok(ready.then_some(endpoint))
+    }
+
     pub async fn ensure_endpoint(
         &self,
         repo_id: &str,

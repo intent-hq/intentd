@@ -355,23 +355,20 @@ impl UnslothServerPool {
         }
     }
 
-    /// The endpoint of `repo_id`'s server when one is already running or
-    /// starting; `None` without starting one or making room.
-    pub(crate) async fn join_endpoint(
-        &self,
-        repo_id: &str,
-        unsloth_cli_override: Option<&str>,
-        status: &StatusCallback,
-    ) -> Option<Result<UnslothEndpoint>> {
+    /// The endpoint of `repo_id`'s server when one is ready
+    /// ([`UnslothServerManager::ready_endpoint`]); `None` otherwise, without
+    /// starting one or making room.
+    pub(crate) async fn ready_endpoint(&self, repo_id: &str) -> Result<Option<UnslothEndpoint>> {
         if self.is_shutting_down() {
-            return Some(Err(shutting_down_error()));
+            return Err(shutting_down_error());
         }
-        let (manager, in_flight) = self.join(repo_id)?;
-        let result = manager
-            .ensure_endpoint(repo_id, unsloth_cli_override, 0, status)
-            .await;
-        drop(in_flight);
-        Some(result)
+        let manager = lock_ignore_poison(&self.servers)
+            .get(repo_id)
+            .map(|entry| entry.manager.clone());
+        match manager {
+            Some(manager) => manager.ready_endpoint(repo_id).await,
+            None => Ok(None),
+        }
     }
 
     /// Make room for `repo_id` and register its (not yet started) manager,

@@ -289,7 +289,7 @@ impl Services {
         let base_config = intent_providers::find_provider(&base)
             .ok_or_else(|| LaunchError::Unavailable(format!("unknown provider: {base}")))?;
         if let Some(var) = base_config.requires_env_var {
-            if std::env::var_os(var).is_none() {
+            if std::env::var_os(var).is_none_or(|value| value.is_empty()) {
                 return Err(LaunchError::Unavailable(format!(
                     "{base}: not enabled on this machine ({var} is not set)"
                 )));
@@ -379,9 +379,9 @@ impl Services {
             crate::agent_manager::local_launch_profile(&profile, home.as_deref())
         });
         // Unsloth runs on a managed local model server. A launch without an
-        // agent only joins a server already running (or starting) for the
-        // model, within the caller's wait: it never downloads a model or stops
-        // another model's server to make room.
+        // agent only uses a server already ready for the model: it never
+        // downloads a model, waits on a startup or stops another model's
+        // server to make room.
         if resolved.provider.id == "unsloth" {
             let repo_id = resolved.model.clone().ok_or_else(|| {
                 LaunchError::Unavailable(
@@ -391,22 +391,15 @@ impl Services {
             let manager = self.agent_manager().ok_or_else(|| {
                 LaunchError::Unavailable("unsloth: the local model server is unavailable".into())
             })?;
-            let endpoint = tokio::time::timeout(
-                request.slot_wait,
-                manager.running_unsloth_endpoint(&repo_id, &settings),
-            )
-            .await
-            .map_err(|_| {
-                LaunchError::Unavailable(format!(
-                    "unsloth: the {repo_id} server did not start in time"
-                ))
-            })?
-            .map_err(refused)?
-            .ok_or_else(|| {
-                LaunchError::Unavailable(format!(
-                    "unsloth: no server is running {repo_id}; start an agent on it first"
-                ))
-            })?;
+            let endpoint = manager
+                .ready_unsloth_endpoint(&repo_id)
+                .await
+                .map_err(refused)?
+                .ok_or_else(|| {
+                    LaunchError::Unavailable(format!(
+                        "unsloth: no server is ready for {repo_id}; start an agent on it first"
+                    ))
+                })?;
             resolved.unsloth_endpoint = Some(endpoint);
         }
         check_provider_cli_for_spawn(
@@ -422,7 +415,8 @@ impl Services {
         let launch_root = tempfile::Builder::new()
             .prefix(intent_core::NPX_LAUNCH_DIR_PREFIX)
             .tempdir()
-            .ok();
+            .ok()
+            .map(Arc::new);
         let mut opts = SpawnOptions::new(&resolved.provider);
         opts.profile_env = overlay.as_deref();
         opts.cwd = Some(&resolved.cwd);
@@ -432,7 +426,7 @@ impl Services {
         opts.npx_fallback_package = resolved.npx_fallback_package;
         opts.extra_env = resolved.extra_env.clone();
         opts.unsloth_endpoint = resolved.unsloth_endpoint.as_ref();
-        opts.npx_launch_root = launch_root.as_ref().map(tempfile::TempDir::path);
+        opts.npx_launch_root = launch_root.as_deref().map(tempfile::TempDir::path);
         opts.node_max_old_space_mb = settings.agents.acp_node_max_old_space_mb;
         // An installed CLI is selected (and possibly downloaded) before the
         // adapter slot is taken.
@@ -460,15 +454,18 @@ impl Services {
                             ))
                         })?;
                         prepared.command.env("CODEX_HOME", home.path());
-                        Some(home)
+                        Some(Arc::new(home))
                     } else {
                         None
                     };
                     let mut context = context;
+                    // The version probe outlives a cancelled caller: it holds
+                    // the launch, the isolated Codex home and the npx root.
+                    let held = (codex_home.clone(), launch_root.clone());
                     let mut prepared = intent_core::caller::spawn_with_current_caller(async move {
                         let prepared = Arc::new(prepared);
                         let dependency = crate::codex_diagnostics::process::ProbeDependency::hold(
-                            prepared.clone(),
+                            (prepared.clone(), held),
                         );
                         // A confirmed-old installed CLI switches the context to
                         // Intent's bundled copy; the launch is re-applied below.
