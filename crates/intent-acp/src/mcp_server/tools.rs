@@ -1490,7 +1490,7 @@ pub(super) fn help_namespace(
         let call_prefix = format!("ws.{ns}(");
         let mut lines: Vec<&str> = Vec::new();
         let mut in_segment = false;
-        let labels = if is_chief && !is_sub_agent {
+        let labels = if is_chief && !is_sub_agent && ns.starts_with("app.workspaces") {
             LABEL_HELP
         } else {
             ""
@@ -3121,7 +3121,7 @@ mod tests {
         let help = help_namespace(true, &features, false, "labels").unwrap();
         assert!(help.contains("workspaces.listLabels("));
         assert!(help.contains("workspaces.setLabel("));
-        for ns in ["app", "app.workspaces", "app.workspaces.listLabels"] {
+        for ns in ["app.workspaces", "app.workspaces.listLabels"] {
             assert!(help_namespace(true, &features, false, ns)
                 .unwrap()
                 .contains("workspaces.listLabels("));
