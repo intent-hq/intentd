@@ -1270,7 +1270,10 @@ pub fn condensed_workspace_api_description(
     features: &AgentFeaturesSettings,
     model_options: &[SpecialistModelOptions],
 ) -> String {
-    condense(&workspace_api_description(is_chief, features), model_options)
+    condense(
+        &workspace_api_description(is_chief, features),
+        model_options,
+    )
 }
 
 /// [`condensed_workspace_api_description`] cut from the bridge's own
