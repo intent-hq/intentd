@@ -6386,17 +6386,18 @@ pub struct GitAgentCommitResult {
     pub hash: String,
     pub files: Vec<String>,
     pub file_count: i64,
-    /// A remote agent's commit only: where the commit was when its machine
-    /// answered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub saved_to: Option<CommitSavedTo>,
+    /// Where the commit was when the helper answered.
+    pub saved_to: CommitSavedTo,
 }
 
-/// Where a remote agent's `ws.git.commit` left the commit. Neither place is
-/// the forge: the helper never pushes to the GitHub or GitLab branch.
+/// Where `ws.git.commit` left the commit. None of these is the forge: the
+/// helper never pushes to the GitHub or GitLab branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CommitSavedTo {
+    /// A local agent's commit: it is in the workspace's checkout on the
+    /// backend.
+    Workspace,
     /// The machine copied it to the workspace's store on the backend (the
     /// agent's `head` ref).
     WorkspaceStore,

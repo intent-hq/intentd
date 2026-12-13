@@ -1055,11 +1055,9 @@ impl WorkspaceApi for NodeApi {
                 // Its own task, so the push still finishes when the
                 // script's budget ends first.
                 let task = intent_core::caller::spawn_with_current_caller(push(*budget));
-                result.saved_to = Some(if task.await.unwrap_or(false) {
-                    CommitSavedTo::WorkspaceStore
-                } else {
-                    CommitSavedTo::MachineOnly
-                });
+                if task.await.unwrap_or(false) {
+                    result.saved_to = CommitSavedTo::WorkspaceStore;
+                }
             }
             Ok(result)
         })
@@ -1159,7 +1157,7 @@ fn commit(
         hash,
         file_count: i64::try_from(files.len()).unwrap_or(i64::MAX),
         files,
-        saved_to: None,
+        saved_to: CommitSavedTo::MachineOnly,
     })
 }
 

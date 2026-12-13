@@ -24361,6 +24361,7 @@ mod file_tracking {
             .unwrap();
         assert_eq!(r.files, vec!["a.txt".to_string()]);
         assert_eq!(r.file_count, 1);
+        assert_eq!(r.saved_to, intent_core::CommitSavedTo::Workspace);
 
         // The other agent's and the unattributed changes stay uncommitted.
         let st = intent_git::status::status(&repo.dir).unwrap();

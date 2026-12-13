@@ -1575,7 +1575,7 @@ impl WorkspaceApi for FakeApi {
                 hash: hash.to_string(),
                 files,
                 file_count,
-                saved_to: None,
+                saved_to: intent_core::CommitSavedTo::Workspace,
             })
         })
     }
@@ -6102,6 +6102,11 @@ async fn git_agent_commit_returns_ok_hash_files_and_count() {
     assert_eq!(v["result"]["hash"], serde_json::json!("def456"));
     assert_eq!(v["result"]["files"], serde_json::json!(["a.ts", "b.ts"]));
     assert_eq!(v["result"]["fileCount"], serde_json::json!(2));
+    assert_eq!(
+        v["result"].get("savedTo"),
+        None,
+        "app clients' reply is unchanged"
+    );
 }
 
 #[tokio::test]

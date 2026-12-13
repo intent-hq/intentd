@@ -3398,7 +3398,7 @@ mod mcp_tests {
                     hash: "deadbeef".to_string(),
                     files: vec!["a.txt".to_string()],
                     file_count: 1,
-                    saved_to: None,
+                    saved_to: intent_core::CommitSavedTo::Workspace,
                 })
             })
         }
