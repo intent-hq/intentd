@@ -53,25 +53,24 @@ new workspaces appear after a brief pause in list navigation. Remote groups
 can appear before Bench finishes sorting them by recent messages.
 Unread counts continue updating. Group by project
 beside Search creates collapsible repository sections. Search also matches
-repository names, machine names, personal sections and direct agent names.
+repository names, machine names, labels and direct agent names.
 When a workspace on the current machine matches only through one agent,
 the result shows that agent’s name and opens its chat. Other results open
 the workspace. Press Enter to open the first result. Use Up and Down to
 focus a different result. Escape clears search and restores the previous
 scroll position and collapsed sections. Switching workspaces clears the
-previous search. Use New section to create a personal
-group. Use the workspace menu to move a workspace into it. You can rename,
-reorder or delete sections. Deleting a section keeps its workspaces.
-Pin moves a workspace to Pinned. Unpin restores its manual section or
-uses the current grouping rules.
-In a section menu, Group by title once moves matching workspaces into
-that section. Title rule also includes future matches. Clear the rule text
-to remove it. Matches ignore case. The first matching section wins.
-The workspace menu shows the matching title rule. Grouping once leaves
-workspaces already in that section under their existing rule.
-Both actions skip pins and manual assignments. Review the moves before
-applying them. Undo reverses the last change. Sections and rules are
-saved locally for your account.
+previous search.
+Use a workspace menu to select a label, create one, or remove it. Each
+workspace has one label. Pinning replaces it with Pinned. Bench groups
+matching labels from saved machines together. Labels follow the workspace
+across clients. Older versions may differ. Existing local sections are
+not automatically published as labels.
+For Bench groups or workspace labels, start with ws.app.workspaces.listLabels()
+or ws.help("labels"). Counts include archived workspaces and Pinned. For other
+requested machines, use ws.rpc.backends() and call listLabels({ backend })
+for each machine. A failed lookup does not mean there are no labels. Use ws.app.workspaces.setLabel(id, label, { backend }) for a single
+change or ws.rpc.batch with workspace.update and { workspaceId, label } for
+several. Use null to clear. Wait for approval before reporting success.
 Choose Mute in Bench in a workspace menu to hide routine unread activity
 and followed updates. The workspace stays visible. Needs me still shows
 requests and approvals. Unmute to resume the previous follow setting.
@@ -79,10 +78,6 @@ This does not mark messages read or change desktop notifications.
 Choose Snooze 1 hour in a workspace menu to pause routine unread indicators
 and followed updates. Requests and approvals stay in Needs me. Choose
 Bring back to end the pause early. Follow and mute settings stay unchanged.
-With search cleared, use a personal section menu to follow or mute its
-current workspaces together. A mixed setting turns on for all. Select it
-again to clear it for all. Undo restores the previous individual settings.
-Workspaces added later keep their own settings.
 Unread text becomes bold immediately.
 On the Unread page, newly unread workspaces appear below the existing
 list. Reopen Unread to sort by your latest messages. Machine names help
@@ -90,9 +85,6 @@ distinguish workspaces when multiple hosts are listed.
 Rows keep their place until you switch workspaces. Then unread workspaces
 appear first in each section. Each group
 sorts by your last message to a top-level agent, newest first.
-In a personal section, clear search and choose Move up or Move down
-in a workspace menu to set a manual order within the read or unread group.
-Choose Most recent first in the section menu to reset the order.
 Until message times load, workspaces with unknown times follow known ones
 in reverse creation order.
 When a remote machine cannot confirm your identity, its workspaces remain

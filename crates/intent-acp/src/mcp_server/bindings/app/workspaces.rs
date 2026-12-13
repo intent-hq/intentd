@@ -20,6 +20,39 @@ pub(crate) const PRELUDE: &str = r"
     ws.app = ws.app || {};
     ws.app.workspaces = {
         list: (options) => host({ method: 'app.workspaces.list', args: options || {} }),
+        listLabels: async ({ backend = 'local' } = {}) => {
+            if (typeof backend !== 'string' || !backend.trim()) throw new Error('Expected a backend id');
+            const read = async (method, params) => {
+                const reply = await ws.rpc.call(method, params, { backend });
+                if (!reply.ok || !reply.result) throw new Error(reply.error?.message || 'Label lookup failed on ' + backend);
+                return reply.result;
+            };
+            const caps = await read('system.capabilities', {});
+            if (caps.workspaceLabels !== 1) throw new Error('Workspace labels unavailable on ' + backend);
+            const labels = new Map();
+            const seen = new Set();
+            let nextToken;
+            do {
+                const params = { includeArchived: true, limit: 100 };
+                if (nextToken) params.nextToken = nextToken;
+                const page = await read('workspace.list', params);
+                for (const row of page.workspaces) {
+                    if (!row.label || row.id === '__chief__' || row.status === 'Deleted') continue;
+                    const key = row.label.toLowerCase();
+                    if (!labels.has(key)) labels.set(key, { label: row.label, count: 0 });
+                    labels.get(key).count++;
+                }
+                nextToken = page.nextToken;
+                if (nextToken && seen.has(nextToken)) throw new Error('Repeated workspace page on ' + backend);
+                seen.add(nextToken);
+            } while (nextToken);
+            return { backend, labels: Array.from(labels.values()).sort((a,b) => a.label.toLowerCase().localeCompare(b.label.toLowerCase())) };
+        },
+        setLabel: (id, label, options) => {
+            if (typeof id !== 'string' || !id.trim() || id === '__chief__') throw new Error('Expected a workspace id');
+            if (label !== null && (typeof label !== 'string' || !label.trim())) throw new Error('Expected a label or null to clear');
+            return ws.rpc.call('workspace.update', { workspaceId: id, label: label === null ? null : label.trim() }, options);
+        },
         get: (id) => host({ method: 'app.workspaces.get', args: { id } }),
         search: (options) => host({
             method: 'app.workspaces.search',
@@ -86,6 +119,9 @@ async fn list(api: &Arc<dyn WorkspaceApi>, args: &Value) -> Result<Value, String
     let repository_path = filter_obj.and_then(|f| opt_str(f, "repositoryPath"));
     let repository_owner = filter_obj.and_then(|f| opt_str(f, "repositoryOwner"));
     let repository_name = filter_obj.and_then(|f| opt_str(f, "repositoryName"));
+    let label = filter_obj
+        .and_then(|f| opt_str(f, "label"))
+        .map(|s| s.trim().to_lowercase());
     let tag = filter_obj.and_then(|f| opt_str(f, "tag"));
     let tags = filter_obj.and_then(|f| opt_vec_str(f, "tags"));
     let include_deleted = filter_obj
@@ -114,6 +150,11 @@ async fn list(api: &Arc<dyn WorkspaceApi>, args: &Value) -> Result<Value, String
             continue;
         }
 
+        if let Some(ref wanted) = label {
+            if ws.label.as_deref().map(str::to_lowercase).as_ref() != Some(wanted) {
+                continue;
+            }
+        }
         // Status filtering
         let status_str = format!("{:?}", ws.status).to_lowercase();
         if !include_deleted && status_str == "deleted" && status_filter.is_none() {
@@ -374,6 +415,7 @@ fn summarize_workspace(ws: &Workspace) -> Value {
         "repositoryName": ws.repository_name.as_deref(),
         "worktreePath": ws.worktree_path.as_deref(),
         "tags": &ws.tags,
+        "label": &ws.label,
         "createdAt": ws.created_at.as_str(),
         "updatedAt": ws.updated_at.as_str(),
         "lastActivity": ws.last_activity.as_deref(),
@@ -1804,6 +1846,24 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.contains("transfer plan unavailable"));
+    }
+
+    #[tokio::test]
+    async fn assistant_can_find_workspace_labels() {
+        let fake = Arc::new(FakeApi::default());
+        let mut work = make_workspace("w", "Work");
+        work.label = Some("Team".into());
+        fake.workspaces
+            .lock()
+            .unwrap()
+            .extend([work, make_workspace("other", "Other")]);
+        let api: Arc<dyn WorkspaceApi> = fake;
+        let filter = json!({"filter":{"label":"team"}});
+        let rows = dispatch(&api, &WorkspaceId::chief(), None, "list", &filter)
+            .await
+            .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["label"], "Team");
     }
 
     #[tokio::test]
