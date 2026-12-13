@@ -343,10 +343,10 @@ pub(crate) const RETIRED_ALLOWED_METHODS: &[&str] = &[
 /// `is_sub_agent` lets the help error path attribute `app.question` pruning
 /// to the top-level-only rule instead of a settings toggle.
 /// `eval_budget` is the caller's effective `workspace_api` wall-clock budget,
-/// so bindings that wait on a process (`ws.script.run`) can refuse a wait the
-/// transport could never honor, and `ws.agent.send` / `sendToTask` can bound
-/// their wait on the (spawned, cancellation-safe) daemon-side delivery by
-/// the budget's REMAINING time.
+/// so bindings that wait on a process (`ws.script.run`, `ws.host.exec`) can
+/// bound their wait within what the transport can honor, and `ws.agent.send` /
+/// `sendToTask` can bound their wait on the (spawned, cancellation-safe)
+/// daemon-side delivery by the budget's REMAINING time.
 /// Argument errors gain the method's signature ([`suggest::with_signature`]).
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn try_dispatch(
@@ -539,9 +539,17 @@ async fn dispatch_binding(
     }
     if let Some(rest) = method.strip_prefix("host.") {
         let secrets = secret_requests_effective(features, is_sub_agent, workspace_id);
-        return host::dispatch(api, workspace_id, caller_agent_id, secrets, rest, args)
-            .await
-            .map(Some);
+        return host::dispatch(
+            api,
+            workspace_id,
+            caller_agent_id,
+            secrets,
+            eval_budget,
+            rest,
+            args,
+        )
+        .await
+        .map(Some);
     }
     if let Some(rest) = method.strip_prefix("secret.") {
         if !secret_requests_effective(features, is_sub_agent, workspace_id) {

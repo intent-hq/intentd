@@ -41,10 +41,17 @@ use crate::file_ops;
 #[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_millis(500);
 
-/// How often a cancelled or timed-out command's reap re-kills (and logs) a
-/// child that has not exited yet, and the longest it waits for the output
-/// pipes to close once the child has exited.
-const REAP_WAIT: Duration = Duration::from_secs(5);
+/// How long a timed-out command waits for a killed child to exit before
+/// returning `timedOut: true`, and how often a shutdown/stop reap re-kills
+/// (and logs) a child that has not exited yet.
+const REAP_WAIT: Duration = Duration::from_secs(2);
+
+/// Longest wait for stdout/stderr pipes to reach EOF once a timed-out or
+/// stopped child has been reaped. Buffered bytes from an exited process are
+/// readable immediately; anything still open past this window is an escaped
+/// process holding the pipe fd, which must not push cleanup past the caller's
+/// eval budget.
+const PIPE_DRAIN_WAIT: Duration = Duration::from_millis(500);
 
 /// Wire error codes surfaced by `host.exec` (PROTOCOL §9: `-32602` for invalid
 /// params, `-32603` for internal execution failures).
@@ -518,23 +525,21 @@ async fn run_prepared(
     let mut stdout_reader = child.stdout.take();
     let mut stderr_reader = child.stderr.take();
 
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
     let wait_fut = async {
-        let mut stdout_buf = Vec::new();
-        let mut stderr_buf = Vec::new();
         let stdout_task = async {
-            if let Some(mut r) = stdout_reader.take() {
+            if let Some(r) = stdout_reader.as_mut() {
                 let _ = r.read_to_end(&mut stdout_buf).await;
             }
-            stdout_buf
         };
         let stderr_task = async {
-            if let Some(mut r) = stderr_reader.take() {
+            if let Some(r) = stderr_reader.as_mut() {
                 let _ = r.read_to_end(&mut stderr_buf).await;
             }
-            stderr_buf
         };
-        let (out, err, status) = tokio::join!(stdout_task, stderr_task, child.wait());
-        (out, err, status)
+        let ((), (), status) = tokio::join!(stdout_task, stderr_task, child.wait());
+        status
     };
 
     let deadline = async {
@@ -550,10 +555,8 @@ async fn run_prepared(
         result = wait_fut => Some(result),
         () = deadline => None,
     };
-    let (stdout_bytes, stderr_bytes, wait_result, timed_out) = if let Some((out, err, status)) =
-        completed
-    {
-        (out, err, status, false)
+    let (wait_result, timed_out) = if let Some(status) = completed {
+        (Some(status), false)
     } else {
         // Reap the whole process group: SIGTERM → grace → SIGKILL,
         // plus a snapshot-before-kill descendant sweep for anything
@@ -561,74 +564,104 @@ async fn run_prepared(
         // (`intent_acp::descendant_sweep`). On non-Unix explicitly kill
         // the direct child before awaiting it: kill_on_drop cannot help
         // while this scope is still waiting for that child to exit.
-        #[cfg(unix)]
-        if let Some(pid) = pid {
-            let descendants = intent_acp::descendant_pids(pid).await;
-            kill_group(pid, nix::sys::signal::Signal::SIGTERM);
-            tokio::time::sleep(TERM_GRACE).await;
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                // exited during grace
+        let reaped: Option<std::io::Result<std::process::ExitStatus>> =
+            if let Ok(Some(status)) = child.try_wait() {
+                Some(Ok(status))
             } else {
-                kill_group(pid, nix::sys::signal::Signal::SIGKILL);
-            }
-            intent_acp::sweep_escaped_descendants(&descendants).await;
-        }
+                #[cfg(unix)]
+                {
+                    let mut waited = None;
+                    if let Some(pid) = pid {
+                        let descendants = intent_acp::descendant_pids(pid).await;
+                        kill_group(pid, nix::sys::signal::Signal::SIGTERM);
+                        if let Ok(status) = tokio::time::timeout(TERM_GRACE, child.wait()).await {
+                            waited = Some(status);
+                        } else {
+                            kill_group(pid, nix::sys::signal::Signal::SIGKILL);
+                            if let Ok(status) =
+                                tokio::time::timeout(Duration::from_millis(50), child.wait()).await
+                            {
+                                waited = Some(status);
+                            }
+                        }
+                        if let Some(leaf) = &leaf {
+                            leaf.kill();
+                        }
+                        intent_acp::sweep_escaped_descendants(&descendants).await;
+                    }
+                    waited
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = pid;
+                    child.start_kill().map_err(|error| {
+                        HostExecError::internal(format!("command cancellation failed: {error}"))
+                    })?;
+                    None
+                }
+            };
         if let Some(leaf) = &leaf {
             leaf.kill();
         }
-        #[cfg(not(unix))]
-        {
-            let _ = pid;
-            child.start_kill().map_err(|error| {
-                HostExecError::internal(format!("command cancellation failed: {error}"))
-            })?;
-        }
-        // The reap owns the child until its exit is observed: one the
-        // kill has not ended yet (uninterruptible sleep) is killed
-        // again and logged every [`REAP_WAIT`], and the caller (a home
-        // call) stays outstanding meanwhile.
-        let status = loop {
-            if let Ok(status) = tokio::time::timeout(REAP_WAIT, child.wait()).await {
-                break status;
+        // On shutdown / home-call stop, keep owning the child until its exit
+        // is observed (re-killing every `REAP_WAIT`) so a stopped home call is
+        // never counted as cleaned up while its command still runs. On an
+        // ordinary timeout, bound the wait to `REAP_WAIT` so a stuck child
+        // cannot push cleanup past the caller's eval budget.
+        let status = if let Some(status) = reaped {
+            Some(status)
+        } else {
+            loop {
+                if let Ok(status) = tokio::time::timeout(REAP_WAIT, child.wait()).await {
+                    break Some(status);
+                }
+                tracing::warn!(pid = ?pid, command = %args.command, "host.exec: a killed command has not exited yet");
+                #[cfg(unix)]
+                if let Some(pid) = pid {
+                    kill_group(pid, nix::sys::signal::Signal::SIGKILL);
+                }
+                let _ = child.start_kill();
+                if !shutting_down {
+                    break None;
+                }
             }
-            tracing::warn!(pid = ?pid, command = %args.command, "host.exec: a killed command has not exited yet");
-            #[cfg(unix)]
-            if let Some(pid) = pid {
-                kill_group(pid, nix::sys::signal::Signal::SIGKILL);
-            }
-            let _ = child.start_kill();
         };
-        // Best-effort drain of whatever the child produced before the
-        // kill, bounded: a pipe an escaped process still holds open
-        // never keeps the reap past [`REAP_WAIT`].
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let _ = tokio::time::timeout(REAP_WAIT, async {
-            if let Some(mut r) = stdout_reader.take() {
-                let _ = r.read_to_end(&mut out).await;
-            }
-            if let Some(mut r) = stderr_reader.take() {
-                let _ = r.read_to_end(&mut err).await;
-            }
+        // Best-effort concurrent drain of whatever the child produced before
+        // the kill, bounded: a pipe an escaped process still holds open never
+        // keeps the reap past [`PIPE_DRAIN_WAIT`].
+        let _ = tokio::time::timeout(PIPE_DRAIN_WAIT, async {
+            let out_drain = async {
+                if let Some(mut r) = stdout_reader.take() {
+                    let _ = r.read_to_end(&mut stdout_buf).await;
+                }
+            };
+            let err_drain = async {
+                if let Some(mut r) = stderr_reader.take() {
+                    let _ = r.read_to_end(&mut stderr_buf).await;
+                }
+            };
+            tokio::join!(out_drain, err_drain);
         })
         .await;
-        (out, err, status, true)
+        (status, true)
     };
     if shutting_down {
         return Err(HostExecError::shutting_down("daemon shutting down"));
     }
 
-    let status = wait_result.map_err(|e| HostExecError::internal(format!("wait failed: {e}")))?;
-    let exit_code = status.code().unwrap_or(-1);
+    let status = wait_result
+        .transpose()
+        .map_err(|e| HostExecError::internal(format!("wait failed: {e}")))?;
+    let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
     let mut result = json!({
-        "stdout": String::from_utf8_lossy(&stdout_bytes),
-        "stderr": String::from_utf8_lossy(&stderr_bytes),
+        "stdout": String::from_utf8_lossy(&stdout_buf),
+        "stderr": String::from_utf8_lossy(&stderr_buf),
         "exitCode": exit_code,
     });
     if timed_out {
         result["timedOut"] = json!(true);
     }
-    if let Some(reason) = memory_limit_reason(status.success(), leaf.as_ref()) {
+    if let Some(reason) = memory_limit_reason(status.is_some_and(|s| s.success()), leaf.as_ref()) {
         result["exitReason"] = json!(reason);
     }
     Ok(result)
@@ -1252,5 +1285,83 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root_path);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_term_trapping_command_reaps_and_preserves_partial_output() {
+        let tmp = crate::test_support::test_tempdir("intentd-exec-term-trap-");
+        let store = intent_store::Store::open(&tmp.path().join("store.db"))
+            .await
+            .unwrap();
+        let services = crate::Services::new_isolated(store.clone());
+        let args = parse_args(&map(&json!({
+            "command": "sh",
+            "args": ["-c", "trap '' TERM; printf 'before-timeout\\n'; sleep 60"],
+            "timeoutMs": 500,
+        })))
+        .unwrap();
+        let result = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            run_default(&services, args),
+        )
+        .await
+        .expect("timed-out TERM-trapping command must finish reaping promptly")
+        .unwrap();
+        assert_eq!(result["timedOut"], json!(true), "{result}");
+        assert!(
+            result["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("before-timeout"),
+            "partial stdout before timeout must survive: {result}"
+        );
+        store.close().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timed_out_command_with_escaped_pipe_holder_returns_within_bounded_cleanup() {
+        let tmp = crate::test_support::test_tempdir("intentd-exec-timeout-pipe-");
+        let store = intent_store::Store::open(&tmp.path().join("store.db"))
+            .await
+            .unwrap();
+        let services = crate::Services::new_isolated(store.clone());
+        let pid_file = tmp.path().join("escaped");
+        let args = parse_args(&map(&json!({
+            "command": "sh",
+            "args": [
+                "-c",
+                "trap '' TERM; printf 'partial-out\\n'; (setsid sh -c 'echo $$ > \"$1\"; exec sleep 600' escaped \"$1\" &); sleep 60",
+                "timeout-pipe",
+                pid_file,
+            ],
+            "timeoutMs": 500,
+        })))
+        .unwrap();
+        let result = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            run_default(&services, args),
+        )
+        .await
+        .expect("escaped pipe holder must not stall post-timeout cleanup")
+        .unwrap();
+        if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = raw.trim().parse::<i32>() {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
+        assert_eq!(result["timedOut"], json!(true), "{result}");
+        assert!(
+            result["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("partial-out"),
+            "partial stdout before timeout must survive: {result}"
+        );
+        store.close().await;
     }
 }
