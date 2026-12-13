@@ -101,9 +101,21 @@ fn all_features() -> AgentFeaturesSettings {
     }
 }
 
-/// Every `ws.a.b(.c…)` path the text names, without the `ws.` prefix.
-/// Bare namespaces (`ws.help`, `ws.agent.*`) are not method references.
-fn referenced_methods(text: &str) -> BTreeSet<String> {
+/// One `ws.*` reference in help text, without the `ws.` prefix.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Reference {
+    /// `ws.a.b(...)` or one member of `ws.a.{b, c}`: a function.
+    Method(String),
+    /// `ws.a.b` not called: a function or a namespace.
+    Path(String),
+    /// `ws.a.*` or `ws.a.b.*`: the namespace must exist.
+    Namespace(String),
+}
+
+/// Every `ws.a.b(.c…)` path, `ws.a.{b, c}` member and `ws.a.*` namespace the
+/// text names. A lone `ws.help` or `ws.search` is a top-level function the
+/// probe checks by its own help call.
+fn references(text: &str) -> BTreeSet<Reference> {
     let bytes = text.as_bytes();
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut out = BTreeSet::new();
@@ -132,15 +144,66 @@ fn referenced_methods(text: &str) -> BTreeSet<String> {
                 break;
             }
         }
-        if segments.len() >= 2 {
-            out.insert(segments.join("."));
+        if segments.is_empty() {
+            continue;
+        }
+        let path = segments.join(".");
+        let rest = &text[pos..];
+        if rest.starts_with(".*") {
+            out.insert(Reference::Namespace(path));
+        } else if let Some(list) = rest.strip_prefix(".{") {
+            let Some(close) = list.find('}') else {
+                continue;
+            };
+            for member in list[..close].split(',').map(str::trim) {
+                if !member.is_empty() && member.bytes().all(ident) {
+                    out.insert(Reference::Method(format!("{path}.{member}")));
+                }
+            }
+        } else if rest.starts_with('(') {
+            if segments.len() >= 2 {
+                out.insert(Reference::Method(path));
+            }
+        } else if segments.len() >= 2 {
+            out.insert(Reference::Path(path));
         }
     }
     out
 }
 
-/// Lists every path on the live `ws` (namespaces and functions) and reads
-/// `ws.help()` plus `ws.help(ns)` for each live namespace.
+/// Bindings the prelude installs that refuse every call, so help must not
+/// name them: the "not yet available" stubs, `ws.app.*` management outside
+/// the Assistant workspace (`ws.app.question` aside), and on the top-level
+/// Assistant the bindings `ws.rpc` replaced.
+fn callable(path: &str, is_chief: bool, is_sub_agent: bool) -> bool {
+    const UNAVAILABLE_STUBS: &[&str] = &[
+        "workspace.context",
+        "workspace.timeline",
+        "workspace.referenceDocs",
+        "workspace.emitNotification",
+    ];
+    !UNAVAILABLE_STUBS.contains(&path)
+        && (is_chief || !path.starts_with("app.") || path.starts_with("app.question."))
+        && !(is_chief
+            && !is_sub_agent
+            && super::rpc::documents_replaced_binding(&format!("ws.{path}(")))
+}
+
+/// Known gaps, left for a follow-up: the `ws.help()` index and the compact
+/// harness 1.0-3.9 tool description are still cut from the unfiltered
+/// description, so they list `ws.rpc.*` to Assistant sub-agents and
+/// `ws.crossWorkspace.*` to the top-level Assistant. Remove a row once its
+/// surface uses `workspace_api_description_for_bridge`.
+fn known_gap(surface: &str, reference: &Reference) -> bool {
+    let Reference::Namespace(ns) = reference else {
+        return false;
+    };
+    matches!(surface, "ws.help(\"\")" | "tool description")
+        && matches!(ns.as_str(), "rpc" | "crossWorkspace")
+}
+
+/// Lists every function on the live `ws` and reads `ws.help()` plus
+/// `ws.help(name)` for each top-level name.
 const PROBE: &str = r"
 const paths = [];
 const walk = (obj, path, depth) => {
@@ -148,22 +211,22 @@ const walk = (obj, path, depth) => {
         const value = obj[key];
         const full = path ? path + '.' + key : key;
         if (typeof value === 'function') paths.push(full);
-        else if (value && typeof value === 'object' && depth < 4) {
-            paths.push(full);
-            walk(value, full, depth + 1);
-        }
+        else if (value && typeof value === 'object' && depth < 4) walk(value, full, depth + 1);
     }
 };
 walk(ws, '', 0);
 const help = { '': await ws.help() };
-for (const ns of Object.keys(ws)) {
-    if (typeof ws[ns] !== 'object') continue;
-    try { help[ns] = await ws.help(ns); } catch (e) { help[ns] = null; }
+for (const name of Object.keys(ws)) {
+    try { help[name] = await ws.help(name); } catch (e) { help[name] = null; }
 }
 return { paths, help };
 ";
 
-async fn probe(server: &WorkspaceMcpServer) -> (BTreeSet<String>, Vec<(String, String)>) {
+async fn probe(
+    server: &WorkspaceMcpServer,
+    is_chief: bool,
+    is_sub_agent: bool,
+) -> (BTreeSet<String>, Vec<(String, String)>) {
     let response = server
         .handle_message(&json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -181,6 +244,7 @@ async fn probe(server: &WorkspaceMcpServer) -> (BTreeSet<String>, Vec<(String, S
         .unwrap()
         .iter()
         .map(|p| p.as_str().unwrap().to_string())
+        .filter(|p| callable(p, is_chief, is_sub_agent))
         .collect();
     let help = body["help"]
         .as_object()
@@ -192,15 +256,24 @@ async fn probe(server: &WorkspaceMcpServer) -> (BTreeSet<String>, Vec<(String, S
 }
 
 #[test]
-fn the_scanner_finds_method_paths_only() {
-    let found = referenced_methods(
+fn the_scanner_finds_methods_lists_and_namespaces() {
+    let found = references(
         "Call `ws.agent.setModel(x)`, ws.app.question.ask({…}); then ws.help(\"agent\"), \
-         `ws.agent.*`, news.ws.fake.thing and ws.workspace.details().setupStatus.",
+         `ws.rpc.*`, news.ws.fake.thing, ws.note.{read, create}, `ws.app.question` and \
+         ws.workspace.details().setupStatus.",
     );
-    let found: Vec<_> = found.iter().map(String::as_str).collect();
+    let method = |p: &str| Reference::Method(p.into());
     assert_eq!(
-        found,
-        ["agent.setModel", "app.question.ask", "workspace.details"]
+        found.into_iter().collect::<Vec<_>>(),
+        [
+            method("agent.setModel"),
+            method("app.question.ask"),
+            method("note.create"),
+            method("note.read"),
+            method("workspace.details"),
+            Reference::Path("app.question".into()),
+            Reference::Namespace("rpc".into()),
+        ]
     );
 }
 
@@ -235,7 +308,7 @@ async fn every_ws_method_named_in_help_exists_at_runtime() {
                     .with_remote_placement_help(Some(placement.clone()))
                     .with_compact_tool_descriptions(truncating)
                     .with_workspace_api_docs(docs);
-                    let (live, mut texts) = probe(&server).await;
+                    let (live, mut texts) = probe(&server, chief, sub_agent).await;
                     assert!(live.contains("agent.create"), "{live:?}");
                     texts.push((
                         "tool description".into(),
@@ -245,10 +318,22 @@ async fn every_ws_method_named_in_help_exists_at_runtime() {
                         texts.push(("prompt reference".into(), reference));
                     }
                     for (surface, text) in texts {
-                        for method in referenced_methods(&text) {
-                            if !live.contains(&method) {
+                        for reference in references(&text) {
+                            let (shown, ok) = match &reference {
+                                Reference::Method(path) => (path.clone(), live.contains(path)),
+                                Reference::Path(path) => (
+                                    path.clone(),
+                                    live.contains(path)
+                                        || live.iter().any(|p| p.starts_with(&format!("{path}."))),
+                                ),
+                                Reference::Namespace(ns) => (
+                                    format!("{ns}.*"),
+                                    live.iter().any(|p| p.starts_with(&format!("{ns}."))),
+                                ),
+                            };
+                            if !ok && !known_gap(&surface, &reference) {
                                 missing.insert(format!(
-                                    "ws.{method} in {surface} (harness {version}, chief={chief}, \
+                                    "ws.{shown} in {surface} (harness {version}, chief={chief}, \
                                      subAgent={sub_agent}, truncating={truncating})"
                                 ));
                             }
