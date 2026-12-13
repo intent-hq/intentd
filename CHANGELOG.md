@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.445] - 2026-12-13
+
+### 🐛 Bug Fixes
+
+- *(secrets)* Quarantine forge credentials after timed-out secret-store writes ([#4409](https://github.com/intent-hq/intentd/pull/4409))
+- *(quota-failover)* Classify Fable limit text, defer limit-notice confirmation, and disable recorded session reload on remote failover ([#4404](https://github.com/intent-hq/intentd/pull/4404))
+- *(acp)* Name where ws.git.commit saved the commit ([#4391](https://github.com/intent-hq/intentd/pull/4391))
+
+### 🧪 Testing
+
+- *(transfer)* Log import worker progress per case on timeout ([#4397](https://github.com/intent-hq/intentd/pull/4397))
+
+
 ## [0.11.444] - 2026-12-12
 
 ### 🐛 Bug Fixes
