@@ -1265,6 +1265,7 @@ pub fn compact_workspace_api_description(
 /// runtime. Specialist model options are spliced in AFTER the cut (the same
 /// [`inject_model_options`] block the full rendering uses), so the prompt
 /// copy carries them even though delegate continuation lines are dropped.
+#[cfg(test)]
 pub fn condensed_workspace_api_description(
     is_chief: bool,
     features: &AgentFeaturesSettings,
@@ -1276,7 +1277,7 @@ pub fn condensed_workspace_api_description(
     )
 }
 
-/// [`condensed_workspace_api_description`] cut from the bridge's own
+/// The condensed reference cut from the bridge's own
 /// description ([`workspace_api_description_for_bridge`]), so a sub-agent or
 /// the top-level Assistant is not shown methods its `ws` does not install.
 pub(crate) fn condensed_workspace_api_description_for_bridge(
