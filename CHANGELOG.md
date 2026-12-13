@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.449] - 2026-12-13
+
+### 🚀 Features
+
+- *(settings)* Add providers.order setting ([#4424](https://github.com/intent-hq/intentd/pull/4424))
+
+### 🐛 Bug Fixes
+
+- Name only callable ws methods in agent help text ([#4419](https://github.com/intent-hq/intentd/pull/4419))
+
+
 ## [0.11.448] - 2026-12-13
 
 ### 🐛 Bug Fixes
