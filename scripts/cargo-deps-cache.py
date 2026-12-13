@@ -37,7 +37,7 @@ import urllib.parse
 import urllib.request
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DEFAULT_PREFIX = "cargo-deps/v1"
 HTTP_TIMEOUT = 120
 HEAD_TIMEOUT = 20
@@ -56,6 +56,7 @@ BUILD_ENV_KEYS = (
     "CXX",
     "CFLAGS",
     "CXXFLAGS",
+    "CARGO_ZIGBUILD_CACHE_DIR",
 )
 SUBDIRS = ("deps", "build", ".fingerprint")
 
@@ -177,8 +178,34 @@ def rust_channel(repo_root: Path) -> str:
     return str(doc.get("toolchain", {}).get("channel", ""))
 
 
+def tool_version(cmd: str, args: list[str], env: dict[str, str]) -> str:
+    exe = shutil.which(cmd, path=env.get("PATH"))
+    if not exe:
+        return ""
+    sub_env = {**os.environ, **env} if env else None
+    try:
+        out = subprocess.check_output([exe, *args], stderr=subprocess.DEVNULL, text=True, timeout=5, env=sub_env)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in out.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
+
+
+def zig_version(env: dict[str, str], has_zigbuild: bool) -> str:
+    for cmd in ("zig", "python-zig"):
+        ver = tool_version(cmd, ["version"], env)
+        if ver:
+            return ver
+    if has_zigbuild:
+        return tool_version("python3", ["-m", "ziglang", "version"], env)
+    return ""
+
+
 def host_native_fingerprint(env: dict[str, str]) -> dict[str, object]:
-    """Capture host compiler and system -dev library presence so caches never cross incompatible runner images."""
+    """Capture host/cross compilers, CMake, and system -dev libraries so caches never cross incompatible toolchains."""
     os_release = ""
     etc_os = Path("/etc/os-release")
     if etc_os.is_file():
@@ -190,19 +217,20 @@ def host_native_fingerprint(env: dict[str, str]) -> dict[str, object]:
                     vals[k] = v.strip().strip('"')
         os_release = f"{vals.get('ID', '')}:{vals.get('VERSION_ID', '')}"
 
-    cc_ver = ""
-    cc_cmd = env.get("CC") or ("cc" if shutil.which("cc") else "")
-    if cc_cmd:
-        try:
-            out = subprocess.check_output([cc_cmd, "--version"], stderr=subprocess.DEVNULL, text=True, timeout=5)
-            cc_ver = out.splitlines()[0].strip() if out else ""
-        except (OSError, subprocess.SubprocessError):
-            pass
+    cc_ver = tool_version(env.get("CC") or "cc", ["--version"], env)
+    cmake_ver = tool_version("cmake", ["--version"], env)
+    cargo_zigbuild_ver = tool_version("cargo-zigbuild", ["--version"], env)
+    zig_ver = zig_version(env, has_zigbuild=bool(cargo_zigbuild_ver))
+    cargo_xwin_ver = tool_version("cargo-xwin", ["--version"], env)
 
     pkg_config_pkgs: list[str] = []
-    if shutil.which("pkg-config"):
+    pkg_config = shutil.which("pkg-config", path=env.get("PATH"))
+    if pkg_config:
+        sub_env = {**os.environ, **env} if env else None
         try:
-            out = subprocess.check_output(["pkg-config", "--list-all"], stderr=subprocess.DEVNULL, text=True, timeout=5)
+            out = subprocess.check_output(
+                [pkg_config, "--list-all"], stderr=subprocess.DEVNULL, text=True, timeout=5, env=sub_env
+            )
             pkg_config_pkgs = sorted({line.split()[0] for line in out.splitlines() if line.strip()})
         except (OSError, subprocess.SubprocessError):
             pass
@@ -215,6 +243,10 @@ def host_native_fingerprint(env: dict[str, str]) -> dict[str, object]:
     return {
         "os_release": os_release,
         "cc": cc_ver,
+        "cmake": cmake_ver,
+        "cargo_zigbuild": cargo_zigbuild_ver,
+        "zig": zig_ver,
+        "cargo_xwin": cargo_xwin_ver,
         "pkg_config": pkg_config_pkgs,
         "headers": headers,
         "runner_env": env.get("RUNNER_ENVIRONMENT", ""),

@@ -367,6 +367,81 @@ class ArtifactFilterAndRoundTripTests(unittest.TestCase):
             finally:
                 cache.host_native_fingerprint = orig
 
+    def test_cross_compiler_and_cmake_versions_change_key(self):
+        if os.name == "nt":
+            self.skipTest("POSIX executable stub scripts")
+
+        def make_bin_dir(base: Path, name: str, tools: dict[str, str]) -> str:
+            bin_dir = base / name
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            for tool, output in tools.items():
+                script = bin_dir / tool
+                script.write_text(f"#!/bin/sh\nprintf '%s\\n' '{output}'\n", encoding="utf-8")
+                script.chmod(0o755)
+            return str(bin_dir)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = make_fixture_repo(root / "repo")
+            cargo_home = str(root / "cargo-home")
+            base_tools = {
+                "cmake": "cmake version 3.31.6",
+                "cargo-zigbuild": "cargo-zigbuild 0.24.1",
+                "zig": "0.17.1",
+            }
+            p_base = make_bin_dir(root, "bin-base", base_tools)
+            p_zigbuild = make_bin_dir(root, "bin-zb", {**base_tools, "cargo-zigbuild": "cargo-zigbuild 0.25.0"})
+            p_zig = make_bin_dir(root, "bin-zig", {**base_tools, "zig": "0.17.2"})
+            p_cmake = make_bin_dir(root, "bin-cmake", {**base_tools, "cmake": "cmake version 3.32.0"})
+
+            env_base = {"CARGO_HOME": cargo_home, "PATH": p_base}
+            fp_base = cache.host_native_fingerprint(env_base)
+            self.assertEqual(fp_base["cargo_zigbuild"], "cargo-zigbuild 0.24.1")
+            self.assertEqual(fp_base["zig"], "0.17.1")
+            self.assertEqual(fp_base["cmake"], "cmake version 3.31.6")
+
+            k_base = cache.compute_key(repo, "daemon-dist", "x86_64-unknown-linux-musl", "dist", repo / "target", env_base)
+            k_base_again = cache.compute_key(repo, "daemon-dist", "x86_64-unknown-linux-musl", "dist", repo / "target", env_base)
+            k_zigbuild = cache.compute_key(
+                repo, "daemon-dist", "x86_64-unknown-linux-musl", "dist", repo / "target",
+                {"CARGO_HOME": cargo_home, "PATH": p_zigbuild},
+            )
+            k_zig = cache.compute_key(
+                repo, "daemon-dist", "x86_64-unknown-linux-musl", "dist", repo / "target",
+                {"CARGO_HOME": cargo_home, "PATH": p_zig},
+            )
+            k_cmake = cache.compute_key(
+                repo, "daemon-dist", "x86_64-unknown-linux-musl", "dist", repo / "target",
+                {"CARGO_HOME": cargo_home, "PATH": p_cmake},
+            )
+            k_cache_dir = cache.compute_key(
+                repo, "daemon-dist", "x86_64-unknown-linux-musl", "dist", repo / "target",
+                {"CARGO_HOME": cargo_home, "PATH": p_base, "CARGO_ZIGBUILD_CACHE_DIR": "/custom/zigbuild-cache"},
+            )
+
+            self.assertEqual(k_base, k_base_again)
+            self.assertNotEqual(k_base, k_zigbuild)
+            self.assertNotEqual(k_base, k_zig)
+            self.assertNotEqual(k_base, k_cmake)
+            self.assertNotEqual(k_base, k_cache_dir)
+
+    def test_zig_version_falls_back_to_python_zig(self):
+        if os.name == "nt":
+            self.skipTest("POSIX executable stub scripts")
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            for tool, output in (
+                ("cargo-zigbuild", "cargo-zigbuild 0.25.0"),
+                ("python-zig", "0.17.1"),
+            ):
+                script = bin_dir / tool
+                script.write_text(f"#!/bin/sh\nprintf '%s\\n' '{output}'\n", encoding="utf-8")
+                script.chmod(0o755)
+            fp = cache.host_native_fingerprint({"PATH": str(bin_dir)})
+            self.assertEqual(fp["cargo_zigbuild"], "cargo-zigbuild 0.25.0")
+            self.assertEqual(fp["zig"], "0.17.1")
+
     def test_integration_test_binaries_in_deps_are_excluded(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = make_fixture_repo(Path(tmp))

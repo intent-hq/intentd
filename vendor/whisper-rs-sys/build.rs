@@ -5,6 +5,8 @@
 extern crate bindgen;
 extern crate semver;
 
+mod cmake_cache;
+
 use cmake::Config;
 use std::env;
 use std::fs::File;
@@ -188,6 +190,19 @@ fn main() {
     // stop if we're on docs.rs
     if env::var("DOCS_RS").is_ok() {
         return;
+    }
+
+    // intent-hq local change: if Cargo re-runs this build script against a
+    // restored or reused OUT_DIR/build whose CMakeCache.txt still references a
+    // vanished or older toolchain/compiler path (e.g. after cargo-zigbuild
+    // updates), clear the stale build dir so CMake reconfigures cleanly.
+    let expected_toolchain = cmake_cache::expected_toolchain_file(&target, |key| env::var(key).ok());
+    if cmake_cache::clean_stale_cmake_build_dir(
+        &out.join("build"),
+        &whisper_root,
+        expected_toolchain.as_deref(),
+    ) {
+        println!("cleared stale whisper.cpp CMake build directory before reconfigure");
     }
 
     let mut config = Config::new(&whisper_root);
