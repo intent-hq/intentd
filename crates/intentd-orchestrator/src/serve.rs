@@ -674,11 +674,13 @@ fn tenant_services(
 ) -> Services {
     // Multi-tenant hosts never run in-process Whisper inference or share a
     // Whisper model directory across tenants.
-    let _ = settings.pin_bool(
-        intent_core::settings_file::WHISPER_ON_ORCHESTRATOR_SETTING,
-        false,
-        "multi-tenant orchestrator",
-    );
+    settings
+        .pin_bool(
+            intent_core::settings_file::WHISPER_ON_ORCHESTRATOR_SETTING,
+            false,
+            "multi-tenant orchestrator",
+        )
+        .expect("voice.whisper.allowOnOrchestrator is a known boolean setting");
     let hooks_max_per_agent = settings.snapshot().effective.hooks.max_per_agent;
     // The handle's identity only: nothing reads or writes this path.
     let gitlab_pair = intent_core::FileSecretStore::with_backend(
