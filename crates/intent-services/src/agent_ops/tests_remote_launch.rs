@@ -74,6 +74,7 @@ impl RemoteLaunchPort for FakeRemote {
     fn machine_order<'a>(
         &'a self,
         _svc: &'a Services,
+        _include_on_request: bool,
     ) -> BoxFuture<'a, intent_core::Result<Vec<intent_core::machine_order::MachineOrderKey>>> {
         let order = self
             .order

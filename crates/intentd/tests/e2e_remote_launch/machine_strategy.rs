@@ -110,6 +110,10 @@ async fn least_busy_places_unplaced_agents_on_the_machine_with_free_slots() {
         hello["server"]["capabilities"]["machineStrategy"], 1,
         "{hello}"
     );
+    assert_eq!(
+        hello["server"]["capabilities"]["machineRoles"], 1,
+        "{hello}"
+    );
     let order = ok(&mut rpc_ws, 2, "remoteMachines.order", json!({})).await;
     assert_eq!(order["strategy"], "order", "the default: {order}");
 
@@ -235,15 +239,141 @@ async fn least_busy_places_unplaced_agents_on_the_machine_with_free_slots() {
     .await;
     assert_eq!(remote["nodeId"], b_id.as_str(), "{remote}");
 
+    // `machineRoles`: invalid role and stale row are refused.
+    let bad_role = rpc(
+        &mut rpc_ws,
+        550,
+        "remoteMachines.setRole",
+        json!({ "row": { "kind": "machine", "nodeId": b_id }, "role": "bogus" }),
+    )
+    .await;
+    assert_eq!(bad_role["error"]["code"], -32602, "{bad_role}");
+    let stale_row = rpc(
+        &mut rpc_ws,
+        551,
+        "remoteMachines.setRole",
+        json!({ "row": { "kind": "machine", "nodeId": "no-such-node" }, "role": "onRequest" }),
+    )
+    .await;
+    assert_eq!(stale_row["error"]["code"], -32602, "{stale_row}");
+    assert_eq!(
+        stale_row["error"]["data"]["code"], "order-stale",
+        "{stale_row}"
+    );
+
+    // Mark B `onRequest`: unconstrained unplaced and `target: "remote"` skip B
+    // and land on A, while an explicit `nodeId` still reaches B.
+    let set_on_req = ok(
+        &mut rpc_ws,
+        552,
+        "remoteMachines.setRole",
+        json!({ "row": { "kind": "machine", "nodeId": b_id }, "role": "onRequest" }),
+    )
+    .await;
+    assert_eq!(set_on_req["order"][1]["role"], "onRequest", "{set_on_req}");
+    let skip_b = create_until_placed(&mut rpc_ws, &ws_id, "SkipB", None, 560).await;
+    assert_eq!(skip_b["nodeId"], a_id.as_str(), "{skip_b}");
+    let skip_b_remote = create_until_placed(
+        &mut rpc_ws,
+        &ws_id,
+        "SkipBRemote",
+        Some(json!({ "target": "remote" })),
+        570,
+    )
+    .await;
+    assert_eq!(skip_b_remote["nodeId"], a_id.as_str(), "{skip_b_remote}");
+    let explicit_b = create_until_placed(
+        &mut rpc_ws,
+        &ws_id,
+        "ExplicitB",
+        Some(json!({ "target": "remote", "nodeId": b_id })),
+        580,
+    )
+    .await;
+    assert_eq!(explicit_b["nodeId"], b_id.as_str(), "{explicit_b}");
+
+    // Mark A `onRequest` too: unconstrained create fails with no-agent-machine,
+    // while a platform-constrained create still matches and picks the less busy
+    // runner.
+    ok(
+        &mut rpc_ws,
+        581,
+        "remoteMachines.setRole",
+        json!({ "row": { "kind": "machine", "nodeId": a_id }, "role": "onRequest" }),
+    )
+    .await;
+    let none_auto = rpc(
+        &mut rpc_ws,
+        582,
+        "agent.create",
+        json!({ "workspaceId": ws_id, "name": "NoneAuto", "model": "default", "provider": "mock" }),
+    )
+    .await;
+    assert_eq!(none_auto["error"]["code"], -32602, "{none_auto}");
+    assert_eq!(
+        none_auto["error"]["data"]["code"], "placement-unavailable",
+        "{none_auto}"
+    );
+    let host_os = if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+    let constrained = create_until_placed(
+        &mut rpc_ws,
+        &ws_id,
+        "ConstrainedOnReq",
+        Some(json!({ "os": host_os })),
+        610,
+    )
+    .await;
+    assert!(
+        constrained["nodeId"] == b_id.as_str() || constrained["nodeId"] == a_id.as_str(),
+        "{constrained}"
+    );
+    ok(
+        &mut rpc_ws,
+        640,
+        "remoteMachines.setRole",
+        json!({ "row": { "kind": "machine", "nodeId": a_id }, "role": "auto" }),
+    )
+    .await;
+
+    // Mark B `overflow`: under `leastBusy`, non-busy `auto` A stays ahead of
+    // `overflow` B.
+    let set_overflow = ok(
+        &mut rpc_ws,
+        645,
+        "remoteMachines.setRole",
+        json!({ "row": { "kind": "machine", "nodeId": b_id }, "role": "overflow" }),
+    )
+    .await;
+    assert_eq!(
+        set_overflow["order"][1]["role"], "overflow",
+        "{set_overflow}"
+    );
+    let prefer_auto = create_until_placed(&mut rpc_ws, &ws_id, "PreferAuto", None, 650).await;
+    assert_eq!(prefer_auto["nodeId"], a_id.as_str(), "{prefer_auto}");
+
+    // Restore B to `auto`.
+    let set_auto = ok(
+        &mut rpc_ws,
+        690,
+        "remoteMachines.setRole",
+        json!({ "row": { "kind": "machine", "nodeId": b_id }, "role": "auto" }),
+    )
+    .await;
+    assert_eq!(set_auto["order"][1]["role"], "auto", "{set_auto}");
+
     // Back to `order`: the first machine again.
     ok(
         &mut rpc_ws,
-        600,
+        700,
         "remoteMachines.setStrategy",
         json!({ "strategy": "order" }),
     )
     .await;
     strategy_event(&mut events, "order").await;
-    let again = create_until_placed(&mut rpc_ws, &ws_id, "Again", None, 700).await;
+    let again = create_until_placed(&mut rpc_ws, &ws_id, "Again", None, 710).await;
     assert_eq!(again["nodeId"], a_id.as_str(), "{again}");
 }

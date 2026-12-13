@@ -588,6 +588,7 @@ async fn run_transfer(socket: &Path, target_arg: &str, opts: TransferOpts) -> Ex
             "cloudEntries": export["cloudEntries"],
             "order": export["order"],
             "strategy": export["strategy"],
+            "roles": export["roles"],
             "savedHosts": sanitized_hosts,
         });
         if as_json {
@@ -609,6 +610,9 @@ async fn run_transfer(socket: &Path, target_arg: &str, opts: TransferOpts) -> Ex
             if let Some(s) = export["strategy"].as_str() {
                 println!("  Strategy:      {s}");
             }
+            if let Some(count) = export["roles"].as_array().map(Vec::len).filter(|n| *n > 0) {
+                println!("  Roles:         {count}");
+            }
         }
         return ExitCode::SUCCESS;
     }
@@ -618,6 +622,7 @@ async fn run_transfer(socket: &Path, target_arg: &str, opts: TransferOpts) -> Ex
     let mut cloud_entries = Vec::new();
     let mut order = Value::Null;
     let mut strategy = Value::Null;
+    let mut roles = Value::Null;
 
     if !hosts_only {
         let export = match local_call(
@@ -659,6 +664,7 @@ async fn run_transfer(socket: &Path, target_arg: &str, opts: TransferOpts) -> Ex
             .unwrap_or_default();
         order = export.get("order").cloned().unwrap_or(Value::Null);
         strategy = export.get("strategy").cloned().unwrap_or(Value::Null);
+        roles = export.get("roles").cloned().unwrap_or(Value::Null);
     }
 
     let mut import_params = serde_json::Map::new();
@@ -670,6 +676,9 @@ async fn run_transfer(socket: &Path, target_arg: &str, opts: TransferOpts) -> Ex
         }
         if strategy.is_string() {
             import_params.insert("strategy".into(), strategy);
+        }
+        if roles.is_array() {
+            import_params.insert("roles".into(), roles);
         }
     }
     if !runners_only {
@@ -710,6 +719,7 @@ async fn run_transfer(socket: &Path, target_arg: &str, opts: TransferOpts) -> Ex
         "cloudEntries": cloud_outcomes,
         "orderApplied": import_result["orderApplied"].as_bool().unwrap_or(false),
         "strategyApplied": import_result["strategyApplied"].as_bool().unwrap_or(false),
+        "rolesApplied": import_result["rolesApplied"].as_bool().unwrap_or(false),
         "savedHosts": saved_host_outcomes,
     });
 
@@ -752,8 +762,9 @@ async fn run_transfer(socket: &Path, target_arg: &str, opts: TransferOpts) -> Ex
             }
             if import_result["orderApplied"].as_bool() == Some(true)
                 || import_result["strategyApplied"].as_bool() == Some(true)
+                || import_result["rolesApplied"].as_bool() == Some(true)
             {
-                println!("\nRunner order and strategy copied.");
+                println!("\nRunner order, strategy, and roles copied.");
             }
         }
         if !runners_only {

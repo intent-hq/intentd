@@ -141,13 +141,18 @@ async fn cli_transfers_invite_only_runner_cloud_order_and_saved_hosts_copy_only(
                 { "kind": "cloud", "cloudMachineId": "cm-e2b-prod" },
                 { "kind": "local" }
             ],
-            "strategy": "leastBusy"
+            "strategy": "leastBusy",
+            "roles": [
+                { "row": { "kind": "machine", "nodeId": runner_id }, "role": "onRequest" },
+                { "row": { "kind": "cloud", "cloudMachineId": "cm-e2b-prod" }, "role": "auto" }
+            ]
         }),
     )
     .await;
     assert_eq!(seed["cloudEntries"][0]["status"], "copied", "{seed}");
     assert_eq!(seed["orderApplied"], json!(true), "{seed}");
     assert_eq!(seed["strategyApplied"], json!(true), "{seed}");
+    assert_eq!(seed["rolesApplied"], json!(true), "{seed}");
 
     // 3. Seed saved hosts on Source A: Target B itself + another host H.
     let upsert = ok(
@@ -187,7 +192,40 @@ async fn cli_transfers_invite_only_runner_cloud_order_and_saved_hosts_copy_only(
     .await;
     assert_eq!(upsert["hosts"].as_array().unwrap().len(), 2, "{upsert}");
 
-    // 4. Run `intentd machines transfer "Target Box" --json` against Source A.
+    // 4a. Dry-run includes the exported runner roles so users can preview them.
+    let dry_out = Command::new(env!("CARGO_BIN_EXE_intentd"))
+        .args(["machines", "transfer", "Target Box", "--dry-run", "--json"])
+        .env("INTENTD_DATA_DIR", &source_dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run intentd machines transfer --dry-run");
+    assert!(
+        dry_out.status.success(),
+        "dry-run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dry_out.stdout),
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).expect("valid dry-run json");
+    let dry_roles = dry_json["roles"].as_array().expect("dry-run roles array");
+    assert_eq!(dry_roles.len(), 3, "{dry_json}");
+    assert!(
+        dry_roles.iter().any(|r| {
+            r["row"]["kind"] == "machine"
+                && r["row"]["nodeId"] == runner_id
+                && r["role"] == "onRequest"
+        }),
+        "{dry_json}"
+    );
+    assert!(
+        dry_roles.iter().any(|r| {
+            r["row"]["kind"] == "cloud"
+                && r["row"]["cloudMachineId"] == "cm-e2b-prod"
+                && r["role"] == "auto"
+        }),
+        "{dry_json}"
+    );
+
+    // 4b. Run `intentd machines transfer "Target Box" --json` against Source A.
     let xfer_out = Command::new(env!("CARGO_BIN_EXE_intentd"))
         .args(["machines", "transfer", "Target Box", "--json"])
         .env("INTENTD_DATA_DIR", &source_dir)
@@ -208,6 +246,7 @@ async fn cli_transfers_invite_only_runner_cloud_order_and_saved_hosts_copy_only(
     );
     assert_eq!(xfer_json["orderApplied"], json!(true), "{xfer_json}");
     assert_eq!(xfer_json["strategyApplied"], json!(true), "{xfer_json}");
+    assert_eq!(xfer_json["rolesApplied"], json!(true), "{xfer_json}");
     assert_eq!(
         xfer_json["savedHosts"][0]["label"], "Build Server",
         "{xfer_json}"
@@ -247,8 +286,18 @@ async fn cli_transfers_invite_only_runner_cloud_order_and_saved_hosts_copy_only(
         "{target_order}"
     );
     assert_eq!(
+        target_order["order"][0]["role"],
+        json!("onRequest"),
+        "{target_order}"
+    );
+    assert_eq!(
         target_order["order"][1]["cloudMachineId"],
         json!("cm-e2b-prod"),
+        "{target_order}"
+    );
+    assert_eq!(
+        target_order["order"][1]["role"],
+        json!("auto"),
         "{target_order}"
     );
     let target_hosts = ok(&mut target_ws, 5, "savedHosts.exportSecrets", json!({})).await;

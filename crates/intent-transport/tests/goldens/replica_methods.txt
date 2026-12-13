@@ -389,6 +389,7 @@ remoteMachines.order refuse
 remoteMachines.refresh refuse
 remoteMachines.remove refuse
 remoteMachines.setOrder refuse
+remoteMachines.setRole refuse
 remoteMachines.setStrategy refuse
 remoteMachines.transferExport refuse
 remoteMachines.transferImport refuse

@@ -2113,8 +2113,10 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
     }
 
     /// The ordered machine list's keys, most preferred first (nodes.md
-    /// "Ordered machine list"). A daemon without the remote feature has only
-    /// "This computer".
+    /// "Ordered machine list" and "Machine roles"). When `include_on_request`
+    /// is false (unconstrained placement), `onRequest` rows are omitted; when
+    /// true (platform-constrained placement), they are included. A daemon
+    /// without the remote feature has only "This computer".
     ///
     /// # Errors
     ///
@@ -2122,6 +2124,7 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
     fn machine_order<'a>(
         &'a self,
         svc: &'a Services,
+        _include_on_request: bool,
     ) -> BoxFuture<'a, Result<Vec<intent_core::machine_order::MachineOrderKey>>> {
         Box::pin(async move {
             Ok(if svc.may_run_agents_locally() {

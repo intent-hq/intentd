@@ -129,7 +129,12 @@ fn keys_use_the_documented_wire_shape() {
     let row = serde_json::to_value(&ordered(&[], &rows(true))[1]).unwrap();
     assert_eq!(
         row,
-        serde_json::json!({ "kind": "machine", "nodeId": "m-a", "name": "Alpha" })
+        serde_json::json!({ "kind": "machine", "nodeId": "m-a", "name": "Alpha", "role": "auto" })
+    );
+    let cloud_row = serde_json::to_value(&ordered(&[], &rows(true))[3]).unwrap();
+    assert_eq!(
+        cloud_row,
+        serde_json::json!({ "kind": "cloud", "cloudMachineId": "e2b", "name": "E2B", "role": "overflow" })
     );
     assert!(serde_json::from_str::<MachineOrderKey>(r#"{"kind":"machine"}"#).is_err());
     assert!(parse_saved(Some("not json")).is_empty());
@@ -159,4 +164,35 @@ fn a_removed_key_leaves_the_saved_order() {
             cloud("e2b")
         ]
     );
+}
+
+#[test]
+fn default_roles_are_auto_for_local_and_machines_and_overflow_for_cloud() {
+    let list = ordered(&[], &rows(true));
+    assert_eq!(list[0].role, MachineRole::Auto);
+    assert_eq!(list[1].role, MachineRole::Auto);
+    assert_eq!(list[2].role, MachineRole::Auto);
+    assert_eq!(list[3].role, MachineRole::Overflow);
+}
+
+#[test]
+fn saved_roles_override_defaults_skip_corrupt_entries_and_prune_removed_keys() {
+    let parsed = parse_saved_roles(Some(
+        r#"[
+            {"row":{"kind":"local"},"role":"onRequest"},
+            {"row":{"kind":"machine","nodeId":"m-b"},"role":"overflow"},
+            {"row":{"kind":"cloud","cloudMachineId":"e2b"},"role":"auto"},
+            {"row":{"kind":"future"},"role":"auto"},
+            {"row":{"kind":"machine","nodeId":"m-a"},"role":"unknownRole"}
+        ]"#,
+    ));
+    let list = ordered_with_roles(&[], &parsed, &rows(true));
+    assert_eq!(list[0].role, MachineRole::OnRequest);
+    assert_eq!(list[1].role, MachineRole::Auto);
+    assert_eq!(list[2].role, MachineRole::Overflow);
+    assert_eq!(list[3].role, MachineRole::Auto);
+
+    let pruned = without_role(&parsed, &machine("m-b"));
+    let after = ordered_with_roles(&[], &pruned, &rows(true));
+    assert_eq!(after[2].role, MachineRole::Auto);
 }

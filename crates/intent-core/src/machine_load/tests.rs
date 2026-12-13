@@ -173,3 +173,110 @@ fn cloud_entries_go_after_unknown_load_and_before_busy_rows() {
         ]
     );
 }
+
+#[test]
+fn least_busy_respects_auto_overflow_and_on_request_roles() {
+    use crate::machine_order::MachineRole;
+    // Idle Mac is onRequest, Linux servers are auto, sandbox is overflow.
+    let rows = [
+        (machine("mac"), MachineRole::OnRequest),
+        (machine("linux-busy"), MachineRole::Auto),
+        (machine("linux-idle"), MachineRole::Auto),
+        (machine("backup"), MachineRole::Overflow),
+        (cloud("e2b"), MachineRole::Overflow),
+    ];
+    let load = |key: &MachineOrderKey| match key {
+        MachineOrderKey::Machine { node_id } => match node_id.as_str() {
+            "linux-busy" => Some(slots(4, 4)),
+            "linux-idle" => Some(slots(1, 4)),
+            "mac" | "backup" => Some(slots(0, 4)),
+            _ => None,
+        },
+        _ => panic!("cloud load is never queried"),
+    };
+
+    // Unconstrained: Mac is excluded; idle auto -> overflow machine -> overflow cloud -> busy auto.
+    let unconstrained = rank_by_load_with_roles(&rows, false, load);
+    assert_eq!(
+        unconstrained,
+        [
+            machine("linux-idle"),
+            machine("backup"),
+            cloud("e2b"),
+            machine("linux-busy"),
+        ]
+    );
+
+    // Platform-constrained: Mac is included (after auto/overflow) so os: "macos" matches it.
+    let constrained = rank_by_load_with_roles(&rows, true, load);
+    assert_eq!(
+        constrained,
+        [
+            machine("linux-idle"),
+            machine("backup"),
+            cloud("e2b"),
+            machine("linux-busy"),
+            machine("mac"),
+        ]
+    );
+}
+
+#[test]
+fn least_busy_bursts_to_sandbox_when_all_auto_runners_are_busy_and_skips_idle_on_request_mac() {
+    use crate::machine_order::MachineRole;
+    let rows = [
+        (machine("mac"), MachineRole::OnRequest),
+        (machine("linux"), MachineRole::Auto),
+        (cloud("e2b"), MachineRole::Overflow),
+    ];
+    let ranked = rank_by_load_with_roles(&rows, false, |key| match key {
+        MachineOrderKey::Machine { node_id } if node_id == "mac" => Some(slots(0, 4)),
+        MachineOrderKey::Machine { node_id } if node_id == "linux" => Some(slots(4, 4)),
+        _ => None,
+    });
+    assert_eq!(ranked, [cloud("e2b"), machine("linux")]);
+}
+
+#[test]
+fn auto_cloud_entry_joins_primary_pool_and_on_request_cloud_never_auto_bursts() {
+    use crate::machine_order::MachineRole;
+    let rows = [
+        (machine("linux"), MachineRole::Auto),
+        (cloud("eager"), MachineRole::Auto),
+        (cloud("manual"), MachineRole::OnRequest),
+    ];
+    let ranked = rank_by_load_with_roles(&rows, false, |_| Some(slots(2, 4)));
+    assert_eq!(ranked, [cloud("eager"), machine("linux")]);
+}
+
+#[test]
+fn multiple_on_request_macs_load_balance_when_constrained() {
+    use crate::machine_order::MachineRole;
+    let rows = [
+        (machine("mac-busy"), MachineRole::OnRequest),
+        (machine("mac-idle"), MachineRole::OnRequest),
+    ];
+    let ranked = rank_by_load_with_roles(&rows, true, |key| match key {
+        MachineOrderKey::Machine { node_id } if node_id == "mac-busy" => Some(slots(3, 4)),
+        _ => Some(slots(0, 4)),
+    });
+    assert_eq!(ranked, [machine("mac-idle"), machine("mac-busy")]);
+}
+
+#[test]
+fn order_strategy_skips_on_request_for_unconstrained_and_keeps_list_order_for_auto_and_overflow() {
+    use crate::machine_order::MachineRole;
+    let rows = [
+        (machine("mac"), MachineRole::OnRequest),
+        (cloud("e2b"), MachineRole::Overflow),
+        (machine("linux"), MachineRole::Auto),
+    ];
+    assert_eq!(
+        walk_order_for_strategy(MachineStrategy::Order, &rows, false, |_| None),
+        [cloud("e2b"), machine("linux")]
+    );
+    assert_eq!(
+        walk_order_for_strategy(MachineStrategy::Order, &rows, true, |_| None),
+        [cloud("e2b"), machine("linux"), machine("mac")]
+    );
+}
