@@ -14661,6 +14661,7 @@ impl Services {
     async fn cleanup_uninserted_workspace_checkout(
         &self,
         ws: &Workspace,
+        provisioned_checkout: bool,
         branch_auto_generated: bool,
         created_plain_folder: bool,
         plain_target: Option<&plain_folder::PlainFolderTarget>,
@@ -14671,7 +14672,7 @@ impl Services {
             let _ = std::fs::remove_dir(path);
             return;
         }
-        if ws.skip_worktree || ws.is_remote || ws.plain_folder {
+        if !provisioned_checkout || ws.skip_worktree || ws.is_remote || ws.plain_folder {
             return;
         }
         let Some(wt_str) = ws.worktree_path.as_deref() else {
@@ -14685,8 +14686,7 @@ impl Services {
         let repo_dir = ws
             .repository_path
             .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| worktree.clone());
+            .map_or_else(|| worktree.clone(), PathBuf::from);
         let branch = ws.branch.clone();
         let wt_for_lock = worktree.clone();
         let repo_for_lock = repo_dir.clone();
@@ -14715,8 +14715,7 @@ impl Services {
             })
             .await;
             if let Some(parent) = worktree.parent().map(Path::to_path_buf) {
-                let _ = self
-                    .worktree_locks
+                self.worktree_locks
                     .with_lock(&repo_dir, move || async move {
                         let _ = tokio::task::spawn_blocking(move || {
                             let _ = std::fs::remove_dir(&parent);
@@ -25378,6 +25377,7 @@ impl WorkspaceApi for Services {
                         .filter(|p| !p.is_empty())
                         .map(PathBuf::from);
                     let workspaces_root_pathbuf = workspaces_root.clone();
+                    let mut provisioned_checkout = false;
                     if let Some(checkout) = &native_checkout {
                         let path = repo_dir.clone().ok_or_else(|| Error::Internal("native checkout path missing".into()))?;
                         boxed_await(|| {
@@ -25391,6 +25391,7 @@ impl WorkspaceApi for Services {
                         .await?;
                         ws.worktree_path = Some(path.to_string_lossy().into_owned());
                         ws.checkout_mode = Some(intent_core::CheckoutMode::Direct);
+                        provisioned_checkout = true;
                     } else if let Some((cache_path, hydration_url)) = cache_hydration {
                         // Cache hydration (PROTOCOL §5.1): provision a
                         // **standalone** checkout from the repo cache at the
@@ -25637,6 +25638,7 @@ impl WorkspaceApi for Services {
                             ws.worktree_path =
                                 Some(checkout_path.to_string_lossy().to_string());
                             ws.checkout_mode = Some(mode);
+                            provisioned_checkout = true;
                             if ws.base_commit_sha.is_none() {
                                 // A PR-derived branch checks out at the PR
                                 // head, not the base — record the merge-base
@@ -25985,6 +25987,7 @@ impl WorkspaceApi for Services {
                                 ws.worktree_path =
                                     Some(wt_path.to_string_lossy().to_string());
                                 ws.checkout_mode = Some(mode);
+                                provisioned_checkout = true;
                                 if ws.base_commit_sha.is_none() {
                                     // A PR-derived branch checks out at the
                                     // PR head, not the base — record the
@@ -26075,25 +26078,23 @@ impl WorkspaceApi for Services {
                     // provisioned worktree/branch on disk.
                     let imported_session_data = match planned_import_session {
                         Some((import_req, prompt, _)) => {
-                            let worktree = match crate::git_ops::worktree_path(&ws)
-                                .filter(|p| p.is_dir())
-                            {
-                                Some(path) => path,
-                                None => {
-                                    boxed_await(|| {
-                                        services.cleanup_uninserted_workspace_checkout(
-                                            &ws,
-                                            branch_auto_generated,
-                                            created_plain_folder,
-                                            plain_target.as_ref(),
-                                        )
-                                    })
-                                    .await;
-                                    return Err(Error::InvalidParams(
-                                        "importSession: workspace has no checkout folder to import into"
-                                            .into(),
-                                    ));
-                                }
+                            let Some(worktree) =
+                                crate::git_ops::worktree_path(&ws).filter(|p| p.is_dir())
+                            else {
+                                boxed_await(|| {
+                                    services.cleanup_uninserted_workspace_checkout(
+                                        &ws,
+                                        provisioned_checkout,
+                                        branch_auto_generated,
+                                        created_plain_folder,
+                                        plain_target.as_ref(),
+                                    )
+                                })
+                                .await;
+                                return Err(Error::InvalidParams(
+                                    "importSession: workspace has no checkout folder to import into"
+                                        .into(),
+                                ));
                             };
                             let imported = match boxed_await(|| {
                                 services.run_import_session_adapter(
@@ -26109,6 +26110,7 @@ impl WorkspaceApi for Services {
                                     boxed_await(|| {
                                         services.cleanup_uninserted_workspace_checkout(
                                             &ws,
+                                            provisioned_checkout,
                                             branch_auto_generated,
                                             created_plain_folder,
                                             plain_target.as_ref(),

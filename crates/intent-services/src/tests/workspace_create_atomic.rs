@@ -1145,9 +1145,9 @@ async fn workspace_create_foreign_principal_cannot_reclaim_or_probe_expired_uplo
 
     // Foreign principal must get generic "no workspace-create upload in progress"
     // rather than "expired" and must not reclaim owner_a's session.
-    let err = match with_caller(owner_b, fx.svc.workspace_create_upload_claim(&upload_id)).await {
-        Err(err) => err,
-        Ok(_) => panic!("foreign principal must not probe expired upload"),
+    let Err(err) = with_caller(owner_b, fx.svc.workspace_create_upload_claim(&upload_id)).await
+    else {
+        panic!("foreign principal must not probe expired upload");
     };
     let msg = err.to_string();
     assert!(
@@ -1237,6 +1237,49 @@ async fn workspace_create_failed_import_session_cleans_up_provisioned_worktree_a
     assert!(
         entries.is_empty(),
         "failed importSession must remove provisioned workspace dir, found: {entries:?}"
+    );
+}
+
+#[intent_test_macros::daemon_test]
+async fn workspace_create_failed_import_session_preserves_caller_supplied_worktree_path() {
+    let fx = make_fixture(None, false).await;
+    let _mgr = attach_test_manager(&fx.svc);
+
+    // Caller supplies a pre-existing checkout directory with uncommitted work.
+    let existing_dir = crate::test_support::test_tempdir("intentd-atomic-existing-wt-");
+    let _branch = seed_repo(existing_dir.path());
+    let uncommitted = existing_dir.path().join("UNCOMMITTED.txt");
+    std::fs::write(&uncommitted, b"do not delete my uncommitted edits\n")
+        .expect("write uncommitted file");
+
+    let err = fx
+        .svc
+        .create_workspace(
+            WorkspaceCreate {
+                repository_path: Some(fx.repo_path.to_string_lossy().into_owned()),
+                worktree_path: Some(existing_dir.path().to_string_lossy().into_owned()),
+                base_ref: Some(fx.branch.clone()),
+                import_session: Some(Box::new(WorkspaceCreateImportSession {
+                    provider: "auggie".into(),
+                    session_id: "00000000-0000-0000-0000-000000000000".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("failed adapter import must fail workspace.create");
+    let _ = err;
+
+    assert_nothing_created(&fx).await;
+    assert!(
+        existing_dir.path().is_dir(),
+        "caller-supplied worktreePath must never be deleted on failed importSession"
+    );
+    assert_eq!(
+        std::fs::read(&uncommitted).expect("uncommitted file must remain intact"),
+        b"do not delete my uncommitted edits\n"
     );
 }
 
