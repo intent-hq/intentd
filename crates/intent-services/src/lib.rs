@@ -327,6 +327,7 @@ pub mod provider_cli;
 pub(crate) mod provider_cli_launch;
 mod provider_enablement;
 mod provider_images;
+mod provider_launch;
 pub mod provider_models;
 mod provider_preparation;
 mod provider_profiles;

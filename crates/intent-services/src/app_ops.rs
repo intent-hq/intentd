@@ -77,8 +77,8 @@ const COMPLETE_DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// Default `app.complete` timeout when web tools run: searches and fetches
 /// add round trips to the turn.
 const COMPLETE_WEB_DEFAULT_TIMEOUT_MS: u64 = 240_000;
-/// Providers `app.complete` can use: the one-shot-capable providers of
-/// `agent.completeOnce` (§5.32).
+/// Providers `app.complete` can use: a subset of the providers
+/// `agent.completeOnce` serves (§5.32).
 const ONE_SHOT_PROVIDERS: &[&str] = &["auggie", "claude-code", "codex", "pi"];
 
 // ---------------------------------------------------------------------------

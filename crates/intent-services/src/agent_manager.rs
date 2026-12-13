@@ -4388,6 +4388,16 @@ impl AgentManager {
 
     /// Live `unsloth` agents per model they were spawned on, leaving out
     /// `except`.
+    /// The endpoint of a ready managed Unsloth server for `repo_id`, for a
+    /// launch with no agent behind it (a quick action); `None` when none is
+    /// ready. Never starts one or makes room.
+    pub(crate) async fn ready_unsloth_endpoint(
+        &self,
+        repo_id: &str,
+    ) -> Result<Option<intent_providers::UnslothEndpoint>> {
+        self.unsloth.ready_endpoint(repo_id).await
+    }
+
     pub(crate) fn unsloth_agents_by_model(
         &self,
         except: Option<&AgentId>,
@@ -4653,68 +4663,18 @@ impl AgentManager {
             );
         }
 
+        crate::provider_launch::check_provider_cli_for_spawn(
+            &self.services,
+            opts.provider,
+            opts.provider_binary,
+            opts.profile_env,
+        )
+        .await?;
         // For pi, MCP delivery rides a bundled pi extension: pi-acp has no
         // MCP CLI flag and does not wire `session/new` `mcpServers` into the
         // pi process, so the spawn env routes pi-acp's pi spawn through a
         // wrapper script adding `-e <extension>` (PI_ACP_PI_COMMAND) and the
         // extension dials the same bridge endpoint (INTENTD_MCP_BRIDGE_ADDR).
-        //
-        // Fail fast before spawning when the `pi` CLI the wrapper would exec
-        // is missing or known-too-old for the pinned pi-acp adapter
-        // (monorepo#1662) — a clear error instead of a silent hang. The probe
-        // is blocking (subprocess, ≤3s budget), so it runs off the runtime.
-        if opts.provider.mcp_via_pi_extension {
-            let status = tokio::task::spawn_blocking(crate::pi_cli::probe_pi_cli)
-                .await
-                .map_err(|e| Error::Internal(format!("pi CLI probe task failed: {e}")))?;
-            crate::pi_cli::check_pi_cli_for_spawn(&status)?;
-        }
-        // Refuse the Grok agent host channel posing as `cursor-agent` (its
-        // `--version` answers `grok …`). Blocking probe (≤3s), off the runtime.
-        if opts.provider.id == "cursor" {
-            // A `providers.paths.cursor` override that is the Grok agent host
-            // is refused with the discovery row's reason — never replaced by
-            // another `cursor-agent` found on PATH.
-            let override_path = self
-                .services
-                .effective_settings()
-                .providers
-                .paths
-                .get("cursor")
-                .cloned();
-            crate::cursor_cli::check_cursor_override_for_spawn(override_path.as_deref())?;
-            let binary = opts.provider_binary.map(Path::to_path_buf);
-            let status = tokio::task::spawn_blocking(move || match binary {
-                Some(path) => crate::cursor_cli::probe_cursor_cli_at(Some(path)),
-                None => crate::cursor_cli::probe_cursor_cli(override_path.as_deref()),
-            })
-            .await
-            .map_err(|e| Error::Internal(format!("Cursor CLI probe task failed: {e}")))?;
-            crate::cursor_cli::check_cursor_cli_for_spawn(&status)?;
-        }
-        // DeepSeek Harness: refuse a `dsh` that is not DSH, or one whose
-        // composed profile would still upload sessions (`dsh_cli`), judged
-        // under this launch's profile overlay. Blocking probe; cached.
-        if opts.provider.id == intent_providers::dsh::PROVIDER_ID {
-            let override_path = self
-                .services
-                .effective_settings()
-                .providers
-                .paths
-                .get(intent_providers::dsh::PROVIDER_ID)
-                .cloned();
-            let binary = opts
-                .provider_binary
-                .map(Path::to_path_buf)
-                .or_else(|| crate::provider_models::dsh_binary(override_path.as_deref()));
-            let profile = opts.profile_env.cloned();
-            let status = tokio::task::spawn_blocking(move || {
-                crate::dsh_cli::probe_dsh_cli_at(binary, profile.as_ref())
-            })
-            .await
-            .map_err(|e| Error::Internal(format!("DSH CLI probe task failed: {e}")))?;
-            crate::dsh_cli::check_dsh_cli_for_spawn(&status)?;
-        }
         let pi_extension = pi_extension_delivery(opts.provider, &config_dir)?;
 
         // For providers that consume MCP servers from the ACP session setup
@@ -13846,27 +13806,8 @@ impl AgentManager {
         if let Some(npx) = resolved.npx_fallback_binary.clone() {
             if !self.contains(agent_id) {
                 boxed_await(|| crate::npx_cli::check_npx_version(&npx)).await?;
-                // A provider CLI run from its npm package (OpenCode, Grok, ...)
-                // is a stub until its install script runs: drop a cached
-                // install left unfinished so this launch installs it again.
-                if let Some(package) = resolved
-                    .npx_fallback_package
-                    .filter(|p| resolved.provider.fallback_npx_package == Some(*p))
-                {
-                    let cli = crate::provider_cli_launch::ProviderCli::Npx {
-                        npx,
-                        package: package.to_owned(),
-                    };
-                    let command = resolved.provider.command;
-                    boxed_await(|| async move {
-                        cli.remove_unfinished_install(
-                            command,
-                            crate::provider_cli_launch::UNFINISHED_INSTALL_GRACE,
-                        )
-                        .await
-                    })
-                    .await;
-                }
+                let (provider, package) = (resolved.provider, resolved.npx_fallback_package);
+                boxed_await(|| remove_unfinished_fallback_install(&provider, npx, package)).await;
             }
         }
         // unsloth spawn gate (spec "Proposed design" §4): before the child
@@ -16308,35 +16249,35 @@ fn push_file_blocks(blocks: &mut Vec<ContentBlock>, file_blocks: Option<&Value>)
 /// Resolved spawn inputs for an agent: the provider config plus the owned model,
 /// cwd, provider binary path (when resolved), and extra env the borrowing
 /// [`SpawnOptions`] reference during a spawn.
-struct ResolvedSpawn {
-    provider: ProviderConfig,
+pub(crate) struct ResolvedSpawn {
+    pub(crate) provider: ProviderConfig,
     /// The selection identity the session runs under
     /// ([`crate::provider_profiles::canonical_selection`]): the canonical
     /// provider id, or the profile reference `<base>@<profileId>` whose
     /// overlay the spawn applies. Process reuse, the model-change notice and
     /// native-session ownership compare this, so a switch between profiles
     /// (or a profile and Default) always starts a fresh process.
-    selection: String,
-    model: Option<String>,
+    pub(crate) selection: String,
+    pub(crate) model: Option<String>,
     /// The session's persisted `reasoningEffort` (PROTOCOL §5.5, Option B),
     /// threaded into `SpawnOptions.reasoning_effort` so the codex spawn path
     /// keeps emitting `-c model_reasoning_effort=…` for sessions whose
     /// compound `{base}/{effort}` model id was split by migration 0080.
-    reasoning_effort: Option<String>,
-    cwd: PathBuf,
-    provider_binary: Option<PathBuf>,
-    extra_env: BTreeMap<String, String>,
+    pub(crate) reasoning_effort: Option<String>,
+    pub(crate) cwd: PathBuf,
+    pub(crate) provider_binary: Option<PathBuf>,
+    pub(crate) extra_env: BTreeMap<String, String>,
     /// When `provider_binary` is None and the provider has a `fallback_npx_package`,
     /// this is the resolved npx path. Otherwise None.
-    npx_fallback_binary: Option<PathBuf>,
+    pub(crate) npx_fallback_binary: Option<PathBuf>,
     /// The package name to pass to npx when `npx_fallback_binary` is set.
-    npx_fallback_package: Option<&'static str>,
+    pub(crate) npx_fallback_package: Option<&'static str>,
     /// Unsloth-managed server endpoint for the `unsloth` provider, filled in
     /// by [`AgentManager::ensure_started`] via
     /// [`crate::unsloth_server::UnslothServerManager::ensure_endpoint`]
     /// before a fresh child spawns. Always `None` for other providers (and
     /// straight out of [`resolve_spawn`], which never starts the server).
-    unsloth_endpoint: Option<intent_providers::UnslothEndpoint>,
+    pub(crate) unsloth_endpoint: Option<intent_providers::UnslothEndpoint>,
 }
 
 /// Exercise the real first-turn resolver without starting a provider process.
@@ -16586,10 +16527,33 @@ fn resolve_spawn(
     )
 }
 
+/// A provider CLI run from its npm fallback package (`OpenCode`, Grok, ...) is
+/// a stub until its install script runs: drop a cached install left
+/// unfinished so this launch installs it again. A no-op for npx-only adapter
+/// packages and launches without a fallback package.
+pub(crate) async fn remove_unfinished_fallback_install(
+    provider: &ProviderConfig,
+    npx: PathBuf,
+    package: Option<&'static str>,
+) {
+    let Some(package) = package.filter(|p| provider.fallback_npx_package == Some(*p)) else {
+        return;
+    };
+    let cli = crate::provider_cli_launch::ProviderCli::Npx {
+        npx,
+        package: package.to_owned(),
+    };
+    cli.remove_unfinished_install(
+        provider.command,
+        crate::provider_cli_launch::UNFINISHED_INSTALL_GRACE,
+    )
+    .await;
+}
+
 /// The provider half of [`resolve_spawn`]: launch configuration and binaries
 /// for `provider_id` (a base id), shared with the scratch adapter that
 /// lists and imports sessions without an agent.
-fn resolve_spawn_parts(
+pub(crate) fn resolve_spawn_parts(
     provider_id: &str,
     selection: String,
     model: Option<String>,
@@ -16984,7 +16948,7 @@ pub(crate) fn test_selection_for_command(command: &str) -> String {
 /// env, Intent wiring, the profile overlay over captured credentials), frozen
 /// to the installed context, which re-asserts the selected executable and
 /// enforced policy.
-fn prepare_installed_launch(
+pub(crate) fn prepare_installed_launch(
     context: &crate::installed_cli::InstalledContext,
     spawn_opts: &SpawnOptions<'_>,
 ) -> Result<intent_acp::spawn::PreparedProvider> {
@@ -17103,7 +17067,7 @@ fn read_provider_path_setting(
 /// transport-host precedence (`configured_auggie_path` /
 /// `resolve_auggie_override`). The gate's fail-fast error recommends
 /// `context.auggiePath`, so the spawn path must honor it.
-fn auggie_explicit_path_setting(
+pub(crate) fn auggie_explicit_path_setting(
     settings: &intent_core::settings_file::SettingsFile,
 ) -> Option<String> {
     settings
