@@ -355,6 +355,25 @@ impl UnslothServerPool {
         }
     }
 
+    /// The endpoint of `repo_id`'s server when one is already running or
+    /// starting; `None` without starting one or making room.
+    pub(crate) async fn join_endpoint(
+        &self,
+        repo_id: &str,
+        unsloth_cli_override: Option<&str>,
+        status: &StatusCallback,
+    ) -> Option<Result<UnslothEndpoint>> {
+        if self.is_shutting_down() {
+            return Some(Err(shutting_down_error()));
+        }
+        let (manager, in_flight) = self.join(repo_id)?;
+        let result = manager
+            .ensure_endpoint(repo_id, unsloth_cli_override, 0, status)
+            .await;
+        drop(in_flight);
+        Some(result)
+    }
+
     /// Make room for `repo_id` and register its (not yet started) manager,
     /// with this call counted in flight.
     async fn admit(

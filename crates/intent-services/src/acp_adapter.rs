@@ -561,7 +561,7 @@ impl AcpAdapterCommand {
     /// Pin the `session/new` `cwd` (and a resolved binary's working
     /// directory; see [`Self::working_dir`]). Callers that leave this unset
     /// get the system temp dir.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn cwd(mut self, dir: PathBuf) -> Self {
         self.cwd = Some(dir);
         self

@@ -692,6 +692,41 @@ mod tests {
         );
     }
 
+    /// A dedicated machine (node mode) runs its backend's quick actions for
+    /// any provider, through the same launch as its agents.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_node_mode_machine_runs_a_quick_action_for_any_provider() {
+        let dir = crate::tests::test_tempdir("intentd-machine-one-shot-");
+        let bin = super::super::tests::reporting_adapter(dir.path(), "opencode", Some("done"));
+        let (_tmp, services) = super::super::tests::services_with_settings(&[(
+            "providers.paths",
+            json!({ "opencode": bin }),
+        )])
+        .await;
+        let reply = services
+            .with_node_mode(true)
+            .machine_one_shot(
+                OneShot {
+                    request_id: uuid::Uuid::nil(),
+                    operation: OneShotOperation::Complete,
+                    input: OneShotInput::Complete(OneShotCompleteInput {
+                        provider_id: "opencode".into(),
+                        prompt: "hi".into(),
+                        system_prompt: None,
+                        model: None,
+                        effort: None,
+                    }),
+                    profile_env: None,
+                    timeout_ms: 30_000,
+                },
+                None,
+            )
+            .await;
+        assert_eq!(reply.outcome, OneShotOutcome::Ok, "{:?}", reply.error);
+        assert_eq!(reply.text.as_deref(), Some("done"));
+    }
+
     /// A machine handed a frame while its own gate is closed (it runs as an
     /// orchestrator itself) refuses without running anything.
     #[tokio::test]

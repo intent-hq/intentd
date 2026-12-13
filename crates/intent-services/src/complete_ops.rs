@@ -11,9 +11,10 @@
 //! path and from [`crate::acp_adapter`] on the ACP path.
 //!
 //! Routing is by effective provider (`derived_default_provider`): auggie runs
-//! the `auggie --print` CLI, claude-code / codex / pi run an ephemeral ACP
-//! session ([`crate::one_shot_acp`]), and anything else — including
-//! unset/undecidable settings and a provider whose adapter cannot be resolved
+//! the `auggie --print` CLI, every other provider runs an ephemeral ACP
+//! session started like its agent sessions ([`crate::provider_launch`],
+//! [`crate::one_shot_acp`]), and unset/undecidable settings or a provider whose
+//! adapter cannot be resolved
 //! — returns `{ available: false, reason }` rather than an error.
 //!
 //! The ACP route is bounded: adapters are claimed from the daemon-wide
@@ -410,8 +411,8 @@ impl Services {
     ///
     /// Routed on the settings-derived effective provider
     /// (`model.defaultProvider`): auggie keeps the existing
-    /// CLI path, claude-code / codex / pi run an ephemeral ACP session, and
-    /// anything else returns `{ available: false, reason }`. Unset/undecidable
+    /// CLI path, every other provider runs an ephemeral ACP session, and an
+    /// adapter that cannot launch returns `{ available: false, reason }`. Unset/undecidable
     /// settings resolve the gate CLOSED: falling through to the first
     /// registered provider would always be auggie and functionally reinstate
     /// the removed hardcoded default (matches FE #759, where unset resolves
@@ -1786,7 +1787,11 @@ rl.on('line', (line) => {
     /// `session/set_config_option`, the opencode config it was started with
     /// and its arguments. `MOCK_REPLY` replaces the report.
     #[cfg(unix)]
-    fn reporting_adapter(dir: &std::path::Path, name: &str, reply: Option<&str>) -> PathBuf {
+    pub(super) fn reporting_adapter(
+        dir: &std::path::Path,
+        name: &str,
+        reply: Option<&str>,
+    ) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let script = dir.join(format!("{name}.mjs"));
         std::fs::write(
@@ -1826,6 +1831,7 @@ readline.createInterface({ input: process.stdin, terminal: false }).on('line', (
         bin
     }
 
+    #[cfg(unix)]
     async fn quick_action_on(
         provider: &str,
         bin: &std::path::Path,

@@ -193,6 +193,16 @@ pub(crate) fn nothing_to_launch_message(provider: &ProviderConfig) -> String {
     }
 }
 
+/// A refusal to launch, shown to the user as the unavailable reason.
+fn refused(error: Error) -> LaunchError {
+    LaunchError::Unavailable(match error {
+        Error::InvalidInput(message) | Error::InvalidParams(message) | Error::Internal(message) => {
+            message
+        }
+        other => other.to_string(),
+    })
+}
+
 /// The provider CLI checks every local launch runs before it spawns (agent
 /// turns, quick actions, session import): the `pi` CLI the pi-acp wrapper
 /// needs, a Grok agent host posing as `cursor-agent`, and a `dsh` that is not
@@ -266,25 +276,25 @@ impl Services {
         &self,
         request: &LaunchRequest<'_>,
     ) -> std::result::Result<LaunchedAdapter, LaunchError> {
-        self.refuse_in_node_mode("starting a provider adapter")?;
         // One gate for every local provider spawn (nodes.md "Orchestrator
-        // mode"): an orchestrator runs providers only on other machines.
+        // mode"): an orchestrator runs providers only on other machines. A
+        // node-mode machine does run them: it serves its backend's quick
+        // actions through here.
         if !self.may_spawn_provider_locally() {
             return Err(Error::OrchestratorMode("starting a provider adapter".into()).into());
         }
-        let slots = crate::acp_adapter::adapter_slots();
-        let slot = slots
-            .acquire(request.slot_wait)
-            .await
-            .ok_or(LaunchError::QueueTimeout {
-                waited: request.slot_wait,
-                limit: slots.limit(),
-            })?;
         let settings = self.effective_settings();
         let selection = crate::provider_profiles::canonical_selection(request.selection);
         let base = intent_providers::base_provider_id(&selection).to_owned();
         let base_config = intent_providers::find_provider(&base)
             .ok_or_else(|| LaunchError::Unavailable(format!("unknown provider: {base}")))?;
+        if let Some(var) = base_config.requires_env_var {
+            if std::env::var_os(var).is_none() {
+                return Err(LaunchError::Unavailable(format!(
+                    "{base}: not enabled on this machine ({var} is not set)"
+                )));
+            }
+        }
         let resolved = crate::agent_manager::resolve_spawn_parts(
             &base,
             selection.clone(),
@@ -301,7 +311,7 @@ impl Services {
                     base_config,
                 )))
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(refused(error)),
         };
         // The npx test seam (`Services::one_shot_npx`): `Some(inner)` pins
         // the npx a launch without a resolved binary runs, so tests reach the
@@ -331,7 +341,8 @@ impl Services {
                 crate::auggie_cli::select_auggie_for_spawn(explicit.as_deref())
             })
             .await
-            .map_err(|e| Error::Internal(format!("auggie version probe task failed: {e}")))??;
+            .map_err(|e| Error::Internal(format!("auggie version probe task failed: {e}")))?
+            .map_err(refused)?;
             resolved.provider_binary = Some(selected);
         }
         // `agy acp` needs agy `MIN_VERSION`+; update an older agy first.
@@ -345,7 +356,7 @@ impl Services {
         if let Some(npx) = resolved.npx_fallback_binary.clone() {
             crate::npx_cli::check_npx_version(&npx)
                 .await
-                .map_err(|e| LaunchError::Unavailable(e.to_string()))?;
+                .map_err(refused)?;
             crate::agent_manager::remove_unfinished_fallback_install(
                 &resolved.provider,
                 npx,
@@ -367,6 +378,10 @@ impl Services {
             let home = crate::provider_profiles::daemon_home();
             crate::agent_manager::local_launch_profile(&profile, home.as_deref())
         });
+        // Unsloth runs on a managed local model server. A launch without an
+        // agent only joins a server already running (or starting) for the
+        // model, within the caller's wait: it never downloads a model or stops
+        // another model's server to make room.
         if resolved.provider.id == "unsloth" {
             let repo_id = resolved.model.clone().ok_or_else(|| {
                 LaunchError::Unavailable(
@@ -376,8 +391,23 @@ impl Services {
             let manager = self.agent_manager().ok_or_else(|| {
                 LaunchError::Unavailable("unsloth: the local model server is unavailable".into())
             })?;
-            resolved.unsloth_endpoint =
-                Some(manager.ensure_unsloth_endpoint(&repo_id, &settings).await?);
+            let endpoint = tokio::time::timeout(
+                request.slot_wait,
+                manager.running_unsloth_endpoint(&repo_id, &settings),
+            )
+            .await
+            .map_err(|_| {
+                LaunchError::Unavailable(format!(
+                    "unsloth: the {repo_id} server did not start in time"
+                ))
+            })?
+            .map_err(refused)?
+            .ok_or_else(|| {
+                LaunchError::Unavailable(format!(
+                    "unsloth: no server is running {repo_id}; start an agent on it first"
+                ))
+            })?;
+            resolved.unsloth_endpoint = Some(endpoint);
         }
         check_provider_cli_for_spawn(
             self,
@@ -385,8 +415,10 @@ impl Services {
             resolved.provider_binary.as_deref(),
             overlay.as_deref(),
         )
-        .await?;
+        .await
+        .map_err(refused)?;
 
+        let mut keep: Vec<Box<dyn std::any::Any + Send + Sync>> = Vec::new();
         let launch_root = tempfile::Builder::new()
             .prefix(intent_core::NPX_LAUNCH_DIR_PREFIX)
             .tempdir()
@@ -402,6 +434,90 @@ impl Services {
         opts.unsloth_endpoint = resolved.unsloth_endpoint.as_ref();
         opts.npx_launch_root = launch_root.as_ref().map(tempfile::TempDir::path);
         opts.node_max_old_space_mb = settings.agents.acp_node_max_old_space_mb;
+        // An installed CLI is selected (and possibly downloaded) before the
+        // adapter slot is taken.
+        let installed =
+            match intent_providers::installed_cli::InstalledCli::for_provider(opts.provider.id) {
+                Some(cli) => {
+                    let context = self
+                        .installed_context(cli, overlay.clone(), &mut keep)
+                        .await
+                        .map_err(refused)?;
+                    let mut prepared =
+                        crate::agent_manager::prepare_installed_launch(&context, &opts)?;
+                    let codex_home = if request.isolate_codex_home
+                        && cli == intent_providers::installed_cli::InstalledCli::Codex
+                    {
+                        let user_home = context.codex_home();
+                        let home = tokio::task::spawn_blocking(move || {
+                            crate::provider_models::isolated_codex_home(user_home.as_deref())
+                        })
+                        .await
+                        .map_err(|_| Error::Internal("codex home isolation task failed".into()))?
+                        .map_err(|e| {
+                            LaunchError::Unavailable(format!(
+                                "codex: failed to create isolated CODEX_HOME: {e}"
+                            ))
+                        })?;
+                        prepared.command.env("CODEX_HOME", home.path());
+                        Some(home)
+                    } else {
+                        None
+                    };
+                    let mut context = context;
+                    let mut prepared = intent_core::caller::spawn_with_current_caller(async move {
+                        let prepared = Arc::new(prepared);
+                        let dependency = crate::codex_diagnostics::process::ProbeDependency::hold(
+                            prepared.clone(),
+                        );
+                        // A confirmed-old installed CLI switches the context to
+                        // Intent's bundled copy; the launch is re-applied below.
+                        context
+                            .select_launch(&prepared.command, Some(dependency))
+                            .await
+                            .map_err(|error| LaunchError::Unavailable(error.to_string()))?;
+                        let mut prepared = Arc::try_unwrap(prepared).map_err(|_| {
+                            Error::Internal(
+                                "installed CLI cleanup still owns the launch directory".into(),
+                            )
+                        })?;
+                        context.apply_selection(&mut prepared.command);
+                        Ok::<_, LaunchError>(prepared)
+                    })
+                    .await
+                    .map_err(|_| {
+                        Error::Internal("installed CLI preparation task failed".into())
+                    })??;
+                    if let Some(home) = codex_home {
+                        prepared.command.env("CODEX_HOME", home.path());
+                        keep.push(Box::new(home));
+                    }
+                    Some(prepared)
+                }
+                None => None,
+            };
+        // A remote machine serving its backend never queues (node-link rule 5).
+        let slot_wait = if crate::acp_adapter::NEVER_QUEUE.try_with(|()| ()).is_ok() {
+            Duration::ZERO
+        } else {
+            request.slot_wait
+        };
+        let slots = crate::acp_adapter::adapter_slots();
+        let slot = slots
+            .acquire(slot_wait)
+            .await
+            .ok_or(LaunchError::QueueTimeout {
+                waited: slot_wait,
+                limit: slots.limit(),
+            })?;
+        // Wait out (and hold off) onboarding's npm cache preparation, as an
+        // agent launch does.
+        if opts.via_npx() {
+            if let Some(guard) = crate::provider_preparation::before_launch(opts.provider.id).await
+            {
+                keep.push(Box::new(guard));
+            }
+        }
         let (note_tx, note_rx) = mpsc::unbounded_channel::<IncomingNotification>();
         let (req_tx, req_rx) = mpsc::unbounded_channel::<IncomingRequest>();
         let hooks = ConnectionHooks {
@@ -414,39 +530,9 @@ impl Services {
                 .unwrap_or_default(),
             ..ConnectionHooks::default()
         };
-        let mut keep: Vec<Box<dyn std::any::Any + Send + Sync>> = Vec::new();
-        let spawned = if let Some(cli) =
-            intent_providers::installed_cli::InstalledCli::for_provider(opts.provider.id)
-        {
-            let mut context = self
-                .installed_context(cli, overlay.clone(), &mut keep)
-                .await?;
-            let mut prepared = crate::agent_manager::prepare_installed_launch(&context, &opts)?;
-            context
-                .select_launch(&prepared.command, None)
-                .await
-                .map_err(|error| Error::InvalidInput(error.to_string()))?;
-            context.apply_selection(&mut prepared.command);
-            if request.isolate_codex_home
-                && cli == intent_providers::installed_cli::InstalledCli::Codex
-            {
-                let user_home = context.codex_home();
-                let home = tokio::task::spawn_blocking(move || {
-                    crate::provider_models::isolated_codex_home(user_home.as_deref())
-                })
-                .await
-                .map_err(|_| Error::Internal("codex home isolation task failed".into()))?
-                .map_err(|e| {
-                    LaunchError::Unavailable(format!(
-                        "codex: failed to create isolated CODEX_HOME: {e}"
-                    ))
-                })?;
-                prepared.command.env("CODEX_HOME", home.path());
-                keep.push(Box::new(home));
-            }
-            intent_acp::spawn::spawn_prepared_provider(&opts, prepared, hooks)
-        } else {
-            spawn_provider(&opts, hooks)
+        let spawned = match installed {
+            Some(prepared) => intent_acp::spawn::spawn_prepared_provider(&opts, prepared, hooks),
+            None => spawn_provider(&opts, hooks),
         }
         .map_err(|e| Error::Internal(format!("spawn provider failed: {e}")))?;
         let extended = opts.via_npx() || resolved.provider.id == intent_providers::dsh::PROVIDER_ID;

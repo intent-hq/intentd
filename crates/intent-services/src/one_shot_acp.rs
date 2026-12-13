@@ -3,7 +3,7 @@
 //! kill the child.
 //!
 //! This is the provider-neutral engine behind `agent.completeOnce` for
-//! providers served by an ACP adapter (claude-code / codex / pi): a quick
+//! providers served by an ACP adapter (every provider but auggie): a quick
 //! action gets a full reply without ever creating a persistent agent session.
 //! The launch description, staged npx-aware timeouts, spawn, exit
 //! observation, and process-group reaping are shared with the model probe via
@@ -500,7 +500,12 @@ pub(crate) async fn drive_one_shot(
             )
             .await
             .map_err(|_| OneShotError::Transport("model selection timed out".into()))?
-            .map_err(|e| OneShotError::Model(e.to_string()))?
+            .map_err(|e| match e {
+                // The provider cannot apply this model: the caller's error.
+                intent_core::Error::InvalidParams(message)
+                | intent_core::Error::InvalidInput(message) => OneShotError::Model(message),
+                other => OneShotError::Transport(other.to_string()),
+            })?
         }
     };
     if let Some(response) = model_response {
