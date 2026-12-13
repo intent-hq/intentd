@@ -167,6 +167,7 @@ impl OutboundSender {
 pub(crate) struct OutboundReceiver {
     pub(crate) priority: mpsc::Receiver<crate::OutboundFrame>,
     pub(crate) bulk: mpsc::Receiver<crate::OutboundFrame>,
+    stashed_bulk: Option<crate::OutboundFrame>,
     priority_open: bool,
     bulk_open: bool,
 }
@@ -177,9 +178,13 @@ impl OutboundReceiver {
     }
     /// Next frame to write, priority lane first. Empties the priority lane
     /// before taking a bulk frame; when both lanes are idle, waits on both
-    /// (biased toward priority). Returns `None` once every sender is dropped
-    /// and both lanes are drained. Cancel-safe: no frame is lost when the
-    /// caller races this against other select arms.
+    /// (biased toward priority). If a sender enqueues on priority and then on
+    /// bulk between polling the two select arms, the post-bulk synchronous
+    /// `priority.try_recv()` check catches the priority frame and stashes the
+    /// bulk frame in FIFO order so cross-lane order (`ACK -> seq-0 -> seq-1+`)
+    /// is never inverted. Returns `None` once every sender is dropped and both
+    /// lanes are drained. Cancel-safe: no frame is lost when the caller races
+    /// this against other select arms.
     pub(crate) async fn recv(&mut self) -> Option<crate::OutboundFrame> {
         self.recv_with_bulk_gate(&mut None).await
     }
@@ -188,12 +193,18 @@ impl OutboundReceiver {
         &mut self,
         gate: &mut Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Option<crate::OutboundFrame> {
+        async fn wait_gate(gate: &mut Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+            match gate {
+                Some(gate) => gate.wait_for(|open| *open).await.is_ok(),
+                None => true,
+            }
+        }
         async fn bulk(
             rx: &mut mpsc::Receiver<crate::OutboundFrame>,
             gate: &mut Option<tokio::sync::watch::Receiver<bool>>,
         ) -> Option<crate::OutboundFrame> {
-            if let Some(gate) = gate {
-                gate.wait_for(|open| *open).await.ok()?;
+            if !wait_gate(gate).await {
+                return None;
             }
             rx.recv().await
         }
@@ -206,6 +217,41 @@ impl OutboundReceiver {
                     Err(mpsc::error::TryRecvError::Disconnected) => self.priority_open = false,
                 }
             }
+            if self.stashed_bulk.is_some() {
+                if self.priority_open {
+                    tokio::select! {
+                        biased;
+                        frame = self.priority.recv() => match frame {
+                            Some(frame) => return Some(frame),
+                            None => self.priority_open = false,
+                        },
+                        open = wait_gate(gate) => {
+                            if !open {
+                                self.stashed_bulk = None;
+                                self.bulk_open = false;
+                                continue;
+                            }
+                            match self.priority.try_recv() {
+                                Ok(frame) => return Some(frame),
+                                Err(mpsc::error::TryRecvError::Empty) => {
+                                    return self.stashed_bulk.take();
+                                }
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    self.priority_open = false;
+                                    return self.stashed_bulk.take();
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if !wait_gate(gate).await {
+                    self.stashed_bulk = None;
+                    self.bulk_open = false;
+                    continue;
+                }
+                return self.stashed_bulk.take();
+            }
             match (self.priority_open, self.bulk_open) {
                 (true, true) => {
                     tokio::select! {
@@ -215,7 +261,25 @@ impl OutboundReceiver {
                             None => self.priority_open = false,
                         },
                         frame = bulk(&mut self.bulk, gate) => match frame {
-                            Some(frame) => return Some(frame),
+                            Some(bulk_frame) => {
+                                // A sender that enqueues on priority and then
+                                // on bulk between polling the two select arms
+                                // is visible in priority now; return priority
+                                // first and keep this bulk frame at the head.
+                                match self.priority.try_recv() {
+                                    Ok(priority_frame) => {
+                                        self.stashed_bulk = Some(bulk_frame);
+                                        return Some(priority_frame);
+                                    }
+                                    Err(mpsc::error::TryRecvError::Empty) => {
+                                        return Some(bulk_frame);
+                                    }
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        self.priority_open = false;
+                                        return Some(bulk_frame);
+                                    }
+                                }
+                            }
                             None => self.bulk_open = false,
                         },
                     }
@@ -255,6 +319,7 @@ pub(crate) fn outbound_channel_with_capacity(
         OutboundReceiver {
             priority: priority_rx,
             bulk: bulk_rx,
+            stashed_bulk: None,
             priority_open: true,
             bulk_open: true,
         },
@@ -4569,10 +4634,26 @@ mod tests {
             .await
         );
 
+        // Wait until both the `{ subscriptionId }` ACK and the spawned
+        // forwarder's seq-0 snapshot are queued on the priority lane while
+        // `"bulk-before"` sits in bulk, then drain through the combined
+        // `rx.recv()` to prove priority overtakes bulk in FIFO order.
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+            async {
+                let p = tx.priority_sender();
+                while p.max_capacity() - p.capacity() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            },
+        )
+        .await
+        .expect("ACK and seq-0 queued on priority lane");
+
         let ack: Value = serde_json::from_str(
             &tokio::time::timeout(
                 intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
-                rx.priority.recv(),
+                rx.recv(),
             )
             .await
             .unwrap()
@@ -4588,7 +4669,7 @@ mod tests {
         let seq0: Value = serde_json::from_str(
             &tokio::time::timeout(
                 intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
-                rx.priority.recv(),
+                rx.recv(),
             )
             .await
             .unwrap()
@@ -4626,7 +4707,7 @@ mod tests {
         assert_eq!(
             tokio::time::timeout(
                 intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
-                rx.bulk.recv(),
+                rx.recv(),
             )
             .await
             .unwrap()
@@ -4636,7 +4717,7 @@ mod tests {
         let delta: Value = serde_json::from_str(
             &tokio::time::timeout(
                 intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
-                rx.bulk.recv(),
+                rx.recv(),
             )
             .await
             .unwrap()
@@ -4652,6 +4733,82 @@ mod tests {
         drop(subs);
         bus.shutdown().await.unwrap();
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn outbound_receiver_preserves_priority_before_bulk_across_gate_and_stash() {
+        let (tx, mut rx) = outbound_channel();
+        // Simulate a stashed bulk frame (as produced when priority + bulk land
+        // between select arm polls) plus a closed bulk gate: priority must
+        // still drain ahead of the stashed bulk frame, and bulk FIFO must keep
+        // the stashed frame ahead of newer bulk frames once the gate opens.
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let mut gate = Some(gate_rx);
+        rx.stashed_bulk = Some("seq-1".to_string().into());
+        tx.send_priority("seq-0".into()).await.unwrap();
+        tx.send_bulk("seq-2".into()).await.unwrap();
+
+        assert_eq!(
+            rx.recv_with_bulk_gate(&mut gate).await.as_deref(),
+            Some("seq-0")
+        );
+
+        // With the gate closed, a new priority frame still preempts stashed_bulk.
+        tx.send_priority("ping-reply".into()).await.unwrap();
+        assert_eq!(
+            rx.recv_with_bulk_gate(&mut gate).await.as_deref(),
+            Some("ping-reply")
+        );
+
+        // Once the gate opens, stashed_bulk ("seq-1") comes out ahead of "seq-2".
+        gate_tx.send(true).unwrap();
+        assert_eq!(
+            rx.recv_with_bulk_gate(&mut gate).await.as_deref(),
+            Some("seq-1")
+        );
+        assert_eq!(
+            rx.recv_with_bulk_gate(&mut gate).await.as_deref(),
+            Some("seq-2")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outbound_receiver_preserves_priority_before_bulk_under_concurrent_senders() {
+        const ITERATIONS: usize = 500;
+        let (tx, mut rx) = outbound_channel();
+        let producer = tokio::spawn(async move {
+            for i in 0..ITERATIONS {
+                tx.send_priority(format!("seq-0:{i}")).await.unwrap();
+                tx.send_bulk(format!("seq-1:{i}")).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut seen_seq0 = vec![false; ITERATIONS];
+        let mut received = 0usize;
+        while received < ITERATIONS * 2 {
+            let frame = tokio::time::timeout(
+                intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+                rx.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if let Some(rest) = frame.strip_prefix("seq-0:") {
+                let idx: usize = rest.parse().unwrap();
+                seen_seq0[idx] = true;
+            } else if let Some(rest) = frame.strip_prefix("seq-1:") {
+                let idx: usize = rest.parse().unwrap();
+                assert!(
+                    seen_seq0[idx],
+                    "cross-lane inversion: seq-1:{idx} arrived before seq-0:{idx}"
+                );
+            } else {
+                panic!("unexpected frame: {frame:?}");
+            }
+            received += 1;
+        }
+        producer.await.unwrap();
     }
 
     #[tokio::test]
