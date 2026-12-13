@@ -2542,8 +2542,8 @@ expect_cargo "-p intent-app -p intent-svc-transfer --lib --bins --tests"
 case_name="test-only module imported by private #[cfg(test)] mod blocks includes those leaf callers"
 reset_repo
 setup_test_only_src
-write crates/intent-services/src/lib.rs $'mod prod;\nmod caller_a;\nmod nested_dir;\n#[cfg(test)]\nmod helper_leaf;\n#[cfg(test)]\nmod helper_shared;\n#[cfg(test)]\nmod helper_pub_caller;\n#[cfg(test)]\nmod helper_lib_used;\n#[cfg(test)]\nmod other_tests;\n#[cfg(test)]\nmod lib_inline {\n    fn f() { crate::helper_lib_used::run(); }\n}'
-write crates/intent-services/src/caller_a.rs $'pub fn prod() {}\n#[cfg(test)]\nmod tests {\n    use crate::helper_leaf::fixture;\n    #[test]\n    fn uses_leaf() { fixture(); }\n}'
+write crates/intent-services/src/lib.rs $'mod prod;\nmod caller_a;\nmod nested_dir;\n#[cfg(test)]\nmod helper_leaf;\n#[cfg(test)]\nmod helper_shared;\n#[cfg(test)]\nmod helper_pub_caller;\n#[cfg(test)]\nmod helper_lib_used;\n#[cfg(test)]\n#[macro_use]\nmod helper_macro_use;\n#[cfg(test)]\nmod helper_macro_export;\n#[cfg(test)]\nmod other_tests;\n#[cfg(test)]\nmod lib_inline {\n    fn f() { crate::helper_lib_used::run(); }\n}'
+write crates/intent-services/src/caller_a.rs $'pub fn prod() {}\n#[cfg(test)]\nmod tests {\n    use crate::helper_leaf::fixture;\n    #[test]\n    fn uses_leaf() { fixture(); fx_use!(); crate::fx_export!(); }\n}'
 write crates/intent-services/src/nested_dir/mod.rs 'pub(crate) mod sub;'
 write crates/intent-services/src/nested_dir/sub.rs $'pub fn work() {}\n#[cfg(test)]\nmod unit {\n    #[test]\n    fn uses_leaf() { crate::helper_leaf::fixture(); }\n}'
 write crates/intent-services/src/prod.rs $'#[cfg(test)]\npub(crate) mod exposed_tests {\n    use crate::helper_pub_caller::f;\n}'
@@ -2552,6 +2552,8 @@ write crates/intent-services/src/helper_leaf.rs 'pub(crate) fn fixture() {}'
 write crates/intent-services/src/helper_shared.rs $'pub(crate) fn setup() {}\n#[test]\nfn helper_self_test() { setup(); }'
 write crates/intent-services/src/helper_pub_caller.rs 'pub(crate) fn f() {}'
 write crates/intent-services/src/helper_lib_used.rs 'pub(crate) fn run() {}'
+write crates/intent-services/src/helper_macro_use.rs 'macro_rules! fx_use { () => {}; }'
+write crates/intent-services/src/helper_macro_export.rs $'#[macro_export]\nmacro_rules! fx_export { () => {}; }'
 commit_all "test-only helper callers"
 g update-ref refs/remotes/origin/main HEAD
 edit crates/intent-services/src/helper_leaf.rs
@@ -2561,9 +2563,10 @@ expect_cargo "-p intent-services --lib -E (binary_id(=intent-services)&test(/^(c
 [[ "$stdout" != *"intent-svc-transfer"* && "$stdout" != *"intent-app"* ]] || fail "$case_name fanned out: $stdout"
 
 # Shared helpers imported at top level of another test file, inside a non-private
-# test module, or referenced from lib.rs widen to whole --lib (still skipping
-# --bins, --tests, and reverse-dependency fan-out).
-for shared in helper_shared helper_pub_caller helper_lib_used; do
+# test module, referenced from lib.rs, or exporting macros via #[macro_use] or
+# #[macro_export] widen to whole --lib (still skipping --bins, --tests, and
+# reverse-dependency fan-out).
+for shared in helper_shared helper_pub_caller helper_lib_used helper_macro_use helper_macro_export; do
   case_name="shared test-only helper ($shared) widens to whole --lib without fan-out"
   g reset -q --hard HEAD
   clear_logs

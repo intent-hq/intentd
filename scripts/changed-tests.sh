@@ -1264,6 +1264,7 @@ if lib_mods is None:
     sys.exit(1)
 
 found_test_only = False
+mod_has_macro_use = False
 mod_decl_indices = set()
 for mod_name, is_inline, _is_pub, attrs, name_idx, _s, _e in lib_mods:
     paths = [p for a in attrs for p in attr_path_values(a)]
@@ -1278,6 +1279,8 @@ for mod_name, is_inline, _is_pub, attrs, name_idx, _s, _e in lib_mods:
             sys.exit(1)
         found_test_only = True
         mod_decl_indices.add(name_idx)
+        if any(("IDENT", "macro_use") in a for a in attrs):
+            mod_has_macro_use = True
 
 if not found_test_only:
     sys.exit(1)
@@ -1341,6 +1344,27 @@ for sub_root in (src_dir, os.path.join(crate_dir, "tests")):
 def emit_whole_lib():
     print(f"{crate}\tlib")
     sys.exit(0)
+
+# Macros exported via #[macro_use] on the mod declaration or #[macro_export]
+# inside the module can be invoked by other unit tests without naming <mod>.
+if mod_has_macro_use:
+    emit_whole_lib()
+target_mod_files = []
+if os.path.isfile(mod_file):
+    target_mod_files.append(mod_file)
+mod_dir = os.path.normpath(os.path.join(src_dir, mod))
+if os.path.isdir(mod_dir):
+    for walk_dir, _, filenames in os.walk(mod_dir):
+        for fname in filenames:
+            if fname.endswith(".rs"):
+                target_mod_files.append(os.path.join(walk_dir, fname))
+for tfpath in target_mod_files:
+    with open(tfpath, encoding="utf-8", errors="replace") as fh:
+        ttext = fh.read()
+    if "macro_export" in ttext:
+        ttoks = tokenize(ttext)
+        if ttoks is None or any(t == ("IDENT", "macro_export") for t in ttoks):
+            emit_whole_lib()
 
 # Any use of <mod> inside lib.rs itself (outside its mod declaration) widens to --lib.
 for i, tok in enumerate(lib_tokens):
