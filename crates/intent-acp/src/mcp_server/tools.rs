@@ -472,7 +472,7 @@ Namespaces (index — full signatures in API below):
   ws.help(namespace?) — index or namespace docs
   ws.workspace.* — info, title, status
   ws.rpc.* — any daemon JSON-RPC (preferred; changes need approval)
-  ws.app.* — agents, chats, mcp, proposal, settings, specialists, ui, workspaces (workspace labels: listLabels, setLabel)
+  ws.app.* — agents, chats, mcp, proposal, settings, specialists, ui, workspaces
   ws.app.question.* — ask the user questions
   ws.note.* — notes; the spec is note id "spec"
   ws.comment.* — note comment threads
@@ -544,8 +544,6 @@ API:
   ws.app.ui.navigate(route, { highlightId?, durationMs? }?) → { ok, route, workspaceId, highlightId?, durationMs? }  // Navigate the app UI via the renderer router. If highlightId is omitted, the URL hash is used when present.
   ws.app.ui.highlight(id, { durationMs? }?) → { ok, id, workspaceId, durationMs? }  // Pulse a registered highlight target using the UI highlight system.
   ws.app.ui.targets() → [{ id, label, route, tab, category, description, dynamic?, idPattern?, hashAliases?, scrollSelector?, highlightSelector? }]  // Discover typed app UI targets and highlight ID patterns.
-  ws.app.workspaces.listLabels({ backend? }?) → { backend, labels }  // Start here for Bench groups or workspace labels. Returns distinct { label, count } entries including archived workspaces and pinned. Defaults to local. For other requested machines use ws.rpc.backends() and call once per backend id. Labels are separate from tags.
-  ws.app.workspaces.setLabel(id, label, { backend? }?) → pending-approval  // Assistant only. Uses ws.rpc.call for workspace.update. Wait for approval before claiming success. Replaces the workspace label, including pinned. Pass null to clear. Discover names with ws.app.workspaces.listLabels() and filter via {filter:{label}}. Labels are distinct from tags.
   ws.app.workspaces.archive(id) → ProposalCard  // Assistant workspace only. Proposes archive of a single workspace via ws.app.proposal.show; the user confirms before applying.
   ws.app.workspaces.bulkArchive(ids) → ProposalCard  // Assistant workspace only. Proposes bulk archive via ws.app.proposal.show.
   ws.app.workspaces.bulkDelete(ids) → ProposalCard  // Assistant workspace only. Proposes bulk delete via ws.app.proposal.show.
@@ -554,7 +552,7 @@ API:
   ws.app.workspaces.delete(id) → ProposalCard  // Assistant workspace only. Proposes delete of a single workspace via ws.app.proposal.show; the user confirms before applying.
   ws.app.workspaces.get(id) → workspace  // Assistant workspace only. Get one workspace metadata summary.
   ws.app.workspaces.transfer(id, { destination? }?) → ProposalCard  // Assistant workspace only. Proposes a project transfer to another device; reads metadata and transfer warnings without exporting or stopping agents. `destination` is a saved device name or connection ID hint; omit it to let the user choose. The desktop shows the actual source and destination for approval or cancellation. After approval, agents stop for export; success archives the source without restarting agents on the destination.
-  ws.app.workspaces.list({ filter?, sort? }) → workspaces[]  // Assistant workspace only. Cross-workspace metadata list with query/status/repository/tags/label filtering; retired only via filter.includeRetired.
+  ws.app.workspaces.list({ filter?, sort? }) → workspaces[]  // Assistant workspace only. Cross-workspace metadata list with query/status/repository/tags filtering; retired only via filter.includeRetired.
   ws.app.workspaces.search(query | { query?, pr?, repository?, includeRetired?, limit? }) → { matches: [{ id, title, branch, status, archived, updatedAt, repository, repositoryPath, matchedOn, pullRequests?, notes?, link, markdownLink }], truncated }  // Assistant workspace only. Find workspaces in ANY repository by free text (title, branch, status, tags, PR titles, then note text) and/or a PR (`123`, `#123`, `owner/repo#123`, or URL; a bare number matches every repository). `repository: "owner/name"` narrows to one repo. Defaults to 20 results, max 100.
   ws.app.workspaces.open(id, { openInNewWindow? }?) → { ok, queued }  // Assistant workspace only. Opens a workspace through workspace-operations-saga. Pass `{ openInNewWindow: true }` to open in a new window.
 
@@ -1195,10 +1193,7 @@ pub(crate) fn workspace_api_description_for_bridge(
                 !line.starts_with("ws.workspace.proposeSibling(")
                     && !line.starts_with("ws.workspace.applyProposal(")
                     && !line.starts_with("ws.rpc.")
-                    && !line.starts_with("ws.app.workspaces.listLabels(")
-                    && !line.starts_with("ws.app.workspaces.setLabel(")
             })
-            .map(|line| line.trim_end_matches(" (workspace labels: listLabels, setLabel)"))
             .collect::<Vec<_>>()
             .join("\n"),
     )
@@ -1447,9 +1442,16 @@ pub(super) fn help_index(
         .take_while(|l| !l.trim().is_empty())
         .collect();
     let mut out = block.join("\n");
+    if is_chief && !is_sub_agent {
+        out.push_str("\n  Workspace labels — ws.help(\"labels\") for listLabels and setLabel");
+    }
     out.push_str("\n\nCall ws.help(\"<namespace>\") for one namespace's full signatures.");
     out
 }
+
+// Keep label discovery in runtime help so frozen session descriptions stay byte-identical.
+const LABEL_HELP: &str = "  ws.app.workspaces.listLabels({ backend? }?) → { backend, labels }  // Start here for Bench groups or workspace labels. Returns distinct { label, count } entries including archived workspaces and pinned. Defaults to local. For other requested machines use ws.rpc.backends() and call once per backend id. Labels are separate from tags.
+  ws.app.workspaces.setLabel(id, label, { backend? }?) → pending-approval  // Assistant only. Uses ws.rpc.call for workspace.update. Wait for approval before claiming success. Replaces the workspace label, including pinned. Pass null to clear. Discover names with ws.app.workspaces.listLabels() and filter via {filter:{label}}. Labels are distinct from tags.";
 
 /// `ws.help("<namespace>")` — one namespace's full doc lines, cut verbatim
 /// from the assembled description (every indent-2 `ws.<ns>.` method line plus
@@ -1479,15 +1481,7 @@ pub(super) fn help_namespace(
         if !is_chief || is_sub_agent {
             return Err("Workspace label helpers require the top-level Assistant".into());
         }
-        return Ok(desc
-            .lines()
-            .filter(|line| {
-                let line = line.trim_start();
-                line.starts_with("ws.app.workspaces.listLabels(")
-                    || line.starts_with("ws.app.workspaces.setLabel(")
-            })
-            .collect::<Vec<_>>()
-            .join("\n"));
+        return Ok(LABEL_HELP.into());
     }
     if !ns.is_empty() {
         // Direct calls like `ws.help(...)` are documented without a trailing
@@ -1496,7 +1490,16 @@ pub(super) fn help_namespace(
         let call_prefix = format!("ws.{ns}(");
         let mut lines: Vec<&str> = Vec::new();
         let mut in_segment = false;
-        for line in desc.lines().skip_while(|l| !l.starts_with("API:")) {
+        let labels = if is_chief && !is_sub_agent {
+            LABEL_HELP
+        } else {
+            ""
+        };
+        for line in desc
+            .lines()
+            .skip_while(|l| !l.starts_with("API:"))
+            .chain(labels.lines())
+        {
             let trimmed = line.trim_start();
             let indent = line.len() - trimmed.len();
             if indent == 2 && trimmed.starts_with("ws.") {
@@ -3118,6 +3121,16 @@ mod tests {
         let help = help_namespace(true, &features, false, "labels").unwrap();
         assert!(help.contains("workspaces.listLabels("));
         assert!(help.contains("workspaces.setLabel("));
+        for ns in ["app", "app.workspaces", "app.workspaces.listLabels"] {
+            assert!(help_namespace(true, &features, false, ns)
+                .unwrap()
+                .contains("workspaces.listLabels("));
+        }
+        assert!(!help_index(true, &features, true).contains("listLabels"));
+        assert!(
+            !super::workspace_api_description_for_bridge(true, &features, false)
+                .contains("listLabels")
+        );
         assert!(help_namespace(false, &features, false, "labels").is_err());
         let delegated = super::workspace_api_description_for_bridge(true, &features, true);
         assert!(!delegated.contains("listLabels"));
