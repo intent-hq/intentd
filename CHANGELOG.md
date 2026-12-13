@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.454] - 2026-12-13
+
+### 🚀 Features
+
+- *(remote)* Add per-runner placement roles (auto, overflow, onRequest) ([#4432](https://github.com/intent-hq/intentd/pull/4432))
+
+
 ## [0.11.453] - 2026-12-13
 
 ### 🚀 Features
