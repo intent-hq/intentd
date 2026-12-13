@@ -527,7 +527,11 @@ impl Services {
         };
         if has_local_attachment {
             let missing_on_home = match &result {
-                Err(error) => error.code == -32602,
+                Err(error) => {
+                    error.code == -32602
+                        || (error.code == -32603
+                            && matches!(method, "file.read" | "file.readChunk" | "file.stat"))
+                }
                 Ok(val) if method == "file.exists" => {
                     val.get("exists").and_then(Value::as_bool) == Some(false)
                 }

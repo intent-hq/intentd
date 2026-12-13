@@ -14650,6 +14650,85 @@ fn cleanup_detached_worktree(trash: &Path) -> bool {
     true
 }
 
+impl Services {
+    /// Best-effort rollback of filesystem artifacts created before
+    /// `insert_workspace_with_auto_commit` (for example when a pre-insert
+    /// `importSession` adapter call fails): detaches a provisioned git
+    /// worktree (and deletes its auto-generated branch) or standalone CoW/direct
+    /// checkout, removes the empty workspace directory, or removes a freshly
+    /// created empty plain folder. Never touches `skip_worktree`, remote, or
+    /// existing plain folders.
+    async fn cleanup_uninserted_workspace_checkout(
+        &self,
+        ws: &Workspace,
+        branch_auto_generated: bool,
+        created_plain_folder: bool,
+        plain_target: Option<&plain_folder::PlainFolderTarget>,
+    ) {
+        if let (true, Some(plain_folder::PlainFolderTarget::New(path))) =
+            (created_plain_folder, plain_target)
+        {
+            let _ = std::fs::remove_dir(path);
+            return;
+        }
+        if ws.skip_worktree || ws.is_remote || ws.plain_folder {
+            return;
+        }
+        let Some(wt_str) = ws.worktree_path.as_deref() else {
+            return;
+        };
+        let worktree = PathBuf::from(wt_str);
+        let is_standalone = matches!(
+            ws.checkout_mode,
+            Some(intent_core::CheckoutMode::Cow | intent_core::CheckoutMode::Direct)
+        );
+        let repo_dir = ws
+            .repository_path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| worktree.clone());
+        let branch = ws.branch.clone();
+        let wt_for_lock = worktree.clone();
+        let repo_for_lock = repo_dir.clone();
+        let trash = self
+            .worktree_locks
+            .with_lock(&repo_dir, move || async move {
+                let task = tokio::task::spawn_blocking(move || {
+                    if is_standalone {
+                        cleanup_workspace_cow_checkout_locked(&wt_for_lock).0
+                    } else {
+                        cleanup_workspace_worktree_locked(
+                            &repo_for_lock,
+                            &wt_for_lock,
+                            &branch,
+                            branch_auto_generated,
+                        )
+                        .0
+                    }
+                });
+                task.await.ok().flatten()
+            })
+            .await;
+        if let Some(trash_path) = trash {
+            let _ = tokio::task::spawn_blocking(move || {
+                cleanup_detached_worktree(&trash_path);
+            })
+            .await;
+            if let Some(parent) = worktree.parent().map(Path::to_path_buf) {
+                let _ = self
+                    .worktree_locks
+                    .with_lock(&repo_dir, move || async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = std::fs::remove_dir(&parent);
+                        })
+                        .await;
+                    })
+                    .await;
+            }
+        }
+    }
+}
+
 /// Startup sweep for orphaned worktree trash directories (monorepo#473). If
 /// the daemon crashes or restarts between the locked detach rename (which
 /// moved the checkout to a `*.deleting-*` sibling trash path) and the
@@ -24391,36 +24470,6 @@ impl WorkspaceApi for Services {
                             explicit_initial_checkout,
                         );
                     }
-                    // Optional in-place source branch pull (§5.1,
-                    // `workspaceCreateAtomic: 1`): runs pre-insert so a pull
-                    // conflict leaves no workspace row behind.
-                    if input.pull_source_branch == Some(true)
-                        && input.skip_isolation == Some(true)
-                        && plain_target.is_none()
-                        && !input.is_new_repo.unwrap_or(false)
-                    {
-                        let pull_repo = input
-                            .repository_path
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|p| !p.is_empty())
-                            .map(str::to_string);
-                        let pull_branch = input
-                            .branch
-                            .as_deref()
-                            .or(input.base_ref.as_deref())
-                            .map(str::trim)
-                            .filter(|b| !b.is_empty())
-                            .map(str::to_string);
-                        if let (Some(repo), Some(branch)) = (pull_repo, pull_branch) {
-                            if Path::new(&repo).join(".git").exists() {
-                                boxed_await(|| {
-                                    services.pull_source_branch_for_create(&repo, &branch)
-                                })
-                                .await?;
-                            }
-                        }
-                    }
                     // Kept alongside the resolved parent below: the known-repo
                     // registration hook checks BOTH roots (a configured
                     // `worktreesLocation` may differ from the boot root, and a
@@ -24435,6 +24484,43 @@ impl WorkspaceApi for Services {
                         workspaces_root_pinned,
                         &worktrees_location,
                     )?;
+                    // Optional in-place source branch pull (§5.1,
+                    // `workspaceCreateAtomic: 1`): runs after parent/plain-folder
+                    // pre-side-effect checks and before insert so a pull conflict
+                    // leaves no workspace row behind.
+                    if input.pull_source_branch == Some(true)
+                        && input.skip_isolation == Some(true)
+                        && plain_target.is_none()
+                        && !input.is_new_repo.unwrap_or(false)
+                    {
+                        let pull_repo = input
+                            .repository_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .map(str::to_string);
+                        let pull_branch = input
+                            .branch
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|b| !b.is_empty())
+                            .or_else(|| {
+                                input
+                                    .base_ref
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|b| !b.is_empty())
+                            })
+                            .map(str::to_string);
+                        if let (Some(repo), Some(branch)) = (pull_repo, pull_branch) {
+                            if Path::new(&repo).join(".git").exists() {
+                                boxed_await(|| {
+                                    services.pull_source_branch_for_create(&repo, &branch)
+                                })
+                                .await?;
+                            }
+                        }
+                    }
                     // Workspace id derivation (TS `generateLocalSlug` parity):
                     // slug from the initial-agent prompt when possible, else a
                     // random adjective-animal pair; uniquified with a `-N`
@@ -25985,24 +26071,30 @@ impl WorkspaceApi for Services {
                     }
                     // Session import (§5.1 `importSession`): run the provider
                     // adapter against the provisioned checkout BEFORE the row
-                    // insert so a missing session strands no workspace row.
+                    // insert so a missing session strands no workspace row or
+                    // provisioned worktree/branch on disk.
                     let imported_session_data = match planned_import_session {
                         Some((import_req, prompt, _)) => {
-                            let worktree = crate::git_ops::worktree_path(&ws)
+                            let worktree = match crate::git_ops::worktree_path(&ws)
                                 .filter(|p| p.is_dir())
-                                .ok_or_else(|| {
-                                    if let (
-                                        true,
-                                        Some(plain_folder::PlainFolderTarget::New(path)),
-                                    ) = (created_plain_folder, plain_target.as_ref())
-                                    {
-                                        let _ = std::fs::remove_dir(path);
-                                    }
-                                    Error::InvalidParams(
+                            {
+                                Some(path) => path,
+                                None => {
+                                    boxed_await(|| {
+                                        services.cleanup_uninserted_workspace_checkout(
+                                            &ws,
+                                            branch_auto_generated,
+                                            created_plain_folder,
+                                            plain_target.as_ref(),
+                                        )
+                                    })
+                                    .await;
+                                    return Err(Error::InvalidParams(
                                         "importSession: workspace has no checkout folder to import into"
                                             .into(),
-                                    )
-                                })?;
+                                    ));
+                                }
+                            };
                             let imported = match boxed_await(|| {
                                 services.run_import_session_adapter(
                                     &import_req.provider,
@@ -26014,13 +26106,15 @@ impl WorkspaceApi for Services {
                             {
                                 Ok(imported) => imported,
                                 Err(e) => {
-                                    if let (
-                                        true,
-                                        Some(plain_folder::PlainFolderTarget::New(path)),
-                                    ) = (created_plain_folder, plain_target.as_ref())
-                                    {
-                                        let _ = std::fs::remove_dir(path);
-                                    }
+                                    boxed_await(|| {
+                                        services.cleanup_uninserted_workspace_checkout(
+                                            &ws,
+                                            branch_auto_generated,
+                                            created_plain_folder,
+                                            plain_target.as_ref(),
+                                        )
+                                    })
+                                    .await;
                                     return Err(e);
                                 }
                             };

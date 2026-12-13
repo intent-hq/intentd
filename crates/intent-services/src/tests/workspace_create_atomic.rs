@@ -281,12 +281,23 @@ impl RemoteLaunchPort for FakeRemote {
         intent_core::Result<std::result::Result<Value, intent_core::node_link::HomeCallError>>,
     > {
         self.home_calls.lock().unwrap().push(method.to_owned());
+        let method = method.to_owned();
         Box::pin(async move {
-            Ok(Err(intent_core::node_link::HomeCallError {
-                code: -32602,
-                message: "unknown attachment id".into(),
-                data: None,
-            }))
+            match method.as_str() {
+                "file.read" | "file.readChunk" | "file.stat" => {
+                    Ok(Err(intent_core::node_link::HomeCallError {
+                        code: -32603,
+                        message: "path not found".into(),
+                        data: None,
+                    }))
+                }
+                "file.exists" => Ok(Ok(json!({ "exists": false }))),
+                _ => Ok(Err(intent_core::node_link::HomeCallError {
+                    code: -32602,
+                    message: "unknown attachment id".into(),
+                    data: None,
+                })),
+            }
         })
     }
 
@@ -976,5 +987,381 @@ async fn workspace_create_pull_source_branch_updates_in_place_repo_and_reports_p
     assert_eq!(
         after_count, before_count,
         "pull-failed must not persist a workspace row"
+    );
+
+    // Blank/whitespace branch falls back to baseRef when pulling.
+    let fix_remote_st = std::process::Command::new("git")
+        .args([
+            "remote",
+            "set-url",
+            "origin",
+            &bare_dir.path().to_string_lossy(),
+        ])
+        .current_dir(&fx.repo_path)
+        .status()
+        .expect("restore origin");
+    assert!(fix_remote_st.success());
+    std::fs::write(other_dir.path().join("pulled-2.txt"), "from-base-ref\n").expect("write");
+    for args in [
+        vec!["add", "pulled-2.txt"],
+        vec!["commit", "-m", "feat: second upstream commit"],
+        vec!["push", "origin", &fx.branch],
+    ] {
+        let st = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(other_dir.path())
+            .status()
+            .expect("git cmd");
+        assert!(st.success(), "cmd failed: {args:?}");
+    }
+    let _res2 = fx
+        .svc
+        .create_workspace(
+            WorkspaceCreate {
+                repository_path: Some(fx.repo_path.to_string_lossy().into_owned()),
+                branch: Some("   ".into()),
+                base_ref: Some(fx.branch.clone()),
+                skip_isolation: Some(true),
+                pull_source_branch: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("blank branch falls back to baseRef for pullSourceBranch");
+    assert!(fx.repo_path.join("pulled-2.txt").exists());
+}
+
+#[intent_test_macros::daemon_test]
+async fn workspace_create_orchestrator_machine_home_falls_back_on_32603_and_exists_false() {
+    let remote = Arc::new(FakeRemote {
+        cloud_home: false,
+        ..Default::default()
+    });
+    let fx = make_fixture(Some(remote.clone()), true).await;
+    let cache_repo =
+        intent_git::repo_cache::cache_root_for(fx.root.path()).join("owner/machine-demo");
+    std::fs::create_dir_all(&cache_repo).expect("mkdir cache");
+    let branch = seed_repo(&cache_repo);
+
+    let res = fx
+        .svc
+        .create_workspace(
+            WorkspaceCreate {
+                repository_path: Some(cache_repo.to_string_lossy().into_owned()),
+                base_ref: Some(branch),
+                initial_agent: Some(WorkspaceCreateInitialAgent {
+                    prompt: Some("Machine home with attachment".into()),
+                    placement: Some(AgentPlacement {
+                        target: Some(intent_core::placement::PlacementTarget::Remote),
+                        ..Default::default()
+                    }),
+                    attachments: Some(vec![WorkspaceCreateAttachment {
+                        kind: WorkspaceCreateAttachmentKind::File,
+                        file_name: "spec.txt".into(),
+                        mime_type: Some("text/plain".into()),
+                        data: Some(b64(b"machine attachment")),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("orchestrator machine home create");
+
+    let agent = res.initial_agent.expect("initial agent");
+    let att_id = agent["fileBlocks"][0]["attachmentId"]
+        .as_str()
+        .expect("attachmentId");
+
+    // Machine home has node_id == Some("node-1"): home returns -32603 for
+    // file.read/file.readChunk/file.stat, { exists: false } for file.exists,
+    // and -32602 for file.getAttachmentInfo — every one must fall back to None
+    // (orchestrator local copy).
+    for method in ["file.read", "file.readChunk", "file.stat", "file.exists"] {
+        let mut params = Map::new();
+        params.insert("workspaceId".into(), json!(res.workspace.id.0));
+        params.insert("path".into(), json!(".intent/attachments/spec.txt"));
+        assert!(
+            fx.svc.home_route(method, &params).await.is_none(),
+            "{method} on machine home missing attachment must fall back to orchestrator"
+        );
+    }
+    let mut info_params = Map::new();
+    info_params.insert("workspaceId".into(), json!(res.workspace.id.0));
+    info_params.insert("attachmentId".into(), json!(att_id));
+    assert!(
+        fx.svc
+            .home_route("file.getAttachmentInfo", &info_params)
+            .await
+            .is_none(),
+        "file.getAttachmentInfo on machine home missing row must fall back to orchestrator"
+    );
+    assert_eq!(remote.home_calls.lock().unwrap().len(), 5);
+}
+
+#[intent_test_macros::daemon_test]
+async fn workspace_create_foreign_principal_cannot_reclaim_or_probe_expired_upload() {
+    let fx = make_fixture(None, false).await;
+    let payload = b"secret-owner-bytes";
+    let sha = sha256_hex(payload);
+    let owner_a = Caller::Wire {
+        principal_id: PrincipalId("principal-a".into()),
+        host_role: HostRole::Owner,
+    };
+    let owner_b = Caller::Wire {
+        principal_id: PrincipalId("principal-b".into()),
+        host_role: HostRole::Member,
+    };
+
+    let begun = with_caller(
+        owner_a.clone(),
+        fx.svc.file_workspace_create_upload_begin(
+            "secret.bin".into(),
+            payload.len() as u64,
+            sha,
+            None,
+        ),
+    )
+    .await
+    .expect("begin upload");
+    let upload_id = begun["uploadId"].as_str().expect("uploadId").to_owned();
+
+    // Force the session to look expired by pushing last_activity far in the past.
+    if let Some(session) = fx
+        .svc
+        .attachment_uploads
+        .lock()
+        .unwrap()
+        .get_mut(&upload_id)
+    {
+        session.last_activity = tokio::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(3600))
+            .unwrap_or_else(tokio::time::Instant::now);
+    }
+
+    // Foreign principal must get generic "no workspace-create upload in progress"
+    // rather than "expired" and must not reclaim owner_a's session.
+    let err = match with_caller(owner_b, fx.svc.workspace_create_upload_claim(&upload_id)).await {
+        Err(err) => err,
+        Ok(_) => panic!("foreign principal must not probe expired upload"),
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("no workspace-create upload in progress"),
+        "expected generic unknown-upload error, got: {msg}"
+    );
+    assert!(
+        !msg.contains("expired"),
+        "must not leak expiry to foreign principal: {msg}"
+    );
+}
+
+fn attach_test_manager(svc: &Services) -> Arc<crate::AgentManager> {
+    let bus = crate::EventBus::new(svc.store.clone());
+    let mgr = Arc::new(crate::AgentManager::new(
+        svc.clone(),
+        Arc::new(crate::BusEventSink::new(bus)),
+        2,
+    ));
+    svc.attach_agent_manager(&mgr);
+    mgr
+}
+
+#[intent_test_macros::daemon_test]
+async fn workspace_create_failed_import_session_cleans_up_provisioned_worktree_and_branch() {
+    let fx = make_fixture(None, false).await;
+    let _mgr = attach_test_manager(&fx.svc);
+    let branches_before: Vec<String> = {
+        let repo = git2::Repository::open(&fx.repo_path).expect("open");
+        repo.branches(Some(git2::BranchType::Local))
+            .expect("branches")
+            .filter_map(|b| {
+                b.ok()
+                    .and_then(|(br, _)| br.name().ok().flatten().map(str::to_owned))
+            })
+            .collect()
+    };
+
+    // Preflight passes (`auggie` points to `/bin/sh` and AgentManager is
+    // attached), so git worktree + auto-generated branch are provisioned before
+    // `run_import_session_adapter` fails — cleanup must leave zero orphans.
+    let err = fx
+        .svc
+        .create_workspace(
+            WorkspaceCreate {
+                repository_path: Some(fx.repo_path.to_string_lossy().into_owned()),
+                base_ref: Some(fx.branch.clone()),
+                import_session: Some(Box::new(WorkspaceCreateImportSession {
+                    provider: "auggie".into(),
+                    session_id: "00000000-0000-0000-0000-000000000000".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("failed adapter import must fail workspace.create");
+    let _ = err;
+
+    assert_nothing_created(&fx).await;
+
+    // No worktree registration or auto-generated branch left behind in source repo.
+    let repo = git2::Repository::open(&fx.repo_path).expect("open");
+    assert!(
+        repo.worktrees().expect("worktrees").is_empty(),
+        "failed importSession must prune provisioned worktree registration"
+    );
+    let branches_after: Vec<String> = repo
+        .branches(Some(git2::BranchType::Local))
+        .expect("branches")
+        .filter_map(|b| {
+            b.ok()
+                .and_then(|(br, _)| br.name().ok().flatten().map(str::to_owned))
+        })
+        .collect();
+    assert_eq!(
+        branches_after, branches_before,
+        "failed importSession must delete auto-generated branch"
+    );
+
+    // No leftover workspace directories under workspaces_root.
+    let entries: Vec<_> = std::fs::read_dir(fx.root.path())
+        .expect("read_dir")
+        .filter_map(std::result::Result::ok)
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "failed importSession must remove provisioned workspace dir, found: {entries:?}"
+    );
+}
+
+#[intent_test_macros::daemon_test]
+async fn workspace_create_rejects_mixed_existing_image_refs_and_new_image_attachments_over_cap() {
+    let fx = make_fixture(None, false).await;
+
+    // Seed an existing workspace with a 20 MiB registered image attachment.
+    let existing = fx
+        .svc
+        .create_workspace(
+            WorkspaceCreate {
+                repository_path: Some(fx.repo_path.to_string_lossy().into_owned()),
+                base_ref: Some(fx.branch.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("seed workspace");
+
+    let twenty_mib = 20 * 1024 * 1024_usize;
+    let fifteen_mib = 15 * 1024 * 1024_usize;
+    let tmp = crate::test_support::test_tempdir("intentd-atomic-img-cap-");
+    let existing_img = tmp.path().join("existing.png");
+    let new_img = tmp.path().join("new.png");
+    std::fs::File::create(&existing_img)
+        .expect("create 20MiB")
+        .set_len(twenty_mib as u64)
+        .expect("set_len 20MiB");
+    std::fs::File::create(&new_img)
+        .expect("create 15MiB")
+        .set_len(fifteen_mib as u64)
+        .expect("set_len 15MiB");
+
+    let placed = fx
+        .svc
+        .file_place_attachment(
+            existing.workspace.id.clone(),
+            "existing.png".into(),
+            None,
+            Some(existing_img.to_string_lossy().into_owned()),
+            Some("image/png".into()),
+            None,
+        )
+        .await
+        .expect("place 20MiB image");
+    let existing_att_id = placed["attachmentId"].as_str().expect("attachmentId");
+    let existing_blocks = json!([{
+        "type": "image",
+        "attachmentId": existing_att_id,
+        "mimeType": "image/png",
+    }]);
+
+    let before_count = fx
+        .store
+        .list_workspaces(WorkspaceListFilter::ALL)
+        .await
+        .expect("list before")
+        .len();
+
+    // 1. initialAgent: 20 MiB ref + 15 MiB attachment = 35 MiB > 30 MiB cap -> -32602 pre-side-effect.
+    let err_initial = fx
+        .svc
+        .create_workspace(
+            WorkspaceCreate {
+                repository_path: Some(fx.repo_path.to_string_lossy().into_owned()),
+                base_ref: Some(fx.branch.clone()),
+                initial_agent: Some(WorkspaceCreateInitialAgent {
+                    prompt: Some("Mixed images".into()),
+                    image_blocks: Some(existing_blocks.clone()),
+                    attachments: Some(vec![WorkspaceCreateAttachment {
+                        kind: WorkspaceCreateAttachmentKind::Image,
+                        file_name: "new.png".into(),
+                        mime_type: Some("image/png".into()),
+                        source_path: Some(new_img.to_string_lossy().into_owned()),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("mixed initialAgent images exceeding 30 MiB must fail");
+    assert_eq!(err_initial.code(), -32602, "{err_initial:?}");
+
+    // 2. importSession: same 20 MiB ref + 15 MiB attachment -> -32602 pre-side-effect.
+    let _mgr = attach_test_manager(&fx.svc);
+    let err_import = fx
+        .svc
+        .create_workspace(
+            WorkspaceCreate {
+                repository_path: Some(fx.repo_path.to_string_lossy().into_owned()),
+                base_ref: Some(fx.branch.clone()),
+                import_session: Some(Box::new(WorkspaceCreateImportSession {
+                    provider: "auggie".into(),
+                    session_id: "00000000-0000-0000-0000-000000000000".into(),
+                    image_blocks: Some(existing_blocks),
+                    attachments: Some(vec![WorkspaceCreateAttachment {
+                        kind: WorkspaceCreateAttachmentKind::Image,
+                        file_name: "new.png".into(),
+                        mime_type: Some("image/png".into()),
+                        source_path: Some(new_img.to_string_lossy().into_owned()),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("mixed importSession images exceeding 30 MiB must fail");
+    assert_eq!(err_import.code(), -32602, "{err_import:?}");
+
+    let after_count = fx
+        .store
+        .list_workspaces(WorkspaceListFilter::ALL)
+        .await
+        .expect("list after")
+        .len();
+    assert_eq!(
+        after_count, before_count,
+        "mixed image cap rejection must not persist any workspace"
     );
 }

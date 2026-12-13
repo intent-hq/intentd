@@ -1686,6 +1686,34 @@ impl Services {
         &self,
         upload_id: &str,
     ) -> Result<WorkspaceCreateUploadClaim> {
+        // Check ownership and purpose before expiry reclamation so a foreign
+        // principal passing another user's expired uploadId cannot learn it
+        // existed or reclaim it.
+        {
+            let uploads = self
+                .attachment_uploads
+                .lock()
+                .expect("attachment upload registry poisoned");
+            let session = uploads.get(upload_id).ok_or_else(|| {
+                Error::InvalidParams(format!(
+                    "no workspace-create upload in progress: {upload_id}"
+                ))
+            })?;
+            match &session.purpose {
+                UploadPurpose::WorkspaceCreate { owner_principal_id }
+                    if workspace_create_upload_owner_matches(owner_principal_id.as_deref()) => {}
+                UploadPurpose::WorkspaceCreate { .. } => {
+                    return Err(Error::InvalidParams(format!(
+                        "no workspace-create upload in progress: {upload_id}"
+                    )));
+                }
+                _ => {
+                    return Err(Error::InvalidParams(format!(
+                        "upload {upload_id} is not a workspace-create upload"
+                    )));
+                }
+            }
+        }
         self.reclaim_upload_if_expired(upload_id).await?;
         let (staging_dir, declared_size, declared_sha, mime_type, seqs) = {
             let mut uploads = self

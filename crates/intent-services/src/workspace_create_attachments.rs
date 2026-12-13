@@ -94,6 +94,16 @@ impl Services {
         let mut items = Vec::with_capacity(raw.len());
         let mut seen_uploads = HashSet::new();
         let mut image_bytes_total: u64 = 0;
+        for id in crate::agent_ops::image_block_ref_ids(existing_image_blocks) {
+            let record = self.store.get_attachment(&id).await.map_err(|e| match e {
+                Error::NotFound(_) => {
+                    Error::InvalidParams(format!("{method}: unknown attachment id: {id}"))
+                }
+                other => other,
+            })?;
+            image_bytes_total =
+                image_bytes_total.saturating_add(u64::try_from(record.size).unwrap_or(0));
+        }
         let mut preview_images: Vec<Value> = existing_image_blocks
             .and_then(Value::as_array)
             .cloned()
