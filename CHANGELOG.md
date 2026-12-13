@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.453] - 2026-12-13
+
+### 🚀 Features
+
+- *(workspace)* Make workspace.create a single atomic RPC ([#4435](https://github.com/intent-hq/intentd/pull/4435))
+
+### ⚡ Performance
+
+- *(transport)* Send chat.subscribe seq-0 on priority lane and spawn drafts.get ([#4434](https://github.com/intent-hq/intentd/pull/4434))
+
+
 ## [0.11.452] - 2026-12-13
 
 ### 🐛 Bug Fixes
