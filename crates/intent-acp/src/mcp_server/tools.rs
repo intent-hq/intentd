@@ -1442,9 +1442,16 @@ pub(super) fn help_index(
         .take_while(|l| !l.trim().is_empty())
         .collect();
     let mut out = block.join("\n");
+    if is_chief && !is_sub_agent {
+        out.push_str("\n  Workspace labels — ws.help(\"labels\") for listLabels and setLabel");
+    }
     out.push_str("\n\nCall ws.help(\"<namespace>\") for one namespace's full signatures.");
     out
 }
+
+// Keep label discovery in runtime help so frozen session descriptions stay byte-identical.
+pub(super) const LABEL_HELP: &str = "  ws.app.workspaces.listLabels({ backend? }?) → { backend, labels }  // Start here for Bench groups or workspace labels. Returns distinct { label, count } entries including archived workspaces and pinned. Defaults to local. For other requested machines use ws.rpc.backends() and call once per backend id. Labels are separate from tags.
+  ws.app.workspaces.setLabel(id, label, { backend? }?) → pending-approval  // Assistant only. Uses ws.rpc.call for workspace.update. Wait for approval before claiming success. Replaces the workspace label, including pinned. Pass null to clear. Discover names with ws.app.workspaces.listLabels() and filter via {filter:{label}}. Labels are distinct from tags.";
 
 /// `ws.help("<namespace>")` — one namespace's full doc lines, cut verbatim
 /// from the assembled description (every indent-2 `ws.<ns>.` method line plus
@@ -1467,6 +1474,15 @@ pub(super) fn help_namespace(
         .trim_end_matches('*')
         .trim_end_matches('.');
     let desc = workspace_api_description_for_bridge(is_chief, features, is_sub_agent);
+    if matches!(
+        ns,
+        "labels" | "label" | "workspace.labels" | "app.labels" | "app.workspaces.labels"
+    ) {
+        if !is_chief || is_sub_agent {
+            return Err("Workspace label helpers require the top-level Assistant".into());
+        }
+        return Ok(LABEL_HELP.into());
+    }
     if !ns.is_empty() {
         // Direct calls like `ws.help(...)` are documented without a trailing
         // dot, so match both the `ws.<ns>.` and `ws.<ns>(` spellings.
@@ -1474,7 +1490,16 @@ pub(super) fn help_namespace(
         let call_prefix = format!("ws.{ns}(");
         let mut lines: Vec<&str> = Vec::new();
         let mut in_segment = false;
-        for line in desc.lines().skip_while(|l| !l.starts_with("API:")) {
+        let labels = if is_chief && !is_sub_agent && ns.starts_with("app.workspaces") {
+            LABEL_HELP
+        } else {
+            ""
+        };
+        for line in desc
+            .lines()
+            .skip_while(|l| !l.starts_with("API:"))
+            .chain(labels.lines())
+        {
             let trimmed = line.trim_start();
             let indent = line.len() - trimmed.len();
             if indent == 2 && trimmed.starts_with("ws.") {
@@ -3087,6 +3112,32 @@ mod tests {
                 "the ws.help doc line drifted between the base and chief descriptions"
             );
         }
+    }
+
+    #[test]
+    fn assistant_labels_are_discoverable() {
+        let features = all_gates_open();
+        assert!(help_index(true, &features, false).contains("listLabels"));
+        let help = help_namespace(true, &features, false, "labels").unwrap();
+        assert!(help.contains("workspaces.listLabels("));
+        assert!(help.contains("workspaces.setLabel("));
+        for ns in ["app.workspaces", "app.workspaces.listLabels"] {
+            assert!(help_namespace(true, &features, false, ns)
+                .unwrap()
+                .contains("workspaces.listLabels("));
+        }
+        assert!(!help_index(true, &features, true).contains("listLabels"));
+        assert!(
+            !super::workspace_api_description_for_bridge(true, &features, false)
+                .contains("listLabels")
+        );
+        assert!(help_namespace(false, &features, false, "labels").is_err());
+        let delegated = super::workspace_api_description_for_bridge(true, &features, true);
+        assert!(!delegated.contains("listLabels"));
+        assert!(!delegated.contains("setLabel"));
+        assert!(help_namespace(true, &features, true, "labels")
+            .unwrap_err()
+            .contains("top-level Assistant"));
     }
 
     // help_index returns the bridge description's own Namespaces block: every

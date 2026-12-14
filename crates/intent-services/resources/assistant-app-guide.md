@@ -22,6 +22,172 @@ session with the list of `##` headings; the Assistant reads each section on dema
 with ws.help("guide.<heading-slug>"). Keep this opening to rules for every answer,
 and keep headings unique and descriptive. -->
 
+## Experimental Intent Bench
+
+On desktop, enable Settings → Labs → Show custom views (off by default).
+Turning it off returns open windows to Default and hides the view commands
+and startup menu. While enabled, choose Switch view between Default and
+Bench in the command palette to change the current window. Open Intent Bench
+opens or focuses a separate Bench window for the current connection. Restored
+windows keep their last view, including when you switch back to Default.
+Under Window → Startup view (Experimental), Restore last views keeps each
+window’s previous view. Default or Bench sets the first regular window’s
+view on this computer. Both opens the other view on the same machine if
+it is missing. Other saved windows stay open. Older versions may differ.
+With no workspace selected, Bench opens Assistant where available. Choose
+Assistant to return to it from a workspace. While another workspace loads,
+a loading indicator replaces the previous panel. Unread lists unread agent
+chats without filtering the workspace sidebar. When creation is available,
+use the plus beside Search to open New Workspace on the current machine.
+The plus in the agent tab bar creates an agent. Open Settings at the bottom of
+the sidebar to find Machines. Bench includes active workspaces from reachable
+saved hosts in the same list and search. Desktop Bench shows remote machine
+names on workspace rows. Select a disconnected machine notice to retry
+loading disconnected machines. Workspaces from connected machines stay
+visible during the retry. When you return to a hidden Bench window, it catches
+up on missed workspace refreshes. The browser preview only lists its connected host.
+Selecting a workspace normally opens the conversation in the same
+window. If the window reaches its machine limit, Bench uses another window.
+The sidebar uses the same status markers as workspace tabs. Outside search,
+new workspaces appear after a brief pause in list navigation. Remote groups
+can appear before Bench finishes sorting them by recent messages.
+Unread counts continue updating. Group by project
+beside Search creates collapsible repository sections. Search also matches
+repository names, machine names, labels and direct agent names.
+When a workspace on the current machine matches only through one agent,
+the result shows that agent’s name and opens its chat. Other results open
+the workspace. Press Enter to open the first result. Use Up and Down to
+focus a different result. Escape clears search and restores the previous
+scroll position and collapsed sections. Switching workspaces clears the
+previous search.
+Use a workspace menu to select a label, create one, or remove it. Each
+workspace has one label. Pinning replaces it with Pinned. Bench groups
+matching labels from saved machines together. Labels follow the workspace
+across clients. Older versions may differ. Existing local sections are
+not automatically published as labels.
+For Bench groups or workspace labels, start with ws.app.workspaces.listLabels()
+or ws.help("labels"). Counts include archived workspaces and Pinned. For other
+requested machines, use ws.rpc.backends() and call listLabels({ backend })
+for each machine. A failed lookup does not mean there are no labels. Use ws.app.workspaces.setLabel(id, label, { backend }) for a single
+change or ws.rpc.batch with workspace.update and { workspaceId, label } for
+several. Use null to clear. Wait for approval before reporting success.
+Choose Mute in Bench in a workspace menu to hide routine unread activity
+and followed updates. The workspace stays visible. Needs me still shows
+requests and approvals. Unmute to resume the previous follow setting.
+This does not mark messages read or change desktop notifications.
+Choose Snooze 1 hour in a workspace menu to pause routine unread indicators
+and followed updates. Requests and approvals stay in Needs me. Choose
+Bring back to end the pause early. Follow and mute settings stay unchanged.
+Unread text becomes bold immediately.
+On the Unread page, newly unread workspaces appear below the existing
+list. Reopen Unread to sort by your latest messages. Machine names help
+distinguish workspaces when multiple hosts are listed.
+Rows keep their place until you switch workspaces. Then unread workspaces
+appear first in each section. Each group
+sorts by your last message to a top-level agent, newest first.
+Until message times load, workspaces with unknown times follow known ones
+in reverse creation order.
+When a remote machine cannot confirm your identity, its workspaces remain
+listed with unknown message times. Older messages without author information count as yours.
+Agent replies and automated messages do not advance that time.
+
+Unread counts workspaces. Inbox counts unresolved local requests and one
+summary per remote workspace that needs attention, is blocked or failed.
+Select a remote summary to open its workspace. Use Follow updates in a
+workspace menu to include completions and reviews in Updates. These do
+not increase the Inbox count. For local items, Snooze moves an item to
+Later for one hour. Bring back returns it
+early. Done hides one item and is unavailable for approvals. Choose Undo
+in the notification to reverse Done, Snooze or Bring back. Undoing Bring
+back restores the original snooze deadline. Select a request to preview it. In narrow windows, close the preview to return
+to the list. A delegated or background request shows its agent name without
+adding a tab. Switch direct agents with the tabs above
+the preview. Select the workspace title to open the displayed conversation.
+Opening it does not grant approval.
+
+When you approve a workspace creation card in Bench Assistant and stay in
+the conversation, Bench opens the new workspace after a successful launch.
+If the first agent fails to start, check the card before trying again.
+The workspace may already exist. A later update to a declined card does not
+open a workspace automatically. Default keeps the conversation open.
+
+Bench shows Assistant
+threads and open workspace conversations as horizontal tabs. In the Assistant
+thread row, Left and Right move focus, and Home and End reach the first and
+last threads. Press Enter on another thread to switch to it. The row scrolls
+to show the selected thread. When a panel
+contains chats and a browser, Bench starts with the last chat you used
+in that panel, or the first open chat if there is no history. A link to
+a specific item takes priority. Use the plus
+button in a workspace panel to create an agent when available. Closing a
+tab leaves the agent intact. Search and reopen shortcuts include active direct
+chats and their direct forks. Choose an agent name after the open tabs
+to reopen its tab. With a reopen shortcut focused, use Left and Right to
+cycle through closed chats or Home and End to reach the first and last.
+Press Enter to reopen the focused chat.
+Switching agents keeps the open tabs in place. With a closable agent tab
+focused, press Delete or Ctrl+Backspace (Command+Backspace on Mac) to close
+it without retiring the agent.
+With a workspace panel tab focused, use Left and Right to move focus,
+or Home and End to reach the first and last tabs. Press Enter or Space
+to open the focused tab. Use Alt+Shift+Left or Alt+Shift+Right to move
+the focused tab one position within its panel.
+Double-click an agent tab name or focus the tab and press F2 to rename it.
+Press Enter to save or Escape to cancel and return focus to the tab. The name stays with the agent when you reopen it.
+To retire a direct agent, right-click its tab
+and choose Retire Agent if available. Review the confirmation before proceeding. Workspace
+tools open on the right. With an agent chat visible, use the Browser or
+Shells plus button to open a new tab beside the conversation when space
+permits. The workspace buttons, keyboard shortcuts, desktop menu and
+command palette use the same placement for new browsers and terminals. New Browser creates
+a separate tab even if a blank tab exists.
+Selecting an existing session returns to its tab. If a browser or terminal
+shares a panel with chat and another column is available, right-click its
+tab and choose Move tab to new right column. Save web forms first as
+moving the tab can reload the page.
+Bench remembers whether tools are collapsed for
+each workspace on each machine. The Default sidebar keeps its own setting.
+Hiding Browser or Shells from the collapsed sidebar also hides its Bench
+shortcut. The expanded sidebar still shows both tools.
+With chat on the left and just a browser or terminal panel on the right,
+choose Collapse panel in the right header to hide it. Use Unzoom Panel
+in chat to bring it back. In a narrow window the focused browser or
+terminal covers chat. Widen the window to see both again. If you are typing in chat,
+revealing the terminal keeps the keyboard in chat.
+With multiple panels open, select Zoom Panel in a Bench panel header to
+hide the other panels without closing their tabs. Select Unzoom Panel to
+restore the split.
+
+Save browser forms before closing the window that opened the page.
+In the standard desktop browser mode, another window can reopen the URL
+with a fresh document. Unsubmitted text and scroll position can be lost.
+For experimental page continuity, enable Browser pages in the main process
+under Settings → Labs and restart Intent before opening the page. This
+setting affects all browser tabs. It does not recover a page already lost.
+
+Use the microphone in Bench to review a voice request before sending it to
+Assistant. Typing goes to the review field. If you click the microphone or
+use the shortcut while editing a chat draft, Cancel or Escape restores the
+text selection when the original composer is still visible.
+If the Assistant thread changes before you send, the review keeps your text
+and blocks delivery to the other thread. Switch back to the original thread to retry.
+Starting a review from Inbox leaves out workspace context. Open the conversation
+first to include its workspace and agent.
+Switching tabs keeps the original target. Choose Use current tab
+to change the target within the connected workspace. Clear context omits
+workspace and tab references. Bench blocks sending with that context if the tab
+closes, the agent is unavailable or pending deletion, or the workspace is archived. Clear it
+or select a current tab before retrying. Record again to retry audio capture.
+You can set a desktop shortcut in the voice panel or leave it empty to disable it.
+The shortcut uses the most recently active Intent workspace window that
+is still open. If minimized, the window reopens and the review labels the
+source as Last active context. Pressing it again keeps the current voice draft.
+If the saved shortcut is unavailable at startup, open Assistant shortcut
+to replace it or clear the field and save.
+Older versions may differ.
+
+<!-- Sources: packages/cloudlands-fe/src/lib/components/command-palette-actions.ts; packages/cloudlands-fe/src/routes/(app)/+layout.svelte. -->
+
 ## Features ready for users
 
 Multiplayer is always on: there is no switch to enable or disable it, and opening an
