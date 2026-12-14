@@ -5174,15 +5174,6 @@ impl Services {
         // Activity tracker for idle-based timeout: reset on every notification,
         // and shared with any concurrent-prompt steer via `steer_turn`.
         let activity = session::ActivityTracker::new();
-        // Steer target (PROTOCOL §5.5, agent steer): marks this prompt turn
-        // open so a concurrent-prompt steer can hand the turn over and binds
-        // its revocable cancel fence + shared activity tracker.
-        let steer_turn = self
-            .agent_steer()
-            .begin_prompt_turn(agent_id, turn_id, activity.clone());
-        // A steer splits the assistant row (PROTOCOL §5.5): each request
-        // persists the output so far and the turn continues in a new row.
-        let mut steer_splits = self.agent_steer().accept_splits(&steer_turn);
         let mut segment_started_at = turn_started_at.clone();
         // Pre-first-token turn-startup hint: the FE renders "Sent prompt…" next
         // to the spinner until the first `agent:stream:activity` clears it. Emitted
@@ -5314,6 +5305,14 @@ impl Services {
         let mut stall_emitted = false;
         let result = loop {
             let attempt_result = {
+                // Scoped to this attempt: dropping `steer_turn` when the
+                // attempt exits (including `Err` / timeout / stall / retry
+                // backoff) revokes its cancel fence and closes `steer_splits`
+                // before any retry sleep or post-loop finalization runs.
+                let steer_turn =
+                    self.agent_steer()
+                        .begin_prompt_turn(agent_id, turn_id, activity.clone());
+                let mut steer_splits = self.agent_steer().accept_splits(&steer_turn);
                 let base_fut = async {
                     if let Some(input) = local.as_mut() {
                         if required {

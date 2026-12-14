@@ -17776,7 +17776,6 @@ async fn run_message_worker(
                                 // gone (drop guard) — the watermark is the
                                 // only way to observe its late response.
                                 let since = conn.as_ref().map(|c| c.response_seq());
-                                mgr.services.agent_steer().revoke_cancel_fence(&agent_id);
                                 let settled = match conn.as_deref() {
                                     Some(c) => {
                                         boxed_await(|| {
