@@ -17,7 +17,7 @@ use std::time::Duration;
 use agent_client_protocol::schema::v1::{ContentBlock, Meta};
 use serde_json::{json, Value};
 
-use crate::error::{AcpError, AcpResult};
+use crate::error::AcpResult;
 use crate::transport::Connection;
 
 /// The adapter extension method that injects content into a running turn.
@@ -112,36 +112,6 @@ pub async fn steer(
         )
         .await?;
     Ok(parse_outcome(&result))
-}
-
-/// Send a concurrent `session/prompt` that steers the running turn (agy) and
-/// return its raw result. The caller drives this future to completion while
-/// the first prompt's turn stays open.
-///
-/// # Errors
-///
-/// Propagates the transport, RPC and timeout errors of the request.
-pub async fn concurrent_prompt(
-    conn: &Connection,
-    session_id: &str,
-    prompt: Vec<ContentBlock>,
-) -> AcpResult<crate::session::PromptOutcome> {
-    let request = agent_client_protocol::schema::v1::PromptRequest::new(
-        agent_client_protocol::schema::v1::SessionId::new(session_id),
-        prompt,
-    );
-    let params = serde_json::to_value(&request)?;
-    let result = conn
-        .request_timeout("session/prompt", params, Duration::from_secs(24 * 60 * 60))
-        .await?;
-    let response: agent_client_protocol::schema::v1::PromptResponse =
-        serde_json::from_value(result)
-            .map_err(|e| AcpError::Protocol(format!("invalid session/prompt response: {e}")))?;
-    Ok(crate::session::PromptOutcome {
-        stop_reason: response.stop_reason,
-        usage: response.usage,
-        meta: response.meta,
-    })
 }
 
 #[cfg(test)]

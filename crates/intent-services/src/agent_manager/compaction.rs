@@ -664,6 +664,7 @@ impl AgentManager {
                 session_id,
                 ..
             } => {
+                self.services.agent_steer().revoke_cancel_fence(agent_id);
                 let sent = tokio::time::timeout(
                     super::SESSION_CANCEL_WRITE_TIMEOUT,
                     runtime.cancel(&session_id),

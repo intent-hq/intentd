@@ -5171,9 +5171,15 @@ impl Services {
         // ANY exit — including the interrupt/abort path that drops this worker
         // before `stream:end` — so subscribers never see a stale in-flight turn.
         let _live_guard = self.begin_live_turn(agent_id, &message_id, &turn_started_at);
+        // Activity tracker for idle-based timeout: reset on every notification,
+        // and shared with any concurrent-prompt steer via `steer_turn`.
+        let activity = session::ActivityTracker::new();
         // Steer target (PROTOCOL §5.5, agent steer): marks this prompt turn
-        // open so a concurrent-prompt steer can hand the turn over.
-        let steer_turn = self.agent_steer().begin_prompt_turn(agent_id, turn_id);
+        // open so a concurrent-prompt steer can hand the turn over and binds
+        // its revocable cancel fence + shared activity tracker.
+        let steer_turn = self
+            .agent_steer()
+            .begin_prompt_turn(agent_id, turn_id, activity.clone());
         // A steer splits the assistant row (PROTOCOL §5.5): each request
         // persists the output so far and the turn continues in a new row.
         let mut steer_splits = self.agent_steer().accept_splits(&steer_turn);
@@ -5189,8 +5195,6 @@ impl Services {
             "info",
         )
         .await;
-        // Activity tracker for idle-based timeout: reset on every notification.
-        let activity = session::ActivityTracker::new();
         let mut closed = false;
         // Whether ANY `session/update` for this turn was applied — an input to
         // the silent-redrive eligibility below (monorepo#764): once the
@@ -5349,7 +5353,8 @@ impl Services {
                 // last one resolves.
                 let prompt_fut = async {
                     let first = base_fut.await;
-                    self.follow_steer_handoffs(agent_id, first).await
+                    self.follow_steer_handoffs(agent_id, &steer_turn, first)
+                        .await
                 };
                 tokio::pin!(prompt_fut);
                 let attempt_result = loop {

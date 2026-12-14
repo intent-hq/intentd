@@ -3578,6 +3578,15 @@ pub struct AgentManager {
     /// pauses here after its queue-updated publish and before its re-probe.
     #[cfg(test)]
     send_now_handback_gate: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
+    /// Test seam for local concurrent-prompt steer cancellation fencing:
+    /// pauses the spawned steer task after arming its handoff and before
+    /// calling `prompt_fenced`, and records the resolved `prompt_fenced`
+    /// outcome for deterministic verification.
+    #[cfg(test)]
+    concurrent_steer_write_pause: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
+    #[cfg(test)]
+    concurrent_steer_outcomes:
+        Mutex<Option<mpsc::UnboundedSender<crate::agent_steer::HandoffResult>>>,
     /// Named pause points and store faults for interleaving tests.
     #[cfg(test)]
     turn_schedule: turn_schedule::TurnSchedule,
@@ -4018,6 +4027,10 @@ impl AgentManager {
             #[cfg(test)]
             send_now_handback_gate: Mutex::new(None),
             #[cfg(test)]
+            concurrent_steer_write_pause: Mutex::new(None),
+            #[cfg(test)]
+            concurrent_steer_outcomes: Mutex::new(None),
+            #[cfg(test)]
             turn_schedule: turn_schedule::TurnSchedule::default(),
         }
     }
@@ -4055,6 +4068,26 @@ impl AgentManager {
         if let Some(gate) = gate {
             gate.pause().await;
         }
+    }
+
+    #[cfg(test)]
+    fn arm_concurrent_steer_write_pause(
+        &self,
+    ) -> (
+        Arc<intentd_test_support::PausePoint>,
+        mpsc::UnboundedReceiver<crate::agent_steer::HandoffResult>,
+    ) {
+        let pause = intentd_test_support::PausePoint::new("local concurrent steer write");
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.concurrent_steer_write_pause.lock().unwrap() = Some(pause.clone());
+        *self.concurrent_steer_outcomes.lock().unwrap() = Some(tx);
+        (pause, rx)
+    }
+
+    #[cfg(test)]
+    fn clear_concurrent_steer_write_pause(&self) {
+        *self.concurrent_steer_write_pause.lock().unwrap() = None;
+        *self.concurrent_steer_outcomes.lock().unwrap() = None;
     }
 
     /// The daemon-default permission policy: the [`Self::with_policy`]
@@ -7929,6 +7962,10 @@ impl AgentManager {
         // The turn this stop ends. A turn that claims the slot during the
         // awaits below keeps it: only this admission is released.
         let stopped_turn = self.slots.holder(agent_id);
+        // Flip the open prompt turn's cancel fence before aborting the worker,
+        // so any armed concurrent-prompt steer that has not yet written to
+        // stdin is withheld instead of racing teardown.
+        self.services.agent_steer().revoke_cancel_fence(agent_id);
         if let Some(worker) = self.slots.take_turn_worker(agent_id, stopped_turn) {
             worker.abort();
             self.retain_finishing_worker(worker);
@@ -8179,6 +8216,11 @@ impl AgentManager {
         }
         let turn_in_flight = target.is_some();
         repository_origin.interrupt_requests();
+        // Flip the open prompt turn's cancel fence before aborting the worker
+        // and sending `session/cancel`, so any armed concurrent-prompt steer
+        // that has not yet reached stdin is withheld instead of starting work
+        // after Stop.
+        self.services.agent_steer().revoke_cancel_fence(agent_id);
         // Abort the in-flight worker so it stops draining the turn/queue; the
         // child is kept alive (unlike `stop`, which also kills the child).
         if let Some(worker) = self.slots.take_turn_worker(agent_id, target) {
@@ -17734,6 +17776,7 @@ async fn run_message_worker(
                                 // gone (drop guard) — the watermark is the
                                 // only way to observe its late response.
                                 let since = conn.as_ref().map(|c| c.response_seq());
+                                mgr.services.agent_steer().revoke_cancel_fence(&agent_id);
                                 let settled = match conn.as_deref() {
                                     Some(c) => {
                                         boxed_await(|| {

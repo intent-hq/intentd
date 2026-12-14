@@ -428,17 +428,53 @@ impl AgentManager {
                 }
             }
             SteerMethod::ConcurrentPrompt => {
-                // Arm the handoff BEFORE the write: the running prompt
-                // resolves within milliseconds of receiving this one.
+                // Arm the handoff and grab the turn's cancel fence BEFORE the
+                // write: the running prompt resolves within milliseconds of
+                // receiving this one, and a concurrent interrupt/stop flips
+                // the fence before sending `session/cancel` so an unsent
+                // prompt is withheld instead of landing behind the cancel.
                 let Some(conn) = live.connection.clone() else {
                     return Ok(Steered::NotDelivered);
                 };
-                let handoff = self.services.agent_steer().arm_handoff(agent_id);
+                if !conn.is_alive() {
+                    return Ok(Steered::NotDelivered);
+                }
+                let Some(armed) = self.services.agent_steer().arm_handoff(agent_id) else {
+                    return Ok(Steered::NotDelivered);
+                };
+                armed.activity.touch();
                 let session = live.session_id.clone();
+                #[cfg(test)]
+                let (write_pause, outcomes) = (
+                    self.concurrent_steer_write_pause.lock().unwrap().clone(),
+                    self.concurrent_steer_outcomes.lock().unwrap().clone(),
+                );
                 intent_core::spawn_daemon(async move {
-                    let result =
-                        intent_acp::steering::concurrent_prompt(&conn, &session, prompt).await;
-                    let _ = handoff.send(result);
+                    #[cfg(test)]
+                    if let Some(pause) = write_pause {
+                        pause.pause().await;
+                    }
+                    let result = intent_acp::session::prompt_fenced(
+                        &conn,
+                        &session,
+                        prompt,
+                        &armed.activity,
+                        armed.cancel_fence,
+                    )
+                    .await;
+                    #[cfg(test)]
+                    if let Some(tx) = outcomes {
+                        let summary = match &result {
+                            Ok(outcome) => Ok(intent_acp::session::PromptOutcome {
+                                stop_reason: outcome.stop_reason,
+                                usage: outcome.usage.clone(),
+                                meta: outcome.meta.clone(),
+                            }),
+                            Err(e) => Err(intent_acp::AcpError::Transport(e.to_string())),
+                        };
+                        let _ = tx.send(summary);
+                    }
+                    let _ = armed.sender.send(result);
                 });
                 Ok(Steered::Delivered)
             }
