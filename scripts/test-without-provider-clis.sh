@@ -287,6 +287,9 @@ if [[ "${SKIP_SELF_CHECK:-0}" == 1 ]]; then self_check=skipped; fi
 # not just the immediate command.
 args+=(--setenv INTENTD_PROVIDER_CLIS_HIDDEN "$self_check" --unshare-pid --proc /proc --die-with-parent)
 
+if command -v python3 >/dev/null 2>&1 && [[ -f "$repo_root/scripts/setup-sccache.py" ]]; then
+  python3 -S -B "$repo_root/scripts/setup-sccache.py" --ensure-local-server --cwd "$repo_root" || true
+fi
 echo "test-without-provider-clis: hiding ${#masked[@]} CLI file(s), provider home folders, and host git config" >&2
 if [[ "${SKIP_SELF_CHECK:-0}" != 1 ]]; then
   (cd "$repo_root" && bwrap "${args[@]}" cargo test --quiet -p intent-providers --lib \
