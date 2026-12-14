@@ -65,6 +65,9 @@ fi
 if command -v rustup >/dev/null 2>&1; then
   rustup target add "$target" >/dev/null
 fi
+if command -v python3 >/dev/null 2>&1 && [[ -f "$root/scripts/setup-sccache.py" ]]; then
+  python3 -S -B "$root/scripts/setup-sccache.py" --ensure-local-server --cwd "$root" || true
+fi
 cargo build --release --locked --manifest-path "$manifest" --target "$target"
 
 binary="$root/intent-passkey/target/$target/release/intent-passkey"

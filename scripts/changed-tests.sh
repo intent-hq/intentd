@@ -2113,6 +2113,10 @@ done <<<"$plans"
 
 [[ -z "$dry_run" ]] || exit 0
 
+if [[ -z "$runner" ]] && command -v python3 >/dev/null 2>&1 && [[ -f "$repo_root/scripts/setup-sccache.py" ]]; then
+  python3 -S -B "$repo_root/scripts/setup-sccache.py" --ensure-local-server --cwd "$repo_root" || true
+fi
+
 if [[ -n "$runner" ]]; then
   # The runner takes over from here: exec drops the EXIT trap, so the scratch
   # file goes first. The command line is shell-quoted (paths may be quoted in
