@@ -1136,6 +1136,18 @@ async fn codex_bracket_model_is_effective_on_fresh_session() {
 }
 
 #[tokio::test]
+async fn codex_new_catalog_effort_survives_session_reuse() {
+    assert_effective_codex_model_selection(
+        "gpt-6.3-astra",
+        "gpt-6.3-astra",
+        Some("extreme"),
+        "extreme",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn codex_persistent_effort_is_sent_separately_from_model() {
     assert_effective_codex_model_selection(
         "gpt-6.3-astra[persistent]",
