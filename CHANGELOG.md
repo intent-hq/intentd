@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.457] - 2026-12-14
+
+### 🚀 Features
+
+- *(agents)* Steer remote Antigravity agents via concurrent prompt ([#4446](https://github.com/intent-hq/intentd/pull/4446))
+
+### 🐛 Bug Fixes
+
+- *(chat)* Preserve final answer in oversized slim rows and hydrate single block payloads ([#4443](https://github.com/intent-hq/intentd/pull/4443))
+
+
 ## [0.11.456] - 2026-12-14
 
 ### 🚀 Features
