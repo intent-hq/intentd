@@ -541,17 +541,52 @@ pub fn fit_oversized_slim_row(blocks: &mut [Value], row_bytes: usize, budget: us
     }
 
     // 3. Omit oldest `tool_use` / `tool_result` blocks first, keeping the
-    //    newest tool activity and all text blocks intact.
+    //    newest tool activity and all text blocks intact. When a `tool_use`
+    //    is stubbed (stripping its `toolCallId`), also stub its paired
+    //    `tool_result` so condensed mode never sees an orphaned tool result.
+    let mut stubbed_tool_call_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     for block in blocks.iter_mut() {
         if size <= budget {
-            return size;
+            break;
         }
-        if matches!(
-            block.get("type").and_then(Value::as_str),
-            Some("tool_use" | "tool_result")
-        ) {
-            stub_block(block, &mut size);
+        match block.get("type").and_then(Value::as_str) {
+            Some("tool_use") => {
+                if let Some(call_id) = block.get("toolCallId").and_then(Value::as_str) {
+                    stubbed_tool_call_ids.insert(call_id.to_string());
+                }
+                if let Some(id) = block.get("id").and_then(Value::as_str) {
+                    stubbed_tool_call_ids.insert(id.to_string());
+                }
+                stub_block(block, &mut size);
+            }
+            Some("tool_result") => {
+                stub_block(block, &mut size);
+            }
+            _ => {}
         }
+    }
+    if !stubbed_tool_call_ids.is_empty() {
+        for block in blocks.iter_mut() {
+            if block.get("type").and_then(Value::as_str) == Some("tool_result")
+                && block.get("bodyOmitted").and_then(Value::as_bool) != Some(true)
+            {
+                let orphaned = block
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| stubbed_tool_call_ids.contains(id))
+                    || block
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| stubbed_tool_call_ids.contains(id));
+                if orphaned {
+                    stub_block(block, &mut size);
+                }
+            }
+        }
+    }
+    if size <= budget {
+        return size;
     }
 
     // 4. If still over budget, cap remaining `text` blocks over 2 KiB.
@@ -1278,5 +1313,63 @@ mod fit_oversized_slim_row_tests {
             &json!({ "id": "m1:final", "type": "text", "text": "The actual final answer." }),
             "final answer text survives intact"
         );
+    }
+
+    #[test]
+    fn stubbing_tool_use_also_stubs_its_paired_tool_result() {
+        let input_body = "i".repeat(SLIM_PROJECTION_BUDGET_BYTES);
+        let output_body = "o".repeat(SLIM_PROJECTION_BUDGET_BYTES);
+        let mut blocks: Vec<Value> = Vec::new();
+        for i in 0..10 {
+            let call_id = format!("tc-{i}");
+            blocks.push(json!({
+                "id": format!("m1:u-{i}"),
+                "type": "tool_use",
+                "name": "bash",
+                "toolCallId": call_id,
+                "input": { "command": input_body },
+            }));
+            blocks.push(json!({
+                "id": format!("m1:r-{i}"),
+                "type": "tool_result",
+                "tool_use_id": call_id,
+                "output": output_body,
+                "is_error": false,
+            }));
+        }
+        blocks.push(json!({ "id": "m1:answer", "type": "text", "text": "Done." }));
+        let mut r = row(&blocks);
+        // Pick a budget that falls just after stubbing the first `tool_use`
+        // (before naturally reaching its paired `tool_result`).
+        let full_size = serialized_size(&r);
+        let first_use_size = serialized_size(&blocks[0]);
+        let budget = full_size - first_use_size + 256;
+
+        let size = fit(&mut r, budget);
+        assert_eq!(size, serialized_size(&r));
+        assert!(size <= budget);
+        let out = r["contentBlocks"].as_array().unwrap();
+        assert_eq!(out[0]["bodyOmitted"], true, "first tool_use stubbed");
+        assert_eq!(
+            out[1]["bodyOmitted"], true,
+            "paired tool_result also stubbed so it is never orphaned"
+        );
+        // Every surviving tool_result must still have its matching tool_use unstubbed.
+        let live_call_ids: std::collections::HashSet<&str> = out
+            .iter()
+            .filter(|b| b["type"] == "tool_use" && b.get("bodyOmitted").is_none())
+            .filter_map(|b| b.get("toolCallId").and_then(Value::as_str))
+            .collect();
+        for b in out
+            .iter()
+            .filter(|b| b["type"] == "tool_result" && b.get("bodyOmitted").is_none())
+        {
+            let tid = b["tool_use_id"].as_str().expect("tool_use_id");
+            assert!(
+                live_call_ids.contains(tid),
+                "no surviving tool_result may reference a stubbed tool_use: {tid}"
+            );
+        }
+        assert_eq!(out.last().unwrap()["text"], "Done.");
     }
 }
