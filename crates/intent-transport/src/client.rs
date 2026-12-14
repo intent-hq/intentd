@@ -181,6 +181,9 @@ pub(crate) fn server_json(
     // `file.placeAttachment`, `file.getAttachmentInfo`, `file.readChunk` and
     // `attachmentId` image references resolve against its root (§5.17).
     capabilities["chiefAttachments"] = json!(1);
+    // `specialist.list` `projectOnly: true` (§5.11): project-tier specialists
+    // and project import diagnostics only for a workspace.
+    capabilities["specialistProjectOnly"] = json!(1);
     let mut server = json!({
         "locality": if is_local { "local" } else { "remote" },
         "hasDisplay": has_display,

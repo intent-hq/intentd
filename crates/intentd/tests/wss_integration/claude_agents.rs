@@ -1272,3 +1272,195 @@ async fn project_linked_agent_and_skill_targets_emit_live_updates() {
     .unwrap();
     stop(daemon, &dir.path().join("intentd.sock")).await;
 }
+
+#[tokio::test]
+async fn specialist_list_project_only_filters_tiers_diagnostics_and_validates_params() {
+    let dir = scratch_dir("specialist-project-only");
+    let home = dir.path().join("home");
+    let project = dir.path().join("project");
+    let empty_project = dir.path().join("empty-project");
+    std::fs::create_dir_all(home.join(".intent/specialists")).unwrap();
+    std::fs::create_dir_all(home.join(".claude/agents")).unwrap();
+    std::fs::create_dir_all(project.join(".intent/specialists")).unwrap();
+    std::fs::create_dir_all(project.join(".claude/agents")).unwrap();
+    std::fs::create_dir_all(project.join(".claude/skills/project-kit")).unwrap();
+    std::fs::create_dir_all(&empty_project).unwrap();
+
+    // User-tier native specialist and invalid user Claude agent (both must stay out of projectOnly).
+    std::fs::write(
+        home.join(".intent/specialists/developer.md"),
+        "---\nname: \"User Dev\"\ndescription: \"user override\"\nmodel: \"claude-sonnet-4-6\"\naliases: [\"coordinator\"]\n---\n\nUser prompt.",
+    )
+    .unwrap();
+    std::fs::write(home.join(".claude/agents/bad-user.md"), "not valid yaml").unwrap();
+
+    // Project-tier native override (inherits user model, gets bundled baseline + resolved preview).
+    std::fs::write(
+        project.join(".intent/specialists/developer.md"),
+        "---\nname: \"Project Dev\"\ndescription: \"project override\"\n---\n\nProject prompt.",
+    )
+    .unwrap();
+    // Standalone project-tier native specialist.
+    std::fs::write(
+        project.join(".intent/specialists/project-alpha.md"),
+        "---\nname: \"Project Alpha\"\ndescription: \"standalone project specialist\"\n---\n\nAlpha prompt.",
+    )
+    .unwrap();
+    // Project-tier Claude agent using a project skill.
+    write_agent(
+        &project.join(".claude/agents/project-reviewer.md"),
+        "project-reviewer",
+        "skills: [project-kit]\n",
+        "Project Claude review.",
+    );
+    std::fs::write(
+        project.join(".claude/skills/project-kit/SKILL.md"),
+        "---\nname: project-kit\ndescription: Project kit\n---\nProject skill.",
+    )
+    .unwrap();
+    // Project-tier Claude agent shadowed by inherited native alias ("coordinator").
+    write_agent(
+        &project.join(".claude/agents/coordinator.md"),
+        "coordinator",
+        "",
+        "Shadowed by native alias.",
+    );
+    // Invalid project-tier Claude agent.
+    std::fs::write(
+        project.join(".claude/agents/bad-project.md"),
+        "missing frontmatter",
+    )
+    .unwrap();
+
+    let (daemon, port, cfg) = boot(dir.path(), &home).await;
+    let mut client = connect_ws(port, cfg).await;
+
+    // Capability advertised on both client.hello and system.capabilities.
+    let hello = wss_rpc(
+        &mut client,
+        1,
+        "client.hello",
+        json!({"name":"Project only test"}),
+    )
+    .await;
+    assert_eq!(hello["server"]["capabilities"]["specialistProjectOnly"], 1);
+    let sys_caps = wss_rpc(&mut client, 2, "system.capabilities", json!({})).await;
+    assert_eq!(sys_caps["specialistProjectOnly"], 1);
+
+    let ws_project = wss_rpc(
+        &mut client,
+        3,
+        "workspace.create",
+        json!({"title":"Has project specialists","skipIsolation":true,"worktreePath":&project}),
+    )
+    .await["workspace"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ws_empty = wss_rpc(
+        &mut client,
+        4,
+        "workspace.create",
+        json!({"title":"No project specialists","skipIsolation":true,"worktreePath":&empty_project}),
+    )
+    .await["workspace"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Validation errors -> -32602.
+    let mut request_id = 10;
+    for params in [
+        json!({"projectOnly": true}),
+        json!({"workspaceId": "unknown-workspace", "projectOnly": true}),
+        json!({"workspaceId": ws_project, "projectOnly": "true"}),
+        json!({"workspaceId": ws_project, "projectOnly": 1}),
+        json!({"workspaceId": ws_project, "projectOnly": true, "includeProject": false}),
+        json!({"workspaceId": ws_empty, "projectOnly": true, "provider": "unknown-provider"}),
+    ] {
+        let reply = wss_reply(&mut client, request_id, "specialist.list", params.clone()).await;
+        request_id += 1;
+        assert_eq!(
+            reply["error"]["code"], -32602,
+            "params={params} reply={reply}"
+        );
+    }
+
+    // Empty project workspace returns no specialists and no diagnostics even with spoofed workspacePath.
+    let empty_res = wss_rpc(
+        &mut client,
+        request_id,
+        "specialist.list",
+        json!({"workspaceId": ws_empty, "workspacePath": &project, "projectOnly": true}),
+    )
+    .await;
+    request_id += 1;
+    assert_eq!(empty_res["specialists"], json!([]));
+    assert!(empty_res.get("importDiagnostics").is_none());
+    assert_eq!(empty_res["nextToken"], Value::Null);
+
+    // Project workspace returns only project-tier specialists and project diagnostics.
+    for extra in [
+        json!({}),
+        json!({"includeProject": true}),
+        json!({"includeProject": null}),
+    ] {
+        let mut params = json!({
+            "workspaceId": ws_project,
+            "workspacePath": &empty_project,
+            "projectOnly": true,
+            "provider": "claude-code",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        let res = wss_rpc(&mut client, request_id, "specialist.list", params).await;
+        request_id += 1;
+        let specs = res["specialists"].as_array().unwrap();
+        let ids: Vec<&str> = specs.iter().filter_map(|s| s["id"].as_str()).collect();
+        assert_eq!(ids, vec!["developer", "project-alpha", "project-reviewer"]);
+        assert!(specs.iter().all(|s| s["source"] == "project"));
+        let dev = definition(&res, "developer");
+        assert_eq!(dev["name"], "Project Dev");
+        assert_eq!(dev["model"], "claude-sonnet-4-6");
+        assert_eq!(dev["resolvedProvider"], "claude-code");
+        assert_eq!(dev["resolvedModel"], "claude-sonnet-4-6");
+        assert!(dev.get("bundled").is_some(), "bundled baseline preserved");
+        let reviewer = definition(&res, "project-reviewer");
+        assert!(reviewer.get("missingSkills").is_none());
+        let diags = res["importDiagnostics"].as_array().unwrap();
+        assert!(diags.iter().all(|d| d["source"] == "project"));
+        assert!(diags
+            .iter()
+            .any(|d| d["code"] == "shadowed" && d["specialistId"] == "coordinator"));
+        assert!(diags.iter().any(|d| d["code"] == "invalid"
+            && d["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("bad-project.md"))));
+    }
+
+    // Pagination (limit + nextToken) works on projectOnly, carrying diagnostics on page 1 only.
+    let page1 = wss_rpc(
+        &mut client,
+        request_id,
+        "specialist.list",
+        json!({"workspaceId": ws_project, "projectOnly": true, "limit": 2}),
+    )
+    .await;
+    request_id += 1;
+    assert_eq!(page1["specialists"].as_array().unwrap().len(), 2);
+    assert!(page1.get("importDiagnostics").is_some());
+    let token = page1["nextToken"].as_str().expect("nextToken on page 1");
+    let page2 = wss_rpc(
+        &mut client,
+        request_id,
+        "specialist.list",
+        json!({"workspaceId": ws_project, "projectOnly": true, "limit": 2, "nextToken": token}),
+    )
+    .await;
+    assert_eq!(page2["specialists"].as_array().unwrap().len(), 1);
+    assert!(page2.get("importDiagnostics").is_none());
+    assert_eq!(page2["nextToken"], Value::Null);
+
+    stop(daemon, &dir.path().join("intentd.sock")).await;
+}

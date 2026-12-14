@@ -3420,6 +3420,45 @@ impl Services {
         )
     }
 
+    fn specialist_list_inner(
+        &self,
+        workspace_path: Option<String>,
+        provider: Option<String>,
+        project_only: bool,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        // Assemble one catalog on the blocking pool (monorepo#4148).
+        // Decoration uses those resolved rows without further filesystem reads.
+        let services = self.clone();
+        Box::pin(async move {
+            if let Some(path) = workspace_path.as_deref() {
+                self.require_member_repo_path(path, "specialist.list")
+                    .await?;
+            }
+            tokio::task::spawn_blocking(move || {
+                let provider = specialist_preview_provider(provider)?;
+                let ws_path = workspace_path.as_deref().map(Path::new);
+                let specialists = services.specialists_service();
+                let mut result = if project_only {
+                    specialists.list_project_only(ws_path)?
+                } else {
+                    specialists.list(ws_path)?
+                };
+                if let Some(specs) = result
+                    .get_mut("specialists")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    specialists.attach_bundled_baselines(specs.iter_mut());
+                    for def in specs {
+                        decorate_specialist_resolved(&services, def, provider.as_deref());
+                    }
+                }
+                Ok(result)
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("specialist.list task failed: {e}")))?
+        })
+    }
+
     /// Resolve the default `agent_type` declared by a specialist's `agentType`
     /// frontmatter (§18.2 / SP-B). Used at spawn time to engage the matching
     /// internal tool denylist (§18.4) — e.g. a specialist declaring `task-loop`.
@@ -21187,6 +21226,8 @@ impl WorkspaceApi for Services {
             // `agent.handOff` and retired transcript reads on the agent
             // surface (`ws.agent.readConversation` / `getMessageBlock`).
             caps.insert("agentHandOff".into(), serde_json::json!(1));
+            // `specialist.list` `projectOnly: true` (§5.11).
+            caps.insert("specialistProjectOnly".into(), serde_json::json!(1));
             Ok(serde_json::Value::Object(caps))
         })
     }
@@ -21736,33 +21777,15 @@ impl WorkspaceApi for Services {
         workspace_path: Option<String>,
         provider: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        // Assemble one catalog on the blocking pool (monorepo#4148).
-        // Decoration uses those resolved rows without further filesystem reads.
-        let services = self.clone();
-        Box::pin(async move {
-            if let Some(path) = workspace_path.as_deref() {
-                self.require_member_repo_path(path, "specialist.list")
-                    .await?;
-            }
-            tokio::task::spawn_blocking(move || {
-                let provider = specialist_preview_provider(provider)?;
-                let ws_path = workspace_path.as_deref().map(Path::new);
-                let specialists = services.specialists_service();
-                let mut result = specialists.list(ws_path)?;
-                if let Some(specs) = result
-                    .get_mut("specialists")
-                    .and_then(serde_json::Value::as_array_mut)
-                {
-                    specialists.attach_bundled_baselines(specs.iter_mut());
-                    for def in specs {
-                        decorate_specialist_resolved(&services, def, provider.as_deref());
-                    }
-                }
-                Ok(result)
-            })
-            .await
-            .map_err(|e| Error::Internal(format!("specialist.list task failed: {e}")))?
-        })
+        self.specialist_list_inner(workspace_path, provider, false)
+    }
+
+    fn specialist_list_project_only(
+        &self,
+        workspace_path: Option<String>,
+        provider: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        self.specialist_list_inner(workspace_path, provider, true)
     }
 
     fn specialist_list_dispatch(
