@@ -914,7 +914,7 @@ async fn assert_effective_codex_model_selection(
         "advertiseLoadSession": true,
         "modelSelection": {
             "defaultModel": "vega-alpha",
-            "models": ["vega-alpha", "gpt-5.6-luna", "gpt-5.5"],
+            "models": ["vega-alpha", "gpt-5.6-luna", "gpt-5.5", "gpt-6.3-astra"],
         },
     })
     .to_string();
@@ -1130,6 +1130,18 @@ async fn codex_bracket_model_is_effective_on_fresh_session() {
         "gpt-5.6-luna",
         Some("low"),
         "low",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_persistent_effort_is_sent_separately_from_model() {
+    assert_effective_codex_model_selection(
+        "gpt-6.3-astra[persistent]",
+        "gpt-6.3-astra",
+        None,
+        "persistent",
         false,
     )
     .await;

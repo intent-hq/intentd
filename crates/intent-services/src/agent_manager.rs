@@ -6370,10 +6370,7 @@ impl AgentManager {
         }
         if let Some((base, effort)) = model.strip_suffix(']').and_then(|m| m.split_once('[')) {
             if !base.is_empty() && !base.contains(']') {
-                if let Some(level) = ["none", "low", "medium", "high", "xhigh", "max", "ultra"]
-                    .into_iter()
-                    .find(|level| effort.eq_ignore_ascii_case(level))
-                {
+                if let Some(level) = crate::provider_models::codex_effort(effort) {
                     return (base, Some(level));
                 }
             }

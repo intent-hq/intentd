@@ -22,7 +22,15 @@ use serde_json::{json, Map, Value};
 use crate::usage_stats;
 
 /// Reasoning effort levels used by codex model variants.
-const CODEX_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
+const CODEX_EFFORTS: [&str; 7] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 
 /// Extract the raw model-entry array from any ACP payload shape.
 ///
@@ -193,7 +201,7 @@ fn with_effort_levels(mut row: Value, levels: Option<Vec<String>>) -> Value {
     row
 }
 
-fn codex_effort(value: &str) -> Option<&'static str> {
+pub(crate) fn codex_effort(value: &str) -> Option<&'static str> {
     CODEX_EFFORTS
         .iter()
         .copied()
