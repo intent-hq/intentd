@@ -463,8 +463,10 @@ fn build_proposal_resource_item(proposal: &Value) -> Value {
 /// 4. Truncate any remaining `text` blocks (> [`SLIM_PROJECTION_BUDGET_BYTES`])
 ///    to previews.
 /// 5. Stub `thinking` blocks **oldest-first**.
-/// 6. Stub any remaining non-stubbed blocks **oldest-first**, so the newest
-///    blocks at the tail of the message are the last to be omitted.
+/// 6. Stub remaining non-`resource` blocks **oldest-first**, then `resource`
+///    blocks **oldest-first** as a final fallback, so interactive resources
+///    (questions, proposals, secret requests) and the final answer at the tail
+///    are the last to be omitted.
 ///
 /// Block ids and order are kept, so every cut body stays reachable through
 /// `agent.getMessageBlock` (persisted rows and the in-flight live turn
@@ -609,8 +611,19 @@ pub fn fit_oversized_slim_row(blocks: &mut [Value], row_bytes: usize, budget: us
         }
     }
 
-    // 6. Final fallback: omit remaining blocks oldest-first so the final
-    //    answer at the tail of the message survives longest.
+    // 6. Omit remaining non-resource blocks oldest-first so interactive
+    //    `resource` blocks (questions, proposals, secret requests) and the
+    //    final answer at the tail survive longest.
+    for block in blocks.iter_mut() {
+        if size <= budget {
+            return size;
+        }
+        if block.get("type").and_then(Value::as_str) != Some("resource") {
+            stub_block(block, &mut size);
+        }
+    }
+
+    // 7. Final fallback: omit remaining `resource` blocks oldest-first.
     for block in blocks.iter_mut() {
         if size <= budget {
             break;
@@ -1371,5 +1384,63 @@ mod fit_oversized_slim_row_tests {
             );
         }
         assert_eq!(out.last().unwrap()["text"], "Done.");
+    }
+
+    #[test]
+    fn resource_blocks_survive_text_overflow_before_final_fallback() {
+        let chunk = "a".repeat(1_500);
+        let mut blocks: Vec<Value> = Vec::new();
+        blocks.push(json!({
+            "id": "m1:proposal",
+            "type": "resource",
+            "resource": {
+                "uri": "intent://proposal/1",
+                "mimeType": "application/vnd.intent.proposal+json",
+                "text": "{\"kind\":\"workspace-create\"}"
+            }
+        }));
+        for i in 0..400 {
+            blocks.push(json!({
+                "id": format!("m1:text-{i}"),
+                "type": "text",
+                "text": chunk,
+            }));
+        }
+        blocks.push(json!({
+            "id": "m1:final",
+            "type": "text",
+            "text": "The actual final answer.",
+        }));
+        blocks.push(json!({
+            "id": "m1:question",
+            "type": "resource",
+            "resource": {
+                "uri": "intent://question/1",
+                "mimeType": "application/vnd.intent.question+json",
+                "text": "{\"header\":\"Choice\"}"
+            }
+        }));
+        let mut r = row(&blocks);
+        let size = fit(&mut r, 480_000);
+        assert_eq!(size, serialized_size(&r));
+        assert!(size <= 480_000);
+        let out = r["contentBlocks"].as_array().unwrap();
+        assert!(
+            out[0].get("bodyOmitted").is_none(),
+            "earlier resource block survives while older text blocks can be stubbed"
+        );
+        assert_eq!(
+            out[1]["bodyOmitted"], true,
+            "oldest text block stubbed first"
+        );
+        assert!(
+            out.last().unwrap().get("bodyOmitted").is_none(),
+            "trailing question resource survives intact"
+        );
+        assert_eq!(
+            out[out.len() - 2],
+            json!({ "id": "m1:final", "type": "text", "text": "The actual final answer." }),
+            "final answer text survives intact"
+        );
     }
 }
