@@ -7242,7 +7242,14 @@ async fn specialist_methods(
 ) -> Result<Value, RpcErr> {
     match method {
         "specialist.list" => {
-            let workspace_path = if opt_bool_strict(params, "includeProject")?.unwrap_or(false) {
+            let include_project = opt_bool_strict(params, "includeProject")?;
+            let project_only = opt_bool_strict(params, "projectOnly")?.unwrap_or(false);
+            if project_only && include_project == Some(false) {
+                return Err(invalid_params(
+                    "projectOnly cannot be combined with includeProject: false",
+                ));
+            }
+            let workspace_path = if project_only || include_project.unwrap_or(false) {
                 let workspace = api
                     .get_workspace(require_workspace_id(params)?)
                     .await
@@ -7252,7 +7259,13 @@ async fn specialist_methods(
                 None
             };
             let provider = opt_str(params, "provider");
-            match api.specialist_list(workspace_path, provider).await {
+            let listed = if project_only {
+                api.specialist_list_project_only(workspace_path, provider)
+                    .await
+            } else {
+                api.specialist_list(workspace_path, provider).await
+            };
+            match listed {
                 Ok(v) => catalog_lists::page_specialist_list(v, params),
                 // Unknown provider → -32602 with the raw message.
                 Err(Error::InvalidParams(m)) => Err(invalid_params(m)),

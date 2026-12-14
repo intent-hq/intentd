@@ -2020,6 +2020,11 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
                     json!({ "workspaceId": ws, "includeProject": true, "provider": "claude-code", "limit": 100_000 }),
                     Items("/specialists", 8),
                 ),
+                v(
+                    "projectOnly",
+                    json!({ "workspaceId": ws, "projectOnly": true, "provider": "claude-code", "limit": 100_000 }),
+                    Items("/specialists", 0),
+                ),
                 next(
                     "nextToken",
                     json!({ "limit": 100_000 }),

@@ -1502,6 +1502,10 @@ async fn shared_specialist_reads_fence_guest_project_paths() {
             .specialist_list(Some(allowed.to_string_lossy().into_owned()), None)
             .await
             .is_ok());
+        assert!(svc
+            .specialist_list_project_only(Some(allowed.to_string_lossy().into_owned()), None)
+            .await
+            .is_ok());
         assert!(matches!(
             svc.specialist_get(
                 "project-only".into(),
@@ -1513,6 +1517,11 @@ async fn shared_specialist_reads_fence_guest_project_paths() {
         ));
         assert!(matches!(
             svc.specialist_list(Some(hidden.to_string_lossy().into_owned()), None)
+                .await,
+            Err(Error::Forbidden(_))
+        ));
+        assert!(matches!(
+            svc.specialist_list_project_only(Some(hidden.to_string_lossy().into_owned()), None)
                 .await,
             Err(Error::Forbidden(_))
         ));

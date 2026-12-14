@@ -163,6 +163,7 @@ async fn mints_client_id_when_omitted() {
     assert_eq!(server["capabilities"]["scriptAutoStartInPlace"], 1);
     assert_eq!(server["capabilities"]["scriptOutputCursor"], 1);
     assert_eq!(server["capabilities"]["boundedReads"], 1);
+    assert_eq!(server["capabilities"]["specialistProjectOnly"], 1);
     assert_eq!(
         server["capabilities"]["agentIsolation"], 2,
         "per-agent CoW sandboxes are retired (protocol 16)"

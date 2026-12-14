@@ -1925,31 +1925,39 @@ impl SpecialistsService {
                 }
             }
         }
-        if catalog
-            .definitions
+        self.annotate_missing_skills(&mut catalog.definitions, workspace_path);
+        catalog
+    }
+
+    fn annotate_missing_skills(
+        &self,
+        definitions: &mut std::collections::BTreeMap<String, Value>,
+        workspace_path: Option<&Path>,
+    ) {
+        if !definitions
             .values()
             .any(|definition| definition.get("requiredSkills").is_some())
         {
-            let home = self.user_dir.as_deref().and_then(home_for_user_dir);
-            let available = crate::skills::discover_skills_sync(workspace_path, home)
-                .into_iter()
-                .map(|skill| skill.name)
-                .collect::<std::collections::BTreeSet<_>>();
-            for definition in catalog.definitions.values_mut() {
-                if let Some(required) = definition.get("requiredSkills").and_then(Value::as_array) {
-                    let missing = required
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .filter(|name| !available.contains(*name))
-                        .map(str::to_string)
-                        .collect::<Vec<_>>();
-                    if !missing.is_empty() {
-                        definition["missingSkills"] = json!(missing);
-                    }
+            return;
+        }
+        let home = self.user_dir.as_deref().and_then(home_for_user_dir);
+        let available = crate::skills::discover_skills_sync(workspace_path, home)
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect::<std::collections::BTreeSet<_>>();
+        for definition in definitions.values_mut() {
+            if let Some(required) = definition.get("requiredSkills").and_then(Value::as_array) {
+                let missing = required
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|name| !available.contains(*name))
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                if !missing.is_empty() {
+                    definition["missingSkills"] = json!(missing);
                 }
             }
         }
-        catalog
     }
 
     fn reject_imported_mutation(&self, id: &str, workspace_path: Option<&Path>) -> Result<()> {
@@ -1977,6 +1985,66 @@ impl SpecialistsService {
         let mut result = json!({ "specialists": specialists });
         if !catalog.diagnostics.is_empty() {
             result["importDiagnostics"] = json!(catalog.diagnostics);
+        }
+        Ok(result)
+    }
+
+    /// `specialist.list { projectOnly: true }` → `{ specialists, importDiagnostics? }`:
+    /// only project-tier (`source: "project"`) definitions and project-tier
+    /// import diagnostics, preserving 3-tier inheritance, native alias
+    /// shadowing, project skill availability, and `ralph` retirement.
+    #[expect(clippy::unnecessary_wraps)] // WorkspaceApi surface; keeps the uniform Result shape
+    pub(crate) fn list_project_only(&self, workspace_path: Option<&Path>) -> Result<Value> {
+        let Some(wp) = workspace_path else {
+            return Ok(json!({ "specialists": [] }));
+        };
+        let native_project_dir = project_dir(wp);
+        let claude_project_dir = wp.join(".claude/agents");
+        let missing_native = std::fs::symlink_metadata(&native_project_dir)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let missing_claude = std::fs::symlink_metadata(&claude_project_dir)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if missing_native && missing_claude {
+            return Ok(json!({ "specialists": [] }));
+        }
+        let native = self.collect_native_catalog(Some(wp));
+        let mut native_aliases = std::collections::BTreeMap::new();
+        for (canonical, definition) in &native {
+            if let Some(aliases) = definition.get(ALIASES_KEY).and_then(Value::as_array) {
+                for alias in aliases.iter().filter_map(Value::as_str) {
+                    native_aliases
+                        .entry(alias.to_string())
+                        .or_insert_with(|| canonical.clone());
+                }
+            }
+        }
+        let mut project_imports = claude_agents::collect(&claude_project_dir, "project");
+        self.annotate_missing_skills(&mut project_imports.definitions, Some(wp));
+        let mut definitions: std::collections::BTreeMap<String, Value> = native
+            .iter()
+            .filter(|(_, def)| def.get("source").and_then(Value::as_str) == Some("project"))
+            .map(|(id, def)| (id.clone(), def.clone()))
+            .collect();
+        for (id, definition) in project_imports.definitions {
+            let native_winner = native.get(&id).or_else(|| {
+                native_aliases
+                    .get(&id)
+                    .and_then(|canonical| native.get(canonical))
+            });
+            if let Some(winner) = native_winner {
+                claude_agents::add_diagnostic(
+                    &mut project_imports.diagnostics,
+                    claude_agents::shadowed(&definition, winner),
+                );
+            } else {
+                definitions.insert(id, definition);
+            }
+        }
+        definitions.remove("ralph");
+        let specialists: Vec<Value> = definitions.into_values().collect();
+        let mut result = json!({ "specialists": specialists });
+        if !project_imports.diagnostics.is_empty() {
+            result["importDiagnostics"] = json!(project_imports.diagnostics);
         }
         Ok(result)
     }
@@ -4552,5 +4620,90 @@ mod tests {
                 "{id}: carries an icon"
             );
         }
+    }
+
+    #[test]
+    fn list_project_only_returns_only_project_defs_with_inheritance_and_shadowing() {
+        let user_root = TempSpecialistsDir::new();
+        let user_intent = user_root.path.join(".intent/specialists");
+        let user_claude = user_root.path.join(".claude/agents");
+        let bundled = TempSpecialistsDir::new();
+        let project = TempSpecialistsDir::new();
+        let empty_project = TempSpecialistsDir::new();
+        std::fs::create_dir_all(&user_intent).unwrap();
+        std::fs::create_dir_all(&user_claude).unwrap();
+        std::fs::create_dir_all(project.path.join(".intent/specialists")).unwrap();
+        std::fs::create_dir_all(project.path.join(".claude/agents")).unwrap();
+
+        // User-tier native override (should never appear in projectOnly, but supplies inherited fields).
+        std::fs::write(
+            user_intent.join("developer.md"),
+            "---\nname: \"User Dev\"\ndescription: \"user desc\"\nmodel: \"claude-sonnet-4-6\"\naliases: [\"user-dev-alias\"]\n---\n\nUser body.",
+        )
+        .unwrap();
+        // User-tier invalid Claude agent (user diagnostic must not leak into projectOnly).
+        std::fs::write(user_claude.join("bad-user.md"), "not valid frontmatter").unwrap();
+        // Project native override of developer omitting model (inherits user's model).
+        std::fs::write(
+            project.path.join(".intent/specialists/developer.md"),
+            "---\nname: \"Project Dev\"\ndescription: \"project desc\"\n---\n\nProject body.",
+        )
+        .unwrap();
+        // Project native ralph (retired, must still be excluded).
+        std::fs::write(
+            project.path.join(".intent/specialists/ralph.md"),
+            "---\nname: \"Ralph\"\ndescription: \"retired\"\n---\n\nBody.",
+        )
+        .unwrap();
+        // Project Claude agent shadowed by developer's inherited alias.
+        std::fs::write(
+            project.path.join(".claude/agents/user-dev-alias.md"),
+            "---\nname: user-dev-alias\ndescription: shadowed by native alias\n---\n\nPrompt.",
+        )
+        .unwrap();
+        // Standalone valid project Claude agent.
+        std::fs::write(
+            project.path.join(".claude/agents/project-helper.md"),
+            "---\nname: project-helper\ndescription: project helper\n---\n\nHelp.",
+        )
+        .unwrap();
+        // Invalid project Claude agent (must appear in project importDiagnostics).
+        std::fs::write(
+            project.path.join(".claude/agents/broken-project.md"),
+            "missing frontmatter",
+        )
+        .unwrap();
+
+        let svc = SpecialistsService::new(Some(user_intent), Some(bundled.path.clone()));
+
+        // No workspace path or empty workspace yields empty list and no diagnostics.
+        assert_eq!(
+            svc.list_project_only(None).unwrap(),
+            json!({ "specialists": [] })
+        );
+        assert_eq!(
+            svc.list_project_only(Some(&empty_project.path)).unwrap(),
+            json!({ "specialists": [] })
+        );
+
+        let result = svc.list_project_only(Some(&project.path)).unwrap();
+        let specs = result["specialists"].as_array().unwrap();
+        let ids: Vec<&str> = specs.iter().filter_map(|s| s["id"].as_str()).collect();
+        assert_eq!(ids, vec!["developer", "project-helper"]);
+        assert!(specs.iter().all(|s| s["source"] == "project"));
+        let dev = specs.iter().find(|s| s["id"] == "developer").unwrap();
+        assert_eq!(dev["name"], "Project Dev");
+        assert_eq!(dev["model"], "claude-sonnet-4-6");
+        assert_eq!(dev["aliases"], json!(["user-dev-alias"]));
+
+        let diagnostics = result["importDiagnostics"].as_array().unwrap();
+        assert!(diagnostics.iter().all(|d| d["source"] == "project"));
+        assert!(diagnostics
+            .iter()
+            .any(|d| d["code"] == "shadowed" && d["specialistId"] == "user-dev-alias"));
+        assert!(diagnostics.iter().any(|d| d["code"] == "invalid"
+            && d["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("broken-project.md"))));
     }
 }

@@ -34,6 +34,13 @@ impl WorkspaceApi for DiscoveryFixture {
     ) -> BoxFuture<'_, Result<Value>> {
         reply(json!({"path":path,"provider":provider}))
     }
+    fn specialist_list_project_only(
+        &self,
+        path: Option<String>,
+        provider: Option<String>,
+    ) -> BoxFuture<'_, Result<Value>> {
+        reply(json!({"path":path,"provider":provider,"projectOnly":true}))
+    }
     fn specialist_get(
         &self,
         id: String,
@@ -114,6 +121,16 @@ async fn discovery_context_preserves_semantic_arguments() {
             json!({"path":null,"provider":"fixture"}),
         ),
         (
+            "specialist.list",
+            json!({"provider":"fixture","projectOnly":false,"workspacePath":"explicit-project"}),
+            json!({"path":null,"provider":"fixture"}),
+        ),
+        (
+            "specialist.list",
+            json!({"provider":"fixture","projectOnly":null,"workspacePath":"explicit-project"}),
+            json!({"path":null,"provider":"fixture"}),
+        ),
+        (
             "specialist.get",
             json!({"id":"spec","provider":"fixture","workspacePath":"explicit-project"}),
             json!({"id":"spec","path":"explicit-project","provider":"fixture"}),
@@ -150,5 +167,26 @@ async fn discovery_context_preserves_semantic_arguments() {
                 "{method}: {context:?}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn specialist_list_project_only_validates_flags() {
+    for params in [
+        json!({"projectOnly": "true", "workspaceId": "ws-1"}),
+        json!({"projectOnly": 1, "workspaceId": "ws-1"}),
+        json!({"projectOnly": true, "includeProject": false, "workspaceId": "ws-1"}),
+        json!({"projectOnly": true}),
+    ] {
+        let request = json!({"jsonrpc":"2.0","id":9,"method":"specialist.list","params":params});
+        let response = super::handle_message(&DiscoveryFixture, &request.to_string())
+            .await
+            .unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(
+            response["error"]["code"],
+            json!(-32602),
+            "params {params} should reject with -32602: {response}"
+        );
     }
 }

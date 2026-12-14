@@ -8210,6 +8210,23 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `specialist.list { projectOnly: true }` → `{ specialists, importDiagnostics? }`:
+    /// project-tier (`source: "project"`) definitions and project-tier import
+    /// diagnostics only, with full 3-tier inheritance, `bundled` baselines, and
+    /// `resolvedModel`/`resolvedProvider` previews preserved (PROTOCOL §5.11).
+    fn specialist_list_project_only(
+        &self,
+        workspace_path: Option<String>,
+        provider: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_path, provider);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::specialist_list_project_only not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `agent.listSpecialists` (the `ws.agent.listSpecialists` MCP binding):
     /// the same resolved catalog as [`Self::specialist_list`], but the
     /// `resolvedModel`/`resolvedProvider` preview fields are computed
