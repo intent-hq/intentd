@@ -19,12 +19,12 @@
 //! persisted between them, so every read shows it where it was sent.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use intent_acp::error::AcpResult;
-use intent_acp::session::PromptOutcome;
+use intent_acp::session::{ActivityTracker, PromptOutcome};
 use intent_acp::steering::SteerMethod;
 use intent_core::{AgentId, WorkspaceId};
 use serde_json::json;
@@ -51,13 +51,35 @@ struct Route {
     generation: u64,
 }
 
+/// An armed concurrent-prompt steer handoff: carries the oneshot sender for
+/// the prompt's outcome along with the open turn's revocable cancel fence and
+/// shared activity tracker for `intent_acp::session::prompt_fenced`.
+pub(crate) struct ArmedHandoff {
+    pub(crate) sender: oneshot::Sender<HandoffResult>,
+    pub(crate) cancel_fence: Arc<AtomicBool>,
+    pub(crate) activity: ActivityTracker,
+}
+
+struct PromptTurnState {
+    token: u64,
+    turn_id: Option<String>,
+    /// Flipped before `session/cancel` on interrupt/stop (and on turn close),
+    /// so any armed concurrent-prompt steer not yet written to stdin is
+    /// withheld instead of starting work after cancellation.
+    cancel_fence: Arc<AtomicBool>,
+    /// Shared activity tracker updated on every `session/update` of the open
+    /// prompt turn so streaming concurrent-prompt steers do not idle-timeout.
+    activity: ActivityTracker,
+    handoffs: VecDeque<oneshot::Receiver<HandoffResult>>,
+}
+
 /// Steer routes and pending handoffs, keyed by agent.
 #[derive(Default)]
 pub(crate) struct AgentSteer {
     routes: Mutex<HashMap<AgentId, Route>>,
-    handoffs: Mutex<HashMap<AgentId, VecDeque<oneshot::Receiver<HandoffResult>>>>,
-    /// The open `session/prompt` turn of each agent: (token, turn id).
-    prompt_turns: Mutex<HashMap<AgentId, (u64, Option<String>)>>,
+    /// The open `session/prompt` turn of each agent, including its cancel
+    /// fence, activity tracker, and queued concurrent-prompt handoffs.
+    prompt_turns: Mutex<HashMap<AgentId, PromptTurnState>>,
     /// Background tasks a steer moved to the background, per agent.
     holds: Mutex<HashMap<AgentId, SteerHold>>,
     /// The split-request channel of each open prompt turn: (token, sender).
@@ -106,7 +128,10 @@ impl AgentSteer {
         {
             routes.remove(agent_id);
             drop(routes);
-            self.handoffs.lock().unwrap().remove(agent_id);
+            if let Some(state) = self.prompt_turns.lock().unwrap().get_mut(agent_id) {
+                state.cancel_fence.store(true, Ordering::SeqCst);
+                state.handoffs.clear();
+            }
             self.holds.lock().unwrap().remove(agent_id);
             return true;
         }
@@ -133,30 +158,33 @@ impl AgentSteer {
     }
 
     /// Register a concurrent-prompt handoff BEFORE its `session/prompt` is
-    /// written, so the running prompt's early `end_turn` always finds it.
-    pub(crate) fn arm_handoff(&self, agent_id: &AgentId) -> oneshot::Sender<HandoffResult> {
-        let (tx, rx) = oneshot::channel();
-        self.handoffs
-            .lock()
-            .unwrap()
-            .entry(agent_id.clone())
-            .or_default()
-            .push_back(rx);
-        tx
+    /// written, so the running prompt's early `end_turn` always finds it, and
+    /// return the open turn's revocable cancel fence and shared activity
+    /// tracker. Returns `None` when no prompt turn is open or its cancel fence
+    /// has already been revoked.
+    pub(crate) fn arm_handoff(&self, agent_id: &AgentId) -> Option<ArmedHandoff> {
+        let mut turns = self.prompt_turns.lock().unwrap();
+        let state = turns.get_mut(agent_id)?;
+        if state.cancel_fence.load(Ordering::SeqCst) {
+            return None;
+        }
+        let (sender, rx) = oneshot::channel();
+        state.handoffs.push_back(rx);
+        Some(ArmedHandoff {
+            sender,
+            cancel_fence: Arc::clone(&state.cancel_fence),
+            activity: state.activity.clone(),
+        })
     }
 
-    /// The oldest pending handoff: the prompt that now carries the turn.
-    pub(crate) fn take_handoff(
-        &self,
-        agent_id: &AgentId,
-    ) -> Option<oneshot::Receiver<HandoffResult>> {
-        let mut handoffs = self.handoffs.lock().unwrap();
-        let queue = handoffs.get_mut(agent_id)?;
-        let next = queue.pop_front();
-        if queue.is_empty() {
-            handoffs.remove(agent_id);
+    /// Flip the open prompt turn's cancel fence so any armed concurrent-prompt
+    /// steer that has not yet been written to stdin is withheld, and no new
+    /// handoff can arm on the cancelling turn. Call before sending
+    /// `session/cancel` or aborting the turn worker.
+    pub(crate) fn revoke_cancel_fence(&self, agent_id: &AgentId) {
+        if let Some(state) = self.prompt_turns.lock().unwrap().get(agent_id) {
+            state.cancel_fence.store(true, Ordering::SeqCst);
         }
-        next
     }
 
     /// Record an injected `_session/steering` steer; `running` are the task
@@ -199,18 +227,32 @@ impl AgentSteer {
         live
     }
 
-    /// Mark a `session/prompt` turn open until the guard drops. A
-    /// concurrent-prompt steer needs one: only a prompt turn awaits handoffs.
+    /// Mark a `session/prompt` turn open until the guard drops (or closes
+    /// atomically when its handoff queue drains). A concurrent-prompt steer
+    /// needs one: only an open prompt turn awaits handoffs and owns the
+    /// revocable cancel fence + shared activity tracker.
     pub(crate) fn begin_prompt_turn<'a>(
         &'a self,
         agent_id: &AgentId,
         turn_id: Option<&str>,
+        activity: ActivityTracker,
     ) -> PromptTurnGuard<'a> {
         let token = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
-        self.prompt_turns
+        let state = PromptTurnState {
+            token,
+            turn_id: turn_id.map(str::to_owned),
+            cancel_fence: Arc::new(AtomicBool::new(false)),
+            activity,
+            handoffs: VecDeque::new(),
+        };
+        if let Some(previous) = self
+            .prompt_turns
             .lock()
             .unwrap()
-            .insert(agent_id.clone(), (token, turn_id.map(str::to_owned)));
+            .insert(agent_id.clone(), state)
+        {
+            previous.cancel_fence.store(true, Ordering::SeqCst);
+        }
         PromptTurnGuard {
             registry: self,
             agent_id: agent_id.clone(),
@@ -241,14 +283,15 @@ impl AgentSteer {
         Some(done)
     }
 
-    /// The open `session/prompt` turn, if any.
+    /// The open `session/prompt` turn, if any and not yet fenced for cancel.
     pub(crate) fn prompt_turn(&self, agent_id: &AgentId) -> Option<OpenPromptTurn> {
         self.prompt_turns
             .lock()
             .unwrap()
             .get(agent_id)
-            .map(|(_, turn_id)| OpenPromptTurn {
-                turn_id: turn_id.clone(),
+            .filter(|state| !state.cancel_fence.load(Ordering::SeqCst))
+            .map(|state| OpenPromptTurn {
+                turn_id: state.turn_id.clone(),
             })
     }
 }
@@ -260,11 +303,39 @@ pub(crate) struct OpenPromptTurn {
     pub(crate) turn_id: Option<String>,
 }
 
-/// Closes the prompt-turn mark and drops handoffs nobody will await.
+/// Closes the prompt-turn mark, revokes its cancel fence, and drops handoffs
+/// nobody will await.
 pub(crate) struct PromptTurnGuard<'a> {
     registry: &'a AgentSteer,
     agent_id: AgentId,
     token: u64,
+}
+
+impl PromptTurnGuard<'_> {
+    /// Pop the oldest pending concurrent-prompt handoff, or atomically close
+    /// this prompt turn (revoking its cancel fence and clearing its split
+    /// channel) when no handoff is queued.
+    pub(crate) fn take_handoff_or_close(&self) -> Option<oneshot::Receiver<HandoffResult>> {
+        let mut turns = self.registry.prompt_turns.lock().unwrap();
+        let state = turns.get_mut(&self.agent_id)?;
+        if state.token != self.token {
+            return None;
+        }
+        if let Some(next) = state.handoffs.pop_front() {
+            return Some(next);
+        }
+        state.cancel_fence.store(true, Ordering::SeqCst);
+        turns.remove(&self.agent_id);
+        drop(turns);
+        let mut splits = self.registry.splits.lock().unwrap();
+        if splits
+            .get(&self.agent_id)
+            .is_some_and(|(t, _)| *t == self.token)
+        {
+            splits.remove(&self.agent_id);
+        }
+        None
+    }
 }
 
 impl Drop for PromptTurnGuard<'_> {
@@ -272,16 +343,13 @@ impl Drop for PromptTurnGuard<'_> {
         let mut turns = self.registry.prompt_turns.lock().unwrap();
         if turns
             .get(&self.agent_id)
-            .is_some_and(|(t, _)| *t == self.token)
+            .is_some_and(|state| state.token == self.token)
         {
-            turns.remove(&self.agent_id);
-            drop(turns);
-            self.registry
-                .handoffs
-                .lock()
-                .unwrap()
-                .remove(&self.agent_id);
+            if let Some(state) = turns.remove(&self.agent_id) {
+                state.cancel_fence.store(true, Ordering::SeqCst);
+            }
         }
+        drop(turns);
         let mut splits = self.registry.splits.lock().unwrap();
         if splits
             .get(&self.agent_id)
@@ -348,15 +416,18 @@ impl crate::Services {
     }
 
     /// After a prompt resolves, await each pending concurrent-prompt steer in
-    /// order; the last result is the turn's result. An error result ends the
-    /// chain (the turn's ordinary error handling takes it).
+    /// order; the last result is the turn's result. When no handoff remains on
+    /// an `Ok` result, `steer_turn` closes atomically so late steers cannot
+    /// arm on a finishing turn. An error result ends the chain (the turn's
+    /// ordinary error handling takes it).
     pub(crate) async fn follow_steer_handoffs(
         &self,
         agent_id: &AgentId,
+        steer_turn: &PromptTurnGuard<'_>,
         mut result: HandoffResult,
     ) -> HandoffResult {
         while result.is_ok() {
-            let Some(next) = self.agent_steer.take_handoff(agent_id) else {
+            let Some(next) = steer_turn.take_handoff_or_close() else {
                 break;
             };
             tracing::debug!(agent = %agent_id, "steer handoff: the turn continues on the steering prompt");
@@ -444,25 +515,39 @@ mod tests {
     }
 
     #[test]
-    fn prompt_turn_guard_clears_its_own_mark() {
+    fn prompt_turn_guard_clears_its_own_mark_and_revokes_fence() {
         let reg = AgentSteer::default();
-        {
-            let _g = reg.begin_prompt_turn(&agent(), Some("t1"));
+        let fence = {
+            let _g = reg.begin_prompt_turn(
+                &agent(),
+                Some("t1"),
+                intent_acp::session::ActivityTracker::new(),
+            );
             assert_eq!(
                 reg.prompt_turn(&agent()).and_then(|t| t.turn_id),
                 Some("t1".into())
             );
-            let _tx = reg.arm_handoff(&agent());
-        }
+            let armed = reg.arm_handoff(&agent()).expect("open turn arms handoff");
+            assert!(!armed.cancel_fence.load(Ordering::SeqCst));
+            armed.cancel_fence
+        };
+        assert!(
+            fence.load(Ordering::SeqCst),
+            "dropping the prompt turn guard revokes its cancel fence"
+        );
         assert!(reg.prompt_turn(&agent()).is_none());
-        assert!(reg.take_handoff(&agent()).is_none());
+        assert!(reg.arm_handoff(&agent()).is_none());
     }
 
     #[tokio::test]
     async fn split_requests_reach_only_the_open_prompt_turn() {
         let reg = AgentSteer::default();
         assert!(reg.request_split(&agent()).is_none());
-        let turn = reg.begin_prompt_turn(&agent(), Some("t1"));
+        let turn = reg.begin_prompt_turn(
+            &agent(),
+            Some("t1"),
+            intent_acp::session::ActivityTracker::new(),
+        );
         let mut rx = reg.accept_splits(&turn);
         let done = reg.request_split(&agent()).expect("open turn takes splits");
         rx.recv().await.expect("request").send(true).unwrap();
@@ -477,7 +562,11 @@ mod tests {
         let ids = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         // No steer: a running dev server never holds a turn.
         assert!(!reg.holds_turn(&agent(), ids(&["dev-server"])));
-        let turn = reg.begin_prompt_turn(&agent(), Some("t1"));
+        let turn = reg.begin_prompt_turn(
+            &agent(),
+            Some("t1"),
+            intent_acp::session::ActivityTracker::new(),
+        );
         reg.mark_steered(&agent(), ids(&["dev-server"]));
         // While the steered prompt runs, the prompt owns the turn.
         assert!(!reg.holds_turn(&agent(), ids(&["dev-server", "bg-2"])));
@@ -499,18 +588,44 @@ mod tests {
     }
 
     #[test]
-    fn handoffs_are_fifo() {
+    fn handoffs_are_fifo_and_respect_cancel_fence_and_atomic_close() {
         let reg = AgentSteer::default();
-        let tx1 = reg.arm_handoff(&agent());
-        let tx2 = reg.arm_handoff(&agent());
-        let mut rx1 = reg.take_handoff(&agent()).unwrap();
-        let mut rx2 = reg.take_handoff(&agent()).unwrap();
-        assert!(reg.take_handoff(&agent()).is_none());
-        drop(tx2);
+        // Idle: cannot arm a handoff.
+        assert!(reg.arm_handoff(&agent()).is_none());
+
+        let turn = reg.begin_prompt_turn(
+            &agent(),
+            Some("t1"),
+            intent_acp::session::ActivityTracker::new(),
+        );
+        let _splits = reg.accept_splits(&turn);
+        let armed1 = reg.arm_handoff(&agent()).expect("handoff 1");
+        let armed2 = reg.arm_handoff(&agent()).expect("handoff 2");
+        assert!(Arc::ptr_eq(&armed1.cancel_fence, &armed2.cancel_fence));
+        assert!(!armed1.cancel_fence.load(Ordering::SeqCst));
+
+        let mut rx1 = turn.take_handoff_or_close().expect("pop 1");
+        let mut rx2 = turn.take_handoff_or_close().expect("pop 2");
+        assert!(reg.prompt_turn(&agent()).is_some());
+
+        drop(armed2.sender);
         assert!(rx2.try_recv().is_err());
-        tx1.send(Err(intent_acp::AcpError::Transport("x".into())))
+        armed1
+            .sender
+            .send(Err(intent_acp::AcpError::Transport("x".into())))
             .ok()
             .unwrap();
         assert!(rx1.try_recv().unwrap().is_err());
+
+        // Revoking the cancel fence flips the shared atomic and blocks new arms.
+        reg.revoke_cancel_fence(&agent());
+        assert!(armed1.cancel_fence.load(Ordering::SeqCst));
+        assert!(reg.prompt_turn(&agent()).is_none());
+        assert!(reg.arm_handoff(&agent()).is_none());
+
+        // Queue empty: take_handoff_or_close atomically closes the turn and its split channel.
+        assert!(turn.take_handoff_or_close().is_none());
+        assert!(reg.request_split(&agent()).is_none());
+        assert!(reg.arm_handoff(&agent()).is_none());
     }
 }

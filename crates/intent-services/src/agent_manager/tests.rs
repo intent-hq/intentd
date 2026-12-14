@@ -33078,4 +33078,736 @@ fn resolve_provider_launch_matches_the_local_precedence() {
     ));
 }
 
+/// Duplex-backed mock ACP provider that emulates Antigravity (`agy acp`):
+/// prompts containing `BLOCK` park until either `session/cancel` arrives or a
+/// concurrent `session/prompt` arrives (which immediately resolves the parked
+/// prompt with `end_turn` and carries the turn on the new prompt).
+fn spawn_antigravity_mock_agent<R, W>(
+    read: R,
+    write: W,
+    session_id: String,
+    prompts_tx: mpsc::UnboundedSender<String>,
+    cancels_tx: mpsc::UnboundedSender<()>,
+    mut fail_parked_rx: mpsc::UnboundedReceiver<()>,
+) -> JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(read).lines();
+        let mut write = write;
+        let mut parked: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
+        let mut quiet_blocked_once = false;
+        loop {
+            let line = tokio::select! {
+                Some(()) = fail_parked_rx.recv() => {
+                    if let Some(rpc_id) = parked.pop_front() {
+                        let response = json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "error": {
+                                "code": -32603,
+                                "message": "fetch failed: ECONNRESET",
+                            },
+                        });
+                        if write
+                            .write_all(format!("{response}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let _ = write.flush().await;
+                    }
+                    continue;
+                }
+                next = lines.next_line() => match next {
+                    Ok(Some(line)) => line,
+                    _ => break,
+                }
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value: Value = serde_json::from_str(&line).expect("valid JSON");
+            let Some(method) = value.get("method").and_then(Value::as_str) else {
+                continue;
+            };
+            if method == "session/cancel" {
+                let _ = cancels_tx.send(());
+                while let Some(rpc_id) = parked.pop_front() {
+                    let response = json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": { "stopReason": "cancelled" },
+                    });
+                    if write
+                        .write_all(format!("{response}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = write.flush().await;
+                continue;
+            }
+            let Some(rpc_id) = value.get("id").cloned() else {
+                continue;
+            };
+            match method {
+                "initialize" => {
+                    let response = json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": { "loadSession": false },
+                        },
+                    });
+                    write
+                        .write_all(format!("{response}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    write.flush().await.unwrap();
+                }
+                "session/new" | "session/load" => {
+                    let response = json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": { "sessionId": session_id },
+                    });
+                    write
+                        .write_all(format!("{response}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    write.flush().await.unwrap();
+                }
+                "session/prompt" => {
+                    let text = value["params"]["prompt"]
+                        .as_array()
+                        .map(|blocks| {
+                            blocks
+                                .iter()
+                                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join("")
+                        })
+                        .unwrap_or_default();
+                    let _ = prompts_tx.send(text.clone());
+                    if let Some(prev_id) = parked.pop_front() {
+                        let response = json!({
+                            "jsonrpc": "2.0",
+                            "id": prev_id,
+                            "result": { "stopReason": "end_turn" },
+                        });
+                        write
+                            .write_all(format!("{response}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    if text.contains("QUIET_BLOCK_ONCE") && !quiet_blocked_once {
+                        quiet_blocked_once = true;
+                        parked.push_back(rpc_id);
+                        continue;
+                    }
+                    let update = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!("reply:{text}") },
+                            },
+                        },
+                    });
+                    write
+                        .write_all(format!("{update}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    write.flush().await.unwrap();
+                    if text.contains("BLOCK") && !text.contains("QUIET_BLOCK_ONCE") {
+                        parked.push_back(rpc_id);
+                    } else {
+                        let response = json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": { "stopReason": "end_turn" },
+                        });
+                        write
+                            .write_all(format!("{response}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        write.flush().await.unwrap();
+                    }
+                }
+                _ => {
+                    let response = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {} });
+                    write
+                        .write_all(format!("{response}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    write.flush().await.unwrap();
+                }
+            }
+        }
+    })
+}
+
+async fn setup_local_antigravity_agent(
+    mgr: &AgentManager,
+    ws: &WorkspaceId,
+    id: &AgentId,
+    acp_sid: &str,
+) -> (
+    JoinHandle<()>,
+    mpsc::UnboundedReceiver<String>,
+    mpsc::UnboundedReceiver<()>,
+    mpsc::UnboundedSender<()>,
+) {
+    seed_agent(mgr, ws, id).await;
+    set_session_provider(mgr, ws, id, "mock").await;
+    let (c2a_client, c2a_agent) = tokio::io::duplex(16 * 1024);
+    let (a2c_agent, a2c_client) = tokio::io::duplex(16 * 1024);
+    let (prompts_tx, prompts_rx) = mpsc::unbounded_channel();
+    let (cancels_tx, cancels_rx) = mpsc::unbounded_channel();
+    let (fail_parked_tx, fail_parked_rx) = mpsc::unbounded_channel();
+    let mock = spawn_antigravity_mock_agent(
+        c2a_agent,
+        a2c_agent,
+        acp_sid.to_string(),
+        prompts_tx,
+        cancels_tx,
+        fail_parked_rx,
+    );
+    let (note_tx, note_rx) = mpsc::unbounded_channel::<IncomingNotification>();
+    let connection = Arc::new(Connection::new(
+        c2a_client,
+        a2c_client,
+        None,
+        ConnectionHooks {
+            notifications: Some(note_tx),
+            ..ConnectionHooks::default()
+        },
+    ));
+    let mut handle = AgentHandle {
+        repository_origin: crate::agent_manager::RepositoryOrigin::unavailable(),
+        execution: RuntimeHandle::local(LocalResources {
+            connection,
+            notifications: Arc::new(TokioMutex::new(note_rx)),
+            serve_task: tokio::spawn(async {}),
+            child: None,
+            child_pid: None,
+            _mcp_bridge: None,
+            _mcp_config: None,
+            _rules_config: None,
+            _pi_extension: None,
+            npx_launch_dir: None,
+            agent_tmp_dir: None,
+            preparation_guard: None,
+            cleanup_lease: None,
+            cleanup_services: None,
+        }),
+        session_mcp_servers: Vec::new(),
+        spawned_model: None,
+        session_open_filled_model: None,
+        spawned_provider: "mock".to_string(),
+        spawned_selection: crate::agent_manager::test_selection_for_command("mock"),
+        spawned_policy: mgr.policy(),
+        _activation: None,
+        thought_level: None,
+        config_options: None,
+        confirmed_effort: None,
+        wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        wake_listener: None,
+        steer_lease: None,
+    };
+    handle.align_with_mock_for_test();
+    mgr.handles.lock().unwrap().insert(id.clone(), handle);
+    mgr.registry.register(id.clone(), mgr.make_kill(id.clone()));
+    mgr.services
+        .store
+        .set_acp_session_id(ws, id, acp_sid)
+        .await
+        .unwrap();
+    mgr.bind_live_session_for_test(id, acp_sid);
+    let agy = intent_providers::find_provider(intent_acp::steering::ANTIGRAVITY_PROVIDER)
+        .expect("antigravity provider registered");
+    mgr.install_steer_route(id, ws, agy, None).await;
+    assert_eq!(
+        mgr.services.agent_steer().method(id),
+        Some(intent_acp::steering::SteerMethod::ConcurrentPrompt)
+    );
+    (mock, prompts_rx, cancels_rx, fail_parked_tx)
+}
+
+/// Regression: if a local Antigravity agent is interrupted (Stop) after a
+/// concurrent-prompt steer armed its handoff but before the spawned task
+/// writes `session/prompt` to the provider connection, the turn's cancel fence
+/// withholds the write so the steered prompt never reaches the provider and
+/// resolves cleanly as `Cancelled`, leaving the session ready for a follow-up.
+#[tokio::test]
+async fn local_antigravity_cancel_before_concurrent_prompt_write_withholds_steer() {
+    let (_tmp, mgr, bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
+    let script = mock_agent_script();
+    let _env = EnvGuard::set_all(&[("MOCK_AGENT_SCRIPT_PATH", script.as_str())]);
+    let (ws, id) = (
+        WorkspaceId::from("ws-local-agy-fence"),
+        AgentId::from("a-local-agy-fence"),
+    );
+    let (_mock, mut prompts, mut cancels, _fail_parked) =
+        setup_local_antigravity_agent(&mgr, &ws, &id, "acp-local-agy-fence").await;
+
+    let mut sub = bus.subscribe(SubscriptionFilter::default());
+    let first = mgr
+        .send_message(
+            id.clone(),
+            ws.clone(),
+            "BLOCK first".into(),
+            None,
+            super::TurnOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["queued"], json!(false), "{first}");
+
+    let first_prompt = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        prompts.recv(),
+    )
+    .await
+    .expect("first prompt arrived")
+    .expect("prompt channel open");
+    assert!(first_prompt.contains("BLOCK first"), "{first_prompt}");
+
+    // Wait for the turn's first streamed activity so the prompt turn is live.
+    let mut saw_activity = false;
+    while !saw_activity {
+        let batch = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            sub.recv(),
+        )
+        .await
+        .expect("activity event arrived")
+        .expect("bus open");
+        saw_activity = batch.iter().any(|e| {
+            e.event_type == intent_core::events::AGENT_STREAM_ACTIVITY
+                && e.data["agentId"] == json!(id.0)
+        });
+    }
+
+    // Pause the background concurrent-prompt steer task after arming and before writing.
+    let (pause, mut outcomes) = mgr.arm_concurrent_steer_write_pause();
+    let steered = mgr
+        .steer_send_message(
+            id.clone(),
+            ws.clone(),
+            "MUST_NOT_RUN".into(),
+            None,
+            super::TurnOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(steered["queued"], json!(false), "{steered}");
+    pause.wait_reached().await;
+
+    // Interrupt (Stop) flips the turn's cancel fence before sending `session/cancel`.
+    assert!(mgr.interrupt(&id).await);
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        cancels.recv(),
+    )
+    .await
+    .expect("session/cancel arrived")
+    .expect("cancel channel open");
+
+    // Release the parked steer task; `prompt_fenced` must withhold the write and
+    // resolve cleanly as `StopReason::Cancelled` without sending anything to the provider.
+    pause.release();
+    let steer_outcome = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        outcomes.recv(),
+    )
+    .await
+    .expect("withheld steer task completed")
+    .expect("outcomes channel open")
+    .expect("withheld prompt resolves Ok(Cancelled)");
+    assert_eq!(
+        steer_outcome.stop_reason,
+        intent_acp::session::StopReason::Cancelled
+    );
+    assert!(
+        prompts.try_recv().is_err(),
+        "withheld steer must never send a session/prompt to the provider"
+    );
+    mgr.clear_concurrent_steer_write_pause();
+
+    // A follow-up normal turn runs cleanly on the same live session. Exactly one
+    // `session/prompt` arrives (the follow-up turn itself — which may prepend the
+    // zero-output stopped user message via stop-redelivery — never a separate
+    // prompt from the withheld steer).
+    let follow_up = mgr
+        .send_message(
+            id.clone(),
+            ws.clone(),
+            "after withheld steer".into(),
+            None,
+            super::TurnOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(follow_up["queued"], json!(false), "{follow_up}");
+    let next_prompt = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        prompts.recv(),
+    )
+    .await
+    .expect("follow-up prompt arrived")
+    .expect("prompt channel open");
+    assert!(
+        next_prompt.ends_with("after withheld steer"),
+        "expected the follow-up turn prompt, not a standalone withheld steer: {next_prompt}"
+    );
+    assert!(
+        prompts.try_recv().is_err(),
+        "no unexpected extra prompt reached the provider"
+    );
+}
+
+/// Hard-stop (`AgentManager::stop` / detach) also flips the open prompt turn's
+/// cancel fence before aborting the worker, so an armed-but-unsent local
+/// concurrent-prompt steer is withheld instead of writing to stdin.
+#[tokio::test]
+async fn local_antigravity_stop_before_concurrent_prompt_write_withholds_steer() {
+    let (_tmp, mgr, bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
+    let script = mock_agent_script();
+    let _env = EnvGuard::set_all(&[("MOCK_AGENT_SCRIPT_PATH", script.as_str())]);
+    let (ws, id) = (
+        WorkspaceId::from("ws-local-agy-stop"),
+        AgentId::from("a-local-agy-stop"),
+    );
+    let (_mock, mut prompts, _cancels, _fail_parked) =
+        setup_local_antigravity_agent(&mgr, &ws, &id, "acp-local-agy-stop").await;
+
+    let mut sub = bus.subscribe(SubscriptionFilter::default());
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "BLOCK first".into(),
+        None,
+        super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    let _ = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        prompts.recv(),
+    )
+    .await
+    .expect("first prompt arrived")
+    .expect("prompt channel open");
+
+    let mut saw_activity = false;
+    while !saw_activity {
+        let batch = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            sub.recv(),
+        )
+        .await
+        .expect("activity event arrived")
+        .expect("bus open");
+        saw_activity = batch.iter().any(|e| {
+            e.event_type == intent_core::events::AGENT_STREAM_ACTIVITY
+                && e.data["agentId"] == json!(id.0)
+        });
+    }
+
+    let (pause, mut outcomes) = mgr.arm_concurrent_steer_write_pause();
+    let steered = mgr
+        .steer_send_message(
+            id.clone(),
+            ws.clone(),
+            "MUST_NOT_RUN_ON_STOP".into(),
+            None,
+            super::TurnOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(steered["queued"], json!(false), "{steered}");
+    pause.wait_reached().await;
+
+    assert!(mgr.stop(&id).await);
+    pause.release();
+    let steer_outcome = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        outcomes.recv(),
+    )
+    .await
+    .expect("withheld steer task completed")
+    .expect("outcomes channel open")
+    .expect("withheld prompt resolves Ok(Cancelled)");
+    assert_eq!(
+        steer_outcome.stop_reason,
+        intent_acp::session::StopReason::Cancelled
+    );
+    assert!(
+        prompts.try_recv().is_err(),
+        "withheld steer must never reach the provider after stop"
+    );
+}
+
+/// Happy path: a local Antigravity concurrent-prompt steer delivered through
+/// `prompt_fenced` hands the running turn over to the second prompt and ends
+/// the turn exactly once with the steered output.
+#[tokio::test]
+async fn local_antigravity_concurrent_prompt_steer_chains_handoff_in_one_turn() {
+    let (_tmp, mgr, bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
+    let script = mock_agent_script();
+    let _env = EnvGuard::set_all(&[("MOCK_AGENT_SCRIPT_PATH", script.as_str())]);
+    let (ws, id) = (
+        WorkspaceId::from("ws-local-agy-happy"),
+        AgentId::from("a-local-agy-happy"),
+    );
+    let (_mock, mut prompts, _cancels, _fail_parked) =
+        setup_local_antigravity_agent(&mgr, &ws, &id, "acp-local-agy-happy").await;
+
+    let mut sub = bus.subscribe(SubscriptionFilter::default());
+    let first = mgr
+        .send_message(
+            id.clone(),
+            ws.clone(),
+            "BLOCK first".into(),
+            None,
+            super::TurnOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["queued"], json!(false), "{first}");
+    let _ = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        prompts.recv(),
+    )
+    .await
+    .expect("first prompt arrived")
+    .expect("prompt channel open");
+
+    let mut saw_activity = false;
+    while !saw_activity {
+        let batch = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            sub.recv(),
+        )
+        .await
+        .expect("activity event arrived")
+        .expect("bus open");
+        saw_activity = batch.iter().any(|e| {
+            e.event_type == intent_core::events::AGENT_STREAM_ACTIVITY
+                && e.data["agentId"] == json!(id.0)
+        });
+    }
+
+    let steered = mgr
+        .steer_send_message(
+            id.clone(),
+            ws.clone(),
+            "ALSO_MANGO".into(),
+            None,
+            super::TurnOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(steered["queued"], json!(false), "{steered}");
+
+    let steer_prompt = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        prompts.recv(),
+    )
+    .await
+    .expect("steer prompt arrived")
+    .expect("prompt channel open");
+    assert!(steer_prompt.contains("ALSO_MANGO"), "{steer_prompt}");
+
+    let mut stream_ends = 0usize;
+    while stream_ends == 0 {
+        let batch = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            sub.recv(),
+        )
+        .await
+        .expect("stream:end arrived")
+        .expect("bus open");
+        for e in batch {
+            if e.event_type == intent_core::events::AGENT_STREAM_END
+                && e.data["agentId"] == json!(id.0)
+            {
+                stream_ends += 1;
+            }
+        }
+    }
+    assert_eq!(stream_ends, 1, "concurrent-prompt steer must stay one turn");
+
+    let messages = mgr
+        .services
+        .store
+        .get_agent_messages(&id, None)
+        .await
+        .unwrap();
+    assert!(
+        messages.iter().any(|m| {
+            m.role == "user"
+                && m.metadata
+                    .as_ref()
+                    .is_some_and(|meta| meta["delivery"] == json!("steer"))
+        }),
+        "expected persisted steered user row: {messages:?}"
+    );
+    assert!(
+        messages.iter().any(|m| {
+            m.role == "assistant"
+                && serde_json::to_string(&m.content)
+                    .unwrap_or_default()
+                    .contains("reply:ALSO_MANGO")
+        }),
+        "expected steered assistant output in transcript: {messages:?}"
+    );
+}
+
+/// Regression: when a prompt attempt exits with `Err` (here a transient fetch
+/// error entering its retry backoff while `run_prompt_turn` is still active),
+/// `steer_turn` must close and revoke its cancel fence immediately before any
+/// retry sleep or post-loop finalization so armed-but-unsent steers are
+/// withheld and no late steer can arm on the ended attempt.
+#[tokio::test]
+async fn local_antigravity_attempt_error_revokes_cancel_fence_before_retry_and_finalization() {
+    let (_tmp, mgr, bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
+    let script = mock_agent_script();
+    let _env = EnvGuard::set_all(&[
+        ("MOCK_AGENT_SCRIPT_PATH", script.as_str()),
+        ("INTENTD_TRANSIENT_PROMPT_RETRY_BASE_MS", "500"),
+    ]);
+    let (ws, id) = (
+        WorkspaceId::from("ws-local-agy-err"),
+        AgentId::from("a-local-agy-err"),
+    );
+    let (_mock, mut prompts, _cancels, fail_parked) =
+        setup_local_antigravity_agent(&mgr, &ws, &id, "acp-local-agy-err").await;
+
+    let mut sub = bus.subscribe(SubscriptionFilter::default());
+    let first = mgr
+        .send_message(
+            id.clone(),
+            ws.clone(),
+            "QUIET_BLOCK_ONCE".into(),
+            None,
+            super::TurnOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["queued"], json!(false), "{first}");
+
+    let first_prompt = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        prompts.recv(),
+    )
+    .await
+    .expect("first prompt arrived")
+    .expect("prompt channel open");
+    assert!(first_prompt.contains("QUIET_BLOCK_ONCE"), "{first_prompt}");
+
+    let (pause, mut outcomes) = mgr.arm_concurrent_steer_write_pause();
+    let steered = mgr
+        .steer_send_message(
+            id.clone(),
+            ws.clone(),
+            "MUST_NOT_RUN_ON_ERR".into(),
+            None,
+            super::TurnOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(steered["queued"], json!(false), "{steered}");
+    pause.wait_reached().await;
+
+    // Fail the parked attempt with a transient fetch error so `attempt_result`
+    // exits with `Err` and enters the retry backoff while `run_prompt_turn`
+    // stays open.
+    fail_parked.send(()).unwrap();
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while mgr.services.agent_steer().prompt_turn(&id).is_some() {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await
+    .expect("attempt error closes steer_turn before retry backoff finishes");
+
+    assert!(
+        mgr.services.live_turn(&id).is_some(),
+        "run_prompt_turn must still be active in retry backoff when steer_turn closes"
+    );
+    assert!(
+        mgr.services.agent_steer().arm_handoff(&id).is_none(),
+        "no new steer handoff may arm once the attempt exited with Err"
+    );
+
+    pause.release();
+    let steer_outcome = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        outcomes.recv(),
+    )
+    .await
+    .expect("withheld steer task completed")
+    .expect("outcomes channel open")
+    .expect("withheld prompt resolves Ok(Cancelled)");
+    assert_eq!(
+        steer_outcome.stop_reason,
+        intent_acp::session::StopReason::Cancelled
+    );
+    assert!(
+        prompts.try_recv().is_err(),
+        "withheld steer must never reach the provider after attempt Err"
+    );
+    mgr.clear_concurrent_steer_write_pause();
+
+    // The retry attempt runs cleanly and finishes the turn; only the retried
+    // prompt arrives (never the withheld steer).
+    let retry_prompt = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        prompts.recv(),
+    )
+    .await
+    .expect("retry prompt arrived")
+    .expect("prompt channel open");
+    assert!(
+        retry_prompt.contains("QUIET_BLOCK_ONCE") && !retry_prompt.contains("MUST_NOT_RUN_ON_ERR"),
+        "expected clean retry prompt, got: {retry_prompt}"
+    );
+    let mut saw_end = false;
+    while !saw_end {
+        let batch = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            sub.recv(),
+        )
+        .await
+        .expect("stream:end arrived")
+        .expect("bus open");
+        saw_end = batch.iter().any(|e| {
+            e.event_type == intent_core::events::AGENT_STREAM_END
+                && e.data["agentId"] == json!(id.0)
+        });
+    }
+    assert!(
+        prompts.try_recv().is_err(),
+        "no extra prompt reached the provider"
+    );
+}
+
 mod pending_delete_sweep;
