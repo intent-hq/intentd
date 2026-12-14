@@ -395,20 +395,46 @@ impl SteerLedger {
 
 type SteerHandoffResult = intent_acp::AcpResult<intent_acp::session::PromptOutcome>;
 
+struct ActivePromptTurn {
+    token: u64,
+    /// Flipped by [`Runner::cancel`] before sending `session/cancel`, so any
+    /// concurrent steering prompt not yet written to stdin is withheld.
+    cancel_fence: Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// Open prompt-turn state for concurrent-prompt steering (Antigravity).
 #[derive(Default)]
 struct SteerHandoffs {
-    active: Option<u64>,
+    active: Option<ActivePromptTurn>,
     next_token: u64,
     queue: std::collections::VecDeque<oneshot::Receiver<SteerHandoffResult>>,
 }
 
 impl SteerHandoffs {
-    fn arm(&mut self) -> Option<oneshot::Sender<SteerHandoffResult>> {
-        self.active?;
+    fn arm(
+        &mut self,
+    ) -> Option<(
+        oneshot::Sender<SteerHandoffResult>,
+        Arc<std::sync::atomic::AtomicBool>,
+    )> {
+        let active = self.active.as_ref()?;
+        if active
+            .cancel_fence
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
         let (tx, rx) = oneshot::channel();
         self.queue.push_back(rx);
-        Some(tx)
+        Some((tx, Arc::clone(&active.cancel_fence)))
+    }
+
+    fn revoke_cancel_fence(&self) {
+        if let Some(active) = &self.active {
+            active
+                .cancel_fence
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -418,18 +444,32 @@ struct SteerHandoffGuard<'a> {
 }
 
 impl<'a> SteerHandoffGuard<'a> {
-    fn enter(handoffs: &'a Mutex<SteerHandoffs>) -> Self {
+    /// Open a prompt turn for concurrent-prompt handoffs unless a cancel
+    /// already arrived since `accepted`.
+    fn enter(
+        handoffs: &'a Mutex<SteerHandoffs>,
+        cancels: &std::sync::atomic::AtomicU64,
+        accepted: u64,
+    ) -> Option<Self> {
         let mut state = lock(handoffs);
         state.next_token = state.next_token.wrapping_add(1).max(1);
         let token = state.next_token;
-        state.active = Some(token);
+        let cancel_fence = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        state.active = Some(ActivePromptTurn {
+            token,
+            cancel_fence,
+        });
         state.queue.clear();
-        Self { handoffs, token }
+        if cancels.load(std::sync::atomic::Ordering::SeqCst) != accepted {
+            state.active = None;
+            return None;
+        }
+        Some(Self { handoffs, token })
     }
 
     fn take_or_close(&mut self) -> Option<oneshot::Receiver<SteerHandoffResult>> {
         let mut state = lock(self.handoffs);
-        if state.active != Some(self.token) {
+        if state.active.as_ref().map(|a| a.token) != Some(self.token) {
             return None;
         }
         if let Some(next) = state.queue.pop_front() {
@@ -443,7 +483,7 @@ impl<'a> SteerHandoffGuard<'a> {
 impl Drop for SteerHandoffGuard<'_> {
     fn drop(&mut self) {
         let mut state = lock(self.handoffs);
-        if state.active == Some(self.token) {
+        if state.active.as_ref().map(|a| a.token) == Some(self.token) {
             state.active = None;
             state.queue.clear();
         }
@@ -931,6 +971,8 @@ struct Agent {
     workers: Arc<Mutex<AgentWorkerState>>,
     /// Pending concurrent-prompt handoffs of Antigravity steers on this node.
     steer_handoffs: Mutex<SteerHandoffs>,
+    #[cfg(test)]
+    steer_write_pause: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
 }
 
 #[derive(Clone)]
@@ -1866,9 +1908,13 @@ impl Runner {
                         codes::NOT_RUNNING
                     ));
                 }
-                // Arm the handoff before writing `session/prompt`: Antigravity
-                // resolves the running prompt within milliseconds of receiving it.
-                let handoff = {
+                // Arm the handoff and obtain the turn's cancel fence before
+                // writing `session/prompt`: Antigravity resolves the running
+                // prompt within milliseconds of receiving it, and a concurrent
+                // `Runner::cancel` flips the fence before sending
+                // `session/cancel` so an unsent steer is withheld instead of
+                // landing behind the cancel.
+                let armed = {
                     let mut handoffs = lock(&agent.steer_handoffs);
                     if agent.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                         None
@@ -1876,18 +1922,29 @@ impl Runner {
                         handoffs.arm()
                     }
                 };
-                let Some(handoff) = handoff else {
+                let Some((handoff, cancel_fence)) = armed else {
                     return refuse("no turn is running".into());
                 };
                 agent.activity.touch();
                 let connection = ready.connection.clone();
                 let session_id = ready.session_id.clone();
                 let activity = agent.activity.clone();
+                #[cfg(test)]
+                let write_pause = lock(&agent.steer_write_pause).clone();
                 // caller-binding: allow — node-local concurrent ACP prompt for Antigravity steering
                 tokio::spawn(async move {
-                    let result =
-                        intent_acp::session::prompt(&connection, &session_id, prompt, &activity)
-                            .await;
+                    #[cfg(test)]
+                    if let Some(pause) = write_pause {
+                        pause.pause().await;
+                    }
+                    let result = intent_acp::session::prompt_fenced(
+                        &connection,
+                        &session_id,
+                        prompt,
+                        &activity,
+                        cancel_fence,
+                    )
+                    .await;
                     let _ = handoff.send(result);
                 });
                 SteerReply {
@@ -2548,6 +2605,8 @@ impl Runner {
             forge_lease: Mutex::new(None),
             workers: Arc::new(Mutex::new(AgentWorkerState::default())),
             steer_handoffs: Mutex::new(SteerHandoffs::default()),
+            #[cfg(test)]
+            steer_write_pause: Mutex::new(None),
             forge_setup: Mutex::new(ForgeSetup::default()),
             forge,
             forge_fetch,
@@ -5256,6 +5315,10 @@ impl Runner {
                 .cancelled
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        // Revoke the open turn's write fence before queuing `session/cancel`,
+        // so any armed concurrent-prompt steer that has not reached stdin yet
+        // is withheld instead of starting work after Stop.
+        lock(&agent.steer_handoffs).revoke_cancel_fence();
         let ready = agent.ready.borrow().clone();
         if let Some(ready) = ready {
             if let Err(error) =
@@ -5752,7 +5815,11 @@ async fn run_turn(
         }
     }
     agent.activity.touch();
-    let mut steer_guard = SteerHandoffGuard::enter(&agent.steer_handoffs);
+    let Some(mut steer_guard) =
+        SteerHandoffGuard::enter(&agent.steer_handoffs, &agent.cancels, accepted)
+    else {
+        return ("cancelled".to_owned(), None);
+    };
     let first = intent_acp::session::prompt(
         &session.connection,
         &session.session_id,

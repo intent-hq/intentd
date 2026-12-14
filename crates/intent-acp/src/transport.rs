@@ -438,6 +438,22 @@ struct LineId {
 
 /// JSON-RPC error a fenced request receives when it is withheld.
 const FENCED_WRITE_CODE: i64 = -32000;
+const FENCED_WRITE_PRE_QUEUE_MSG: &str = "write fence revoked before the request was queued";
+const FENCED_WRITE_AT_WRITE_MSG: &str =
+    "request withheld: its write fence was revoked before the write";
+
+/// Whether `err` means [`Connection::request_fenced`] withheld the write
+/// because its fence was already revoked before the request reached stdin.
+#[must_use]
+pub(crate) fn is_fenced_write_revoked(err: &AcpError) -> bool {
+    match err {
+        AcpError::Transport(msg) => msg == FENCED_WRITE_PRE_QUEUE_MSG,
+        AcpError::Rpc(rpc) => {
+            rpc.code == FENCED_WRITE_CODE && rpc.message == FENCED_WRITE_AT_WRITE_MSG
+        }
+        _ => false,
+    }
+}
 
 impl WriteFences {
     fn arm(&self, id: i64, fence: Arc<AtomicBool>) {
@@ -476,8 +492,7 @@ impl WriteFences {
             if let Some(request) = pending.lock().unwrap().remove(&id) {
                 let _ = request.sender.send(Err(JsonRpcError {
                     code: FENCED_WRITE_CODE,
-                    message: "request withheld: its write fence was revoked before the write"
-                        .into(),
+                    message: FENCED_WRITE_AT_WRITE_MSG.into(),
                     data: None,
                 }));
             }
@@ -1192,9 +1207,7 @@ impl Connection {
         fence: Arc<AtomicBool>,
     ) -> AcpResult<Value> {
         if fence.load(Ordering::SeqCst) {
-            return Err(AcpError::Transport(
-                "write fence revoked before the request was queued".into(),
-            ));
+            return Err(AcpError::Transport(FENCED_WRITE_PRE_QUEUE_MSG.into()));
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         // The fence travels with the queued line: once enqueued only the
@@ -3012,6 +3025,53 @@ mod write_fence_tests {
             "the fenced stop was written: {written}"
         );
         assert!(matches!(stop.await.unwrap(), Err(AcpError::Rpc(_))));
+    }
+
+    #[tokio::test]
+    async fn prompt_fenced_withholds_write_and_returns_cancelled_when_fence_is_revoked() {
+        let (conn, mut agent_in, _agent_out) = blocked_writer();
+        let activity = crate::session::ActivityTracker::new();
+
+        // Pre-revoked fence: rejected before queuing and returns Cancelled.
+        let pre_revoked = Arc::new(AtomicBool::new(true));
+        let pre = crate::session::prompt_fenced(&conn, "s1", vec![], &activity, pre_revoked)
+            .await
+            .expect("pre-revoked fence resolves as Cancelled");
+        assert_eq!(pre.stop_reason, crate::session::StopReason::Cancelled);
+
+        // Revoked while queued behind a blocked write: writer withholds it and returns Cancelled.
+        conn.notify("bulk/first", json!({ "pad": "x".repeat(8192) }))
+            .await
+            .unwrap();
+        let queued_fence = Arc::new(AtomicBool::new(false));
+        let prompt_task = {
+            let (conn, activity, fence) = (
+                Arc::clone(&conn),
+                activity.clone(),
+                Arc::clone(&queued_fence),
+            );
+            tokio::spawn(async move {
+                crate::session::prompt_fenced(&conn, "s1", vec![], &activity, fence).await
+            })
+        };
+        while conn.write_fences.count.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        queued_fence.store(true, Ordering::SeqCst);
+        conn.notify("session/cancel", json!({ "sessionId": "s1" }))
+            .await
+            .unwrap();
+        let written = read_until(&mut agent_in, "session/cancel").await;
+        assert!(
+            !written.contains("session/prompt"),
+            "revoked prompt must not be written: {written}"
+        );
+        let queued = prompt_task
+            .await
+            .unwrap()
+            .expect("revoked queued prompt resolves as Cancelled");
+        assert_eq!(queued.stop_reason, crate::session::StopReason::Cancelled);
+        assert!(!conn.has_pending_requests());
     }
 }
 

@@ -5938,12 +5938,21 @@ async fn a_resent_steer_gets_the_first_answer_without_running_again() {
 #[test]
 fn steer_handoffs_arm_and_close_atomically() {
     let handoffs = Mutex::new(SteerHandoffs::default());
+    let cancels = std::sync::atomic::AtomicU64::new(0);
     // Idle: arming fails.
     assert!(lock(&handoffs).arm().is_none());
 
-    let mut guard = SteerHandoffGuard::enter(&handoffs);
-    let tx1 = lock(&handoffs).arm().expect("open turn accepts handoff 1");
-    let tx2 = lock(&handoffs).arm().expect("open turn accepts handoff 2");
+    // Already cancelled before enter: enter refuses to open the turn.
+    cancels.store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(SteerHandoffGuard::enter(&handoffs, &cancels, 0).is_none());
+    assert!(lock(&handoffs).active.is_none());
+
+    let mut guard =
+        SteerHandoffGuard::enter(&handoffs, &cancels, 1).expect("uncancelled turn opens");
+    let (tx1, fence1) = lock(&handoffs).arm().expect("open turn accepts handoff 1");
+    let (tx2, fence2) = lock(&handoffs).arm().expect("open turn accepts handoff 2");
+    assert!(!fence1.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(Arc::ptr_eq(&fence1, &fence2));
     tx1.send(Err(intent_acp::AcpError::Transport("first".into())))
         .unwrap();
     tx2.send(Err(intent_acp::AcpError::Transport("second".into())))
@@ -5955,14 +5964,19 @@ fn steer_handoffs_arm_and_close_atomically() {
     assert!(guard.take_or_close().is_some());
     assert!(lock(&handoffs).active.is_some());
 
+    // Revoking the cancel fence flips the shared fence and blocks further arms.
+    lock(&handoffs).revoke_cancel_fence();
+    assert!(fence1.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(lock(&handoffs).arm().is_none());
+
     // Queue empty: take_or_close atomically closes the turn so later arms fail.
     assert!(guard.take_or_close().is_none());
     assert!(lock(&handoffs).arm().is_none());
 
     // Dropping a guard mid-turn clears active and drains unread handoffs.
     {
-        let _guard2 = SteerHandoffGuard::enter(&handoffs);
-        let _tx = lock(&handoffs).arm().expect("second turn accepts handoff");
+        let _guard2 = SteerHandoffGuard::enter(&handoffs, &cancels, 1).expect("second turn opens");
+        let (_tx, _) = lock(&handoffs).arm().expect("second turn accepts handoff");
         assert_eq!(lock(&handoffs).queue.len(), 1);
     }
     assert!(lock(&handoffs).active.is_none());
@@ -5983,10 +5997,18 @@ async fn antigravity_runner_steers_via_concurrent_prompt_and_chains_handoffs() {
     };
     let agent_id = AgentId::from("agy-steer");
     h.runner.launch(launch(&agent_id.0)).await;
-    wait_for(&h.runner, "started", |r| {
-        r.agent_id() == Some(&agent_id) && matches!(r.body, JournalBody::Started { .. })
-    })
-    .await;
+    // Wait until `agent.ready` is published (which happens after `Started` and
+    // `record_provider_session`), so `reemit_agent_steering` always sees it.
+    let mut ready_rx = lock(&h.runner.inner.state)
+        .agents
+        .get(&agent_id)
+        .expect("launched agent registered")
+        .ready
+        .clone();
+    tokio::time::timeout(wait(), ready_rx.wait_for(Option::is_some))
+        .await
+        .expect("agent became ready in time")
+        .expect("ready channel open");
 
     // Re-emitting steering on a ready Antigravity agent reports supported: true.
     h.runner.reemit_agent_steering().await;
@@ -6150,6 +6172,97 @@ async fn antigravity_runner_cancel_during_steer_ends_cancelled() {
     assert_eq!(
         turn_end(find(&done, turn_ended(&agent_id.0, "t1"))),
         ("cancelled", None)
+    );
+    tokio::time::timeout(wait(), h.runner.stop(&agent_id).wait())
+        .await
+        .unwrap();
+}
+
+/// Regression: if `Runner::cancel` runs after a concurrent-prompt steer armed
+/// its handoff but before the spawned task writes `session/prompt` to stdin,
+/// the turn's cancel fence withholds the write so the steered prompt never
+/// starts work after Stop, and the turn ends cleanly as `cancelled`.
+#[tokio::test]
+async fn antigravity_runner_cancel_before_concurrent_prompt_write_withholds_steer() {
+    let Some(h) = tuned_harness(&["--concurrent-prompt-steering"], |cfg| {
+        cfg.id = intent_acp::steering::ANTIGRAVITY_PROVIDER;
+    }) else {
+        return;
+    };
+    let agent_id = AgentId::from("agy-cancel-before-write");
+    h.runner.launch(launch(&agent_id.0)).await;
+    h.runner
+        .prompt(&agent_id, "t1".into(), text("@block first"))
+        .await;
+    wait_for(&h.runner, "first chunk", |r| {
+        r.turn_id.as_deref() == Some("t1")
+            && matches!(&r.body, JournalBody::Notification { notification }
+                if notification.to_string().contains("echo: @block first"))
+    })
+    .await;
+
+    let pause = intentd_test_support::PausePoint::new("concurrent steer write");
+    {
+        let agent = lock(&h.runner.inner.state)
+            .agents
+            .get(&agent_id)
+            .expect("agent running")
+            .clone();
+        *lock(&agent.steer_write_pause) = Some(pause.clone());
+    }
+
+    let steer = h
+        .runner
+        .steer(SteerRequest {
+            request_id: intent_core::node_link::LinkId::new_v4(),
+            agent_id: agent_id.clone(),
+            prompt: text("MUST_NOT_RUN"),
+        })
+        .await;
+    assert!(steer.injected, "{steer:?}");
+    pause.wait_reached().await;
+
+    // Cancel while the spawned steer task is parked before writing `session/prompt`.
+    h.runner.cancel(&agent_id).await;
+    pause.release();
+
+    let done = wait_for(&h.runner, "cancelled end", turn_ended(&agent_id.0, "t1")).await;
+    assert_eq!(
+        turn_end(find(&done, turn_ended(&agent_id.0, "t1"))),
+        ("cancelled", None)
+    );
+    assert!(
+        !done.iter().any(|r| matches!(
+            &r.body,
+            JournalBody::Notification { notification }
+                if notification.to_string().contains("MUST_NOT_RUN")
+                    || notification.to_string().contains("CONCURRENT_STEERED")
+        )),
+        "withheld steer prompt must never reach the provider: {done:#?}"
+    );
+
+    // Clear pause point and verify a follow-up turn runs cleanly on the idle session.
+    {
+        let agent = lock(&h.runner.inner.state)
+            .agents
+            .get(&agent_id)
+            .expect("agent still alive")
+            .clone();
+        *lock(&agent.steer_write_pause) = None;
+    }
+    h.runner
+        .prompt(&agent_id, "t2".into(), text("after withheld steer"))
+        .await;
+    let done2 = wait_for(&h.runner, "t2 end", turn_ended(&agent_id.0, "t2")).await;
+    assert_eq!(
+        turn_end(find(&done2, turn_ended(&agent_id.0, "t2"))),
+        ("end_turn", None)
+    );
+    assert!(
+        done2.iter().any(|r| r.turn_id.as_deref() == Some("t2")
+            && matches!(&r.body, JournalBody::Notification { notification }
+                if notification.to_string().contains("echo: after withheld steer"))),
+        "follow-up turn must run cleanly: {done2:#?}"
     );
     tokio::time::timeout(wait(), h.runner.stop(&agent_id).wait())
         .await
