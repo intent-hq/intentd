@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.460] - 2026-12-14
+
+### 🐛 Bug Fixes
+
+- *(events)* Attach event subscription receiver before returning ([#4454](https://github.com/intent-hq/intentd/pull/4454))
+
+### 🧪 Testing
+
+- *(jobs)* Make cancel-safety sweeps deterministic under CI load ([#4455](https://github.com/intent-hq/intentd/pull/4455))
+
+
 ## [0.11.459] - 2026-12-14
 
 ### 🐛 Bug Fixes
