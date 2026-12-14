@@ -1227,6 +1227,86 @@ impl PgStore {
         Ok(message)
     }
 
+    pub async fn get_agent_message_for_block_with_pruned<F>(
+        &self,
+        agent_id: &AgentId,
+        message_id: &str,
+        resolve_ordinal: F,
+    ) -> Result<Option<(AgentMessage, Vec<PrunedToolPayload>)>>
+    where
+        F: FnOnce(&AgentMessage) -> Option<usize>,
+    {
+        let mut tx = self.begin_read_snapshot().await?;
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM agent_message \
+             WHERE tenant_id = $1 AND agent_id = $2 AND id = $3"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(self.tenant())
+            .bind(&agent_id.0)
+            .bind(message_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal("get agent message by id failed"))?;
+        let Some(mut msg) = row.as_ref().map(map_message_row).transpose()? else {
+            tx.commit().await.map_err(db)?;
+            return Ok(None);
+        };
+        let Some(ordinal) = resolve_ordinal(&msg).and_then(|i| i64::try_from(i).ok()) else {
+            tx.commit().await.map_err(db)?;
+            return Ok(Some((msg, Vec::new())));
+        };
+        let payload_rows = sqlx::query(
+            "SELECT kind, encoding, body FROM agent_message_payload \
+             WHERE tenant_id = $1 AND message_id = $2 AND block_ordinal = $3",
+        )
+        .bind(self.tenant())
+        .bind(message_id)
+        .bind(ordinal)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(internal("get single message block payload failed"))?;
+        let mut present_kinds: Vec<String> = Vec::with_capacity(payload_rows.len());
+        let mut full_rows: Vec<(String, String, Vec<u8>)> = Vec::new();
+        for row in &payload_rows {
+            let kind: String = col(row, "kind")?;
+            present_kinds.push(kind.clone());
+            if kind == KIND_TOOL_USE_INPUT || kind == KIND_TOOL_RESULT_OUTPUT {
+                let encoding: String = col(row, "encoding")?;
+                let body: Vec<u8> = col(row, "body")?;
+                full_rows.push((kind, encoding, body));
+            }
+        }
+        for (kind, encoding, body) in full_rows {
+            match payload::decode_body(&encoding, &body) {
+                Ok(v) => {
+                    payload::splice_payload(&mut msg.content, ordinal, &kind, v);
+                }
+                Err(e) => tracing::warn!(
+                    message = %message_id,
+                    block_ordinal = ordinal,
+                    kind,
+                    error = %e,
+                    "decode message payload failed; serving stored preview"
+                ),
+            }
+        }
+        let mut pruned: Vec<PrunedToolPayload> = present_kinds
+            .iter()
+            .filter_map(|kind| {
+                let (field, full_kind) = payload::pruned_field_for(kind)?;
+                let full_retained = present_kinds.iter().any(|k| k == full_kind);
+                (!full_retained).then_some(PrunedToolPayload {
+                    block_ordinal: ordinal,
+                    field,
+                })
+            })
+            .collect();
+        pruned.sort_by_key(|p| (p.block_ordinal, p.field));
+        tx.commit().await.map_err(db)?;
+        Ok(Some((msg, pruned)))
+    }
+
     pub async fn get_agent_message_by_id_with_pruned(
         &self,
         agent_id: &AgentId,

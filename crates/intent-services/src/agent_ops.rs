@@ -4496,28 +4496,29 @@ fn has_unresolved_tool_use(blocks: &[Value]) -> bool {
 /// from a message before serving it. Pre-fix daemons persisted this malformed
 /// pair when an interrupt landed mid-tool-call; the FE conversation load chokes
 /// on the empty name. Messages without such blocks pass through unchanged.
+fn is_anonymous_tool_use_block(b: &Value) -> bool {
+    b.get("type").and_then(Value::as_str) == Some("tool_use")
+        && b.get("name")
+            .and_then(Value::as_str)
+            .is_none_or(|n| n.trim().is_empty())
+}
+
 fn strip_anonymous_tool_blocks(mut message: AgentMessage) -> AgentMessage {
-    fn is_anonymous_tool_use(b: &Value) -> bool {
-        b.get("type").and_then(Value::as_str) == Some("tool_use")
-            && b.get("name")
-                .and_then(Value::as_str)
-                .is_none_or(|n| n.trim().is_empty())
-    }
     let Some(blocks) = message.content.as_array() else {
         return message;
     };
-    if !blocks.iter().any(is_anonymous_tool_use) {
+    if !blocks.iter().any(is_anonymous_tool_use_block) {
         return message;
     }
     let anonymous_ids: HashSet<&str> = blocks
         .iter()
-        .filter(|b| is_anonymous_tool_use(b))
+        .filter(|b| is_anonymous_tool_use_block(b))
         .filter_map(|b| b.get("toolCallId").and_then(Value::as_str))
         .collect();
     let kept: Vec<Value> = blocks
         .iter()
         .filter(|b| match b.get("type").and_then(Value::as_str) {
-            Some("tool_use") => !is_anonymous_tool_use(b),
+            Some("tool_use") => !is_anonymous_tool_use_block(b),
             Some("tool_result") => b
                 .get("tool_use_id")
                 .and_then(Value::as_str)
@@ -4528,6 +4529,52 @@ fn strip_anonymous_tool_blocks(mut message: AgentMessage) -> AgentMessage {
         .collect();
     message.content = Value::Array(kept);
     message
+}
+
+/// Resolve the stored `block_ordinal` (index in the unstripped `message.content`
+/// array) of the block that [`project_served_message`] will serve with `block_id`.
+/// Keeps `agent.getMessageBlock` O(1) in side-table payload reads by hydrating
+/// only the requested block's ordinal instead of every tool payload in the row.
+fn resolve_stored_block_ordinal(message: &AgentMessage, block_id: &str) -> Option<usize> {
+    let blocks = message.content.as_array()?;
+    let anonymous_ids: HashSet<&str> = blocks
+        .iter()
+        .filter(|b| is_anonymous_tool_use_block(b))
+        .filter_map(|b| b.get("toolCallId").and_then(Value::as_str))
+        .collect();
+    let mut served_index = 0usize;
+    for (stored_index, block) in blocks.iter().enumerate() {
+        let stripped = match block.get("type").and_then(Value::as_str) {
+            Some("tool_use") => is_anonymous_tool_use_block(block),
+            Some("tool_result") => block
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| anonymous_ids.contains(id)),
+            _ => false,
+        };
+        if stripped {
+            continue;
+        }
+        let persisted_id = block
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        let matches = match persisted_id {
+            Some(id) => id == block_id,
+            None => {
+                block_id
+                    .strip_prefix(message.id.as_str())
+                    .and_then(|rest| rest.strip_prefix(':'))
+                    .and_then(|idx| idx.parse::<usize>().ok())
+                    == Some(served_index)
+            }
+        };
+        if matches {
+            return Some(stored_index);
+        }
+        served_index += 1;
+    }
+    None
 }
 
 /// v10.0: degrade legacy inline file blocks (`{ type: "file", data, … }`
@@ -6069,12 +6116,14 @@ impl Services {
                 return Err(Error::NotFound(format!("agent session {agent_id}")));
             }
         }
-        // One store snapshot for body + pruned metadata: a sweep committing
-        // between two separate reads would stamp a just-served full body as
-        // pruned (and without its `*Truncated` / `*Bytes` flags).
+        // One store snapshot for the requested block's body + pruned metadata:
+        // hydrates ONLY that block's side-table row (not every tool payload in
+        // the message), while still keeping body + pruned flags atomic.
         let message = match self
             .store
-            .get_agent_message_by_id_with_pruned(&agent_id, &message_id)
+            .get_agent_message_for_block_with_pruned(&agent_id, &message_id, |m| {
+                resolve_stored_block_ordinal(m, &block_id)
+            })
             .await?
         {
             Some((mut m, pruned)) => {

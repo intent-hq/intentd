@@ -2320,12 +2320,13 @@ fn merge_live_turn_rebudgets_slim_page_evicting_oldest_persisted_rows() {
     );
     let live_out = arr.last().unwrap()["contentBlocks"].as_array().unwrap();
     assert_eq!(live_out.len(), 400, "every live block keeps its slot");
-    let first_stub = live_out
+    let first_kept = live_out
         .iter()
-        .position(|b| b["bodyOmitted"] == true)
-        .expect("stubs");
-    assert!(live_out[first_stub..].iter().enumerate().all(|(i, b)| *b
-        == json!({ "id": format!("msg-live:{}", first_stub + i), "type": "tool_result", "bodyOmitted": true })));
+        .position(|b| b.get("bodyOmitted").is_none())
+        .expect("newest live blocks kept");
+    assert!(first_kept > 0, "oldest blocks stubbed");
+    assert!(live_out[..first_kept].iter().enumerate().all(|(i, b)| *b
+        == json!({ "id": format!("msg-live:{i}"), "type": "tool_result", "bodyOmitted": true })));
     // The continuation cursor was re-minted at the oldest KEPT row's seq, so
     // `agent.getConversation {{ nextToken }}` resumes at the first evicted row.
     assert_eq!(snapshot["truncated"], true);
