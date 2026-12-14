@@ -202,7 +202,15 @@ pub(crate) async fn try_detach_dir_locked(
         };
     }
     match std::fs::symlink_metadata(dir) {
-        Ok(_) => {}
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            tracing::warn!(
+                sweep,
+                dir = %dir.display(),
+                "candidate workspace path is not a directory; leaving it in place"
+            );
+            return DetachDirOutcome::Failed;
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DetachDirOutcome::NotFound,
         Err(e) => {
             tracing::warn!(
@@ -825,6 +833,7 @@ impl Services {
             )? {
                 let direct_reuse = input.skip_isolation.unwrap_or(false)
                     || input.is_new_repo.unwrap_or(false)
+                    || input.plain_folder == Some(true)
                     || input
                         .worktree_path
                         .as_deref()

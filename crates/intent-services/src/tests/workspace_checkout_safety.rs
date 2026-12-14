@@ -10,7 +10,9 @@ use intent_core::{
 use intent_store::Store;
 
 use super::{TempDb, WorkspacesRoot};
-use crate::checkout_ownership::{try_detach_dir_locked, CheckoutReferenceGuard, DetachDirOutcome};
+#[cfg(unix)]
+use crate::checkout_ownership::CheckoutReferenceGuard;
+use crate::checkout_ownership::{try_detach_dir_locked, DetachDirOutcome};
 use crate::test_support::test_tempdir;
 use crate::{EventBus, Services};
 
@@ -115,10 +117,10 @@ async fn delete_keeps_checkout_and_parent_when_active_or_archived_workspace_refe
 
 #[cfg(unix)]
 #[intent_test_macros::daemon_test]
-async fn delete_keeps_checkout_when_referenced_via_symlink_or_nested_path_or_git_root() {
+async fn delete_keeps_checkout_when_referenced_via_symlink_or_nested_path() {
     let (_tmp, ws_root, store, svc) = new_harness().await;
 
-    // Case 1: symlink alias + nested path reference via `path`.
+    // Symlink alias + nested path reference via `path`.
     let a_checkout = ws_root.path().join("ws-sym").join("repo");
     init_git_repo(&a_checkout, None);
     let nested = a_checkout.join("packages").join("app");
@@ -152,11 +154,12 @@ async fn delete_keeps_checkout_when_referenced_via_symlink_or_nested_path_or_git
         a_checkout.is_dir() && nested.is_dir(),
         "symlinked nested reference must protect checkout and parent sweep"
     );
+}
 
-    // Case 2: secondary `workspace_git_root` reference (fresh `Services` after drain).
-    let svc2 = Services::new_isolated(store.clone())
-        .with_event_bus(EventBus::new(store.clone()))
-        .with_workspaces_root(ws_root.path().to_path_buf());
+#[intent_test_macros::daemon_test]
+async fn delete_keeps_checkout_when_referenced_by_workspace_git_root_and_gates_registration() {
+    let (_tmp, ws_root, store, svc) = new_harness().await;
+
     let c_checkout = ws_root.path().join("ws-root-owner").join("repo");
     init_git_repo(&c_checkout, None);
     let mut ws_c = make_workspace("ws-root-owner");
@@ -165,31 +168,55 @@ async fn delete_keeps_checkout_when_referenced_via_symlink_or_nested_path_or_git
     ws_c.checkout_mode = Some(CheckoutMode::Direct);
     store.insert_workspace(&ws_c).await.unwrap();
 
-    let now = intent_core::now_iso();
-    store
-        .upsert_workspace_git_root(&WorkspaceGitRoot {
-            id: WorkspaceGitRootId("root-1".into()),
-            workspace_id: WorkspaceId("ws-consumer".into()),
-            path: c_checkout.to_string_lossy().into_owned(),
-            source: WorkspaceGitRootSource::Agent,
-            repo_owner: None,
-            repo_name: Some("repo".into()),
-            registered_by_agent_ids: vec![],
-            registered_commit_sha: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            pull_requests: None,
-            created_at: now.clone(),
-            updated_at: now,
-        })
-        .await
-        .unwrap();
+    let ws_consumer = make_workspace("ws-consumer");
+    store.insert_workspace(&ws_consumer).await.unwrap();
 
-    svc2.delete_workspace(WorkspaceId("ws-root-owner".into()))
+    let now = intent_core::now_iso();
+    // Registering another workspace's daemon-owned checkout via `register_git_root_existing`
+    // is refused under `checkout_lifecycle`.
+    let owned_root = WorkspaceGitRoot {
+        id: WorkspaceGitRootId("root-owned".into()),
+        workspace_id: ws_consumer.id.clone(),
+        path: c_checkout.to_string_lossy().into_owned(),
+        source: WorkspaceGitRootSource::Agent,
+        repo_owner: None,
+        repo_name: Some("repo".into()),
+        registered_by_agent_ids: vec![],
+        registered_commit_sha: None,
+        pr_number: None,
+        pr_url: None,
+        pr_status: None,
+        pull_requests: None,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let err = svc
+        .register_git_root_existing(&owned_root)
+        .await
+        .expect_err("registering another workspace's owned checkout must be rejected");
+    assert!(matches!(err, Error::InvalidParams(_)), "got {err:?}");
+
+    // Registering a path that was already detached from disk is refused under `checkout_lifecycle`.
+    let missing_dir = ws_root.path().join("already-detached-repo");
+    let mut missing_root = owned_root.clone();
+    missing_root.id = WorkspaceGitRootId("root-missing".into());
+    missing_root.path = missing_dir.to_string_lossy().into_owned();
+    let err = svc
+        .register_git_root_existing(&missing_root)
+        .await
+        .expect_err("registering a missing/detached path must be rejected");
+    assert!(matches!(err, Error::InvalidParams(_)), "got {err:?}");
+
+    // A pre-existing secondary `workspace_git_root` reference still protects
+    // the checkout during deletion.
+    let mut legacy_root = owned_root;
+    legacy_root.id = WorkspaceGitRootId("root-1".into());
+    store.upsert_workspace_git_root(&legacy_root).await.unwrap();
+
+    svc.delete_workspace(WorkspaceId("ws-root-owner".into()))
         .await
         .expect("delete ws-root-owner");
-    svc2.store_tasks.drain_finite().await;
+    svc.store_tasks.drain_finite().await;
 
     assert!(
         c_checkout.is_dir(),
@@ -346,6 +373,33 @@ async fn create_and_update_reject_direct_reuse_of_owned_checkout_before_disk_tou
         )
         .await
         .expect_err("path override into another owned checkout must be rejected");
+    assert!(matches!(err, Error::InvalidParams(_)), "got {err:?}");
+
+    // 4b. `plainFolder: true` targeting another workspace's daemon-owned
+    // checkout under a historical custom root (outside `ws_root`, so
+    // `InsideWorkspacesRoot` does not catch it) -> rejected by
+    // `admit_create_checkout` before touching disk.
+    let hist_root = test_tempdir("hist-custom-root");
+    let hist_checkout = hist_root.path().join("ws-hist-owner").join("checkout");
+    std::fs::create_dir_all(&hist_checkout).unwrap();
+    let mut ws_hist = make_workspace("ws-hist-owner");
+    ws_hist.repository_path = Some(hist_checkout.to_string_lossy().into_owned());
+    ws_hist.worktree_path = Some(hist_checkout.to_string_lossy().into_owned());
+    ws_hist.checkout_mode = Some(CheckoutMode::Direct);
+    store.insert_workspace(&ws_hist).await.unwrap();
+    let err = svc
+        .create_workspace(
+            WorkspaceCreate {
+                repository_path: Some(hist_checkout.to_string_lossy().into_owned()),
+                plain_folder: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err(
+            "plainFolder reuse of another owned checkout under a historical root must be rejected",
+        );
     assert!(matches!(err, Error::InvalidParams(_)), "got {err:?}");
 
     // 5. workspace.update attempting to repoint B to A's checkout -> rejected.

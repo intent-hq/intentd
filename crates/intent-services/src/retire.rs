@@ -288,6 +288,8 @@ impl Services {
             retire_supported(&fresh)?;
             self.require_owned_worktree(&fresh)?;
             self.refuse_checkout_in_plain_folder(&fresh).await?;
+            self.refuse_checkout_referenced_by_other_workspace(&fresh)
+                .await?;
         }
         // Stop every running script and refuse new launches until the folder
         // is gone, so nothing writes into the checkout being removed. After
@@ -608,24 +610,50 @@ impl Services {
             let repo = repo.clone();
             let wt = wt.clone();
             let previous = previous_branch.clone();
+            let store = self.store.clone();
+            let checkout_lifecycle = (*self.checkout_lifecycle).clone();
+            let ws_id = ws.id.clone();
             self.worktree_locks
                 .with_lock(&repo.clone(), move || async move {
-                    tokio::task::spawn_blocking(move || -> Result<_> {
-                        let trash = if wt.exists() {
+                    let trash = if wt.exists() {
+                        let _lifecycle_lock = checkout_lifecycle.lock().await;
+                        let ref_guard = crate::checkout_ownership::CheckoutReferenceGuard::load(
+                            &store,
+                            &checkout_lifecycle,
+                            Some(&ws_id),
+                            None,
+                        )
+                        .await;
+                        if !crate::checkout_ownership::CheckoutReferenceGuard::checkout_removable(
+                            &ref_guard,
+                            &wt,
+                            "workspace.revive",
+                        ) {
+                            return Err(Error::InvalidParams(format!(
+                                "cannot revive workspace {ws_id}: leftover checkout at {} is referenced by another workspace",
+                                wt.display()
+                            )));
+                        }
+                        let (repo_d, wt_d, name_d) = (repo.clone(), wt.clone(), name.clone());
+                        tokio::task::spawn_blocking(move || -> Result<_> {
                             // Only a linked worktree registered in the
                             // source repository is detached; any other
                             // folder at the path is left untouched.
-                            if !intent_git::worktree::is_registered_worktree(&repo, &wt) {
+                            if !intent_git::worktree::is_registered_worktree(&repo_d, &wt_d) {
                                 return Err(Error::RetireUnsupported {
-                                    workspace_id: name.clone(),
+                                    workspace_id: name_d,
                                     checkout_mode,
                                     plain_folder: false,
                                 });
                             }
-                            intent_git::worktree::detach_worktree(&repo, &wt)?
-                        } else {
-                            None
-                        };
+                            intent_git::worktree::detach_worktree(&repo_d, &wt_d)
+                        })
+                        .await
+                        .map_err(|e| Error::Internal(format!("revive detach task failed: {e}")))??
+                    } else {
+                        None
+                    };
+                    tokio::task::spawn_blocking(move || -> Result<_> {
                         let base = intent_git::branches::repo_default_branch(&repo)?;
                         let desired = if previous.is_empty() {
                             "revived".to_string()
@@ -891,26 +919,52 @@ impl Services {
             ))
         })?;
         let name = ws.id.0.clone();
+        let ws_id = ws.id.clone();
         let checkout_mode = ws.checkout_mode;
         let wt = wt.to_path_buf();
         let previous = previous_branch.to_string();
+        let store = self.store.clone();
+        let checkout_lifecycle = (*self.checkout_lifecycle).clone();
         self.worktree_locks
             .with_lock(&wt.clone(), move || async move {
-                intent_git::repo_cache::with_cache_lock_blocking(&cache.clone(), move || {
-                    let trash = if wt.exists() {
-                        if !std::fs::symlink_metadata(wt.join(".git"))
+                let trash = if wt.exists() {
+                    let _lifecycle_lock = checkout_lifecycle.lock().await;
+                    let ref_guard = crate::checkout_ownership::CheckoutReferenceGuard::load(
+                        &store,
+                        &checkout_lifecycle,
+                        Some(&ws_id),
+                        None,
+                    )
+                    .await;
+                    if !crate::checkout_ownership::CheckoutReferenceGuard::checkout_removable(
+                        &ref_guard,
+                        &wt,
+                        "workspace.revive",
+                    ) {
+                        return Err(Error::InvalidParams(format!(
+                            "cannot revive workspace {ws_id}: leftover checkout at {} is referenced by another workspace",
+                            wt.display()
+                        )));
+                    }
+                    let (wt_d, name_d) = (wt.clone(), name.clone());
+                    tokio::task::spawn_blocking(move || -> Result<_> {
+                        if !std::fs::symlink_metadata(wt_d.join(".git"))
                             .is_ok_and(|m| m.file_type().is_dir())
                         {
                             return Err(Error::RetireUnsupported {
-                                workspace_id: name,
+                                workspace_id: name_d,
                                 checkout_mode,
                                 plain_folder: false,
                             });
                         }
-                        intent_git::worktree::detach_checkout_dir(&wt)?
-                    } else {
-                        None
-                    };
+                        intent_git::worktree::detach_checkout_dir(&wt_d)
+                    })
+                    .await
+                    .map_err(|e| Error::Internal(format!("revive detach task failed: {e}")))??
+                } else {
+                    None
+                };
+                intent_git::repo_cache::with_cache_lock_blocking(&cache.clone(), move || {
                     let base = intent_git::branches::repo_default_branch(&cache)?;
                     let origin = intent_git::remote::origin_url(&cache)?.ok_or_else(|| {
                         Error::InvalidInput(format!(

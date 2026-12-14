@@ -1643,9 +1643,14 @@ pub fn provision_standalone_direct_checkout(
                 match destination.find_branch(branch, git2::BranchType::Local) {
                     Ok(_) => {}
                     Err(error) if error.code() == git2::ErrorCode::NotFound => {
-                        let tip = source_branch.get().peel_to_commit().map_err(map_git_err)?;
+                        let tip_id = source_branch
+                            .get()
+                            .peel_to_commit()
+                            .map_err(map_git_err)?
+                            .id();
+                        let commit = destination.find_commit(tip_id).map_err(map_git_err)?;
                         destination
-                            .branch(branch, &tip, false)
+                            .branch(branch, &commit, false)
                             .map_err(map_git_err)?;
                     }
                     Err(error) => return Err(map_git_err(error)),
@@ -3055,7 +3060,54 @@ mod tests {
             "origin must be removed when source has no origin"
         );
 
-        // Case 3: linked worktree (.git file) must be rejected.
+        // Case 3: cloning an existing non-HEAD local branch materializes that
+        // branch's exact commit inside `destination` (never passing a
+        // `source`-owned `git2::Commit` across repositories).
+        let base_head = head_sha(src_local_only.path());
+        crate::testutil::create_branch(src_local_only.path(), "topic-existing");
+        {
+            let repo = Repository::open(src_local_only.path()).unwrap();
+            let obj = repo.revparse_single("refs/heads/topic-existing").unwrap();
+            repo.checkout_tree(&obj, None).unwrap();
+            repo.set_head("refs/heads/topic-existing").unwrap();
+        }
+        commit_file(src_local_only.path(), "topic.txt", "on-topic\n");
+        let topic_sha = head_sha(src_local_only.path());
+        assert_ne!(topic_sha, base_head);
+        {
+            // Switch HEAD back to the default branch so `topic-existing` is non-HEAD.
+            let repo = Repository::open(src_local_only.path()).unwrap();
+            let default_ref = repo
+                .branches(Some(git2::BranchType::Local))
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .find_map(|(b, _)| {
+                    let name = b.name().ok().flatten()?.to_string();
+                    (name != "topic-existing").then_some(name)
+                })
+                .expect("default branch");
+            let obj = repo
+                .revparse_single(&format!("refs/heads/{default_ref}"))
+                .unwrap();
+            repo.checkout_tree(&obj, None).unwrap();
+            repo.set_head(&format!("refs/heads/{default_ref}")).unwrap();
+        }
+        let dst_topic = dst_root.path().join("ws-topic").join("repo");
+        let cloned_topic_sha = provision_standalone_direct_checkout(
+            src_local_only.path(),
+            &dst_topic,
+            "topic-existing",
+            None,
+            "origin",
+        )
+        .unwrap();
+        assert_eq!(cloned_topic_sha, topic_sha);
+        assert_eq!(
+            std::fs::read_to_string(dst_topic.join("topic.txt")).unwrap(),
+            "on-topic\n"
+        );
+
+        // Case 4: linked worktree (.git file) must be rejected.
         let wt_root = CacheRoot::new("standalone-wt-src");
         let wt_path = wt_root.path().join("linked-wt");
         crate::worktree::create_worktree(src_local_only.path(), "wt-branch", &wt_path).unwrap();

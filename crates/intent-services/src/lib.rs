@@ -6948,14 +6948,54 @@ impl Services {
     /// (a merge never touches the PR columns, so it cannot move the rung).
     /// A plain-folder workspace has no git roots (§5.1): refused before any
     /// write or event.
+    #[cfg(test)]
     pub(crate) async fn register_git_root(
         &self,
         root: &intent_core::WorkspaceGitRoot,
     ) -> Result<intent_core::WorkspaceGitRoot> {
+        self.register_git_root_inner(root, false).await
+    }
+
+    /// Variant of [`Self::register_git_root`] for live filesystem callers
+    /// (`ws.git.registerRoot`, submodule auto-detection) that also verifies
+    /// under `checkout_lifecycle` that `root.path` is still present on disk
+    /// before persisting, closing the detach ↔ register race
+    /// (`intent-hq/intent#6229`).
+    pub(crate) async fn register_git_root_existing(
+        &self,
+        root: &intent_core::WorkspaceGitRoot,
+    ) -> Result<intent_core::WorkspaceGitRoot> {
+        self.register_git_root_inner(root, true).await
+    }
+
+    async fn register_git_root_inner(
+        &self,
+        root: &intent_core::WorkspaceGitRoot,
+        require_existing_dir: bool,
+    ) -> Result<intent_core::WorkspaceGitRoot> {
         if self.is_plain_folder(&root.workspace_id).await {
             return Err(plain_folder::git_only_refusal("Registering a git root"));
         }
+        // Serialize secondary git-root admission with checkout detachment so a
+        // concurrent delete/retire cannot observe a stale snapshot without this
+        // row while removing the directory (`intent-hq/intent#6229`).
+        let lifecycle_lock = self.checkout_lifecycle.lock().await;
+        self.validate_update_checkout_paths_locked(
+            &lifecycle_lock,
+            &root.workspace_id,
+            None,
+            None,
+            Some(root.path.as_str()),
+        )
+        .await?;
+        if require_existing_dir && !std::fs::metadata(&root.path).is_ok_and(|m| m.is_dir()) {
+            return Err(Error::InvalidParams(format!(
+                "git root path '{}' is no longer present on disk",
+                root.path
+            )));
+        }
         let (stored, inserted) = self.store.upsert_workspace_git_root(root).await?;
+        drop(lifecycle_lock);
         let event_type = if inserted {
             GIT_ROOT_REGISTERED
         } else {
@@ -14833,16 +14873,17 @@ fn sweep_orphaned_worktree_trash_keeping(root: &Path, keep: &dyn Fn(&Path) -> bo
             }
         }
         let ws_dir = ws_entry.path();
-        if keep(&ws_dir) {
-            continue;
-        }
         // Top-level `.deleting-*` entries produced by atomic workspace-dir
-        // detachment (`detached_dir_trash_path`) can be removed directly.
+        // detachment (`detached_dir_trash_path`) can be removed directly once
+        // verified unreferenced.
         if ws_entry
             .file_name()
             .to_string_lossy()
             .starts_with(".deleting-")
         {
+            if keep(&ws_dir) {
+                continue;
+            }
             match intent_git::fs_remove::remove_dir_all_parallel(&ws_dir) {
                 Ok(()) => removed += 1,
                 Err(e) => tracing::warn!(
@@ -14897,6 +14938,14 @@ fn sweep_orphaned_worktree_trash_keeping(root: &Path, keep: &dyn Fn(&Path) -> bo
                 }
             }
             let trash = child.path();
+            // Check each trash child individually (not its `<root>/<ws-id>`
+            // parent): a sibling live/retired checkout under `<root>/<ws-id>`
+            // must not block sweeping leaked `.deleting-*` siblings, while a
+            // plain folder at `<root>/<ws-id>` still protects every descendant
+            // via `CheckoutReferenceGuard::protects_dir`.
+            if keep(&trash) {
+                continue;
+            }
             // The parallel helper folds `NotFound` into `Ok`; skip silently
             // here (like the serial original) so a dir a concurrent removal
             // already won doesn't log or count as a phantom removal.
@@ -14927,7 +14976,7 @@ fn sweep_orphaned_worktree_trash_keeping(root: &Path, keep: &dyn Fn(&Path) -> bo
         // Only a workspace dir we actually swept trash from is a deletion
         // leftover; the empty-only `remove_dir` never touches live content.
         // A non-empty dir (live sibling) or already-gone dir is expected.
-        if swept_any {
+        if swept_any && !keep(&ws_dir) {
             if let Err(e) = std::fs::remove_dir(&ws_dir) {
                 if !matches!(
                     e.kind(),
@@ -15070,6 +15119,52 @@ mod orphan_trash_sweep_tests {
         seed_dir_with_file(&root.join("ws-a").join("repo.deleting-1-0"));
         assert_eq!(sweep_orphaned_worktree_trash(&root), 1);
         assert!(root.join("stray.txt").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sweeps_sibling_trash_in_retained_workspace_but_protects_plain_folder_descendants() {
+        let root = temp_root("sibling-trash-vs-plain");
+        // Live/retired workspace `ws-live` references `ws-live/repo`, with a
+        // leaked sibling `ws-live/.deleting-cache-1` and `ws-live/repo.deleting-2`.
+        let live_repo = root.join("ws-live").join("repo");
+        let leaked_cache = root.join("ws-live").join(".deleting-cache-1");
+        let leaked_wt = root.join("ws-live").join("repo.deleting-2");
+        seed_dir_with_file(&live_repo);
+        seed_dir_with_file(&leaked_cache);
+        seed_dir_with_file(&leaked_wt);
+
+        // Plain-folder workspace `ws-plain` contains a user directory whose
+        // name happens to contain `.deleting-`.
+        let plain_dir = root.join("ws-plain");
+        let plain_user_dir = plain_dir.join("notes.deleting-keep");
+        seed_dir_with_file(&plain_user_dir);
+
+        let refs = intent_store::WorkspaceCheckoutReferences {
+            workspaces: vec![intent_store::WorkspaceCheckoutReference {
+                workspace_id: intent_core::WorkspaceId("ws-live".into()),
+                path: Some(live_repo.to_string_lossy().into_owned()),
+                worktree_path: Some(live_repo.to_string_lossy().into_owned()),
+                repository_path: Some(live_repo.to_string_lossy().into_owned()),
+                checkout_mode: Some(intent_core::CheckoutMode::Direct),
+                skip_worktree: false,
+                plain_folder: false,
+            }],
+            git_root_paths: vec![],
+            plain_folder_paths: vec![plain_dir.to_string_lossy().into_owned()],
+        };
+        let guard = crate::checkout_ownership::CheckoutReferenceGuard::from_parts(&refs, &[], None);
+        let removed =
+            super::sweep_orphaned_worktree_trash_keeping(&root, &|dir| guard.protects_dir(dir));
+
+        assert_eq!(removed, 2, "both leaked sibling trash dirs must be swept");
+        assert!(!leaked_cache.exists());
+        assert!(!leaked_wt.exists());
+        assert!(live_repo.is_dir(), "referenced live/retired repo survives");
+        assert!(
+            plain_user_dir.is_dir(),
+            "plain folder descendant with .deleting- name must never be touched"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
@@ -31847,7 +31942,7 @@ impl WorkspaceApi for Services {
                 created_at: ts.clone(),
                 updated_at: ts,
             };
-            let stored = svc.register_git_root(&root).await?;
+            let stored = svc.register_git_root_existing(&root).await?;
             // The wire row's live branch read is git I/O — off the RPC task.
             let row = tokio::task::spawn_blocking(move || {
                 git_root_wire_rows(std::slice::from_ref(&stored))
