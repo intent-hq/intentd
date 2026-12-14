@@ -449,38 +449,37 @@ fn build_proposal_resource_item(proposal: &Value) -> Value {
 /// A row at or under budget is left byte-identical, so normal rows and old
 /// apps never see the markers below.
 ///
-/// Two steps, each only while the row is still over budget:
+/// Cuts preserve user-visible output and the newest blocks (especially the
+/// final answer at the end of a long turn) by prioritizing oldest work
+/// blocks first, running each step only while `size > budget`:
 ///
-/// 1. Every `text` / `thinking` block whose `text` is longer than
-///    [`SLIM_PROJECTION_BUDGET_BYTES`] keeps a prefix of that many bytes (cut
-///    on a char boundary) and gains `textTruncated: true` plus `textBytes`
-///    (the full UTF-8 length) — the same shape as the tool body caps.
-/// 2. If the block count alone still overflows, blocks are replaced from
-///    the newest (last) one backwards by `{ id, type, bodyOmitted: true }`
-///    stubs until the row fits, so the stubs form one contiguous tail run.
+/// 1. Truncate oversized `thinking` blocks (> [`SLIM_PROJECTION_BUDGET_BYTES`])
+///    to char-boundary previews (`textTruncated: true`, `textBytes`).
+/// 2. Truncate very large `text` blocks (> `(budget / 4).max(SLIM_PROJECTION_BUDGET_BYTES)`)
+///    to previews so one giant text block does not force unrelated tool blocks
+///    to be stubbed, while normal-sized final answers stay intact.
+/// 3. Stub `tool_use` and `tool_result` blocks **oldest-first** into
+///    `{ id, type, bodyOmitted: true }` until the row fits.
+/// 4. Truncate any remaining `text` blocks (> [`SLIM_PROJECTION_BUDGET_BYTES`])
+///    to previews.
+/// 5. Stub `thinking` blocks **oldest-first**.
+/// 6. Stub any remaining non-stubbed blocks **oldest-first**, so the newest
+///    blocks at the tail of the message are the last to be omitted.
 ///
 /// Block ids and order are kept, so every cut body stays reachable through
 /// `agent.getMessageBlock` (persisted rows and the in-flight live turn
 /// alike). A row made only of stubs can in theory still exceed the budget
 /// (tens of thousands of blocks); it then serves as all stubs.
 pub fn fit_oversized_slim_row(blocks: &mut [Value], row_bytes: usize, budget: usize) -> usize {
-    if row_bytes <= budget {
-        return row_bytes;
-    }
-    let mut size = row_bytes;
-    for block in blocks.iter_mut() {
-        if !matches!(
-            block.get("type").and_then(Value::as_str),
-            Some("text" | "thinking")
-        ) || block.get("textTruncated").is_some()
-        {
-            continue;
+    fn truncate_text_block(block: &mut Value, threshold: usize, size: &mut usize) {
+        if block.get("textTruncated").is_some() || block.get("bodyOmitted").is_some() {
+            return;
         }
         let Some(text) = block.get("text").and_then(Value::as_str) else {
-            continue;
+            return;
         };
-        if text.len() <= SLIM_PROJECTION_BUDGET_BYTES {
-            continue;
+        if text.len() <= threshold {
+            return;
         }
         let total = text.len();
         let cut = (0..=SLIM_PROJECTION_BUDGET_BYTES)
@@ -494,11 +493,12 @@ pub fn fit_oversized_slim_row(blocks: &mut [Value], row_bytes: usize, budget: us
             obj.insert("textTruncated".into(), Value::Bool(true));
             obj.insert("textBytes".into(), json!(total));
         }
-        size = size - before + crate::pagination::serialized_size(block);
+        *size = *size - before + crate::pagination::serialized_size(block);
     }
-    for block in blocks.iter_mut().rev() {
-        if size <= budget {
-            break;
+
+    fn stub_block(block: &mut Value, size: &mut usize) {
+        if block.get("bodyOmitted").and_then(Value::as_bool) == Some(true) {
+            return;
         }
         let before = crate::pagination::serialized_size(block);
         let mut stub = Map::new();
@@ -510,8 +510,114 @@ pub fn fit_oversized_slim_row(blocks: &mut [Value], row_bytes: usize, budget: us
         }
         stub.insert("bodyOmitted".into(), Value::Bool(true));
         *block = Value::Object(stub);
-        size = size - before + crate::pagination::serialized_size(block);
+        *size = *size - before + crate::pagination::serialized_size(block);
     }
+
+    if row_bytes <= budget {
+        return row_bytes;
+    }
+    let mut size = row_bytes;
+
+    // 1. Cap oversized `thinking` blocks to previews.
+    for block in blocks.iter_mut() {
+        if size <= budget {
+            return size;
+        }
+        if block.get("type").and_then(Value::as_str) == Some("thinking") {
+            truncate_text_block(block, SLIM_PROJECTION_BUDGET_BYTES, &mut size);
+        }
+    }
+
+    // 2. Cap very large `text` blocks so one giant text body does not force
+    //    unrelated tool blocks to be stubbed.
+    let large_text_threshold = (budget / 4).max(SLIM_PROJECTION_BUDGET_BYTES);
+    for block in blocks.iter_mut() {
+        if size <= budget {
+            return size;
+        }
+        if block.get("type").and_then(Value::as_str) == Some("text") {
+            truncate_text_block(block, large_text_threshold, &mut size);
+        }
+    }
+
+    // 3. Omit oldest `tool_use` / `tool_result` blocks first, keeping the
+    //    newest tool activity and all text blocks intact. When a `tool_use`
+    //    is stubbed (stripping its `toolCallId`), also stub its paired
+    //    `tool_result` so condensed mode never sees an orphaned tool result.
+    let mut stubbed_tool_call_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for block in blocks.iter_mut() {
+        if size <= budget {
+            break;
+        }
+        match block.get("type").and_then(Value::as_str) {
+            Some("tool_use") => {
+                if let Some(call_id) = block.get("toolCallId").and_then(Value::as_str) {
+                    stubbed_tool_call_ids.insert(call_id.to_string());
+                }
+                if let Some(id) = block.get("id").and_then(Value::as_str) {
+                    stubbed_tool_call_ids.insert(id.to_string());
+                }
+                stub_block(block, &mut size);
+            }
+            Some("tool_result") => {
+                stub_block(block, &mut size);
+            }
+            _ => {}
+        }
+    }
+    if !stubbed_tool_call_ids.is_empty() {
+        for block in blocks.iter_mut() {
+            if block.get("type").and_then(Value::as_str) == Some("tool_result")
+                && block.get("bodyOmitted").and_then(Value::as_bool) != Some(true)
+            {
+                let orphaned = block
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| stubbed_tool_call_ids.contains(id))
+                    || block
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| stubbed_tool_call_ids.contains(id));
+                if orphaned {
+                    stub_block(block, &mut size);
+                }
+            }
+        }
+    }
+    if size <= budget {
+        return size;
+    }
+
+    // 4. If still over budget, cap remaining `text` blocks over 2 KiB.
+    for block in blocks.iter_mut() {
+        if size <= budget {
+            return size;
+        }
+        if block.get("type").and_then(Value::as_str) == Some("text") {
+            truncate_text_block(block, SLIM_PROJECTION_BUDGET_BYTES, &mut size);
+        }
+    }
+
+    // 5. Omit oldest `thinking` blocks.
+    for block in blocks.iter_mut() {
+        if size <= budget {
+            return size;
+        }
+        if block.get("type").and_then(Value::as_str) == Some("thinking") {
+            stub_block(block, &mut size);
+        }
+    }
+
+    // 6. Final fallback: omit remaining blocks oldest-first so the final
+    //    answer at the tail of the message survives longest.
+    for block in blocks.iter_mut() {
+        if size <= budget {
+            break;
+        }
+        stub_block(block, &mut size);
+    }
+
     size
 }
 
@@ -1094,7 +1200,7 @@ mod fit_oversized_slim_row_tests {
     }
 
     #[test]
-    fn block_count_overflow_stubs_a_contiguous_newest_tail() {
+    fn block_count_overflow_stubs_oldest_prefix_and_keeps_newest() {
         let body = "o".repeat(SLIM_PROJECTION_BUDGET_BYTES);
         let blocks: Vec<Value> = (0..400)
             .map(|i| {
@@ -1108,14 +1214,15 @@ mod fit_oversized_slim_row_tests {
         assert!(size <= 480_000, "row fits: {size}");
         let out = r["contentBlocks"].as_array().unwrap();
         assert_eq!(out.len(), 400, "every block keeps its slot");
-        let first_stub = out
+        let first_kept = out
             .iter()
-            .position(|b| b["bodyOmitted"] == true)
-            .expect("some stubs");
-        assert!(first_stub > 0, "oldest blocks keep their bodies");
+            .position(|b| b.get("bodyOmitted").is_none())
+            .expect("some newest blocks kept");
+        assert!(first_kept > 0, "oldest blocks are stubbed");
+        assert!(first_kept < 400, "newest blocks keep their bodies");
         for (i, b) in out.iter().enumerate() {
             assert_eq!(b["id"], format!("m1:{i}"), "ids and order kept");
-            if i >= first_stub {
+            if i < first_kept {
                 assert_eq!(
                     b,
                     &json!({ "id": format!("m1:{i}"), "type": "tool_result", "bodyOmitted": true })
@@ -1124,5 +1231,145 @@ mod fit_oversized_slim_row_tests {
                 assert_eq!(b["output"], body);
             }
         }
+    }
+
+    #[test]
+    fn long_turn_with_tool_overflow_preserves_final_answer_text_intact() {
+        let tool_body = "o".repeat(SLIM_PROJECTION_BUDGET_BYTES);
+        let final_answer = "Final answer paragraph. ".repeat(350); // ~8.4 KiB (> 2 KiB, <= budget/4)
+        let mut blocks: Vec<Value> = Vec::new();
+        for i in 0..320 {
+            if i == 100 {
+                blocks.push(json!({
+                    "id": "m1:mid",
+                    "type": "text",
+                    "text": "Continuing the investigation across the codebase.",
+                }));
+            }
+            blocks.push(json!({
+                "id": format!("m1:tool-{i}"),
+                "type": "tool_result",
+                "tool_use_id": format!("tc-{i}"),
+                "output": tool_body,
+                "is_error": false,
+            }));
+        }
+        blocks.push(json!({
+            "id": "m1:answer",
+            "type": "text",
+            "text": final_answer,
+        }));
+        let mut r = row(&blocks);
+        let size = fit(&mut r, 480_000);
+        assert_eq!(size, serialized_size(&r));
+        assert!(size <= 480_000);
+        let out = r["contentBlocks"].as_array().unwrap();
+        let answer = out.last().expect("final answer");
+        assert_eq!(answer["id"], "m1:answer");
+        assert_eq!(answer["text"], final_answer);
+        assert!(answer.get("textTruncated").is_none());
+        assert!(answer.get("bodyOmitted").is_none());
+        assert_eq!(out[0]["bodyOmitted"], true, "oldest tool stubbed");
+        let last_tool = &out[out.len() - 2];
+        assert!(
+            last_tool.get("bodyOmitted").is_none(),
+            "newest tool kept intact"
+        );
+    }
+
+    #[test]
+    fn single_huge_text_block_truncates_without_stubbing_sibling_tool() {
+        let huge = "x".repeat(600_000);
+        let mut r = row(&[
+            json!({ "id": "m1:0", "type": "tool_result", "tool_use_id": "tc-0", "output": "ok" }),
+            json!({ "id": "m1:1", "type": "text", "text": huge }),
+        ]);
+        let size = fit(&mut r, 480_000);
+        assert_eq!(size, serialized_size(&r));
+        assert!(size <= 480_000);
+        let out = r["contentBlocks"].as_array().unwrap();
+        assert_eq!(out[0]["output"], "ok");
+        assert!(out[0].get("bodyOmitted").is_none());
+        assert_eq!(out[1]["textTruncated"], true);
+        assert_eq!(out[1]["textBytes"], 600_000);
+    }
+
+    #[test]
+    fn text_block_count_overflow_stubs_oldest_and_preserves_tail_answer() {
+        let chunk = "a".repeat(1_500);
+        let mut blocks: Vec<Value> = (0..400)
+            .map(|i| json!({ "id": format!("m1:{i}"), "type": "text", "text": chunk }))
+            .collect();
+        blocks
+            .push(json!({ "id": "m1:final", "type": "text", "text": "The actual final answer." }));
+        let mut r = row(&blocks);
+        let size = fit(&mut r, 480_000);
+        assert_eq!(size, serialized_size(&r));
+        assert!(size <= 480_000);
+        let out = r["contentBlocks"].as_array().unwrap();
+        assert_eq!(out[0]["bodyOmitted"], true, "oldest text block stubbed");
+        assert_eq!(
+            out.last().unwrap(),
+            &json!({ "id": "m1:final", "type": "text", "text": "The actual final answer." }),
+            "final answer text survives intact"
+        );
+    }
+
+    #[test]
+    fn stubbing_tool_use_also_stubs_its_paired_tool_result() {
+        let input_body = "i".repeat(SLIM_PROJECTION_BUDGET_BYTES);
+        let output_body = "o".repeat(SLIM_PROJECTION_BUDGET_BYTES);
+        let mut blocks: Vec<Value> = Vec::new();
+        for i in 0..10 {
+            let call_id = format!("tc-{i}");
+            blocks.push(json!({
+                "id": format!("m1:u-{i}"),
+                "type": "tool_use",
+                "name": "bash",
+                "toolCallId": call_id,
+                "input": { "command": input_body },
+            }));
+            blocks.push(json!({
+                "id": format!("m1:r-{i}"),
+                "type": "tool_result",
+                "tool_use_id": call_id,
+                "output": output_body,
+                "is_error": false,
+            }));
+        }
+        blocks.push(json!({ "id": "m1:answer", "type": "text", "text": "Done." }));
+        let mut r = row(&blocks);
+        // Pick a budget that falls just after stubbing the first `tool_use`
+        // (before naturally reaching its paired `tool_result`).
+        let full_size = serialized_size(&r);
+        let first_use_size = serialized_size(&blocks[0]);
+        let budget = full_size - first_use_size + 256;
+
+        let size = fit(&mut r, budget);
+        assert_eq!(size, serialized_size(&r));
+        assert!(size <= budget);
+        let out = r["contentBlocks"].as_array().unwrap();
+        assert_eq!(out[0]["bodyOmitted"], true, "first tool_use stubbed");
+        assert_eq!(
+            out[1]["bodyOmitted"], true,
+            "paired tool_result also stubbed so it is never orphaned"
+        );
+        // Every surviving tool_result must still have its matching tool_use unstubbed.
+        let live_call_ids: std::collections::HashSet<&str> = out
+            .iter()
+            .filter(|b| b["type"] == "tool_use" && b.get("bodyOmitted").is_none())
+            .filter_map(|b| b.get("toolCallId").and_then(Value::as_str))
+            .collect();
+        for b in out
+            .iter()
+            .filter(|b| b["type"] == "tool_result" && b.get("bodyOmitted").is_none())
+        {
+            let tid = b["tool_use_id"].as_str().expect("tool_use_id");
+            assert!(
+                live_call_ids.contains(tid),
+                "no surviving tool_result may reference a stubbed tool_use: {tid}"
+            );
+        }
+        assert_eq!(out.last().unwrap()["text"], "Done.");
     }
 }

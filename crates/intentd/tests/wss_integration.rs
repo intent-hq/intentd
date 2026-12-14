@@ -19292,17 +19292,20 @@ async fn wss_single_over_budget_row_is_cut_to_fit_read_payload_budget() {
     let tool_row = &by_id[&ids[2]];
     let blocks = tool_row["contentBlocks"].as_array().expect("blocks");
     assert_eq!(blocks.len(), 300, "every block keeps its slot");
-    let first_stub = blocks
+    let first_kept = blocks
         .iter()
-        .position(|b| b["bodyOmitted"] == true)
-        .expect("block count overflow stubs the newest blocks");
-    assert!(first_stub > 0);
+        .position(|b| b.get("bodyOmitted").is_none())
+        .expect("newest blocks are kept");
+    assert!(
+        first_kept > 0,
+        "block count overflow stubs the oldest blocks"
+    );
     for (i, b) in blocks.iter().enumerate() {
         assert_eq!(b["id"], format!("tool:{i}"), "ids and order kept");
         assert_eq!(
             b["bodyOmitted"] == true,
-            i >= first_stub,
-            "stubs are one tail run"
+            i < first_kept,
+            "stubs are one oldest-first prefix"
         );
     }
 
@@ -19362,7 +19365,7 @@ async fn wss_single_over_budget_row_is_cut_to_fit_read_payload_budget() {
         srv.port,
         srv.cfg.clone(),
         &format!(
-            r#"{{"jsonrpc":"2.0","id":9,"method":"agent.getMessageBlock","params":{{"agentId":"{agent_id}","messageId":"{}","blockId":"tool:299"}}}}"#,
+            r#"{{"jsonrpc":"2.0","id":9,"method":"agent.getMessageBlock","params":{{"agentId":"{agent_id}","messageId":"{}","blockId":"tool:0"}}}}"#,
             ids[2]
         ),
     )

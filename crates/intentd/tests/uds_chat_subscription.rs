@@ -1984,16 +1984,17 @@ async fn chat_live_turn_over_budget_is_cut_to_fit_read_payload_budget() {
             400,
             "{label}: every live block keeps its slot"
         );
-        let first_stub = blocks
+        let first_kept = blocks
             .iter()
-            .position(|b| b["bodyOmitted"] == true)
-            .unwrap_or_else(|| panic!("{label}: live row is cut to fit"));
+            .position(|b| b.get("bodyOmitted").is_none())
+            .unwrap_or_else(|| panic!("{label}: newest live blocks are kept"));
+        assert!(first_kept > 0, "{label}: live row is cut to fit");
         for (i, b) in blocks.iter().enumerate() {
             assert_eq!(b["id"], format!("{mid}:{i}"), "{label}: ids and order kept");
             assert_eq!(
                 b["bodyOmitted"] == true,
-                i >= first_stub,
-                "{label}: one stub tail run"
+                i < first_kept,
+                "{label}: one oldest-first stub prefix"
             );
         }
     };

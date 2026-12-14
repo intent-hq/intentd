@@ -8901,6 +8901,54 @@ async fn get_message_block_returns_full_block_by_persisted_and_synthetic_id() {
     assert_eq!(block, &content[1], "byte-identical to the stored block");
 }
 
+#[tokio::test]
+async fn get_message_block_hydrates_only_requested_ordinal_and_handles_anonymous_shift() {
+    use intent_core::SLIM_PROJECTION_BUDGET_BYTES;
+    let (_t, svc, ws) = setup().await;
+    let id = create_agent(&svc, &ws, "SingleBlockHydrate").await;
+    let big_a = "a".repeat(SLIM_PROJECTION_BUDGET_BYTES * 4);
+    let big_b = "b".repeat(SLIM_PROJECTION_BUDGET_BYTES * 4);
+    let content = json!([
+        { "type": "tool_use", "name": "", "toolCallId": "anon-1", "input": {} },
+        { "type": "tool_result", "tool_use_id": "anon-1", "output": "dropped" },
+        { "type": "tool_result", "id": "blk-a", "tool_use_id": "tc-a", "output": big_a, "is_error": false },
+        { "type": "tool_result", "tool_use_id": "tc-b", "output": big_b, "is_error": false },
+    ]);
+    let row = svc
+        .store()
+        .append_agent_message(&id, "assistant", &content, &now_iso())
+        .await
+        .expect("append");
+
+    // Store-level verification: hydrating ordinal 2 leaves ordinal 3 at its slim preview.
+    let (msg, pruned) = svc
+        .store()
+        .get_agent_message_for_block_with_pruned(&id, &row.id, |_| Some(2))
+        .await
+        .expect("read")
+        .expect("row exists");
+    assert!(pruned.is_empty());
+    assert_eq!(msg.content[2]["output"].as_str().unwrap(), big_a);
+    assert!(
+        msg.content[3]["output"].as_str().unwrap().len() <= SLIM_PROJECTION_BUDGET_BYTES,
+        "sibling block stays at stored slim preview without decoding its payload"
+    );
+
+    // Service-level verification: synthetic id `{row.id}:1` maps to stored ordinal 3
+    // after the two anonymous blocks at ordinals 0..=1 are stripped.
+    let by_synthetic = svc
+        .agent_get_message_block_op(
+            id.clone(),
+            row.id.clone(),
+            format!("{}:1", row.id),
+            Some(ws.clone()),
+        )
+        .await
+        .expect("shifted synthetic id resolves");
+    assert_eq!(by_synthetic["block"]["output"].as_str().unwrap(), big_b);
+    assert!(by_synthetic["block"].get("outputTruncated").is_none());
+}
+
 /// `agent.getMessageBlock` error contract: an unknown message id and an
 /// unknown block id are both `InvalidParams` naming the id (matching the
 /// `agent.getConversation` seek), a cross-workspace mismatch is `NotFound`

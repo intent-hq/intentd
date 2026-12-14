@@ -7463,9 +7463,36 @@ impl Store {
         dispatch!(self, backend => backend.get_agent_message_by_id(agent_id, message_id).await)
     }
 
+    /// Hydrate only ONE stored content block (`resolve_ordinal`) of a message
+    /// plus its retention-pruned metadata from a single WAL snapshot — the
+    /// `agent.getMessageBlock` fast path.
+    ///
+    /// Unlike [`Self::get_agent_message_by_id_with_pruned`], which reads and
+    /// decodes every side-table payload row for the entire message, this reads
+    /// only the inline `agent_message` row and executes a single primary-key
+    /// lookup on `agent_message_payload(message_id, block_ordinal)` for the
+    /// requested block (0 side-table rows for text/thinking/image blocks; at
+    /// most 1–2 rows for a tool block). Sibling blocks stay at their stored
+    /// inline previews.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_agent_message_for_block_with_pruned<F>(
+        &self,
+        agent_id: &AgentId,
+        message_id: &str,
+        resolve_ordinal: F,
+    ) -> Result<Option<(AgentMessage, Vec<PrunedToolPayload>)>>
+    where
+        F: FnOnce(&AgentMessage) -> Option<usize>,
+    {
+        dispatch!(self, backend => backend.get_agent_message_for_block_with_pruned(agent_id, message_id, resolve_ordinal).await)
+    }
+
     /// [`Store::get_agent_message_by_id`] plus the message's retention-pruned
-    /// heavy fields, both read from ONE WAL snapshot — the `agent.getMessageBlock`
-    /// read. The pairing matters: a sweep committing between a hydrated read
+    /// heavy fields, both read from ONE WAL snapshot.
+    /// The pairing matters: a sweep committing between a hydrated read
     /// and a separate pruned-metadata read would report a `*_replay` row for a
     /// block whose full body was just served (stamping a full body "pruned",
     /// flags gone), and a side-row replacement between the reads could apply
@@ -8806,6 +8833,83 @@ impl crate::SqliteStore {
     ) -> Result<Option<AgentMessage>> {
         let mut tx = self.begin_read_snapshot().await?;
         Self::get_agent_message_by_id_in(&mut tx, agent_id, message_id).await
+    }
+
+    pub async fn get_agent_message_for_block_with_pruned<F>(
+        &self,
+        agent_id: &AgentId,
+        message_id: &str,
+        resolve_ordinal: F,
+    ) -> Result<Option<(AgentMessage, Vec<PrunedToolPayload>)>>
+    where
+        F: FnOnce(&AgentMessage) -> Option<usize>,
+    {
+        let mut tx = self.begin_read_snapshot().await?;
+        let sql =
+            format!("SELECT {MESSAGE_COLUMNS} FROM agent_message WHERE agent_id = ? AND id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(&agent_id.0)
+            .bind(message_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("get agent message by id failed: {e}")))?;
+        let Some(mut msg) = row.as_ref().map(map_message_row).transpose()? else {
+            return Ok(None);
+        };
+        let Some(ordinal) = resolve_ordinal(&msg).and_then(|i| i64::try_from(i).ok()) else {
+            return Ok(Some((msg, Vec::new())));
+        };
+        let payload_rows = sqlx::query(
+            "SELECT kind, encoding, body FROM agent_message_payload \
+             WHERE message_id = ? AND block_ordinal = ?",
+        )
+        .bind(message_id)
+        .bind(ordinal)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| Error::Internal(format!("get single message block payload failed: {e}")))?;
+        let mut present_kinds: Vec<String> = Vec::with_capacity(payload_rows.len());
+        let mut full_rows: Vec<(String, String, Vec<u8>)> = Vec::new();
+        for row in &payload_rows {
+            let kind: String = col(row, "kind")?;
+            present_kinds.push(kind.clone());
+            if kind == crate::message_payload::KIND_TOOL_USE_INPUT
+                || kind == crate::message_payload::KIND_TOOL_RESULT_OUTPUT
+            {
+                let encoding: String = col(row, "encoding")?;
+                let body: Vec<u8> = col(row, "body")?;
+                full_rows.push((kind, encoding, body));
+            }
+        }
+        for (kind, encoding, body) in full_rows {
+            match crate::message_payload::decode_body(&encoding, &body) {
+                Ok(v) => {
+                    crate::message_payload::splice_payload(&mut msg.content, ordinal, &kind, v);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        message = %message_id,
+                        block_ordinal = ordinal,
+                        kind,
+                        error = %e,
+                        "decode message payload failed; serving stored preview"
+                    );
+                }
+            }
+        }
+        let mut pruned: Vec<PrunedToolPayload> = present_kinds
+            .iter()
+            .filter_map(|kind| {
+                let (field, full_kind) = crate::message_payload::pruned_field_for(kind)?;
+                let full_retained = present_kinds.iter().any(|k| k == full_kind);
+                (!full_retained).then_some(PrunedToolPayload {
+                    block_ordinal: ordinal,
+                    field,
+                })
+            })
+            .collect();
+        pruned.sort_by_key(|p| (p.block_ordinal, p.field));
+        Ok(Some((msg, pruned)))
     }
 
     pub async fn get_agent_message_by_id_with_pruned(
