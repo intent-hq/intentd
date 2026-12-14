@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.456] - 2026-12-14
+
+### 🚀 Features
+
+- *(specialists)* Add projectOnly option to specialist.list ([#4442](https://github.com/intent-hq/intentd/pull/4442))
+
+
 ## [0.11.455] - 2026-12-14
 
 ### 🐛 Bug Fixes
