@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.455] - 2026-12-14
+
+### 🐛 Bug Fixes
+
+- Discover new Codex reasoning levels from bracketed catalog IDs ([#4441](https://github.com/intent-hq/intentd/pull/4441))
+
+
 ## [0.11.454] - 2026-12-13
 
 ### 🚀 Features
