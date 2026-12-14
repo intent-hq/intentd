@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.458] - 2026-12-14
+
+### 🐛 Bug Fixes
+
+- *(provider-profiles)* Require a set env var for remoteCompatible ([#4448](https://github.com/intent-hq/intentd/pull/4448))
+
+
 ## [0.11.457] - 2026-12-14
 
 ### 🚀 Features
