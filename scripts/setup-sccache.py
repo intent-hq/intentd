@@ -710,13 +710,19 @@ def main():
     if not values:
         print("::notice::INTENT_SCCACHE_ENDPOINT is not set; Rust compilation is uncached.")
         return
+    host_tmp = server_tmpdir(os.environ)
     # A self-hosted machine may already have an unrelated sccache server.
     # Isolate this job so it cannot inherit that server's backend or token.
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         values["SCCACHE_SERVER_PORT"] = str(listener.getsockname()[1])
-    if "SCCACHE_SERVER_UDS" in os.environ:
-        values["SCCACHE_SERVER_UDS"] = ""
+    uds_dir = None
+    if os.name != "nt" and "SCCACHE_SERVER_UDS" in os.environ:
+        # GITHUB_ENV cannot unset an inherited variable; writing an empty
+        # SCCACHE_SERVER_UDS= makes sccache treat "" as a socket path (EINVAL).
+        # Give startup and all subsequent steps one fresh per-job socket path.
+        uds_dir = Path(tempfile.mkdtemp(prefix="sc-", dir=host_tmp or None))
+        values["SCCACHE_SERVER_UDS"] = str(uds_dir / "s.sock")
     # The idle timer measures time since the last request, even while rustc
     # is compiling. Long crates must not lose the server mid-request.
     # GitHub runners clean up job-owned processes at the end of the job.
@@ -724,9 +730,6 @@ def main():
     host = urllib.parse.urlsplit(values["SCCACHE_WEBDAV_ENDPOINT"]).hostname
     server_env = {**os.environ, **values}
     server_env.pop("RUSTC_WRAPPER")
-    if not server_env.get("SCCACHE_SERVER_UDS"):
-        server_env.pop("SCCACHE_SERVER_UDS", None)
-    host_tmp = server_tmpdir(server_env)
     if host_tmp:
         server_env["TMPDIR"] = host_tmp
         server_env["TEMP"] = host_tmp
@@ -739,6 +742,8 @@ def main():
         values.pop("CMAKE_C_COMPILER_LAUNCHER", None)
         values.pop("CMAKE_CXX_COMPILER_LAUNCHER", None)
         values["INTENT_SCCACHE_DISABLED"] = "1"
+        if uds_dir is not None:
+            shutil.rmtree(uds_dir, ignore_errors=True)
         print(f"::warning::The sccache server did not start after {STARTUP_ATTEMPTS} attempts "
               f"(is the self-hosted cache at {host} reachable?); Rust compilation is uncached for this job.")
     write_env(values)

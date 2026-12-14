@@ -7,6 +7,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+if command -v python3 >/dev/null 2>&1 && [[ -f scripts/setup-sccache.py ]]; then
+    python3 -S -B "scripts/setup-sccache.py" --ensure-local-server --cwd "$PWD" || true
+fi
+
 echo "Installing cargo-llvm-cov, cargo-nextest and llvm-tools..."
 if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
     cargo install cargo-llvm-cov --locked
@@ -39,9 +43,6 @@ echo "Running all workspace tests with coverage instrumentation (nextest)..."
 NEXTEST_ARGS=(--max-fail=25 --workspace)
 if [ -n "${COVERAGE_PARTITION:-}" ]; then
     NEXTEST_ARGS+=(--partition "$COVERAGE_PARTITION")
-fi
-if command -v python3 >/dev/null 2>&1 && [[ -f scripts/setup-sccache.py ]]; then
-    python3 -S -B "scripts/setup-sccache.py" --ensure-local-server --cwd "$PWD" || true
 fi
 INTENTD_TEST_TIMEOUT_MULTIPLIER=3 "$BASH" scripts/ci-killed-rustc-retry.sh "$BASH" scripts/with-test-policy.sh cargo llvm-cov --no-report nextest "${NEXTEST_ARGS[@]}"
 

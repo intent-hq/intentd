@@ -2,6 +2,7 @@
 """Exercise self-hosted cache selection and checksum verification without networking."""
 import contextlib
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
 import json
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 import unittest.mock
@@ -244,17 +246,160 @@ class ServerStartup(unittest.TestCase):
             for key in ('TMPDIR', 'TEMP', 'TMP'):
                 self.assertNotIn(key, written)
 
-    def test_inherited_server_uds_is_cleared_when_isolating_by_port(self):
-        calls = []
-        written, _ = run_main(
-            {**SELF_HOSTED, 'SCCACHE_SERVER_UDS': '/tmp/stale-shared-sccache.sock'},
-            exits=(0,),
-            calls=calls,
-        )
-        self.assertEqual(written.get('SCCACHE_SERVER_UDS'), '')
-        self.assertEqual(len(calls), 1)
-        self.assertIn('uds=', calls[0])
-        self.assertNotIn('stale-shared-sccache.sock', calls[0])
+    @unittest.skipIf(os.name == 'nt', 'SCCACHE_SERVER_UDS is Unix-only')
+    def test_inherited_server_uds_uses_isolated_per_job_socket(self):
+        short_parent = '/tmp' if (os.path.isdir('/tmp') and os.access('/tmp', os.W_OK | os.X_OK)) else None
+        for inherited_uds in ('/tmp/stale-shared-sccache.sock', ''):
+            with self.subTest(inherited_uds=inherited_uds), \
+                    tempfile.TemporaryDirectory(prefix='sc-uds-', dir=short_parent) as durable:
+                calls = []
+                written, _ = run_main(
+                    {
+                        **SELF_HOSTED,
+                        'SCCACHE_SERVER_UDS': inherited_uds,
+                        'INTENT_SCCACHE_TMPDIR': durable,
+                    },
+                    exits=(0,),
+                    calls=calls,
+                )
+                uds = written.get('SCCACHE_SERVER_UDS', '')
+                self.assertTrue(uds, written)
+                self.assertNotEqual(uds, inherited_uds)
+                self.assertTrue(Path(uds).is_relative_to(Path(durable)), uds)
+                self.assertTrue(Path(uds).parent.is_dir(), uds)
+                self.assertEqual(len(calls), 1)
+                self.assertIn(f'uds={uds}', calls[0])
+                self.assertNotIn('stale-shared-sccache.sock', calls[0])
+
+    @unittest.skipIf(os.name == 'nt', 'SCCACHE_SERVER_UDS is Unix-only')
+    def test_failed_start_cleans_up_per_job_uds_dir(self):
+        short_parent = '/tmp' if (os.path.isdir('/tmp') and os.access('/tmp', os.W_OK | os.X_OK)) else None
+        with tempfile.TemporaryDirectory(prefix='sc-uds-', dir=short_parent) as durable:
+            written, _ = run_main(
+                {
+                    **SELF_HOSTED,
+                    'SCCACHE_SERVER_UDS': '/tmp/stale-shared-sccache.sock',
+                    'INTENT_SCCACHE_TMPDIR': durable,
+                },
+                exits=(2,),
+            )
+            uds = written.get('SCCACHE_SERVER_UDS', '')
+            self.assertTrue(uds)
+            self.assertFalse(Path(uds).parent.exists())
+
+    @unittest.skipUnless(
+        os.name != 'nt' and shutil.which('sccache') and shutil.which('rustc'),
+        'real Unix sccache and rustc are required for the exported GITHUB_ENV UDS test',
+    )
+    def test_inherited_uds_exported_github_env_works_with_real_sccache(self):
+        real_sccache = shutil.which('sccache')
+        short_parent = '/tmp' if (os.path.isdir('/tmp') and os.access('/tmp', os.W_OK | os.X_OK)) else None
+
+        class StubWebDAV(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(404)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def do_PUT(self):
+                length = int(self.headers.get('Content-Length', '0') or '0')
+                if length:
+                    self.rfile.read(length)
+                self.send_response(201)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def do_PROPFIND(self):
+                body = (
+                    f'<D:multistatus xmlns:D="DAV:"><D:response><D:href>{self.path}</D:href>'
+                    '<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype>'
+                    '</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>'
+                    '</D:response></D:multistatus>'
+                ).encode()
+                self.send_response(207)
+                self.send_header('Content-Type', 'application/xml')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_MKCOL(self):
+                self.send_response(201)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), StubWebDAV)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        short_temp = tempfile.TemporaryDirectory(prefix='sc-ci-', dir=short_parent)
+        short_root = Path(short_temp.name)
+        durable_tmp = short_root / 'd'
+        durable_tmp.mkdir()
+        out_dir = short_root / 'out'
+        out_dir.mkdir()
+        empty_conf = short_root / 'empty.conf'
+        empty_conf.write_text('', encoding='utf-8')
+        src = short_root / 'p.rs'
+        src.write_text('pub fn answer() -> i32 { 42 }\n', encoding='utf-8')
+
+        base = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith(('SCCACHE_', 'INTENT_SCCACHE_'))
+        }
+        inherited_env = {
+            **base,
+            'RUNNER_TEMP': str(short_root),
+            'GITHUB_PATH': str(short_root / 'path'),
+            'GITHUB_ENV': str(short_root / 'env'),
+            'INTENT_SCCACHE_ENDPOINT': f'http://127.0.0.1:{server.server_port}',
+            'INTENT_SCCACHE_TOKEN': 'test-token',
+            'INTENT_SCCACHE_TMPDIR': str(durable_tmp),
+            'SCCACHE_CONF': str(empty_conf),
+            'SCCACHE_SERVER_UDS': str(short_root / 'stale-runner.sock'),
+        }
+        step_env = None
+        try:
+            out = io.StringIO()
+            with patch.dict(cache.os.environ, inherited_env, clear=True), \
+                    patch.object(cache, 'install', return_value=Path(real_sccache).parent), \
+                    patch.object(cache, 'STARTUP_RETRY_DELAY', 0), \
+                    contextlib.redirect_stdout(out):
+                cache.main()
+            written = dict(
+                line.split('=', 1)
+                for line in Path(inherited_env['GITHUB_ENV']).read_text(encoding='utf-8').splitlines()
+            )
+            self.assertEqual(written.get('RUSTC_WRAPPER'), 'sccache', out.getvalue())
+            uds = written.get('SCCACHE_SERVER_UDS', '')
+            self.assertTrue(uds and uds != inherited_env['SCCACHE_SERVER_UDS'], written)
+            # Simulate GitHub Actions applying GITHUB_ENV on top of the inherited runner env.
+            step_env = {**inherited_env, **written}
+            compile_res = subprocess.run(
+                [
+                    real_sccache, 'rustc', '--crate-name', 'intentd_uds_ci_test',
+                    '--crate-type=lib', '--emit=dep-info,metadata', str(src), '--out-dir', str(out_dir),
+                ],
+                env=step_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(compile_res.returncode, 0, compile_res.stdout + compile_res.stderr)
+        finally:
+            if step_env is not None:
+                subprocess.run(
+                    [real_sccache, '--stop-server'],
+                    env=step_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    check=False,
+                )
+            server.shutdown()
+            server.server_close()
+            short_temp.cleanup()
 
 
 class DownloadOutage(unittest.TestCase):
@@ -795,6 +940,10 @@ class LocalServerGuard(unittest.TestCase):
         # The hermetic wrapper must run the guard before bwrap enters its mount/PID namespace.
         twpc = (ROOT / hermetic_wrapper).read_text(encoding='utf-8')
         self.assertLess(twpc.index('setup-sccache.py" --ensure-local-server'), twpc.index('bwrap "${args[@]}"'))
+        # Coverage scripts must guard the daemon before `cargo install` compiles tools.
+        for rel in ('scripts/coverage-all.sh', 'scripts/coverage-e2e.sh'):
+            cov = (ROOT / rel).read_text(encoding='utf-8')
+            self.assertLess(cov.index('setup-sccache.py" --ensure-local-server'), cov.index('cargo install'), rel)
 
     @unittest.skipUnless(
         shutil.which('sccache') and shutil.which('rustc'),
@@ -814,6 +963,8 @@ class LocalServerGuard(unittest.TestCase):
         durable_tmp.mkdir()
         out_dir = short_root / 'out'
         out_dir.mkdir()
+        empty_conf = short_root / 'empty.conf'
+        empty_conf.write_text('', encoding='utf-8')
         src = short_root / 'p.rs'
         src.write_text('pub fn answer() -> i32 { 42 }\n', encoding='utf-8')
 
@@ -823,6 +974,7 @@ class LocalServerGuard(unittest.TestCase):
                 if not k.startswith(('SCCACHE_', 'INTENT_SCCACHE_'))
             }
             env.update(
+                SCCACHE_CONF=str(empty_conf),
                 SCCACHE_SERVER_PORT=str(real_port),
                 SCCACHE_IDLE_TIMEOUT='30',
                 SCCACHE_DIR=str(short_root / 'c'),
