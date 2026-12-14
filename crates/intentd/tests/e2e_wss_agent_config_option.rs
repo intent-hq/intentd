@@ -915,6 +915,9 @@ async fn assert_effective_codex_model_selection(
         "modelSelection": {
             "defaultModel": "vega-alpha",
             "models": ["vega-alpha", "gpt-5.6-luna", "gpt-5.5", "gpt-6.3-astra"],
+            "thinking": {
+                "gpt-6.3-astra": {"current": "high", "values": ["high", "persistent", "extreme"]},
+            },
         },
     })
     .to_string();
