@@ -135,7 +135,13 @@ async fn remote_agent_with_backup(
     id: &AgentId,
     ws: &WorkspaceId,
 ) -> (TempDb, Arc<AgentManager>, String) {
-    remote_agent_with_backup_env(port, id, ws, json!([])).await
+    remote_agent_with_backup_env(
+        port,
+        id,
+        ws,
+        json!([{ "key": "ANTHROPIC_API_KEY", "kind": "set", "value": "sk-backup" }]),
+    )
+    .await
 }
 
 /// [`remote_agent_with_backup`] with the backup's saved environment.

@@ -954,6 +954,7 @@ fn help_lists_profiles_with_their_syntax_and_remote_compatibility() {
             },
         ),
         profile("claude-code", "pu3", "Unread", ProfileRemote::Unknown),
+        profile("codex", "pe4", "Empty", ProfileRemote::NoEnv),
     ];
     let defaults = [
         (
@@ -990,14 +991,18 @@ fn help_lists_profiles_with_their_syntax_and_remote_compatibility() {
     );
     assert_eq!(
         lines[at + 4],
-        "- Default `claude-code`: not remote-compatible (sets `CLAUDE_CONFIG_DIR`, an account folder on this backend)"
+        "- `codex@pe4` \"Empty\": has no environment variables to send, so it cannot run on another machine"
     );
     assert_eq!(
         lines[at + 5],
+        "- Default `claude-code`: not remote-compatible (sets `CLAUDE_CONFIG_DIR`, an account folder on this backend)"
+    );
+    assert_eq!(
+        lines[at + 6],
         "- Default `codex`: remote compatibility unknown (settings unreadable)"
     );
     assert!(
-        lines[at + 6].starts_with("To run an agent on one"),
+        lines[at + 7].starts_with("To run an agent on one"),
         "{text}"
     );
 }

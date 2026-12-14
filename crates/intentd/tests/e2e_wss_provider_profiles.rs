@@ -711,9 +711,15 @@ async fn provider_profiles_backup_and_reorder_contract_over_wss() {
             "name",
             "providerRef",
             "remoteCompatible",
+            "remoteIncompatibility",
             "settingsFingerprint",
             "updatedAt"
         ]
+    );
+    assert_eq!(result["profiles"][0]["remoteCompatible"], false);
+    assert_eq!(
+        result["profiles"][0]["remoteIncompatibility"],
+        json!({ "reason": "no-env", "keys": [] })
     );
     let ev = next_event(&mut sub, "providers:profiles-changed").await;
     assert_eq!(ev["workspaceId"], "");
@@ -957,7 +963,7 @@ async fn provider_default_overrides_contract_over_wss() {
             "settingsFingerprint": "",
             "activation": { "runningProcesses": 0 },
             "remoteCompatible": false,
-            "remoteIncompatibility": { "reason": "not-marked", "keys": [] },
+            "remoteIncompatibility": { "reason": "no-env", "keys": [] },
             "remoteLaunch": "machine-sign-in",
         })
     };

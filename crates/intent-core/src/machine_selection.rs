@@ -591,6 +591,8 @@ pub enum ProfileRemote {
     Incompatible {
         keys: Vec<String>,
     },
+    /// The configuration has no `set` environment variables to send.
+    NoEnv,
     /// The user has not marked it for remote machines, so it is refused.
     NotMarked,
     /// Its saved settings could not be read; placement decides.
@@ -884,6 +886,11 @@ fn push_remote(text: &mut String, remote: &ProfileRemote) {
                 text,
                 ": not remote-compatible (sets {}, an account folder on this backend)",
                 keys.join(", ")
+            );
+        }
+        ProfileRemote::NoEnv => {
+            text.push_str(
+                ": has no environment variables to send, so it cannot run on another machine",
             );
         }
         ProfileRemote::NotMarked => {

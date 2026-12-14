@@ -428,7 +428,7 @@ pub use config_watcher::{ConfigWatcher, PreparedReloadAdmission};
 pub(crate) use mcp_servers::McpHub;
 pub use provider_profiles::{
     RemoteCompatibility, RemoteLaunchPlan, RemoteTarget, REMOTE_INCOMPATIBLE_ACCOUNT_FOLDER,
-    REMOTE_INCOMPATIBLE_NOT_MARKED,
+    REMOTE_INCOMPATIBLE_NOT_MARKED, REMOTE_INCOMPATIBLE_NO_ENV,
 };
 pub use settings::{
     agent_memory_budget_bytes, history_replay_tool_content_chars, host_total_memory_bytes,

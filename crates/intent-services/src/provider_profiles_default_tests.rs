@@ -49,7 +49,7 @@ async fn list_reports_every_unrenamed_default_with_no_entries() {
                 "settingsFingerprint": "",
                 "activation": { "runningProcesses": 0 },
                 "remoteCompatible": false,
-                "remoteIncompatibility": { "reason": "not-marked", "keys": [] },
+                "remoteIncompatibility": { "reason": "no-env", "keys": [] },
                 "remoteLaunch": "machine-sign-in",
             })
         })

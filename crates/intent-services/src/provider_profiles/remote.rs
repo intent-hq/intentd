@@ -33,12 +33,19 @@ use crate::Services;
 pub(crate) const REMOTE_CHOICES_FILE: &str = "provider-remote-compatible.json";
 const CHOICES_VERSION: u32 = 1;
 
+/// [`RemoteCompatibility::NotRemoteCompatible`] reason: the configuration
+/// has no `set` environment variables to send to a remote machine.
+pub const REMOTE_INCOMPATIBLE_NO_ENV: &str = "no-env";
+
 /// [`RemoteCompatibility::NotRemoteCompatible`] reason: the user has not
 /// marked the configuration for remote machines.
 pub const REMOTE_INCOMPATIBLE_NOT_MARKED: &str = "not-marked";
 
 /// The field error for marking a configuration that sets an account folder.
 const REMOTE_ACCOUNT_FOLDER_FIELD: &str = "remote-account-folder";
+
+/// The field error for marking a configuration that has no `set` entries.
+const REMOTE_NO_ENV_FIELD: &str = "remote-no-env";
 
 /// The persisted choices. Missing entries are not migrated yet.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +220,12 @@ fn doc_folder_keys(entries: &[StoredEnv]) -> Vec<String> {
     }))
 }
 
+fn has_set_entry(entries: &[StoredEnv]) -> bool {
+    entries
+        .iter()
+        .any(|entry| matches!(entry, StoredEnv::Set { .. }))
+}
+
 /// Whether `next` sets a credential that `saved` did not set: a Default
 /// write that adds one is marked for remote machines unless it says
 /// otherwise or sets an account folder.
@@ -228,11 +241,10 @@ pub(super) fn adds_credential(saved: &[StoredEnv], next: &[StoredEnv]) -> bool {
     intent_providers::profile_credential_keys().any(|key| sets(next, key) && !sets(saved, key))
 }
 
-/// The migration rule, which is today's behaviour: a profile is marked
-/// unless it sets an account folder; a Default is marked when it has saved
-/// entries and no account folder.
-pub(super) fn migration_rule(entries: &[StoredEnv], default: bool) -> bool {
-    doc_folder_keys(entries).is_empty() && (!default || !entries.is_empty())
+/// The migration rule: a profile or Default is marked when it has at least
+/// one `set` entry and sets no account folder.
+pub(super) fn migration_rule(entries: &[StoredEnv], _default: bool) -> bool {
+    doc_folder_keys(entries).is_empty() && has_set_entry(entries)
 }
 
 /// The read classification of a saved configuration.
@@ -246,6 +258,12 @@ pub(super) fn classify(
         return RemoteCompatibility::NotRemoteCompatible {
             reason: REMOTE_INCOMPATIBLE_ACCOUNT_FOLDER,
             keys,
+        };
+    }
+    if !has_set_entry(entries) {
+        return RemoteCompatibility::NotRemoteCompatible {
+            reason: REMOTE_INCOMPATIBLE_NO_ENV,
+            keys: Vec::new(),
         };
     }
     if choice.unwrap_or_else(|| migration_rule(entries, default)) {
@@ -304,6 +322,16 @@ pub(super) fn resolve_choice(
         }
         return false;
     }
+    if !has_set_entry(entries) {
+        if requested == Some(true) {
+            errors.push(FieldError::new(
+                "remoteCompatible",
+                REMOTE_NO_ENV_FIELD,
+                "This configuration has no environment variables to send, so it can't be marked for remote machines. Add an environment variable, or turn off Use on remote machines.",
+            ));
+        }
+        return false;
+    }
     requested
         .or(current)
         .unwrap_or_else(|| migration_rule(entries, default))
@@ -327,19 +355,24 @@ pub(crate) fn not_remote_compatible_error(
     let base = parse_profile_ref(reference).map_or(reference, |(base, _)| base);
     let provider = base_display(base);
     let folders = keys.join(", ");
-    let folder = reason == REMOTE_INCOMPATIBLE_ACCOUNT_FOLDER;
-    let message = match (is_qualified_ref(reference), folder) {
-        (true, false) => format!(
-            "{name} isn't marked for remote machines. Turn on Use on remote machines for it in Settings → Providers → {provider}, or pick a configuration that is marked."
-        ),
-        (true, true) => format!(
+    let message = match (is_qualified_ref(reference), reason) {
+        (true, r) if r == REMOTE_INCOMPATIBLE_ACCOUNT_FOLDER => format!(
             "{name} uses an account folder ({folders}) that only exists on this backend, so it can't run on another machine; pick a configuration that uses an API key or token and is marked for remote machines."
         ),
-        (false, false) => format!(
-            "{name} isn't marked for remote machines, and a cloud machine has no sign-in of its own; pick a profile with an API key or token that is marked for remote machines."
+        (true, r) if r == REMOTE_INCOMPATIBLE_NO_ENV => format!(
+            "{name} has no environment variables to send to a remote machine; add an API key or token in Settings → Providers → {provider}, or pick a remote-ready configuration."
         ),
-        (false, true) => format!(
+        (true, _) => format!(
+            "{name} isn't marked for remote machines. Turn on Use on remote machines for it in Settings → Providers → {provider}, or pick a configuration that is marked."
+        ),
+        (false, r) if r == REMOTE_INCOMPATIBLE_ACCOUNT_FOLDER => format!(
             "{name} uses an account folder ({folders}) that only exists on this backend, and a cloud machine has no sign-in of its own; pick a profile with an API key or token that is marked for remote machines."
+        ),
+        (false, r) if r == REMOTE_INCOMPATIBLE_NO_ENV => format!(
+            "{name} has no environment variables to send, and a cloud machine has no sign-in of its own; pick a profile with an API key or token that is marked for remote machines."
+        ),
+        (false, _) => format!(
+            "{name} isn't marked for remote machines, and a cloud machine has no sign-in of its own; pick a profile with an API key or token that is marked for remote machines."
         ),
     };
     Error::provider_profile(
@@ -557,9 +590,8 @@ impl Services {
             let Ok(env) = self.load_default_env(&meta).await else {
                 continue;
             };
-            if !env.entries.is_empty()
-                && classify(self.effective_default_choice(base), &env.entries, true)
-                    == RemoteCompatibility::Compatible
+            if classify(self.effective_default_choice(base), &env.entries, true)
+                == RemoteCompatibility::Compatible
             {
                 bases.push((*base).to_owned());
             }
@@ -583,26 +615,32 @@ impl Services {
         next.profiles
             .retain(|id, _| profiles.iter().any(|p| &p.id == id) || store.is_skipped_id(id));
         for meta in profiles.iter() {
-            if next.profiles.contains_key(&meta.id) {
+            let existing = next.profiles.get(&meta.id).copied();
+            if existing == Some(false) {
                 continue;
             }
             let Ok(env) = load_env(&self.secrets, &meta.id).await else {
                 continue;
             };
             let entries = env.map(|doc| doc.entries).unwrap_or_default();
-            next.profiles
-                .insert(meta.id.clone(), migration_rule(&entries, false));
+            let eligible = migration_rule(&entries, false);
+            if existing.is_none() || !eligible {
+                next.profiles.insert(meta.id.clone(), eligible);
+            }
         }
         for base in PROFILE_BASE_PROVIDERS.iter() {
-            if next.defaults.contains_key(*base) {
+            let existing = next.defaults.get(*base).copied();
+            if existing == Some(false) {
                 continue;
             }
             let meta = defaults.get(*base).cloned().unwrap_or_default();
             let Ok(env) = self.load_default_env(&meta).await else {
                 continue;
             };
-            next.defaults
-                .insert((*base).to_owned(), migration_rule(&env.entries, true));
+            let eligible = migration_rule(&env.entries, true);
+            if existing.is_none() || !eligible {
+                next.defaults.insert((*base).to_owned(), eligible);
+            }
         }
         if next != previous || store.choices_path.as_ref().is_some_and(|p| !p.exists()) {
             if let Err(e) = store.persist_choices(next) {
