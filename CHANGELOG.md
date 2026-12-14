@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.461] - 2026-12-14
+
+### 🐛 Bug Fixes
+
+- *(chat)* Preserve resource blocks longest in oversized slim rows ([#4457](https://github.com/intent-hq/intentd/pull/4457))
+
+
 ## [0.11.460] - 2026-12-14
 
 ### 🐛 Bug Fixes
