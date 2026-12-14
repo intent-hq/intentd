@@ -2513,9 +2513,9 @@ versions may show it above the whole response). **Send
 now** still stops the current response and starts a new one. Steer shows next to
 **Send now** on a queued message and next to the send control while the agent
 works, only for agents that support it: Claude Code, Codex and Google
-Antigravity. Other agents show no Steer. Claude Code and Codex agents on a
-remote machine show Steer too when both daemons are up to date; Antigravity
-agents on a remote machine show no Steer (older versions may differ). A setting, **⌘Enter steers a running
+Antigravity. Other agents show no Steer. Claude Code, Codex and Antigravity
+agents on a remote machine show Steer too when both daemons are up to date
+(older runners show no Steer for Antigravity). A setting, **⌘Enter steers a running
 agent** (off by default), makes **⌘Enter** steer instead of interrupt when the
 agent supports it. If the agent finishes before the steer arrives, the message
 is queued and sent as the next message. Claude Code can move a running command

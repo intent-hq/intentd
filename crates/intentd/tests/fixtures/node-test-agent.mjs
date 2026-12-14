@@ -76,6 +76,13 @@
 // `_meta.steering.supported`, and `_session/steering` answers
 // `{ outcome: "injected" }`, streams "STEERED:<text>" and ends the oldest
 // "@block" turn (`promptRequired` when none is parked).
+// With --concurrent-prompt-steering (or NODE_TEST_AGENT_CONCURRENT_STEERING=1),
+// initialize does not advertise `_meta.steering.supported`, and a concurrent
+// `session/prompt` arriving while a "@block" prompt is parked resolves the
+// parked prompt immediately with `end_turn` (like `agy acp`) and carries the
+// rest of the turn on the second prompt (streaming "CONCURRENT_STEERED:<text>"
+// for plain prompts after a short delay, or running directives like "@block").
+// With --antigravity-models, session/new advertises a sample model catalog.
 import readline from 'node:readline';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -147,6 +154,19 @@ fs.writeFileSync('agent.pid', JSON.stringify({ agent: process.pid, child: sleepe
 const SESSION = 'node-test-session';
 const parked = [];
 const steering = process.env.NODE_TEST_AGENT_STEERING === '1';
+const concurrentSteering =
+  argv.includes('--concurrent-prompt-steering') ||
+  process.env.NODE_TEST_AGENT_CONCURRENT_STEERING === '1';
+const antigravityModels = argv.includes('--antigravity-models');
+const modelCatalog = () =>
+  antigravityModels
+    ? {
+        models: {
+          currentModelId: 'gemini-4-neon',
+          availableModels: [{ modelId: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+        },
+      }
+    : {};
 let mcpServers = [];
 
 // One workspace_api call over the bridge's newline-delimited JSON-RPC: by
@@ -315,11 +335,12 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
           error: { code: -32000, message: `rejected credential ${value}`, data: { credential: value } },
         });
       }
-      if (!sessionsDir) return send({ id: msg.id, result: { sessionId: SESSION, ...thoughtLevel() } });
+      if (!sessionsDir)
+        return send({ id: msg.id, result: { sessionId: SESSION, ...thoughtLevel(), ...modelCatalog() } });
       currentSession = `s-${crypto.randomUUID()}`;
       fs.mkdirSync(sessionsDir, { recursive: true });
       fs.writeFileSync(sessionFile(currentSession), '[]');
-      return send({ id: msg.id, result: { sessionId: currentSession, ...thoughtLevel() } });
+      return send({ id: msg.id, result: { sessionId: currentSession, ...thoughtLevel(), ...modelCatalog() } });
     case 'session/load': {
       if (argv.includes('--crash-on-load')) {
         spawn('sleep', ['3'], { stdio: ['ignore', 'inherit', 'ignore'] });
@@ -362,6 +383,13 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
             : { configOptions: thoughtLevel().configOptions ?? [] },
       });
     case 'session/prompt': {
+      // Emulate `agy acp`: a second concurrent session/prompt resolves the
+      // parked prompt immediately with `end_turn` and carries the rest of the
+      // turn on the new prompt.
+      const concurrentTurn = concurrentSteering ? parked.shift() : undefined;
+      if (concurrentTurn) {
+        send({ id: concurrentTurn.id, result: { stopReason: 'end_turn' } });
+      }
       const text = promptText(msg.params);
       // A specialist's role reminder leads its prompts: echo-raw,
       // wsapi/wsapi-tool and the @ directives read the command after it.
@@ -610,6 +638,20 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       if (directive === 'block' || directive === 'block-slow-cancel') {
         parked.push({ id: msg.id, delayMs: directive === 'block-slow-cancel' ? 1500 : 0 });
         return;
+      }
+      if (concurrentTurn) {
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        send({
+          method: 'session/update',
+          params: {
+            sessionId: currentSession ?? SESSION,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: `CONCURRENT_STEERED:${text}` },
+            },
+          },
+        });
+        return send({ id: msg.id, result: { stopReason: 'end_turn' } });
       }
       if (directive === 'slow') await new Promise((resolve) => setTimeout(resolve, 300));
       return send({ id: msg.id, result: { stopReason: 'end_turn' } });

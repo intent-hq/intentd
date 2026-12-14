@@ -5934,3 +5934,277 @@ async fn a_resent_steer_gets_the_first_answer_without_running_again() {
         "the oldest id is forgotten past the bound"
     );
 }
+
+#[test]
+fn steer_handoffs_arm_and_close_atomically() {
+    let handoffs = Mutex::new(SteerHandoffs::default());
+    // Idle: arming fails.
+    assert!(lock(&handoffs).arm().is_none());
+
+    let mut guard = SteerHandoffGuard::enter(&handoffs);
+    let tx1 = lock(&handoffs).arm().expect("open turn accepts handoff 1");
+    let tx2 = lock(&handoffs).arm().expect("open turn accepts handoff 2");
+    tx1.send(Err(intent_acp::AcpError::Transport("first".into())))
+        .unwrap();
+    tx2.send(Err(intent_acp::AcpError::Transport("second".into())))
+        .unwrap();
+
+    // First two take_or_close calls pop handoffs and keep the turn open.
+    assert!(guard.take_or_close().is_some());
+    assert!(lock(&handoffs).active.is_some());
+    assert!(guard.take_or_close().is_some());
+    assert!(lock(&handoffs).active.is_some());
+
+    // Queue empty: take_or_close atomically closes the turn so later arms fail.
+    assert!(guard.take_or_close().is_none());
+    assert!(lock(&handoffs).arm().is_none());
+
+    // Dropping a guard mid-turn clears active and drains unread handoffs.
+    {
+        let _guard2 = SteerHandoffGuard::enter(&handoffs);
+        let _tx = lock(&handoffs).arm().expect("second turn accepts handoff");
+        assert_eq!(lock(&handoffs).queue.len(), 1);
+    }
+    assert!(lock(&handoffs).active.is_none());
+    assert!(lock(&handoffs).queue.is_empty());
+    assert!(lock(&handoffs).arm().is_none());
+}
+
+/// Antigravity (`agy acp`) does not advertise `_meta.steering.supported`, so
+/// the runner reports `Steering { supported: true }` by provider rule, delivers
+/// steers via concurrent `session/prompt` handoffs, chains multiple steers in
+/// one turn, dedups resent `requestId`s, and refuses steers while idle.
+#[tokio::test]
+async fn antigravity_runner_steers_via_concurrent_prompt_and_chains_handoffs() {
+    let Some(h) = tuned_harness(&["--concurrent-prompt-steering"], |cfg| {
+        cfg.id = intent_acp::steering::ANTIGRAVITY_PROVIDER;
+    }) else {
+        return;
+    };
+    let agent_id = AgentId::from("agy-steer");
+    h.runner.launch(launch(&agent_id.0)).await;
+    wait_for(&h.runner, "started", |r| {
+        r.agent_id() == Some(&agent_id) && matches!(r.body, JournalBody::Started { .. })
+    })
+    .await;
+
+    // Re-emitting steering on a ready Antigravity agent reports supported: true.
+    h.runner.reemit_agent_steering().await;
+    let all = wait_for(&h.runner, "steering report", |r| {
+        r.agent_id() == Some(&agent_id)
+            && matches!(r.body, JournalBody::Steering { supported: true })
+    })
+    .await;
+    assert!(
+        all.iter().any(|r| {
+            r.agent_id() == Some(&agent_id)
+                && matches!(r.body, JournalBody::Steering { supported: true })
+        }),
+        "expected Steering {{ supported: true }}: {all:#?}"
+    );
+
+    // Steering while idle is refused (`injected: false`).
+    let idle_reply = h
+        .runner
+        .steer(SteerRequest {
+            request_id: intent_core::node_link::LinkId::new_v4(),
+            agent_id: agent_id.clone(),
+            prompt: text("too early"),
+        })
+        .await;
+    assert!(
+        !idle_reply.injected,
+        "idle steer must be refused: {idle_reply:?}"
+    );
+
+    // Start a parked turn, then chain two steers inside the same turn.
+    h.runner
+        .prompt(&agent_id, "t1".into(), text("@block first"))
+        .await;
+    wait_for(&h.runner, "first chunk", |r| {
+        r.turn_id.as_deref() == Some("t1")
+            && matches!(&r.body, JournalBody::Notification { notification }
+                if notification.to_string().contains("echo: @block first"))
+    })
+    .await;
+
+    // Steer #1 parks a second prompt; prompt #1 resolves `end_turn` immediately
+    // but the turn must stay open without emitting TurnEnded.
+    let steer1_id = intent_core::node_link::LinkId::new_v4();
+    let steer1 = h
+        .runner
+        .steer(SteerRequest {
+            request_id: steer1_id,
+            agent_id: agent_id.clone(),
+            prompt: text("@block second"),
+        })
+        .await;
+    assert!(steer1.injected, "steer 1 must inject: {steer1:?}");
+
+    // Resending the same request_id returns the cached reply without injecting again.
+    let steer1_dup = h
+        .runner
+        .steer(SteerRequest {
+            request_id: steer1_id,
+            agent_id: agent_id.clone(),
+            prompt: text("@block second"),
+        })
+        .await;
+    assert_eq!(steer1_dup, steer1);
+
+    let mid = wait_for(&h.runner, "second parked chunk", |r| {
+        r.turn_id.as_deref() == Some("t1")
+            && matches!(&r.body, JournalBody::Notification { notification }
+                if notification.to_string().contains("echo: @block second"))
+    })
+    .await;
+    assert!(
+        !mid.iter().any(turn_ended(&agent_id.0, "t1")),
+        "first prompt resolving must not end the turn while steer #1 is parked: {mid:#?}"
+    );
+
+    // Steer #2 finishes the turn with delayed output under the same turn_id.
+    let steer2 = h
+        .runner
+        .steer(SteerRequest {
+            request_id: intent_core::node_link::LinkId::new_v4(),
+            agent_id: agent_id.clone(),
+            prompt: text("FINAL_STEER"),
+        })
+        .await;
+    assert!(steer2.injected, "steer 2 must inject: {steer2:?}");
+
+    let done = wait_for(&h.runner, "turn end", turn_ended(&agent_id.0, "t1")).await;
+    let ends: Vec<_> = done
+        .iter()
+        .filter(|r| turn_ended(&agent_id.0, "t1")(r))
+        .collect();
+    assert_eq!(ends.len(), 1, "expected exactly one TurnEnded: {ends:#?}");
+    assert_eq!(turn_end(ends[0]), ("end_turn", None));
+    assert!(
+        done.iter().any(|r| {
+            r.turn_id.as_deref() == Some("t1")
+                && matches!(&r.body, JournalBody::Notification { notification }
+                    if notification.to_string().contains("CONCURRENT_STEERED:FINAL_STEER"))
+        }),
+        "expected delayed concurrent steer output in t1: {done:#?}"
+    );
+
+    tokio::time::timeout(wait(), h.runner.stop(&agent_id).wait())
+        .await
+        .unwrap();
+}
+
+/// Cancelling a remote Antigravity agent during a concurrent-prompt steer ends
+/// the turn as `cancelled`, and a steer sent after cancel is refused.
+#[tokio::test]
+async fn antigravity_runner_cancel_during_steer_ends_cancelled() {
+    let Some(h) = tuned_harness(&["--concurrent-prompt-steering"], |cfg| {
+        cfg.id = intent_acp::steering::ANTIGRAVITY_PROVIDER;
+    }) else {
+        return;
+    };
+    let agent_id = AgentId::from("agy-cancel");
+    h.runner.launch(launch(&agent_id.0)).await;
+    h.runner
+        .prompt(&agent_id, "t1".into(), text("@block first"))
+        .await;
+    wait_for(&h.runner, "first chunk", |r| {
+        r.turn_id.as_deref() == Some("t1")
+            && matches!(&r.body, JournalBody::Notification { notification }
+                if notification.to_string().contains("echo: @block first"))
+    })
+    .await;
+
+    let steer = h
+        .runner
+        .steer(SteerRequest {
+            request_id: intent_core::node_link::LinkId::new_v4(),
+            agent_id: agent_id.clone(),
+            prompt: text("@block second"),
+        })
+        .await;
+    assert!(steer.injected, "{steer:?}");
+    wait_for(&h.runner, "second chunk", |r| {
+        r.turn_id.as_deref() == Some("t1")
+            && matches!(&r.body, JournalBody::Notification { notification }
+                if notification.to_string().contains("echo: @block second"))
+    })
+    .await;
+
+    h.runner.cancel(&agent_id).await;
+    let after_cancel = h
+        .runner
+        .steer(SteerRequest {
+            request_id: intent_core::node_link::LinkId::new_v4(),
+            agent_id: agent_id.clone(),
+            prompt: text("after cancel"),
+        })
+        .await;
+    assert!(
+        !after_cancel.injected,
+        "steer after cancel must be refused: {after_cancel:?}"
+    );
+
+    let done = wait_for(&h.runner, "cancelled end", turn_ended(&agent_id.0, "t1")).await;
+    assert_eq!(
+        turn_end(find(&done, turn_ended(&agent_id.0, "t1"))),
+        ("cancelled", None)
+    );
+    tokio::time::timeout(wait(), h.runner.stop(&agent_id).wait())
+        .await
+        .unwrap();
+}
+
+/// An error on a concurrent-prompt steer ends the turn with an error and leaves
+/// the agent idle for the next turn.
+#[tokio::test]
+async fn antigravity_runner_steer_error_ends_turn_and_recovers() {
+    let Some(h) = tuned_harness(&["--concurrent-prompt-steering"], |cfg| {
+        cfg.id = intent_acp::steering::ANTIGRAVITY_PROVIDER;
+    }) else {
+        return;
+    };
+    let agent_id = AgentId::from("agy-err");
+    h.runner.launch(launch(&agent_id.0)).await;
+    h.runner
+        .prompt(&agent_id, "t1".into(), text("@block first"))
+        .await;
+    wait_for(&h.runner, "first chunk", |r| {
+        r.turn_id.as_deref() == Some("t1")
+            && matches!(&r.body, JournalBody::Notification { notification }
+                if notification.to_string().contains("echo: @block first"))
+    })
+    .await;
+
+    let steer = h
+        .runner
+        .steer(SteerRequest {
+            request_id: intent_core::node_link::LinkId::new_v4(),
+            agent_id: agent_id.clone(),
+            prompt: text("@fail-steer"),
+        })
+        .await;
+    assert!(steer.injected, "{steer:?}");
+
+    let done = wait_for(&h.runner, "errored turn", turn_ended(&agent_id.0, "t1")).await;
+    let (reason, err) = turn_end(find(&done, turn_ended(&agent_id.0, "t1")));
+    assert_eq!(reason, "refusal");
+    assert!(
+        err.is_some_and(|e| e.contains("node-turn-failed")),
+        "expected turn error: {err:?}"
+    );
+
+    // The agent is idle again and can run a normal follow-up turn.
+    h.runner
+        .prompt(&agent_id, "t2".into(), text("after error"))
+        .await;
+    let done2 = wait_for(&h.runner, "t2 end", turn_ended(&agent_id.0, "t2")).await;
+    assert_eq!(
+        turn_end(find(&done2, turn_ended(&agent_id.0, "t2"))),
+        ("end_turn", None)
+    );
+    tokio::time::timeout(wait(), h.runner.stop(&agent_id).wait())
+        .await
+        .unwrap();
+}
