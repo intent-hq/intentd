@@ -22,7 +22,15 @@ use serde_json::{json, Map, Value};
 use crate::usage_stats;
 
 /// Reasoning effort levels used by codex model variants.
-const CODEX_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
+const CODEX_EFFORTS: [&str; 7] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 
 /// Extract the raw model-entry array from any ACP payload shape.
 ///
@@ -193,7 +201,7 @@ fn with_effort_levels(mut row: Value, levels: Option<Vec<String>>) -> Value {
     row
 }
 
-fn codex_effort(value: &str) -> Option<&'static str> {
+pub(crate) fn codex_effort(value: &str) -> Option<&'static str> {
     CODEX_EFFORTS
         .iter()
         .copied()
@@ -220,20 +228,21 @@ fn strip_parenthesized_effort(value: &str) -> (String, Option<&'static str>) {
     (base.to_string(), Some(level))
 }
 
-fn strip_codex_id_effort(
-    id: &str,
+fn strip_codex_id_effort<'a>(
+    id: &'a str,
     name_effort: Option<&'static str>,
-) -> (String, Option<&'static str>) {
-    if let Some(open) = id.rfind('[') {
-        if let Some(level) = id
-            .strip_suffix(']')
-            .and_then(|without_close| without_close.get(open + 1..))
-            .and_then(codex_effort)
+) -> (String, Option<&'a str>) {
+    // Only catalog entries can introduce new levels. Stored IDs remain strict.
+    if let Some((base, level)) = id.strip_suffix(']').and_then(|s| s.split_once('[')) {
+        let base = base.trim_end();
+        if !base.is_empty()
+            && !base.contains(']')
+            && level.starts_with(|c: char| c.is_ascii_alphabetic())
+            && level
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
         {
-            let base = id[..open].trim_end();
-            if !base.is_empty() {
-                return (base.to_string(), Some(level));
-            }
+            return (base.to_string(), Some(codex_effort(level).unwrap_or(level)));
         }
     }
 
@@ -291,8 +300,13 @@ fn collect_codex_model_groups(
         let Some((raw_id, raw_name, description)) = entry_fields(entry) else {
             continue;
         };
-        let (name, name_effort) = strip_parenthesized_effort(&raw_name);
+        let (mut name, name_effort) = strip_parenthesized_effort(&raw_name);
         let (id, id_effort) = strip_codex_id_effort(&raw_id, name_effort);
+        if let Some(level) = id_effort.filter(|level| codex_effort(level).is_none()) {
+            if let Some(base) = name.strip_suffix(&format!(" ({level})")) {
+                name = base.to_string();
+            }
+        }
         let inferred_effort = infer_variant_effort
             .then_some(id_effort.or(name_effort))
             .flatten();
@@ -525,6 +539,7 @@ pub(super) fn parse_codex_acp_models(payload: &Value) -> Vec<Value> {
                     group
                         .adapter_levels
                         .into_iter()
+                        .chain(group.inferred_levels)
                         .filter(|level| codex_effort(level).is_none()),
                 );
                 (!levels.is_empty()).then_some(levels)

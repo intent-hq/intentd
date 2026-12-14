@@ -1146,6 +1146,29 @@ fn parse_codex_models_collapse_effort_suffixed_ids() {
 }
 
 #[test]
+fn parse_codex_models_discover_new_bracket_efforts_per_model() {
+    let rows = parse_codex_acp_models(&json!({
+        "models": { "availableModels": [
+            {"modelId": "astra[extreme]", "name": "Astra (extreme)"},
+            {"modelId": "astra[low]", "effortLevels": ["extreme"]},
+            {"modelId": "nova[deep-focus]"},
+            {"modelId": "other[bad level]"},
+            {"modelId": "other[x][low]"},
+            {"modelId": "other[]"}
+        ] }
+    }));
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["id"], "astra");
+    assert_eq!(rows[0]["name"], "Astra");
+    assert_eq!(rows[0]["effortLevels"], json!(["low", "extreme"]));
+    assert_eq!(rows[1]["id"], "nova");
+    assert_eq!(rows[1]["effortLevels"], json!(["deep-focus"]));
+    assert_eq!(rows[2]["id"], "other[bad level]");
+    assert_eq!(rows[3]["id"], "other[x][low]");
+    assert_eq!(rows[4]["id"], "other[]");
+}
+
+#[test]
 fn parse_codex_models_collapse_live_bracket_effort_ids() {
     let payload = json!({
         "models": { "availableModels": [
@@ -1161,6 +1184,8 @@ fn parse_codex_models_collapse_live_bracket_effort_ids() {
               "effortLevels": ["medium"] },
             { "modelId": "gpt-5.6-sol[ultra]", "name": "GPT-5.6-Sol (ultra)",
               "effortLevels": ["medium"] },
+            { "modelId": "gpt-5.6-sol[persistent]", "name": "GPT-5.6-Sol (persistent)",
+              "effortLevels": ["medium"] },
             { "modelId": "gpt-5.6-sol[none]", "name": "GPT-5.6-Sol",
               "effortLevels": ["medium"] }
         ] }
@@ -1170,7 +1195,7 @@ fn parse_codex_models_collapse_live_bracket_effort_ids() {
     assert_eq!(
         rows[0],
         json!({ "id": "gpt-5.6-sol", "name": "GPT-5.6-Sol", "provider": "codex",
-                "effortLevels": ["low", "medium", "high", "xhigh", "max", "ultra"] })
+                "effortLevels": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] })
     );
 }
 
