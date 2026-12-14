@@ -30,14 +30,11 @@ and permissions, then install. Choose the view in View and open Home.
 Most installed views replace Home for the selected machine and keep standard
 workspace screens. Labs lets you check for updates, disable automatic updates,
 restore the previous version (pauses automatic updates), or remove a view.
-Older versions may differ. The official intent-hq/intent-bench package adds two entries.
-Bench Navigator lists the current machine and can include other machines
-with permission. Cross-machine access starts off. Choose permissions before
-installing or manage reading, cross-machine access and opening separately
-under the installed view in Labs. Opening still requires confirmation.
-If an update requests extra access, review the repository URL again. Bench activates the full
-desktop layout described below. Package updates change Navigator. The
-full layout updates with the desktop app.
+Older versions may differ. The official intent-hq/intent-bench package installs
+the full Bench layout from GitHub. Only approve a shell you trust. It gets
+full app access, including files, accounts and connected machines. Changed
+shell code or styles require a manual update and renewed approval.
+Older packages may only offer Navigator.
 
 ## Experimental Intent Bench
 
