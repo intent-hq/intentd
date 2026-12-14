@@ -48,8 +48,8 @@ impl MaterializedGit {
     /// [`workspace_branch`]: MaterializedGit::workspace_branch
     pub fn apply(&self, ws: &mut Workspace) {
         let checkout = self.checkout_dir.to_string_lossy().to_string();
-        ws.repository_path = Some(checkout);
-        ws.worktree_path = None;
+        ws.repository_path = Some(checkout.clone());
+        ws.worktree_path = Some(checkout);
         ws.checkout_mode = Some(CheckoutMode::Direct);
         ws.branch.clone_from(&self.workspace_branch);
         if ws.base_commit_sha.is_none() {
@@ -739,7 +739,10 @@ mod tests {
             ws_row.repository_path.as_deref(),
             Some(expected_checkout.to_string_lossy().as_ref())
         );
-        assert_eq!(ws_row.worktree_path, None);
+        assert_eq!(
+            ws_row.worktree_path.as_deref(),
+            Some(expected_checkout.to_string_lossy().as_ref())
+        );
         assert_eq!(ws_row.checkout_mode, Some(CheckoutMode::Direct));
         assert_eq!(ws_row.base_commit_sha.as_deref(), Some(base.as_str()));
     }

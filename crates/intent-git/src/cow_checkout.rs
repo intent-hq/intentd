@@ -677,7 +677,7 @@ fn local_origin_path(url: &str) -> Option<&str> {
 ///   *is* the upstream; keeping it would leave the clone depending on a
 ///   directory that disappears with the source workspace (monorepo#1560), so
 ///   the remote is dropped.
-fn resolve_source_origin(source_repo: &Path, url: &str) -> Option<String> {
+pub(crate) fn resolve_source_origin(source_repo: &Path, url: &str) -> Option<String> {
     let Some(local) = local_origin_path(url) else {
         return Some(url.to_string());
     };

@@ -101,6 +101,7 @@ mod link_traffic_ops;
 pub mod lock_order;
 mod workspace_lineage;
 pub use lock_order::{OrderedGate, OrderedGuard, RetirementGate, RetirementGuard};
+mod checkout_ownership;
 mod node_invite_ops;
 mod orchestrator_create;
 mod plain_folder;
@@ -1106,6 +1107,10 @@ pub struct Services {
     /// `accept-changes.execute` commit/push path never races concurrent agents
     /// or operations on the same worktree.
     worktree_locks: ProcessLocal<intent_git::worktree::WorktreeLocks>,
+    /// Lifecycle gate serializing checkout reference admission (`create`,
+    /// `update`, `transfer.import`) against destructive detachment (`delete`,
+    /// `cleanup`, `retire`) (`intent-hq/intent#6229`).
+    checkout_lifecycle: ProcessLocal<Arc<checkout_ownership::CheckoutLifecycleGate>>,
     /// Root directory `workspace.create` provisions worktrees under
     /// (`<root>/<workspaceId>/<repo-slug>`). `None` resolves the default at
     /// call time: `$INTENTD_WORKSPACES_DIR`, else `~/intent/workspaces` (the
@@ -2259,6 +2264,10 @@ impl Services {
             worktree_locks: ProcessLocal::new(
                 "worktree_locks",
                 intent_git::worktree::WorktreeLocks::new(),
+            ),
+            checkout_lifecycle: ProcessLocal::new(
+                "checkout_lifecycle",
+                Arc::new(checkout_ownership::CheckoutLifecycleGate::new()),
             ),
             workspaces_root: None,
             base_refresh_timeout: None,
@@ -14827,6 +14836,23 @@ fn sweep_orphaned_worktree_trash_keeping(root: &Path, keep: &dyn Fn(&Path) -> bo
         if keep(&ws_dir) {
             continue;
         }
+        // Top-level `.deleting-*` entries produced by atomic workspace-dir
+        // detachment (`detached_dir_trash_path`) can be removed directly.
+        if ws_entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".deleting-")
+        {
+            match intent_git::fs_remove::remove_dir_all_parallel(&ws_dir) {
+                Ok(()) => removed += 1,
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    path = %ws_dir.display(),
+                    "orphaned trash sweep: failed to remove workspace trash dir"
+                ),
+            }
+            continue;
+        }
         let children = match std::fs::read_dir(&ws_dir) {
             Ok(children) => children,
             Err(e) => {
@@ -14931,17 +14957,26 @@ impl Services {
     pub async fn sweep_orphaned_worktree_trash(&self) -> usize {
         let root = self.workspaces_root.clone();
         let location = self.configured_worktrees_location();
-        // Never inside a plain folder (§5.1); a failed lookup skips the sweep.
-        let plain_guard = match plain_folder::PlainFolderGuard::load(&self.store).await {
+        // Never inside a plain folder or any directory referenced by a live /
+        // archived workspace (`intent-hq/intent#6229`); a failed lookup skips
+        // the sweep (fail closed).
+        let ref_guard = match checkout_ownership::CheckoutReferenceGuard::load(
+            &self.store,
+            &self.checkout_lifecycle,
+            None,
+            None,
+        )
+        .await
+        {
             Ok(guard) => guard,
             Err(e) => {
-                tracing::warn!(error = %e, "orphaned trash sweep: plain-folder lookup failed; skipped");
+                tracing::warn!(error = %e, "orphaned trash sweep: workspace reference lookup failed; skipped");
                 return 0;
             }
         };
         let task = tokio::task::spawn_blocking(move || {
             let root = root.unwrap_or_else(default_workspaces_root);
-            let keep = |dir: &Path| plain_guard.protects(dir);
+            let keep = |dir: &Path| ref_guard.protects_dir(dir);
             let mut removed = sweep_orphaned_worktree_trash_keeping(&root, &keep);
             if let Some(location) = location.filter(|l| *l != root) {
                 removed += sweep_orphaned_worktree_trash_keeping(&location, &keep);
@@ -20345,6 +20380,7 @@ impl Services {
             #[cfg(all(test, unix))]
             let cleanup_gate = services.pending_delete_test_gate.clone();
             let services_bg = services.clone();
+            let checkout_lifecycle_bg = (*services.checkout_lifecycle).clone();
             let cleanup_task = services.store_tasks.spawn_draining(async move {
                 #[cfg(all(test, unix))]
                 cleanup_gate.pause("background", &id_bg.0).await;
@@ -20533,8 +20569,28 @@ impl Services {
                                     // repo is not starved by bulk deletes; only
                                     // the rare rename-failure fallback removes
                                     // in place under the lock.
+                                    let store_for_detach = store_bg.clone();
+                                    let lifecycle_for_detach = checkout_lifecycle_bg.clone();
+                                    let plain_for_detach = ws_for_cleanup_plain_folder.clone();
                                     let (trash, detached) = worktree_locks_bg
                                         .with_lock(&repo_dir, move || async move {
+                                            let _lifecycle_guard =
+                                                lifecycle_for_detach.lock().await;
+                                            let ref_guard =
+                                                checkout_ownership::CheckoutReferenceGuard::load(
+                                                    &store_for_detach,
+                                                    &lifecycle_for_detach,
+                                                    None,
+                                                    plain_for_detach.as_deref(),
+                                                )
+                                                .await;
+                                            if !checkout_ownership::CheckoutReferenceGuard::checkout_removable(
+                                                &ref_guard,
+                                                &wt_locked,
+                                                "workspace.delete checkout",
+                                            ) {
+                                                return (None, ref_guard.is_ok());
+                                            }
                                             let task = tokio::task::spawn_blocking(move || {
                                                 if is_standalone {
                                                     cleanup_workspace_cow_checkout_locked(
@@ -20577,14 +20633,33 @@ impl Services {
                                         }
                                         // Retry the empty-only parent `remove_dir`
                                         // the trash sibling blocked — back under
-                                        // the per-repo lock, so it can't race a
-                                        // same-slug recreate's freshly created
-                                        // parent between its `create_dir_all` and
-                                        // `git worktree add`. O(1) while held.
+                                        // the per-repo lock and lifecycle gate so it
+                                        // can't race a concurrent create/import.
                                         if let Some(parent) = wt.parent().map(Path::to_path_buf) {
+                                            let store_for_parent = store_bg.clone();
+                                            let lifecycle_for_parent =
+                                                checkout_lifecycle_bg.clone();
+                                            let plain_for_parent =
+                                                ws_for_cleanup_plain_folder.clone();
                                             worktree_locks_bg
                                                 .with_lock(&repo_dir, move || async move {
-                                                    let _ = std::fs::remove_dir(&parent);
+                                                    let _lifecycle_guard =
+                                                        lifecycle_for_parent.lock().await;
+                                                    let ref_guard =
+                                                        checkout_ownership::CheckoutReferenceGuard::load(
+                                                            &store_for_parent,
+                                                            &lifecycle_for_parent,
+                                                            None,
+                                                            plain_for_parent.as_deref(),
+                                                        )
+                                                        .await;
+                                                    if checkout_ownership::CheckoutReferenceGuard::removable(
+                                                        &ref_guard,
+                                                        &parent,
+                                                        "workspace.delete parent",
+                                                    ) {
+                                                        let _ = std::fs::remove_dir(&parent);
+                                                    }
                                                 })
                                                 .await;
                                         }
@@ -20659,41 +20734,68 @@ impl Services {
                     if recreated_parent.as_deref() == Some(dir.as_path()) {
                         continue;
                     }
-                    if !plain_folder::PlainFolderGuard::removable(
-                        &plain_guard,
+                    // Verify no other workspace (active, archived, retired),
+                    // secondary git root, plain folder, or active admission
+                    // reservation references `dir` or a descendant, and
+                    // atomically rename `dir` to a hidden `.deleting-*` trash
+                    // sibling under the lifecycle gate before deleting unlocked.
+                    match checkout_ownership::try_detach_dir_locked(
+                        &checkout_lifecycle_bg,
+                        &store_bg,
+                        None,
+                        ws_for_cleanup_plain_folder.as_deref(),
                         &dir,
                         "workspace.delete",
-                    ) {
-                        continue;
-                    }
-                    // Shared parallel removal helper; `NotFound` is already
-                    // folded into `Ok` there.
-                    #[cfg(all(test, unix))]
-                    let worker_gate = cleanup_gate.clone();
-                    #[cfg(all(test, unix))]
-                    let worker_id = id_bg.0.clone();
-                    let cleanup = tokio::task::spawn_blocking(move || {
-                        #[cfg(all(test, unix))]
-                        worker_gate.pause_worker(&worker_id);
-                        let result = intent_git::fs_remove::remove_dir_all_parallel(&dir);
-                        #[cfg(all(test, unix))]
-                        worker_gate.worker_finished(&worker_id);
-                        result
-                    })
-                    .await;
-                    known_completion &= matches!(&cleanup, Ok(Ok(())));
-                    match cleanup {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => tracing::warn!(
-                            workspace = %id_bg.as_str(),
-                            error = %e,
-                            "background cleanup: failed to remove workspace directory"
-                        ),
-                        Err(join_err) => tracing::warn!(
-                            workspace = %id_bg.as_str(),
-                            error = %join_err,
-                            "background cleanup: workspace-dir task failed"
-                        ),
+                    )
+                    .await
+                    {
+                        checkout_ownership::DetachDirOutcome::Protected => {}
+                        checkout_ownership::DetachDirOutcome::LookupFailed
+                        | checkout_ownership::DetachDirOutcome::Failed => {
+                            known_completion = false;
+                        }
+                        checkout_ownership::DetachDirOutcome::NotFound => {
+                            #[cfg(all(test, unix))]
+                            {
+                                let worker_gate = cleanup_gate.clone();
+                                let worker_id = id_bg.0.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    worker_gate.pause_worker(&worker_id);
+                                    worker_gate.worker_finished(&worker_id);
+                                })
+                                .await;
+                            }
+                        }
+                        checkout_ownership::DetachDirOutcome::Detached(trash_dir) => {
+                            #[cfg(all(test, unix))]
+                            let worker_gate = cleanup_gate.clone();
+                            #[cfg(all(test, unix))]
+                            let worker_id = id_bg.0.clone();
+                            let cleanup = tokio::task::spawn_blocking(move || {
+                                #[cfg(all(test, unix))]
+                                worker_gate.pause_worker(&worker_id);
+                                let result =
+                                    intent_git::fs_remove::remove_dir_all_parallel(&trash_dir);
+                                #[cfg(all(test, unix))]
+                                worker_gate.worker_finished(&worker_id);
+                                result
+                            })
+                            .await;
+                            known_completion &= matches!(&cleanup, Ok(Ok(())));
+                            match cleanup {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => tracing::warn!(
+                                    workspace = %id_bg.as_str(),
+                                    error = %e,
+                                    "background cleanup: failed to remove workspace directory"
+                                ),
+                                Err(join_err) => tracing::warn!(
+                                    workspace = %id_bg.as_str(),
+                                    error = %join_err,
+                                    "background cleanup: workspace-dir task failed"
+                                ),
+                            }
+                        }
                     }
                 }
                 // Only this original worker can confirm its terminal Store/FS work.
@@ -24535,6 +24637,13 @@ impl WorkspaceApi for Services {
                             })
                             .map(str::to_string);
                         if let (Some(repo), Some(branch)) = (pull_repo, pull_branch) {
+                            boxed_await(|| {
+                                services.reject_if_other_owned_checkout(
+                                    Path::new(&repo),
+                                    Some(&workspaces_root),
+                                )
+                            })
+                            .await?;
                             if Path::new(&repo).join(".git").exists() {
                                 boxed_await(|| {
                                     services.pull_source_branch_for_create(&repo, &branch)
@@ -24572,6 +24681,16 @@ impl WorkspaceApi for Services {
                         boxed_await(|| checkout.current()).await?;
                         checkout.configure(&mut input, &workspaces_root, &id)?;
                     }
+                    // Ownership & serialization gate (`intent-hq/intent#6229`):
+                    // validate that caller-supplied paths do not alias another
+                    // workspace's daemon-owned checkout, detect when isolated
+                    // local creation targets another workspace's standalone
+                    // checkout (must clone independently), and hold an RAII
+                    // reservation across provisioning through row insertion.
+                    let (_checkout_reservation, standalone_source_clone) = boxed_await(|| {
+                        services.admit_create_checkout(&id, &input, &workspaces_root)
+                    })
+                    .await?;
                     let progress = progress_id.and_then(|pid| {
                         bus.clone().map(|b| {
                             std::sync::Arc::new(create_progress::CreateProgress::new(
@@ -25800,7 +25919,52 @@ impl WorkspaceApi for Services {
                         }
                     } else if let Some(repo_dir) = repo_dir.filter(|_| !ws.plain_folder) {
                         if !ws.is_remote && !ws.skip_worktree && !has_worktree {
-                            if repo_dir.join(".git").exists() {
+                            if standalone_source_clone && repo_dir.join(".git").is_dir() {
+                                // Source is another workspace's daemon-owned
+                                // standalone checkout (`intent-hq/intent#6229`):
+                                // provision an independent `CoW` (or non-hardlinked
+                                // `Direct` fallback) clone so deleting/retiring the
+                                // source workspace never breaks this checkout.
+                                let repo_name = known_repo_name(
+                                    ws.repository_name.as_deref(),
+                                    &repo_dir.to_string_lossy(),
+                                );
+                                let ws_dir = workspaces_root_pathbuf.join(&ws.id.0);
+                                let checkout_path =
+                                    ws_dir.join(worktree_folder_slug(&repo_name));
+                                let branch = ws.branch.clone();
+                                let base_ref = ws.base_ref.clone();
+                                let remote =
+                                    input.remote.unwrap_or_else(|| "origin".to_string());
+                                let (sha, mode) = boxed_await(|| {
+                                    services.provision_independent_standalone_checkout(
+                                        repo_dir.clone(),
+                                        ws_dir.clone(),
+                                        checkout_path.clone(),
+                                        branch,
+                                        base_ref,
+                                        remote,
+                                    )
+                                })
+                                .await?;
+                                let checkout_str =
+                                    checkout_path.to_string_lossy().into_owned();
+                                ws.repository_path = Some(checkout_str.clone());
+                                ws.worktree_path = Some(checkout_str);
+                                ws.checkout_mode = Some(mode);
+                                provisioned_checkout = true;
+                                if ws.base_commit_sha.is_none() {
+                                    ws.base_commit_sha = Some(if pr_derived_branch {
+                                        pr_aware_base_commit_sha(
+                                            &checkout_path,
+                                            ws.base_ref.as_deref(),
+                                            sha,
+                                        )
+                                    } else {
+                                        sha
+                                    });
+                                }
+                            } else if repo_dir.join(".git").exists() {
                                 let repo_name = known_repo_name(
                                     ws.repository_name.as_deref(),
                                     &repo_dir.to_string_lossy(),
@@ -26940,6 +27104,23 @@ impl WorkspaceApi for Services {
             if let Some(v) = update.tags {
                 ws.tags = v;
             }
+            let checkout_paths_changing = update.path.is_some()
+                || update.repository_path.is_some()
+                || update.worktree_path.is_some();
+            let checkout_update_lock = if checkout_paths_changing && !ws.id.is_chief() {
+                let lock = this.checkout_lifecycle.lock().await;
+                this.validate_update_checkout_paths_locked(
+                    &lock,
+                    &ws.id,
+                    update.path.as_deref(),
+                    update.worktree_path.as_deref(),
+                    update.repository_path.as_deref(),
+                )
+                .await?;
+                Some(lock)
+            } else {
+                None
+            };
             if let Some(v) = update.path {
                 ws.path = Some(v);
             }
@@ -27021,6 +27202,7 @@ impl WorkspaceApi for Services {
                 ws.branch = store
                     .update_workspace_with_branch(&ws, branch_update.as_deref())
                     .await?;
+                drop(checkout_update_lock);
                 // The full-row write leaves `label` alone so a stale snapshot
                 // elsewhere cannot revert it; persist an explicit change here.
                 if let Some(label) = normalised.label.as_ref() {
@@ -27209,6 +27391,7 @@ impl WorkspaceApi for Services {
 
     fn cleanup_workspace(&self, id: WorkspaceId) -> BoxFuture<'_, Result<()>> {
         let store = self.store.clone();
+        let checkout_lifecycle = (*self.checkout_lifecycle).clone();
         let workspaces_root = self
             .workspaces_root
             .clone()
@@ -27226,16 +27409,10 @@ impl WorkspaceApi for Services {
             // surfaces a `NotFound` at the trait layer instead of silently
             // sweeping a random directory.
             let ws = store.get_workspace(&id).await?;
-            // Never inside a plain folder (§5.1); fail closed on a failed
-            // lookup.
-            let plain_guard = plain_folder::PlainFolderGuard::load(&store).await;
             // Best-effort recursive delete of the daemon-owned cache directory
-            // (`<parent>/<id>/cache`). The parent candidates cover the
-            // persisted worktree's parent (the location in force at create
-            // time) plus the boot root and the current
-            // `workspace.worktreesLocation`, so caches under a custom
-            // location are cleaned too. Missing / non-existent is a success;
-            // other errors are logged and swallowed.
+            // (`<parent>/<id>/cache`). Atomically detach under the lifecycle
+            // gate after verifying no other workspace, plain folder, or active
+            // admission reservation references `cache_dir` or a descendant.
             for dir in workspace_dir_candidates(
                 &id,
                 ws.worktree_path.as_deref(),
@@ -27243,16 +27420,22 @@ impl WorkspaceApi for Services {
                 worktrees_location.as_deref(),
             ) {
                 let cache_dir = dir.join("cache");
-                if !plain_folder::PlainFolderGuard::removable(
-                    &plain_guard,
-                    &cache_dir,
-                    "workspace.cleanup",
-                ) {
+                let checkout_ownership::DetachDirOutcome::Detached(trash_dir) =
+                    checkout_ownership::try_detach_dir_locked(
+                        &checkout_lifecycle,
+                        &store,
+                        Some(&id),
+                        None,
+                        &cache_dir,
+                        "workspace.cleanup",
+                    )
+                    .await
+                else {
                     continue;
-                }
+                };
                 let cache_task =
                     tokio::task::spawn_blocking(move || {
-                        match std::fs::remove_dir_all(&cache_dir) {
+                        match std::fs::remove_dir_all(&trash_dir) {
                             Ok(()) => Ok(()),
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                             Err(e) => Err(e),

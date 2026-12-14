@@ -550,9 +550,16 @@ impl TransferImportExt for Services {
             !self.may_spawn_provider_locally(),
         );
 
+        // Hold a checkout lifecycle reservation across materialization and DB
+        // commit so a concurrent workspace delete/cleanup cannot sweep
+        // `<target_root>/<workspace_id>` before the imported row lands.
+        let checkout_reservation = self
+            .feature_reserve_import_checkout(&workspace_id, &target_root)
+            .await;
+
         // Materialize the git payload BEFORE the rows land, so the seam can
         // rewrite the transformed workspace row to the target checkout
-        // (repository_path, checkout_mode, branch) and the apply()'d
+        // (repository_path, worktree_path, checkout_mode, branch) and the apply()'d
         // version is what the store
         // commits. An error fails the commit: disk materialization is
         // all-or-nothing, no rows have landed, and the staging session
@@ -599,6 +606,7 @@ impl TransferImportExt for Services {
                 return Err(e);
             }
         };
+        drop(checkout_reservation);
 
         // Rows are committed — the import can no longer be rolled back.
         // Everything below is best-effort enrichment of the now-live
@@ -780,7 +788,10 @@ impl TransferImportExt for Services {
                     "repository_path".to_string(),
                     serde_json::json!(ws.repository_path),
                 );
-                map.insert("worktree_path".to_string(), serde_json::Value::Null);
+                map.insert(
+                    "worktree_path".to_string(),
+                    serde_json::json!(ws.worktree_path),
+                );
                 map.insert(
                     "checkout_mode".to_string(),
                     serde_json::json!(ws.checkout_mode),
@@ -4128,7 +4139,10 @@ mod tests {
             imported.repository_path.as_deref(),
             Some(checkout.to_str().unwrap())
         );
-        assert_eq!(imported.worktree_path, None);
+        assert_eq!(
+            imported.worktree_path.as_deref(),
+            Some(checkout.to_str().unwrap())
+        );
         assert_eq!(
             imported.checkout_mode,
             Some(intent_core::CheckoutMode::Direct)

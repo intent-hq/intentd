@@ -9,7 +9,7 @@
 //! [`remove_detached_worktree`] so the recursive delete can run outside locks.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use git2::{BranchType, Repository, WorktreeAddOptions, WorktreePruneOptions};
@@ -27,6 +27,50 @@ pub struct WorktreeLocks {
     locks: Arc<Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>>,
 }
 
+/// Normalize a lock key so symlink, `..`, and trailing-slash aliases share one
+/// per-repository mutex. Canonicalizes the longest existing prefix and appends
+/// the normalized missing tail.
+fn normalize_lock_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = intent_core::canonicalize(path) {
+        return canon;
+    }
+    let mut existing = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.as_os_str().is_empty() {
+        if let Ok(mut base) = intent_core::canonicalize(&existing) {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        match existing.components().next_back() {
+            Some(Component::Normal(name)) => {
+                tail.push(name.to_os_string());
+                if !existing.pop() {
+                    break;
+                }
+            }
+            Some(Component::CurDir) => {
+                if !existing.pop() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 impl WorktreeLocks {
     /// Create an empty lock registry.
     #[must_use]
@@ -36,8 +80,9 @@ impl WorktreeLocks {
 
     /// Resolve (or create) the lock for `path`.
     fn lock_for(&self, path: &Path) -> Arc<AsyncMutex<()>> {
+        let key = normalize_lock_key(path);
         let mut map = self.locks.lock().expect("worktree lock map poisoned");
-        map.entry(path.to_path_buf()).or_default().clone()
+        map.entry(key).or_default().clone()
     }
 
     /// Try the SAME registry and per-path lock. Busy or poisoned maps omit the
@@ -47,9 +92,10 @@ impl WorktreeLocks {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = T>,
     {
+        let key = normalize_lock_key(path);
         let lock = {
             let mut map = self.locks.try_lock().ok()?;
-            map.entry(path.to_path_buf()).or_default().clone()
+            map.entry(key).or_default().clone()
         };
         let _guard = lock.try_lock().ok()?;
         Some(f().await)
@@ -915,5 +961,30 @@ mod tests {
         let dir = init_repo("lock-missing");
         commit_file(dir.path(), "a.txt", "x\n");
         assert!(!remove_index_lock(dir.path()).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_locks_serialize_symlink_and_normalized_aliases() {
+        let dir = crate::testutil::init_repo("lock-aliases");
+        let real = dir.path().join("real-repo");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("link-repo");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let dotdot = dir.path().join("sub").join("..").join("real-repo");
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+
+        let locks = WorktreeLocks::new();
+        let real_clone = real.clone();
+        let link_clone = link.clone();
+        let dotdot_clone = dotdot.clone();
+        let blocked_via_link = locks
+            .with_lock(&real_clone, || async {
+                let via_link = locks.try_with_lock(&link_clone, || async {}).await;
+                let via_dotdot = locks.try_with_lock(&dotdot_clone, || async {}).await;
+                (via_link.is_none(), via_dotdot.is_none())
+            })
+            .await;
+        assert_eq!(blocked_via_link, (true, true));
     }
 }
