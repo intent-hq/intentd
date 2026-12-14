@@ -27,6 +27,7 @@ and keep headings unique and descriptive. -->
 On desktops with Settings → Labs → Show custom views, if a repository field
 is present, paste a trusted public GitHub repository URL, review the release
 and permissions, then install. Choose the view in View and open Home.
+For development, choose Install from local directory and select the folder containing intent-view.zip. Remove a same-ID GitHub install first. Trusting a local Bench folder gives every future build full app access. Rebuilds refresh automatically while Labs is enabled. Re-select the folder to review added permissions.
 Most installed views replace Home for the selected machine and keep standard
 workspace screens. Labs lets you check for updates, disable automatic updates,
 restore the previous version (pauses automatic updates), or remove a view.
