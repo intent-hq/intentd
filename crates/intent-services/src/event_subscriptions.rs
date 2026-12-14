@@ -471,17 +471,21 @@ impl Services {
         records
     }
 
-    /// Spawn the per-subscription bus delivery task: match events against the
-    /// subscription's filter, coalesce over its batch window, and wake the
-    /// subscriber once per batch. Returns `None` when no event bus is wired
-    /// or the subscription has no wake target (nothing to deliver to).
+    /// Spawn the per-subscription bus delivery task: attach synchronously to
+    /// the event bus before returning, match events against the subscription's
+    /// filter, coalesce over its batch window, and wake the subscriber once
+    /// per batch. Returns `None` when no event bus is wired, the subscription
+    /// has no wake target, or delivery tasks are closed.
     fn spawn_event_subscription_delivery(
         &self,
         record: &EventSubscriptionRecord,
         catch_up_pending: Arc<AtomicBool>,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        let bus = self.event_bus.clone()?;
+        let bus = self.event_bus.as_ref()?;
         let subscriber = record.subscriber_agent_id.clone()?;
+        if self.delivery_tasks.is_closed() {
+            return None;
+        }
         let filter = build_subscription_filter(
             &record.workspace_id,
             &subscriber,
@@ -491,11 +495,13 @@ impl Services {
                 record.batch_window_ms.cast_unsigned(),
             )),
         );
+        // Subscribe synchronously before spawning so callers cannot publish
+        // ahead of receiver attachment.
+        let mut sub = bus.subscribe(filter);
         let services = self.clone();
         let workspace_id = record.workspace_id.clone();
         let subscription_id = record.id.clone();
         self.delivery_tasks.spawn(async move {
-            let mut sub = bus.subscribe(filter);
             // Once a batch containing a stored event fails delivery, pin
             // `delivered_seq` at the last contiguously delivered boundary so a
             // later successful batch cannot advance past the gap.
@@ -2084,6 +2090,67 @@ mod catch_up_tests {
         assert!(
             pinned < dropped,
             "delivered_seq {pinned} advanced past the dropped event {dropped}"
+        );
+    }
+
+    /// `register_event_subscription` and `heal_event_subscriptions_on_startup`
+    /// must attach their broadcast receiver to the event bus before returning,
+    /// so a transient event published immediately afterward (with no
+    /// intervening yield) is never dropped.
+    #[tokio::test]
+    async fn registration_and_startup_rehydration_attach_to_bus_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).await.unwrap();
+        let (ws, subscriber) = seed_ws_and_agent(&store, "ws-attach", "agent-attach").await;
+        let bus1 = EventBus::new(store.clone());
+        let svc1 = Services::new_isolated(store.clone()).with_event_bus(bus1.clone());
+
+        let _ = svc1
+            .register_event_subscription(
+                &ws,
+                Some(subscriber.clone()),
+                &["file:changed".into()],
+                Some(true),
+                Some(10),
+            )
+            .await;
+        assert_eq!(
+            bus1.subscriber_count(),
+            1,
+            "register_event_subscription must attach to the event bus before returning"
+        );
+        let _ = bus1.publish_transient(&durable_event(&ws, "file:changed", None));
+        wait_messages(&store, &subscriber, 1).await;
+        drop(svc1);
+        drop(bus1);
+
+        let bus2 = EventBus::new(store.clone());
+        let svc2 = Services::new_isolated(store.clone()).with_event_bus(bus2.clone());
+        assert_eq!(svc2.heal_event_subscriptions_on_startup().await.unwrap(), 1);
+        assert_eq!(
+            bus2.subscriber_count(),
+            1,
+            "heal_event_subscriptions_on_startup must attach to the event bus before returning"
+        );
+        let _ = bus2.publish_transient(&durable_event(&ws, "file:changed", None));
+        wait_messages(&store, &subscriber, 2).await;
+
+        let bus3 = EventBus::new(store.clone());
+        let svc3 = Services::new_isolated(store.clone()).with_event_bus(bus3.clone());
+        svc3.delivery_tasks.close();
+        let _ = svc3
+            .register_event_subscription(
+                &ws,
+                Some(subscriber.clone()),
+                &["file:changed".into()],
+                Some(true),
+                Some(10),
+            )
+            .await;
+        assert_eq!(
+            bus3.subscriber_count(),
+            0,
+            "closed delivery_tasks must not attach an orphaned bus receiver"
         );
     }
 }
