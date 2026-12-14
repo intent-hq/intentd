@@ -8,7 +8,7 @@ use crate::mcp_server::bindings::prelude_for_workspace;
 use crate::mcp_server::effective_agent_features;
 use crate::mcp_server::tools::{workspace_api_description, SpecialistModelOptions};
 use crate::mcp_server::workspace_api_docs::{
-    WorkspaceApiDocs, WorkspaceApiDocsInputs, WorkspaceApiDocsV3_10,
+    WorkspaceApiDocs, WorkspaceApiDocsInputs, WorkspaceApiDocsV3_10, WORKSPACE_API_DOCS_V3_24,
 };
 
 fn all_on() -> AgentFeaturesSettings {
@@ -149,7 +149,7 @@ async fn capability_map_names_exactly_the_installed_bindings() {
                 if machine_models {
                     docs.capability_methods = &["agent.machineModels"];
                 }
-                let reference = CompactReference::build(&docs);
+                let reference = WORKSPACE_API_DOCS_V3_24.reference(&docs);
                 let mut mapped = map_paths(&reference.map);
                 mapped.sort();
                 let missing: Vec<&String> =
@@ -255,6 +255,24 @@ fn bridge_shape_cuts_apply() {
     let sub = CompactReference::build(&inputs(Shape::Sub, &sub_features)).body();
     assert!(!sub.contains("proposeSibling") && !sub.contains("applyProposal"));
     assert!(!sub.contains("ws.app.question"));
+}
+
+#[test]
+fn label_helpers_follow_the_assistant_and_provider() {
+    let features = all_on();
+    let mut docs = inputs(Shape::Chief, &features);
+    for (chief, sub) in [(true, false), (true, true), (false, false)] {
+        docs.is_chief = chief;
+        docs.is_sub_agent = sub;
+        docs.truncating_provider = false;
+        let full = WORKSPACE_API_DOCS_V3_24.tool_description(&docs);
+        docs.truncating_provider = true;
+        let prompt = WORKSPACE_API_DOCS_V3_24.prompt_reference(&docs).unwrap();
+        for name in ["workspaces.listLabels", "workspaces.setLabel"] {
+            assert_eq!(full.contains(name), chief && !sub);
+            assert_eq!(prompt.contains(name), chief && !sub);
+        }
+    }
 }
 
 /// Non-truncating providers get the whole reference in the tool
