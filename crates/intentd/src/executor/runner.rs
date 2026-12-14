@@ -393,6 +393,103 @@ impl SteerLedger {
     }
 }
 
+type SteerHandoffResult = intent_acp::AcpResult<intent_acp::session::PromptOutcome>;
+
+struct ActivePromptTurn {
+    token: u64,
+    /// Flipped by [`Runner::cancel`] before sending `session/cancel`, so any
+    /// concurrent steering prompt not yet written to stdin is withheld.
+    cancel_fence: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Open prompt-turn state for concurrent-prompt steering (Antigravity).
+#[derive(Default)]
+struct SteerHandoffs {
+    active: Option<ActivePromptTurn>,
+    next_token: u64,
+    queue: std::collections::VecDeque<oneshot::Receiver<SteerHandoffResult>>,
+}
+
+impl SteerHandoffs {
+    fn arm(
+        &mut self,
+    ) -> Option<(
+        oneshot::Sender<SteerHandoffResult>,
+        Arc<std::sync::atomic::AtomicBool>,
+    )> {
+        let active = self.active.as_ref()?;
+        if active
+            .cancel_fence
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.queue.push_back(rx);
+        Some((tx, Arc::clone(&active.cancel_fence)))
+    }
+
+    fn revoke_cancel_fence(&self) {
+        if let Some(active) = &self.active {
+            active
+                .cancel_fence
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+struct SteerHandoffGuard<'a> {
+    handoffs: &'a Mutex<SteerHandoffs>,
+    token: u64,
+}
+
+impl<'a> SteerHandoffGuard<'a> {
+    /// Open a prompt turn for concurrent-prompt handoffs unless a cancel
+    /// already arrived since `accepted`.
+    fn enter(
+        handoffs: &'a Mutex<SteerHandoffs>,
+        cancels: &std::sync::atomic::AtomicU64,
+        accepted: u64,
+    ) -> Option<Self> {
+        let mut state = lock(handoffs);
+        state.next_token = state.next_token.wrapping_add(1).max(1);
+        let token = state.next_token;
+        let cancel_fence = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        state.active = Some(ActivePromptTurn {
+            token,
+            cancel_fence,
+        });
+        state.queue.clear();
+        if cancels.load(std::sync::atomic::Ordering::SeqCst) != accepted {
+            state.active = None;
+            return None;
+        }
+        Some(Self { handoffs, token })
+    }
+
+    fn take_or_close(&mut self) -> Option<oneshot::Receiver<SteerHandoffResult>> {
+        let mut state = lock(self.handoffs);
+        if state.active.as_ref().map(|a| a.token) != Some(self.token) {
+            return None;
+        }
+        if let Some(next) = state.queue.pop_front() {
+            return Some(next);
+        }
+        state.active = None;
+        None
+    }
+}
+
+impl Drop for SteerHandoffGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(self.handoffs);
+        if state.active.as_ref().map(|a| a.token) == Some(self.token) {
+            state.active = None;
+            state.queue.clear();
+        }
+    }
+}
+
 struct Inner {
     one_shot: Option<Arc<dyn MachineOneShot>>,
     /// Recent steers (nodeProtocol 27), so a resent steer is answered once.
@@ -872,6 +969,10 @@ struct Agent {
     /// answers `workerStop` and counts running background workers for
     /// `Runner::work()`.
     workers: Arc<Mutex<AgentWorkerState>>,
+    /// Pending concurrent-prompt handoffs of Antigravity steers on this node.
+    steer_handoffs: Mutex<SteerHandoffs>,
+    #[cfg(test)]
+    steer_write_pause: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
 }
 
 #[derive(Clone)]
@@ -1391,8 +1492,8 @@ enum Keep {
 struct Ready {
     connection: Arc<Connection>,
     session_id: String,
-    /// The adapter advertised `_session/steering` (nodeProtocol 27).
-    steering: bool,
+    /// How this provider session takes a steer (nodeProtocol 27).
+    steer_method: Option<intent_acp::steering::SteerMethod>,
 }
 
 /// What the agent's pump handles after every notification already
@@ -1706,7 +1807,7 @@ impl Runner {
                 continue;
             };
             let _ = agent.marks.send(Mark::Steering {
-                supported: ready.steering,
+                supported: ready.steer_method.is_some(),
             });
             let (tx, rx) = oneshot::channel();
             if agent.marks.send(Mark::WorkerFlush { ack: tx }).is_ok() {
@@ -1745,10 +1846,10 @@ impl Runner {
         })
     }
 
-    /// Send `_session/steering` to the agent's live provider session.
-    /// Nothing is injected when the agent is not running, its adapter does
-    /// not take a steer, or no turn is running; the backend then queues the
-    /// content.
+    /// Deliver a steer to the agent's live provider session (`_session/steering`
+    /// or a concurrent `session/prompt` for Antigravity). Nothing is injected
+    /// when the agent is not running, its adapter does not take a steer, or no
+    /// turn is running; the backend then queues the content.
     async fn steer_once(&self, steer: SteerRequest) -> SteerReply {
         let request_id = steer.request_id;
         let refuse = |error: String| SteerReply {
@@ -1766,11 +1867,14 @@ impl Runner {
                 codes::NOT_RUNNING
             ));
         };
-        if !ready.steering {
+        let Some(method) = ready.steer_method else {
             return refuse("the agent's provider does not take a steer".into());
-        }
+        };
         if !*agent.busy.borrow() {
             return refuse("no turn is running".into());
+        }
+        if agent.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            return refuse("the running turn was cancelled".into());
         }
         let Ok(prompt) = steer
             .prompt
@@ -1780,15 +1884,75 @@ impl Runner {
         else {
             return refuse(format!("{}: invalid steer content", codes::TURN));
         };
-        agent.activity.touch();
-        match intent_acp::steering::steer(&ready.connection, &ready.session_id, &prompt).await {
-            Ok(intent_acp::steering::SteerOutcome::Injected) => SteerReply {
-                request_id,
-                injected: true,
-                error: None,
-            },
-            Ok(intent_acp::steering::SteerOutcome::PromptRequired(reason)) => refuse(reason),
-            Err(error) => refuse(agent.redactor.text(error.to_string())),
+        match method {
+            intent_acp::steering::SteerMethod::Steering => {
+                agent.activity.touch();
+                match intent_acp::steering::steer(&ready.connection, &ready.session_id, &prompt)
+                    .await
+                {
+                    Ok(intent_acp::steering::SteerOutcome::Injected) => SteerReply {
+                        request_id,
+                        injected: true,
+                        error: None,
+                    },
+                    Ok(intent_acp::steering::SteerOutcome::PromptRequired(reason)) => {
+                        refuse(reason)
+                    }
+                    Err(error) => refuse(agent.redactor.text(error.to_string())),
+                }
+            }
+            intent_acp::steering::SteerMethod::ConcurrentPrompt => {
+                if !ready.connection.is_alive() {
+                    return refuse(format!(
+                        "{}: the provider session closed",
+                        codes::NOT_RUNNING
+                    ));
+                }
+                // Arm the handoff and obtain the turn's cancel fence before
+                // writing `session/prompt`: Antigravity resolves the running
+                // prompt within milliseconds of receiving it, and a concurrent
+                // `Runner::cancel` flips the fence before sending
+                // `session/cancel` so an unsent steer is withheld instead of
+                // landing behind the cancel.
+                let armed = {
+                    let mut handoffs = lock(&agent.steer_handoffs);
+                    if agent.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                        None
+                    } else {
+                        handoffs.arm()
+                    }
+                };
+                let Some((handoff, cancel_fence)) = armed else {
+                    return refuse("no turn is running".into());
+                };
+                agent.activity.touch();
+                let connection = ready.connection.clone();
+                let session_id = ready.session_id.clone();
+                let activity = agent.activity.clone();
+                #[cfg(test)]
+                let write_pause = lock(&agent.steer_write_pause).clone();
+                // caller-binding: allow — node-local concurrent ACP prompt for Antigravity steering
+                tokio::spawn(async move {
+                    #[cfg(test)]
+                    if let Some(pause) = write_pause {
+                        pause.pause().await;
+                    }
+                    let result = intent_acp::session::prompt_fenced(
+                        &connection,
+                        &session_id,
+                        prompt,
+                        &activity,
+                        cancel_fence,
+                    )
+                    .await;
+                    let _ = handoff.send(result);
+                });
+                SteerReply {
+                    request_id,
+                    injected: true,
+                    error: None,
+                }
+            }
         }
     }
 
@@ -2440,6 +2604,9 @@ impl Runner {
             )),
             forge_lease: Mutex::new(None),
             workers: Arc::new(Mutex::new(AgentWorkerState::default())),
+            steer_handoffs: Mutex::new(SteerHandoffs::default()),
+            #[cfg(test)]
+            steer_write_pause: Mutex::new(None),
             forge_setup: Mutex::new(ForgeSetup::default()),
             forge,
             forge_fetch,
@@ -3930,7 +4097,10 @@ impl Runner {
                     return Err(error);
                 }
             };
-            let steering = intent_acp::steering::advertised(handshake.initialize.meta.as_ref());
+            let steer_method = intent_acp::steering::method_for(
+                intent_providers::base_provider_id(launch.config.id),
+                handshake.initialize.meta.as_ref(),
+            );
             let adapter_info = serde_json::to_value(&handshake.initialize.agent_info).ok();
             let adapter_name = adapter_info
                 .as_ref()
@@ -3963,7 +4133,7 @@ impl Runner {
                             options,
                             Some(recorded.effort_default),
                             (adapter_name, adapter_version),
-                            steering,
+                            steer_method,
                         ));
                     }
                     Err(error) => {
@@ -3996,11 +4166,11 @@ impl Runner {
                 options,
                 None,
                 (adapter_name, adapter_version),
-                steering,
+                steer_method,
             ))
         };
         // `loaded` holds a loaded session's recorded default effort.
-        let (session, options, loaded, (adapter_name, adapter_version), steering) = tokio::select! {
+        let (session, options, loaded, (adapter_name, adapter_version), steer_method) = tokio::select! {
             result = setup => match result {
                 Ok(opened) => opened,
                 Err(error) => {
@@ -4174,13 +4344,13 @@ impl Runner {
         ready.send_replace(Some(Arc::new(Ready {
             connection: connection.clone(),
             session_id: session,
-            steering,
+            steer_method,
         })));
         // After `ready`, so a steer the backend sends on this report finds
         // the session.
         if self.inner.head.last_protocol() >= STEERING_PROTOCOL {
             let _ = agent.marks.send(Mark::Steering {
-                supported: steering,
+                supported: steer_method.is_some(),
             });
         }
         tokio::select! {
@@ -5145,6 +5315,10 @@ impl Runner {
                 .cancelled
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        // Revoke the open turn's write fence before queuing `session/cancel`,
+        // so any armed concurrent-prompt steer that has not reached stdin yet
+        // is withheld instead of starting work after Stop.
+        lock(&agent.steer_handoffs).revoke_cancel_fence();
         let ready = agent.ready.borrow().clone();
         if let Some(ready) = ready {
             if let Err(error) =
@@ -5627,7 +5801,7 @@ async fn run_turn(
             }
         }
     }
-    let notice = lock(&agent.notice).take();
+    let mut notice = lock(&agent.notice).take();
     let mut pending_purge_ack = None;
     if let Some(notice_text) = &notice {
         match serde_json::from_value(serde_json::json!({ "type": "text", "text": notice_text })) {
@@ -5641,26 +5815,45 @@ async fn run_turn(
         }
     }
     agent.activity.touch();
-    match intent_acp::session::prompt(
+    let Some(mut steer_guard) =
+        SteerHandoffGuard::enter(&agent.steer_handoffs, &agent.cancels, accepted)
+    else {
+        return ("cancelled".to_owned(), None);
+    };
+    let first = intent_acp::session::prompt(
         &session.connection,
         &session.session_id,
         blocks,
         &agent.activity,
     )
-    .await
-    {
-        Ok(outcome) => {
-            if let Some(ack) = pending_purge_ack {
-                ack();
-            }
-            (
-                serde_json::to_value(outcome.stop_reason)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "end_turn".to_owned()),
-                None,
-            )
+    .await;
+    if first.is_ok() {
+        if let Some(ack) = pending_purge_ack.take() {
+            ack();
         }
+        notice = None;
+    }
+    let mut result = first;
+    while result.is_ok() {
+        let Some(next) = steer_guard.take_or_close() else {
+            break;
+        };
+        tracing::debug!(agent = %agent.id, "node: steer handoff: the turn continues on the steering prompt");
+        result = next.await.unwrap_or_else(|_| {
+            Err(intent_acp::AcpError::Transport(
+                "steering prompt ended without a result".into(),
+            ))
+        });
+    }
+    drop(steer_guard);
+    match result {
+        Ok(outcome) => (
+            serde_json::to_value(outcome.stop_reason)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "end_turn".to_owned()),
+            None,
+        ),
         Err(error) => {
             if let Some(notice_text) = notice {
                 let mut slot = lock(&agent.notice);

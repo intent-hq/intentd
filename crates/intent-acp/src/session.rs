@@ -441,6 +441,40 @@ pub async fn prompt(
     prompt: Vec<ContentBlock>,
     activity: &ActivityTracker,
 ) -> AcpResult<PromptOutcome> {
+    prompt_inner(conn, session_id, prompt, activity, None).await
+}
+
+/// Like [`prompt`], bound to a revocable write `fence`: if `fence` is set
+/// before `session/prompt` is written to the provider's stdin, nothing is
+/// written and the call returns `Ok` with [`StopReason::Cancelled`].
+///
+/// # Errors
+///
+/// Same as [`prompt`].
+pub async fn prompt_fenced(
+    conn: &Connection,
+    session_id: &str,
+    prompt: Vec<ContentBlock>,
+    activity: &ActivityTracker,
+    fence: Arc<std::sync::atomic::AtomicBool>,
+) -> AcpResult<PromptOutcome> {
+    match prompt_inner(conn, session_id, prompt, activity, Some(fence)).await {
+        Err(err) if crate::transport::is_fenced_write_revoked(&err) => Ok(PromptOutcome {
+            stop_reason: StopReason::Cancelled,
+            usage: None,
+            meta: None,
+        }),
+        other => other,
+    }
+}
+
+async fn prompt_inner(
+    conn: &Connection,
+    session_id: &str,
+    prompt: Vec<ContentBlock>,
+    activity: &ActivityTracker,
+    fence: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> AcpResult<PromptOutcome> {
     let request = PromptRequest::new(SessionId::new(session_id), prompt);
     let params = serde_json::to_value(&request)?;
     let idle_window = prompt_idle_timeout();
@@ -452,7 +486,18 @@ pub async fn prompt(
     // `Connection::request_timeout`); a late response from the agent is then
     // dispatched into the void harmlessly.
     let fallback_timeout = Duration::from_secs(24 * 60 * 60);
-    let req_fut = conn.request_timeout("session/prompt", params, fallback_timeout);
+    let req_fut = async {
+        match fence {
+            Some(fence) => {
+                conn.request_fenced("session/prompt", params, fallback_timeout, fence)
+                    .await
+            }
+            None => {
+                conn.request_timeout("session/prompt", params, fallback_timeout)
+                    .await
+            }
+        }
+    };
     tokio::pin!(req_fut);
     let poll_interval = Duration::from_secs(1);
     loop {
