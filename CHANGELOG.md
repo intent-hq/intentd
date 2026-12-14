@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.459] - 2026-12-14
+
+### 🐛 Bug Fixes
+
+- *(agents)* Fence local concurrent-prompt steers against cancellation ([#4451](https://github.com/intent-hq/intentd/pull/4451))
+
+
 ## [0.11.458] - 2026-12-14
 
 ### 🐛 Bug Fixes
