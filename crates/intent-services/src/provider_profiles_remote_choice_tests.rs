@@ -110,6 +110,35 @@ async fn create_saves_the_choice_and_defaults_to_the_migration_rule() {
     };
     let message = failure.data["fieldErrors"][0]["message"].as_str().unwrap();
     assert!(message.contains("CLAUDE_CONFIG_DIR"), "{message}");
+    let empty = fx.create("claude-code", "Empty", json!([])).await;
+    assert_eq!(empty["profile"]["remoteCompatible"], false);
+    assert_eq!(
+        empty["profile"]["remoteIncompatibility"],
+        json!({ "reason": "no-env", "keys": [] })
+    );
+    let unset_only = fx
+        .create(
+            "claude-code",
+            "Unset only",
+            json!([{ "key": "CLAUDE_CONFIG_DIR", "kind": "unset" }]),
+        )
+        .await;
+    assert_eq!(unset_only["profile"]["remoteCompatible"], false);
+    assert_eq!(
+        unset_only["profile"]["remoteIncompatibility"],
+        json!({ "reason": "no-env", "keys": [] })
+    );
+    let err = fx
+        .create_with(json!({
+            "baseProviderId": "claude-code", "name": "Marked empty",
+            "env": [], "remoteCompatible": true,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        field_codes(&err),
+        vec![("remoteCompatible".into(), "remote-no-env".into())]
+    );
     let err = fx
         .create_with(json!({
             "baseProviderId": "codex", "name": "Bad", "remoteCompatible": "yes",
@@ -184,7 +213,37 @@ async fn the_default_choice_decides_remote_launch() {
     let fx = Fixture::new().await;
     let row = default_row(&fx, "claude-code").await;
     assert_eq!(row["remoteCompatible"], false);
+    assert_eq!(
+        row["remoteIncompatibility"],
+        json!({ "reason": "no-env", "keys": [] })
+    );
     assert_eq!(row["remoteLaunch"], "machine-sign-in");
+
+    let err = fx
+        .svc
+        .provider_profiles_update_default_impl(json!({
+            "baseProviderId": "claude-code", "remoteCompatible": true,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        field_codes(&err),
+        vec![("remoteCompatible".into(), "remote-no-env".into())]
+    );
+
+    let unmarked = fx
+        .svc
+        .provider_profiles_update_default_impl(json!({
+            "baseProviderId": "claude-code", "env": token_env(), "remoteCompatible": false,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(unmarked["defaultConfig"]["remoteCompatible"], false);
+    assert_eq!(
+        unmarked["defaultConfig"]["remoteIncompatibility"],
+        json!({ "reason": "not-marked", "keys": [] })
+    );
+    assert_eq!(unmarked["defaultConfig"]["remoteLaunch"], "machine-sign-in");
 
     let marked = fx
         .svc
@@ -291,8 +350,8 @@ async fn migration_keeps_todays_behaviour_and_writes_the_choices_once() {
     assert_eq!(saved["profiles"][&api], true);
     assert_eq!(saved["profiles"][&login], false);
     assert_eq!(
-        saved["profiles"][&unset], true,
-        "an unset folder is not a folder"
+        saved["profiles"][&unset], false,
+        "an unset-only profile has no set env to send"
     );
     assert_eq!(
         saved["defaults"]["codex"], true,
@@ -317,6 +376,35 @@ async fn migration_keeps_todays_behaviour_and_writes_the_choices_once() {
         row(&login)["remoteIncompatibility"]["reason"],
         "account-folder"
     );
+    assert_eq!(row(&unset)["remoteIncompatibility"]["reason"], "no-env");
+
+    // Stale true entries on disk for an empty Default (e.g. from before the
+    // no-env rule) are read as no-env and cleared by startup migration.
+    std::fs::write(
+        fx.choices_file(),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "profiles": { &api: true, &unset: true },
+            "defaults": { "antigravity": true },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let fx = fx.restart().await;
+    assert_eq!(
+        default_row(&fx, "antigravity").await["remoteCompatible"],
+        false
+    );
+    assert_eq!(
+        default_row(&fx, "antigravity").await["remoteIncompatibility"]["reason"],
+        "no-env"
+    );
+    fx.svc.migrate_remote_choices().await;
+    let cleaned: Value =
+        serde_json::from_slice(&std::fs::read(fx.choices_file()).expect("choices file")).unwrap();
+    assert_eq!(cleaned["defaults"]["antigravity"], false);
+    assert_eq!(cleaned["profiles"][&unset], false);
+    assert_eq!(cleaned["profiles"][&api], true);
 }
 
 /// The choices live outside the profile file, which an older daemon
@@ -394,6 +482,11 @@ async fn launch_rules_for_profiles() {
     let data = refusal(&fx.plan(&folder).await.unwrap_err());
     assert_eq!(data["reason"], "account-folder");
     assert_eq!(data["keys"], json!(["CLAUDE_CONFIG_DIR"]));
+
+    let empty = reference_of(&fx.create("claude-code", "Empty", json!([])).await);
+    let data = refusal(&fx.plan(&empty).await.unwrap_err());
+    assert_eq!(data["reason"], "no-env");
+    assert_eq!(data["keys"], json!([]));
 }
 
 #[intent_test_macros::daemon_test]
@@ -429,13 +522,18 @@ async fn launch_rules_for_the_default() {
     assert!(!plan.machine_sign_in);
     assert_eq!(plan.env.expect("overrides").provider_ref(), "claude-code");
 
-    // Marked with no overrides: nothing to send, the machine's sign-in runs it.
-    fx.svc
+    // Empty Default cannot be marked and runs via machine sign-in.
+    let err = fx
+        .svc
         .provider_profiles_update_default_impl(json!({
             "baseProviderId": "codex", "remoteCompatible": true,
         }))
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(
+        field_codes(&err),
+        vec![("remoteCompatible".into(), "remote-no-env".into())]
+    );
     let plan = fx.plan("codex").await.unwrap();
     assert!(plan.env.is_none());
     assert!(plan.machine_sign_in);
@@ -456,7 +554,7 @@ async fn launch_rules_on_e2b_never_use_machine_sign_in() {
     let fx = Fixture::new().await;
     let err = fx.cloud_plan("claude-code").await.unwrap_err();
     let data = refusal(&err);
-    assert_eq!(data["reason"], "not-marked");
+    assert_eq!(data["reason"], "no-env");
     assert_eq!(data["name"], "Default");
     assert!(data.get("machineSignIn").is_none(), "{data}");
     // Every cloud machine kind (E2B, Agent37, Northflank) gives this refusal,
@@ -467,6 +565,17 @@ async fn launch_rules_on_e2b_never_use_machine_sign_in() {
         "{err}"
     );
     assert!(!err.to_string().contains("E2B"), "{err}");
+
+    fx.svc
+        .provider_profiles_update_default_impl(json!({
+            "baseProviderId": "claude-code",
+            "env": token_env(),
+            "remoteCompatible": false,
+        }))
+        .await
+        .unwrap();
+    let unmarked_default = refusal(&fx.cloud_plan("claude-code").await.unwrap_err());
+    assert_eq!(unmarked_default["reason"], "not-marked");
 
     let marked = reference_of(&fx.create("claude-code", "Token", token_env()).await);
     let plan = fx.cloud_plan(&marked).await.unwrap();
@@ -613,22 +722,58 @@ async fn a_default_with_an_account_folder_stays_unmarked_when_a_credential_is_ad
 }
 
 #[intent_test_macros::daemon_test]
-async fn removing_the_credential_keeps_the_mark() {
+async fn removing_the_credential_keeps_the_mark_only_while_a_set_entry_remains() {
     let fx = Fixture::new().await;
     fx.svc
         .provider_profiles_update_default_impl(json!({
-            "baseProviderId": "claude-code", "env": token_env(),
+            "baseProviderId": "claude-code",
+            "env": [
+                { "key": TOKEN, "kind": "set", "value": SECRET },
+                { "key": "ANTHROPIC_BASE_URL", "kind": "set", "value": "https://proxy.example" },
+            ],
         }))
         .await
         .unwrap();
     assert!(default_marked(&fx, "claude-code").await);
+    // Dropping the credential while another set entry stays keeps the mark.
     fx.svc
+        .provider_profiles_update_default_impl(json!({
+            "baseProviderId": "claude-code",
+            "env": [
+                { "key": "ANTHROPIC_BASE_URL", "kind": "keep" },
+            ],
+        }))
+        .await
+        .unwrap();
+    assert!(default_marked(&fx, "claude-code").await);
+    // Removing the last set entry unmarks the Default automatically.
+    let cleared = fx
+        .svc
         .provider_profiles_update_default_impl(json!({
             "baseProviderId": "claude-code", "env": [],
         }))
         .await
         .unwrap();
-    assert!(default_marked(&fx, "claude-code").await);
+    assert_eq!(cleared["defaultConfig"]["remoteCompatible"], false);
+    assert_eq!(
+        cleared["defaultConfig"]["remoteIncompatibility"],
+        json!({ "reason": "no-env", "keys": [] })
+    );
+    assert_eq!(cleared["defaultConfig"]["remoteLaunch"], "machine-sign-in");
+    // Adding a non-credential override later does not re-mark it.
+    let readded = fx
+        .svc
+        .provider_profiles_update_default_impl(json!({
+            "baseProviderId": "claude-code",
+            "env": [{ "key": "HTTPS_PROXY", "kind": "set", "value": "https://proxy.example" }],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(readded["defaultConfig"]["remoteCompatible"], false);
+    assert_eq!(
+        readded["defaultConfig"]["remoteIncompatibility"],
+        json!({ "reason": "not-marked", "keys": [] })
+    );
 }
 
 #[intent_test_macros::daemon_test]

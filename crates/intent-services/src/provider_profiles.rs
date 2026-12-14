@@ -51,7 +51,9 @@ use crate::Services;
 mod remote;
 pub(crate) use remote::REMOTE_CHOICES_FILE;
 use remote::{adds_credential, classify, migration_rule, resolve_choice, ChoiceKey, RemoteChoices};
-pub use remote::{RemoteLaunchPlan, RemoteTarget, REMOTE_INCOMPATIBLE_NOT_MARKED};
+pub use remote::{
+    RemoteLaunchPlan, RemoteTarget, REMOTE_INCOMPATIBLE_NOT_MARKED, REMOTE_INCOMPATIBLE_NO_ENV,
+};
 
 /// File name of the metadata document inside the daemon data dir.
 pub(crate) const PROFILES_FILE: &str = "provider-profiles.json";
@@ -564,7 +566,8 @@ pub enum RemoteCompatibility {
     Compatible,
     /// Tied to this backend.
     NotRemoteCompatible {
-        /// Why: [`REMOTE_INCOMPATIBLE_ACCOUNT_FOLDER`] or
+        /// Why: [`REMOTE_INCOMPATIBLE_ACCOUNT_FOLDER`],
+        /// [`REMOTE_INCOMPATIBLE_NO_ENV`], or
         /// [`REMOTE_INCOMPATIBLE_NOT_MARKED`].
         reason: &'static str,
         /// The variables that tie it here, as saved.
@@ -2009,6 +2012,11 @@ impl Services {
             {
                 ProfileRemote::Incompatible { keys }
             }
+            RemoteCompatibility::NotRemoteCompatible { reason, .. }
+                if reason == REMOTE_INCOMPATIBLE_NO_ENV =>
+            {
+                ProfileRemote::NoEnv
+            }
             RemoteCompatibility::NotRemoteCompatible { .. } => ProfileRemote::NotMarked,
         };
         let store = &self.provider_profiles;
@@ -2471,9 +2479,8 @@ impl Services {
         if remote_requested.is_some() {
             store.choices()?;
         }
-        let current_marked = store
-            .default_choice(base)
-            .unwrap_or_else(|| migration_rule(&saved_doc.entries, true));
+        let current_marked = classify(store.default_choice(base), &saved_doc.entries, true)
+            == RemoteCompatibility::Compatible;
         // Adding an API key or token marks the Default unless the write
         // says otherwise or the Default sets an account folder (§5.54
         // "Credential auto-mark").
@@ -3059,9 +3066,8 @@ impl Services {
         if remote_requested.is_some() {
             store.choices()?;
         }
-        let current_marked = store
-            .profile_choice(&profile_id)
-            .unwrap_or_else(|| migration_rule(&saved_doc.entries, false));
+        let current_marked = classify(store.profile_choice(&profile_id), &saved_doc.entries, false)
+            == RemoteCompatibility::Compatible;
         let marked = resolve_choice(
             remote_requested,
             Some(current_marked),

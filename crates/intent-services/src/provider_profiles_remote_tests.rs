@@ -244,21 +244,29 @@ async fn only_a_set_account_folder_makes_a_configuration_backend_only() {
             keys: vec!["codex_home".into()],
         }
     );
-    for compatible in [api_key.as_str(), unset.as_str(), "unsloth"] {
+    for compatible in [api_key.as_str(), "unsloth"] {
         assert_eq!(
             fx.svc.remote_compatibility(compatible).await.unwrap(),
             RemoteCompatibility::Compatible,
             "{compatible}"
         );
     }
+    assert_eq!(
+        fx.svc.remote_compatibility(&unset).await.unwrap(),
+        RemoteCompatibility::NotRemoteCompatible {
+            reason: REMOTE_INCOMPATIBLE_NO_ENV,
+            keys: vec![],
+        },
+        "an unset-only profile has no set env to send"
+    );
     for default in ["claude-code", "codex"] {
         assert_eq!(
             fx.svc.remote_compatibility(default).await.unwrap(),
             RemoteCompatibility::NotRemoteCompatible {
-                reason: REMOTE_INCOMPATIBLE_NOT_MARKED,
+                reason: REMOTE_INCOMPATIBLE_NO_ENV,
                 keys: vec![],
             },
-            "{default}: a Default with no overrides starts unmarked"
+            "{default}: a Default with no overrides has no set env to send"
         );
     }
     assert!(
@@ -288,7 +296,7 @@ async fn default_overrides_with_an_account_folder_are_backend_only() {
     assert!(matches!(
         fx.svc.remote_compatibility("codex").await.unwrap(),
         RemoteCompatibility::NotRemoteCompatible {
-            reason: REMOTE_INCOMPATIBLE_NOT_MARKED,
+            reason: REMOTE_INCOMPATIBLE_NO_ENV,
             ..
         }
     ));
@@ -374,7 +382,7 @@ async fn profile_reads_say_whether_the_configuration_runs_on_another_machine() {
             if base == "codex" {
                 "account-folder"
             } else {
-                "not-marked"
+                "no-env"
             },
             "{base}"
         );

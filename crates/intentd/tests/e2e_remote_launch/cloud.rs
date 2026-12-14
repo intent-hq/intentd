@@ -1037,7 +1037,7 @@ async fn an_agent_placed_on_e2b_runs_on_its_own_sandbox() {
         bare["error"]["data"]["code"],
         "profile-not-remote-compatible"
     );
-    assert_eq!(bare["error"]["data"]["reason"], "not-marked");
+    assert_eq!(bare["error"]["data"]["reason"], "no-env");
     assert!(
         bare["error"]["data"].get("machineSignIn").is_none(),
         "{bare}"
