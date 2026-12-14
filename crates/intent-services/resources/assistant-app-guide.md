@@ -34,7 +34,8 @@ Older versions may differ. The official intent-hq/intent-bench package installs
 the full Bench layout from GitHub. Only approve a shell you trust. It gets
 full app access, including files, accounts and connected machines. Changed
 shell code or styles require a manual update and renewed approval.
-Older packages may only offer Navigator.
+Older packages may only offer Navigator. After replacing or removing an active shell,
+save your work and restart Intent to fully unload the previous code.
 
 ## Experimental Intent Bench
 
