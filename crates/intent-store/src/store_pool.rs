@@ -180,9 +180,15 @@ impl<'c> Executor<'c> for &'c StorePool {
         E: 'q + Execute<'q, Sqlite>,
     {
         Box::pin(async_stream::try_stream! {
-            let mut connection = self.acquire().await?;
-            let mut rows = (&mut *connection).fetch_many(query);
-            while let Some(row) = rows.try_next().await? { yield row; }
+            {
+                let mut connection = self.acquire().await?;
+                let mut rows = (&mut *connection).fetch_many(query);
+                while let Some(row) = rows.try_next().await? { yield row; }
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            if self.writes {
+                crate::cancel_point::mark("store.write_query.after").await;
+            }
         })
     }
 
@@ -194,7 +200,14 @@ impl<'c> Executor<'c> for &'c StorePool {
         'c: 'e,
         E: 'q + Execute<'q, Sqlite>,
     {
-        Box::pin(async move { (&mut *self.acquire().await?).fetch_optional(query).await })
+        Box::pin(async move {
+            let row = (&mut *self.acquire().await?).fetch_optional(query).await?;
+            #[cfg(any(test, feature = "test-support"))]
+            if self.writes {
+                crate::cancel_point::mark("store.write_query.after").await;
+            }
+            Ok(row)
+        })
     }
 
     fn prepare_with<'e>(
@@ -382,5 +395,55 @@ mod tests {
     #[tokio::test]
     async fn read_internal_timeout_survives_slow_setup() {
         internal_timeout_retains_worker(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn write_pool_direct_queries_emit_stable_cancel_boundary_and_read_pool_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(&dir.path().join("store.db"))
+            .await
+            .unwrap();
+
+        let write_handle = intentd_test_support::CancelPointHandle::observe();
+        write_handle
+            .run(async {
+                sqlx::query("DELETE FROM attachment_idempotency_keys WHERE key = ?")
+                    .bind("missing")
+                    .execute(store.write_pool())
+                    .await
+                    .unwrap();
+                let _: Option<i64> = sqlx::query_scalar("SELECT 1")
+                    .fetch_optional(store.write_pool())
+                    .await
+                    .unwrap();
+            })
+            .await;
+        assert_eq!(
+            write_handle
+                .seen()
+                .iter()
+                .map(|p| p.label)
+                .collect::<Vec<_>>(),
+            vec!["store.write_query.after", "store.write_query.after"]
+        );
+
+        let read_handle = intentd_test_support::CancelPointHandle::observe();
+        read_handle
+            .run(async {
+                let _: Vec<i64> = sqlx::query_scalar("SELECT 1")
+                    .fetch_all(store.read_pool())
+                    .await
+                    .unwrap();
+                let _: Option<i64> = sqlx::query_scalar("SELECT 1")
+                    .fetch_optional(store.read_pool())
+                    .await
+                    .unwrap();
+            })
+            .await;
+        assert!(
+            read_handle.seen().is_empty(),
+            "read pool queries must not emit write cancel boundaries: {:?}",
+            read_handle.seen()
+        );
     }
 }

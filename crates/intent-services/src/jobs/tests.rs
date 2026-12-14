@@ -1362,12 +1362,13 @@ mod run_now_drop {
 /// Cancel-at-every-waiting-point sweeps for [`JobRunner::pass`] / `take`
 /// (intentd#4309) and [`Services::run_job_now`] (intentd#4315).
 mod cancel_safety {
-    use super::{fast, handlers, periodic, services, until, wait, Behavior, Probe, HOUR};
+    use super::{fast, handlers, periodic, until, wait, Behavior, Probe, HOUR};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
-    use intent_store::{JobSeed, JobState};
+    use intent_store::{JobSeed, JobState, Store};
     use intentd_test_support::{
         assert_boundaries_covered, cancel_after_pending, cancel_at_point_local, cancel_point,
         test_timeout, CancelOutcome, CancelPointHandle, CancelPointId, CancelPointOutcome,
@@ -1381,6 +1382,40 @@ mod cancel_safety {
         JobClass, JobContext, JobFuture, JobHandler, JobNext, JobSpec, DEFAULT_LEASE_TTL,
     };
     use crate::Services;
+
+    /// Once-migrated template `SQLite` file cloned per cancel-sweep iteration so
+    /// sweeping waiting points does not re-run 100+ schema migrations per step.
+    struct TemplateDb {
+        _dir: tempfile::TempDir,
+        template_path: PathBuf,
+    }
+
+    impl TemplateDb {
+        async fn new() -> Self {
+            let dir = crate::test_support::test_tempdir("intentd-jobs-cancel-tpl-");
+            let template_path = dir.path().join("template.db");
+            let store = Store::open(&template_path).await.expect("migrate template");
+            store.close().await;
+            Self {
+                _dir: dir,
+                template_path,
+            }
+        }
+
+        async fn clone_services(&self) -> (tempfile::TempDir, Services) {
+            let dir = crate::test_support::test_tempdir("intentd-jobs-cancel-");
+            let db_path = dir.path().join("db.sqlite");
+            std::fs::copy(&self.template_path, &db_path).expect("copy template db");
+            let store = Store::open(&db_path).await.expect("open cloned store");
+            (dir, Services::new_isolated(store))
+        }
+    }
+
+    async fn services() -> (tempfile::TempDir, Services) {
+        static TEMPLATE: tokio::sync::OnceCell<TemplateDb> = tokio::sync::OnceCell::const_new();
+        let tpl = TEMPLATE.get_or_init(TemplateDb::new).await;
+        tpl.clone_services().await
+    }
 
     /// Waits briefly for a dropped `HeldRunLease`'s background release task to
     /// clear all live leases; bounded well below `DEFAULT_LEASE_TTL` so a
@@ -1893,6 +1928,7 @@ mod cancel_safety {
                         in_flight_run.store(true, Ordering::SeqCst);
                         cancel_point("test.in_flight_run").await;
                         tokio::task::yield_now().await;
+                        cancel_point("test.in_flight_run.after_yield").await;
                         in_flight_run.store(false, Ordering::SeqCst);
                         Ok((JobNext::Period, ()))
                     },
@@ -1940,7 +1976,10 @@ mod cancel_safety {
                         saw_outside_boundary >= 1,
                         "must test boundaries outside run"
                     );
-                    assert!(saw_in_flight_boundary >= 1, "must test boundary inside run");
+                    assert_eq!(
+                        saw_in_flight_boundary, 2,
+                        "must test boundaries inside run before and after yield"
+                    );
                     covered_boundaries = Some(observed_points);
                     break;
                 }
@@ -1949,9 +1988,11 @@ mod cancel_safety {
         let covered_boundaries = covered_boundaries
             .expect("run_job_now_with_async_run boundary sweep did not finish within 256 points");
 
-        // Phase 2: raw Poll::Pending sweep.
-        let mut saw_outside = 0usize;
-        let mut saw_in_flight = 0usize;
+        // Phase 2: raw Poll::Pending sweep. Checks the lease contract at every
+        // uninstrumented Poll::Pending encountered; deterministic outside-run
+        // and in-flight coverage is guaranteed by Phase 1 and Phase 3 below so
+        // variable SQLite poll counts across iterations cannot flake the test.
+        let mut phase2_finished = false;
         for target in 1..=256 {
             let (_dir, services) = services().await;
             services
@@ -1974,7 +2015,7 @@ mod cancel_safety {
                         in_flight_run.store(true, Ordering::SeqCst);
                         cancel_point("test.in_flight_run").await;
                         tokio::task::yield_now().await;
-                        tokio::task::yield_now().await;
+                        cancel_point("test.in_flight_run.after_yield").await;
                         in_flight_run.store(false, Ordering::SeqCst);
                         Ok((JobNext::Period, ()))
                     },
@@ -1986,7 +2027,6 @@ mod cancel_safety {
             match outcome {
                 CancelOutcome::Cancelled { pending_polls } => {
                     if in_flight.load(Ordering::SeqCst) {
-                        saw_in_flight += 1;
                         // Intentionally held so no other holder overlaps an in-flight run.
                         for _ in 0..10 {
                             tokio::task::yield_now().await;
@@ -1998,7 +2038,6 @@ mod cancel_safety {
                             "in-flight run drop at #{pending_polls} must keep its lease"
                         );
                     } else {
-                        saw_outside += 1;
                         wait_no_live_leases(
                             &services,
                             &format!("run_job_now outside-run cancel at #{pending_polls}"),
@@ -2015,13 +2054,52 @@ mod cancel_safety {
                         &covered_boundaries,
                         &handle.seen(),
                     );
-                    assert!(saw_outside >= 1, "must test awaits outside run");
-                    assert!(saw_in_flight >= 1, "must test awaits inside run");
-                    return;
+                    phase2_finished = true;
+                    break;
                 }
             }
         }
-        panic!("run_job_now_with_async_run did not finish within 256 points");
+        assert!(
+            phase2_finished,
+            "run_job_now_with_async_run did not finish within 256 points"
+        );
+
+        // Phase 3: deterministically drop `run_job_now` while `run` is
+        // suspended at an uninstrumented `.await`, independent of earlier
+        // SQLite poll counts.
+        let (_dir, services) = services().await;
+        services
+            .store()
+            .ensure_keyed_job(KIND, KEY, Duration::ZERO, Some(HOUR), None)
+            .await
+            .unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut fut = Box::pin(services.run_job_now(
+            KIND,
+            KEY,
+            JobClass::Upkeep,
+            true,
+            |_| true,
+            move |_| async move {
+                let _ = entered_tx.send(());
+                std::future::pending::<intent_core::Result<(JobNext, ())>>().await
+            },
+        ));
+        tokio::select! {
+            biased;
+            res = entered_rx => res.expect("run closure must be entered"),
+            outcome = &mut fut => panic!("pending run closure must not finish: {outcome:?}"),
+        }
+        drop(fut);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let live = services.store().live_leases_for_tests().await.unwrap();
+        assert_eq!(
+            live,
+            vec![(format!("job.{KIND}"), KEY.to_owned())],
+            "dropping run_job_now while run is suspended at an uninstrumented await must keep its lease"
+        );
     }
 
     struct VariableEarlyWaitJob {
