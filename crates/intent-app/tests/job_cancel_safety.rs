@@ -368,7 +368,7 @@ async fn cancel_safety_store_idempotency_reap() {
 /// 3. `store.attachment-idempotency-sweep` (`AttachmentIdempotencySweepJob`).
 #[tokio::test]
 async fn cancel_safety_store_attachment_idempotency_sweep() {
-    sweep_job_handler_cancellations(
+    let report = sweep_job_handler_cancellations(
         JobCancelConfig::default(),
         |_| async {
             let (tmp, store, services) = open_composed().await;
@@ -432,6 +432,14 @@ async fn cancel_safety_store_attachment_idempotency_sweep() {
         },
     )
     .await;
+    assert!(
+        report
+            .covered_boundaries
+            .iter()
+            .any(|p| p.label == "store.write_query.after"),
+        "attachment idempotency sweep must cover its store write boundary deterministically: {:?}",
+        report.covered_boundaries
+    );
 }
 
 /// 4. `identity.primary-refresh` (`PrimaryIdentityRefreshJob`).
