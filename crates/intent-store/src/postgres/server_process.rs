@@ -71,6 +71,14 @@ const LIVE_PROCESS_SQL: &str =
     FROM server_process \
     WHERE instance_id = $1 AND expires_at > clock_timestamp()";
 
+/// Lists all live `server_process` rows whose `router_protocol_version` differs
+/// from `$1` (`expires_at > clock_timestamp()`).
+const INCOMPATIBLE_PROCESSES_SQL: &str =
+    "SELECT instance_id, internal_addr, router_protocol_version, build_commit \
+    FROM server_process \
+    WHERE expires_at > clock_timestamp() AND router_protocol_version <> $1 \
+    ORDER BY instance_id";
+
 /// A live `intentd-server` process entry returned to routers and callers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerProcessInfo {
@@ -300,6 +308,55 @@ pub async fn live_tenant_holder_process(
         return Ok(None);
     };
     live_server_process(pool, &holder).await
+}
+
+/// Return any live `server_process` rows whose `router_protocol_version` does
+/// not match `expected_version`.
+///
+/// Used by `intentd-router` at startup to fail loudly when the cluster's live
+/// servers speak an incompatible internal router protocol version.
+///
+/// # Errors
+/// `Error::InvalidParams` when `expected_version` is invalid; `Error::StoreBusy`
+/// when no pool connection comes free; `Error::Internal` on database error.
+pub async fn incompatible_server_processes(
+    pool: &PgPool,
+    expected_version: u32,
+) -> Result<Vec<ServerProcessInfo>> {
+    let expected = check_protocol_version(expected_version)?;
+    let rows: Vec<(String, String, i32, String)> = sqlx::query_as(INCOMPATIBLE_PROCESSES_SQL)
+        .bind(expected)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| pool_err(pool, e))?;
+    rows.into_iter()
+        .map(|(instance_id, internal_addr, version, build_commit)| {
+            let router_protocol_version = u32::try_from(version).map_err(|_| {
+                Error::Internal(format!(
+                    "postgres: negative router_protocol_version {version} for {instance_id}"
+                ))
+            })?;
+            Ok(ServerProcessInfo {
+                instance_id,
+                internal_addr,
+                router_protocol_version,
+                build_commit,
+            })
+        })
+        .collect()
+}
+
+/// Lightweight connectivity probe (`SELECT 1`) against the Postgres pool.
+///
+/// # Errors
+/// `Error::StoreBusy` when no pool connection comes free; `Error::Internal` on
+/// database error.
+pub async fn ping_pool(pool: &PgPool) -> Result<()> {
+    let _: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| pool_err(pool, e))?;
+    Ok(())
 }
 
 /// Keeps one `server_process` registration alive on a background heartbeat

@@ -134,6 +134,8 @@ mod tenant_lease;
 mod tenant_secrets;
 #[path = "postgres_backend/tenant_state.rs"]
 mod tenant_state;
+#[path = "postgres_backend/tenant_tls_cert.rs"]
+mod tenant_tls_cert;
 #[path = "postgres_backend/tx_events.rs"]
 mod tx_events;
 #[path = "postgres_backend/usage_metrics.rs"]

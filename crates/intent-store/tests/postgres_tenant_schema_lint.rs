@@ -50,6 +50,7 @@ const ONE_ROW_PER_TENANT: &[&str] = &[
     "queue_order_tag",
     "tenant_agent_counts",
     "tenant_config",
+    "tenant_tls_cert",
     "tenant_writer",
 ];
 

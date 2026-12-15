@@ -1793,6 +1793,29 @@ CREATE TABLE IF NOT EXISTS tenant_secrets (
     CHECK (octet_length(ciphertext) >= 16)
 );
 
+-- Per-tenant self-signed TLS certificate for `intentd-router` SNI termination.
+-- Each tenant keeps one stable certificate and SHA-256 fingerprint across all
+-- router replicas and `intentd-server` failovers. The private key is sealed
+-- with `SecretKeyring` (XChaCha20-Poly1305, AAD binds tenant_id, purpose, and
+-- key_id); no plaintext private key is stored. Created once via
+-- `INSERT ... ON CONFLICT (tenant_id) DO NOTHING` then re-read so concurrent
+-- routers converge on the same certificate.
+--
+-- Keyed by tenant_id first, no identity column, so it routes to the tenant's
+-- shard on Neki. Postgres only; no SQLite counterpart.
+CREATE TABLE IF NOT EXISTS tenant_tls_cert (
+    tenant_id text NOT NULL,
+    cert_pem text NOT NULL,
+    key_id text NOT NULL,
+    nonce bytea NOT NULL,
+    ciphertext bytea NOT NULL,
+    fingerprint256 text NOT NULL,
+    created_at text NOT NULL,
+    PRIMARY KEY (tenant_id),
+    CHECK (octet_length(nonce) = 24),
+    CHECK (octet_length(ciphertext) >= 16)
+);
+
 -- Tenant settings document (orchestrator mode). The desktop keeps its
 -- non-secret settings in `config.toml`; an orchestrator keeps each tenant's
 -- document here, so it follows the tenant to the process that takes it
