@@ -401,6 +401,10 @@ impl SharedRouterState {
     }
 
     fn record_recovered_public_address(&self, addr: IpAddr) {
+        // Publish to `public_bound_addresses` before acquiring `tenants.read()`,
+        // and `register_tenant` reconciles `public_bound_addresses` while
+        // holding `tenants.write()`. Every concurrent mount either sees `addr`
+        // during registration or is visited here after its write lock drops.
         {
             let mut bound = self
                 .public_bound_addresses
@@ -417,6 +421,17 @@ impl SharedRouterState {
         for slot in map.values() {
             slot.ws.add_bound_address(addr);
         }
+    }
+
+    fn register_tenant(&self, tenant: String, slot: MountedTenant) -> Option<MountedTenant> {
+        let mut map = self
+            .tenants
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for addr in self.public_bound_addresses() {
+            slot.ws.add_bound_address(addr);
+        }
+        map.insert(tenant, slot)
     }
 
     fn health_counts(&self) -> (usize, usize, usize) {
@@ -735,14 +750,7 @@ impl MultiTenantListener {
             stopped,
         };
 
-        let previous = {
-            let mut map = self
-                .shared
-                .tenants
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.insert(tenant.clone(), slot)
-        };
+        let previous = self.shared.register_tenant(tenant.clone(), slot);
         if let Some(old) = previous {
             old.stop().await;
         }
@@ -1138,4 +1146,70 @@ async fn write_ready<W: AsyncWrite + Unpin>(
     stream.flush().await?;
     let _ = stream.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Recovery occurring after a mount snapshots `public_bound_addresses` but
+    /// before `register_tenant` inserts the slot must still be reflected on the
+    /// registered tenant's `WsApiServer`.
+    #[tokio::test]
+    async fn register_tenant_reconciles_address_recovered_after_initial_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("db.sqlite"))
+            .await
+            .unwrap();
+        let bus = EventBus::new(store.clone());
+        let reverse = Arc::new(PrimaryReverseRegistry::new());
+        let services = Services::new_isolated(store).with_event_bus(bus.clone());
+        let api: Arc<dyn WorkspaceApi> = Arc::new(services);
+
+        let initial = vec![IpAddr::from([127, 0, 0, 1])];
+        let shared = SharedRouterState {
+            router: PublicRouterConfig::default(),
+            public_bound_addresses: Mutex::new(initial.clone()),
+            tenants: RwLock::new(HashMap::new()),
+            last_client_ip: Mutex::new(None),
+        };
+
+        // Mount snapshots `initial` (loopback only) and builds its headless server.
+        let ws = WsApiServer::new_insecure_with_reverse(
+            api,
+            bus,
+            WsOptions {
+                bind_addresses: initial.clone(),
+                base_port: 0,
+                ..WsOptions::default()
+            },
+            reverse.clone(),
+            None,
+        );
+        ws.start_headless(5191, initial).await;
+        let ws = Arc::new(ws);
+
+        // Interface recovers while this mount is still in flight (not yet in `tenants`).
+        let recovered: IpAddr = "203.0.113.254".parse().unwrap();
+        shared.record_recovered_public_address(recovered);
+
+        // Registration reconciles under `tenants.write()`.
+        let (stopped_tx, _rx) = tokio::sync::watch::channel(false);
+        shared.register_tenant(
+            "mid-race".to_owned(),
+            MountedTenant {
+                ws: ws.clone(),
+                reverse,
+                guest_seats: None,
+                _guest_limits_follower: None,
+                stopped: Arc::new(stopped_tx),
+            },
+        );
+
+        assert_eq!(
+            ws.bound_addresses(),
+            vec![IpAddr::from([127, 0, 0, 1]), recovered]
+        );
+        ws.stop().await;
+    }
 }
