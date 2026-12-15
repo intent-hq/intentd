@@ -1647,6 +1647,41 @@ pub struct ProviderCapability {
     pub models_stale: bool,
 }
 
+impl ProviderCapability {
+    /// A visible, non-stale provider entry with no model labels or effort
+    /// levels.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        status: ProviderStatus,
+        models: impl IntoIterator<Item: AsRef<str>>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            visible: true,
+            status,
+            models: models.into_iter().map(|m| m.as_ref().to_owned()).collect(),
+            model_labels: std::collections::BTreeMap::new(),
+            model_effort_levels: std::collections::BTreeMap::new(),
+            models_stale: false,
+        }
+    }
+
+    /// Set whether the provider is shown in the machine's own provider list.
+    #[must_use]
+    pub fn with_visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
+    }
+
+    /// Set whether `models` is a cached list the machine could not refresh.
+    #[must_use]
+    pub fn with_models_stale(mut self, stale: bool) -> Self {
+        self.models_stale = stale;
+        self
+    }
+}
+
 /// A provider's readiness on a machine, for its default account only.
 /// `signed-in` / `signed-out` come from the provider's sign-in probe,
 /// `auth-failed` from a launch without a profile that failed to

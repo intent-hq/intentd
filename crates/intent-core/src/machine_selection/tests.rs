@@ -28,15 +28,7 @@ const LINUX: AgentPlatform = AgentPlatform {
 };
 
 fn provider(id: &str, status: ProviderStatus, models: &[&str]) -> ProviderCapability {
-    ProviderCapability {
-        id: id.into(),
-        visible: true,
-        status,
-        models: models.iter().map(|m| (*m).to_owned()).collect(),
-        model_labels: std::collections::BTreeMap::new(),
-        model_effort_levels: std::collections::BTreeMap::new(),
-        models_stale: false,
-    }
+    ProviderCapability::new(id, status, models)
 }
 
 fn report(

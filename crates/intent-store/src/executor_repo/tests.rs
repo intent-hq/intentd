@@ -394,15 +394,11 @@ async fn exposed_machine_state_routes_and_capabilities_are_cached() {
         arch: NodeArch::Aarch64,
     };
     let mut report = MachineCapabilities::new(platform, "0.12.0", 4, "2026-10-30T01:00:01Z");
-    report.providers.push(ProviderCapability {
-        id: "claude".into(),
-        visible: true,
-        status: ProviderStatus::SignedIn,
-        models: vec!["opus".into(), "sonnet".into()],
-        model_labels: std::collections::BTreeMap::new(),
-        model_effort_levels: std::collections::BTreeMap::new(),
-        models_stale: false,
-    });
+    report.providers.push(ProviderCapability::new(
+        "claude",
+        ProviderStatus::SignedIn,
+        ["opus", "sonnet"],
+    ));
     assert!(store
         .record_exposed_machine_capabilities("mac", &report)
         .await

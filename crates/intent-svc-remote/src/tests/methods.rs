@@ -1846,15 +1846,8 @@ fn entry(
     status: intent_core::node_link::ProviderStatus,
     models: &[&str],
 ) -> intent_core::node_link::ProviderCapability {
-    intent_core::node_link::ProviderCapability {
-        id: id.into(),
-        visible: true,
-        status,
-        models: models.iter().map(|m| (*m).to_owned()).collect(),
-        model_labels: std::collections::BTreeMap::new(),
-        model_effort_levels: std::collections::BTreeMap::new(),
-        models_stale: id == "codex",
-    }
+    intent_core::node_link::ProviderCapability::new(id, status, models)
+        .with_models_stale(id == "codex")
 }
 
 /// `remoteMachines.models` reads the saved reports: one row per machine in

@@ -1235,15 +1235,11 @@ mod capacity_tests {
                 platform,
                 intentd_version: "0.11.372".into(),
                 homes: None,
-                providers: vec![ProviderCapability {
-                    id: "claude-code".into(),
-                    visible: true,
-                    status: ProviderStatus::SignedIn,
-                    models: vec!["claude-sonnet-4-6".into()],
-                    model_labels: std::collections::BTreeMap::new(),
-                    model_effort_levels: std::collections::BTreeMap::new(),
-                    models_stale: false,
-                }],
+                providers: vec![ProviderCapability::new(
+                    "claude-code",
+                    ProviderStatus::SignedIn,
+                    ["claude-sonnet-4-6"],
+                )],
                 disabled_providers: vec![],
                 capacity: MachineCapacity {
                     running_agents: reported_running,

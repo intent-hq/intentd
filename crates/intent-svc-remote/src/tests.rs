@@ -107,15 +107,11 @@ fn capabilities(running: u32) -> MachineCapabilities {
     capabilities.capacity.running_agents = running;
     capabilities
         .providers
-        .push(intent_core::node_link::ProviderCapability {
-            id: "mock".into(),
-            visible: true,
-            status: intent_core::node_link::ProviderStatus::SignedIn,
-            models: vec!["mock-model".into()],
-            model_labels: std::collections::BTreeMap::new(),
-            model_effort_levels: std::collections::BTreeMap::new(),
-            models_stale: false,
-        });
+        .push(intent_core::node_link::ProviderCapability::new(
+            "mock",
+            intent_core::node_link::ProviderStatus::SignedIn,
+            ["mock-model"],
+        ));
     capabilities
 }
 

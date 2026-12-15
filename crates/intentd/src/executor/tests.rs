@@ -239,23 +239,13 @@ impl MachineReport for FixedReport {
         }
         let failed = lock(&self.auth_failures).iter().any(|p| p == "mock");
         let primed = self.primed.load(std::sync::atomic::Ordering::SeqCst);
-        vec![ProviderCapability {
-            id: "mock".into(),
-            visible: true,
-            status: if failed {
-                ProviderStatus::AuthFailed
-            } else {
-                ProviderStatus::Unknown
-            },
-            models: if primed {
-                Vec::new()
-            } else {
-                vec!["mock-model".into()]
-            },
-            model_labels: std::collections::BTreeMap::new(),
-            model_effort_levels: std::collections::BTreeMap::new(),
-            models_stale: primed,
-        }]
+        let status = if failed {
+            ProviderStatus::AuthFailed
+        } else {
+            ProviderStatus::Unknown
+        };
+        let models: &[&str] = if primed { &[] } else { &["mock-model"] };
+        vec![ProviderCapability::new("mock", status, models).with_models_stale(primed)]
     }
     fn routes(&self) -> (Vec<String>, Option<String>) {
         (vec!["10.0.0.7".into()], Some("tc-machine".into()))
@@ -1489,15 +1479,7 @@ async fn shutdown_waits_for_a_revocation_paused_between_removal_and_registration
 }
 
 fn capability(id: &str, status: ProviderStatus) -> ProviderCapability {
-    ProviderCapability {
-        id: id.into(),
-        visible: true,
-        status,
-        models: Vec::new(),
-        model_labels: std::collections::BTreeMap::new(),
-        model_effort_levels: std::collections::BTreeMap::new(),
-        models_stale: false,
-    }
+    ProviderCapability::new(id, status, Vec::<String>::new())
 }
 
 /// A default-account failure shows at once, except on a provider that
@@ -2820,15 +2802,7 @@ fn a_default_provider_change_changes_the_watched_set() {
 }
 
 fn observed(id: &str, status: ProviderStatus, models: &[&str]) -> ProviderCapability {
-    ProviderCapability {
-        id: id.into(),
-        visible: true,
-        status,
-        models: models.iter().map(|m| (*m).to_owned()).collect(),
-        model_labels: std::collections::BTreeMap::new(),
-        model_effort_levels: std::collections::BTreeMap::new(),
-        models_stale: models.is_empty(),
-    }
+    ProviderCapability::new(id, status, models).with_models_stale(models.is_empty())
 }
 
 /// Reconciling drops a provider disabled since the cached report, adds one
