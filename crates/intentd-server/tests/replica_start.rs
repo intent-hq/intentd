@@ -76,6 +76,7 @@ fn start(
         .env("INTENTD_POSTGRES_URL", url)
         .env("INTENTD_POSTGRES_TENANTS", tenant)
         .env("INTENTD_SERVER_INSTANCE", instance)
+        .env("INTENTD_SERVER_WS_PORT", "0")
         .env("INTENTD_DATA_DIR", dir)
         .env("RUST_LOG", "info")
         .env(

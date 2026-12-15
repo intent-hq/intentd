@@ -1389,7 +1389,7 @@ async fn postgres_two_tenants_on_one_listener_isolate_credentials_and_fences() {
         &instance,
         lease_timing::lease_timing(),
         keyring.clone(),
-        intent_store::OrchestratorOnly::mint_for_intentd_serve(),
+        intent_store::OrchestratorOnly::for_tests(),
     )
     .await
     .unwrap();
@@ -1400,7 +1400,7 @@ async fn postgres_two_tenants_on_one_listener_isolate_credentials_and_fences() {
         &instance,
         lease_timing::lease_timing(),
         keyring.clone(),
-        intent_store::OrchestratorOnly::mint_for_intentd_serve(),
+        intent_store::OrchestratorOnly::for_tests(),
     )
     .await
     .unwrap();

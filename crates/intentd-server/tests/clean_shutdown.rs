@@ -60,6 +60,7 @@ async fn sigterm_releases_the_lease_so_a_standby_claims_at_once() {
             .env("INTENTD_POSTGRES_URL", &url)
             .env("INTENTD_POSTGRES_TENANTS", &tenant)
             .env("INTENTD_SERVER_INSTANCE", &instance)
+            .env("INTENTD_SERVER_WS_PORT", "0")
             .env("INTENTD_DATA_DIR", dir.path())
             .env("RUST_LOG", "info")
             // The orchestrator refuses to start without a tenant secret key.
