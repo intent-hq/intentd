@@ -2096,13 +2096,13 @@ impl WsInner {
                             );
                             continue;
                         }
-                        if !app_tx
-                            .recovery
-                            .prepare_frame(&frame)
+                        let is_private = frame.is_private();
+                        let prepared = app_tx.recovery.prepare_frame(&frame);
+                        if !prepared
                             .finish(async { frame.write_wss(&mut sink).await.is_ok() })
                             .await
                         {
-                            discard_private_output = frame.is_private();
+                            discard_private_output = is_private;
                             #[cfg(feature = "repository-test-fixtures")]
                             crate::private_output::fixture_discarded_queue(&mut app_rx);
                             break;

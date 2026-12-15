@@ -527,6 +527,7 @@ impl Services {
                 }
                 let refs: Vec<&Event> = batch
                     .iter()
+                    .map(Arc::as_ref)
                     .filter(|event| !event.event_type.starts_with("desktop:"))
                     .collect();
                 if refs.is_empty() {

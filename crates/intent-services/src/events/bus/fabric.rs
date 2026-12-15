@@ -223,7 +223,7 @@ impl LocalFabric {
         EventFabric::publish(
             self,
             Arc::new(BroadcastEvent::Public(
-                event,
+                Arc::new(event),
                 seq.map(intent_store::EventLink::unchained),
                 crate::events::monitor_delivery::EnvelopeOrigin::Remote(origin.into()),
             )),
@@ -275,7 +275,7 @@ pub(crate) mod contract {
 
     pub(crate) fn event(id: &str) -> Arc<BroadcastEvent> {
         Arc::new(BroadcastEvent::Public(
-            Event {
+            Arc::new(Event {
                 id: id.into(),
                 workspace_id: intent_core::WorkspaceId::from("ws-a"),
                 timestamp: "now".into(),
@@ -286,7 +286,7 @@ pub(crate) mod contract {
                 parent_event_id: None,
                 metadata: None,
                 data: serde_json::json!({}),
-            },
+            }),
             None,
             crate::events::monitor_delivery::EnvelopeOrigin::Local,
         ))

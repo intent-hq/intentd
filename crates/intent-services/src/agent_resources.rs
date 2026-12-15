@@ -505,10 +505,12 @@ impl Services {
     /// poisoned locks: delete is the last chance to unlink this state.
     fn forget_agent_runtime_memory(&self, agent_ids: &[AgentId]) {
         for agent_id in agent_ids {
-            self.live_turns
-                .lock()
+            let removed = self
+                .live_turns
+                .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(agent_id);
+            drop(removed);
             self.agent_queues
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

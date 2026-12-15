@@ -85,7 +85,9 @@ fn activity_conflates_latest_wins_per_agent() {
     for (agent, n) in [("ag-1", 1), ("ag-2", 1), ("ag-1", 2), ("ag-1", 3)] {
         let ev = event(AGENT_STREAM_ACTIVITY, Some(agent), json!({ "n": n }));
         let key = event_key(&ev).unwrap();
-        assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_none());
+        assert!(buf
+            .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+            .is_none());
     }
     let first = buf.pop().unwrap().into_frame("sub-1");
     let second = buf.pop().unwrap().into_frame("sub-1");
@@ -115,7 +117,9 @@ fn file_conflates_per_workspace_path_latest_wins() {
     );
     for ev in [older, other, newer] {
         let key = event_key(&ev).unwrap();
-        assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_none());
+        assert!(buf
+            .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+            .is_none());
     }
     let first = buf.pop().unwrap().into_frame("sub-1");
     let second = buf.pop().unwrap().into_frame("sub-1");
@@ -142,7 +146,9 @@ fn burst_summaries_conflate_per_directory() {
     );
     for ev in [b1, b2] {
         let key = event_key(&ev).unwrap();
-        assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_none());
+        assert!(buf
+            .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+            .is_none());
     }
     let only = buf.pop().unwrap().into_frame("sub-1");
     assert!(buf.pop().is_none());
@@ -161,7 +167,9 @@ fn terminal_chunks_concatenate_in_arrival_order() {
             json!({ "terminalId": "t-1", "chunk": chunk(text) }),
         );
         let key = event_key(&ev).unwrap();
-        assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_none());
+        assert!(buf
+            .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+            .is_none());
     }
     let only = buf.pop().unwrap().into_frame("sub-1");
     assert!(buf.pop().is_none());
@@ -187,7 +195,9 @@ fn terminal_cursor_conflation_preserves_the_full_adjacent_range() {
         for offset in [start, start + 4, start + 8] {
             let ev = positioned_terminal(offset, offset + 4);
             let key = event_key(&ev).unwrap();
-            assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_none());
+            assert!(buf
+                .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+                .is_none());
         }
         let merged = frame_data(&buf.pop().unwrap().into_frame("sub-1"));
         assert!(buf.pop().is_none());
@@ -241,7 +251,7 @@ fn terminal_cursor_conflation_refuses_discontinuity_or_invalid_metadata() {
             for ev in &pair {
                 let key = event_key(ev).unwrap();
                 assert!(buf
-                    .push(key.clone(), EventItem::new(&key, ev.clone()))
+                    .push(key.clone(), EventItem::new(&key, Arc::new(ev.clone())))
                     .is_none());
             }
             for ev in pair {
@@ -262,7 +272,9 @@ fn terminal_cursor_conflation_seals_ranges_at_the_byte_cap() {
     let mut buf = ConflationBuffer::new();
     for ev in [first.clone(), second, third] {
         let key = event_key(&ev).unwrap();
-        assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_none());
+        assert!(buf
+            .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+            .is_none());
     }
     assert_eq!(
         frame_data(&buf.pop().unwrap().into_frame("sub-1")),
@@ -288,7 +300,9 @@ fn terminal_chunks_do_not_merge_across_terminals() {
             json!({ "terminalId": tid, "chunk": chunk(text) }),
         );
         let key = event_key(&ev).unwrap();
-        assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_none());
+        assert!(buf
+            .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+            .is_none());
     }
     let first = buf.pop().unwrap().into_frame("sub-1");
     let second = buf.pop().unwrap().into_frame("sub-1");
@@ -314,7 +328,9 @@ fn oversized_terminal_merge_seals_the_entry_and_starts_a_new_one() {
             json!({ "terminalId": "t-1", "chunk": chunk(text) }),
         );
         let key = event_key(&ev).unwrap();
-        assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_none());
+        assert!(buf
+            .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+            .is_none());
     }
     // The big chunk refused the "yy" merge (sealed); "zz" merged onto "yy".
     let first = buf.pop().unwrap().into_frame("sub-1");
@@ -347,7 +363,9 @@ fn undecodable_terminal_chunk_passes_through_verbatim() {
     );
     for ev in [bad, good] {
         let key = event_key(&ev).unwrap();
-        assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_none());
+        assert!(buf
+            .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+            .is_none());
     }
     let first = buf.pop().unwrap().into_frame("sub-1");
     let second = buf.pop().unwrap().into_frame("sub-1");
@@ -380,7 +398,9 @@ fn cross_key_order_is_first_arrival_order() {
     ];
     for ev in evs {
         let key = event_key(&ev).unwrap();
-        assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_none());
+        assert!(buf
+            .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+            .is_none());
     }
     let order: Vec<String> = std::iter::from_fn(|| buf.pop())
         .map(|i| frame_type(&i.into_frame("s")))
@@ -676,7 +696,7 @@ async fn offer_passes_through_when_uncongested() {
     let mut buf: ConflationBuffer<EventItem> = ConflationBuffer::new();
     let ev = event(AGENT_STREAM_ACTIVITY, Some("ag-1"), json!({ "n": 1 }));
     let key = event_key(&ev).unwrap();
-    let item = EventItem::new(&key, ev);
+    let item = EventItem::new(&key, Arc::new(ev));
     let outcome = offer(&mut buf, key, item, &tx, |i| i.into_frame("sub-1"));
     assert!(matches!(outcome, Enqueue::Sent));
     assert!(buf.is_empty());
@@ -691,7 +711,7 @@ async fn offer_buffers_and_conflates_when_the_lane_is_full() {
     for n in 1..=3 {
         let ev = event(AGENT_STREAM_ACTIVITY, Some("ag-1"), json!({ "n": n }));
         let key = event_key(&ev).unwrap();
-        let item = EventItem::new(&key, ev);
+        let item = EventItem::new(&key, Arc::new(ev));
         let outcome = offer(&mut buf, key, item, &tx, |i| i.into_frame("sub-1"));
         assert!(matches!(outcome, Enqueue::Buffered));
     }
@@ -718,7 +738,9 @@ async fn barrier_flushes_conflated_frames_before_the_terminal_event() {
             json!({ "terminalId": "t-1", "chunk": chunk(text) }),
         );
         let key = event_key(&ev).unwrap();
-        assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_none());
+        assert!(buf
+            .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+            .is_none());
     }
     let exit = event(TERMINAL_EXIT, None, json!({ "terminalId": "t-1" }));
     assert_eq!(event_key(&exit), None, "terminal:exit is a barrier");
@@ -746,16 +768,22 @@ fn push_rejects_beyond_the_entry_bound() {
     for agent in ["ag-1", "ag-2"] {
         let ev = event(AGENT_STREAM_ACTIVITY, Some(agent), json!({}));
         let key = event_key(&ev).unwrap();
-        assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_none());
+        assert!(buf
+            .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+            .is_none());
     }
     // A third distinct key is handed back untouched…
     let ev = event(AGENT_STREAM_ACTIVITY, Some("ag-3"), json!({}));
     let key = event_key(&ev).unwrap();
-    assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_some());
+    assert!(buf
+        .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+        .is_some());
     // …but a same-key merge still lands (no new entry).
     let ev = event(AGENT_STREAM_ACTIVITY, Some("ag-1"), json!({ "n": 2 }));
     let key = event_key(&ev).unwrap();
-    assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_none());
+    assert!(buf
+        .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+        .is_none());
     let first = buf.pop().unwrap().into_frame("sub-1");
     assert_eq!(frame_data(&first)["n"], json!(2));
 }
@@ -769,7 +797,9 @@ fn push_rejects_beyond_the_byte_bound() {
         json!({ "terminalId": "t-1", "chunk": chunk("0123456789") }),
     );
     let key = event_key(&ev).unwrap();
-    assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_none());
+    assert!(buf
+        .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+        .is_none());
     // A push whose cost would exceed the byte bound is handed back.
     let big = "x".repeat(60);
     let ev = event(
@@ -778,7 +808,9 @@ fn push_rejects_beyond_the_byte_bound() {
         json!({ "terminalId": "t-2", "chunk": chunk(&big) }),
     );
     let key = event_key(&ev).unwrap();
-    assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_some());
+    assert!(buf
+        .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+        .is_some());
     // Popping frees budget; the same push then lands.
     assert!(buf.pop().is_some());
     let ev = event(
@@ -787,7 +819,9 @@ fn push_rejects_beyond_the_byte_bound() {
         json!({ "terminalId": "t-2", "chunk": chunk(&big) }),
     );
     let key = event_key(&ev).unwrap();
-    assert!(buf.push(key.clone(), EventItem::new(&key, ev)).is_none());
+    assert!(buf
+        .push(key.clone(), EventItem::new(&key, Arc::new(ev)))
+        .is_none());
 }
 
 #[tokio::test]
@@ -797,14 +831,14 @@ async fn offer_hands_back_overflow_at_capacity() {
     let mut buf: ConflationBuffer<EventItem> = ConflationBuffer::bounded(1, usize::MAX);
     let ev = event(AGENT_STREAM_ACTIVITY, Some("ag-1"), json!({}));
     let key = event_key(&ev).unwrap();
-    let item = EventItem::new(&key, ev);
+    let item = EventItem::new(&key, Arc::new(ev));
     assert!(matches!(
         offer(&mut buf, key, item, &tx, |i| i.into_frame("sub-1")),
         Enqueue::Buffered
     ));
     let ev = event(AGENT_STREAM_ACTIVITY, Some("ag-2"), json!({ "n": 9 }));
     let key = event_key(&ev).unwrap();
-    let item = EventItem::new(&key, ev);
+    let item = EventItem::new(&key, Arc::new(ev));
     let outcome = offer(&mut buf, key, item, &tx, |i| i.into_frame("sub-1"));
     // The rejected item comes back intact for the caller's blocking path.
     let Enqueue::Overflow(item) = outcome else {
@@ -820,7 +854,49 @@ async fn offer_reports_a_closed_lane() {
     let mut buf: ConflationBuffer<EventItem> = ConflationBuffer::new();
     let ev = event(AGENT_STREAM_ACTIVITY, Some("ag-1"), json!({}));
     let key = event_key(&ev).unwrap();
-    let item = EventItem::new(&key, ev);
+    let item = EventItem::new(&key, Arc::new(ev));
     let outcome = offer(&mut buf, key, item, &tx, |i| i.into_frame("sub-1"));
     assert!(matches!(outcome, Enqueue::Closed));
+}
+
+#[test]
+fn terminal_concat_cow_preserves_other_subscribers_shared_arc_event() {
+    let first = Arc::new(event(
+        TERMINAL_DATA,
+        None,
+        json!({
+            "terminalId": "t-cow",
+            "chunk": chunk("hel"),
+            "daemonBootId": "boot-1",
+            "startOffset": "0",
+            "endOffset": "3",
+        }),
+    ));
+    let second = Arc::new(event(
+        TERMINAL_DATA,
+        None,
+        json!({
+            "terminalId": "t-cow",
+            "chunk": chunk("lo!"),
+            "daemonBootId": "boot-1",
+            "startOffset": "3",
+            "endOffset": "6",
+        }),
+    ));
+    let sibling_second = Arc::clone(&second);
+
+    let key = event_key(&first).unwrap();
+    let mut item = EventItem::new(&key, first);
+    assert!(item.merge(EventItem::new(&key, second)).is_none());
+
+    let frame = item.into_frame("sub-cow");
+    let data = frame_data(&frame);
+    assert_eq!(data["chunk"], json!(chunk("hello!")));
+    assert_eq!(data["startOffset"], json!("0"));
+    assert_eq!(data["endOffset"], json!("6"));
+
+    // Sibling subscriber holding the same Arc<Event> sees its original payload untouched.
+    assert_eq!(sibling_second.data["chunk"], json!(chunk("lo!")));
+    assert_eq!(sibling_second.data["startOffset"], json!("3"));
+    assert_eq!(sibling_second.data["endOffset"], json!("6"));
 }

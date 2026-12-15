@@ -97,7 +97,7 @@ fn link(seq: EventSeq, prev: EventSeq) -> EventLink {
 
 fn local_durable(id: &str, seq: EventSeq, prev: EventSeq) -> Arc<BroadcastEvent> {
     Arc::new(BroadcastEvent::Public(
-        event(id),
+        Arc::new(event(id)),
         Some(link(seq, prev)),
         EnvelopeOrigin::Local,
     ))
@@ -105,7 +105,7 @@ fn local_durable(id: &str, seq: EventSeq, prev: EventSeq) -> Arc<BroadcastEvent>
 
 fn local_transient(id: &str) -> Arc<BroadcastEvent> {
     Arc::new(BroadcastEvent::Public(
-        event(id),
+        Arc::new(event(id)),
         None,
         EnvelopeOrigin::Local,
     ))
@@ -337,7 +337,7 @@ async fn local_only_lanes_never_reach_the_outbound_queue() {
         .local(Arc::new(BroadcastEvent::Lost(1)), &ring, now)
         .is_none());
     let relayed = Arc::new(BroadcastEvent::Public(
-        event("relayed"),
+        Arc::new(event("relayed")),
         None,
         EnvelopeOrigin::Remote(origin("b")),
     ));

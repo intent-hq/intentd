@@ -30,6 +30,7 @@
 //! local/fast clients see zero added latency.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -242,13 +243,14 @@ impl<T: Conflate> ConflationBuffer<T> {
 pub(crate) enum EventItem {
     /// Latest-wins types (`agent:stream:activity`, `file:*`): the newest event
     /// supersedes the pending one.
-    Latest(Event),
+    Latest(Arc<Event>),
     /// `terminal:data`: decoded chunk bytes merged in arrival order. `bytes`
     /// is `None` when the chunk failed to decode — such an entry refuses
     /// merges (frame passes through unmodified, nothing is dropped).
     Terminal {
-        event: Event,
+        event: Arc<Event>,
         bytes: Option<Vec<u8>>,
+        merged: bool,
     },
 }
 
@@ -298,7 +300,7 @@ impl EventItem {
     }
 
     /// Wrap a conflatable bus event for buffering, per its key kind.
-    pub(crate) fn new(key: &Key, event: Event) -> Self {
+    pub(crate) fn new(key: &Key, event: Arc<Event>) -> Self {
         match key {
             Key::Terminal(..) => {
                 let bytes = event
@@ -306,7 +308,11 @@ impl EventItem {
                     .get("chunk")
                     .and_then(Value::as_str)
                     .and_then(|c| BASE64.decode(c).ok());
-                EventItem::Terminal { event, bytes }
+                EventItem::Terminal {
+                    event,
+                    bytes,
+                    merged: false,
+                }
             }
             _ => EventItem::Latest(event),
         }
@@ -317,9 +323,17 @@ impl EventItem {
     pub(crate) fn into_frame(self, subscription_id: &str) -> String {
         match self {
             EventItem::Latest(event) => events::build_event_notification(subscription_id, &event),
-            EventItem::Terminal { mut event, bytes } => {
-                if let (Some(bytes), Some(obj)) = (bytes, event.data.as_object_mut()) {
-                    obj.insert("chunk".to_string(), Value::String(BASE64.encode(bytes)));
+            EventItem::Terminal {
+                mut event,
+                bytes,
+                merged,
+            } => {
+                if merged {
+                    if let (Some(bytes), Some(obj)) =
+                        (bytes, Arc::make_mut(&mut event).data.as_object_mut())
+                    {
+                        obj.insert("chunk".to_string(), Value::String(BASE64.encode(bytes)));
+                    }
                 }
                 events::build_event_notification(subscription_id, &event)
             }
@@ -331,7 +345,7 @@ impl Conflate for EventItem {
     fn cost(&self) -> usize {
         match self {
             EventItem::Latest(event) => approx_size(&event.data),
-            EventItem::Terminal { event, bytes } => match bytes {
+            EventItem::Terminal { event, bytes, .. } => match bytes {
                 Some(bytes) => bytes.len(),
                 None => approx_size(&event.data),
             },
@@ -345,10 +359,15 @@ impl Conflate for EventItem {
                 None
             }
             (
-                EventItem::Terminal { event, bytes },
+                EventItem::Terminal {
+                    event,
+                    bytes,
+                    merged,
+                },
                 EventItem::Terminal {
                     event: new_event,
                     bytes: new_bytes,
+                    ..
                 },
             ) => {
                 let (Some(acc), Some(add)) = (bytes.as_mut(), new_bytes) else {
@@ -357,12 +376,14 @@ impl Conflate for EventItem {
                     return Some(EventItem::Terminal {
                         event: new_event,
                         bytes: None,
+                        merged: false,
                     });
                 };
                 if acc.len() + add.len() > TERMINAL_CONCAT_CAP_BYTES {
                     return Some(EventItem::Terminal {
                         event: new_event,
                         bytes: Some(add),
+                        merged: false,
                     });
                 }
                 let start = match (
@@ -382,18 +403,20 @@ impl Conflate for EventItem {
                         return Some(EventItem::Terminal {
                             event: new_event,
                             bytes: Some(add),
+                            merged: false,
                         })
                     }
                 };
                 acc.extend_from_slice(&add);
                 // The merged frame rides the newest event's envelope
                 // (id/timestamp), carrying all bytes in arrival order.
-                let merged = std::mem::take(bytes);
+                let acc_bytes = std::mem::take(bytes);
                 *event = new_event;
                 if let Some(start) = start {
-                    event.data["startOffset"] = Value::String(start.to_string());
+                    Arc::make_mut(event).data["startOffset"] = Value::String(start.to_string());
                 }
-                *bytes = merged;
+                *bytes = acc_bytes;
+                *merged = true;
                 None
             }
             // Key kinds never mix under one key; refuse defensively.

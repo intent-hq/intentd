@@ -16,7 +16,7 @@ use crate::events::monitor_delivery::{BroadcastEvent, EnvelopeOrigin};
 
 fn durable(id: &str, link: EventLink) -> Arc<BroadcastEvent> {
     Arc::new(BroadcastEvent::Public(
-        event(id),
+        Arc::new(event(id)),
         Some(link),
         EnvelopeOrigin::Local,
     ))
@@ -24,7 +24,7 @@ fn durable(id: &str, link: EventLink) -> Arc<BroadcastEvent> {
 
 fn transient(id: &str) -> Arc<BroadcastEvent> {
     Arc::new(BroadcastEvent::Public(
-        event(id),
+        Arc::new(event(id)),
         None,
         EnvelopeOrigin::Local,
     ))
@@ -58,7 +58,7 @@ fn hub(
             to.receive(
                 &origin,
                 out.oseq,
-                RemoteBody::Event(Box::new(event.clone()), *link),
+                RemoteBody::Event(Box::new((**event).clone()), *link),
             );
         }
     })

@@ -2333,7 +2333,10 @@ impl Services {
                 "context_engine",
                 Arc::new(intent_context::AuggieContextEngine::new()),
             ),
-            live_turns: ProcessLocal::new("live_turns", Arc::new(Mutex::new(HashMap::new()))),
+            live_turns: ProcessLocal::new(
+                "live_turns",
+                Arc::new(std::sync::RwLock::new(HashMap::new())),
+            ),
             context_usages: ProcessLocal::new(
                 "context_usages",
                 Arc::new(Mutex::new(HashMap::new())),

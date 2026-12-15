@@ -2553,19 +2553,19 @@ impl ChannelMembership {
 async fn recv_visible(
     subscription: &mut Subscription,
     membership: &mut Option<ChannelMembership>,
-) -> Option<Vec<Event>> {
+) -> Option<Vec<Arc<Event>>> {
     let Some(ChannelMembership {
         gate,
         events,
         workspace_id,
     }) = membership.as_mut()
     else {
-        return subscription.recv().await;
+        return subscription.recv_shared().await;
     };
     loop {
         tokio::select! {
             biased;
-            maybe = async { events.as_mut().expect("guarded").recv().await },
+            maybe = async { events.as_mut().expect("guarded").recv_shared().await },
                 if events.is_some() =>
             {
                 match maybe {
@@ -2582,7 +2582,7 @@ async fn recv_visible(
                     None => *events = None,
                 }
             },
-            maybe = subscription.recv() => {
+            maybe = subscription.recv_shared() => {
                 let batch = maybe?;
                 let mut visible = Vec::with_capacity(batch.len());
                 for event in batch {

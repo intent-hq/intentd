@@ -9,10 +9,10 @@
 //! `agent:stream:end` is emitted per turn — `complete` and `error` both map to it
 //! (PROTOCOL §7).
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use intent_acp::callback_registration::{CallbackClient, CallbackQuery, CallbackToolRoutes};
@@ -521,6 +521,11 @@ impl ToolTallyCell {
         }
     }
 
+    /// Whether two cells share the same underlying counter allocation.
+    fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// The tally so far, without claiming it.
     #[cfg(test)]
     pub(crate) fn peek(&self) -> ToolCallTally {
@@ -552,10 +557,11 @@ const MAX_IMAGE_REFS_PER_BLOCK: usize = 32;
 /// [`Transcript::into_blocks`] exists only under `#[cfg(test)]`.
 mod transcript {
     use super::{
-        image_dimensions, json, session, text_block_strings, AgentId, Arc, BTreeMap, BTreeSet,
-        CallbackToolRoutes, Cow, HashMap, HashSet, IncomingNotification, LeadingDirectiveFilter,
-        Map, MappedToolCall, MappedUpdate, ProbeContext, ReplayedMessage, Services, SplitPlan,
-        SplitState, ToolTallyCell, UsageCost, Value, WorkspaceId, MAX_IMAGE_REFS_PER_BLOCK,
+        build_pending_block, image_dimensions, json, session, text_block_strings, AgentId, Arc,
+        BTreeMap, BTreeSet, CallbackToolRoutes, Cow, HashMap, HashSet, IncomingNotification,
+        LeadingDirectiveFilter, LiveTurnSlot, Map, MappedToolCall, MappedUpdate, ProbeContext,
+        ReplayedMessage, Services, SplitPlan, SplitState, ToolTallyCell, UsageCost, Value,
+        WorkspaceId, MAX_IMAGE_REFS_PER_BLOCK,
     };
 
     /// Accumulates streamed assistant content into one transcript message per turn,
@@ -577,7 +583,7 @@ mod transcript {
         cursor_tool_names: bool,
         /// Assistant `AgentMessage` id minted at turn start (the block-id prefix).
         message_id: String,
-        blocks: Vec<Value>,
+        blocks: Vec<Arc<Value>>,
         text: String,
         /// Whether the pending [`text`](Self::text) buffer holds reasoning (flushes
         /// as a `thinking` block) rather than assistant text.
@@ -616,6 +622,24 @@ mod transcript {
         /// `media` entries resolved for the PENDING text buffer so far (the union
         /// [`flush_text`](Self::flush_text) stamps onto the block).
         pending_media: BTreeMap<String, (u32, u32)>,
+        /// Cached JSON object form of [`pending_media`](Self::pending_media) shared
+        /// with the live-turn slot so chunk updates never rebuild it.
+        pending_media_arc: Option<Arc<Value>>,
+        /// Monotonic revision bumped whenever [`pending_media_arc`](Self::pending_media_arc)
+        /// changes (starts at 1 so a fresh slot at 0 always syncs).
+        pending_media_rev: u64,
+        /// Monotonic epoch bumped whenever [`blocks`](Self::blocks) is replaced wholesale
+        /// (steer split / rollback; starts at 1 so a fresh slot at 0 always syncs).
+        blocks_epoch: u64,
+        /// Monotonic epoch bumped whenever the open [`text`](Self::text) buffer resets
+        /// (flush / split / rollback; starts at 1 so a fresh slot at 0 always syncs).
+        text_epoch: u64,
+        /// Closed block indices modified in-place (`record_tool` / `mark_prestaged`)
+        /// since the last live-turn sync.
+        dirty_blocks: Vec<usize>,
+        /// Direct handle to this turn's per-agent live-turn slot (from `LiveTurnGuard`)
+        /// so hot-path chunk updates never touch the outer `live_turns` map lock.
+        live_slot: Option<LiveTurnSlot>,
         /// Byte offset into [`text`](Self::text) up to which completed image
         /// references were already consumed (see `scan_image_refs`).
         media_scan_pos: usize,
@@ -712,6 +736,12 @@ mod transcript {
                 probe: None,
                 probe_cache: HashMap::new(),
                 pending_media: BTreeMap::new(),
+                pending_media_arc: None,
+                pending_media_rev: 1,
+                blocks_epoch: 1,
+                text_epoch: 1,
+                dirty_blocks: Vec::new(),
+                live_slot: None,
                 media_scan_pos: 0,
                 media_refs_seen: 0,
                 provider_output_seen: false,
@@ -749,13 +779,86 @@ mod transcript {
             self.blocks.len()
         }
 
+        pub(super) fn attach_live_slot(&mut self, slot: LiveTurnSlot) {
+            self.live_slot = Some(slot);
+        }
+
+        pub(super) fn live_slot(&self) -> Option<&LiveTurnSlot> {
+            self.live_slot.as_ref()
+        }
+
         pub(super) fn block_at(&self, index: usize) -> Option<&Value> {
-            self.blocks.get(index)
+            self.blocks.get(index).map(Arc::as_ref)
+        }
+
+        pub(super) fn block_arc_at(&self, index: usize) -> Arc<Value> {
+            Arc::clone(&self.blocks[index])
+        }
+
+        pub(super) fn blocks_arc_clone(&self) -> Vec<Arc<Value>> {
+            self.blocks.clone()
+        }
+
+        pub(super) fn blocks_epoch(&self) -> u64 {
+            self.blocks_epoch
+        }
+
+        pub(super) fn text_epoch(&self) -> u64 {
+            self.text_epoch
+        }
+
+        pub(super) fn pending_text_str(&self) -> &str {
+            &self.text
+        }
+
+        pub(super) fn is_pending_thought(&self) -> bool {
+            self.pending_thought
+        }
+
+        pub(super) fn pending_media_arc(&self) -> Option<Arc<Value>> {
+            self.pending_media_arc.clone()
+        }
+
+        pub(super) fn pending_media_rev(&self) -> u64 {
+            self.pending_media_rev
+        }
+
+        pub(super) fn drain_dirty_blocks_with(
+            &mut self,
+            mut visit: impl FnMut(usize, &Arc<Value>),
+        ) {
+            let blocks = &self.blocks;
+            for idx in self.dirty_blocks.drain(..) {
+                if let Some(block) = blocks.get(idx) {
+                    visit(idx, block);
+                }
+            }
+        }
+
+        pub(super) fn clear_dirty_blocks(&mut self) {
+            self.dirty_blocks.clear();
+        }
+
+        /// Whether any recorded `tool_use` block lacks a matching `tool_result`
+        /// block (exact `tool_use_index` vs `tool_result_index` difference;
+        /// distinct from `open_tool_calls`, which removes `output: None`
+        /// terminal calls that produce no `tool_result` block).
+        pub(super) fn has_unresolved_tool(&self) -> bool {
+            let unresolved = self.tool_use_index.len() > self.tool_result_index.len();
+            debug_assert_eq!(
+                unresolved,
+                self.tool_use_index
+                    .keys()
+                    .any(|id| !self.tool_result_index.contains_key(id)),
+                "tool_result_index must stay a subset of tool_use_index"
+            );
+            unresolved
         }
 
         pub(super) fn mark_prestaged(&mut self, ordinal: usize, placeholder: Value) {
-            self.blocks[ordinal] = placeholder;
+            self.blocks[ordinal] = Arc::new(placeholder);
             self.prestaged.insert(ordinal);
+            self.dirty_blocks.push(ordinal);
         }
 
         pub(super) fn pending_text_len(&self) -> usize {
@@ -833,7 +936,13 @@ mod transcript {
                 self.pending_media.insert(src.clone(), (width, height));
                 new_entries.insert(src, json!({ "width": width, "height": height }));
             }
-            (!new_entries.is_empty()).then_some(new_entries)
+            if new_entries.is_empty() {
+                None
+            } else {
+                self.pending_media_arc = self.pending_media_json().map(Arc::new);
+                self.pending_media_rev = self.pending_media_rev.wrapping_add(1);
+                Some(new_entries)
+            }
         }
 
         /// The `media` sidecar of the pending text buffer as a JSON object, or
@@ -921,11 +1030,16 @@ mod transcript {
         /// Text the leading-directive filter holds that an interrupt now would
         /// keep. Never part of [`snapshot_blocks`](Self::snapshot_blocks): a
         /// subscriber seeded with it would de-duplicate the later stream wrongly.
-        pub(super) fn held_text(&self) -> Option<String> {
+        pub(super) fn held_text_ref(&self) -> Option<&str> {
             if self.pending_thought {
                 return None;
             }
-            self.leading_directive.held_text().map(str::to_owned)
+            self.leading_directive.held_text()
+        }
+
+        #[cfg(test)]
+        pub(super) fn held_text(&self) -> Option<String> {
+            self.held_text_ref().map(str::to_owned)
         }
 
         pub(super) fn release_held_text(&mut self) -> Option<String> {
@@ -945,7 +1059,7 @@ mod transcript {
             if let Some(obj) = block.as_object_mut() {
                 obj.insert("id".to_string(), Value::String(self.block_id(index)));
             }
-            self.blocks.push(block);
+            self.blocks.push(Arc::new(block));
             index
         }
 
@@ -966,16 +1080,25 @@ mod transcript {
         fn flush_text(&mut self) {
             self.release_held_text();
             self.leading_directive.reset();
-            if !self.text.is_empty() {
+            let had_pending = !self.text.is_empty();
+            if had_pending {
                 let index = self.blocks.len();
                 let id = self.block_id(index);
                 let block_type = self.pending_block_type();
                 let mut block =
                     json!({ "type": block_type, "id": id, "text": std::mem::take(&mut self.text) });
-                if let Some(media) = self.pending_media_json() {
+                if let Some(media) = self.pending_media_arc.take() {
+                    block["media"] = Arc::unwrap_or_clone(media);
+                    self.pending_media_rev = self.pending_media_rev.wrapping_add(1);
+                } else if let Some(media) = self.pending_media_json() {
                     block["media"] = media;
                 }
-                self.blocks.push(block);
+                self.blocks.push(Arc::new(block));
+            } else if self.pending_media_arc.take().is_some() {
+                self.pending_media_rev = self.pending_media_rev.wrapping_add(1);
+            }
+            if had_pending || self.pending_thought {
+                self.text_epoch = self.text_epoch.wrapping_add(1);
             }
             self.pending_thought = false;
             self.pending_media.clear();
@@ -1022,7 +1145,7 @@ mod transcript {
         ) -> Option<RecordedToolBlocks> {
             let use_index = match self.tool_use_index.get(&tc.tool_call_id) {
                 Some(&i) => {
-                    let block = &mut self.blocks[i];
+                    let block = Arc::make_mut(&mut self.blocks[i]);
                     // A non-empty title refreshes the echoed `_acpTitle` (and the
                     // derived name when non-empty); a non-null input replaces the
                     // block input, re-attaching the freshest title.
@@ -1078,6 +1201,7 @@ mod transcript {
                     if let Some(meta) = block.get_mut("metadata").and_then(Value::as_object_mut) {
                         meta.insert("status".to_string(), Value::String(tc.status.to_string()));
                     }
+                    self.dirty_blocks.push(i);
                     i
                 }
                 None if tc.tool_name.trim().is_empty() => return None,
@@ -1087,15 +1211,16 @@ mod transcript {
                     let id = self.block_id(index);
                     // Shared factory (§7.1): keeps the persisted block
                     // byte-identical to the live `chat.subscribe` delta.
-                    self.blocks.push(crate::tool_block::build_tool_use_block(
-                        &id,
-                        &tc.tool_name,
-                        &tc.title,
-                        tc.input.clone(),
-                        &tc.tool_call_id,
-                        tc.tool_kind,
-                        tc.status,
-                    ));
+                    self.blocks
+                        .push(Arc::new(crate::tool_block::build_tool_use_block(
+                            &id,
+                            &tc.tool_name,
+                            &tc.title,
+                            tc.input.clone(),
+                            &tc.tool_call_id,
+                            tc.tool_kind,
+                            tc.status,
+                        )));
                     self.tool_use_index.insert(tc.tool_call_id.clone(), index);
                     index
                 }
@@ -1139,7 +1264,7 @@ mod transcript {
                     let is_error = tc.status == "error";
                     if let Some(&ri) = self.tool_result_index.get(&tc.tool_call_id) {
                         result_index = Some(ri);
-                        if let Some(obj) = self.blocks[ri].as_object_mut() {
+                        if let Some(obj) = Arc::make_mut(&mut self.blocks[ri]).as_object_mut() {
                             obj.insert("output".to_string(), output.clone());
                             obj.insert("is_error".to_string(), Value::Bool(is_error));
                             // 0109: same placeholder invalidation as the input
@@ -1148,17 +1273,18 @@ mod transcript {
                             obj.remove("outputTruncated");
                             obj.remove("outputBytes");
                         }
+                        self.dirty_blocks.push(ri);
                     } else {
                         self.flush_text();
                         let rindex = self.blocks.len();
                         let rid = self.block_id(rindex);
-                        self.blocks.push(json!({
+                        self.blocks.push(Arc::new(json!({
                             "type": "tool_result",
                             "id": rid,
                             "tool_use_id": tc.tool_call_id,
                             "output": output,
                             "is_error": is_error,
-                        }));
+                        })));
                         self.tool_result_index
                             .insert(tc.tool_call_id.clone(), rindex);
                         result_index = Some(rindex);
@@ -1197,17 +1323,18 @@ mod transcript {
                             .flatten()
                         {
                             let id = self.block_id(pi);
-                            self.blocks[pi] =
-                                crate::tool_block::build_proposal_resource_block(&id, &item);
+                            self.blocks[pi] = Arc::new(
+                                crate::tool_block::build_proposal_resource_block(&id, &item),
+                            );
+                            self.dirty_blocks.push(pi);
                             proposal_indices.push(pi);
                         } else {
                             self.flush_text();
                             let pindex = self.blocks.len();
                             let pid = self.block_id(pindex);
-                            self.blocks
-                                .push(crate::tool_block::build_proposal_resource_block(
-                                    &pid, &item,
-                                ));
+                            self.blocks.push(Arc::new(
+                                crate::tool_block::build_proposal_resource_block(&pid, &item),
+                            ));
                             if i == 0 {
                                 self.proposal_index.insert(tc.tool_call_id.clone(), pindex);
                             }
@@ -1283,7 +1410,7 @@ mod transcript {
         /// `AtTurnEnd` attachment draining.
         fn into_blocks_raw(mut self) -> Vec<Value> {
             self.flush_text();
-            self.blocks
+            self.blocks.into_iter().map(Arc::unwrap_or_clone).collect()
         }
 
         #[cfg(test)]
@@ -1352,7 +1479,7 @@ mod transcript {
                     if self.prestaged.contains(&index) && index != kept.len() {
                         plan.payload_moves.push((index, kept.len()));
                     }
-                    kept.push(block);
+                    kept.push(Arc::unwrap_or_clone(block));
                 }
             }
             self.prestaged.clear();
@@ -1372,11 +1499,14 @@ mod transcript {
             }
             for mut block in moved {
                 let id = self.block_id(self.blocks.len());
-                if let Some(obj) = block.as_object_mut() {
+                if let Some(obj) = Arc::make_mut(&mut block).as_object_mut() {
                     obj.insert("id".to_string(), Value::String(id));
                 }
                 self.blocks.push(block);
             }
+            self.blocks_epoch = self.blocks_epoch.wrapping_add(1);
+            self.text_epoch = self.text_epoch.wrapping_add(1);
+            self.dirty_blocks.clear();
             (old_id, kept)
         }
 
@@ -1402,6 +1532,9 @@ mod transcript {
             self.tool_result_index = saved.tool_result_index;
             self.proposal_index = saved.proposal_index;
             self.prestaged = saved.prestaged;
+            self.blocks_epoch = self.blocks_epoch.wrapping_add(1);
+            self.text_epoch = self.text_epoch.wrapping_add(1);
+            self.dirty_blocks.clear();
         }
 
         /// [`split_point`](Self::split_point) then [`split_off_at`](Self::split_off_at).
@@ -1417,19 +1550,21 @@ mod transcript {
         /// would ultimately take).
         /// Used to publish the in-flight partial into the per-agent live-turn slot so
         /// a `chat.subscribe` arriving mid-turn can reconstruct it.
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "materialization parity oracle verified in tests")
+        )]
         pub(super) fn snapshot_blocks(&self) -> Vec<Value> {
-            let mut blocks = self.blocks.clone();
+            let mut blocks: Vec<Value> = self.blocks.iter().map(|b| (**b).clone()).collect();
             if !self.text.is_empty() {
                 let index = blocks.len();
-                let mut block = json!({
-                    "type": self.pending_block_type(),
-                    "id": self.block_id(index),
-                    "text": self.text.clone(),
-                });
-                if let Some(media) = self.pending_media_json() {
-                    block["media"] = media;
-                }
-                blocks.push(block);
+                blocks.push(build_pending_block(
+                    &self.message_id,
+                    index,
+                    self.pending_thought,
+                    self.text.clone(),
+                    self.pending_media_arc.as_deref(),
+                ));
             }
             blocks
         }
@@ -1636,7 +1771,7 @@ struct SplitPlan {
 /// [`Transcript`] state saved across a steer split's write.
 struct SplitState {
     message_id: String,
-    blocks: Vec<Value>,
+    blocks: Vec<Arc<Value>>,
     tool_use_index: HashMap<String, usize>,
     tool_result_index: HashMap<String, usize>,
     proposal_index: HashMap<String, usize>,
@@ -1654,10 +1789,178 @@ pub(crate) struct SplitPrefix {
     pub(crate) payload_moves: Vec<(usize, usize)>,
 }
 
+/// Build the synthetic in-flight `text`/`thinking` block for an open streaming
+/// buffer — shared by [`Transcript::snapshot_blocks`], [`LiveTurn::materialize`],
+/// and [`Services::live_turn_message_block`] so their output is byte-identical.
+fn build_pending_block(
+    message_id: &str,
+    index: usize,
+    pending_thought: bool,
+    text: String,
+    media: Option<&Value>,
+) -> Value {
+    let block_type = if pending_thought { "thinking" } else { "text" };
+    let mut map = serde_json::Map::with_capacity(if media.is_some() { 4 } else { 3 });
+    map.insert("type".to_owned(), Value::String(block_type.to_owned()));
+    map.insert(
+        "id".to_owned(),
+        Value::String(format!("{message_id}:{index}")),
+    );
+    map.insert("text".to_owned(), Value::String(text));
+    if let Some(media) = media {
+        map.insert("media".to_owned(), media.clone());
+    }
+    Value::Object(map)
+}
+
+/// Values displaced from [`LiveTurn`] while holding the per-agent slot lock,
+/// returned so the caller drops them **outside** the lock.
+struct DroppedLiveTurnData {
+    _old_closed: Option<Vec<Arc<Value>>>,
+    _replaced_blocks: Vec<Arc<Value>>,
+    _old_media: Option<Arc<Value>>,
+    _old_held_text: Option<String>,
+    _old_activity_at: String,
+}
+
+/// Materialized snapshot of an agent's live-turn slot, built lazily **outside**
+/// the per-agent lock for full-block readers (`chat.subscribe`,
+/// `agent.getConversation`, `condensed_timeline_ops`, interrupt flush).
 #[derive(Clone)]
-pub(crate) struct LiveTurn {
+pub(crate) struct LiveTurnSnapshot {
     pub(crate) message_id: String,
     pub(crate) blocks: Vec<Value>,
+    /// Whether the snapshot's FINAL text block was still open (mid-stream) at
+    /// capture time — see [`Transcript::final_text_block_open`].
+    pub(crate) final_text_block_open: bool,
+    /// RFC-3339 wall-clock start of the turn, stamped as `turnStartedAt` on
+    /// the row an interrupt flush persists (PROTOCOL §7.4).
+    pub(crate) started_at: String,
+    /// RFC-3339 timestamp of the most recent stream event observed for this turn.
+    pub(crate) last_activity_at: String,
+    pub(crate) flush_pending: bool,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "inspected by flush-failure lifecycle tests")
+    )]
+    pub(crate) flush_failed: bool,
+    pub(crate) pending_prefix: Option<SplitPrefix>,
+    pub(crate) tool_tally: ToolTallyCell,
+    pub(crate) held_text: Option<String>,
+}
+
+impl LiveTurnSnapshot {
+    /// Append [`held_text`](Self::held_text) as the next text block. Held
+    /// text always starts a block, so it never extends an earlier one.
+    fn append_held_text(&mut self) {
+        if let Some(text) = self.held_text.take() {
+            let id = format!("{}:{}", self.message_id, self.blocks.len());
+            self.blocks
+                .push(json!({ "type": "text", "id": id, "text": text }));
+            self.final_text_block_open = true;
+        }
+    }
+}
+
+/// Combined single-lock read of a live turn for `project_lite_with_flags_inner`.
+pub(crate) struct LiveTurnLiteProjection {
+    pub(crate) has_unresolved_tool: bool,
+    pub(crate) last_activity_at: String,
+    pub(crate) text_blocks: Vec<String>,
+    pub(crate) final_text_block_open: bool,
+}
+
+/// Single-block lookup outcome from an in-flight live turn without cloning
+/// sibling blocks.
+pub(crate) enum LiveTurnBlockLookup {
+    /// No live turn exists for `agent_id`, or its `message_id` differs.
+    NoMatchingTurn,
+    /// The live turn's `message_id` matches, but no served block has `block_id`.
+    BlockNotFound { is_qualified_monitor: bool },
+    /// The single requested block (stamped with its served synthetic id if it
+    /// lacked one) plus its turn activity stamp.
+    Found {
+        block: Value,
+        last_activity_at: String,
+        is_qualified_monitor: bool,
+    },
+}
+
+/// Raw handles copied under the per-agent [`LiveTurn`] mutex so full `Value`
+/// cloning happens lazily outside the lock.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "raw snapshot mirrors LiveTurn boolean state flags"
+)]
+struct RawLiveTurnSnapshot {
+    message_id: String,
+    closed_blocks: Vec<Arc<Value>>,
+    pending_text: String,
+    pending_thought: bool,
+    pending_media: Option<Arc<Value>>,
+    final_text_block_open: bool,
+    started_at: String,
+    last_activity_at: String,
+    flush_pending: bool,
+    flush_failed: bool,
+    pending_prefix: Option<SplitPrefix>,
+    tool_tally: ToolTallyCell,
+    held_text: Option<String>,
+}
+
+impl RawLiveTurnSnapshot {
+    fn materialize(self) -> LiveTurnSnapshot {
+        let extra = usize::from(!self.pending_text.is_empty());
+        let mut blocks = Vec::with_capacity(self.closed_blocks.len() + extra);
+        for block in &self.closed_blocks {
+            blocks.push((**block).clone());
+        }
+        if !self.pending_text.is_empty() {
+            let index = blocks.len();
+            blocks.push(build_pending_block(
+                &self.message_id,
+                index,
+                self.pending_thought,
+                self.pending_text,
+                self.pending_media.as_deref(),
+            ));
+        }
+        LiveTurnSnapshot {
+            message_id: self.message_id,
+            blocks,
+            final_text_block_open: self.final_text_block_open,
+            started_at: self.started_at,
+            last_activity_at: self.last_activity_at,
+            flush_pending: self.flush_pending,
+            flush_failed: self.flush_failed,
+            pending_prefix: self.pending_prefix,
+            tool_tally: self.tool_tally,
+            held_text: self.held_text,
+        }
+    }
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "live turn tracks independent streaming and flush lifecycle flags"
+)]
+pub(crate) struct LiveTurn {
+    pub(crate) message_id: String,
+    /// Closed content blocks shared via `Arc<Value>` with [`Transcript`].
+    pub(crate) closed_blocks: Vec<Arc<Value>>,
+    /// Open streaming `text`/`thinking` buffer updated incrementally via `push_str`.
+    pub(crate) pending_text: String,
+    /// Whether [`pending_text`](Self::pending_text) is reasoning (`thinking`).
+    pub(crate) pending_thought: bool,
+    /// Resolved `media` sidecar JSON object for [`pending_text`](Self::pending_text).
+    pub(crate) pending_media: Option<Arc<Value>>,
+    /// Exact `tool_use` vs `tool_result` unresolved state (cached O(1) on tool updates).
+    pub(crate) has_unresolved_tool: bool,
+    /// Sync watermarks matched against [`Transcript`] so hot-path chunk updates
+    /// only append the new text tail without touching `closed_blocks`.
+    blocks_epoch: u64,
+    text_epoch: u64,
+    pending_media_rev: u64,
     /// Whether the snapshot's FINAL text block was still open (mid-stream) at
     /// capture time — see [`Transcript::final_text_block_open`]. Drives
     /// whether the `AgentLite` live-preview derivation clips the trailing
@@ -1711,21 +2014,148 @@ pub(crate) struct LiveTurn {
     /// that flush is the one that appended the row.
     pub(crate) tool_tally: ToolTallyCell,
     /// Assistant text the leading-directive filter still holds
-    /// (intent#10267). Kept out of [`blocks`](Self::blocks), which subscribers
-    /// read; only the interrupt flush appends it.
+    /// (intent#10267). Kept out of [`closed_blocks`](Self::closed_blocks) and
+    /// [`pending_text`](Self::pending_text), which subscribers read; only the
+    /// interrupt flush appends it.
     pub(crate) held_text: Option<String>,
 }
 
 impl LiveTurn {
-    /// Append [`held_text`](Self::held_text) as the next text block. Held
-    /// text always starts a block, so it never extends an earlier one.
-    fn append_held_text(&mut self) {
-        if let Some(text) = self.held_text.take() {
-            let id = format!("{}:{}", self.message_id, self.blocks.len());
-            self.blocks
-                .push(json!({ "type": "text", "id": id, "text": text }));
-            self.final_text_block_open = true;
+    fn has_output(&self) -> bool {
+        !self.closed_blocks.is_empty() || !self.pending_text.is_empty()
+    }
+
+    fn text_blocks(&self) -> Vec<String> {
+        let mut out = text_block_strings(&self.closed_blocks);
+        if !self.pending_text.is_empty() && !self.pending_thought {
+            out.push(self.pending_text.clone());
         }
+        out
+    }
+
+    fn check_and_stamp_activity(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        match self.last_activity_emit {
+            Some(last) if now.duration_since(last) < ACTIVITY_THROTTLE => false,
+            _ => {
+                self.last_activity_emit = Some(now);
+                true
+            }
+        }
+    }
+
+    fn capture_raw(&self) -> RawLiveTurnSnapshot {
+        RawLiveTurnSnapshot {
+            message_id: self.message_id.clone(),
+            closed_blocks: self.closed_blocks.clone(),
+            pending_text: self.pending_text.clone(),
+            pending_thought: self.pending_thought,
+            pending_media: self.pending_media.clone(),
+            final_text_block_open: self.final_text_block_open,
+            started_at: self.started_at.clone(),
+            last_activity_at: self.last_activity_at.clone(),
+            flush_pending: self.flush_pending,
+            flush_failed: self.flush_failed,
+            pending_prefix: self.pending_prefix.clone(),
+            tool_tally: self.tool_tally.clone(),
+            held_text: self.held_text.clone(),
+        }
+    }
+
+    /// Incrementally sync `self` from `transcript`, returning whether an
+    /// `agent:stream:activity` emission is due (when `check_activity` is true)
+    /// plus any displaced allocations to drop outside the mutex.
+    fn sync_from_transcript(
+        &mut self,
+        transcript: &mut Transcript,
+        now_stamp: String,
+        check_activity: bool,
+    ) -> (bool, DroppedLiveTurnData) {
+        let mut old_closed = None;
+        let mut replaced_blocks = Vec::new();
+        let mut old_media = None;
+        let mut old_held_text = None;
+
+        if self.blocks_epoch == transcript.blocks_epoch() {
+            let block_count = transcript.block_count();
+            let closed_len = self.closed_blocks.len();
+            transcript.drain_dirty_blocks_with(|idx, next| {
+                if idx < closed_len && !Arc::ptr_eq(&self.closed_blocks[idx], next) {
+                    replaced_blocks.push(std::mem::replace(
+                        &mut self.closed_blocks[idx],
+                        Arc::clone(next),
+                    ));
+                }
+            });
+            if closed_len < block_count {
+                self.closed_blocks.reserve(block_count - closed_len);
+                for idx in closed_len..block_count {
+                    self.closed_blocks.push(transcript.block_arc_at(idx));
+                }
+            }
+
+            if self.text_epoch == transcript.text_epoch()
+                && self.pending_thought == transcript.is_pending_thought()
+                && self.pending_text.len() <= transcript.pending_text_len()
+            {
+                let tail = &transcript.pending_text_str()[self.pending_text.len()..];
+                if !tail.is_empty() {
+                    self.pending_text.push_str(tail);
+                }
+            } else {
+                self.pending_text.clear();
+                self.pending_text.push_str(transcript.pending_text_str());
+                self.pending_thought = transcript.is_pending_thought();
+                self.text_epoch = transcript.text_epoch();
+            }
+
+            if self.pending_media_rev != transcript.pending_media_rev() {
+                old_media =
+                    std::mem::replace(&mut self.pending_media, transcript.pending_media_arc());
+                self.pending_media_rev = transcript.pending_media_rev();
+            }
+        } else {
+            old_closed = Some(std::mem::replace(
+                &mut self.closed_blocks,
+                transcript.blocks_arc_clone(),
+            ));
+            self.blocks_epoch = transcript.blocks_epoch();
+            transcript.clear_dirty_blocks();
+
+            self.pending_text.clear();
+            self.pending_text.push_str(transcript.pending_text_str());
+            self.pending_thought = transcript.is_pending_thought();
+            self.text_epoch = transcript.text_epoch();
+
+            old_media = std::mem::replace(&mut self.pending_media, transcript.pending_media_arc());
+            self.pending_media_rev = transcript.pending_media_rev();
+        }
+
+        if !self.tool_tally.ptr_eq(&transcript.tool_tally) {
+            self.tool_tally = transcript.tool_tally.clone();
+        }
+        self.has_unresolved_tool = transcript.has_unresolved_tool();
+        self.final_text_block_open = transcript.final_text_block_open();
+        let held = transcript.held_text_ref();
+        if self.held_text.as_deref() != held {
+            old_held_text = std::mem::replace(&mut self.held_text, held.map(str::to_owned));
+        }
+        let old_activity_at = std::mem::replace(&mut self.last_activity_at, now_stamp);
+        let emit_activity = if check_activity {
+            self.check_and_stamp_activity()
+        } else {
+            false
+        };
+        (
+            emit_activity,
+            DroppedLiveTurnData {
+                _old_closed: old_closed,
+                _replaced_blocks: replaced_blocks,
+                _old_media: old_media,
+                _old_held_text: old_held_text,
+                _old_activity_at: old_activity_at,
+            },
+        )
     }
 }
 
@@ -1867,10 +2297,15 @@ impl InterruptedBy {
 /// immediately, then at most one per window.
 pub(crate) const ACTIVITY_THROTTLE: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Per-agent slot handle so a running turn worker updates its own slot without
+/// acquiring the outer `live_turns` map lock.
+pub(crate) type LiveTurnSlot = Arc<Mutex<LiveTurn>>;
+
 /// Per-agent map of live turn slots, shared across [`Services`] clones so the
 /// `chat.subscribe` read door and the [`run_prompt_turn`](Services::run_prompt_turn)
-/// writer observe the same state.
-pub(crate) type LiveTurns = Arc<Mutex<HashMap<AgentId, LiveTurn>>>;
+/// writer observe the same state. Lock hierarchy:
+/// `TurnSlots::held -> outer_map -> inner_slot -> workers`.
+pub(crate) type LiveTurns = Arc<RwLock<HashMap<AgentId, LiveTurnSlot>>>;
 
 /// One agent's context state: the latest ACP `usage_update` occupancy
 /// (intent-hq/intent#3797) and whether its adapter advertised a `compact`
@@ -2199,19 +2634,34 @@ pub(crate) type TurnBookkeeping = Arc<Mutex<HashMap<AgentId, tokio::task::JoinHa
 pub(crate) struct LiveTurnGuard<'a> {
     live_turns: &'a LiveTurns,
     agent_id: AgentId,
+    slot: LiveTurnSlot,
+}
+
+impl LiveTurnGuard<'_> {
+    /// Direct handle to this turn's per-agent slot for hot-path updates.
+    pub(crate) fn slot(&self) -> LiveTurnSlot {
+        Arc::clone(&self.slot)
+    }
 }
 
 impl Drop for LiveTurnGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut slots) = self.live_turns.lock() {
+        let removed = self.live_turns.write().ok().and_then(|mut slots| {
+            let current = slots.get(&self.agent_id)?;
+            // Only remove if the map still holds THIS turn's slot (a newer
+            // turn's `begin_live_turn` may have replaced it).
+            if !Arc::ptr_eq(current, &self.slot) {
+                return None;
+            }
             // A pinned slot is owned by the in-progress interrupt flush; the
             // orphan case the guard exists for (no flush coming — panic, plain
             // abort) is unpinned and still cleared here.
-            if slots.get(&self.agent_id).is_some_and(|s| s.flush_pending) {
-                return;
+            if current.lock().is_ok_and(|s| s.flush_pending) {
+                return None;
             }
-            slots.remove(&self.agent_id);
-        }
+            slots.remove(&self.agent_id)
+        });
+        drop(removed);
     }
 }
 
@@ -2363,9 +2813,10 @@ pub(crate) struct HarnessWakeOutcome {
 
 /// Extract the `type: "text"` block strings from content blocks — the input
 /// shape [`last_response_and_digest_from_blocks`] expects.
-pub(crate) fn text_block_strings(blocks: &[Value]) -> Vec<String> {
+pub(crate) fn text_block_strings<B: Borrow<Value>>(blocks: &[B]) -> Vec<String> {
     blocks
         .iter()
+        .map(Borrow::borrow)
         .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
         .filter_map(|b| b.get("text").and_then(Value::as_str))
         .map(str::to_string)
@@ -3086,10 +3537,11 @@ impl Services {
         message_id: &str,
         started_at: &str,
     ) -> LiveTurnGuard<'_> {
-        self.insert_live_turn(agent_id, message_id, Vec::new(), true, started_at);
+        let slot = self.insert_live_turn(agent_id, message_id, Vec::new(), true, started_at);
         LiveTurnGuard {
             live_turns: &self.live_turns,
             agent_id: agent_id.clone(),
+            slot,
         }
     }
 
@@ -3101,7 +3553,7 @@ impl Services {
     /// to simulate a snapshot whose final text block was closed by a non-text
     /// block boundary.
     pub fn set_live_turn(&self, agent_id: &AgentId, message_id: &str, blocks: Vec<Value>) {
-        self.insert_live_turn(agent_id, message_id, blocks, true, &now_iso());
+        self.replace_or_insert_live_turn(agent_id, message_id, blocks, true, &now_iso());
     }
 
     /// Test seam: [`set_live_turn`](Self::set_live_turn) with the final text
@@ -3114,7 +3566,37 @@ impl Services {
         message_id: &str,
         blocks: Vec<Value>,
     ) {
-        self.insert_live_turn(agent_id, message_id, blocks, false, &now_iso());
+        self.replace_or_insert_live_turn(agent_id, message_id, blocks, false, &now_iso());
+    }
+
+    fn build_live_turn(
+        message_id: &str,
+        blocks: Vec<Value>,
+        final_text_block_open: bool,
+        started_at: &str,
+    ) -> LiveTurn {
+        let has_unresolved_tool = crate::agent_ops::has_unresolved_tool_use(&blocks);
+        let closed_blocks: Vec<Arc<Value>> = blocks.into_iter().map(Arc::new).collect();
+        LiveTurn {
+            message_id: message_id.to_string(),
+            closed_blocks,
+            pending_text: String::new(),
+            pending_thought: false,
+            pending_media: None,
+            has_unresolved_tool,
+            blocks_epoch: 0,
+            text_epoch: 0,
+            pending_media_rev: 0,
+            final_text_block_open,
+            started_at: started_at.to_string(),
+            last_activity_at: now_iso(),
+            last_activity_emit: None,
+            flush_pending: false,
+            flush_failed: false,
+            pending_prefix: None,
+            tool_tally: ToolTallyCell::default(),
+            held_text: None,
+        }
     }
 
     fn insert_live_turn(
@@ -3124,49 +3606,104 @@ impl Services {
         blocks: Vec<Value>,
         final_text_block_open: bool,
         started_at: &str,
-    ) {
-        if let Ok(mut slots) = self.live_turns.lock() {
-            slots.insert(
-                agent_id.clone(),
-                LiveTurn {
-                    message_id: message_id.to_string(),
-                    blocks,
-                    final_text_block_open,
-                    started_at: started_at.to_string(),
-                    last_activity_at: now_iso(),
-                    last_activity_emit: None,
-                    flush_pending: false,
-                    flush_failed: false,
-                    pending_prefix: None,
-                    tool_tally: ToolTallyCell::default(),
-                    held_text: None,
-                },
-            );
-        }
+    ) -> LiveTurnSlot {
+        let slot = Arc::new(Mutex::new(Self::build_live_turn(
+            message_id,
+            blocks,
+            final_text_block_open,
+            started_at,
+        )));
+        let prev = self
+            .live_turns
+            .write()
+            .ok()
+            .and_then(|mut slots| slots.insert(agent_id.clone(), Arc::clone(&slot)));
+        drop(prev);
+        slot
     }
 
-    /// Refresh the agent's live-turn blocks from the current [`Transcript`] (a
-    /// non-consuming [`Transcript::snapshot_blocks`]) and stamp the slot's
-    /// `last_activity_at` (STAB-125). No-op if no slot is open.
-    fn update_live_turn(&self, agent_id: &AgentId, transcript: &Transcript) {
-        if let Ok(mut slots) = self.live_turns.lock() {
-            if let Some(slot) = slots.get_mut(agent_id) {
-                slot.blocks = transcript.snapshot_blocks();
-                slot.held_text = transcript.held_text();
-                slot.final_text_block_open = transcript.final_text_block_open();
-                slot.tool_tally = transcript.tool_tally.clone();
-                slot.last_activity_at = now_iso();
+    fn replace_or_insert_live_turn(
+        &self,
+        agent_id: &AgentId,
+        message_id: &str,
+        blocks: Vec<Value>,
+        final_text_block_open: bool,
+        started_at: &str,
+    ) {
+        let next = Self::build_live_turn(message_id, blocks, final_text_block_open, started_at);
+        let displaced = if let Ok(mut slots) = self.live_turns.write() {
+            if let Some(existing) = slots.get(agent_id) {
+                existing
+                    .lock()
+                    .ok()
+                    .map(|mut live| std::mem::replace(&mut *live, next))
+            } else {
+                slots.insert(agent_id.clone(), Arc::new(Mutex::new(next)));
+                None
             }
+        } else {
+            None
+        };
+        drop(displaced);
+    }
+
+    fn live_turn_slot(&self, agent_id: &AgentId) -> Option<LiveTurnSlot> {
+        self.live_turns.read().ok()?.get(agent_id).cloned()
+    }
+
+    fn resolve_live_turn_slot(
+        &self,
+        agent_id: &AgentId,
+        transcript: &Transcript,
+    ) -> Option<LiveTurnSlot> {
+        if let Some(slot) = transcript.live_slot() {
+            return Some(Arc::clone(slot));
         }
+        self.live_turn_slot(agent_id)
+    }
+
+    /// Incrementally refresh the agent's live-turn slot from `transcript`
+    /// without touching the outer `live_turns` map lock when `transcript` holds
+    /// its direct slot handle. Optionally evaluates the per-agent
+    /// `agent:stream:activity` throttle under the same single lock acquisition.
+    /// Drops all displaced allocations outside the mutex.
+    fn sync_live_turn(
+        &self,
+        agent_id: &AgentId,
+        transcript: &mut Transcript,
+        check_activity: bool,
+    ) -> bool {
+        let Some(slot) = self.resolve_live_turn_slot(agent_id, transcript) else {
+            transcript.clear_dirty_blocks();
+            return false;
+        };
+        let now_stamp = now_iso();
+        let (emit_activity, dropped) = {
+            let Ok(mut live) = slot.lock() else {
+                return false;
+            };
+            live.sync_from_transcript(transcript, now_stamp, check_activity)
+        };
+        drop(dropped);
+        emit_activity
+    }
+
+    /// Refresh the agent's live-turn blocks from the current [`Transcript`] and
+    /// stamp the slot's `last_activity_at` (STAB-125). No-op if no slot is open.
+    fn update_live_turn(&self, agent_id: &AgentId, transcript: &mut Transcript) {
+        let _ = self.sync_live_turn(agent_id, transcript, false);
     }
 
     /// Clear an agent's live-turn slot unconditionally — the interrupt flush's
     /// own release (it owns the pin it clears) and the test seam. The
     /// [`LiveTurnGuard`] also clears on drop for the interrupt/abort path.
     pub fn clear_live_turn(&self, agent_id: &AgentId) {
-        if let Ok(mut slots) = self.live_turns.lock() {
-            slots.remove(agent_id);
-        }
+        let removed = self
+            .live_turns
+            .write()
+            .ok()
+            .and_then(|mut slots| slots.remove(agent_id));
+        drop(removed);
     }
 
     /// Record the latest context-window occupancy reported by an ACP
@@ -3611,12 +4148,16 @@ impl Services {
     /// blocks flush as the marker row, and a completion that DID persist a full
     /// row is absorbed by the flush's `agent_message.id` UNIQUE collision path.
     pub(crate) fn clear_unpinned_live_turn(&self, agent_id: &AgentId) {
-        if let Ok(mut slots) = self.live_turns.lock() {
-            if slots.get(agent_id).is_some_and(|s| s.flush_pending) {
-                return;
+        let removed = self.live_turns.write().ok().and_then(|mut slots| {
+            let pinned = slots
+                .get(agent_id)
+                .is_some_and(|slot| slot.lock().is_ok_and(|s| s.flush_pending));
+            if pinned {
+                return None;
             }
-            slots.remove(agent_id);
-        }
+            slots.remove(agent_id)
+        });
+        drop(removed);
     }
 
     /// Clear an agent's live-turn slot at a new turn's CLAIM (monorepo#2138),
@@ -3640,15 +4181,17 @@ impl Services {
     /// monorepo#2104 exists to make visible, would sail into the next turn and
     /// be gilded as streaming again.
     pub(crate) fn clear_live_turn_unless_flush_in_flight(&self, agent_id: &AgentId) {
-        if let Ok(mut slots) = self.live_turns.lock() {
-            if slots
-                .get(agent_id)
-                .is_some_and(|s| s.flush_pending && !s.flush_failed)
-            {
-                return;
+        let removed = self.live_turns.write().ok().and_then(|mut slots| {
+            let in_flight = slots.get(agent_id).is_some_and(|slot| {
+                slot.lock()
+                    .is_ok_and(|s| s.flush_pending && !s.flush_failed)
+            });
+            if in_flight {
+                return None;
             }
-            slots.remove(agent_id);
-        }
+            slots.remove(agent_id)
+        });
+        drop(removed);
     }
 
     /// Record that the owning flush ran and could not persist, so the slot it
@@ -3657,9 +4200,11 @@ impl Services {
     /// [`clear_live_turn_unless_flush_in_flight`](Self::clear_live_turn_unless_flush_in_flight).
     /// Leaves the pin and the content untouched.
     fn mark_live_turn_flush_failed(&self, agent_id: &AgentId) {
-        if let Ok(mut slots) = self.live_turns.lock() {
-            if let Some(slot) = slots.get_mut(agent_id) {
-                slot.flush_failed = true;
+        if let Ok(slots) = self.live_turns.read() {
+            if let Some(slot) = slots.get(agent_id) {
+                if let Ok(mut live) = slot.lock() {
+                    live.flush_failed = true;
+                }
             }
         }
     }
@@ -3671,26 +4216,59 @@ impl Services {
     /// immediate, subsequent ones are at most one per window. The state lives
     /// in the live-turn slot, so it resets when the slot clears on stream
     /// end/failure/abort. `false` with no slot open (no turn to signal for).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "hot path folds activity throttling into sync_live_turn; tested directly"
+        )
+    )]
     pub(crate) fn should_emit_activity(&self, agent_id: &AgentId) -> bool {
-        let Ok(mut slots) = self.live_turns.lock() else {
+        let Some(slot) = self.live_turn_slot(agent_id) else {
             return false;
         };
-        let Some(slot) = slots.get_mut(agent_id) else {
+        let Ok(mut live) = slot.lock() else {
             return false;
         };
-        let now = std::time::Instant::now();
-        match slot.last_activity_emit {
-            Some(last) if now.duration_since(last) < ACTIVITY_THROTTLE => false,
-            _ => {
-                slot.last_activity_emit = Some(now);
-                true
-            }
-        }
+        live.check_and_stamp_activity()
     }
 
-    /// Read an agent's in-flight turn slot, if a turn is currently streaming.
-    pub(crate) fn live_turn(&self, agent_id: &AgentId) -> Option<LiveTurn> {
-        self.live_turns.lock().ok()?.get(agent_id).cloned()
+    /// Read an agent's in-flight turn slot, materializing `blocks: Vec<Value>`
+    /// lazily **outside** the per-agent mutex.
+    pub(crate) fn live_turn(&self, agent_id: &AgentId) -> Option<LiveTurnSnapshot> {
+        let slot = self.live_turn_slot(agent_id)?;
+        let raw = {
+            let live = slot.lock().ok()?;
+            live.capture_raw()
+        };
+        Some(raw.materialize())
+    }
+
+    /// Whether an agent currently has an open live-turn slot (O(1), zero clones).
+    pub(crate) fn has_live_turn(&self, agent_id: &AgentId) -> bool {
+        self.live_turns
+            .read()
+            .ok()
+            .is_some_and(|slots| slots.contains_key(agent_id))
+    }
+
+    /// Whether an agent has an open live-turn slot and whether that slot carries
+    /// any output blocks or pending text (`None` if no slot is open). Zero clones.
+    pub(crate) fn live_turn_has_output(&self, agent_id: &AgentId) -> Option<bool> {
+        let slot = self.live_turn_slot(agent_id)?;
+        let live = slot.lock().ok()?;
+        Some(live.has_output())
+    }
+
+    /// Cached O(1) unresolved-tool check for an agent's live turn without cloning
+    /// any blocks.
+    pub(crate) fn live_turn_has_unresolved_tool_flag(&self, agent_id: &AgentId) -> bool {
+        let Some(slot) = self.live_turn_slot(agent_id) else {
+            return false;
+        };
+        slot.lock()
+            .ok()
+            .is_some_and(|live| live.has_unresolved_tool)
     }
 
     /// Pin an agent's in-flight turn slot (monorepo#2056): the
@@ -3718,35 +4296,205 @@ impl Services {
     /// and never outlives the turn: the next turn's
     /// [`begin_live_turn`](Self::begin_live_turn) replaces the slot wholesale.
     pub(crate) fn pin_live_turn(&self, agent_id: &AgentId) -> bool {
-        let Ok(mut slots) = self.live_turns.lock() else {
+        // Hold `outer_map.read()` while locking `inner_slot` so pinning is
+        // strictly atomic against `clear_unpinned_live_turn` / `LiveTurnGuard::drop`
+        // (which acquire `outer_map.write()` -> `inner_slot.lock()`).
+        let Ok(slots) = self.live_turns.read() else {
             return false;
         };
-        let Some(slot) = slots.get_mut(agent_id) else {
+        let Some(slot) = slots.get(agent_id) else {
             return false;
         };
-        slot.flush_pending = true;
+        let Ok(mut live) = slot.lock() else {
+            return false;
+        };
+        live.flush_pending = true;
         // A fresh pin means a fresh flush attempt is in flight, so an
         // earlier give-up no longer describes this slot: re-pinning a
         // slot a previous flush abandoned (a later teardown, e.g.
         // shutdown, reaching the same stranded content) gives it a real
         // second chance at persisting, and must not leave it looking
         // abandoned to `try_begin` in the meantime.
-        slot.flush_failed = false;
+        live.flush_failed = false;
         true
     }
 
-    /// Read just the text of the live-turn slot's `type: "text"` blocks
-    /// (plus the slot's final-text-block-open flag) without cloning the full
-    /// slot — the `AgentLite` preview overlay only needs the text strings, so
-    /// `tool_use`/`tool_result` payloads (which can be large mid-turn) stay
-    /// untouched under the lock. `None` when no slot is open;
-    /// `Some((vec![], _))` when a slot is open but has no text blocks yet.
-    pub(crate) fn live_turn_text_blocks(&self, agent_id: &AgentId) -> Option<(Vec<String>, bool)> {
-        self.live_turns
-            .lock()
-            .ok()?
-            .get(agent_id)
-            .map(|live| (text_block_strings(&live.blocks), live.final_text_block_open))
+    /// Single-lock read of all fields `project_lite_with_flags_inner` needs from
+    /// an agent's live turn (replaces 3 separate lock acquisitions).
+    pub(crate) fn live_turn_lite_projection(
+        &self,
+        agent_id: &AgentId,
+    ) -> Option<LiveTurnLiteProjection> {
+        let slot = self.live_turn_slot(agent_id)?;
+        let live = slot.lock().ok()?;
+        Some(LiveTurnLiteProjection {
+            has_unresolved_tool: live.has_unresolved_tool,
+            last_activity_at: live.last_activity_at.clone(),
+            text_blocks: live.text_blocks(),
+            final_text_block_open: live.final_text_block_open,
+        })
+    }
+
+    /// Extract only the target `block_id` from an in-flight live turn matching
+    /// `message_id`, without cloning sibling blocks. The single matching `Value`
+    /// is materialized outside the per-agent mutex.
+    pub(crate) fn live_turn_message_block(
+        &self,
+        agent_id: &AgentId,
+        message_id: &str,
+        block_id: &str,
+    ) -> LiveTurnBlockLookup {
+        enum MatchHit {
+            Closed {
+                block: Arc<Value>,
+                synthetic_id: Option<String>,
+                last_activity_at: String,
+                is_qualified_monitor: bool,
+            },
+            Pending {
+                message_id: String,
+                index: usize,
+                pending_thought: bool,
+                pending_text: String,
+                pending_media: Option<Arc<Value>>,
+                last_activity_at: String,
+                is_qualified_monitor: bool,
+            },
+            NotFound {
+                is_qualified_monitor: bool,
+            },
+        }
+
+        let Some(slot) = self.live_turn_slot(agent_id) else {
+            return LiveTurnBlockLookup::NoMatchingTurn;
+        };
+        let hit = {
+            let Ok(live) = slot.lock() else {
+                return LiveTurnBlockLookup::NoMatchingTurn;
+            };
+            if live.message_id != message_id {
+                return LiveTurnBlockLookup::NoMatchingTurn;
+            }
+            let is_qualified_monitor = live
+                .closed_blocks
+                .iter()
+                .any(|b| crate::agent_ops::is_qualified_monitor_metadata(b.get("messageMetadata")));
+            let anonymous_ids: HashSet<&str> = live
+                .closed_blocks
+                .iter()
+                .filter(|b| crate::agent_ops::is_anonymous_tool_use_block(b))
+                .filter_map(|b| b.get("toolCallId").and_then(Value::as_str))
+                .collect();
+            let mut served_index = 0usize;
+            let mut found = None;
+            for block in &live.closed_blocks {
+                let stripped = match block.get("type").and_then(Value::as_str) {
+                    Some("tool_use") => crate::agent_ops::is_anonymous_tool_use_block(block),
+                    Some("tool_result") => block
+                        .get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| anonymous_ids.contains(id)),
+                    _ => false,
+                };
+                if stripped {
+                    continue;
+                }
+                let persisted_id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty());
+                let matches = match persisted_id {
+                    Some(id) => id == block_id,
+                    None => {
+                        block_id
+                            .strip_prefix(message_id)
+                            .and_then(|rest| rest.strip_prefix(':'))
+                            .and_then(|idx| idx.parse::<usize>().ok())
+                            == Some(served_index)
+                    }
+                };
+                if matches {
+                    found = Some(MatchHit::Closed {
+                        block: Arc::clone(block),
+                        synthetic_id: persisted_id
+                            .is_none()
+                            .then(|| format!("{message_id}:{served_index}")),
+                        last_activity_at: live.last_activity_at.clone(),
+                        is_qualified_monitor,
+                    });
+                    break;
+                }
+                served_index += 1;
+            }
+            if let Some(hit) = found {
+                hit
+            } else if !live.pending_text.is_empty()
+                && block_id
+                    .strip_prefix(message_id)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                    .and_then(|idx| idx.parse::<usize>().ok())
+                    == Some(live.closed_blocks.len())
+            {
+                MatchHit::Pending {
+                    message_id: live.message_id.clone(),
+                    index: live.closed_blocks.len(),
+                    pending_thought: live.pending_thought,
+                    pending_text: live.pending_text.clone(),
+                    pending_media: live.pending_media.clone(),
+                    last_activity_at: live.last_activity_at.clone(),
+                    is_qualified_monitor,
+                }
+            } else {
+                MatchHit::NotFound {
+                    is_qualified_monitor,
+                }
+            }
+        };
+
+        match hit {
+            MatchHit::Closed {
+                block,
+                synthetic_id,
+                last_activity_at,
+                is_qualified_monitor,
+            } => {
+                let mut value = (*block).clone();
+                if let Some(id) = synthetic_id {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("id".to_string(), Value::String(id));
+                    }
+                }
+                LiveTurnBlockLookup::Found {
+                    block: value,
+                    last_activity_at,
+                    is_qualified_monitor,
+                }
+            }
+            MatchHit::Pending {
+                message_id,
+                index,
+                pending_thought,
+                pending_text,
+                pending_media,
+                last_activity_at,
+                is_qualified_monitor,
+            } => LiveTurnBlockLookup::Found {
+                block: build_pending_block(
+                    &message_id,
+                    index,
+                    pending_thought,
+                    pending_text,
+                    pending_media.as_deref(),
+                ),
+                last_activity_at,
+                is_qualified_monitor,
+            },
+            MatchHit::NotFound {
+                is_qualified_monitor,
+            } => LiveTurnBlockLookup::BlockNotFound {
+                is_qualified_monitor,
+            },
+        }
     }
 
     /// Read just the live-turn slot's `last_activity_at` stamp (STAB-125)
@@ -3754,11 +4502,9 @@ impl Services {
     /// (`agent.get`/`agent.list`/`agent.getConversation`/snapshot overlay) poll
     /// this while a potentially large response is mid-stream.
     pub(crate) fn live_turn_activity_at(&self, agent_id: &AgentId) -> Option<String> {
-        self.live_turns
-            .lock()
-            .ok()?
-            .get(agent_id)
-            .map(|live| live.last_activity_at.clone())
+        let slot = self.live_turn_slot(agent_id)?;
+        let live = slot.lock().ok()?;
+        Some(live.last_activity_at.clone())
     }
 
     /// Flush the CURRENT content of an agent's pinned live-turn slot — the
@@ -3859,7 +4605,7 @@ impl Services {
     pub(crate) async fn flush_partial_turn_on_interruption(
         &self,
         agent_id: &AgentId,
-        live: LiveTurn,
+        live: LiveTurnSnapshot,
         reason: InterruptReason,
         interrupted_by: Option<&InterruptedBy>,
         owns_slot: bool,
@@ -5170,7 +5916,8 @@ impl Services {
         // reconstruct the partial message (CS-0 D5). The guard clears the slot on
         // ANY exit — including the interrupt/abort path that drops this worker
         // before `stream:end` — so subscribers never see a stale in-flight turn.
-        let _live_guard = self.begin_live_turn(agent_id, &message_id, &turn_started_at);
+        let live_guard = self.begin_live_turn(agent_id, &message_id, &turn_started_at);
+        transcript.attach_live_slot(live_guard.slot());
         // Activity tracker for idle-based timeout: reset on every notification,
         // and shared with any concurrent-prompt steer via `steer_turn`.
         let activity = session::ActivityTracker::new();
@@ -6703,13 +7450,12 @@ impl Services {
         let correlation_id = message_id.clone();
         let block_count = blocks.len();
         let preview_text_blocks = text_block_strings(&blocks);
-        let live = LiveTurn {
+        let live = LiveTurnSnapshot {
             message_id,
             blocks,
             final_text_block_open: false,
             started_at,
             last_activity_at: now_iso(),
-            last_activity_emit: None,
             flush_pending: false,
             flush_failed: false,
             pending_prefix: None,
@@ -6845,13 +7591,12 @@ impl Services {
         // an UNPINNED one: this path flushes caller-held content, it does not
         // own the agent's slot, and a pin there belongs to a concurrent
         // teardown whose flush absorbs the resulting UNIQUE collision).
-        let live = LiveTurn {
+        let live = LiveTurnSnapshot {
             message_id,
             blocks,
             final_text_block_open: false,
             started_at,
             last_activity_at: now_iso(),
-            last_activity_emit: None,
             flush_pending: false,
             flush_failed: false,
             pending_prefix: None,
@@ -7048,7 +7793,8 @@ impl Services {
         // Live-turn slot + abort-safe guard, same contract as a prompt turn:
         // a `chat.subscribe` arriving mid-wake reconstructs the partial
         // message, and an abort (preempting prompt / stop) clears the slot.
-        let _live_guard = self.begin_live_turn(agent_id, &message_id, &turn_started_at);
+        let live_guard = self.begin_live_turn(agent_id, &message_id, &turn_started_at);
+        transcript.attach_live_slot(live_guard.slot());
         self.publish_agent_event(
             workspace_id,
             agent_id,
@@ -7983,28 +8729,32 @@ impl Services {
         // Hand the live slot to the continued row BEFORE the write, with the
         // closed row as its pending prefix: a Stop that aborts this worker at
         // any point lets the interrupt flush store both, in order.
-        let handed_over = self.live_turns.lock().is_ok_and(|mut slots| {
-            let Some(slot) = slots.get_mut(agent_id) else {
-                return true;
-            };
-            if slot.flush_pending {
-                return false;
+        let live_slot = self.resolve_live_turn_slot(agent_id, transcript);
+        let (handed_over, dropped) = if let Some(slot) = &live_slot {
+            let now_stamp = now_iso();
+            if let Ok(mut live) = slot.lock() {
+                if live.flush_pending {
+                    (false, None)
+                } else {
+                    live.message_id.clone_from(&next_id);
+                    let (_, dropped) = live.sync_from_transcript(transcript, now_stamp, false);
+                    live.started_at.clone_from(&split_at);
+                    live.pending_prefix = (!blocks.is_empty()).then(|| SplitPrefix {
+                        message_id: message_id.clone(),
+                        blocks: blocks.clone(),
+                        metadata: metadata.clone(),
+                        created_at: split_at.clone(),
+                        payload_moves: payload_moves.clone(),
+                    });
+                    (true, Some(dropped))
+                }
+            } else {
+                (false, None)
             }
-            slot.message_id.clone_from(&next_id);
-            slot.blocks = transcript.snapshot_blocks();
-            slot.held_text = transcript.held_text();
-            slot.final_text_block_open = transcript.final_text_block_open();
-            slot.started_at.clone_from(&split_at);
-            slot.last_activity_at = now_iso();
-            slot.pending_prefix = (!blocks.is_empty()).then(|| SplitPrefix {
-                message_id: message_id.clone(),
-                blocks: blocks.clone(),
-                metadata: metadata.clone(),
-                created_at: split_at.clone(),
-                payload_moves: payload_moves.clone(),
-            });
-            true
-        });
+        } else {
+            (true, None)
+        };
+        drop(dropped);
         if !handed_over {
             transcript.restore_split(saved);
             return false;
@@ -8029,29 +8779,32 @@ impl Services {
                     tracing::warn!(agent = %agent_id, message_id = %message_id, error = %e, "steer: failed to persist the output before the steer; the turn keeps one assistant row");
                     let started_at = segment_started_at.clone();
                     transcript.restore_split(saved);
-                    if let Ok(mut slots) = self.live_turns.lock() {
-                        if let Some(slot) = slots.get_mut(agent_id) {
-                            if !slot.flush_pending {
-                                slot.message_id = message_id;
-                                slot.blocks = transcript.snapshot_blocks();
-                                slot.held_text = transcript.held_text();
-                                slot.final_text_block_open = transcript.final_text_block_open();
-                                slot.started_at = started_at;
-                                slot.pending_prefix = None;
-                            }
+                    let rollback_dropped = live_slot.as_ref().and_then(|slot| {
+                        let mut live = slot.lock().ok()?;
+                        if live.flush_pending {
+                            return None;
                         }
-                    }
+                        live.message_id = message_id;
+                        let keep_activity = live.last_activity_at.clone();
+                        let (_, dropped) =
+                            live.sync_from_transcript(transcript, keep_activity, false);
+                        live.started_at = started_at;
+                        let old_prefix = live.pending_prefix.take();
+                        Some((dropped, old_prefix))
+                    });
+                    drop(rollback_dropped);
                     return false;
                 }
             }
         };
-        if let Ok(mut slots) = self.live_turns.lock() {
-            if let Some(slot) = slots.get_mut(agent_id) {
-                if !slot.flush_pending {
-                    slot.pending_prefix = None;
-                }
+        let old_prefix = live_slot.as_ref().and_then(|slot| {
+            let mut live = slot.lock().ok()?;
+            if live.flush_pending {
+                return None;
             }
-        }
+            live.pending_prefix.take()
+        });
+        drop(old_prefix);
         trace_stream_correlation_mapping(&next_id, turn_id);
         *segment_started_at = split_at;
         let Some(message) = message else {
@@ -8181,16 +8934,21 @@ impl Services {
         }
     }
 
-    /// Publish one accumulated chunk: the internal `chat:stream:delta` (§7.1)
-    /// and the throttled external `agent:stream:activity` (§7).
+    /// Publish one accumulated chunk: sync the per-agent live-turn slot and
+    /// evaluate the activity throttle in one lock acquisition, then emit the
+    /// internal `chat:stream:delta` (§7.1) and throttled external
+    /// `agent:stream:activity` (§7).
     async fn publish_chunk_events(
         &self,
         workspace_id: &WorkspaceId,
         agent_id: &AgentId,
-        transcript: &Transcript,
+        transcript: &mut Transcript,
         chunk: ChunkEvent<'_>,
     ) {
-        let message_id = transcript.message_id();
+        let message_id = transcript.message_id().to_string();
+        // Sync the per-agent live-turn slot and check activity throttling in
+        // one lock acquisition (zero outer-map lock when attached).
+        let emit_activity = self.sync_live_turn(agent_id, transcript, true);
         // Internal chat-channel delta (§7.1): the full content-bearing
         // payload the per-agent `chat.subscribe` forwarder accumulates
         // into block deltas (D4 block identity kept).
@@ -8220,7 +8978,7 @@ impl Services {
         // server-derived live preview (`lastAgentResponse` / `digest`
         // from the streamed-so-far text) so watched-agent rows update
         // push-style without a refetch.
-        if self.should_emit_activity(agent_id) {
+        if emit_activity {
             let mut activity_data = json!({
                 "agentId": agent_id.0,
                 "messageId": message_id,
@@ -8375,7 +9133,6 @@ impl Services {
                         },
                     )
                     .await;
-                    self.update_live_turn(agent_id, transcript);
                     return true;
                 };
                 self.publish_chunk_events(
@@ -8391,6 +9148,7 @@ impl Services {
                     },
                 )
                 .await;
+                return true;
             }
             MappedUpdate::Notice(notice) => {
                 log_provider_notice(
@@ -8579,6 +9337,10 @@ impl Services {
                     )
                     .await;
                 }
+                // Sync any prestaged placeholder (or the non-terminal tool
+                // update) and evaluate the per-agent activity throttle in a
+                // single lock acquisition.
+                let emit_activity = self.sync_live_turn(agent_id, transcript, true);
                 // External activity signal (§7): tool calls keep the liveness
                 // tick (and the pushed preview) alive through tool-heavy
                 // stretches where no assistant text streams — otherwise a
@@ -8587,7 +9349,7 @@ impl Services {
                 // throttle window with the chunk arm, so a turn mixing text
                 // and tool calls still emits at most one activity per second.
                 // Adds `lastToolUse` describing the call just recorded.
-                if self.should_emit_activity(agent_id) {
+                if emit_activity {
                     let mut activity_data = json!({
                         "agentId": agent_id.0,
                         "messageId": message_id,
@@ -8611,9 +9373,6 @@ impl Services {
                 }
             }
         }
-        // Refresh the live-turn slot with the partial transcript so a mid-turn
-        // `chat.subscribe` snapshot reflects content streamed so far (CS-0 D5).
-        self.update_live_turn(agent_id, transcript);
         true
     }
 
