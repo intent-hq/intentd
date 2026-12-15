@@ -1033,7 +1033,7 @@ async fn workspace_create_pull_source_branch_updates_in_place_repo_and_reports_p
 }
 
 #[intent_test_macros::daemon_test]
-async fn workspace_create_orchestrator_machine_home_falls_back_on_32603_and_exists_false() {
+async fn workspace_create_orchestrator_machine_home_short_circuits_local_attachments() {
     let remote = Arc::new(FakeRemote {
         cloud_home: false,
         ..Default::default()
@@ -1077,17 +1077,17 @@ async fn workspace_create_orchestrator_machine_home_falls_back_on_32603_and_exis
         .as_str()
         .expect("attachmentId");
 
-    // Machine home has node_id == Some("node-1"): home returns -32603 for
-    // file.read/file.readChunk/file.stat, { exists: false } for file.exists,
-    // and -32602 for file.getAttachmentInfo — every one must fall back to None
-    // (orchestrator local copy).
+    // Machine home has node_id == Some("node-1"), and the orchestrator already
+    // holds the attachment locally: all read-only attachment calls must
+    // short-circuit directly to None (local orchestrator copy) without sending
+    // any home_call to the remote runner.
     for method in ["file.read", "file.readChunk", "file.stat", "file.exists"] {
         let mut params = Map::new();
         params.insert("workspaceId".into(), json!(res.workspace.id.0));
         params.insert("path".into(), json!(".intent/attachments/spec.txt"));
         assert!(
             fx.svc.home_route(method, &params).await.is_none(),
-            "{method} on machine home missing attachment must fall back to orchestrator"
+            "{method} on machine home with local attachment must short-circuit to orchestrator"
         );
     }
     let mut info_params = Map::new();
@@ -1098,9 +1098,13 @@ async fn workspace_create_orchestrator_machine_home_falls_back_on_32603_and_exis
             .home_route("file.getAttachmentInfo", &info_params)
             .await
             .is_none(),
-        "file.getAttachmentInfo on machine home missing row must fall back to orchestrator"
+        "file.getAttachmentInfo on machine home with local attachment must short-circuit to orchestrator"
     );
-    assert_eq!(remote.home_calls.lock().unwrap().len(), 5);
+    assert!(
+        remote.home_calls.lock().unwrap().is_empty(),
+        "expected zero home calls when orchestrator holds attachment locally, got {:?}",
+        remote.home_calls.lock().unwrap()
+    );
 }
 
 #[intent_test_macros::daemon_test]

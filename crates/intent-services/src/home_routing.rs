@@ -282,6 +282,69 @@ fn names_checkout(worktree: &Path, params: &Map<String, Value>) -> bool {
     }
 }
 
+fn has_git_root_id(params: &Map<String, Value>) -> bool {
+    params
+        .get("gitRootId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty())
+}
+
+/// Resolve `raw` to a confined file directly inside `worktree/.intent/attachments/`.
+fn resolve_local_attachment_path(worktree: &Path, raw: &str) -> Option<PathBuf> {
+    let rel = checkout_relative(worktree, raw.trim())?;
+    let under_attachments = Path::new(&rel)
+        .strip_prefix(crate::file_ops::ATTACHMENTS_DIR)
+        .is_ok_and(|rest| {
+            rest.components().count() == 1
+                && rest
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+        });
+    if !under_attachments {
+        return None;
+    }
+    let root = worktree.to_string_lossy();
+    crate::file_ops::resolve_within(&root, &rel).ok()
+}
+
+async fn local_attachment_file_exists(worktree: &Path, raw: &str) -> bool {
+    let Some(target) = resolve_local_attachment_path(worktree, raw) else {
+        return false;
+    };
+    tokio::fs::metadata(&target)
+        .await
+        .is_ok_and(|meta| meta.is_file())
+}
+
+/// Collect any orchestrator-mirrored attachment copies targeted by a home
+/// mutation so they can be removed once the home mutation succeeds.
+fn local_attachment_eviction_targets(
+    worktree: &Path,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Vec<PathBuf> {
+    let keys: &[&str] = match method {
+        "file.delete" | "file.write" => &["path", "filePath"],
+        "file.rename" => &["oldPath", "newPath"],
+        _ => return Vec::new(),
+    };
+    let mut targets = Vec::new();
+    for key in keys {
+        let Some(raw) = params
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            continue;
+        };
+        if let Some(target) = resolve_local_attachment_path(worktree, raw) {
+            targets.push(target);
+        }
+    }
+    targets
+}
+
 impl Services {
     /// On a machine, run the home call `call` until it ends, or until
     /// `stop` turns `true` (the backend sent `homeCallCancel`): a search the
@@ -434,15 +497,14 @@ impl Services {
         if REPO_PATH_METHODS.contains(&method) && !names_checkout(&worktree, params) {
             return Ok(None);
         }
-        // Creation attachments on an orchestrator are stored locally on the
-        // orchestrator so `workspace.create` never stalls waiting for a cold
-        // cloud home to boot: when a cloud home has no running sandbox yet and
-        // the orchestrator already holds the requested attachment, serve it
-        // straight from the orchestrator without triggering a 10s wait.
-        let has_local_attachment = self
+        // Attachments placed through the orchestrator (creation-time or via
+        // `place_on_home`) are mirrored locally on the orchestrator. Serve
+        // read-only attachment lookups directly from the orchestrator without
+        // round-tripping to the runner or booting a stopped cloud home.
+        if self
             .orchestrator_holds_attachment_for_call(workspace_id, &worktree, method, params)
-            .await;
-        if has_local_attachment && home.cloud_machine_id.is_some() && home.node_id.is_none() {
+            .await
+        {
             return Ok(None);
         }
         if method == EXEC_STREAM {
@@ -500,6 +562,11 @@ impl Services {
             params.insert("requestId".into(), Value::String(id.clone()));
             id
         });
+        let evict_targets = if root_named {
+            Vec::new()
+        } else {
+            local_attachment_eviction_targets(&worktree, method, &params)
+        };
         let call = port.home_call(self, home, workspace_id, method, params, timeout);
         let result = match search_id {
             Some(request_id) => {
@@ -519,26 +586,11 @@ impl Services {
                     None => return Ok(Some(Ok(cancelled_search(method, &request_id)))),
                 }
             }
-            None => match call.await {
-                Ok(reply) => reply,
-                Err(_) if has_local_attachment => return Ok(None),
-                Err(error) => return Err(error),
-            },
+            None => call.await?,
         };
-        if has_local_attachment {
-            let missing_on_home = match &result {
-                Err(error) => {
-                    error.code == -32602
-                        || (error.code == -32603
-                            && matches!(method, "file.read" | "file.readChunk" | "file.stat"))
-                }
-                Ok(val) if method == "file.exists" => {
-                    val.get("exists").and_then(Value::as_bool) == Some(false)
-                }
-                Ok(_) => false,
-            };
-            if missing_on_home {
-                return Ok(None);
+        if result.is_ok() {
+            for target in evict_targets {
+                let _ = tokio::fs::remove_file(&target).await;
             }
         }
         let result = match result {
@@ -553,9 +605,10 @@ impl Services {
     }
 
     /// True when `method` reads an attachment that the orchestrator already
-    /// holds locally for `workspace_id` (e.g. attachments placed during
-    /// `workspace.create`). Used so orchestrator reads succeed even before the
-    /// home holds a copy or while a cloud home is still starting.
+    /// holds locally for `workspace_id` (creation-time attachments or mirrored
+    /// copies from `keep_home_placement`). Both registry metadata and the
+    /// underlying regular file on local disk must be present; reads scoped to a
+    /// secondary `gitRootId` are never short-circuited.
     async fn orchestrator_holds_attachment_for_call(
         &self,
         workspace_id: &WorkspaceId,
@@ -572,16 +625,21 @@ impl Services {
             else {
                 return false;
             };
-            return self
-                .store
-                .get_attachment(id)
-                .await
-                .is_ok_and(|rec| rec.workspace_id == *workspace_id);
+            let Ok(rec) = self.store.get_attachment(id).await else {
+                return false;
+            };
+            if rec.workspace_id != *workspace_id {
+                return false;
+            }
+            return local_attachment_file_exists(worktree, &rec.stored_path).await;
         }
         if matches!(
             method,
             "file.read" | "file.readChunk" | "file.exists" | "file.stat"
         ) {
+            if has_git_root_id(params) {
+                return false;
+            }
             let Some(raw) = params
                 .get("path")
                 .or_else(|| params.get("filePath"))
@@ -591,27 +649,7 @@ impl Services {
             else {
                 return false;
             };
-            let Some(rel) = checkout_relative(worktree, raw) else {
-                return false;
-            };
-            let under_attachments = Path::new(&rel)
-                .strip_prefix(crate::file_ops::ATTACHMENTS_DIR)
-                .is_ok_and(|rest| {
-                    rest.components().count() == 1
-                        && rest
-                            .components()
-                            .all(|part| matches!(part, Component::Normal(_)))
-                });
-            if !under_attachments {
-                return false;
-            }
-            let root = worktree.to_string_lossy();
-            let Ok(target) = crate::file_ops::resolve_within(&root, &rel) else {
-                return false;
-            };
-            return tokio::fs::metadata(&target)
-                .await
-                .is_ok_and(|meta| meta.is_file());
+            return local_attachment_file_exists(worktree, raw).await;
         }
         false
     }

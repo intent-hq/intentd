@@ -584,3 +584,221 @@ fn an_older_machine_refusing_the_root_id_reads_as_home_root_unsupported() {
     };
     assert_eq!(older_machine_root(other.clone(), true), other);
 }
+
+fn obj_params(value: Value) -> Map<String, Value> {
+    value.as_object().cloned().unwrap_or_default()
+}
+
+#[intent_test_macros::daemon_test]
+async fn attached_machine_home_short_circuits_local_attachment_reads_without_home_calls() {
+    let h = home_harness(Some(json!({ "from": "home" }))).await;
+    let worktree = h._dir.path().join("work");
+    let att_dir = worktree.join(crate::file_ops::ATTACHMENTS_DIR);
+    std::fs::create_dir_all(&att_dir).unwrap();
+    std::fs::write(att_dir.join("shot.png"), b"png-bytes").unwrap();
+    h.services
+        .store()
+        .insert_attachment(&intent_store::AttachmentRecord {
+            id: "att-1".into(),
+            workspace_id: h.ws.clone(),
+            file_name: "shot.png".into(),
+            mime_type: Some("image/png".into()),
+            size: 9,
+            uploaded_at: intent_core::now_iso(),
+            stored_path: ".intent/attachments/shot.png".into(),
+        })
+        .await
+        .unwrap();
+
+    for method in ["file.read", "file.readChunk", "file.stat", "file.exists"] {
+        let p = obj_params(json!({
+            "workspaceId": h.ws.as_str(),
+            "path": ".intent/attachments/shot.png",
+        }));
+        assert!(
+            h.services.home_route(method, &p).await.is_none(),
+            "{method} should short-circuit to orchestrator's local attachment copy"
+        );
+    }
+    let info_params = obj_params(json!({
+        "workspaceId": h.ws.as_str(),
+        "attachmentId": "att-1",
+    }));
+    assert!(
+        h.services
+            .home_route("file.getAttachmentInfo", &info_params)
+            .await
+            .is_none(),
+        "file.getAttachmentInfo should short-circuit when DB row and local file exist"
+    );
+    assert!(
+        lock_sent(&h.home).is_empty(),
+        "expected no home_calls for locally held attachments"
+    );
+
+    // Non-attachment files still route to the attached runner.
+    let regular = obj_params(json!({
+        "workspaceId": h.ws.as_str(),
+        "path": "src/shot.png",
+    }));
+    let routed = h.services.home_route("file.readChunk", &regular).await;
+    assert!(
+        routed.is_some(),
+        "regular workspace file must route to home"
+    );
+    assert_eq!(lock_sent(&h.home).len(), 1);
+}
+
+#[intent_test_macros::daemon_test]
+async fn attachment_short_circuit_respects_git_root_id_and_missing_local_file() {
+    let h = home_harness(Some(json!({ "from": "home" }))).await;
+    let worktree = h._dir.path().join("work");
+    let att_dir = worktree.join(crate::file_ops::ATTACHMENTS_DIR);
+    std::fs::create_dir_all(&att_dir).unwrap();
+    std::fs::write(att_dir.join("shot.png"), b"png-bytes").unwrap();
+
+    // Register a secondary git root inside the worktree.
+    let sub_root = worktree.join("sub");
+    std::fs::create_dir_all(&sub_root).unwrap();
+    let git_root_id = intent_core::WorkspaceGitRootId::from("root-sub");
+    h.services
+        .store()
+        .upsert_workspace_git_root(&intent_core::WorkspaceGitRoot {
+            id: git_root_id.clone(),
+            workspace_id: h.ws.clone(),
+            path: sub_root.to_string_lossy().into_owned(),
+            source: intent_core::WorkspaceGitRootSource::Agent,
+            repo_owner: None,
+            repo_name: None,
+            registered_by_agent_ids: Vec::new(),
+            registered_commit_sha: None,
+            pr_number: None,
+            pr_url: None,
+            pr_status: None,
+            pull_requests: None,
+            created_at: intent_core::now_iso(),
+            updated_at: intent_core::now_iso(),
+        })
+        .await
+        .unwrap();
+
+    // A read targeting a secondary gitRootId must NOT read the primary checkout's copy.
+    let scoped = obj_params(json!({
+        "workspaceId": h.ws.as_str(),
+        "path": ".intent/attachments/shot.png",
+        "gitRootId": git_root_id.0,
+    }));
+    assert!(
+        h.services
+            .home_route("file.readChunk", &scoped)
+            .await
+            .is_some(),
+        "gitRootId read must route to home"
+    );
+    assert_eq!(lock_sent(&h.home).len(), 1);
+
+    // An attachment DB row whose local disk copy is absent must route to home
+    // so we never falsely answer `exists: false` when the runner still holds it.
+    h.services
+        .store()
+        .insert_attachment(&intent_store::AttachmentRecord {
+            id: "att-missing-disk".into(),
+            workspace_id: h.ws.clone(),
+            file_name: "ghost.png".into(),
+            mime_type: Some("image/png".into()),
+            size: 12,
+            uploaded_at: intent_core::now_iso(),
+            stored_path: ".intent/attachments/ghost.png".into(),
+        })
+        .await
+        .unwrap();
+    let info_missing = obj_params(json!({
+        "workspaceId": h.ws.as_str(),
+        "attachmentId": "att-missing-disk",
+    }));
+    assert!(
+        h.services
+            .home_route("file.getAttachmentInfo", &info_missing)
+            .await
+            .is_some(),
+        "file.getAttachmentInfo must route to home when local disk copy is absent"
+    );
+    assert_eq!(lock_sent(&h.home).len(), 2);
+}
+
+#[intent_test_macros::daemon_test]
+async fn home_attachment_mutations_evict_orchestrator_local_copy() {
+    let h = home_harness(Some(json!({ "ok": true }))).await;
+    let worktree = h._dir.path().join("work");
+    let att_dir = worktree.join(crate::file_ops::ATTACHMENTS_DIR);
+    std::fs::create_dir_all(&att_dir).unwrap();
+
+    // 1. file.delete evicts the orchestrator's local copy.
+    let deleted_path = att_dir.join("deleted.png");
+    std::fs::write(&deleted_path, b"old-bytes").unwrap();
+    let del_params = obj_params(json!({
+        "workspaceId": h.ws.as_str(),
+        "path": ".intent/attachments/deleted.png",
+    }));
+    assert!(h
+        .services
+        .home_route("file.delete", &del_params)
+        .await
+        .expect("routed")
+        .is_ok());
+    assert!(
+        !deleted_path.exists(),
+        "local copy must be removed after home delete"
+    );
+    assert!(
+        h.services
+            .home_route("file.readChunk", &del_params)
+            .await
+            .is_some(),
+        "read after home delete must not short-circuit to removed local copy"
+    );
+
+    // 2. file.write evicts the orchestrator's stale local copy.
+    let written_path = att_dir.join("overwritten.png");
+    std::fs::write(&written_path, b"stale-bytes").unwrap();
+    let write_params = obj_params(json!({
+        "workspaceId": h.ws.as_str(),
+        "path": ".intent/attachments/overwritten.png",
+        "content": "new-bytes",
+    }));
+    assert!(h
+        .services
+        .home_route("file.write", &write_params)
+        .await
+        .expect("routed")
+        .is_ok());
+    assert!(
+        !written_path.exists(),
+        "stale local copy must be removed after home write"
+    );
+
+    // 3. file.rename evicts both oldPath and newPath local copies.
+    let old_path = att_dir.join("before.png");
+    let new_path = att_dir.join("after.png");
+    std::fs::write(&old_path, b"before").unwrap();
+    std::fs::write(&new_path, b"after").unwrap();
+    let rename_params = obj_params(json!({
+        "workspaceId": h.ws.as_str(),
+        "oldPath": ".intent/attachments/before.png",
+        "newPath": ".intent/attachments/after.png",
+    }));
+    assert!(h
+        .services
+        .home_route("file.rename", &rename_params)
+        .await
+        .expect("routed")
+        .is_ok());
+    assert!(
+        !old_path.exists(),
+        "oldPath local copy must be removed after home rename"
+    );
+    assert!(
+        !new_path.exists(),
+        "newPath local copy must be removed after home rename"
+    );
+}
