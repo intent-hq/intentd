@@ -182,22 +182,22 @@ crates/intent-sourcecontrol/src/github_transport.rs  intentd::suite_wss_repo  e2
 
 # The auto-archive and auto-retire jobs run on both daemons' job runners:
 # their runner tests live in intent-app (desktop runner) and
-# intentd-orchestrator (Postgres tenant runner, lost job lease).
+# intentd-server (Postgres tenant runner, lost job lease).
 crates/intent-services/src/auto_archive.rs            intent-app::tenant_startup
-crates/intent-services/src/auto_archive.rs            intentd-orchestrator::store_sweeps
-crates/intent-services/src/auto_archive.rs            intentd-orchestrator::job_runner
+crates/intent-services/src/auto_archive.rs            intentd-server::store_sweeps
+crates/intent-services/src/auto_archive.rs            intentd-server::job_runner
 crates/intent-services/src/auto_retire.rs             intent-app::tenant_startup
-crates/intent-services/src/auto_retire.rs             intentd-orchestrator::store_sweeps
-crates/intent-services/src/auto_retire.rs             intentd-orchestrator::job_runner
+crates/intent-services/src/auto_retire.rs             intentd-server::store_sweeps
+crates/intent-services/src/auto_retire.rs             intentd-server::job_runner
 
 # The purge's lost-lease test (Postgres, two processes) lives in
-# intentd-orchestrator.
-crates/intent-services/src/retire.rs                  intentd-orchestrator::lifecycle_gates
+# intentd-server.
+crates/intent-services/src/retire.rs                  intentd-server::lifecycle_gates
 
 # The NATS event fabric between two orchestrator processes: the two-binary
 # e2e (owner and replica clients, a NATS outage) and the two-bus test.
-crates/intent-services/src/events/bus/*               intentd-orchestrator::replica_two_process_e2e  nats_events
-crates/intent-services/src/events/bus/*               intentd-orchestrator::nats_fabric
+crates/intent-services/src/events/bus/*               intentd-server::replica_two_process_e2e  nats_events
+crates/intent-services/src/events/bus/*               intentd-server::nats_fabric
 
 # PR refresh and PR monitor jobs: the WSS PR-monitor suite (including the
 # adaptive automatic-refresh and monitor tier tests) drives both keyed jobs
@@ -264,12 +264,12 @@ crates/*/src/*.rs                                     intent-app::pr_refresh_is_
 crates/*/src/*.rs                                     intent-app::job_placement
 crates/*/src/*.rs                                     intent-services::lib           completion_jobs::tests
 crates/*/src/*.rs                                     intent-services::lib           agent_resume_job::tests
-crates/intentd/src/main.rs                            intentd-orchestrator::startup_parity
-crates/intent-app/src/lib.rs                          intentd-orchestrator::startup_parity
-crates/intent-app/src/tenant.rs                       intentd-orchestrator::startup_parity
-crates/intent-app/src/agents.rs                       intentd-orchestrator::startup_parity
-crates/intent-app/src/shutdown.rs                     intentd-orchestrator::startup_parity
-crates/intent-services/src/self_fence.rs              intentd-orchestrator::startup_parity
+crates/intentd/src/main.rs                            intentd-server::startup_parity
+crates/intent-app/src/lib.rs                          intentd-server::startup_parity
+crates/intent-app/src/tenant.rs                       intentd-server::startup_parity
+crates/intent-app/src/agents.rs                       intentd-server::startup_parity
+crates/intent-app/src/shutdown.rs                     intentd-server::startup_parity
+crates/intent-services/src/self_fence.rs              intentd-server::startup_parity
 crates/intent-services/src/pi_mcp_extension.ts        intentd::suite_e2e             pi_mcp_extension_node
 crates/intent-transport/src/router.rs                 intent-app::payload_budget
 crates/intent-transport/src/events/fixtures/*         intentd::suite_wss_a_f         e2e_wss_egress_conflation

@@ -57,14 +57,14 @@ REQUIRED = {
     "pull_request": ALWAYS_REQUIRED | WINDOWS_LINT_JOBS | MACOS_LINT_JOBS | {
         "pr-static", "monorepo-consumer-checks", "check-lint", "check-contracts",
         "coverage-changed", "release-scripts",
-        "store-postgres-backend", "store-postgres-orchestrator", "store-postgres-clippy",
+        "store-postgres-backend", "store-postgres-server", "store-postgres-clippy",
         "passkey", "release-build",
     },
     "merge_group": ALWAYS_REQUIRED | RUNTIME | WINDOWS_LINT_JOBS | MACOS_LINT_JOBS | {
         "cache-smoke", "daemon-lifecycle", "check-lint", "check-contracts",
         "gitlab-fixtures", "build", "coverage-e2e", "coverage-all", "coverage-all-report",
         "monorepo-consumer-checks",
-        "store-postgres-backend", "store-postgres-orchestrator", "store-postgres-clippy",
+        "store-postgres-backend", "store-postgres-server", "store-postgres-clippy",
         "passkey",
     },
     "push": ALWAYS_REQUIRED | RUNTIME | WINDOWS_JOBS | {"build"},
@@ -75,7 +75,7 @@ PR_METADATA = {"pr-title", "docs-pr-scope", "conflict-markers"}
 FAST_PATH_SKIPS = {
     "check-lint", "check-contracts", "windows-cross-lint", "macos-cross-lint",
     "coverage-changed",
-    "store-postgres-backend", "store-postgres-orchestrator", "store-postgres-clippy",
+    "store-postgres-backend", "store-postgres-server", "store-postgres-clippy",
     "passkey", "release-build",
 }
 # release-scripts tests only scripts/ and .github/, which a release-metadata
