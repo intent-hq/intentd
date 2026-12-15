@@ -341,6 +341,7 @@ impl ServerProcessKeeper {
         .await?;
         let renew_pool = pool.clone();
         let renew_reg = registration.clone();
+        // request-scope: allow — process-lifetime server_process heartbeat spawned at server startup outside any request scope; writes only the cluster-scoped server_process row
         let task = tokio::spawn(async move {
             let mut tick =
                 tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
