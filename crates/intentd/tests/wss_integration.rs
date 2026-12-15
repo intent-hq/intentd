@@ -22331,7 +22331,11 @@ async fn wss_workspace_import_commit_materializes_git() {
         checkout.to_str(),
         "{committed}"
     );
-    assert!(ws_payload["worktreePath"].is_null(), "{committed}");
+    assert_eq!(
+        ws_payload["worktreePath"].as_str(),
+        checkout.to_str(),
+        "{committed}"
+    );
     assert_eq!(ws_payload["checkoutMode"], "direct", "{committed}");
 
     // On disk: checkout exists with the WIP snapshot unwound — the dirty
