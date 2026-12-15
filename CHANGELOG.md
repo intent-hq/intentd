@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.464] - 2026-12-15
+
+### ⚡ Performance
+
+- *(intent-pty)* Replace 20ms idle PTY polling with event-driven wakeups ([#4466](https://github.com/intent-hq/intentd/pull/4466))
+- *(intentd)* Use mimalloc global allocator on Linux musl ([#4464](https://github.com/intent-hq/intentd/pull/4464))
+
+
 ## [0.11.463] - 2026-12-15
 
 ### 🚀 Features
