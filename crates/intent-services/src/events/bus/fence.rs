@@ -1,6 +1,6 @@
 //! Private raw-delivery receipts. Controls never occupy the broadcast ring.
 use super::{Delivery, Event, QueuedDelivery};
-use std::sync::{Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{mpsc, oneshot};
 
 /// Where a fence captures its boundary: the fabric's total order.
@@ -69,7 +69,7 @@ impl FenceHandle {
 
 pub(super) async fn flush_fence(
     request: FenceRequest,
-    buffer: &mut Vec<Event>,
+    buffer: &mut Vec<Arc<Event>>,
     buffer_max_seq: &mut Option<intent_store::EventSeq>,
     out: &mpsc::Sender<QueuedDelivery>,
 ) -> bool {
@@ -127,7 +127,7 @@ mod tests {
             data: serde_json::json!({}),
         };
         raw.send(Arc::new(BroadcastEvent::Public(
-            event,
+            Arc::new(event),
             None,
             crate::events::monitor_delivery::EnvelopeOrigin::Local,
         )));

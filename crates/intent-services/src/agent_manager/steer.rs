@@ -179,7 +179,7 @@ impl AgentManager {
         let Some(method) = self.services.agent_steer().method(agent_id) else {
             return SteerTarget::Unsupported;
         };
-        if self.services.live_turn(agent_id).is_none() {
+        if !self.services.has_live_turn(agent_id) {
             return SteerTarget::Queue;
         }
         let prompt_turn = self.services.agent_steer().prompt_turn(agent_id);

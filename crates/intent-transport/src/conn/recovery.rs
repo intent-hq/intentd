@@ -414,12 +414,14 @@ impl Forwarder {
                         || event.event_type == intent_core::events::PRESENCE_CHANGED =>
                 {
                     match guarded(
-                        self.api.discussion_project_event(event.clone()),
+                        self.api.discussion_project_event((**event).clone()),
                         &mut self.membership,
                     )
                     .await
                     {
-                        Guarded::Ready(Ok(Some(projected))) => EventItem::Latest(projected),
+                        Guarded::Ready(Ok(Some(projected))) => {
+                            EventItem::Latest(Arc::new(projected))
+                        }
                         Guarded::Ready(Ok(None) | Err(_)) => return true,
                         Guarded::Membership(delivery) => {
                             if !self.membership(delivery) {
@@ -630,8 +632,17 @@ pub(super) async fn forward(
                         if f.out.recovery.is_closed() {
                             return;
                         }
-                        if f.gate.is_some() {
-                            events::project_queue_event_for_current_caller(&mut event);
+                        // queue-egress: allow — guards Arc::make_mut before delegating to registered project_queue_event_for_current_caller
+                        if f.gate.is_some()
+                            && matches!(
+                                event.event_type.as_str(),
+                                intent_core::events::AGENT_QUEUE_UPDATED
+                                    | intent_core::events::AGENT_QUEUE_PROCESSING
+                            )
+                        {
+                            events::project_queue_event_for_current_caller(Arc::make_mut(
+                                &mut event,
+                            ));
                         }
                         if let Some(key) = conflate::event_key(&event) {
                             let item = EventItem::new(&key, event);

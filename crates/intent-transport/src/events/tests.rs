@@ -2,6 +2,7 @@
 
 use super::*;
 use intent_core::{ActorType, Event, EventActor, WorkspaceId};
+use serde_json::json;
 
 fn parse(s: &str) -> Value {
     serde_json::from_str(s).unwrap()
@@ -2078,4 +2079,83 @@ fn recovery_fixture_request_validation() {
             case["id"]
         );
     }
+}
+
+#[test]
+fn borrowing_frame_serializers_match_json_dom_byte_for_byte() {
+    let event = intent_core::Event {
+        id: "ev-42".to_string(),
+        workspace_id: intent_core::WorkspaceId::from("ws-alpha"),
+        timestamp: "2026-12-15T00:00:00Z".to_string(),
+        event_type: "chat:stream:delta".to_string(),
+        actor: EventActor {
+            actor_type: ActorType::Agent,
+            id: Some("ag-1".to_string()),
+            name: Some("Coder".to_string()),
+            ..Default::default()
+        },
+        session_id: Some("ignored-on-wire".to_string()),
+        correlation_id: Some("ignored-corr".to_string()),
+        parent_event_id: None,
+        metadata: Some(json!({ "ignored": true })),
+        data: json!({ "text": "hello", "nested": { "k": [1, true, null] } }),
+    };
+
+    let expected_event = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "method": "events.event",
+        "params": {
+            "subscriptionId": "ws-sub-9",
+            "event": {
+                "type": &event.event_type,
+                "workspaceId": &event.workspace_id,
+                "id": &event.id,
+                "timestamp": &event.timestamp,
+                "actor": &event.actor,
+                "data": &event.data,
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(build_event_notification("ws-sub-9", &event), expected_event);
+
+    let id = json!(7);
+    let result = json!({ "ok": true, "subscriptionId": "ws-sub-9" });
+    let expected_success =
+        serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": &id, "result": &result })).unwrap();
+    assert_eq!(success_frame(&id, &result), expected_success);
+
+    let expected_invalid_params = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": &id,
+        "error": { "code": -32602, "message": "bad param", "data": { "code": "invalid-params" } }
+    }))
+    .unwrap();
+    assert_eq!(
+        error_frame(&id, -32602, "bad param"),
+        expected_invalid_params
+    );
+
+    let expected_other_err = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": json!("req-2"),
+        "error": { "code": -32603, "message": "boom" }
+    }))
+    .unwrap();
+    assert_eq!(
+        error_frame(&json!("req-2"), -32603, "boom"),
+        expected_other_err
+    );
+
+    let err_data = json!({ "code": "listener-down", "retryable": true });
+    let expected_with_data = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": &id,
+        "error": { "code": -32001, "message": "down", "data": &err_data }
+    }))
+    .unwrap();
+    assert_eq!(
+        error_frame_with_data(&id, -32001, "down", &err_data),
+        expected_with_data
+    );
 }

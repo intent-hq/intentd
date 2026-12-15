@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use intent_core::events::{AGENT_QUEUE_PROCESSING, AGENT_QUEUE_UPDATED, WORKSPACE_UPDATED};
 use intent_core::{Caller, Event, PrincipalId, WorkspaceApi, WorkspaceId};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 /// Delivery-time membership boundary for a non-administrator connection's
 /// raw `events.subscribe` stream and its per-agent `chat` channel
@@ -426,29 +426,67 @@ fn opt_str(params: &Map<String, Value>, name: &str) -> Option<String> {
 /// Build the `events.event` notification (PROTOCOL §6.3). The `event` object
 /// carries exactly `type`, `workspaceId`, `id`, `timestamp`, `actor`, `data` —
 /// matching `websocket-event-bridge.ts` (session/correlation ids are omitted).
+///
+/// Field order matches the `preserve_order` JSON object insertion order so
+/// direct serialization stays byte-identical without building a DOM `Value`.
 pub(crate) fn build_event_notification(subscription_id: &str, event: &Event) -> String {
-    let frame = json!({
-        "jsonrpc": "2.0",
-        "method": "events.event",
-        "params": {
-            "subscriptionId": subscription_id,
-            "event": {
-                "type": &event.event_type,
-                "workspaceId": &event.workspace_id,
-                "id": &event.id,
-                "timestamp": &event.timestamp,
-                "actor": &event.actor,
-                "data": &event.data,
-            }
-        }
-    });
+    #[derive(serde::Serialize)]
+    struct EventNotification<'a> {
+        jsonrpc: &'static str,
+        method: &'static str,
+        params: EventNotificationParams<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct EventNotificationParams<'a> {
+        #[serde(rename = "subscriptionId")]
+        subscription_id: &'a str,
+        event: WireEvent<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct WireEvent<'a> {
+        #[serde(rename = "type")]
+        event_type: &'a str,
+        #[serde(rename = "workspaceId")]
+        workspace_id: &'a intent_core::WorkspaceId,
+        id: &'a str,
+        timestamp: &'a str,
+        actor: &'a intent_core::EventActor,
+        data: &'a Value,
+    }
+
+    let frame = EventNotification {
+        jsonrpc: "2.0",
+        method: "events.event",
+        params: EventNotificationParams {
+            subscription_id,
+            event: WireEvent {
+                event_type: &event.event_type,
+                workspace_id: &event.workspace_id,
+                id: &event.id,
+                timestamp: &event.timestamp,
+                actor: &event.actor,
+                data: &event.data,
+            },
+        },
+    };
     serde_json::to_string(&frame).unwrap_or_default()
 }
 
 /// Serialize a JSON-RPC success response for a fast-path request.
 pub(crate) fn success_frame(id: &Value, result: &Value) -> String {
-    serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
-        .unwrap_or_default()
+    #[derive(serde::Serialize)]
+    struct SuccessFrame<'a> {
+        jsonrpc: &'static str,
+        id: &'a Value,
+        result: &'a Value,
+    }
+
+    serde_json::to_string(&SuccessFrame {
+        jsonrpc: "2.0",
+        id,
+        result,
+    })
+    .unwrap_or_default()
 }
 
 /// Serialize a JSON-RPC error response for a fast-path request. A `-32602`
@@ -461,13 +499,37 @@ pub(crate) fn success_frame(id: &Value, result: &Value) -> String {
 /// site addressing a missing entity must emit `"not-found"` via a dedicated
 /// variant instead.
 pub(crate) fn error_frame(id: &Value, code: i32, message: &str) -> String {
-    let error = if code == -32602 {
-        json!({ "code": code, "message": message, "data": { "code": "invalid-params" } })
-    } else {
-        json!({ "code": code, "message": message })
-    };
-    serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": id, "error": error }))
-        .unwrap_or_default()
+    #[derive(serde::Serialize)]
+    struct ErrorFrame<'a, D: serde::Serialize> {
+        jsonrpc: &'static str,
+        id: &'a Value,
+        error: ErrorBody<'a, D>,
+    }
+    #[derive(serde::Serialize)]
+    struct ErrorBody<'a, D: serde::Serialize> {
+        code: i32,
+        message: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        data: Option<D>,
+    }
+    #[derive(serde::Serialize)]
+    struct InvalidParamsData {
+        code: &'static str,
+    }
+
+    let data = (code == -32602).then_some(InvalidParamsData {
+        code: "invalid-params",
+    });
+    serde_json::to_string(&ErrorFrame {
+        jsonrpc: "2.0",
+        id,
+        error: ErrorBody {
+            code,
+            message,
+            data,
+        },
+    })
+    .unwrap_or_default()
 }
 
 /// Serialize a JSON-RPC error response carrying an explicit `error.data`
@@ -476,17 +538,35 @@ pub(crate) fn error_frame(id: &Value, code: i32, message: &str) -> String {
 /// (e.g. the pairing listener-down `{ "code": "listener-down" }`,
 /// monorepo#1822).
 pub(crate) fn error_frame_with_data(id: &Value, code: i32, message: &str, data: &Value) -> String {
+    #[derive(serde::Serialize)]
+    struct ErrorFrameWithData<'a> {
+        jsonrpc: &'static str,
+        id: &'a Value,
+        error: ErrorBodyWithData<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct ErrorBodyWithData<'a> {
+        code: i32,
+        message: &'a str,
+        data: &'a Value,
+    }
+
     // §3.3 invariant: every -32602 carries an `error.data.code` discriminator
     // — a caller bypassing the centralized tagging must supply one itself.
     debug_assert!(
         code != -32602 || data.get("code").is_some(),
         "-32602 error.data must carry a `code` discriminator (PROTOCOL §3.3)"
     );
-    serde_json::to_string(&json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": { "code": code, "message": message, "data": data }
-    }))
+
+    serde_json::to_string(&ErrorFrameWithData {
+        jsonrpc: "2.0",
+        id,
+        error: ErrorBodyWithData {
+            code,
+            message,
+            data,
+        },
+    })
     .unwrap_or_default()
 }
 

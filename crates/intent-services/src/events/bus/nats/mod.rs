@@ -678,7 +678,7 @@ async fn publish(mut rx: mpsc::Receiver<Outbound>, sender: Sender) {
             sibling.receive(
                 &origin,
                 out.oseq,
-                RemoteBody::Event(Box::new(event.clone()), *link),
+                RemoteBody::Event(Box::new((**event).clone()), *link),
             );
         }
         if !*connected.borrow() {

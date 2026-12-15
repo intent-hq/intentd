@@ -4519,7 +4519,7 @@ async fn pre_output_transport_death_marks_error_and_suppresses_terminal_events()
 
     // Only the pre-first-token status hint reached the bus — no agent:failed,
     // no agent:stream:end (the worker owns the terminal decision).
-    let mut events = Vec::new();
+    let mut events: Vec<Event> = Vec::new();
     while let Ok(Some(batch)) = timeout(
         intentd_test_support::test_timeout(Duration::from_millis(300)),
         sub.recv(),
@@ -4587,7 +4587,7 @@ async fn post_output_transport_death_keeps_terminal_events() {
         "post-output failure keeps the ordinary wrapper: {err}"
     );
 
-    let mut events = Vec::new();
+    let mut events: Vec<Event> = Vec::new();
     while let Ok(Some(batch)) = timeout(
         intentd_test_support::test_timeout(Duration::from_millis(300)),
         sub.recv(),
@@ -6286,7 +6286,7 @@ async fn assert_suspend_interrupt_enrolled(error_message: &str) {
         "sleep-induced failure carries the suspend-interrupt marker: {err}"
     );
 
-    let mut events = Vec::new();
+    let mut events: Vec<Event> = Vec::new();
     while let Ok(Some(batch)) = timeout(
         intentd_test_support::test_timeout(Duration::from_millis(300)),
         sub.recv(),
@@ -6405,7 +6405,7 @@ async fn assert_awake_transient_failure(error_message: &str) {
         "awake-time failure keeps the ordinary wrapper: {err}"
     );
 
-    let mut events = Vec::new();
+    let mut events: Vec<Event> = Vec::new();
     while let Ok(Some(batch)) = timeout(
         intentd_test_support::test_timeout(Duration::from_millis(300)),
         sub.recv(),
@@ -6479,7 +6479,7 @@ async fn assert_suspend_rejects_terminal_failure(error_message: &str) {
         "a non-transient error keeps the ordinary wrapper even during suspend: {err}"
     );
 
-    let mut events = Vec::new();
+    let mut events: Vec<Event> = Vec::new();
     while let Ok(Some(batch)) = timeout(
         intentd_test_support::test_timeout(Duration::from_millis(300)),
         sub.recv(),
@@ -6741,7 +6741,7 @@ async fn idle_timeout_silent_turn_suppresses_agent_failed() {
         "a silent turn carries no streamed-output suffix: {msg}"
     );
 
-    let mut events = Vec::new();
+    let mut events: Vec<Event> = Vec::new();
     while let Ok(Some(batch)) = timeout(
         intentd_test_support::test_timeout(Duration::from_millis(300)),
         sub.recv(),
@@ -6821,7 +6821,7 @@ async fn idle_timeout_after_output_flushes_partial_and_marks_streamed() {
         "streamed output stamps the activity suffix: {msg}"
     );
 
-    let mut events = Vec::new();
+    let mut events: Vec<Event> = Vec::new();
     while let Ok(Some(batch)) = timeout(
         intentd_test_support::test_timeout(Duration::from_millis(300)),
         sub.recv(),
@@ -7371,7 +7371,7 @@ async fn sub_threshold_turn_emits_no_stall_status() {
         .await
         .expect("turn ok");
 
-    let mut events = Vec::new();
+    let mut events: Vec<Event> = Vec::new();
     while let Ok(Some(batch)) = timeout(
         intentd_test_support::test_timeout(Duration::from_millis(300)),
         sub.recv(),
@@ -9100,7 +9100,7 @@ async fn prompt_turn_failure_stamps_turn_id_on_agent_failed() {
         .await
         .expect_err("transport death fails the turn");
 
-    let mut events = Vec::new();
+    let mut events: Vec<Event> = Vec::new();
     while let Ok(Some(batch)) = timeout(
         intentd_test_support::test_timeout(Duration::from_millis(300)),
         sub.recv(),
@@ -9152,7 +9152,7 @@ async fn prompt_turn_failure_omits_turn_id_when_absent() {
         .await
         .expect_err("transport death fails the turn");
 
-    let mut events = Vec::new();
+    let mut events: Vec<Event> = Vec::new();
     while let Ok(Some(batch)) = timeout(
         intentd_test_support::test_timeout(Duration::from_millis(300)),
         sub.recv(),
@@ -10575,13 +10575,12 @@ async fn suspend_enrollment_flush_leaves_a_foreign_pin_to_its_teardown() {
     services.pin_live_turn(&agent_id);
     // …and in the abort gap the worker classifies a suspend interrupt and
     // flushes its caller-held content (the enroll path: `owns_slot: false`).
-    let live = super::LiveTurn {
+    let live = super::LiveTurnSnapshot {
         message_id: "m1".to_string(),
         blocks: partial_blocks(),
         final_text_block_open: false,
         started_at: "2026-01-01T00:00:00Z".to_string(),
         last_activity_at: "2026-01-01T00:00:00Z".to_string(),
-        last_activity_emit: None,
         flush_pending: false,
         flush_failed: false,
         pending_prefix: None,
@@ -10674,13 +10673,12 @@ async fn interrupt_flush_records_pending_proposals_from_the_partial_tail() {
             }
         }),
     ];
-    let live = super::LiveTurn {
+    let live = super::LiveTurnSnapshot {
         message_id: "m1".to_string(),
         blocks,
         final_text_block_open: false,
         started_at: "2026-01-01T00:00:00Z".to_string(),
         last_activity_at: "2026-01-01T00:00:00Z".to_string(),
-        last_activity_emit: None,
         flush_pending: false,
         flush_failed: false,
         pending_prefix: None,
@@ -10724,13 +10722,12 @@ async fn interrupt_flush_records_pending_proposals_from_the_partial_tail() {
 #[tokio::test]
 async fn interrupt_flush_stamps_the_turn_window_from_the_live_slot() {
     let (_tmp, services, _bus, agent_id, _ws) = setup().await;
-    let live = super::LiveTurn {
+    let live = super::LiveTurnSnapshot {
         message_id: "m1".to_string(),
         blocks: partial_blocks(),
         final_text_block_open: false,
         started_at: "2026-01-01T00:00:00Z".to_string(),
         last_activity_at: "2026-01-01T00:00:05Z".to_string(),
-        last_activity_emit: None,
         flush_pending: false,
         flush_failed: false,
         pending_prefix: None,
@@ -12902,7 +12899,7 @@ async fn interrupted_turn_records_its_tool_tally_exactly_once() {
             .await;
     }
     services.set_live_turn(&agent_id, "m-stop", Vec::new());
-    services.update_live_turn(&agent_id, &transcript);
+    services.update_live_turn(&agent_id, &mut transcript);
     services.pin_live_turn(&agent_id);
     // The worker is gone; only the pinned slot remains.
     drop(transcript);
@@ -12963,7 +12960,7 @@ async fn wake_writer_consumes_the_tally_before_an_interrupt_flush() {
             .await;
     }
     services.set_live_turn(&agent_id, "m-wake", Vec::new());
-    services.update_live_turn(&agent_id, &transcript);
+    services.update_live_turn(&agent_id, &mut transcript);
     // The wake worker schedules its write, then is aborted before it
     // appends the envelope; a stop flushes the pinned slot.
     services.flush_tool_tally_detached(&agent_id, &workspace_id, transcript.tool_tally.claim());
@@ -13011,7 +13008,7 @@ async fn interrupt_snapshot_before_wake_claim_records_one_tally() {
             .await;
     }
     services.set_live_turn(&agent_id, "m-race", Vec::new());
-    services.update_live_turn(&agent_id, &transcript);
+    services.update_live_turn(&agent_id, &mut transcript);
     services.pin_live_turn(&agent_id);
     // The stop copies the slot (tally included) first…
     let snapshot = services.live_turn(&agent_id).expect("pinned slot");
@@ -13071,7 +13068,7 @@ async fn interrupt_claim_and_cleanup_before_wake_claim_records_one_tally() {
             .await;
     }
     services.set_live_turn(&agent_id, "m-rev", Vec::new());
-    services.update_live_turn(&agent_id, &transcript);
+    services.update_live_turn(&agent_id, &mut transcript);
     services.pin_live_turn(&agent_id);
     // The stop flushes first: appends, claims, and removes the slot.
     services
@@ -13347,13 +13344,12 @@ async fn interrupt_flush_stores_a_pending_steer_prefix_first() {
                 .await
                 .unwrap();
         }
-        let live = super::LiveTurn {
+        let live = super::LiveTurnSnapshot {
             message_id: "b".to_string(),
             blocks: vec![json!({ "id": "b:0", "type": "tool_use", "name": "Bash" })],
             final_text_block_open: false,
             started_at: "2026-01-01T00:00:01Z".to_string(),
             last_activity_at: "2026-01-01T00:00:01Z".to_string(),
-            last_activity_emit: None,
             flush_pending: true,
             flush_failed: false,
             pending_prefix: Some(super::SplitPrefix {
@@ -13432,8 +13428,10 @@ async fn interrupt_flush_keeps_the_slot_when_the_steer_prefix_fails() {
     assert!(!services.store_split_prefix(&agent_id, prefix.clone()).await);
     services.set_live_turn(&agent_id, "b", partial_blocks());
     services.pin_live_turn(&agent_id);
-    if let Ok(mut slots) = services.live_turns.lock() {
-        slots.get_mut(&agent_id).unwrap().pending_prefix = Some(prefix);
+    if let Ok(slots) = services.live_turns.read() {
+        if let Some(slot) = slots.get(&agent_id) {
+            slot.lock().unwrap().pending_prefix = Some(prefix);
+        }
     }
     let flushed = services
         .flush_pinned_turn_on_interruption(&agent_id, super::InterruptReason::UserStop, None)
@@ -13676,4 +13674,429 @@ async fn model_dismiss_cannot_overwrite_newer_dismissal() {
         Some(newer_id.as_str()),
         "B's dismissal survives the stale model dismiss"
     );
+}
+
+#[tokio::test]
+async fn incremental_live_turn_parity_across_chunks_thoughts_directives_media_prestage_and_steer_rollback(
+) {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let media_dir = crate::test_support::test_tempdir("live-turn-parity-");
+    write_png(&media_dir.path().join("root/sample.png"), 32, 16);
+
+    let mut transcript = super::Transcript::new("m-parity".to_string())
+        .with_probe_context(probe_context(media_dir.path()));
+    let live_guard = services.begin_live_turn(&agent_id, "m-parity", "2026-01-01T00:00:00Z");
+    transcript.attach_live_slot(live_guard.slot());
+
+    let assert_parity = |step: &str, transcript: &super::Transcript| {
+        let live = services.live_turn(&agent_id).expect("live turn open");
+        assert_eq!(
+            live.blocks,
+            transcript.snapshot_blocks(),
+            "{step}: live_turn blocks must match Transcript::snapshot_blocks() byte-for-byte"
+        );
+        assert_eq!(
+            live.held_text,
+            transcript.held_text(),
+            "{step}: held_text must match"
+        );
+        assert_eq!(
+            live.final_text_block_open,
+            transcript.final_text_block_open(),
+            "{step}: final_text_block_open must match"
+        );
+        assert_eq!(
+            services.live_turn_has_unresolved_tool_flag(&agent_id),
+            crate::agent_ops::has_unresolved_tool_use(&live.blocks),
+            "{step}: cached has_unresolved_tool must match block scan"
+        );
+    };
+
+    let msg_note = |t: &str| IncomingNotification {
+        method: "session/update".into(),
+        params: json!({
+            "sessionId": "acp-test-sid",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": t }
+            }
+        }),
+    };
+    let thought_note = |t: &str| IncomingNotification {
+        method: "session/update".into(),
+        params: json!({
+            "sessionId": "acp-test-sid",
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": t }
+            }
+        }),
+    };
+
+    // 1. Held leading-directive prefix, then released as normal text + image media probe.
+    services
+        .route_notification(
+            &msg_note("::bro"),
+            &agent_id,
+            &workspace_id,
+            &mut transcript,
+        )
+        .await;
+    assert_parity("held directive prefix", &transcript);
+    assert_eq!(
+        services.live_turn(&agent_id).unwrap().held_text.as_deref(),
+        Some("::bro")
+    );
+    assert!(
+        services.live_turn(&agent_id).unwrap().blocks.is_empty(),
+        "held text stays out of blocks until released"
+    );
+
+    services
+        .route_notification(
+            &msg_note("wn fox ![pic](sample.png) tail"),
+            &agent_id,
+            &workspace_id,
+            &mut transcript,
+        )
+        .await;
+    assert_parity("released text with media probe", &transcript);
+    let snap = services.live_turn(&agent_id).unwrap();
+    assert_eq!(
+        snap.blocks[0]["media"]["sample.png"],
+        json!({ "width": 32, "height": 16 })
+    );
+
+    // 2. Append more text to the same open block (O(chunk_len) hot path).
+    services
+        .route_notification(
+            &msg_note(" more"),
+            &agent_id,
+            &workspace_id,
+            &mut transcript,
+        )
+        .await;
+    assert_parity("second text chunk", &transcript);
+
+    // 3. Switch to thought chunks (closes text block, opens thinking block).
+    services
+        .route_notification(
+            &thought_note("pondering "),
+            &agent_id,
+            &workspace_id,
+            &mut transcript,
+        )
+        .await;
+    services
+        .route_notification(
+            &thought_note("deeply"),
+            &agent_id,
+            &workspace_id,
+            &mut transcript,
+        )
+        .await;
+    assert_parity("thought chunks", &transcript);
+
+    // 4. Tool call + oversized completed output (triggers mid-turn prestage in-place).
+    let tool_start = IncomingNotification {
+        method: "session/update".into(),
+        params: json!({
+            "sessionId": "acp-test-sid",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-big",
+                "title": "bash: dump",
+                "kind": "execute",
+                "rawInput": { "cmd": "cat big" },
+                "status": "in_progress"
+            }
+        }),
+    };
+    services
+        .route_notification(&tool_start, &agent_id, &workspace_id, &mut transcript)
+        .await;
+    assert_parity("tool started", &transcript);
+
+    let big_output = "x".repeat(8 * 1024);
+    let tool_done = IncomingNotification {
+        method: "session/update".into(),
+        params: json!({
+            "sessionId": "acp-test-sid",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-big",
+                "status": "completed",
+                "rawOutput": { "text": big_output }
+            }
+        }),
+    };
+    services
+        .route_notification(&tool_done, &agent_id, &workspace_id, &mut transcript)
+        .await;
+    assert_parity("tool completed + prestaged", &transcript);
+
+    // 5. Steer split rollback: force append failure by deleting the agent row so
+    // `split_steered_segment` hits a FK error and rolls back `Transcript` + `LiveTurn`.
+    let before_rollback = services.live_turn(&agent_id).unwrap().blocks;
+    services
+        .store
+        .delete_agent_session(&workspace_id, &agent_id)
+        .await
+        .unwrap();
+    let mut seg_started = "2026-01-01T00:00:00Z".to_string();
+    let did_split = services
+        .split_steered_segment(
+            &agent_id,
+            &workspace_id,
+            None,
+            &mut transcript,
+            &mut seg_started,
+        )
+        .await;
+    assert!(!did_split, "deleted agent triggers split rollback");
+    assert_parity("after steer split rollback", &transcript);
+    let after_rollback = services.live_turn(&agent_id).unwrap();
+    assert_eq!(after_rollback.message_id, "m-parity");
+    assert_eq!(after_rollback.blocks, before_rollback);
+    assert!(after_rollback.pending_prefix.is_none());
+
+    drop(live_guard);
+    assert!(!services.has_live_turn(&agent_id));
+}
+
+#[tokio::test]
+async fn has_unresolved_tool_preserves_output_none_edge_case() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let mut transcript = super::Transcript::new("m-tool-edge".to_string());
+    let live_guard = services.begin_live_turn(&agent_id, "m-tool-edge", "2026-01-01T00:00:00Z");
+    transcript.attach_live_slot(live_guard.slot());
+
+    let start = IncomingNotification {
+        method: "session/update".into(),
+        params: json!({
+            "sessionId": "acp-test-sid",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-no-out",
+                "title": "bash: silent",
+                "kind": "execute",
+                "rawInput": { "cmd": "true" },
+                "status": "in_progress"
+            }
+        }),
+    };
+    services
+        .route_notification(&start, &agent_id, &workspace_id, &mut transcript)
+        .await;
+    assert_eq!(transcript.open_tool_call_count(), 1);
+    assert!(services.live_turn_has_unresolved_tool_flag(&agent_id));
+
+    // Terminal update with `output: None` closes `open_tool_calls` without
+    // pushing a `tool_result` block. `has_unresolved_tool` must remain `true`
+    // to match `has_unresolved_tool_use(&blocks)`.
+    let completed_no_output = IncomingNotification {
+        method: "session/update".into(),
+        params: json!({
+            "sessionId": "acp-test-sid",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-no-out",
+                "status": "completed"
+            }
+        }),
+    };
+    services
+        .route_notification(
+            &completed_no_output,
+            &agent_id,
+            &workspace_id,
+            &mut transcript,
+        )
+        .await;
+    assert_eq!(
+        transcript.open_tool_call_count(),
+        0,
+        "open_tool_calls cleared on terminal status"
+    );
+    let snap = services.live_turn(&agent_id).unwrap();
+    assert!(
+        crate::agent_ops::has_unresolved_tool_use(&snap.blocks),
+        "oracle sees tool_use with no tool_result"
+    );
+    assert!(
+        services.live_turn_has_unresolved_tool_flag(&agent_id),
+        "cached flag must not conflate with open_tool_calls when output is None"
+    );
+
+    // Once output arrives and appends `tool_result`, unresolved flips to false.
+    let completed_with_output = IncomingNotification {
+        method: "session/update".into(),
+        params: json!({
+            "sessionId": "acp-test-sid",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-no-out",
+                "status": "completed",
+                "rawOutput": { "ok": true }
+            }
+        }),
+    };
+    services
+        .route_notification(
+            &completed_with_output,
+            &agent_id,
+            &workspace_id,
+            &mut transcript,
+        )
+        .await;
+    let snap = services.live_turn(&agent_id).unwrap();
+    assert!(!crate::agent_ops::has_unresolved_tool_use(&snap.blocks));
+    assert!(!services.live_turn_has_unresolved_tool_flag(&agent_id));
+}
+
+#[tokio::test]
+async fn live_turn_pin_vs_clear_and_guard_ptr_eq_concurrent_safety() {
+    let (_tmp, services, _bus, agent_id, _workspace_id) = setup().await;
+
+    // 1. Old LiveTurnGuard dropping after a newer turn replaced the slot must
+    // leave the newer turn's slot intact (Arc::ptr_eq check).
+    let old_guard = services.begin_live_turn(&agent_id, "m-old", "2026-01-01T00:00:00Z");
+    let new_guard = services.begin_live_turn(&agent_id, "m-new", "2026-01-01T00:00:01Z");
+    drop(old_guard);
+    assert_eq!(
+        services.live_turn(&agent_id).unwrap().message_id,
+        "m-new",
+        "stale guard drop must not evict newer turn's slot"
+    );
+    drop(new_guard);
+    assert!(!services.has_live_turn(&agent_id));
+
+    // 2. Concurrent pin_live_turn vs clear_unpinned_live_turn / LiveTurnGuard::drop:
+    // whenever pin_live_turn returns true, the slot MUST still be present in
+    // live_turns with flush_pending == true (never pinned on an evicted slot).
+    for iter in 0..200 {
+        let mid = format!("m-race-{iter}");
+        let guard = services.begin_live_turn(&agent_id, &mid, "2026-01-01T00:00:00Z");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let pin_services = services.clone();
+        let pin_agent = agent_id.clone();
+        let pin_barrier = Arc::clone(&barrier);
+        let pin_thread = std::thread::spawn(move || {
+            pin_barrier.wait();
+            pin_services.pin_live_turn(&pin_agent)
+        });
+        let clear_services = services.clone();
+        let clear_agent = agent_id.clone();
+        let clear_barrier = Arc::clone(&barrier);
+        let clear_thread = std::thread::spawn(move || {
+            clear_barrier.wait();
+            if iter % 2 == 0 {
+                clear_services.clear_unpinned_live_turn(&clear_agent);
+            }
+        });
+        let pinned = pin_thread.join().unwrap();
+        clear_thread.join().unwrap();
+        drop(guard);
+
+        if pinned {
+            let live = services
+                .live_turn(&agent_id)
+                .expect("pinned slot must survive clear_unpinned_live_turn and guard drop");
+            assert_eq!(live.message_id, mid);
+            assert!(live.flush_pending);
+            services.clear_live_turn(&agent_id);
+        } else {
+            assert!(!services.has_live_turn(&agent_id));
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_turn_predicate_readers_and_single_block_lookup() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    assert!(!services.has_live_turn(&agent_id));
+    assert_eq!(services.live_turn_has_output(&agent_id), None);
+
+    let mut transcript = super::Transcript::new("m-readers".to_string());
+    let live_guard = services.begin_live_turn(&agent_id, "m-readers", "2026-01-01T00:00:00Z");
+    transcript.attach_live_slot(live_guard.slot());
+    assert!(services.has_live_turn(&agent_id));
+    assert_eq!(services.live_turn_has_output(&agent_id), Some(false));
+
+    let msg_note = |t: &str| IncomingNotification {
+        method: "session/update".into(),
+        params: json!({
+            "sessionId": "acp-test-sid",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": t }
+            }
+        }),
+    };
+    services
+        .route_notification(
+            &msg_note("Line one\nLine two"),
+            &agent_id,
+            &workspace_id,
+            &mut transcript,
+        )
+        .await;
+    assert_eq!(services.live_turn_has_output(&agent_id), Some(true));
+
+    // Coalesced lite projection returns text, open flag, activity stamp, unresolved tool.
+    let proj = services
+        .live_turn_lite_projection(&agent_id)
+        .expect("projection present");
+    assert!(!proj.has_unresolved_tool);
+    assert!(proj.final_text_block_open);
+    assert_eq!(proj.text_blocks, vec!["Line one\nLine two".to_string()]);
+
+    // Single-block lookup resolves the open pending text block without materializing siblings.
+    let pending_block = services
+        .agent_get_message_block_op(
+            agent_id.clone(),
+            "m-readers".to_string(),
+            "m-readers:0".to_string(),
+            Some(workspace_id.clone()),
+        )
+        .await
+        .expect("open pending block resolves");
+    assert_eq!(pending_block["block"]["type"], "text");
+    assert_eq!(pending_block["block"]["id"], "m-readers:0");
+    assert_eq!(pending_block["block"]["text"], "Line one\nLine two");
+
+    // Unknown block id returns InvalidParams (not unknown message id).
+    let err = services
+        .agent_get_message_block_op(
+            agent_id.clone(),
+            "m-readers".to_string(),
+            "m-readers:99".to_string(),
+            Some(workspace_id.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("unknown block id"), "{err}");
+
+    // Test synthetic id + anonymous tool stripping on set_live_turn blocks.
+    drop(live_guard);
+    services.set_live_turn(
+        &agent_id,
+        "m-synth",
+        vec![
+            json!({ "type": "tool_use", "name": "", "toolCallId": "anon-1" }),
+            json!({ "type": "tool_result", "tool_use_id": "anon-1", "output": "x" }),
+            json!({ "type": "text", "text": "visible after strip" }),
+        ],
+    );
+    let block = services
+        .agent_get_message_block_op(
+            agent_id.clone(),
+            "m-synth".to_string(),
+            "m-synth:0".to_string(),
+            Some(workspace_id),
+        )
+        .await
+        .expect("synthetic block 0 resolves after stripping anonymous tool pair");
+    assert_eq!(block["block"]["id"], "m-synth:0");
+    assert_eq!(block["block"]["text"], "visible after strip");
 }
