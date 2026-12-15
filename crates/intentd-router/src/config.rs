@@ -1,0 +1,456 @@
+//! Environment and runtime configuration for `intentd-router`.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use base64::Engine as _;
+use intent_store::postgres::SecretKeyring;
+use intent_transport::parse_bind;
+use zeroize::Zeroizing;
+
+/// Postgres connection URL (`postgres://...`).
+pub const POSTGRES_URL_ENV: &str = "INTENTD_POSTGRES_URL";
+
+/// Comma-separated bind addresses for the public router listener; defaults to
+/// `127.0.0.1`.
+pub const BIND_ENV: &str = "INTENTD_ROUTER_BIND";
+
+/// Port for the public router listener; defaults to `5191`.
+pub const PORT_ENV: &str = "INTENTD_ROUTER_PORT";
+
+/// Public router domain (`<tenant>.<domain>`); unset in single-tenant dev mode.
+pub const PUBLIC_DOMAIN_ENV: &str = "INTENTD_ROUTER_PUBLIC_DOMAIN";
+
+/// Comma-separated extra bare public hostnames routed to `default_tenant`.
+pub const PUBLIC_HOSTS_ENV: &str = "INTENTD_ROUTER_PUBLIC_HOSTS";
+
+/// Default tenant selected on bare IP / `localhost` / bare configured domain.
+pub const DEFAULT_TENANT_ENV: &str = "INTENTD_ROUTER_DEFAULT_TENANT";
+
+/// Directory holding `ws-cert.pem` / `ws-key.pem` for single-tenant dev mode
+/// when `INTENTD_ROUTER_PUBLIC_DOMAIN` is unset.
+pub const TLS_DIR_ENV: &str = "INTENTD_ROUTER_TLS_DIR";
+
+/// Set to `1` to accept plain WS on the public listener (dev/test only).
+pub const INSECURE_ENV: &str = "INTENTD_ROUTER_INSECURE";
+
+/// Set to `1` (or pass `--insecure-internal`) to connect to `intentd-server`
+/// over plain TCP instead of mTLS (local dev/e2e only).
+pub const INSECURE_INTERNAL_ENV: &str = "INTENTD_ROUTER_INSECURE_INTERNAL";
+
+/// Path to the PEM client certificate for the internal router → server mTLS hop.
+pub const INTERNAL_CERT_ENV: &str = "INTENTD_ROUTER_INTERNAL_CERT";
+
+/// Path to the PEM client private key for the internal router → server mTLS hop.
+pub const INTERNAL_KEY_ENV: &str = "INTENTD_ROUTER_INTERNAL_KEY";
+
+/// Path to the PEM cluster CA certificate used to verify `intentd-server` on
+/// the internal mTLS hop.
+pub const INTERNAL_CA_ENV: &str = "INTENTD_ROUTER_INTERNAL_CA";
+
+/// Optional TLS server name (SNI) used when verifying `intentd-server`'s
+/// internal certificate (defaults to `"localhost"` or the host part of
+/// `internal_addr`).
+pub const INTERNAL_SERVER_NAME_ENV: &str = "INTENTD_ROUTER_INTERNAL_SERVER_NAME";
+
+/// Keyring environment variables (same contract as `intentd-server`).
+pub const KEYS_FILE_ENV: &str = "INTENTD_SECRETS_KEYS_FILE";
+pub const ACTIVE_KEY_ENV: &str = "INTENTD_SECRETS_ACTIVE_KEY";
+pub const KEY_ENV: &str = "INTENTD_SECRETS_KEY";
+pub const KEY_ID_ENV: &str = "INTENTD_SECRETS_KEY_ID";
+
+/// Default public listener port.
+pub const DEFAULT_PORT: u16 = 5191;
+
+/// Default interval for polling active tenants' lease holders.
+pub const DEFAULT_HOLDER_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Default short-lived route cache TTL.
+pub const DEFAULT_ROUTE_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Default timeout for `/ready` DB health probes.
+pub const DEFAULT_DB_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Internal router → `intentd-server` transport security.
+#[derive(Clone, PartialEq, Eq)]
+pub enum InternalHopTls {
+    /// Mutual TLS authenticated against the cluster CA (production default).
+    Mtls {
+        client_cert_pem: String,
+        client_key_pem: String,
+        server_ca_pem: String,
+        /// Optional explicit TLS server name for verifying the server's leaf
+        /// certificate; when `None`, derived from `internal_addr`'s host.
+        server_name: Option<String>,
+    },
+    /// Plain TCP internal hop (`--insecure-internal` / dev & e2e only).
+    Insecure,
+}
+
+impl std::fmt::Debug for InternalHopTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mtls { server_name, .. } => f
+                .debug_struct("Mtls")
+                .field("client_cert_pem", &"<present>")
+                .field("client_key_pem", &"<redacted>")
+                .field("server_ca_pem", &"<present>")
+                .field("server_name", server_name)
+                .finish(),
+            Self::Insecure => f.write_str("Insecure"),
+        }
+    }
+}
+
+/// Full runtime configuration for [`crate::Router`].
+#[derive(Debug, Clone)]
+pub struct RouterConfig {
+    pub bind_addresses: Vec<IpAddr>,
+    pub port: u16,
+    pub public_domain: Option<String>,
+    pub public_hosts: Vec<String>,
+    pub default_tenant: Option<String>,
+    pub single_tenant_tls_dir: Option<PathBuf>,
+    pub insecure_public: bool,
+    pub internal_tls: InternalHopTls,
+    pub holder_poll_interval: Duration,
+    pub route_cache_ttl: Duration,
+    pub db_probe_timeout: Duration,
+    pub build_commit: Option<String>,
+}
+
+impl RouterConfig {
+    /// Construct a [`RouterConfig`] with explicit internal hop TLS settings.
+    ///
+    /// There is intentionally no `Default` impl so callers cannot accidentally
+    /// obtain [`InternalHopTls::Insecure`]; production deployments must pass
+    /// [`InternalHopTls::Mtls`].
+    #[must_use]
+    pub fn new(internal_tls: InternalHopTls) -> Self {
+        Self {
+            bind_addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            port: DEFAULT_PORT,
+            public_domain: None,
+            public_hosts: Vec::new(),
+            default_tenant: None,
+            single_tenant_tls_dir: None,
+            insecure_public: false,
+            internal_tls,
+            holder_poll_interval: DEFAULT_HOLDER_POLL_INTERVAL,
+            route_cache_ttl: DEFAULT_ROUTE_CACHE_TTL,
+            db_probe_timeout: DEFAULT_DB_PROBE_TIMEOUT,
+            build_commit: None,
+        }
+    }
+
+    /// Validate security invariants before binding listeners.
+    ///
+    /// Both `INTENTD_ROUTER_INSECURE` (plain public WS) and
+    /// `--insecure-internal` / `INTENTD_ROUTER_INSECURE_INTERNAL` (plain
+    /// internal hop) are strictly restricted to loopback bind addresses.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if either insecure mode is enabled with
+    /// any non-loopback bind address.
+    pub fn validate(&self) -> Result<(), String> {
+        let non_loopback: Vec<String> = self
+            .bind_addresses
+            .iter()
+            .filter(|ip| !ip.is_loopback())
+            .map(ToString::to_string)
+            .collect();
+        if !non_loopback.is_empty() {
+            if self.insecure_public {
+                return Err(format!(
+                    "{INSECURE_ENV}=1 is only allowed on loopback bind addresses; \
+                     refusing non-loopback bind: {}",
+                    non_loopback.join(", ")
+                ));
+            }
+            if matches!(self.internal_tls, InternalHopTls::Insecure) {
+                return Err(format!(
+                    "--insecure-internal / {INSECURE_INTERNAL_ENV}=1 is only allowed on \
+                     loopback bind addresses; refusing non-loopback bind: {}",
+                    non_loopback.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse router configuration from environment variables and CLI flags.
+    ///
+    /// # Errors
+    /// Returns a human-readable message when any variable is malformed or
+    /// required internal mTLS files are missing when `insecure_internal` is
+    /// false.
+    pub fn from_env(
+        get: impl Fn(&str) -> Option<String>,
+        cli_insecure_internal: bool,
+    ) -> Result<Self, String> {
+        let non_empty = |name: &str| {
+            get(name)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+
+        let bind_addresses = match non_empty(BIND_ENV) {
+            Some(raw) => parse_bind(&raw, BIND_ENV)?,
+            None => vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        };
+
+        let port = match non_empty(PORT_ENV) {
+            Some(raw) => raw
+                .parse::<u16>()
+                .map_err(|e| format!("{PORT_ENV}={raw:?}: {e}"))?,
+            None => DEFAULT_PORT,
+        };
+
+        let public_domain = non_empty(PUBLIC_DOMAIN_ENV)
+            .map(|d| d.trim_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty());
+        let public_hosts = non_empty(PUBLIC_HOSTS_ENV)
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let default_tenant = non_empty(DEFAULT_TENANT_ENV);
+        let single_tenant_tls_dir = non_empty(TLS_DIR_ENV).map(PathBuf::from);
+        let insecure_public = parse_bool_flag(&get, INSECURE_ENV)?;
+        let env_insecure_internal = parse_bool_flag(&get, INSECURE_INTERNAL_ENV)?;
+        let insecure_internal = cli_insecure_internal || env_insecure_internal;
+
+        let internal_tls = if insecure_internal {
+            InternalHopTls::Insecure
+        } else {
+            let cert_path = non_empty(INTERNAL_CERT_ENV).ok_or_else(|| {
+                format!(
+                    "{INTERNAL_CERT_ENV} is required for the internal mTLS hop \
+                     (or opt in to {INSECURE_INTERNAL_ENV}=1 / --insecure-internal for local dev)"
+                )
+            })?;
+            let key_path = non_empty(INTERNAL_KEY_ENV).ok_or_else(|| {
+                format!("{INTERNAL_KEY_ENV} is required for the internal mTLS hop")
+            })?;
+            let ca_path = non_empty(INTERNAL_CA_ENV).ok_or_else(|| {
+                format!("{INTERNAL_CA_ENV} is required for the internal mTLS hop")
+            })?;
+            let client_cert_pem = std::fs::read_to_string(&cert_path)
+                .map_err(|e| format!("{INTERNAL_CERT_ENV} {cert_path}: {e}"))?;
+            let client_key_pem = std::fs::read_to_string(&key_path)
+                .map_err(|e| format!("{INTERNAL_KEY_ENV} {key_path}: {e}"))?;
+            let server_ca_pem = std::fs::read_to_string(&ca_path)
+                .map_err(|e| format!("{INTERNAL_CA_ENV} {ca_path}: {e}"))?;
+            let server_name = non_empty(INTERNAL_SERVER_NAME_ENV);
+            InternalHopTls::Mtls {
+                client_cert_pem,
+                client_key_pem,
+                server_ca_pem,
+                server_name,
+            }
+        };
+
+        let config = Self {
+            bind_addresses,
+            port,
+            public_domain,
+            public_hosts,
+            default_tenant,
+            single_tenant_tls_dir,
+            insecure_public,
+            internal_tls,
+            holder_poll_interval: DEFAULT_HOLDER_POLL_INTERVAL,
+            route_cache_ttl: DEFAULT_ROUTE_CACHE_TTL,
+            db_probe_timeout: DEFAULT_DB_PROBE_TIMEOUT,
+            build_commit: option_env!("INTENTD_EMBEDDED_BUILD_COMMIT").map(str::to_owned),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+/// Whether `addr` (e.g. `"127.0.0.1:5191"`, `"[::1]:5191"`, `"localhost:5191"`)
+/// targets a loopback host. Used to guard `--insecure-internal` so plain TCP
+/// internal hops can never dial a non-loopback address.
+#[must_use]
+pub fn is_loopback_target(addr: &str) -> bool {
+    let host = intent_transport::http_head::strip_host_port(addr)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "localhost" {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn parse_bool_flag(get: &impl Fn(&str) -> Option<String>, name: &str) -> Result<bool, String> {
+    let Some(raw) = get(name) else {
+        return Ok(false);
+    };
+    match raw.trim() {
+        "" | "0" | "false" | "FALSE" => Ok(false),
+        "1" | "true" | "TRUE" => Ok(true),
+        other => Err(format!("{name}={other:?}: expected 0 or 1")),
+    }
+}
+
+/// Make this process non-dumpable on Linux so same-uid processes cannot read
+/// `/proc/<pid>/environ` or process memory holding the keyring.
+///
+/// # Errors
+/// When the kernel refuses `prctl(PR_SET_DUMPABLE, 0)`.
+pub fn harden_process() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        nix::sys::prctl::set_dumpable(false)
+            .map_err(|e| format!("prctl(PR_SET_DUMPABLE, 0): {e}"))?;
+    }
+    Ok(())
+}
+
+/// Load the [`SecretKeyring`] from the environment (same contract as
+/// `intentd-server`). Errors name variables and paths, never a key.
+///
+/// # Errors
+/// When no key source is set, both are, one is incomplete, the key file is
+/// unreadable or group/world-readable, or a key is malformed.
+pub fn keyring_from_env(get: impl Fn(&str) -> Option<String>) -> Result<SecretKeyring, String> {
+    let set = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+    let file = set(KEYS_FILE_ENV);
+    let active = set(ACTIVE_KEY_ENV);
+    let key = set(KEY_ENV).map(Zeroizing::new);
+    let key_id = set(KEY_ID_ENV);
+    if (file.is_some() || active.is_some()) && (key.is_some() || key_id.is_some()) {
+        return Err(format!(
+            "set either {KEYS_FILE_ENV} and {ACTIVE_KEY_ENV}, or {KEY_ENV} and {KEY_ID_ENV}, not both"
+        ));
+    }
+    match (file, active, key, key_id) {
+        (Some(file), Some(active), None, None) => {
+            keyring_from_file(Path::new(&file), active.trim())
+        }
+        (None, None, Some(key), Some(key_id)) => {
+            let bytes = Zeroizing::new(
+                base64::engine::general_purpose::STANDARD
+                    .decode(key.trim())
+                    .map_err(|_| format!("{KEY_ENV} is not valid base64"))?,
+            );
+            SecretKeyring::new(key_id.trim(), &bytes).map_err(|e| format!("{KEY_ENV}: {e}"))
+        }
+        (Some(_), None, ..) => Err(format!(
+            "{KEYS_FILE_ENV} is set but {ACTIVE_KEY_ENV} is not"
+        )),
+        (None, Some(_), ..) => Err(format!(
+            "{ACTIVE_KEY_ENV} is set but {KEYS_FILE_ENV} is not"
+        )),
+        (.., Some(_), None) => Err(format!("{KEY_ENV} is set but {KEY_ID_ENV} is not")),
+        (.., None, Some(_)) => Err(format!("{KEY_ID_ENV} is set but {KEY_ENV} is not")),
+        _ => Err(format!(
+            "tenant TLS certs need a keyring: set {KEYS_FILE_ENV} and {ACTIVE_KEY_ENV}, \
+             or {KEY_ENV} and {KEY_ID_ENV}"
+        )),
+    }
+}
+
+fn keyring_from_file(path: &Path, active: &str) -> Result<SecretKeyring, String> {
+    let shown = path.display();
+    let metadata = std::fs::metadata(path).map_err(|e| format!("{KEYS_FILE_ENV} {shown}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = metadata.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{KEYS_FILE_ENV} {shown} is readable by group or others (mode {:o}); chmod 600 it",
+                mode & 0o777
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = metadata;
+    let text = Zeroizing::new(
+        std::fs::read_to_string(path).map_err(|e| format!("{KEYS_FILE_ENV} {shown}: {e}"))?,
+    );
+    SecretKeyring::parse(&text, active).map_err(|e| format!("{KEYS_FILE_ENV} {shown}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn router_config_requires_mtls_unless_insecure_internal() {
+        let err = RouterConfig::from_env(|_| None, false).unwrap_err();
+        assert!(err.contains(INTERNAL_CERT_ENV), "unexpected: {err}");
+
+        let cfg = RouterConfig::from_env(|_| None, true).unwrap();
+        assert_eq!(cfg.internal_tls, InternalHopTls::Insecure);
+        assert_eq!(cfg.port, DEFAULT_PORT);
+    }
+
+    #[test]
+    fn insecure_modes_reject_non_loopback_bind_and_targets() {
+        let err = RouterConfig::from_env(
+            |name| match name {
+                BIND_ENV => Some("0.0.0.0".to_owned()),
+                INSECURE_ENV => Some("1".to_owned()),
+                _ => None,
+            },
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains(INSECURE_ENV), "unexpected: {err}");
+
+        let err = RouterConfig::from_env(
+            |name| match name {
+                BIND_ENV => Some("192.0.2.5".to_owned()),
+                _ => None,
+            },
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("insecure-internal"), "unexpected: {err}");
+
+        assert!(is_loopback_target("127.0.0.1:5191"));
+        assert!(is_loopback_target("[::1]:5191"));
+        assert!(is_loopback_target("localhost:5191"));
+        assert!(!is_loopback_target("198.51.100.10:5191"));
+        assert!(!is_loopback_target("server.internal:5191"));
+        assert!(!is_loopback_target("0.0.0.0:5191"));
+    }
+
+    #[test]
+    fn keyring_from_file_enforces_mode_and_parses_active_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.txt");
+        let b64 = base64::engine::general_purpose::STANDARD.encode([0xABu8; 32]);
+        std::fs::write(&path, format!("k1={b64}\n")).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = keyring_from_env(|name| match name {
+                KEYS_FILE_ENV => Some(path.display().to_string()),
+                ACTIVE_KEY_ENV => Some("k1".to_owned()),
+                _ => None,
+            })
+            .unwrap_err();
+            assert!(err.contains("chmod 600"), "unexpected: {err}");
+
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let ring = keyring_from_env(|name| match name {
+            KEYS_FILE_ENV => Some(path.display().to_string()),
+            ACTIVE_KEY_ENV => Some("k1".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(ring.active_key_id(), "k1");
+    }
+}

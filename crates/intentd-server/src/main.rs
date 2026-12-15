@@ -420,7 +420,16 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
     #[cfg(unix)]
     let listeners = {
         let default_tenant = raw.is_none().then(|| DEFAULT_TENANT.to_owned());
-        match start_multi_tenant_listener(&served, &replicas, &data_dir, default_tenant).await {
+        match start_multi_tenant_listener(
+            &pool,
+            &keyring,
+            &served,
+            &replicas,
+            &data_dir,
+            default_tenant,
+        )
+        .await
+        {
             Ok(listeners) => Some(listeners),
             Err(error) => {
                 stop_everything(&mut served, &mut replicas, &mut stopped, mode).await;
@@ -556,7 +565,9 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                         #[cfg(unix)]
                         if !stopping {
                             if let Some(listeners) = &listeners {
-                                if let Err(error) = mount_owner(listeners, &owner).await {
+                                if let Err(error) =
+                                    mount_owner(&pool, &keyring, listeners, &owner).await
+                                {
                                     // Stopped as a crash is, not closed: a
                                     // close would stop every instance's
                                     // replica of the tenant, and none of them
@@ -702,6 +713,8 @@ fn watch(tenant: &mut ServedTenant, stopped: &tokio::sync::mpsc::UnboundedSender
 /// tenant (owners and replicas).
 #[cfg(unix)]
 async fn start_multi_tenant_listener(
+    pool: &intent_store::postgres::PgPool,
+    keyring: &SecretKeyring,
     served: &[ServedTenant],
     replicas: &[ServedReplica],
     data_dir: &std::path::Path,
@@ -712,13 +725,13 @@ async fn start_multi_tenant_listener(
         intentd_server::listen::MultiTenantListenConfig::from_env(var, data_dir, default_tenant)?;
     let listener = intentd_server::listen::MultiTenantListener::start(config).await?;
     for owner in served {
-        if let Err(error) = mount_owner(&listener, owner).await {
+        if let Err(error) = mount_owner(pool, keyring, &listener, owner).await {
             listener.stop().await;
             return Err(error);
         }
     }
     for replica in replicas {
-        if let Err(error) = mount_replica(&listener, replica).await {
+        if let Err(error) = mount_replica(pool, keyring, &listener, replica).await {
             listener.stop().await;
             return Err(error);
         }
@@ -727,10 +740,36 @@ async fn start_multi_tenant_listener(
 }
 
 #[cfg(unix)]
+async fn resolve_router_fingerprint(
+    pool: &intent_store::postgres::PgPool,
+    keyring: &SecretKeyring,
+    listener: &intentd_server::listen::MultiTenantListener,
+    tenant: &str,
+) -> Result<Option<String>, String> {
+    let Some(domain) = listener.public_domain() else {
+        return Ok(None);
+    };
+    let tid = intent_store::postgres::TenantId::new(tenant)
+        .map_err(|e| format!("tenant {tenant}: invalid tenant id: {e}"))?;
+    let host = format!("{tenant}.{domain}");
+    let stored = intent_store::postgres::ensure_tenant_tls_cert(pool, &tid, keyring, move || {
+        let cert = intent_transport::generate_certificate(vec![host])?;
+        Ok((cert.cert, cert.key, cert.fingerprint256))
+    })
+    .await
+    .map_err(|e| format!("tenant {tenant}: router TLS cert: {e}"))?;
+    Ok(Some(stored.fingerprint256))
+}
+
+#[cfg(unix)]
 async fn mount_owner(
+    pool: &intent_store::postgres::PgPool,
+    keyring: &SecretKeyring,
     listener: &intentd_server::listen::MultiTenantListener,
     owner: &ServedTenant,
 ) -> Result<(), String> {
+    let router_fingerprint =
+        resolve_router_fingerprint(pool, keyring, listener, owner.tenant()).await?;
     listener
         .mount_tenant(intentd_server::listen::TenantMount {
             tenant: owner.tenant(),
@@ -738,7 +777,7 @@ async fn mount_owner(
             bus: owner.bus(),
             reverse: owner.reverse().clone(),
             connections: owner.connections(),
-            router_fingerprint: None,
+            router_fingerprint,
         })
         .await
         .map_err(|e| format!("tenant {}: client listener: {e}", owner.tenant()))
@@ -746,9 +785,13 @@ async fn mount_owner(
 
 #[cfg(unix)]
 async fn mount_replica(
+    pool: &intent_store::postgres::PgPool,
+    keyring: &SecretKeyring,
     listener: &intentd_server::listen::MultiTenantListener,
     replica: &ServedReplica,
 ) -> Result<(), String> {
+    let router_fingerprint =
+        resolve_router_fingerprint(pool, keyring, listener, replica.tenant()).await?;
     listener
         .mount_tenant(intentd_server::listen::TenantMount {
             tenant: replica.tenant(),
@@ -756,7 +799,7 @@ async fn mount_replica(
             bus: replica.bus(),
             reverse: replica.reverse().clone(),
             connections: replica.connections(),
-            router_fingerprint: None,
+            router_fingerprint,
         })
         .await
         .map_err(|e| format!("tenant {}: client listener: {e}", replica.tenant()))

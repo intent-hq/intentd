@@ -849,6 +849,12 @@ impl MultiTenantListener {
         self.tls.as_ref().map(|t| t.fingerprint256.as_str())
     }
 
+    /// Configured public router domain (`<tenant>.<domain>`), if any.
+    #[must_use]
+    pub fn public_domain(&self) -> Option<&str> {
+        self.config.router.domain.as_deref()
+    }
+
     /// The configured local UDS socket path (served when [`DEFAULT_TENANT`] is mounted).
     #[must_use]
     pub fn socket_path(&self) -> &Path {
