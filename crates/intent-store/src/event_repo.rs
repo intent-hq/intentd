@@ -492,6 +492,31 @@ pub struct EventQuery {
     pub offset: Option<i64>,
 }
 
+/// Lightweight event projection returned by [`Store::query_event_search_chunk`].
+/// Avoids decoding `actor`, `metadata_json`, or re-serializing `data_json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventSearchRow {
+    pub id: String,
+    pub workspace_id: WorkspaceId,
+    pub timestamp: String,
+    pub event_type: String,
+    pub data_json: String,
+}
+
+/// Keyset cursor for [`Store::query_event_search_chunk`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventSearchCursor {
+    pub timestamp: String,
+    pub row_seq: i64,
+}
+
+/// One bounded page returned by [`Store::query_event_search_chunk`].
+#[derive(Debug, Clone)]
+pub struct EventSearchPage {
+    pub rows: Vec<EventSearchRow>,
+    pub next_cursor: Option<EventSearchCursor>,
+}
+
 impl Store {
     /// Append an event to the log, minting a `UUIDv7` id, and return it.
     ///
@@ -615,6 +640,36 @@ impl Store {
     /// Returns `Error::Internal` if the database operation fails.
     pub async fn query_events(&self, q: &EventQuery) -> Result<Vec<Event>> {
         dispatch!(self, backend => backend.query_events(q).await)
+    }
+
+    /// Scan one bounded keyset chunk of the event log for `search.events`,
+    /// applying [`EventQuery`] visibility filters, optional unscoped
+    /// workspace-membership visibility, and an optional ASCII case-insensitive
+    /// substring prefilter in SQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn query_event_search_chunk(
+        &self,
+        q: &EventQuery,
+        visible_workspaces: Option<&[WorkspaceId]>,
+        ascii_substring: Option<&str>,
+        cursor: Option<&EventSearchCursor>,
+        scan_limit: i64,
+    ) -> Result<EventSearchPage> {
+        dispatch!(
+            self,
+            backend => backend
+                .query_event_search_chunk(
+                    q,
+                    visible_workspaces,
+                    ascii_substring,
+                    cursor,
+                    scan_limit,
+                )
+                .await
+        )
     }
 
     /// Retention/compaction sweep (§10.2 / finding F4): delete high-volume
@@ -840,114 +895,7 @@ impl crate::SqliteStore {
     pub async fn query_events(&self, q: &EventQuery) -> Result<Vec<Event>> {
         let mut qb: QueryBuilder<Sqlite> =
             QueryBuilder::new(format!("SELECT {EVENT_COLUMNS} FROM event WHERE 1=1"));
-        // Desktop event visibility is connection/principal bound, including
-        // administrator reads and durable search. Unbound/agent reads get none.
-        qb.push(" AND (event_type NOT LIKE 'desktop:%'");
-        if let Some(intent_core::Caller::Wire { principal_id, .. }) = intent_core::current_caller()
-        {
-            qb.push(" OR (json_extract(metadata_json,'$.desktopPrincipalId') = ")
-                .push_bind(principal_id.0)
-                .push(" AND (json_extract(metadata_json,'$.desktopConnectionEpoch') IS NULL");
-            if let Some(connection) = intent_core::desktop::current_connection() {
-                qb.push(" OR json_extract(metadata_json,'$.desktopConnectionEpoch') = ")
-                    .push_bind(connection.connection_epoch);
-            }
-            qb.push(")))");
-        } else {
-            qb.push(")");
-        }
-        if q.exclude_discussion_events {
-            qb.push(" AND event_type NOT GLOB 'discussion:*'");
-        }
-        if let Some(principal) = &q.client_principal_id {
-            qb.push(" AND (event_type NOT IN (");
-            let mut sep = qb.separated(", ");
-            for kind in intent_core::events::CLIENT_EVENT_TYPES {
-                sep.push_bind(*kind);
-            }
-            qb.push(") OR json_extract(data_json, '$.principalId') = ")
-                .push_bind(principal.as_str())
-                .push(")");
-        }
-        if let Some(principal) = &q.guest_permission_principal_id {
-            qb.push(" AND (event_type NOT IN (")
-                .push_bind(intent_core::events::AGENT_PERMISSION_REQUEST)
-                .push(", ")
-                .push_bind(intent_core::events::AGENT_PERMISSION_RESOLVED)
-                .push(") OR EXISTS (SELECT 1 FROM workspace_member m WHERE m.workspace_id = event.workspace_id AND m.principal_id = ")
-                .push_bind(principal.as_str())
-                .push(" AND m.role = 'owner'))");
-        }
-        if let Some(ws) = &q.workspace_id {
-            qb.push(" AND workspace_id = ").push_bind(ws.0.clone());
-        }
-        match q.event_types.as_slice() {
-            [] => {}
-            [one] => {
-                qb.push(" AND event_type = ").push_bind(one.clone());
-            }
-            many => {
-                qb.push(" AND event_type IN (");
-                let mut sep = qb.separated(", ");
-                for t in many {
-                    sep.push_bind(t.clone());
-                }
-                qb.push(")");
-            }
-        }
-        if let Some(prefix) = &q.event_type_prefix {
-            // Half-open range instead of LIKE: default LIKE is ASCII
-            // case-insensitive (subscribe's `event_type_matches` is
-            // case-sensitive `starts_with`) and cannot be served by the
-            // BINARY-collated `idx_event_type_time` index (see
-            // `delete_type_prefix_before`).
-            match prefix_upper_bound(prefix) {
-                Some(upper) => {
-                    qb.push(" AND event_type >= ")
-                        .push_bind(prefix.clone())
-                        .push(" AND event_type < ")
-                        .push_bind(upper);
-                }
-                None => {
-                    // No computable upper bound (non-ASCII or 0x7F-terminated
-                    // prefix — unreachable via `event.query`, whose prefixes
-                    // always end in `:`): fall back to a case-sensitive
-                    // substr comparison, correct but not index-served.
-                    qb.push(" AND substr(event_type, 1, ")
-                        .push_bind(i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX))
-                        .push(") = ")
-                        .push_bind(prefix.clone());
-                }
-            }
-        }
-        if let Some(at) = &q.actor_type {
-            qb.push(" AND json_extract(actor, '$.type') = ")
-                .push_bind(enum_to_db(at)?);
-        }
-        if let Some(aid) = &q.actor_id {
-            qb.push(" AND json_extract(actor, '$.id') = ")
-                .push_bind(aid.clone());
-        }
-        if let Some(s) = &q.session_id {
-            qb.push(" AND session_id = ").push_bind(s.clone());
-        }
-        if let Some(c) = &q.correlation_id {
-            qb.push(" AND correlation_id = ").push_bind(c.clone());
-        }
-        if let Some(since) = &q.since {
-            qb.push(" AND timestamp >= ").push_bind(since.clone());
-        }
-        if let Some(until) = &q.until {
-            qb.push(" AND timestamp <= ").push_bind(until.clone());
-        }
-        if let Some(prefix) = &q.path_prefix {
-            let pat = format!("{}%", escape_like(prefix));
-            qb.push(" AND (json_extract(data_json, '$.path') LIKE ")
-                .push_bind(pat.clone())
-                .push(" ESCAPE '\\' OR json_extract(data_json, '$.relativePath') LIKE ")
-                .push_bind(pat)
-                .push(" ESCAPE '\\')");
-        }
+        push_event_query_filters(&mut qb, q, true)?;
         qb.push(" ORDER BY timestamp DESC, id DESC");
         if let Some(limit) = q.limit {
             qb.push(" LIMIT ").push_bind(limit);
@@ -961,6 +909,127 @@ impl crate::SqliteStore {
             .await
             .map_err(|e| Error::Internal(format!("query events failed: {e}")))?;
         rows.iter().map(map_event_row).collect()
+    }
+
+    pub async fn query_event_search_chunk(
+        &self,
+        q: &EventQuery,
+        visible_workspaces: Option<&[WorkspaceId]>,
+        ascii_substring: Option<&str>,
+        cursor: Option<&EventSearchCursor>,
+        scan_limit: i64,
+    ) -> Result<EventSearchPage> {
+        if scan_limit <= 0 {
+            return Ok(EventSearchPage {
+                rows: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "WITH chunk AS MATERIALIZED (\
+             SELECT rowid AS rid, id, workspace_id, timestamp, event_type, actor, \
+                    session_id, correlation_id, metadata_json, data_json \
+             FROM event WHERE ",
+        );
+        if let Some(ws) = &q.workspace_id {
+            qb.push("workspace_id = ").push_bind(ws.0.clone());
+            if let Some(cur) = cursor {
+                qb.push(" AND (timestamp, rowid) < (")
+                    .push_bind(cur.timestamp.clone())
+                    .push(", ")
+                    .push_bind(cur.row_seq)
+                    .push(")");
+            }
+            qb.push(" ORDER BY timestamp DESC, rowid DESC LIMIT ")
+                .push_bind(scan_limit)
+                .push(") ");
+        } else {
+            qb.push("1=1");
+            if let Some(cur) = cursor {
+                qb.push(" AND rowid < ").push_bind(cur.row_seq);
+            }
+            qb.push(" ORDER BY rowid DESC LIMIT ")
+                .push_bind(scan_limit)
+                .push(") ");
+        }
+        qb.push(
+            "SELECT 1 AS is_match, rid, id, workspace_id, timestamp, event_type, data_json, \
+                    0 AS scanned_count \
+             FROM chunk AS event WHERE 1=1",
+        );
+        push_event_query_filters(&mut qb, q, false)?;
+        if q.workspace_id.is_none() {
+            if let Some(visible) = visible_workspaces {
+                qb.push(" AND (");
+                if !visible.is_empty() {
+                    qb.push("workspace_id IN (");
+                    let mut sep = qb.separated(", ");
+                    for ws in visible {
+                        sep.push_bind(ws.0.clone());
+                    }
+                    qb.push(") OR ");
+                }
+                qb.push("(workspace_id = '' AND event_type IN (");
+                let mut sep = qb.separated(", ");
+                for kind in intent_core::events::CLIENT_EVENT_TYPES {
+                    sep.push_bind(*kind);
+                }
+                sep.push_bind(intent_core::events::HOST_MEMBERS_CHANGED);
+                sep.push_bind(intent_core::events::HOST_EXECUTION_CONTEXT_CHANGED);
+                qb.push(")))");
+            }
+        }
+        if let Some(needle) = ascii_substring {
+            let pat = format!("%{}%", escape_like(needle));
+            qb.push(" AND (event_type || ' ' || data_json) LIKE ")
+                .push_bind(pat)
+                .push(" ESCAPE '\\'");
+        }
+        if q.workspace_id.is_some() {
+            qb.push(
+                " UNION ALL \
+                 SELECT 0 AS is_match, rid, '' AS id, '' AS workspace_id, timestamp, \
+                        '' AS event_type, '' AS data_json, \
+                        (SELECT COUNT(*) FROM chunk) AS scanned_count \
+                 FROM (SELECT rid, timestamp FROM chunk ORDER BY timestamp ASC, rid ASC LIMIT 1)",
+            );
+        } else {
+            qb.push(
+                " UNION ALL \
+                 SELECT 0 AS is_match, MIN(rid) AS rid, '' AS id, '' AS workspace_id, \
+                        '' AS timestamp, '' AS event_type, '' AS data_json, \
+                        COUNT(*) AS scanned_count \
+                 FROM chunk HAVING COUNT(*) > 0",
+            );
+        }
+        let raw_rows = qb
+            .build()
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("query event search chunk failed: {e}")))?;
+        let mut rows = Vec::with_capacity(raw_rows.len().saturating_sub(1));
+        let mut next_cursor = None;
+        for row in &raw_rows {
+            let is_match: i64 = col(row, "is_match")?;
+            if is_match == 1 {
+                rows.push(EventSearchRow {
+                    id: col(row, "id")?,
+                    workspace_id: WorkspaceId(col(row, "workspace_id")?),
+                    timestamp: col(row, "timestamp")?,
+                    event_type: col(row, "event_type")?,
+                    data_json: col(row, "data_json")?,
+                });
+            } else {
+                let scanned_count: i64 = col(row, "scanned_count")?;
+                if scanned_count >= scan_limit {
+                    next_cursor = Some(EventSearchCursor {
+                        timestamp: col(row, "timestamp")?,
+                        row_seq: col(row, "rid")?,
+                    });
+                }
+            }
+        }
+        Ok(EventSearchPage { rows, next_cursor })
     }
 
     pub async fn delete_ephemeral_events_before(&self, cutoff: &str) -> Result<u64> {
@@ -1088,6 +1157,123 @@ impl crate::SqliteStore {
         })
         .await
     }
+}
+
+fn push_event_query_filters(
+    qb: &mut QueryBuilder<Sqlite>,
+    q: &EventQuery,
+    include_workspace: bool,
+) -> Result<()> {
+    // Desktop event visibility is connection/principal bound, including
+    // administrator reads and durable search. Unbound/agent reads get none.
+    qb.push(" AND (event_type NOT LIKE 'desktop:%'");
+    if let Some(intent_core::Caller::Wire { principal_id, .. }) = intent_core::current_caller() {
+        qb.push(" OR (json_extract(metadata_json,'$.desktopPrincipalId') = ")
+            .push_bind(principal_id.0)
+            .push(" AND (json_extract(metadata_json,'$.desktopConnectionEpoch') IS NULL");
+        if let Some(connection) = intent_core::desktop::current_connection() {
+            qb.push(" OR json_extract(metadata_json,'$.desktopConnectionEpoch') = ")
+                .push_bind(connection.connection_epoch);
+        }
+        qb.push(")))");
+    } else {
+        qb.push(")");
+    }
+    if q.exclude_discussion_events {
+        qb.push(" AND event_type NOT GLOB 'discussion:*'");
+    }
+    if let Some(principal) = &q.client_principal_id {
+        qb.push(" AND (event_type NOT IN (");
+        let mut sep = qb.separated(", ");
+        for kind in intent_core::events::CLIENT_EVENT_TYPES {
+            sep.push_bind(*kind);
+        }
+        qb.push(") OR json_extract(data_json, '$.principalId') = ")
+            .push_bind(principal.as_str().to_owned())
+            .push(")");
+    }
+    if let Some(principal) = &q.guest_permission_principal_id {
+        qb.push(" AND (event_type NOT IN (")
+            .push_bind(intent_core::events::AGENT_PERMISSION_REQUEST)
+            .push(", ")
+            .push_bind(intent_core::events::AGENT_PERMISSION_RESOLVED)
+            .push(") OR EXISTS (SELECT 1 FROM workspace_member m WHERE m.workspace_id = event.workspace_id AND m.principal_id = ")
+            .push_bind(principal.as_str().to_owned())
+            .push(" AND m.role = 'owner'))");
+    }
+    if include_workspace {
+        if let Some(ws) = &q.workspace_id {
+            qb.push(" AND workspace_id = ").push_bind(ws.0.clone());
+        }
+    }
+    match q.event_types.as_slice() {
+        [] => {}
+        [one] => {
+            qb.push(" AND event_type = ").push_bind(one.clone());
+        }
+        many => {
+            qb.push(" AND event_type IN (");
+            let mut sep = qb.separated(", ");
+            for t in many {
+                sep.push_bind(t.clone());
+            }
+            qb.push(")");
+        }
+    }
+    if let Some(prefix) = &q.event_type_prefix {
+        // Half-open range instead of LIKE: default LIKE is ASCII
+        // case-insensitive (subscribe's `event_type_matches` is
+        // case-sensitive `starts_with`) and cannot be served by the
+        // BINARY-collated `idx_event_type_time` index (see
+        // `delete_type_prefix_before`).
+        match prefix_upper_bound(prefix) {
+            Some(upper) => {
+                qb.push(" AND event_type >= ")
+                    .push_bind(prefix.clone())
+                    .push(" AND event_type < ")
+                    .push_bind(upper);
+            }
+            None => {
+                // No computable upper bound (non-ASCII or 0x7F-terminated
+                // prefix — unreachable via `event.query`, whose prefixes
+                // always end in `:`): fall back to a case-sensitive
+                // substr comparison, correct but not index-served.
+                qb.push(" AND substr(event_type, 1, ")
+                    .push_bind(i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX))
+                    .push(") = ")
+                    .push_bind(prefix.clone());
+            }
+        }
+    }
+    if let Some(at) = &q.actor_type {
+        qb.push(" AND json_extract(actor, '$.type') = ")
+            .push_bind(enum_to_db(at)?);
+    }
+    if let Some(aid) = &q.actor_id {
+        qb.push(" AND json_extract(actor, '$.id') = ")
+            .push_bind(aid.clone());
+    }
+    if let Some(s) = &q.session_id {
+        qb.push(" AND session_id = ").push_bind(s.clone());
+    }
+    if let Some(c) = &q.correlation_id {
+        qb.push(" AND correlation_id = ").push_bind(c.clone());
+    }
+    if let Some(since) = &q.since {
+        qb.push(" AND timestamp >= ").push_bind(since.clone());
+    }
+    if let Some(until) = &q.until {
+        qb.push(" AND timestamp <= ").push_bind(until.clone());
+    }
+    if let Some(prefix) = &q.path_prefix {
+        let pat = format!("{}%", escape_like(prefix));
+        qb.push(" AND (json_extract(data_json, '$.path') LIKE ")
+            .push_bind(pat.clone())
+            .push(" ESCAPE '\\' OR json_extract(data_json, '$.relativePath') LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\')");
+    }
+    Ok(())
 }
 
 /// The [`Event`] an insert of `ev` under `id` persisted.
@@ -1405,5 +1591,193 @@ mod tests {
             .await
             .expect("query");
         assert_eq!(queried.len(), 10, "all 10 events should be visible");
+    }
+
+    #[tokio::test]
+    async fn event_composite_index_serves_ws_type_order_without_temp_btree_and_drops_idx_event_type(
+    ) {
+        let tmp = TempDb::new();
+        let store = Store::open(&tmp.path).await.expect("open store");
+        let events: Vec<NewEvent> = (0..500)
+            .map(|i| NewEvent {
+                workspace_id: WorkspaceId::from(format!("ws-{}", i % 10)),
+                timestamp: format!("2026-01-01T00:{:02}:{:02}Z", (i / 60) % 60, i % 60),
+                event_type: match i % 10 {
+                    0 => "file:changed".to_string(),
+                    n => format!("note:kind_{n}"),
+                },
+                actor: EventActor {
+                    actor_type: ActorType::Agent,
+                    id: Some("a-1".to_string()),
+                    ..Default::default()
+                },
+                session_id: None,
+                correlation_id: None,
+                parent_event_id: None,
+                metadata: None,
+                data: json!({"i": i}),
+            })
+            .collect();
+        store.insert_events(&events).await.expect("seed events");
+        sqlx::query("ANALYZE")
+            .execute(store.write_pool())
+            .await
+            .expect("analyze");
+
+        let dropped: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_event_type'",
+        )
+        .fetch_optional(store.read_pool())
+        .await
+        .expect("check sqlite_master");
+        assert!(
+            dropped.is_none(),
+            "redundant idx_event_type must be dropped"
+        );
+
+        let ws_type_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT id, data_json FROM event \
+             WHERE workspace_id = ? AND event_type = ? \
+             ORDER BY timestamp DESC, id DESC LIMIT 50",
+        )
+        .bind("ws-0")
+        .bind("file:changed")
+        .fetch_all(store.read_pool())
+        .await
+        .expect("explain ws+type");
+        let ws_type_details: Vec<&str> = ws_type_plan.iter().map(|r| r.3.as_str()).collect();
+        assert!(
+            ws_type_details
+                .iter()
+                .any(|d| d.contains("idx_event_ws_type_time_id")),
+            "ws+type query must use idx_event_ws_type_time_id: {ws_type_details:?}"
+        );
+        assert!(
+            !ws_type_details.iter().any(|d| d.contains("TEMP B-TREE")),
+            "ws+type query must not need a sort temp B-tree: {ws_type_details:?}"
+        );
+
+        let type_only_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT id, data_json FROM event WHERE event_type = ?",
+        )
+        .bind("file:changed")
+        .fetch_all(store.read_pool())
+        .await
+        .expect("explain type-only");
+        let type_only_details: Vec<&str> = type_only_plan.iter().map(|r| r.3.as_str()).collect();
+        assert!(
+            type_only_details
+                .iter()
+                .any(|d| d.contains("idx_event_type_time")),
+            "event_type-only query must use idx_event_type_time after dropping idx_event_type: {type_only_details:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_event_search_chunk_paginates_duplicate_timestamps_and_filters_safely() {
+        let tmp = TempDb::new();
+        let store = Store::open(&tmp.path).await.expect("open store");
+        let ws1 = WorkspaceId::from("ws-1");
+        let ws2 = WorkspaceId::from("ws-2");
+        let mut seeded = Vec::new();
+        for (idx, (ws, ts, kind, val)) in [
+            (&ws1, "2026-01-01T00:00:01Z", "file:changed", "alpha_1"),
+            (&ws1, "2026-01-01T00:00:02Z", "file:changed", "ALPHA_2"),
+            (&ws1, "2026-01-01T00:00:02Z", "file:changed", "100%_match"),
+            (&ws1, "2026-01-01T00:00:02Z", "file:changed", "alpha_4"),
+            (
+                &ws1,
+                "2026-01-01T00:00:03Z",
+                "discussion:msg",
+                "alpha_hidden",
+            ),
+            (&ws2, "2026-01-01T00:00:04Z", "file:changed", "alpha_ws2"),
+            (&ws1, "2026-01-01T00:00:05Z", "file:changed", "café_hit"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            seeded.push(NewEvent {
+                workspace_id: ws.clone(),
+                timestamp: ts.to_string(),
+                event_type: kind.to_string(),
+                actor: EventActor {
+                    actor_type: ActorType::System,
+                    id: Some(format!("sys-{idx}")),
+                    ..Default::default()
+                },
+                session_id: None,
+                correlation_id: None,
+                parent_event_id: None,
+                metadata: None,
+                data: json!({"v": val}),
+            });
+        }
+        store.insert_events(&seeded).await.expect("seed");
+
+        // Workspace-scoped chunking with chunk size 2 across duplicate timestamps.
+        let q = EventQuery {
+            workspace_id: Some(ws1.clone()),
+            exclude_discussion_events: true,
+            ..Default::default()
+        };
+        let mut cursor = None;
+        let mut hits = Vec::new();
+        loop {
+            let page = store
+                .query_event_search_chunk(&q, None, Some("alpha"), cursor.as_ref(), 2)
+                .await
+                .expect("chunk");
+            hits.extend(page.rows);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        let vals: Vec<&str> = hits.iter().map(|r| r.data_json.as_str()).collect();
+        assert_eq!(
+            vals,
+            vec![
+                r#"{"v":"alpha_4"}"#,
+                r#"{"v":"ALPHA_2"}"#,
+                r#"{"v":"alpha_1"}"#,
+            ],
+            "discussion events excluded, duplicate-timestamp ties preserved in DESC order"
+        );
+
+        // LIKE metacharacters (`%`, `_`) must be matched literally.
+        let page = store
+            .query_event_search_chunk(&q, None, Some("100%_m"), None, 50)
+            .await
+            .expect("like metachar");
+        assert_eq!(page.rows.len(), 1);
+        assert!(page.rows[0].data_json.contains("100%_match"));
+
+        // Unscoped query respects visible_workspaces.
+        let unscoped = EventQuery {
+            exclude_discussion_events: true,
+            ..Default::default()
+        };
+        let mut cursor = None;
+        let mut visible_hits = Vec::new();
+        loop {
+            let page = store
+                .query_event_search_chunk(
+                    &unscoped,
+                    Some(std::slice::from_ref(&ws2)),
+                    Some("alpha"),
+                    cursor.as_ref(),
+                    2,
+                )
+                .await
+                .expect("unscoped chunk");
+            visible_hits.extend(page.rows);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(visible_hits.len(), 1);
+        assert_eq!(visible_hits[0].workspace_id, ws2);
     }
 }

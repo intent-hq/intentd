@@ -20,8 +20,8 @@ use super::{db, PgStore};
 use crate::enum_to_db;
 use crate::event_repo::{
     escape_like, persisted_event, prefix_upper_bound, seq_from_db, seq_to_db, EventLink,
-    EventQuery, EventSeq, NewEvent, EPHEMERAL_EVENT_TYPES, EPHEMERAL_TYPE_PREFIXES, EVENT_COLUMNS,
-    RETENTION_DELETE_CHUNK,
+    EventQuery, EventSearchCursor, EventSearchPage, EventSearchRow, EventSeq, NewEvent,
+    EPHEMERAL_EVENT_TYPES, EPHEMERAL_TYPE_PREFIXES, EVENT_COLUMNS, RETENTION_DELETE_CHUNK,
 };
 use crate::event_subscription_repo::PersistedEventSubscription;
 
@@ -498,6 +498,250 @@ impl PgStore {
             .map_err(|e| Error::Internal(format!("query events failed: {e}")))?;
         tx.commit().await.map_err(db)?;
         rows.iter().map(map_event_row).collect()
+    }
+
+    pub async fn query_event_search_chunk(
+        &self,
+        q: &EventQuery,
+        visible_workspaces: Option<&[WorkspaceId]>,
+        ascii_substring: Option<&str>,
+        cursor: Option<&EventSearchCursor>,
+        scan_limit: i64,
+    ) -> Result<EventSearchPage> {
+        if scan_limit <= 0 {
+            return Ok(EventSearchPage {
+                rows: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let mut f = Filters::default();
+        let (cte_sql, sentinel_sql) = if let Some(ws) = &q.workspace_id {
+            let ws_p = f.text(ws.0.as_str());
+            let cursor_clause = if let Some(cur) = cursor {
+                let ts_p = f.text(cur.timestamp.as_str());
+                let seq_p = f.arg(Arg::Int(cur.row_seq));
+                format!(
+                    " AND (timestamp COLLATE \"C\" < {ts_p} \
+                     OR (timestamp COLLATE \"C\" = {ts_p} AND row_seq < {seq_p}))"
+                )
+            } else {
+                String::new()
+            };
+            let lim_p = f.arg(Arg::Int(scan_limit));
+            (
+                format!(
+                    "SELECT row_seq AS rid, id, workspace_id, timestamp, event_type, actor, \
+                            session_id, correlation_id, metadata_json, data_json \
+                     FROM event \
+                     WHERE tenant_id = $1 AND workspace_id = {ws_p}{cursor_clause} \
+                     ORDER BY timestamp COLLATE \"C\" DESC, row_seq DESC LIMIT {lim_p}"
+                ),
+                "SELECT 0 AS is_match, rid, ''::text AS id, ''::text AS workspace_id, timestamp, \
+                        ''::text AS event_type, ''::text AS data_json, \
+                        (SELECT COUNT(*) FROM chunk) AS scanned_count \
+                 FROM (SELECT rid, timestamp FROM chunk \
+                       ORDER BY timestamp COLLATE \"C\" ASC, rid ASC LIMIT 1) AS tail",
+            )
+        } else {
+            let cursor_clause = if let Some(cur) = cursor {
+                let seq_p = f.arg(Arg::Int(cur.row_seq));
+                format!(" AND row_seq < {seq_p}")
+            } else {
+                String::new()
+            };
+            let lim_p = f.arg(Arg::Int(scan_limit));
+            (
+                format!(
+                    "SELECT row_seq AS rid, id, workspace_id, timestamp, event_type, actor, \
+                            session_id, correlation_id, metadata_json, data_json \
+                     FROM event \
+                     WHERE tenant_id = $1{cursor_clause} \
+                     ORDER BY row_seq DESC LIMIT {lim_p}"
+                ),
+                "SELECT 0 AS is_match, MIN(rid) AS rid, ''::text AS id, ''::text AS workspace_id, \
+                        ''::text AS timestamp, ''::text AS event_type, ''::text AS data_json, \
+                        COUNT(*) AS scanned_count \
+                 FROM chunk HAVING COUNT(*) > 0",
+            )
+        };
+        f.push(&format!(
+            " AND ({} NOT LIKE 'desktop:%'",
+            ascii_lower("event_type")
+        ));
+        if let Some(intent_core::Caller::Wire { principal_id, .. }) = intent_core::current_caller()
+        {
+            let principal = f.text(principal_id.0);
+            f.push(&format!(
+                " OR ({} AND ({} IS NULL",
+                json_text_eq("metadata_json", "desktopPrincipalId", &principal),
+                json_extract("metadata_json", "desktopConnectionEpoch")
+            ));
+            if let Some(connection) = intent_core::desktop::current_connection() {
+                let epoch = f.text(connection.connection_epoch);
+                f.push(&format!(
+                    " OR {}",
+                    json_text_eq("metadata_json", "desktopConnectionEpoch", &epoch)
+                ));
+            }
+            f.push(")))");
+        } else {
+            f.push(")");
+        }
+        if q.exclude_discussion_events {
+            f.push(" AND event_type NOT LIKE 'discussion:%'");
+        }
+        if let Some(principal) = &q.client_principal_id {
+            let kinds = f.arg(Arg::Texts(
+                intent_core::events::CLIENT_EVENT_TYPES
+                    .iter()
+                    .map(|k| (*k).to_owned())
+                    .collect(),
+            ));
+            let principal = f.text(principal.as_str());
+            f.push(&format!(
+                " AND (event_type <> ALL({kinds}::text[]) OR {})",
+                json_text_eq("data_json", "principalId", &principal)
+            ));
+        }
+        if let Some(principal) = &q.guest_permission_principal_id {
+            let request = f.text(intent_core::events::AGENT_PERMISSION_REQUEST);
+            let resolved = f.text(intent_core::events::AGENT_PERMISSION_RESOLVED);
+            let principal = f.text(principal.as_str());
+            f.push(&format!(
+                " AND (event_type NOT IN ({request}, {resolved}) OR EXISTS (SELECT 1 \
+                 FROM workspace_member m WHERE m.tenant_id = $1 \
+                 AND m.workspace_id = event.workspace_id AND m.principal_id = {principal} \
+                 AND m.role = 'owner'))"
+            ));
+        }
+        if !q.event_types.is_empty() {
+            let p = f.arg(Arg::Texts(q.event_types.clone()));
+            f.push(&format!(" AND event_type = ANY({p}::text[])"));
+        }
+        if let Some(prefix) = &q.event_type_prefix {
+            let lower = f.text(prefix.as_str());
+            if let Some(upper) = prefix_upper_bound(prefix) {
+                let upper = f.text(upper);
+                f.push(&format!(
+                    " AND event_type COLLATE \"C\" >= {lower} AND event_type COLLATE \"C\" < {upper}"
+                ));
+            } else {
+                let len = f.arg(Arg::Int(
+                    i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX),
+                ));
+                f.push(&format!(
+                    " AND substr(event_type, 1, LEAST({len}, 2147483647)::int) = {lower}"
+                ));
+            }
+        }
+        if let Some(at) = &q.actor_type {
+            let p = f.text(enum_to_db(at)?);
+            f.push(&format!(" AND {}", json_text_eq("actor", "type", &p)));
+        }
+        if let Some(aid) = &q.actor_id {
+            let p = f.text(aid.as_str());
+            f.push(&format!(" AND {}", json_text_eq("actor", "id", &p)));
+        }
+        if let Some(s) = &q.session_id {
+            let p = f.text(s.as_str());
+            f.push(&format!(" AND session_id = {p}"));
+        }
+        if let Some(c) = &q.correlation_id {
+            let p = f.text(c.as_str());
+            f.push(&format!(" AND correlation_id = {p}"));
+        }
+        if let Some(since) = &q.since {
+            let p = f.text(since.as_str());
+            f.push(&format!(" AND timestamp COLLATE \"C\" >= {p}"));
+        }
+        if let Some(until) = &q.until {
+            let p = f.text(until.as_str());
+            f.push(&format!(" AND timestamp COLLATE \"C\" <= {p}"));
+        }
+        if let Some(prefix) = &q.path_prefix {
+            let pat = f.text(format!("{}%", escape_like(prefix)));
+            let pat = ascii_lower(&pat);
+            f.push(&format!(
+                " AND ({} LIKE {pat} ESCAPE '\\' OR {} LIKE {pat} ESCAPE '\\')",
+                ascii_lower(&json_extract("data_json", "path")),
+                ascii_lower(&json_extract("data_json", "relativePath")),
+            ));
+        }
+        if q.workspace_id.is_none() {
+            if let Some(visible) = visible_workspaces {
+                let mut safe_globals: Vec<String> = intent_core::events::CLIENT_EVENT_TYPES
+                    .iter()
+                    .map(|k| (*k).to_owned())
+                    .collect();
+                safe_globals.push(intent_core::events::HOST_MEMBERS_CHANGED.to_owned());
+                safe_globals.push(intent_core::events::HOST_EXECUTION_CONTEXT_CHANGED.to_owned());
+                let globals_p = f.arg(Arg::Texts(safe_globals));
+                if visible.is_empty() {
+                    f.push(&format!(
+                        " AND (workspace_id = '' AND event_type = ANY({globals_p}::text[]))"
+                    ));
+                } else {
+                    let ws_p = f.arg(Arg::Texts(visible.iter().map(|w| w.0.clone()).collect()));
+                    f.push(&format!(
+                        " AND (workspace_id = ANY({ws_p}::text[]) \
+                         OR (workspace_id = '' AND event_type = ANY({globals_p}::text[])))"
+                    ));
+                }
+            }
+        }
+        if let Some(needle) = ascii_substring {
+            let pat = f.text(format!("%{}%", escape_like(needle)));
+            let pat = ascii_lower(&pat);
+            f.push(&format!(
+                " AND {} LIKE {pat} ESCAPE '\\'",
+                ascii_lower("(event_type || ' ' || data_json)"),
+            ));
+        }
+        let sql = format!(
+            "WITH chunk AS MATERIALIZED ({cte_sql}) \
+             SELECT 1 AS is_match, rid, id, workspace_id, timestamp, event_type, data_json, \
+                    0::bigint AS scanned_count \
+             FROM chunk AS event WHERE TRUE{} \
+             UNION ALL {sentinel_sql}",
+            f.sql
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(self.tenant());
+        for arg in f.args {
+            query = match arg {
+                Arg::Text(v) => query.bind(v),
+                Arg::Texts(v) => query.bind(v),
+                Arg::Int(v) => query.bind(v),
+            };
+        }
+        let mut tx = self.begin().await?;
+        let raw_rows = query
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("query event search chunk failed: {e}")))?;
+        tx.commit().await.map_err(db)?;
+        let mut rows = Vec::with_capacity(raw_rows.len().saturating_sub(1));
+        let mut next_cursor = None;
+        for row in &raw_rows {
+            let is_match: i32 = col(row, "is_match")?;
+            if is_match == 1 {
+                rows.push(EventSearchRow {
+                    id: col(row, "id")?,
+                    workspace_id: WorkspaceId(col(row, "workspace_id")?),
+                    timestamp: col(row, "timestamp")?,
+                    event_type: col(row, "event_type")?,
+                    data_json: col(row, "data_json")?,
+                });
+            } else {
+                let scanned_count: i64 = col(row, "scanned_count")?;
+                if scanned_count >= scan_limit {
+                    next_cursor = Some(EventSearchCursor {
+                        timestamp: col(row, "timestamp")?,
+                        row_seq: col(row, "rid")?,
+                    });
+                }
+            }
+        }
+        Ok(EventSearchPage { rows, next_cursor })
     }
 
     pub async fn delete_ephemeral_events_before(&self, cutoff: &str) -> Result<u64> {

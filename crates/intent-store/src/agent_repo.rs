@@ -384,6 +384,51 @@ pub(crate) const ORPHANED_DELEGATED_PREDICATE: &str =
     WHERE p.id = s.parent_agent_id AND p.workspace_id = s.workspace_id \
     AND p.retired_at IS NULL)";
 
+const UNSEEN_TOP_LEVEL_SESSIONS_SQL: &str = "SELECT id, last_message_id FROM agent_session \
+    WHERE workspace_id = ? \
+      AND parent_agent_id IS NULL \
+      AND is_background = 0 \
+      AND status <> 'deleted' \
+      AND last_message_id IS NOT NULL \
+      AND (json_extract(metadata, '$.lastSeenMessageId') IS NULL \
+           OR json_extract(metadata, '$.lastSeenMessageId') <> last_message_id) \
+    ORDER BY created_at";
+
+fn legacy_question_tail_candidates_sql(workspace_count: usize) -> String {
+    let placeholders = vec!["?"; workspace_count].join(",");
+    format!(
+        "SELECT s.id AS agent_id, m.id AS message_id, m.role, m.content \
+         FROM agent_session s \
+         JOIN agent_message m ON m.id = (\
+             SELECT tail.id FROM agent_message tail \
+             WHERE tail.agent_id = s.id AND tail.role != 'system' \
+             ORDER BY tail.seq DESC LIMIT 1\
+         ) \
+         WHERE s.workspace_id IN ({placeholders}) \
+           AND s.parent_agent_id IS NULL AND s.is_background = 0 \
+           AND s.status != 'deleted' AND s.retired_at IS NULL \
+           AND s.notifications_muted = 0 \
+           AND (json_type(s.metadata, '$.pendingQuestionsMessageId') IS NULL \
+                OR json_type(s.metadata, '$.pendingQuestionsMessageId') != 'text')"
+    )
+}
+
+fn compact_tool_payloads_scan_sql() -> String {
+    format!(
+        "SELECT p.rowid AS rid, p.message_id, p.agent_id, p.block_ordinal, p.kind, \
+                p.encoding, p.body \
+         FROM agent_message_payload p INDEXED BY idx_agent_message_payload_compactable \
+         JOIN agent_message m ON m.id = p.message_id \
+         WHERE p.kind IN ('{}', '{}') \
+           AND p.kind = ? \
+           AND p.rowid > ? \
+           AND m.created_at < ? \
+         ORDER BY p.rowid ASC LIMIT ?",
+        crate::message_payload::KIND_TOOL_USE_INPUT,
+        crate::message_payload::KIND_TOOL_RESULT_OUTPUT,
+    )
+}
+
 /// SQL behind [`Store::list_scoped_agent_session_summaries`], extracted so
 /// the plan-shape test runs `EXPLAIN` on the exact production statement.
 /// The `s` alias is what the orphan fragment's correlated subquery names.
@@ -3964,22 +4009,7 @@ impl crate::SqliteStore {
         if workspace_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = vec!["?"; workspace_ids.len()].join(",");
-        let sql = format!(
-            "SELECT s.id AS agent_id, m.id AS message_id, m.role, m.content \
-             FROM agent_session s \
-             JOIN agent_message m ON m.id = (\
-                 SELECT tail.id FROM agent_message tail \
-                 WHERE tail.agent_id = s.id AND tail.role != 'system' \
-                 ORDER BY tail.seq DESC LIMIT 1\
-             ) \
-             WHERE s.workspace_id IN ({placeholders}) \
-               AND s.parent_agent_id IS NULL AND s.is_background = 0 \
-               AND s.status != 'deleted' AND s.retired_at IS NULL \
-               AND s.notifications_muted = 0 \
-               AND (json_type(s.metadata, '$.pendingQuestionsMessageId') IS NULL \
-                    OR json_type(s.metadata, '$.pendingQuestionsMessageId') != 'text')"
-        );
+        let sql = legacy_question_tail_candidates_sql(workspace_ids.len());
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for id in workspace_ids {
             query = query.bind(&id.0);
@@ -4014,16 +4044,7 @@ impl crate::SqliteStore {
         // so `idx_agent_session_unread_top_level`'s WHERE does not cover its
         // rows — an `INDEXED BY` here would fail to plan. Per-workspace and
         // rare (markSeen), so the plain `json_extract` spelling is fine.
-        let sql = "SELECT id, last_message_id FROM agent_session \
-            WHERE workspace_id = ? \
-              AND parent_agent_id IS NULL \
-              AND is_background = 0 \
-              AND status <> 'deleted' \
-              AND last_message_id IS NOT NULL \
-              AND (json_extract(metadata, '$.lastSeenMessageId') IS NULL \
-                   OR json_extract(metadata, '$.lastSeenMessageId') <> last_message_id) \
-            ORDER BY created_at";
-        let rows = sqlx::query(sql)
+        let rows = sqlx::query(UNSEEN_TOP_LEVEL_SESSIONS_SQL)
             .bind(&workspace_id.0)
             .fetch_all(self.read_pool())
             .await
@@ -8607,134 +8628,134 @@ impl crate::SqliteStore {
     ) -> Result<u64> {
         const CHUNK: i64 = 500;
         let pool = self.write_pool();
-        let scan_sql = format!(
-            "SELECT p.rowid AS rid, p.message_id, p.agent_id, p.block_ordinal, p.kind, \
-                    p.encoding, p.body \
-             FROM agent_message_payload p \
-             JOIN agent_message m ON m.id = p.message_id \
-             WHERE p.rowid > ? AND p.kind IN ('{}', '{}') AND m.created_at < ? \
-             ORDER BY p.rowid ASC LIMIT ?",
+        let scan_sql = compact_tool_payloads_scan_sql();
+        let mut total: u64 = 0;
+        for kind in [
             crate::message_payload::KIND_TOOL_USE_INPUT,
             crate::message_payload::KIND_TOOL_RESULT_OUTPUT,
-        );
-        let mut total: u64 = 0;
-        let mut after_rowid: i64 = 0;
-        loop {
-            let rows = sqlx::query(sqlx::AssertSqlSafe(scan_sql.as_str()))
-                .bind(after_rowid)
-                .bind(cutoff_iso)
-                .bind(CHUNK)
-                .fetch_all(self.read_pool())
-                .await
-                .map_err(|e| Error::Internal(format!("scan tool payloads failed: {e}")))?;
-            if rows.is_empty() {
-                break;
-            }
-            let page_len = rows.len();
-            let mut scanned = Vec::with_capacity(page_len);
-            for row in &rows {
-                after_rowid = col(row, "rid")?;
-                let message_id: String = col(row, "message_id")?;
-                let agent_id: String = col(row, "agent_id")?;
-                let block_ordinal: i64 = col(row, "block_ordinal")?;
-                let kind: String = col(row, "kind")?;
-                let encoding: String = col(row, "encoding")?;
-                let body: Vec<u8> = col(row, "body")?;
-                scanned.push((message_id, agent_id, block_ordinal, kind, encoding, body));
-            }
-            drop(rows);
-            let converted = tokio::task::spawn_blocking(move || {
-                let mut out: Vec<CompactedPayloadRow> = Vec::with_capacity(scanned.len());
-                for (message_id, agent_id, block_ordinal, kind, encoding, body) in scanned {
-                    let Some(replay_kind) = crate::message_payload::replay_kind_for(&kind) else {
-                        continue;
-                    };
-                    let encoded = crate::message_payload::decode_body(&encoding, &body)
-                        .map(|v| crate::message_payload::ReplayPreview::from_body(&v, replay_chars))
-                        .and_then(|p| p.encode());
-                    match encoded {
-                        Ok((replay_encoding, replay_body)) => out.push(CompactedPayloadRow {
-                            message_id,
-                            agent_id,
-                            block_ordinal,
-                            kind,
-                            replay_kind,
-                            replay_encoding,
-                            replay_body,
-                        }),
-                        Err(e) => {
-                            tracing::warn!(
-                                message = %message_id,
+        ] {
+            let mut after_rowid: i64 = 0;
+            loop {
+                let rows = sqlx::query(sqlx::AssertSqlSafe(scan_sql.as_str()))
+                    .bind(kind)
+                    .bind(after_rowid)
+                    .bind(cutoff_iso)
+                    .bind(CHUNK)
+                    .fetch_all(self.read_pool())
+                    .await
+                    .map_err(|e| Error::Internal(format!("scan tool payloads failed: {e}")))?;
+                if rows.is_empty() {
+                    break;
+                }
+                let page_len = rows.len();
+                let mut scanned = Vec::with_capacity(page_len);
+                for row in &rows {
+                    after_rowid = col(row, "rid")?;
+                    let message_id: String = col(row, "message_id")?;
+                    let agent_id: String = col(row, "agent_id")?;
+                    let block_ordinal: i64 = col(row, "block_ordinal")?;
+                    let kind: String = col(row, "kind")?;
+                    let encoding: String = col(row, "encoding")?;
+                    let body: Vec<u8> = col(row, "body")?;
+                    scanned.push((message_id, agent_id, block_ordinal, kind, encoding, body));
+                }
+                drop(rows);
+                let converted = tokio::task::spawn_blocking(move || {
+                    let mut out: Vec<CompactedPayloadRow> = Vec::with_capacity(scanned.len());
+                    for (message_id, agent_id, block_ordinal, kind, encoding, body) in scanned {
+                        let Some(replay_kind) = crate::message_payload::replay_kind_for(&kind)
+                        else {
+                            continue;
+                        };
+                        let encoded = crate::message_payload::decode_body(&encoding, &body)
+                            .map(|v| {
+                                crate::message_payload::ReplayPreview::from_body(&v, replay_chars)
+                            })
+                            .and_then(|p| p.encode());
+                        match encoded {
+                            Ok((replay_encoding, replay_body)) => out.push(CompactedPayloadRow {
+                                message_id,
+                                agent_id,
                                 block_ordinal,
                                 kind,
-                                error = %e,
-                                "decode tool payload failed; leaving full row in place"
-                            );
+                                replay_kind,
+                                replay_encoding,
+                                replay_body,
+                            }),
+                            Err(e) => {
+                                tracing::warn!(
+                                    message = %message_id,
+                                    block_ordinal,
+                                    kind,
+                                    error = %e,
+                                    "decode tool payload failed; leaving full row in place"
+                                );
+                            }
                         }
                     }
-                }
-                out
-            })
-            .await
-            .map_err(|e| Error::Internal(format!("payload compaction task failed: {e}")))?;
+                    out
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("payload compaction task failed: {e}")))?;
 
-            let compacted = crate::with_write_txn_retry(|| async {
-                let mut lifecycle = self.repository_lifecycle_write().await?;
-                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e| {
-                    Error::Internal(format!("compact tool payloads begin failed: {e}"))
-                })?;
-                lifecycle.begin(
-                    &converted
-                        .iter()
-                        .map(|row| {
-                            crate::RepositoryLifecycleKey::MonitorHistory(AgentId(
-                                row.agent_id.clone(),
-                            ))
-                        })
-                        .collect::<Vec<_>>(),
-                )?;
-                let mut n: u64 = 0;
-                for row in &converted {
-                    let deleted = sqlx::query(
-                        "DELETE FROM agent_message_payload \
-                         WHERE message_id = ? AND block_ordinal = ? AND kind = ?",
-                    )
-                    .bind(&row.message_id)
-                    .bind(row.block_ordinal)
-                    .bind(&row.kind)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| {
-                        Error::Internal(format!("compact tool payloads delete failed: {e}"))
-                    })?
-                    .rows_affected();
-                    if deleted == 0 {
-                        continue;
-                    }
-                    sqlx::query(PAYLOAD_UPSERT_SQL)
+                let compacted = crate::with_write_txn_retry(|| async {
+                    let mut lifecycle = self.repository_lifecycle_write().await?;
+                    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e| {
+                        Error::Internal(format!("compact tool payloads begin failed: {e}"))
+                    })?;
+                    lifecycle.begin(
+                        &converted
+                            .iter()
+                            .map(|row| {
+                                crate::RepositoryLifecycleKey::MonitorHistory(AgentId(
+                                    row.agent_id.clone(),
+                                ))
+                            })
+                            .collect::<Vec<_>>(),
+                    )?;
+                    let mut n: u64 = 0;
+                    for row in &converted {
+                        let deleted = sqlx::query(
+                            "DELETE FROM agent_message_payload \
+                             WHERE message_id = ? AND block_ordinal = ? AND kind = ?",
+                        )
                         .bind(&row.message_id)
-                        .bind(&row.agent_id)
                         .bind(row.block_ordinal)
-                        .bind(row.replay_kind)
-                        .bind(row.replay_encoding)
-                        .bind(&row.replay_body)
+                        .bind(&row.kind)
                         .execute(&mut *tx)
                         .await
                         .map_err(|e| {
-                            Error::Internal(format!("compact tool payloads insert failed: {e}"))
-                        })?;
-                    n += 1;
+                            Error::Internal(format!("compact tool payloads delete failed: {e}"))
+                        })?
+                        .rows_affected();
+                        if deleted == 0 {
+                            continue;
+                        }
+                        sqlx::query(PAYLOAD_UPSERT_SQL)
+                            .bind(&row.message_id)
+                            .bind(&row.agent_id)
+                            .bind(row.block_ordinal)
+                            .bind(row.replay_kind)
+                            .bind(row.replay_encoding)
+                            .bind(&row.replay_body)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| {
+                                Error::Internal(format!("compact tool payloads insert failed: {e}"))
+                            })?;
+                        n += 1;
+                    }
+                    tx.commit().await.map_err(|e| {
+                        Error::Internal(format!("compact tool payloads commit failed: {e}"))
+                    })?;
+                    lifecycle.settle_after_retirement().await?;
+                    Ok(n)
+                })
+                .await?;
+                total += compacted;
+                if i64::try_from(page_len).unwrap_or(i64::MAX) < CHUNK {
+                    break;
                 }
-                tx.commit().await.map_err(|e| {
-                    Error::Internal(format!("compact tool payloads commit failed: {e}"))
-                })?;
-                lifecycle.settle_after_retirement().await?;
-                Ok(n)
-            })
-            .await?;
-            total += compacted;
-            if i64::try_from(page_len).unwrap_or(i64::MAX) < CHUNK {
-                break;
             }
         }
         Ok(total)
@@ -10165,6 +10186,273 @@ mod tests {
                 !details.iter().any(|d| d.contains("SCAN")),
                 "{label} must not scan agent_session, plan: {details:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn skewed_analyze_plans_never_choose_idx_agent_parent_for_null_queries() {
+        let tmp = TempDb::new("test-agent-repo-skew");
+        let store = Store::open(&tmp).await.expect("create test store");
+        let ts = "2026-01-01T00:00:00Z";
+        let mut first_parent = None;
+        let mut ws_ids = Vec::new();
+        {
+            let mut tx = store.write_pool().begin().await.expect("begin tx");
+            for ws_idx in 0..25 {
+                let ws_id = format!("ws-skew-{ws_idx}");
+                sqlx::query(
+                    "INSERT INTO workspace (id, title, branch, status, created_at, updated_at) \
+                     VALUES (?, ?, 'main', 'active', ?, ?)",
+                )
+                .bind(&ws_id)
+                .bind(&ws_id)
+                .bind(ts)
+                .bind(ts)
+                .execute(&mut *tx)
+                .await
+                .expect("insert ws");
+                ws_ids.push(ws_id.clone());
+
+                for top_idx in 0..14 {
+                    let aid = format!("top-{ws_idx}-{top_idx}");
+                    let retired = if top_idx >= 10 { Some(ts) } else { None };
+                    let is_bg = i64::from(top_idx == 9);
+                    sqlx::query(
+                        "INSERT INTO agent_session \
+                         (id, workspace_id, name, status, created_at, updated_at, is_background, retired_at) \
+                         VALUES (?, ?, ?, 'idle', ?, ?, ?, ?)",
+                    )
+                    .bind(&aid)
+                    .bind(&ws_id)
+                    .bind(&aid)
+                    .bind(ts)
+                    .bind(ts)
+                    .bind(is_bg)
+                    .bind(retired)
+                    .execute(&mut *tx)
+                    .await
+                    .expect("insert top");
+                }
+                for parent_idx in 0..5 {
+                    let parent_id = format!("top-{ws_idx}-{parent_idx}");
+                    if first_parent.is_none() {
+                        first_parent = Some(AgentId(parent_id.clone()));
+                    }
+                    for child_idx in 0..3 {
+                        let cid = format!("child-{ws_idx}-{parent_idx}-{child_idx}");
+                        sqlx::query(
+                            "INSERT INTO agent_session \
+                             (id, workspace_id, name, status, parent_agent_id, created_at, updated_at) \
+                             VALUES (?, ?, ?, 'active', ?, ?, ?)",
+                        )
+                        .bind(&cid)
+                        .bind(&ws_id)
+                        .bind(&cid)
+                        .bind(&parent_id)
+                        .bind(ts)
+                        .bind(ts)
+                        .execute(&mut *tx)
+                        .await
+                        .expect("insert child");
+                    }
+                }
+            }
+            tx.commit().await.expect("commit seed");
+        }
+        sqlx::query("ANALYZE")
+            .execute(store.write_pool())
+            .await
+            .expect("analyze");
+
+        let single_ws_queries = [
+            (
+                "topLevel",
+                scoped_session_summaries_sql(&AgentListRowScope::TopLevel),
+                "idx_agent_workspace_active",
+            ),
+            (
+                "background",
+                scoped_session_summaries_sql(&AgentListRowScope::Background),
+                "idx_agent_workspace_active",
+            ),
+            (
+                "legacy_q_1ws",
+                legacy_question_tail_candidates_sql(1),
+                "idx_agent_workspace_active",
+            ),
+            (
+                "unseen",
+                UNSEEN_TOP_LEVEL_SESSIONS_SQL.to_string(),
+                "idx_agent_workspace",
+            ),
+        ];
+        for (label, sql, expected_index) in single_ws_queries {
+            let plan_sql = format!("EXPLAIN QUERY PLAN {sql}");
+            let details: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(plan_sql.as_str()))
+                .bind(&ws_ids[0])
+                .fetch_all(store.read_pool())
+                .await
+                .expect("explain query plan")
+                .iter()
+                .map(|row| row.get::<String, _>("detail"))
+                .collect();
+            assert!(
+                !details.iter().any(|d| d.contains("idx_agent_parent")),
+                "{label} must never choose idx_agent_parent after ANALYZE, plan: {details:?}"
+            );
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.contains("SEARCH") && d.contains(expected_index)),
+                "{label} must use {expected_index}, plan: {details:?}"
+            );
+            assert!(
+                !details.iter().any(|d| d.contains("SCAN agent_session")),
+                "{label} must not scan agent_session, plan: {details:?}"
+            );
+        }
+
+        let multi_legacy_sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            legacy_question_tail_candidates_sql(5)
+        );
+        let mut multi_q = sqlx::query(sqlx::AssertSqlSafe(multi_legacy_sql.as_str()));
+        for ws in &ws_ids[..5] {
+            multi_q = multi_q.bind(ws);
+        }
+        let multi_details: Vec<String> = multi_q
+            .fetch_all(store.read_pool())
+            .await
+            .expect("explain 5-ws legacy_q")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            !multi_details.iter().any(|d| d.contains("idx_agent_parent")),
+            "legacy_q (5 ws) must never choose idx_agent_parent, plan: {multi_details:?}"
+        );
+        assert!(
+            multi_details
+                .iter()
+                .any(|d| d.contains("SEARCH") && d.contains("idx_agent_workspace_active")),
+            "legacy_q (5 ws) must use idx_agent_workspace_active, plan: {multi_details:?}"
+        );
+
+        let parent = first_parent.expect("seeded parent");
+        let counts = store
+            .count_child_agents(&parent)
+            .await
+            .expect("count_child_agents must plan cleanly with partial idx_agent_parent");
+        assert_eq!(counts.unsettled, 3);
+        let children = store
+            .list_child_agent_summaries(&parent)
+            .await
+            .expect("list_child_agent_summaries must plan cleanly with partial idx_agent_parent");
+        assert_eq!(children.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn compact_tool_payloads_scan_uses_partial_index_across_ratios() {
+        let tmp = TempDb::new("test-payload-plan");
+        let store = Store::open(&tmp).await.expect("create test store");
+        let ts = "2026-01-01T00:00:00Z";
+        let ws_id = WorkspaceId("ws-payload-plan".to_string());
+        store
+            .insert_workspace(&baseline_test_workspace(&ws_id, ts))
+            .await
+            .expect("insert workspace");
+        let agent_id = AgentId("agent-payload-plan".to_string());
+        store
+            .insert_agent_session(&baseline_test_session(&agent_id, &ws_id, ts, None))
+            .await
+            .expect("insert session");
+
+        let total_rows = 2_000usize;
+        let scan_sql = format!("EXPLAIN QUERY PLAN {}", compact_tool_payloads_scan_sql());
+        for compactable_count in [20usize, 300, 1_000] {
+            {
+                let mut tx = store.write_pool().begin().await.expect("begin tx");
+                sqlx::query("DELETE FROM agent_message_payload")
+                    .execute(&mut *tx)
+                    .await
+                    .expect("clear payloads");
+                sqlx::query("DELETE FROM agent_message")
+                    .execute(&mut *tx)
+                    .await
+                    .expect("clear messages");
+                for i in 0..total_rows {
+                    let msg_id = format!("msg-{compactable_count}-{i}");
+                    sqlx::query(
+                        "INSERT INTO agent_message (id, agent_id, role, content, created_at, seq) \
+                         VALUES (?, ?, 'assistant', '[]', ?, ?)",
+                    )
+                    .bind(&msg_id)
+                    .bind(&agent_id.0)
+                    .bind(ts)
+                    .bind(i64::try_from(i).unwrap_or(0))
+                    .execute(&mut *tx)
+                    .await
+                    .expect("insert message");
+                    let kind = if i < compactable_count {
+                        if i % 2 == 0 {
+                            crate::message_payload::KIND_TOOL_USE_INPUT
+                        } else {
+                            crate::message_payload::KIND_TOOL_RESULT_OUTPUT
+                        }
+                    } else {
+                        "tool_result_output_replay"
+                    };
+                    sqlx::query(
+                        "INSERT INTO agent_message_payload \
+                         (message_id, agent_id, block_ordinal, kind, encoding, body) \
+                         VALUES (?, ?, 0, ?, 'none', X'7B7D')",
+                    )
+                    .bind(&msg_id)
+                    .bind(&agent_id.0)
+                    .bind(kind)
+                    .execute(&mut *tx)
+                    .await
+                    .expect("insert payload");
+                }
+                tx.commit().await.expect("commit payloads");
+            }
+            sqlx::query("ANALYZE")
+                .execute(store.write_pool())
+                .await
+                .expect("analyze");
+
+            for kind in [
+                crate::message_payload::KIND_TOOL_USE_INPUT,
+                crate::message_payload::KIND_TOOL_RESULT_OUTPUT,
+            ] {
+                let details: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(scan_sql.as_str()))
+                    .bind(kind)
+                    .bind(0_i64)
+                    .bind("2026-02-01T00:00:00Z")
+                    .bind(500_i64)
+                    .fetch_all(store.read_pool())
+                    .await
+                    .expect("explain compact scan")
+                    .iter()
+                    .map(|row| row.get::<String, _>("detail"))
+                    .collect();
+                assert!(
+                    details
+                        .iter()
+                        .any(|d| d.contains("idx_agent_message_payload_compactable")),
+                    "ratio {compactable_count}/{total_rows} ({kind}) must use partial index, plan: {details:?}"
+                );
+                assert!(
+                    !details
+                        .iter()
+                        .any(|d| d.contains("INTEGER PRIMARY KEY") || d.contains("SCAN p")),
+                    "ratio {compactable_count}/{total_rows} ({kind}) must not scan payload table, plan: {details:?}"
+                );
+                assert!(
+                    !details.iter().any(|d| d.contains("TEMP B-TREE")),
+                    "ratio {compactable_count}/{total_rows} ({kind}) must not require a sort temp B-tree, plan: {details:?}"
+                );
+            }
         }
     }
 

@@ -8,12 +8,14 @@ pub(crate) mod capture_preview;
 
 use std::path::PathBuf;
 
-use intent_core::{Error, Event, Result, RetrieveResult, WorkspaceId};
+use intent_core::{Error, Result, RetrieveResult, WorkspaceId};
 use intent_search::{
-    contains_ci, extract_symbol, fts_preview, make_preview, CodebaseMatch, ContentSearchResult,
-    EventMatch, MessageMatch, NoteMatch,
+    extract_symbol, fts_preview, CodebaseMatch, ContentSearchResult, EventMatch, MessageMatch,
+    NoteMatch,
 };
-use intent_store::{MessageFtsMatch, NoteFtsCursor, NoteFtsMatch, NoteFtsOptions, Store};
+use intent_store::{
+    EventQuery, EventSearchRow, MessageFtsMatch, NoteFtsCursor, NoteFtsMatch, NoteFtsOptions, Store,
+};
 use serde_json::Value;
 
 /// Result sets at or below this many matches are returned inline in the method
@@ -29,6 +31,11 @@ pub(crate) const MATCH_LIMIT_DEFAULT: usize = 50;
 
 /// Largest `search.messages` / `search.events` `limit`; larger values clamp.
 pub(crate) const MATCH_LIMIT_MAX: usize = 200;
+
+/// Bounded number of raw event rows scanned per SQLite/Postgres chunk during
+/// `search.events`, keeping each query short and letting cancellation take
+/// effect between chunks.
+pub(crate) const EVENT_SEARCH_SCAN_CHUNK: i64 = 1_000;
 
 /// Serialized-size ceiling for the matches of one inline `search.*` reply,
 /// 480,000 bytes (the per-page budget shared by bounded reads), below the
@@ -347,21 +354,91 @@ pub(crate) fn message_fts_matches(
         .collect()
 }
 
-/// Build `search.events` matches over the event log. The searchable text is the
-/// event `type` plus its JSON `data`; `limit` caps the number of matches.
-pub(crate) fn event_matches(events: &[Event], query: &str, limit: usize) -> Vec<EventMatch> {
+/// Maximum preview length (chars) for `search.events` snippets, matching
+/// `intent_search::make_preview`.
+const EVENT_PREVIEW_MAX: usize = 160;
+
+fn contains_ci_lower(haystack: &str, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return false;
+    }
+    if haystack.is_ascii() && query_lower.is_ascii() {
+        let q = query_lower.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(q.len())
+            .any(|w| w.eq_ignore_ascii_case(q));
+    }
+    haystack.to_lowercase().contains(query_lower)
+}
+
+fn make_preview_lower(text: &str, query_lower: &str) -> String {
+    let mut collapsed = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if !prev_space {
+                collapsed.push(' ');
+            }
+            prev_space = true;
+        } else {
+            collapsed.push(c);
+            prev_space = false;
+        }
+    }
+    let start_char = if query_lower.is_empty() {
+        0
+    } else if collapsed.is_ascii() && query_lower.is_ascii() {
+        let q = query_lower.as_bytes();
+        collapsed
+            .as_bytes()
+            .windows(q.len())
+            .position(|w| w.eq_ignore_ascii_case(q))
+            .unwrap_or(0)
+    } else {
+        let lower = collapsed.to_lowercase();
+        lower
+            .find(query_lower)
+            .map_or(0, |byte_idx| lower[..byte_idx].chars().count())
+    };
+    let chars: Vec<char> = collapsed.chars().collect();
+    let window_start = start_char.saturating_sub(20);
+    let window_end = (window_start + EVENT_PREVIEW_MAX).min(chars.len());
+    let mut out = String::new();
+    if window_start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[window_start..window_end]);
+    if window_end < chars.len() {
+        out.push('…');
+    }
+    out.trim().to_string()
+}
+
+/// Build `search.events` matches over lightweight store rows (`event_type` +
+/// raw `data_json`), pre-lowercasing `query` once and avoiding JSON
+/// deserialization / re-serialization and double-lowercasing.
+pub(crate) fn event_search_row_matches(
+    rows: &[EventSearchRow],
+    query: &str,
+    limit: usize,
+) -> Vec<EventMatch> {
     let mut out = Vec::new();
-    if limit == 0 {
+    if limit == 0 || query.is_empty() {
         return out;
     }
-    for ev in events {
-        let text = format!("{} {}", ev.event_type, ev.data);
-        if !contains_ci(&text, query) {
+    let query_lower = query.to_lowercase();
+    for row in rows {
+        let mut text = String::with_capacity(row.event_type.len() + 1 + row.data_json.len());
+        text.push_str(&row.event_type);
+        text.push(' ');
+        text.push_str(&row.data_json);
+        if !contains_ci_lower(&text, &query_lower) {
             continue;
         }
         out.push(EventMatch {
-            event_id: ev.id.clone(),
-            preview: make_preview(&text, query),
+            event_id: row.id.clone(),
+            preview: make_preview_lower(&text, &query_lower),
             score: None,
         });
         if out.len() >= limit {
@@ -369,6 +446,60 @@ pub(crate) fn event_matches(events: &[Event], query: &str, limit: usize) -> Vec<
         }
     }
     out
+}
+
+/// Execute `search.events` in bounded keyset chunks, pushing visibility and
+/// ASCII substring prefiltering into SQL, offloading text matching + preview
+/// building to `spawn_blocking`, and honoring `token` cancellation between
+/// chunks.
+pub(crate) async fn run_event_search_chunks(
+    store: &Store,
+    q: &EventQuery,
+    visible_workspaces: Option<&[WorkspaceId]>,
+    query: &str,
+    limit: usize,
+    scan_chunk: i64,
+    token: &intent_search::CancelToken,
+) -> Result<Vec<EventMatch>> {
+    let mut matches = Vec::new();
+    if limit == 0 || query.is_empty() || token.is_cancelled() {
+        return Ok(matches);
+    }
+    let ascii_substring = query.is_ascii().then_some(query);
+    let mut cursor = None;
+    while matches.len() < limit && !token.is_cancelled() {
+        let page = store
+            .query_event_search_chunk(
+                q,
+                visible_workspaces,
+                ascii_substring,
+                cursor.as_ref(),
+                scan_chunk,
+            )
+            .await?;
+        if token.is_cancelled() {
+            break;
+        }
+        if !page.rows.is_empty() {
+            let remaining = limit - matches.len();
+            let rows = page.rows;
+            let q_str = query.to_owned();
+            let chunk_matches = tokio::task::spawn_blocking(move || {
+                event_search_row_matches(&rows, &q_str, remaining)
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("event search worker failed: {e}")))?;
+            matches.extend(chunk_matches);
+        }
+        let Some(next) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(next);
+    }
+    if token.is_cancelled() {
+        matches.clear();
+    }
+    Ok(matches)
 }
 
 /// Build bounded, plain-text previews only for the indexed winners, preserving
@@ -474,21 +605,104 @@ mod tests {
     }
 
     #[test]
-    fn event_matches_honour_limit() {
-        let events: Vec<Event> = (0..5)
-            .map(|i| {
-                serde_json::from_value(serde_json::json!({
-                    "id": format!("e-{i}"),
-                    "workspaceId": "ws-1",
-                    "type": "agent:idle",
-                    "timestamp": "2026-11-02T00:00:00Z",
-                    "actor": { "type": "system" },
-                    "data": {},
-                }))
-                .unwrap()
+    fn event_search_row_matches_honour_limit_unicode_and_preview_parity() {
+        let rows: Vec<EventSearchRow> = (0..5)
+            .map(|i| EventSearchRow {
+                id: format!("e-{i}"),
+                workspace_id: WorkspaceId::from("ws-1"),
+                timestamp: "2026-11-02T00:00:00Z".into(),
+                event_type: "agent:idle".into(),
+                data_json: format!(r#"{{"note":"{} Café\n\tmarker_{i}"}}"#, "pad ".repeat(20)),
             })
             .collect();
-        assert_eq!(event_matches(&events, "agent", 3).len(), 3);
-        assert!(event_matches(&events, "agent", 0).is_empty());
+        assert_eq!(event_search_row_matches(&rows, "agent", 3).len(), 3);
+        assert!(event_search_row_matches(&rows, "agent", 0).is_empty());
+        assert!(event_search_row_matches(&rows, "", 3).is_empty());
+
+        let unicode_hits = event_search_row_matches(&rows, "CAFÉ", 2);
+        assert_eq!(unicode_hits.len(), 2);
+        let expected_text = format!("{} {}", rows[0].event_type, rows[0].data_json);
+        assert_eq!(
+            unicode_hits[0].preview,
+            intent_search::make_preview(&expected_text, "CAFÉ")
+        );
+
+        let ascii_hits = event_search_row_matches(&rows, "MARKER_0", 2);
+        assert_eq!(ascii_hits.len(), 1);
+        assert_eq!(
+            ascii_hits[0].preview,
+            intent_search::make_preview(&expected_text, "MARKER_0")
+        );
+    }
+
+    #[intent_test_macros::daemon_test]
+    async fn search_events_chunks_unicode_clamps_limit_and_honors_cancellation() {
+        use intent_core::{ActorType, EventActor, WorkspaceApi};
+        use intent_store::NewEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("events.db"))
+            .await
+            .expect("open store");
+        let ws = WorkspaceId::new();
+        sqlx::query(
+            "INSERT INTO workspace (id, title, branch, status, created_at, updated_at) \
+             VALUES (?, 'search-events', 'main', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(ws.as_str())
+        .execute(store.write_pool())
+        .await
+        .expect("ws");
+        let batch: Vec<NewEvent> = (0..1_200)
+            .map(|i| NewEvent {
+                workspace_id: ws.clone(),
+                timestamp: format!("2026-01-01T00:{:02}:{:02}Z", (i / 60) % 60, i % 60),
+                event_type: "file:changed".into(),
+                actor: EventActor {
+                    actor_type: ActorType::System,
+                    ..Default::default()
+                },
+                session_id: None,
+                correlation_id: None,
+                parent_event_id: None,
+                metadata: None,
+                data: if i == 5 {
+                    serde_json::json!({ "label": "early_café_match" })
+                } else {
+                    serde_json::json!({ "label": format!("needle_{i}") })
+                },
+            })
+            .collect();
+        store.insert_events(&batch).await.expect("seed");
+        let svc = crate::Services::new_isolated(store.clone());
+
+        // Exceeding MATCH_LIMIT_MAX clamps to 200 (and spans chunk boundary).
+        let clamped = svc
+            .search_events("needle_".into(), Some(ws.clone()), Some(500), None)
+            .await
+            .expect("clamped search");
+        assert_eq!(
+            clamped["matches"].as_array().unwrap().len(),
+            MATCH_LIMIT_MAX
+        );
+
+        // Non-ASCII query walks across >1,000-row chunk boundary to find row 5.
+        let unicode = svc
+            .search_events("EARLY_CAFÉ".into(), Some(ws.clone()), None, None)
+            .await
+            .expect("unicode search");
+        assert_eq!(unicode["matches"].as_array().unwrap().len(), 1);
+
+        // Cancelled token returns empty matches immediately.
+        let cancel = intent_search::CancelToken::new();
+        cancel.cancel();
+        let q = EventQuery {
+            workspace_id: Some(ws.clone()),
+            ..Default::default()
+        };
+        let cancelled = run_event_search_chunks(&store, &q, None, "needle_", 10, 50, &cancel)
+            .await
+            .expect("cancelled search");
+        assert!(cancelled.is_empty());
     }
 }
