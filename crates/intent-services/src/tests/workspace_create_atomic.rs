@@ -1076,18 +1076,59 @@ async fn workspace_create_orchestrator_machine_home_short_circuits_local_attachm
     let att_id = agent["fileBlocks"][0]["attachmentId"]
         .as_str()
         .expect("attachmentId");
+    let home = fx
+        .svc
+        .store()
+        .get_workspace_home(&res.workspace.id)
+        .await
+        .expect("load workspace home")
+        .expect("machine home");
+    let node_id = home.node_id.as_deref().expect("attached node_id");
 
-    // Machine home has node_id == Some("node-1"), and the orchestrator already
-    // holds the attachment locally: all read-only attachment calls must
-    // short-circuit directly to None (local orchestrator copy) without sending
-    // any home_call to the remote runner.
+    // Before reconciliation, an attached machine home fails closed and routes
+    // attachment reads to the home.
+    let mut pre_params = Map::new();
+    pre_params.insert("workspaceId".into(), json!(res.workspace.id.0));
+    pre_params.insert("path".into(), json!(".intent/attachments/spec.txt"));
+    assert!(
+        fx.svc.home_route("file.read", &pre_params).await.is_some(),
+        "attached machine home must route to home before attachment reconciliation"
+    );
+    assert_eq!(remote.home_calls.lock().unwrap().len(), 1);
+    remote.home_calls.lock().unwrap().clear();
+
+    // Once the attached runner publishes a matching attachmentSnapshot, all
+    // read-only attachment calls short-circuit directly to None (local
+    // orchestrator copy) with zero home calls.
+    fx.svc
+        .publish_home_events(
+            node_id,
+            intent_core::node_link::HomeEvents {
+                workspace_id: res.workspace.id.clone(),
+                home_id: home.home_id,
+                events: vec![intent_core::node_link::HomeEvent {
+                    event_type: "file:changed".into(),
+                    data: json!({
+                        "path": ".intent/attachments",
+                        "relativePath": ".intent/attachments",
+                        "action": "modify",
+                        "attachmentSnapshot": true,
+                        "files": {
+                            "spec.txt": sha256_hex(b"machine attachment"),
+                        },
+                    }),
+                }],
+            },
+        )
+        .await;
+
     for method in ["file.read", "file.readChunk", "file.stat", "file.exists"] {
         let mut params = Map::new();
         params.insert("workspaceId".into(), json!(res.workspace.id.0));
         params.insert("path".into(), json!(".intent/attachments/spec.txt"));
         assert!(
             fx.svc.home_route(method, &params).await.is_none(),
-            "{method} on machine home with local attachment must short-circuit to orchestrator"
+            "{method} on reconciled machine home with local attachment must short-circuit to orchestrator"
         );
     }
     let mut info_params = Map::new();
@@ -1098,11 +1139,11 @@ async fn workspace_create_orchestrator_machine_home_short_circuits_local_attachm
             .home_route("file.getAttachmentInfo", &info_params)
             .await
             .is_none(),
-        "file.getAttachmentInfo on machine home with local attachment must short-circuit to orchestrator"
+        "file.getAttachmentInfo on reconciled machine home with local attachment must short-circuit to orchestrator"
     );
     assert!(
         remote.home_calls.lock().unwrap().is_empty(),
-        "expected zero home calls when orchestrator holds attachment locally, got {:?}",
+        "expected zero home calls after reconciliation, got {:?}",
         remote.home_calls.lock().unwrap()
     );
 }
