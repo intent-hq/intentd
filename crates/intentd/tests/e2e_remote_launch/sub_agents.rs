@@ -1410,3 +1410,226 @@ async fn an_isolated_create_never_falls_back_to_a_shared_checkout() {
         "a refused create starts no local runner"
     );
 }
+
+/// Regression WSS e2e for intent-hq/intent#11505: when a provider (`mock`) is
+/// available on the remote execution node but NOT on the head/orchestrator
+/// daemon, placed remote `agent.delegate` (explicit remote or inherited from a
+/// remote parent, via specialist `codingAgent` or `model.defaultProvider`) and
+/// remote `agent.create` omitting `provider` must succeed over WSS and run on
+/// the remote node, while local (`target: "local"`) calls still reject `-32602`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_delegate_and_create_omitting_provider_succeed_when_only_on_remote_node() {
+    if intent_providers::resolve_on_path("node").is_none()
+        || intent_providers::resolve_on_path("git").is_none()
+    {
+        eprintln!("skipping remote provider resolution e2e: node or git not on PATH");
+        return;
+    }
+    let scratch = common::test_tempdir_in("/tmp", "itd-rem-prov-");
+    let repo = repo_with_commit(scratch.path());
+    let specialists = scratch.path().join("specialists");
+    std::fs::create_dir_all(&specialists).unwrap();
+    std::fs::write(
+        specialists.join("remote-mock-dev.md"),
+        "---\nname: \"Remote Mock Dev\"\ndescription: \"Test specialist\"\ncodingAgent: \"mock\"\n---\n\nTest prompt\n",
+    )
+    .unwrap();
+
+    // Head deliberately has NO `MOCK_AGENT_SCRIPT_PATH` (provider unavailable
+    // locally), while `start_machine` gives the remote execution node `mock`.
+    let head_dir = scratch.path().join("head");
+    let (_head, port, cfg, ws_id) = start_backend_with(
+        &head_dir,
+        &repo,
+        &[(
+            "INTENTD_USER_SPECIALISTS_DIR",
+            specialists.to_str().unwrap(),
+        )],
+    )
+    .await;
+    let mut rpc_ws = connect(port, cfg.clone()).await;
+    let backend = ok(&mut rpc_ws, 1, "remoteMachines.backendInfo", json!({})).await;
+    let backend_id = backend["backendId"].as_str().unwrap().to_owned();
+    let node_dir = scratch.path().join("node");
+    std::fs::create_dir_all(&node_dir).unwrap();
+    let machine = start_machine(&node_dir, &backend_id).await;
+    ok(
+        &mut rpc_ws,
+        2,
+        "remoteMachines.add",
+        add_params(&machine, "Remote Node"),
+    )
+    .await;
+    ok(
+        &mut rpc_ws,
+        3,
+        "settings.update",
+        json!({ "changes": [{ "path": "model.defaultProvider", "value": "mock" }] }),
+    )
+    .await;
+    let mut events = connect(port, cfg.clone()).await;
+    ok(
+        &mut events,
+        4,
+        "events.subscribe",
+        json!({ "eventTypes": ["agent:*"], "workspaceId": ws_id }),
+    )
+    .await;
+
+    // 1. Explicit remote `agent.delegate` omitting `provider` with a specialist
+    //    pinning `mock` succeeds and actually runs on the remote node.
+    let explicit_spec = ok(
+        &mut rpc_ws,
+        10,
+        "agent.delegate",
+        json!({
+            "workspaceId": ws_id,
+            "taskText": "Explicit Spec",
+            "agentInstructions": "echo-raw",
+            "specialist": "remote-mock-dev",
+            "placement": { "target": "remote" },
+        }),
+    )
+    .await;
+    assert_eq!(explicit_spec["provider"], "mock", "{explicit_spec}");
+    let explicit_spec_id = explicit_spec["agentId"].as_str().unwrap().to_owned();
+    let got = ok(
+        &mut rpc_ws,
+        11,
+        "agent.get",
+        json!({ "workspaceId": ws_id, "agentId": explicit_spec_id }),
+    )
+    .await;
+    assert_eq!(got["agent"]["provider"], "mock", "{got}");
+    assert_eq!(got["agent"]["nodeId"], machine.daemon_id, "{got}");
+    let seen = reply_containing(&mut rpc_ws, (&ws_id, &explicit_spec_id), "raw: ", 20).await;
+    assert!(seen.contains("raw: "), "{seen}");
+
+    // 2. Explicit remote `agent.delegate` omitting `provider` and `specialist`
+    //    (falls back to `model.defaultProvider = "mock"`).
+    let explicit_default = ok(
+        &mut rpc_ws,
+        100,
+        "agent.delegate",
+        json!({
+            "workspaceId": ws_id,
+            "taskText": "Explicit Default",
+            "agentInstructions": "echo-raw",
+            "placement": { "target": "remote" },
+        }),
+    )
+    .await;
+    assert_eq!(explicit_default["provider"], "mock", "{explicit_default}");
+    let explicit_default_id = explicit_default["agentId"].as_str().unwrap().to_owned();
+    let got = ok(
+        &mut rpc_ws,
+        101,
+        "agent.get",
+        json!({ "workspaceId": ws_id, "agentId": explicit_default_id }),
+    )
+    .await;
+    assert_eq!(got["agent"]["provider"], "mock", "{got}");
+    assert_eq!(got["agent"]["nodeId"], machine.daemon_id, "{got}");
+
+    // 3. Inherited remote `agent.delegate` from a remote parent via `ws.agent.delegate`
+    //    omitting both `provider` and `placement` (specialist pin + default fallback).
+    let parent = create_remote(&mut rpc_ws, &ws_id, "Remote Parent", 110).await;
+    let parent_id = parent["agent"]["id"].as_str().unwrap().to_owned();
+    let code = r#"wsapi const s = await ws.agent.delegate({ taskText: "Inherited Spec", agentInstructions: "echo-raw", specialist: "remote-mock-dev" }); const d = await ws.agent.delegate({ taskText: "Inherited Default", agentInstructions: "echo-raw" }); return JSON.stringify({ marker: "inherited-ok", s, d });"#;
+    let reply = wsapi_turn(
+        &mut rpc_ws,
+        &mut events,
+        (&ws_id, &parent_id),
+        code,
+        "inherited-ok",
+        120,
+    )
+    .await;
+    let delegated = wsapi_value(&reply);
+    assert_eq!(delegated["s"]["provider"], "mock", "{delegated}");
+    assert_eq!(delegated["d"]["provider"], "mock", "{delegated}");
+    for (rpc_id, key) in [(200, "s"), (201, "d")] {
+        let child_id = delegated[key]["agentId"].as_str().unwrap();
+        let child = ok(
+            &mut rpc_ws,
+            rpc_id,
+            "agent.get",
+            json!({ "workspaceId": ws_id, "agentId": child_id }),
+        )
+        .await;
+        assert_eq!(child["agent"]["provider"], "mock", "{child}");
+        assert_eq!(child["agent"]["nodeId"], machine.daemon_id, "{child}");
+    }
+
+    // 4. Remote `agent.create` omitting `provider` and `model` with a specialist
+    //    pinning `mock`.
+    let remote_create = ok(
+        &mut rpc_ws,
+        210,
+        "agent.create",
+        json!({
+            "workspaceId": ws_id,
+            "name": "Remote Spec Create",
+            "specialistId": "remote-mock-dev",
+            "placement": { "target": "remote" },
+        }),
+    )
+    .await;
+    assert_eq!(
+        remote_create["agent"]["provider"], "mock",
+        "{remote_create}"
+    );
+    assert_eq!(
+        remote_create["agent"]["metadata"]["specialist"], "remote-mock-dev",
+        "{remote_create}"
+    );
+    assert_eq!(
+        remote_create["agent"]["nodeId"], machine.daemon_id,
+        "{remote_create}"
+    );
+
+    // 5. Local (`target: "local"`) `agent.delegate` and `agent.create` omitting
+    //    `provider` still reject over WSS with `-32602` on head.
+    for (rpc_id, method, params, label) in [
+        (
+            220,
+            "agent.delegate",
+            json!({
+                "workspaceId": ws_id,
+                "taskText": "Local Default",
+                "placement": { "target": "local" },
+            }),
+            "local delegate default provider",
+        ),
+        (
+            221,
+            "agent.delegate",
+            json!({
+                "workspaceId": ws_id,
+                "taskText": "Local Spec",
+                "specialist": "remote-mock-dev",
+                "placement": { "target": "local" },
+            }),
+            "local delegate specialist provider",
+        ),
+        (
+            222,
+            "agent.create",
+            json!({
+                "workspaceId": ws_id,
+                "name": "Local Spec Create",
+                "specialistId": "remote-mock-dev",
+                "placement": { "target": "local" },
+            }),
+            "local create specialist provider",
+        ),
+    ] {
+        let refused = rpc(&mut rpc_ws, rpc_id, method, params).await;
+        assert_eq!(refused["error"]["code"], -32602, "{label}: {refused}");
+        let msg = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains("mock") && msg.contains("is not available"),
+            "{label}: expected unavailable mock error, got {refused}"
+        );
+    }
+}
