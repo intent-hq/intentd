@@ -659,6 +659,18 @@ impl Store {
 }
 
 impl Store {
+    /// Monotonic primary-process authorization epoch bumped synchronously
+    /// after every store commit that changes host role, principal/credential
+    /// authority, workspace lifecycle/membership, or script purpose/archive.
+    #[must_use]
+    pub fn auth_epoch(&self) -> u64 {
+        match &self.backend {
+            Backend::Sqlite(store) => store.auth_epoch(),
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(store) => store.auth_epoch(),
+        }
+    }
+
     /// The tenant whose writes guard a lease kept on this store
     /// (`lease_write_guard`); `None` on `SQLite`.
     pub(crate) fn lease_guard_tenant(&self) -> Option<String> {
@@ -787,6 +799,14 @@ impl Store {
 /// writer-vs-writer `busy_timeout` contention, and a **read pool** (32 connections)
 /// for concurrent read (SELECT) queries, enforced with `PRAGMA query_only`.
 /// See `connect_write` / `connect_read` for the pool configurations.
+/// Process-local atomic flags/counters shared across clones of a `SqliteStore`
+/// behind a single `Arc` so adding counters does not grow `size_of::<Store>()`.
+#[derive(Debug, Default)]
+pub(crate) struct SqliteProcessFlags {
+    pub(crate) task_events_enabled: std::sync::atomic::AtomicBool,
+    pub(crate) auth_epoch: std::sync::atomic::AtomicU64,
+}
+
 #[derive(Clone)]
 pub(crate) struct SqliteStore {
     // Also retained by connection options and SQLite handles; see retain_owner.
@@ -802,7 +822,7 @@ pub(crate) struct SqliteStore {
     desktop_delete_barrier:
         std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<intentd_test_support::PausePoint>>>>,
     task_event_baselines: std::sync::Arc<TaskEventBaselines>,
-    task_events_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    process_flags: std::sync::Arc<SqliteProcessFlags>,
     /// Per-note content-write locks; see `note_write_lock`.
     note_write_lanes: std::sync::Arc<note_write_lock::NoteWriteLanes>,
     /// This process's leases; see `lease_repo`.
@@ -1032,6 +1052,18 @@ impl Store {
 }
 
 impl crate::SqliteStore {
+    pub(crate) fn auth_epoch(&self) -> u64 {
+        self.process_flags
+            .auth_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_auth_epoch(&self) {
+        self.process_flags
+            .auth_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
     pub async fn open(db_path: &Path) -> Result<Self> {
         Self::open_with_owner(db_path, None, None).await
     }
@@ -1057,7 +1089,7 @@ impl crate::SqliteStore {
         Ok(Self {
             repository_lifecycle: repository_lifecycle::in_memory_domain(),
             task_event_baselines: std::sync::Arc::default(),
-            task_events_enabled: std::sync::Arc::default(),
+            process_flags: std::sync::Arc::default(),
             note_write_lanes: std::sync::Arc::default(),
             leases: crate::lease_repo::LocalLeases::default(),
             write_pool: StorePool::new(pool.clone(), false).for_writes(),
@@ -1143,7 +1175,7 @@ impl crate::SqliteStore {
         Ok(Self {
             repository_lifecycle,
             task_event_baselines: std::sync::Arc::default(),
-            task_events_enabled: std::sync::Arc::default(),
+            process_flags: std::sync::Arc::default(),
             note_write_lanes: std::sync::Arc::default(),
             leases: crate::lease_repo::LocalLeases::default(),
             write_pool: StorePool::new(write_pool, owner.is_some()).for_writes(),

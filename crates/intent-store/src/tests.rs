@@ -8656,7 +8656,7 @@ async fn append_agent_message_survives_write_pool_acquire_timeout() {
     };
     let store = Store::from_sqlite(crate::SqliteStore {
         task_event_baselines: std::sync::Arc::default(),
-        task_events_enabled: std::sync::Arc::default(),
+        process_flags: std::sync::Arc::default(),
         note_write_lanes: std::sync::Arc::default(),
         leases: crate::lease_repo::LocalLeases::default(),
         _daemon_owner: None,

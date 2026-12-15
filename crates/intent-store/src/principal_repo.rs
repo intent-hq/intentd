@@ -1148,6 +1148,7 @@ impl crate::SqliteStore {
             .execute(&mut *conn)
             .await
             .map_err(|e| Error::Internal(format!("upsert principal failed: {e}")))?;
+        self.bump_auth_epoch();
         drop(conn);
         lifecycle.settle_after_retirement().await?;
         Ok(())
@@ -1431,6 +1432,7 @@ impl crate::SqliteStore {
             tx.commit()
                 .await
                 .map_err(|e| Error::Internal(format!("add workspace member commit failed: {e}")))?;
+            self.bump_auth_epoch();
             lifecycle.settle_after_retirement().await?;
             Ok(res.rows_affected() > 0)
         })
@@ -1515,6 +1517,9 @@ impl crate::SqliteStore {
         let result =
             crate::commit_with_rollback_guard(conn, body_result, "capped member add commit failed")
                 .await;
+        if matches!(result, Ok(CollaboratorAddOutcome::Added)) {
+            self.bump_auth_epoch();
+        }
         lifecycle.finish(result).await
     }
 
@@ -1555,6 +1560,7 @@ impl crate::SqliteStore {
             tx.commit().await.map_err(|e| {
                 Error::Internal(format!("set workspace member role commit failed: {e}"))
             })?;
+            self.bump_auth_epoch();
             lifecycle.settle_after_retirement().await?;
             Ok(())
         })
@@ -1617,6 +1623,9 @@ impl crate::SqliteStore {
         tx.commit()
             .await
             .map_err(|e| Error::Internal(format!("set guest role commit failed: {e}")))?;
+        if changed {
+            self.bump_auth_epoch();
+        }
         lifecycle.settle_after_retirement().await?;
         Ok(changed)
     }
@@ -1651,6 +1660,7 @@ impl crate::SqliteStore {
             tx.commit().await.map_err(|e| {
                 Error::Internal(format!("remove workspace member commit failed: {e}"))
             })?;
+            self.bump_auth_epoch();
             lifecycle.settle_after_retirement().await?;
             Ok(res.rows_affected() > 0)
         })
@@ -1701,6 +1711,7 @@ impl crate::SqliteStore {
         tx.commit()
             .await
             .map_err(|e| Error::Internal(format!("remove guest commit failed: {e}")))?;
+        self.bump_auth_epoch();
         lifecycle.settle_after_retirement().await?;
         Ok(deleted.rows_affected() > 0)
     }
@@ -1723,6 +1734,7 @@ impl crate::SqliteStore {
         .execute(self.write_pool())
         .await
         .map_err(|e| Error::Internal(format!("insert principal credential failed: {e}")))?;
+        self.bump_auth_epoch();
         lifecycle.settle_after_retirement().await?;
         Ok(PrincipalCredential {
             token_hash: token_hash.to_string(),
@@ -1813,6 +1825,7 @@ impl crate::SqliteStore {
         .execute(&mut *conn)
         .await
         .map_err(|e| Error::Internal(format!("revoke principal credential failed: {e}")))?;
+        self.bump_auth_epoch();
         drop(conn);
         lifecycle.settle_after_retirement().await?;
         Ok(res.rows_affected() > 0)
@@ -1841,6 +1854,7 @@ impl crate::SqliteStore {
         .execute(&mut *conn)
         .await
         .map_err(|e| Error::Internal(format!("revoke principal credentials failed: {e}")))?;
+        self.bump_auth_epoch();
         drop(conn);
         lifecycle.settle_after_retirement().await?;
         Ok(res.rows_affected())
@@ -2174,6 +2188,9 @@ impl crate::SqliteStore {
         let result =
             crate::commit_with_rollback_guard(conn, body_result, "archive workspace commit failed")
                 .await;
+        if matches!(result, Ok(Some(_))) {
+            self.bump_auth_epoch();
+        }
         lifecycle.finish(result).await
     }
 
@@ -2405,6 +2422,12 @@ impl crate::SqliteStore {
 
         let result =
             crate::commit_with_rollback_guard(conn, body_result, "invite join commit failed").await;
+        if matches!(
+            result,
+            Ok(InviteJoinOutcome::Joined(_) | InviteJoinOutcome::Rejoined(_))
+        ) {
+            self.bump_auth_epoch();
+        }
         lifecycle.finish(result).await
     }
 }

@@ -168,7 +168,9 @@ impl Store {
 
 impl crate::SqliteStore {
     pub fn task_event_baselines(&self) -> Arc<TaskEventBaselines> {
-        self.task_events_enabled.store(true, Ordering::Release);
+        self.process_flags
+            .task_events_enabled
+            .store(true, Ordering::Release);
         self.task_event_baselines.clone()
     }
 
@@ -176,7 +178,11 @@ impl crate::SqliteStore {
     /// This avoids falsely reporting a statistics change on the first ordinary
     /// note edit after restart. Once primed, writes perform no additional query.
     pub(crate) async fn prepare_task_events(&self, workspace_id: &WorkspaceId) {
-        if !self.task_events_enabled.load(Ordering::Acquire) {
+        if !self
+            .process_flags
+            .task_events_enabled
+            .load(Ordering::Acquire)
+        {
             return;
         }
         let mut baseline = self.task_event_baselines.lock(workspace_id).await;

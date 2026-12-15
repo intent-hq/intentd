@@ -12,16 +12,18 @@
 use std::collections::HashMap;
 
 use intent_core::{
-    now_iso, Error, HostInvite, HostMember, HostMembershipState, HostRole, Principal,
-    PrincipalCredential, PrincipalId, PrincipalIdentity, Result, WorkspaceId, WorkspaceInvite,
-    WorkspaceMember, WorkspaceMembership, WorkspaceRole, WorkspaceStatus, CHIEF_WORKSPACE_ID,
+    now_iso, Error, EventDeliveryAccess, HostInvite, HostMember, HostMembershipState, HostRole,
+    Principal, PrincipalCredential, PrincipalId, PrincipalIdentity, Result, WorkspaceId,
+    WorkspaceInvite, WorkspaceMember, WorkspaceMembership, WorkspaceRole, WorkspaceStatus,
+    CHIEF_WORKSPACE_ID,
 };
 use sqlx::postgres::{PgConnection, PgRow, Postgres};
 use sqlx::{Row, Transaction};
 
 use super::{db, PgStore, WriteTx};
 use crate::host_membership_repo::{
-    HostInviteJoinOutcome, HostMemberRemoval, HostMembersSnapshot, OwnerQueuePermit,
+    build_event_delivery_access, HostInviteJoinOutcome, HostMemberRemoval, HostMembersSnapshot,
+    OwnerQueuePermit,
 };
 use crate::identity_transition_repo::{identity_conflict, identity_locked};
 use crate::principal_repo::{
@@ -646,7 +648,9 @@ impl PgStore {
     pub async fn upsert_principal(&self, p: &Principal) -> Result<()> {
         let mut tx = self.begin_write().await?;
         write_principal(&mut tx, self.tenant(), p, true).await?;
-        tx.commit().await.map_err(db)
+        tx.commit().await.map_err(db)?;
+        self.bump_auth_epoch();
+        Ok(())
     }
 
     /// See [`crate::Store::upsert_principal_checked`]: the checks run in the
@@ -668,7 +672,9 @@ impl PgStore {
             return Err(identity_locked());
         }
         write_principal(&mut tx, tenant, p, true).await?;
-        tx.commit().await.map_err(db)
+        tx.commit().await.map_err(db)?;
+        self.bump_auth_epoch();
+        Ok(())
     }
 
     pub async fn get_workspace_owner_principal_id(
@@ -944,6 +950,7 @@ impl PgStore {
             .rows_affected();
         sync_workspace_owner(&mut tx, self.tenant(), workspace_id).await?;
         tx.commit().await.map_err(db)?;
+        self.bump_auth_epoch();
         Ok(inserted > 0)
     }
 
@@ -1044,6 +1051,7 @@ impl PgStore {
             .await
             .map_err(|e| map_owner_violation(&e, workspace_id, "capped member add"))?;
         tx.commit().await.map_err(db)?;
+        self.bump_auth_epoch();
         Ok(CollaboratorAddOutcome::Added)
     }
 
@@ -1072,7 +1080,9 @@ impl PgStore {
             )));
         }
         sync_workspace_owner(&mut tx, self.tenant(), workspace_id).await?;
-        tx.commit().await.map_err(db)
+        tx.commit().await.map_err(db)?;
+        self.bump_auth_epoch();
+        Ok(())
     }
 
     pub async fn set_workspace_guest_role(
@@ -1121,6 +1131,9 @@ impl PgStore {
             .map_err(db)?;
         }
         tx.commit().await.map_err(db)?;
+        if changed {
+            self.bump_auth_epoch();
+        }
         Ok(changed)
     }
 
@@ -1154,6 +1167,7 @@ impl PgStore {
             Self::delete_member(&mut tx, self.tenant(), workspace_id, principal_id).await?;
         sync_workspace_owner(&mut tx, self.tenant(), workspace_id).await?;
         tx.commit().await.map_err(db)?;
+        self.bump_auth_epoch();
         Ok(removed)
     }
 
@@ -1178,6 +1192,7 @@ impl PgStore {
         }
         let removed = Self::delete_member(&mut tx, tenant, workspace_id, principal_id).await?;
         tx.commit().await.map_err(db)?;
+        self.bump_auth_epoch();
         Ok(removed)
     }
 
@@ -1190,6 +1205,7 @@ impl PgStore {
         let mut tx = self.begin_write().await?;
         insert_credential(&mut tx, self.tenant(), token_hash, principal_id, &now).await?;
         tx.commit().await.map_err(db)?;
+        self.bump_auth_epoch();
         Ok(PrincipalCredential {
             token_hash: token_hash.to_string(),
             principal_id: principal_id.clone(),
@@ -1278,6 +1294,9 @@ impl PgStore {
         .map_err(db)?
         .rows_affected();
         tx.commit().await.map_err(db)?;
+        if revoked > 0 {
+            self.bump_auth_epoch();
+        }
         Ok(revoked > 0)
     }
 
@@ -1312,6 +1331,9 @@ impl PgStore {
         let revoked =
             revoke_credentials_of(&mut tx, self.tenant(), principal_id, &now_iso()).await?;
         tx.commit().await.map_err(db)?;
+        if revoked > 0 {
+            self.bump_auth_epoch();
+        }
         Ok(revoked)
     }
 
@@ -1534,6 +1556,9 @@ impl PgStore {
             .map_err(db)?
             .rows_affected();
         tx.commit().await.map_err(db)?;
+        if revoked > 0 {
+            self.bump_auth_epoch();
+        }
         Ok(revoked > 0)
     }
 
@@ -1662,6 +1687,7 @@ impl PgStore {
         tx.commit()
             .await
             .map_err(|e| Error::Internal(format!("archive workspace commit failed: {e}")))?;
+        self.bump_auth_epoch();
         Ok(Some(ArchivedGuestSweep {
             removed_collaborators,
             revoked_invites: revoked.rows_affected(),
@@ -1857,6 +1883,7 @@ impl PgStore {
             insert_credential(&mut tx, tenant, credential_hash, &principal.id, &now).await?;
         }
         tx.commit().await.map_err(db)?;
+        self.bump_auth_epoch();
         Ok(if already_member {
             InviteJoinOutcome::Rejoined(principal)
         } else {
@@ -1907,6 +1934,56 @@ impl PgStore {
         Ok(host_role(
             col::<i64>(&row, "is_primary")? != 0,
             col(&row, "is_member")?,
+        ))
+    }
+
+    pub async fn event_delivery_access(
+        &self,
+        principal_id: &PrincipalId,
+        workspace_id: Option<&WorkspaceId>,
+        script_id: Option<&str>,
+    ) -> Result<EventDeliveryAccess> {
+        let mut tx = self.begin().await?;
+        let row = sqlx::query(
+            "SELECT p.is_primary, \
+                    h.principal_id IS NOT NULL AS is_host_member, \
+                    w.id IS NOT NULL AS workspace_exists, \
+                    m.role AS direct_role, \
+                    s.id IS NOT NULL AS script_is_active_saved \
+             FROM principal p \
+             LEFT JOIN host_member h ON h.tenant_id = $1 AND h.principal_id = p.id \
+             LEFT JOIN workspace w ON $3::text IS NOT NULL AND w.tenant_id = $1 AND w.id = $3 \
+             LEFT JOIN workspace_member m ON m.tenant_id = $1 AND m.workspace_id = w.id \
+                  AND m.principal_id = p.id \
+             LEFT JOIN script s ON $4::text IS NOT NULL AND s.tenant_id = $1 \
+                  AND s.workspace_id = w.id AND s.id = $4 \
+                  AND s.archived_at IS NULL AND s.purpose = 'saved' \
+             WHERE p.tenant_id = $1 AND p.id = $2",
+        )
+        .bind(self.tenant())
+        .bind(&principal_id.0)
+        .bind(workspace_id.map(WorkspaceId::as_str))
+        .bind(script_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        let Some(row) = row else {
+            return Ok(EventDeliveryAccess::denied());
+        };
+        let direct_role = col::<Option<String>>(&row, "direct_role")?
+            .map(|r| enum_from_db::<WorkspaceRole>(&r))
+            .transpose()?;
+        let role = host_role(
+            col::<i64>(&row, "is_primary")? != 0,
+            col(&row, "is_host_member")?,
+        );
+        Ok(build_event_delivery_access(
+            role,
+            col(&row, "workspace_exists")?,
+            workspace_id,
+            direct_role,
+            col(&row, "script_is_active_saved")?,
         ))
     }
 
@@ -2186,6 +2263,7 @@ impl PgStore {
         }
         let revision = host_state(&mut tx, tenant).await?.revision;
         tx.commit().await.map_err(db)?;
+        self.bump_auth_epoch();
         Ok(HostInviteJoinOutcome::Joined {
             principal: Box::new(principal),
             membership_added,
@@ -2329,6 +2407,7 @@ impl PgStore {
         }
         self.commit_queue_write(tx, queue_write, write_id, bumped)
             .await?;
+        self.bump_auth_epoch();
         Ok(result)
     }
 }

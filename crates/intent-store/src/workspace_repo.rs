@@ -1188,6 +1188,7 @@ impl crate::SqliteStore {
                 .await
                 .map_err(|e| Error::Internal(format!("insert workspace failed: {e}")))?;
         }
+        self.bump_auth_epoch();
         lifecycle.settle_after_retirement().await?;
         Ok(())
     }
@@ -1618,6 +1619,7 @@ impl crate::SqliteStore {
         .await
         .map_err(|e| Error::Internal(format!("conditional unarchive failed: {e}")))?;
         if res.rows_affected() > 0 {
+            self.bump_auth_epoch();
             lifecycle.settle_after_retirement().await?;
             return Ok(true);
         }
@@ -1986,6 +1988,7 @@ impl crate::SqliteStore {
             tx.commit()
                 .await
                 .map_err(|e| Error::Internal(format!("delete workspace commit failed: {e}")))?;
+            self.bump_auth_epoch();
             Ok(tab_ids)
         })
         .await?;
@@ -2340,6 +2343,7 @@ impl crate::SqliteStore {
         .await
         .map_err(|e| Error::Internal(format!("conditional retire failed: {e}")))?;
         if res.rows_affected() > 0 {
+            self.bump_auth_epoch();
             return Ok(true);
         }
         let present: i64 =
@@ -2458,6 +2462,9 @@ impl crate::SqliteStore {
         .await;
         let result =
             crate::commit_with_rollback_guard(conn, body, "revive workspace commit failed").await;
+        if matches!(result, Ok(true)) {
+            self.bump_auth_epoch();
+        }
         let settled = lifecycle.settle_after_retirement().await;
         let flipped = result?;
         settled?;
@@ -2482,6 +2489,7 @@ impl crate::SqliteStore {
             .execute(self.write_pool())
             .await
             .map_err(|e| Error::Internal(format!("delete home record failed: {e}")))?;
+        self.bump_auth_epoch();
         Ok(())
     }
 

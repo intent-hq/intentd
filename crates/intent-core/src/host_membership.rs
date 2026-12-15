@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use time::{format_description::well_known::Rfc3339, Duration};
 
-use crate::{now_iso, parse_iso, Error, PrincipalId, PrincipalIdentity, Result};
+use crate::{now_iso, parse_iso, Error, PrincipalId, PrincipalIdentity, Result, WorkspaceRole};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -12,6 +12,40 @@ pub enum HostRole {
     Owner,
     Member,
     Guest,
+}
+
+/// Narrow delivery-time authorization snapshot for `MembershipGate::allows`,
+/// resolved in a single store query without workspace enrichment, sharing
+/// snapshots, or script runtime locks.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EventDeliveryAccess {
+    /// Current host role of the principal, or `None` when unknown.
+    pub host_role: Option<HostRole>,
+    /// Whether the requested workspace exists and is accessible to this
+    /// principal (matches `workspace.get` admission).
+    pub workspace_accessible: bool,
+    /// Whether the principal can manage the requested workspace
+    /// (`ws.membership.can_manage`).
+    pub can_manage: bool,
+    /// The principal's effective role in the requested workspace
+    /// (`ws.membership.my_role`).
+    pub my_role: Option<WorkspaceRole>,
+    /// Whether the requested script exists in the workspace, is unarchived,
+    /// and has `purpose = 'saved'`.
+    pub script_is_active_saved: bool,
+}
+
+impl EventDeliveryAccess {
+    #[must_use]
+    pub const fn denied() -> Self {
+        Self {
+            host_role: None,
+            workspace_accessible: false,
+            can_manage: false,
+            my_role: None,
+            script_is_active_saved: false,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -236,7 +236,9 @@ impl PgStore {
             .await?;
         tx.commit()
             .await
-            .map_err(|e| Error::Internal(format!("upsert script failed: {e}")))
+            .map_err(|e| Error::Internal(format!("upsert script failed: {e}")))?;
+        self.bump_auth_epoch();
+        Ok(())
     }
 
     pub async fn upsert_scripts(&self, scripts: &[Script]) -> Result<()> {
@@ -287,6 +289,7 @@ impl PgStore {
         tx.commit()
             .await
             .map_err(|e| Error::Internal(format!("bulk upsert scripts commit failed: {e}")))?;
+        self.bump_auth_epoch();
         Ok(true)
     }
 
@@ -299,7 +302,12 @@ impl PgStore {
             .await
             .map_err(|e| Error::Internal(format!("remove script failed: {e}")))?;
         tx.commit().await.map_err(db)?;
-        Ok(res.rows_affected() > 0)
+        if res.rows_affected() > 0 {
+            self.bump_auth_epoch();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub async fn remove_script_in_workspace(
@@ -320,7 +328,9 @@ impl PgStore {
         if res.rows_affected() == 0 {
             return Err(Error::NotFound(format!("script {id}")));
         }
-        tx.commit().await.map_err(db)
+        tx.commit().await.map_err(db)?;
+        self.bump_auth_epoch();
+        Ok(())
     }
 
     pub async fn list_all_scripts(&self) -> Result<Vec<Script>> {
@@ -386,7 +396,9 @@ impl PgStore {
         if result.rows_affected() == 0 {
             return Err(Error::NotFound(format!("script {id}")));
         }
-        tx.commit().await.map_err(db)
+        tx.commit().await.map_err(db)?;
+        self.bump_auth_epoch();
+        Ok(())
     }
 
     pub async fn admit_script_run(&self, ws: &WorkspaceId, id: &str, token: &str) -> Result<()> {
@@ -485,7 +497,12 @@ impl PgStore {
         .await
         .map_err(|e| Error::Internal(format!("settle script run failed: {e}")))?;
         tx.commit().await.map_err(db)?;
-        Ok(settled.rows_affected() != 0)
+        if settled.rows_affected() != 0 {
+            self.bump_auth_epoch();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub async fn pending_script_runs(
