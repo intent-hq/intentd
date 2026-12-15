@@ -1710,6 +1710,7 @@ async fn serve_backend(
         .env("INTENTD_WORKSPACES_DIR", data_dir.join("workspaces"))
         .env("INTENTD_ASSERT_HERMETIC_ROOT", "1")
         .env("INTENTD_AUTH_TOKEN", TOKEN)
+        .env_remove("MOCK_AGENT_SCRIPT_PATH")
         .envs(env.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::from(

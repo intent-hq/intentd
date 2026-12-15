@@ -1600,17 +1600,27 @@ fn resolve_delegate_reasoning_effort(
 ///    resolution bottomed out at the first registered provider (auggie),
 ///    silently spawning a binary that may not be installed. Resolution that
 ///    falls through entirely now fails loudly at the front door instead.
+///
+/// When `placed` is `true`, the child's provider runs on a remote machine, so
+/// `ensure_selectable_provider` still runs while the local-host
+/// `ensure_provider_available_for` check is skipped (remote admission checks
+/// the target machine's reported capabilities instead).
 fn resolve_delegate_provider(
     services: &Services,
     specialist: Option<&str>,
     workspace_path: Option<&Path>,
     inherited: Option<&str>,
+    placed: bool,
 ) -> Result<Option<String>> {
     let settings = services.effective_settings();
 
-    if let Some(provider) =
-        resolve_specialist_provider(services, "agent.delegate", specialist, workspace_path)?
-    {
+    if let Some(provider) = resolve_specialist_provider(
+        services,
+        "agent.delegate",
+        specialist,
+        workspace_path,
+        placed,
+    )? {
         return Ok(Some(provider));
     }
 
@@ -1623,7 +1633,9 @@ fn resolve_delegate_provider(
     match crate::agent_session::derived_default_provider(&settings) {
         Some(derived) => {
             services.ensure_selectable_provider("agent.delegate", &derived)?;
-            services.ensure_provider_available_for("agent.delegate", &derived, &settings)?;
+            if !placed {
+                services.ensure_provider_available_for("agent.delegate", &derived, &settings)?;
+            }
             Ok(Some(derived))
         }
         None => Err(crate::agent_session::no_default_provider_error(
@@ -1636,11 +1648,16 @@ fn resolve_delegate_provider(
 /// and delegate before model resolution; an absent pin leaves each caller's
 /// existing settings-default behavior intact. Call on the blocking pool:
 /// specialist resolution walks the project > user > bundled directories.
+///
+/// When `placed` is `true`, the child's provider runs on a remote machine, so
+/// local-host `ensure_provider_available_for` is skipped while
+/// `ensure_selectable_provider` still runs.
 fn resolve_specialist_provider(
     services: &Services,
     method: &str,
     specialist: Option<&str>,
     workspace_path: Option<&Path>,
+    placed: bool,
 ) -> Result<Option<String>> {
     let provider = specialist.and_then(|id| {
         services
@@ -1649,7 +1666,13 @@ fn resolve_specialist_provider(
     });
     if let Some(provider) = provider.as_deref() {
         services.ensure_selectable_provider(method, provider)?;
-        services.ensure_provider_available_for(method, provider, &services.effective_settings())?;
+        if !placed {
+            services.ensure_provider_available_for(
+                method,
+                provider,
+                &services.effective_settings(),
+            )?;
+        }
     }
     Ok(provider)
 }
@@ -8031,6 +8054,21 @@ impl Services {
         // every other effective provider. Persist the effective pin so
         // spawn and previews use the same pair; reject unusable pins here,
         // before even workspace.create's workspace row can be written.
+        // A child placed on another machine (explicitly, inherited from a
+        // remote parent, or on an orchestrator that cannot run agents locally)
+        // runs its provider there: this backend's installation and sign-in say
+        // nothing about it, and remote admission checks the machine's report
+        // instead.
+        let placed_remotely = match placement.as_ref() {
+            Some(p) => !p.runs_on_backend().unwrap_or(true),
+            None => {
+                !self.may_run_agents_locally()
+                    || self
+                        .inherited_placement(parent_agent_id.as_ref())
+                        .await?
+                        .is_some()
+            }
+        };
         let provider = if provider.is_none() && model.is_none() && specialist.is_some() {
             let services = self.clone();
             let specialist = specialist.clone();
@@ -8041,6 +8079,7 @@ impl Services {
                     method,
                     specialist.as_deref(),
                     spec_wp.as_deref(),
+                    placed_remotely,
                 )
             })
             .await
@@ -8053,11 +8092,6 @@ impl Services {
         // A sub-agent created without a provider (and without a specialist
         // pin) inherits its creator's provider ahead of the settings default
         // (intent-hq/intent#8479).
-        // A child placed on another machine keeps the existing resolution:
-        // this backend's install and sign-in say nothing about that machine.
-        let placed_remotely = placement
-            .as_ref()
-            .is_some_and(|p| !p.runs_on_backend().unwrap_or(true));
         let provider = match (provider, &parent_agent_id) {
             (None, Some(parent)) if !placed_remotely => {
                 self.inheritable_parent_provider(method, parent, model.as_deref())
@@ -15299,7 +15333,8 @@ impl Services {
                 "agent.delegate: a remote agent's sub-agents run on its machine, so isolation does not apply".to_string(),
             ));
         }
-        let placed = inherits || explicit_remote;
+        let placed =
+            inherits || explicit_remote || (any_unplaced && !self.may_run_agents_locally());
         // `isolation` keeps unplaced tasks on this backend: they never walk
         // the ordered machine list (nodes.md "Batch placement").
         let mut input = input;
@@ -15563,6 +15598,7 @@ impl Services {
                         specialist_param.as_deref(),
                         ws_path.as_deref(),
                         inherited_provider.as_deref(),
+                        placed,
                     )?
                 } else {
                     // An explicit model keeps the parent's provider only when
