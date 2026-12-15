@@ -4700,6 +4700,103 @@ fn child_tree_sweep(live_chains: usize, since_full: Duration) -> ChildTreeSweep 
     }
 }
 
+/// Result of one blocking sweep of the child-tree sampler, carrying the same
+/// `sysinfo::System` instance back to the async loop so `UpdateKind::OnlyIfNotSet`
+/// cmdline caching is preserved across ticks.
+struct ChildTreeTickOutput {
+    sys: sysinfo::System,
+    walk: TreeWalk,
+    remote: Vec<RemoteAgentMemory>,
+    available_memory: Option<u64>,
+    oom_kills: Vec<intent_core::workload::OomKillReport>,
+}
+
+/// Run one blocking child-tree sampler sweep on Tokio's blocking pool, moving
+/// the persistent `sysinfo::System` instance in and returning it when done.
+async fn run_child_tree_tick<R, L>(
+    mut sys: sysinfo::System,
+    pid: sysinfo::Pid,
+    publish: bool,
+    refresh_kind: sysinfo::ProcessRefreshKind,
+    publish_refresh_kind: sysinfo::ProcessRefreshKind,
+    get_remote_roots: R,
+    get_local_roots: L,
+) -> std::result::Result<ChildTreeTickOutput, tokio::task::JoinError>
+where
+    R: FnOnce() -> Vec<RemoteAgentRoot> + Send + 'static,
+    L: FnOnce() -> HashMap<u32, AgentId> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        use sysinfo::ProcessesToUpdate;
+
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            if publish {
+                publish_refresh_kind
+            } else {
+                refresh_kind
+            },
+        );
+        // Snapshot of registered agent root pids, taken alongside the
+        // process-table refresh so the buckets describe the same instant
+        // as the tree they partition. Burst (peak-only) sweeps skip it:
+        // `observe_burst` consumes only the aggregate bytes, so paying
+        // the handles lock + per-descendant bucketing and row building
+        // at sub-second cadence would buy nothing — an empty map keeps
+        // the walk on its aggregate-only fast path.
+        // Executor-run agents (run here for other backends) are credited
+        // the same way, to buckets of their own.
+        let remote = if publish {
+            get_remote_roots()
+        } else {
+            Vec::new()
+        };
+        let agent_roots: HashMap<sysinfo::Pid, MemoryRoot> = if publish {
+            remote
+                .iter()
+                .enumerate()
+                .map(|(index, agent)| {
+                    (
+                        sysinfo::Pid::from_u32(agent.root_pid),
+                        MemoryRoot::Remote(index),
+                    )
+                })
+                .chain(get_local_roots().into_iter().map(|(root_pid, agent)| {
+                    (sysinfo::Pid::from_u32(root_pid), MemoryRoot::Local(agent))
+                }))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let (walk, remote) = split_walk(descendant_tree_usage(&sys, pid, &agent_roots), remote);
+        let (available_memory, oom_kills) = if publish {
+            // Host headroom is read only on published sweeps: it is the
+            // spawn budget's second input, and the budget only consumes
+            // published samples.
+            sys.refresh_memory();
+            let available = match sys.available_memory() {
+                0 => None,
+                bytes => Some(bytes),
+            };
+            // The daemon cannot relabel an agent's own tool results, so
+            // an OOM kill inside an agent's leaf is reported here (#9809).
+            let oom_kills = intent_core::workload::poll_oom_kills();
+            (available, oom_kills)
+        } else {
+            (None, Vec::new())
+        };
+        ChildTreeTickOutput {
+            sys,
+            walk,
+            remote,
+            available_memory,
+            oom_kills,
+        }
+    })
+    .await
+}
+
 /// Spawn the descendant-tree memory sampler backing `system.status`'s
 /// `childProcesses` / `childMemoryBytes`. The daemon's own RSS
 /// is a poor proxy for what it costs the machine: a single claude-code agent
@@ -4719,13 +4816,15 @@ fn child_tree_sweep(live_chains: usize, since_full: Duration) -> ChildTreeSweep 
 /// The loop polls at [`CHILD_TREE_BURST_PERIOD`] and [`child_tree_sweep`]
 /// decides what each poll costs: a full sweep every [`CHILD_TREE_BASE_PERIOD`],
 /// a peak-only sweep in between while an ephemeral adapter chain is live, and
-/// nothing at all otherwise.
+/// nothing at all otherwise. Each blocking sweep runs via
+/// [`tokio::task::spawn_blocking`] (moving the same `System` in and back out)
+/// so full process-table scans never stall Tokio async workers.
 fn spawn_child_tree_sampler(
     manager: Arc<AgentManager>,
     remote_roots: RemoteRoots,
     usage: &Arc<ChildTreeUsage>,
 ) {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    use sysinfo::{ProcessRefreshKind, System, UpdateKind};
 
     let Ok(pid) = sysinfo::get_current_pid() else {
         tracing::warn!("cannot resolve own pid; child-process memory sampling disabled");
@@ -4771,6 +4870,7 @@ fn spawn_child_tree_sampler(
         // `None` reads as "the baseline sample is due", so the first poll —
         // which `interval` fires immediately — always publishes a full sample.
         let mut last_full: Option<std::time::Instant> = None;
+        let mut sys = Some(sys);
         loop {
             let polled_at = tick.tick().await.into_std();
             let since_full = last_full.map_or(CHILD_TREE_BASE_PERIOD, |at: std::time::Instant| {
@@ -4781,61 +4881,38 @@ fn spawn_child_tree_sampler(
                 ChildTreeSweep::Full => true,
                 ChildTreeSweep::Peak => false,
             };
-            sys.refresh_processes_specifics(
-                ProcessesToUpdate::All,
-                true,
-                if publish {
-                    publish_refresh_kind
-                } else {
-                    refresh_kind
-                },
-            );
-            // Snapshot of registered agent root pids, taken alongside the
-            // process-table refresh so the buckets describe the same instant
-            // as the tree they partition. Burst (peak-only) sweeps skip it:
-            // `observe_burst` consumes only the aggregate bytes, so paying
-            // the handles lock + per-descendant bucketing and row building
-            // at sub-second cadence would buy nothing — an empty map keeps
-            // the walk on its aggregate-only fast path.
-            // Executor-run agents (run here for other backends) are credited
-            // the same way, to buckets of their own.
-            let remote = if publish { remote_roots() } else { Vec::new() };
-            let agent_roots: HashMap<sysinfo::Pid, MemoryRoot> = if publish {
-                remote
-                    .iter()
-                    .enumerate()
-                    .map(|(index, agent)| {
-                        (
-                            sysinfo::Pid::from_u32(agent.root_pid),
-                            MemoryRoot::Remote(index),
-                        )
-                    })
-                    .chain(manager.agent_root_pids().into_iter().map(|(pid, agent)| {
-                        (sysinfo::Pid::from_u32(pid), MemoryRoot::Local(agent))
-                    }))
-                    .collect()
-            } else {
-                HashMap::new()
+            let current_sys = sys.take().expect("sys returned after each tick");
+            let tick_remote_roots = remote_roots.clone();
+            let tick_manager = manager.clone();
+            let output = match run_child_tree_tick(
+                current_sys,
+                pid,
+                publish,
+                refresh_kind,
+                publish_refresh_kind,
+                move || tick_remote_roots(),
+                move || tick_manager.agent_root_pids(),
+            )
+            .await
+            {
+                Ok(output) => output,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "child-tree memory sampler tick failed; stopping sampler"
+                    );
+                    break;
+                }
             };
-            let (walk, remote) = split_walk(descendant_tree_usage(&sys, pid, &agent_roots), remote);
-            let (count, bytes) = (walk.count, walk.bytes);
+            sys = Some(output.sys);
+            let (count, bytes) = (output.walk.count, output.walk.bytes);
             if publish {
-                // Host headroom is read only on published sweeps: it is the
-                // spawn budget's second input, and the budget only consumes
-                // published samples.
-                sys.refresh_memory();
-                let available = match sys.available_memory() {
-                    0 => None,
-                    bytes => Some(bytes),
-                };
-                task_usage.store_with_remote(walk, remote, available);
+                task_usage.store_with_remote(output.walk, output.remote, output.available_memory);
                 // Stamped from the poll instant, not from here: dating the
                 // baseline from when the sweep *finished* would add its own
                 // ~12 ms to every period and let the published cadence drift.
                 last_full = Some(polled_at);
-                // The daemon cannot relabel an agent's own tool results, so
-                // an OOM kill inside an agent's leaf is reported here (#9809).
-                for report in intent_core::workload::poll_oom_kills() {
+                for report in output.oom_kills {
                     tracing::warn!(
                         workload = %report.label,
                         oom_kills = report.new_kills,
@@ -12152,6 +12229,84 @@ for line in sys.stdin:
             child_tree_sweep(16, CHILD_TREE_BASE_PERIOD),
             ChildTreeSweep::Full,
             "a due baseline sample is never downgraded to peak-only"
+        );
+    }
+
+    /// Each sampler sweep runs on a Tokio blocking thread and returns the SAME
+    /// `sysinfo::System` instance so `UpdateKind::OnlyIfNotSet` cmdline caching
+    /// and cached host memory stay populated across subsequent Peak sweeps.
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_tree_tick_offloads_to_blocking_pool_and_reuses_system() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use sysinfo::{ProcessRefreshKind, System, UpdateKind};
+
+        let runtime_thread = std::thread::current().id();
+        let pid = sysinfo::get_current_pid().expect("current pid");
+        let sys = System::new().expect("sysinfo System");
+        let refresh_kind = ProcessRefreshKind::nothing().with_memory().without_tasks();
+        let publish_refresh_kind = refresh_kind.with_cmd(UpdateKind::OnlyIfNotSet);
+
+        let ran_off_runtime = Arc::new(AtomicBool::new(false));
+        let flag = ran_off_runtime.clone();
+        let full = run_child_tree_tick(
+            sys,
+            pid,
+            true,
+            refresh_kind,
+            publish_refresh_kind,
+            move || {
+                flag.store(
+                    std::thread::current().id() != runtime_thread,
+                    Ordering::SeqCst,
+                );
+                Vec::new()
+            },
+            HashMap::new,
+        )
+        .await
+        .expect("full tick joins");
+        assert!(
+            ran_off_runtime.load(Ordering::SeqCst),
+            "sampler sweep must run on a blocking worker, not the Tokio runtime thread"
+        );
+        let cmd_after_full = full
+            .sys
+            .process(pid)
+            .expect("own process present after full refresh")
+            .cmd()
+            .to_vec();
+        assert!(
+            !cmd_after_full.is_empty(),
+            "full sweep populates cmdline via OnlyIfNotSet"
+        );
+        let total_mem_after_full = full.sys.total_memory();
+
+        // Feed the exact same `System` into a Peak sweep (which does NOT request
+        // cmdline and does NOT call `refresh_memory`). Reusing the instance keeps
+        // both the cached cmdline and total_memory intact.
+        let peak = run_child_tree_tick(
+            full.sys,
+            pid,
+            false,
+            refresh_kind,
+            publish_refresh_kind,
+            Vec::new,
+            HashMap::new,
+        )
+        .await
+        .expect("peak tick joins");
+        assert_eq!(
+            peak.sys
+                .process(pid)
+                .expect("own process still present after peak refresh")
+                .cmd(),
+            cmd_after_full.as_slice(),
+            "reused System preserves cached cmdline across non-cmd peak sweeps"
+        );
+        assert_eq!(
+            peak.sys.total_memory(),
+            total_mem_after_full,
+            "reused System preserves memory state across peak sweeps"
         );
     }
 

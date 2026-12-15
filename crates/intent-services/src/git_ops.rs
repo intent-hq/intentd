@@ -1126,28 +1126,27 @@ pub(crate) fn build_branch_diff(
     budget: DiffBudget,
     after: Option<&str>,
 ) -> Result<Value> {
-    let Some(boundary) =
-        intent_git::diff::resolve_branch_boundary(worktree, base_ref, base_sha, target_ref)?
+    let Some(session) =
+        intent_git::diff::BranchDiffSession::open(worktree, base_ref, base_sha, target_ref)?
     else {
         return Ok(Value::Array(Vec::new()));
     };
-    let files = intent_git::diff::diff_two_dot(worktree, &boundary, target_ref)?;
     let filter: Option<std::collections::HashSet<&str>> =
         paths.map(|p| p.iter().map(String::as_str).collect());
-    let files: Vec<_> = files
+    let deltas: Vec<_> = session
+        .deltas()
         .iter()
-        .filter(|fd| {
+        .filter(|d| {
             filter
                 .as_ref()
-                .is_none_or(|set| set.contains(fd.path.as_str()))
+                .is_none_or(|set| set.contains(d.path.as_str()))
         })
         .collect();
-    if files.is_empty() {
+    if deltas.is_empty() {
         return Ok(Value::Array(Vec::new()));
     }
-    // The boundary resolved, so the target peels to a commit; pin it to a SHA
-    // so a truncated row's `newRef` stays valid if the branch moves.
-    let new_ref = intent_git::refs::rev_parse(worktree, &format!("{target_ref}^{{commit}}"))?;
+    let boundary = session.boundary();
+    let new_ref = session.target_sha();
     let omitted_row = |path: &str, reason: &str| {
         json!({
             "file": path,
@@ -1161,40 +1160,17 @@ pub(crate) fn build_branch_diff(
         })
     };
     let reserve = |path: &str| json_len(&omitted_row(path, TRUNCATED_FILE_TOO_LARGE));
-    let names: Vec<&str> = files.iter().map(|fd| fd.path.as_str()).collect();
+    let names: Vec<&str> = deltas.iter().map(|d| d.path.as_str()).collect();
     let (page, cont) = page_files("git.branchDiff", budget, &names, after, |i| {
         reserve(names[i])
     });
     let mut packer = DiffPacker::new(budget, page.iter().map(|&i| reserve(names[i])), cont);
-    for fd in page.into_iter().map(|i| files[i]) {
-        let path = fd.path.as_str();
+    for delta in page.into_iter().map(|i| deltas[i]) {
+        let path = delta.path.as_str();
         packer.push(
             |reason| omitted_row(path, reason),
             || {
-                // `show_file` folds a missing path at the ref to `Ok("")`,
-                // which matches the FE handler's per-side `showFileAt` and
-                // gives us empty pre-images for added files and empty
-                // post-images for deletions. Any other error (revparse
-                // failure, repository IO) is a real problem — surface it
-                // instead of silently returning empty content.
-                // A gitlink side is not a blob (`show_file` would fail typed
-                // `NotAFile` and sink the whole call), so synthesize the same
-                // `Subproject commit <sha>` pseudo-content `git.diffs`
-                // renders (monorepo#1739); a missing side stays empty content.
-                let pin_content = |sha: Option<&str>| {
-                    sha.map(|s| format!("Subproject commit {s}\n"))
-                        .unwrap_or_default()
-                };
-                let old_content = if fd.old_is_gitlink {
-                    pin_content(fd.gitlink_old_sha())
-                } else {
-                    intent_git::show::show_file(worktree, &boundary, path)?
-                };
-                let new_content = if fd.new_is_gitlink {
-                    pin_content(fd.gitlink_new_sha())
-                } else {
-                    intent_git::show::show_file(worktree, &new_ref, path)?
-                };
+                let (old_content, new_content) = session.read_delta_contents(delta)?;
                 Ok(json!({
                     "file": path,
                     "chunks": Vec::<Value>::new(),
@@ -1847,5 +1823,158 @@ mod tests {
             decode_page_token("git.diffs", "not a token"),
             Err(Error::InvalidParams(_))
         ));
+    }
+
+    #[test]
+    fn branch_diff_single_open_parity_covers_all_delta_kinds_and_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let repo = git2::Repository::init(dir).unwrap();
+        let mut cfg = repo.config().unwrap();
+        cfg.set_str("user.name", "Test").unwrap();
+        cfg.set_str("user.email", "test@example.com").unwrap();
+        let sig = repo.signature().unwrap();
+
+        let old_pin = "1111111111111111111111111111111111111111";
+        let new_pin = "2222222222222222222222222222222222222222";
+        let add_pin = "3333333333333333333333333333333333333333";
+
+        let base_oid = {
+            let mut tb = repo.treebuilder(None).unwrap();
+            let mod_blob = repo.blob(b"before\n").unwrap();
+            let del_blob = repo.blob(b"deleted\n").unwrap();
+            let ren_blob = repo.blob(b"moved content\n").unwrap();
+            let bin_blob = repo.blob(&[0x00, 0xFF, 0xFE, b'x']).unwrap();
+            let file_to_gitlink = repo.blob(b"was file\n").unwrap();
+            tb.insert("modified.txt", mod_blob, 0o100_644).unwrap();
+            tb.insert("deleted.txt", del_blob, 0o100_644).unwrap();
+            tb.insert("old_name.txt", ren_blob, 0o100_644).unwrap();
+            tb.insert("binary.bin", bin_blob, 0o100_644).unwrap();
+            tb.insert("morph", file_to_gitlink, 0o100_644).unwrap();
+            tb.insert("sub_bump", git2::Oid::from_str(old_pin).unwrap(), 0o160_000)
+                .unwrap();
+            tb.insert("sub_del", git2::Oid::from_str(old_pin).unwrap(), 0o160_000)
+                .unwrap();
+            let tree = repo.find_tree(tb.write().unwrap()).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+                .unwrap()
+        };
+
+        {
+            let mut tb = repo.treebuilder(None).unwrap();
+            let mod_blob = repo.blob(b"after\n").unwrap();
+            let add_blob = repo.blob(b"added\n").unwrap();
+            let ren_blob = repo.blob(b"moved content\n").unwrap();
+            let bin_blob = repo.blob(&[0x80, 0xC0, b'y']).unwrap();
+            tb.insert("modified.txt", mod_blob, 0o100_644).unwrap();
+            tb.insert("added.txt", add_blob, 0o100_644).unwrap();
+            tb.insert("new_name.txt", ren_blob, 0o100_644).unwrap();
+            tb.insert("binary.bin", bin_blob, 0o100_644).unwrap();
+            tb.insert("morph", git2::Oid::from_str(add_pin).unwrap(), 0o160_000)
+                .unwrap();
+            tb.insert("sub_bump", git2::Oid::from_str(new_pin).unwrap(), 0o160_000)
+                .unwrap();
+            tb.insert("sub_add", git2::Oid::from_str(add_pin).unwrap(), 0o160_000)
+                .unwrap();
+            let tree = repo.find_tree(tb.write().unwrap()).unwrap();
+            let parent = repo.find_commit(base_oid).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "tip", &tree, &[&parent])
+                .unwrap();
+        }
+
+        let base_str = base_oid.to_string();
+        let all = build_branch_diff(dir, None, Some(&base_str), "HEAD", None, B, None).unwrap();
+        let list = rows(&all);
+
+        let find_one = |name: &str| {
+            list.iter()
+                .find(|r| r["file"] == name)
+                .unwrap_or_else(|| panic!("missing row for {name}"))
+        };
+
+        assert_eq!(find_one("added.txt")["oldContent"], "");
+        assert_eq!(find_one("added.txt")["newContent"], "added\n");
+        assert_eq!(find_one("added.txt")["chunks"], json!([]));
+
+        assert_eq!(find_one("deleted.txt")["oldContent"], "deleted\n");
+        assert_eq!(find_one("deleted.txt")["newContent"], "");
+
+        assert_eq!(find_one("modified.txt")["oldContent"], "before\n");
+        assert_eq!(find_one("modified.txt")["newContent"], "after\n");
+
+        assert_eq!(find_one("old_name.txt")["oldContent"], "moved content\n");
+        assert_eq!(find_one("old_name.txt")["newContent"], "");
+        assert_eq!(find_one("new_name.txt")["oldContent"], "");
+        assert_eq!(find_one("new_name.txt")["newContent"], "moved content\n");
+
+        assert_eq!(
+            find_one("binary.bin")["oldContent"],
+            String::from_utf8_lossy(&[0x00, 0xFF, 0xFE, b'x']).into_owned()
+        );
+        assert_eq!(
+            find_one("binary.bin")["newContent"],
+            String::from_utf8_lossy(&[0x80, 0xC0, b'y']).into_owned()
+        );
+
+        assert_eq!(
+            find_one("sub_bump")["oldContent"],
+            format!("Subproject commit {old_pin}\n")
+        );
+        assert_eq!(
+            find_one("sub_bump")["newContent"],
+            format!("Subproject commit {new_pin}\n")
+        );
+        assert_eq!(find_one("sub_add")["oldContent"], "");
+        assert_eq!(
+            find_one("sub_add")["newContent"],
+            format!("Subproject commit {add_pin}\n")
+        );
+        assert_eq!(
+            find_one("sub_del")["oldContent"],
+            format!("Subproject commit {old_pin}\n")
+        );
+        assert_eq!(find_one("sub_del")["newContent"], "");
+
+        // Regular file replaced by gitlink: emitted as delete + add without
+        // crashing on NotAFile.
+        let morph_rows: Vec<&Value> = list.iter().filter(|r| r["file"] == "morph").collect();
+        assert_eq!(morph_rows.len(), 2);
+        assert_eq!(morph_rows[0]["oldContent"], "was file\n");
+        assert_eq!(morph_rows[0]["newContent"], "");
+        assert_eq!(morph_rows[1]["oldContent"], "");
+        assert_eq!(
+            morph_rows[1]["newContent"],
+            format!("Subproject commit {add_pin}\n")
+        );
+
+        // Exact `paths` filtering: only requested paths are returned.
+        let subset = vec!["added.txt".to_string(), "sub_bump".to_string()];
+        let filtered =
+            build_branch_diff(dir, None, Some(&base_str), "HEAD", Some(&subset), B, None).unwrap();
+        let filtered_names: Vec<&str> = rows(&filtered)
+            .iter()
+            .map(|r| r["file"].as_str().unwrap())
+            .collect();
+        assert_eq!(filtered_names, vec!["added.txt", "sub_bump"]);
+
+        // Empty `paths` filter yields an empty array (exact match semantics).
+        let empty_filter: Vec<String> = Vec::new();
+        let empty_res = build_branch_diff(
+            dir,
+            None,
+            Some(&base_str),
+            "HEAD",
+            Some(&empty_filter),
+            B,
+            None,
+        )
+        .unwrap();
+        assert!(rows(&empty_res).is_empty());
+
+        // Non-matching path filter yields an empty array.
+        let miss = vec!["does-not-exist.txt".to_string()];
+        let miss_res =
+            build_branch_diff(dir, None, Some(&base_str), "HEAD", Some(&miss), B, None).unwrap();
+        assert!(rows(&miss_res).is_empty());
     }
 }
