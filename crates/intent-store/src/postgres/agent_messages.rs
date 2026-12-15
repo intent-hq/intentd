@@ -1034,12 +1034,15 @@ impl PgStore {
         let mut after: i64 = 0;
         loop {
             let mut read = self.begin().await?;
+            debug_assert_eq!(KIND_TOOL_USE_INPUT, "tool_use_input");
+            debug_assert_eq!(KIND_TOOL_RESULT_OUTPUT, "tool_result_output");
             let rows = sqlx::query(
                 "SELECT p.row_seq, p.message_id, p.agent_id, p.block_ordinal, p.kind, \
                         p.encoding, p.body \
                  FROM agent_message_payload p \
                  JOIN agent_message m ON m.tenant_id = $1 AND m.id = p.message_id \
-                 WHERE p.tenant_id = $1 AND p.row_seq > $2 AND p.kind IN ($5, $6) \
+                 WHERE p.tenant_id = $1 AND p.row_seq > $2 \
+                   AND p.kind IN ('tool_use_input', 'tool_result_output') \
                    AND m.created_at COLLATE \"C\" < $3 \
                  ORDER BY p.row_seq LIMIT $4",
             )
@@ -1047,8 +1050,6 @@ impl PgStore {
             .bind(after)
             .bind(cutoff_iso)
             .bind(CHUNK)
-            .bind(KIND_TOOL_USE_INPUT)
-            .bind(KIND_TOOL_RESULT_OUTPUT)
             .fetch_all(&mut *read)
             .await
             .map_err(internal("scan tool payloads failed"))?;

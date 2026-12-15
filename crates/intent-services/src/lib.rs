@@ -22625,30 +22625,28 @@ impl WorkspaceApi for Services {
                 ..Default::default()
             };
             // Multiplayer w3: a collaborator searches allowlisted rows only,
-            // and an unscoped query only its member workspaces (the query
-            // carries no SQL limit, so the post-filter is exact).
-            let mut events = if self.narrow_event_query_for_caller(&mut q).await? {
-                store.query_events(&q).await?
+            // and an unscoped query only its member workspaces.
+            let matches = if self.narrow_event_query_for_caller(&mut q).await? {
+                let visible_workspaces = if workspace_id.is_none() {
+                    self.visible_workspace_ids()
+                        .await?
+                        .map(|set| set.into_iter().collect::<Vec<_>>())
+                } else {
+                    None
+                };
+                search_ops::run_event_search_chunks(
+                    &store,
+                    &q,
+                    visible_workspaces.as_deref(),
+                    &query,
+                    limit,
+                    search_ops::EVENT_SEARCH_SCAN_CHUNK,
+                    &token,
+                )
+                .await?
             } else {
                 Vec::new()
             };
-            if workspace_id.is_none() {
-                if let Some(visible) = self.visible_workspace_ids().await? {
-                    // Narrowing above admits these safe global invalidations
-                    // only for current members, without exposing other globals.
-                    events.retain(|ev| {
-                        visible.contains(&ev.workspace_id)
-                            || (ev.workspace_id.as_str().is_empty()
-                                && (intent_core::events::is_client_event_type(&ev.event_type)
-                                    || matches!(
-                                        ev.event_type.as_str(),
-                                        intent_core::events::HOST_MEMBERS_CHANGED
-                                            | intent_core::events::HOST_EXECUTION_CONTEXT_CHANGED
-                                    )))
-                    });
-                }
-            }
-            let matches = search_ops::event_matches(&events, &query, limit);
             let matches = to_value_vec(matches)?;
             Ok(services.deliver_search(&request_id, workspace_id.as_ref(), matches, token))
         })
