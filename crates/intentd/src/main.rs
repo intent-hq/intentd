@@ -55,6 +55,10 @@ mod suspend;
 mod tunnel;
 use client::rpc_call;
 
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Global guard for the file log writer thread. Must be kept alive for the
 /// process lifetime to ensure file logging continues working.
 static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
