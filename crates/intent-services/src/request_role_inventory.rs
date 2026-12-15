@@ -129,6 +129,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("workspace_vocabulary", Local),
     ("whisper_models", Local),
     ("worktree_locks", Local),
+    ("checkout_lifecycle", Local),
     ("workspaces_root", Handle),
     ("base_refresh_timeout", Handle),
     ("warm_in_flight", Local),

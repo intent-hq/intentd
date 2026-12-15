@@ -356,7 +356,7 @@ impl Services {
                 created_at: ts.clone(),
                 updated_at: ts,
             };
-            if let Err(e) = self.register_git_root(&root).await {
+            if let Err(e) = self.register_git_root_existing(&root).await {
                 tracing::warn!(
                     workspace = %ws.id.as_str(),
                     path = %root.path,

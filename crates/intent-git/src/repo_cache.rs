@@ -1572,6 +1572,152 @@ pub(crate) fn provision_plain_clone_checkout(
     })
 }
 
+/// Provision an independent standalone `Direct` checkout by cloning another
+/// standalone repository (`source_path`) without hardlinks or shared gitdir
+/// metadata. Used when isolated `workspace.create` targets another workspace's
+/// daemon-owned standalone checkout and `CoW` is unsupported or unavailable.
+///
+/// Portable remotes from `source_path` are preserved via
+/// `cow_checkout::resolve_source_origin`; if `source_path` has no portable
+/// `origin`, the clone's local `origin` (which `git clone` pointed at
+/// `source_path`) is removed so the new checkout has no dependency on the
+/// source workspace folder.
+///
+/// # Errors
+///
+/// Returns `Error::Unsupported` when `source_path/.git` is a gitfile (linked
+/// worktree); [`Error::BaseRefUnresolvable`] when `base_ref` does not resolve;
+/// `Error::Internal` for filesystem or git failures.
+pub fn provision_standalone_direct_checkout(
+    source_path: &Path,
+    checkout_path: &Path,
+    branch: &str,
+    base_ref: Option<&str>,
+    remote: &str,
+) -> Result<String> {
+    if !std::fs::symlink_metadata(source_path.join(".git")).is_ok_and(|m| m.file_type().is_dir()) {
+        return Err(Error::Unsupported(format!(
+            "standalone clone requires a standalone git directory, not a linked worktree: {}",
+            source_path.display()
+        )));
+    }
+    if let Some(parent) = checkout_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Error::Internal(format!("cannot create checkout parent dir: {e}")))?;
+    }
+    let parent = checkout_path
+        .parent()
+        .ok_or_else(|| Error::Internal("checkout path has no parent".to_string()))?;
+    let dir_name = checkout_path
+        .file_name()
+        .ok_or_else(|| Error::Internal("checkout path has no file name".to_string()))?;
+    let args: Vec<&std::ffi::OsStr> = vec![
+        "clone".as_ref(),
+        "--no-hardlinks".as_ref(),
+        "--".as_ref(),
+        source_path.as_os_str(),
+        dir_name,
+    ];
+    run_git_os(parent, &args, None, cache_clone_timeout())?;
+    let sha = (|| {
+        let source = Repository::open(source_path).map_err(map_git_err)?;
+        // Overlay remote-tracking refs from the source's remotes so `base_ref`
+        // sees upstream branches carried by the source standalone checkout.
+        if source.find_remote("origin").is_ok() {
+            let _ = run_git(
+                checkout_path,
+                &[
+                    "fetch",
+                    "--no-prune",
+                    "origin",
+                    "+refs/remotes/origin/*:refs/remotes/origin/*",
+                ],
+                None,
+                cache_fetch_timeout(),
+            );
+        }
+        // Materialize an existing source-local branch if requested.
+        match source.find_branch(branch, git2::BranchType::Local) {
+            Ok(source_branch) => {
+                let destination = Repository::open(checkout_path).map_err(map_git_err)?;
+                match destination.find_branch(branch, git2::BranchType::Local) {
+                    Ok(_) => {}
+                    Err(error) if error.code() == git2::ErrorCode::NotFound => {
+                        let tip_id = source_branch
+                            .get()
+                            .peel_to_commit()
+                            .map_err(map_git_err)?
+                            .id();
+                        let commit = destination.find_commit(tip_id).map_err(map_git_err)?;
+                        destination
+                            .branch(branch, &commit, false)
+                            .map_err(map_git_err)?;
+                    }
+                    Err(error) => return Err(map_git_err(error)),
+                };
+            }
+            Err(error) if error.code() == git2::ErrorCode::NotFound => {}
+            Err(error) => return Err(map_git_err(error)),
+        }
+        let sha = crate::cow_checkout::checkout_in_clone(checkout_path, branch, base_ref, remote)?;
+        // Rewrite remotes so the clone never keeps `origin = source_path`.
+        let dest = Repository::open(checkout_path).map_err(map_git_err)?;
+        let source_origin = source.find_remote("origin").ok();
+        let resolved_origin = source_origin
+            .as_ref()
+            .and_then(|r| r.url().ok())
+            .and_then(|u| crate::cow_checkout::resolve_source_origin(source_path, u));
+        let resolved_push = source_origin
+            .as_ref()
+            .and_then(|r| r.pushurl().ok().flatten())
+            .and_then(|u| crate::cow_checkout::resolve_source_origin(source_path, u));
+        if let Some(url) = resolved_origin {
+            dest.remote_set_url("origin", &url).map_err(map_git_err)?;
+            if let Some(push) = resolved_push {
+                dest.remote_set_pushurl("origin", Some(&push))
+                    .map_err(map_git_err)?;
+            }
+        } else {
+            remove_remote_local_only(&dest, "origin")?;
+        }
+        // Copy any other portable remotes from the source.
+        if let Ok(remotes) = source.remotes() {
+            for name in remotes.iter().flatten().flatten() {
+                if name == "origin" {
+                    continue;
+                }
+                if let Ok(r) = source.find_remote(name) {
+                    if let Some(url) = r
+                        .url()
+                        .ok()
+                        .and_then(|u| crate::cow_checkout::resolve_source_origin(source_path, u))
+                    {
+                        let _ = dest.remote(name, &url);
+                        if let Some(push) = r.pushurl().ok().flatten().and_then(|u| {
+                            crate::cow_checkout::resolve_source_origin(source_path, u)
+                        }) {
+                            let _ = dest.remote_set_pushurl(name, Some(&push));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(sha)
+    })()
+    .inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(checkout_path);
+    })?;
+    if let Err(e) = hydrate_submodules_from_cache(source_path, checkout_path, None) {
+        tracing::warn!(
+            checkout = %checkout_path.display(),
+            source = %source_path.display(),
+            error = %e,
+            "provision_standalone_direct_checkout: submodule population failed; checkout provisioned with unpopulated submodules"
+        );
+    }
+    Ok(sha)
+}
+
 /// Delete the cache dir (self-heal / pre-clone cleanup). Missing path is fine.
 fn remove_cache_path(cache_path: &Path) -> Result<()> {
     match std::fs::remove_dir_all(cache_path) {
@@ -2856,6 +3002,124 @@ mod tests {
             std::fs::read_to_string(checkout.join("a.txt")).unwrap(),
             "one\n"
         );
+    }
+
+    #[test]
+    fn standalone_direct_checkout_retargets_origin_removes_local_origin_and_refuses_worktree() {
+        let origin = init_repo("repocache-standalone-origin");
+        commit_file(origin.path(), "a.txt", "from-origin\n");
+        let origin_url = file_url(origin.path());
+
+        // Case 1: standalone source with a portable origin URL.
+        let src_with_origin = init_repo("repocache-standalone-src");
+        commit_file(src_with_origin.path(), "b.txt", "local-work\n");
+        {
+            let repo = Repository::open(src_with_origin.path()).unwrap();
+            repo.remote("origin", &origin_url).unwrap();
+        }
+        let dst_root = CacheRoot::new("standalone-dst-1");
+        let dst1 = dst_root.path().join("ws-1").join("repo");
+        let sha = provision_standalone_direct_checkout(
+            src_with_origin.path(),
+            &dst1,
+            "feature-a",
+            None,
+            "origin",
+        )
+        .unwrap();
+        assert_eq!(sha, head_sha(src_with_origin.path()));
+        let cloned = Repository::open(&dst1).unwrap();
+        assert!(
+            !cloned.is_worktree(),
+            "standalone clone must have its own .git dir"
+        );
+        assert!(dst1.join(".git").is_dir());
+        assert_eq!(cloned.head().unwrap().shorthand().unwrap(), "feature-a");
+        assert_eq!(
+            cloned.find_remote("origin").unwrap().url().unwrap(),
+            origin_url.as_str(),
+            "origin must retarget to source's upstream URL, never source_path"
+        );
+
+        // Case 2: standalone source with no origin — clone must remove origin rather than
+        // keeping `origin = source_path`.
+        let src_local_only = init_repo("repocache-standalone-local-only");
+        commit_file(src_local_only.path(), "c.txt", "no-remote\n");
+        let dst2 = dst_root.path().join("ws-2").join("repo");
+        provision_standalone_direct_checkout(
+            src_local_only.path(),
+            &dst2,
+            "feature-b",
+            None,
+            "origin",
+        )
+        .unwrap();
+        let cloned2 = Repository::open(&dst2).unwrap();
+        assert!(
+            cloned2.find_remote("origin").is_err(),
+            "origin must be removed when source has no origin"
+        );
+
+        // Case 3: cloning an existing non-HEAD local branch materializes that
+        // branch's exact commit inside `destination` (never passing a
+        // `source`-owned `git2::Commit` across repositories).
+        let base_head = head_sha(src_local_only.path());
+        crate::testutil::create_branch(src_local_only.path(), "topic-existing");
+        {
+            let repo = Repository::open(src_local_only.path()).unwrap();
+            let obj = repo.revparse_single("refs/heads/topic-existing").unwrap();
+            repo.checkout_tree(&obj, None).unwrap();
+            repo.set_head("refs/heads/topic-existing").unwrap();
+        }
+        commit_file(src_local_only.path(), "topic.txt", "on-topic\n");
+        let topic_sha = head_sha(src_local_only.path());
+        assert_ne!(topic_sha, base_head);
+        {
+            // Switch HEAD back to the default branch so `topic-existing` is non-HEAD.
+            let repo = Repository::open(src_local_only.path()).unwrap();
+            let default_ref = repo
+                .branches(Some(git2::BranchType::Local))
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .find_map(|(b, _)| {
+                    let name = b.name().ok().flatten()?.to_string();
+                    (name != "topic-existing").then_some(name)
+                })
+                .expect("default branch");
+            let obj = repo
+                .revparse_single(&format!("refs/heads/{default_ref}"))
+                .unwrap();
+            repo.checkout_tree(&obj, None).unwrap();
+            repo.set_head(&format!("refs/heads/{default_ref}")).unwrap();
+        }
+        let dst_topic = dst_root.path().join("ws-topic").join("repo");
+        let cloned_topic_sha = provision_standalone_direct_checkout(
+            src_local_only.path(),
+            &dst_topic,
+            "topic-existing",
+            None,
+            "origin",
+        )
+        .unwrap();
+        assert_eq!(cloned_topic_sha, topic_sha);
+        assert_eq!(
+            std::fs::read_to_string(dst_topic.join("topic.txt")).unwrap(),
+            "on-topic\n"
+        );
+
+        // Case 4: linked worktree (.git file) must be rejected.
+        let wt_root = CacheRoot::new("standalone-wt-src");
+        let wt_path = wt_root.path().join("linked-wt");
+        crate::worktree::create_worktree(src_local_only.path(), "wt-branch", &wt_path).unwrap();
+        let dst3 = dst_root.path().join("ws-3").join("repo");
+        let err =
+            provision_standalone_direct_checkout(&wt_path, &dst3, "feature-c", None, "origin")
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("linked worktree"),
+            "expected linked worktree rejection, got: {err}"
+        );
+        assert!(!dst3.exists());
     }
 
     /// A refreshed daemon-owned PR branch must survive a stale cache

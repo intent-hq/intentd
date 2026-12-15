@@ -34,6 +34,7 @@ use crate::runtime_config::{ScriptOutputConfig, ScriptParks};
 use crate::WorkspaceSetupStates;
 
 pub use crate::agent_workers::RemoteWorkerStopper;
+pub use crate::checkout_ownership::CheckoutReservationGuard;
 pub use crate::{
     daemon_exe_path, default_workspaces_root, is_stale_in_flight_status, known_repo_name,
     publish_event, publish_event_transient, record_setup_running, record_setup_skipped,
@@ -275,6 +276,21 @@ impl Services {
     #[must_use]
     pub fn feature_workspaces_root(&self) -> Option<&Path> {
         self.workspaces_root.as_deref()
+    }
+
+    /// Reserve `<target_root>/<workspace_id>` in the checkout lifecycle gate
+    /// across transfer import materialization and store commit so concurrent
+    /// workspace deletion/cleanup cannot sweep the directory mid-import.
+    #[doc(hidden)]
+    pub async fn feature_reserve_import_checkout(
+        &self,
+        workspace_id: &intent_core::WorkspaceId,
+        target_root: &Path,
+    ) -> CheckoutReservationGuard {
+        let ws_dir = target_root.join(workspace_id.as_str());
+        self.checkout_lifecycle
+            .reserve(workspace_id.clone(), Vec::new(), vec![ws_dir])
+            .await
     }
 
     /// The event bus, when one is attached.

@@ -340,7 +340,8 @@ pub use usage_rate_repo::{UsageRateDelta, UsageRateRow};
 pub use usage_stats_repo::{LocalStamp, UsageStatsDelta, UsageStatsRow};
 pub use workspace_repo::{
     PendingDelete, PullRequestLink, RepositoryWorkspaceDeleteDisposition,
-    RepositoryWorkspaceDeleteOutcome, WorkspaceContentClock,
+    RepositoryWorkspaceDeleteOutcome, WorkspaceCheckoutReference, WorkspaceCheckoutReferences,
+    WorkspaceContentClock,
 };
 
 /// Total retry window for the `SQLITE_BUSY` retry helpers (monorepo#1139).

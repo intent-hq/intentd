@@ -320,8 +320,27 @@ pub(crate) fn comparable(path: &Path) -> PathBuf {
 /// `..`, so `alias/../x` resolves to where the kernel would take it), then
 /// the missing tail is appended. `None` when the resolution is uncertain: a
 /// relative path, a missing tail holding `.`/`..`, a dangling symlink, or any
-/// I/O error other than not-found. Never normalizes lexically first.
+/// I/O error other than not-found / not-a-directory. Never normalizes
+/// lexically first.
 pub(crate) fn resolved(path: &Path) -> Option<PathBuf> {
+    fn is_sep_byte(b: u8) -> bool {
+        b == b'/' || (cfg!(windows) && b == b'\\')
+    }
+
+    fn trim_trailing_seps(mut bytes: &[u8]) -> &[u8] {
+        while bytes.len() > 1 && bytes.last().is_some_and(|&b| is_sep_byte(b)) {
+            bytes = &bytes[..bytes.len() - 1];
+        }
+        bytes
+    }
+
+    fn has_trailing_dot_segment(trimmed: &[u8]) -> bool {
+        (trimmed.len() >= 2 && trimmed.ends_with(b".") && is_sep_byte(trimmed[trimmed.len() - 2]))
+            || (trimmed.len() >= 3
+                && trimmed.ends_with(b"..")
+                && is_sep_byte(trimmed[trimmed.len() - 3]))
+    }
+
     if !path.is_absolute() {
         return None;
     }
@@ -339,6 +358,38 @@ pub(crate) fn resolved(path: &Path) -> Option<PathBuf> {
                 // Present but unresolvable (a dangling symlink): uncertain.
                 if existing.symlink_metadata().is_ok() {
                     return None;
+                }
+                let trimmed = trim_trailing_seps(existing.as_os_str().as_encoded_bytes());
+                if has_trailing_dot_segment(trimmed) {
+                    return None;
+                }
+                match existing.components().next_back() {
+                    Some(Component::Normal(name)) => missing.push(name.to_os_string()),
+                    _ => return None,
+                }
+                if !existing.pop() {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+                // A non-directory ancestor (e.g. `<file>/sub` or `<file>/`)
+                // blocks traversal. Reject trailing `.` / `..` segments as
+                // uncertain, strip a trailing separator so a symlink-to-file
+                // is still followed on the next pass, otherwise peel one
+                // normal tail component and keep walking up to the existing
+                // non-directory.
+                let raw = existing.as_os_str().as_encoded_bytes();
+                let trimmed = trim_trailing_seps(raw);
+                if has_trailing_dot_segment(trimmed) {
+                    return None;
+                }
+                if trimmed.len() < raw.len() {
+                    let stripped = existing.parent()?.join(existing.file_name()?);
+                    if stripped.as_os_str().as_encoded_bytes().len() >= raw.len() {
+                        return None;
+                    }
+                    existing = stripped;
+                    continue;
                 }
                 match existing.components().next_back() {
                     Some(Component::Normal(name)) => missing.push(name.to_os_string()),
@@ -810,6 +861,63 @@ mod tests {
             .expect("chmod back");
         if unreadable {
             assert!(protected, "the real folder stays protected");
+        }
+    }
+
+    #[test]
+    fn resolved_handles_paths_nested_under_regular_file_without_hiding_dot_tails() {
+        let tmp = crate::test_support::test_tempdir("intentd-resolved-notdir-");
+        let file = tmp.path().join("not-a-dir");
+        std::fs::write(&file, "plain file\n").expect("write file");
+        let canonical_file = intent_core::canonicalize(&file).expect("canonical file");
+
+        assert_eq!(
+            resolved(&file.join("sub")),
+            Some(canonical_file.join("sub")),
+            "normal child beneath a regular file resolves via the canonical file prefix"
+        );
+        assert_eq!(
+            resolved(&file.join("a").join("b")),
+            Some(canonical_file.join("a").join("b")),
+            "multi-segment child beneath a regular file resolves via the canonical file prefix"
+        );
+        assert_eq!(
+            resolved(&file.join(".")),
+            None,
+            "trailing `.` under a regular file stays uncertain"
+        );
+        assert_eq!(
+            resolved(&file.join("..")),
+            None,
+            "trailing `..` under a regular file stays uncertain"
+        );
+        assert_eq!(
+            resolved(&file.join("..").join("sibling")),
+            None,
+            "`..` traversal through a regular file stays uncertain"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link-to-file");
+            std::os::unix::fs::symlink(&file, &link).expect("symlink");
+            assert_eq!(
+                resolved(&link.join("sub")),
+                Some(canonical_file.join("sub")),
+                "child beneath a symlink-to-file follows the symlink"
+            );
+            let with_trailing_sep = PathBuf::from(format!("{}/", link.display()));
+            assert_eq!(
+                resolved(&with_trailing_sep),
+                Some(canonical_file.clone()),
+                "trailing separator on a symlink-to-file still follows the symlink"
+            );
+            let dot_trailing_sep = PathBuf::from(format!("{}/./", link.display()));
+            assert_eq!(
+                resolved(&dot_trailing_sep),
+                None,
+                "trailing `/./` on a symlink-to-file stays uncertain"
+            );
         }
     }
 }

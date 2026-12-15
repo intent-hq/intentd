@@ -1271,7 +1271,11 @@ async fn transfer_round_trip_between_two_stacks() {
         Some(checkout.to_str().unwrap()),
         "repository re-rooted under the target workspaces root"
     );
-    assert_eq!(imported.worktree_path, None);
+    assert_eq!(
+        imported.worktree_path.as_deref(),
+        Some(checkout.to_str().unwrap()),
+        "standalone imported checkout sets worktree_path equal to repository_path"
+    );
     assert_eq!(imported.branch, "main");
     assert_eq!(
         imported.label.as_deref(),
@@ -1557,4 +1561,115 @@ async fn named_workspace_discussion_survives_transfer() {
     assert_eq!(page.messages.len(), 1);
     assert_eq!(page.messages[0].body, "named hello");
     assert!(!target.store().has_private_discussions(&ws).await.unwrap());
+}
+
+/// intent-hq/intent#6229: after importing workspace A onto a target machine,
+/// direct reuse of A's checkout is rejected before disk modification, isolated
+/// creation from A produces an independent checkout (even with `CoW` forced off),
+/// and deleting A leaves B's files, uncommitted work, and git operations intact.
+#[intent_test_macros::daemon_test]
+async fn imported_workspace_isolates_follow_up_creates_and_survives_delete() {
+    use intent_core::{CheckoutMode, Error, WorkspaceApi, WorkspaceCreate};
+
+    let src_dir = TempDir::new("e2e-6229-src");
+    let dst_dir = TempDir::new("e2e-6229-dst");
+    let src_ws_root = src_dir.0.join("workspaces");
+    let dst_ws_root = dst_dir.0.join("workspaces");
+    let source = fresh_services(&src_dir.0, &src_ws_root, &src_dir.0.join("assets")).await;
+    let target = fresh_services(&dst_dir.0, &dst_ws_root, &dst_dir.0.join("assets"))
+        .await
+        .with_force_standalone_direct_clone(true);
+
+    let ws_a_id = WorkspaceId::new();
+    let repo_src = src_ws_root.join(&ws_a_id.0).join("ios");
+    std::fs::create_dir_all(&repo_src).unwrap();
+    let repo = git2::Repository::init(&repo_src).unwrap();
+    let mut cfg = repo.config().unwrap();
+    cfg.set_str("user.name", "Test User").unwrap();
+    cfg.set_str("user.email", "test@example.com").unwrap();
+    std::fs::write(repo_src.join("README.md"), "hello ios\n").unwrap();
+    let mut idx = repo.index().unwrap();
+    idx.add_path(std::path::Path::new("README.md")).unwrap();
+    idx.write().unwrap();
+    let tree = repo.find_tree(idx.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("Test User", "test@example.com").unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+        .unwrap();
+    drop(tree);
+    drop(idx);
+    drop(cfg);
+    drop(repo);
+
+    let mut ws_a = intent_services::feature_api::tests::workspace(&ws_a_id);
+    ws_a.repository_path = Some(repo_src.to_string_lossy().into_owned());
+    ws_a.worktree_path = Some(repo_src.to_string_lossy().into_owned());
+    ws_a.checkout_mode = Some(CheckoutMode::Direct);
+    source.store().insert_workspace(&ws_a).await.unwrap();
+
+    let exported = source
+        .workspace_export_start_op(ws_a_id.clone())
+        .await
+        .unwrap();
+    let export = exported["exportId"].as_str().unwrap();
+    assert!(wait_ready(&source, export).await);
+    let (size, sha, manifest) = ready_meta(&source, export);
+    relay(&source, &target, export, &manifest, size, &sha).await;
+
+    let imported_a = target.store().get_workspace(&ws_a_id).await.unwrap();
+    let a_checkout = std::path::PathBuf::from(imported_a.repository_path.as_deref().unwrap());
+    assert_eq!(
+        imported_a.worktree_path.as_deref(),
+        imported_a.repository_path.as_deref()
+    );
+    assert!(a_checkout.is_dir());
+
+    // Direct reuse via skipIsolation must be rejected before modifying A.
+    let err = target
+        .create_workspace(
+            WorkspaceCreate {
+                repository_path: Some(a_checkout.to_string_lossy().into_owned()),
+                skip_isolation: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("skipIsolation reuse of imported checkout must fail");
+    assert!(matches!(err, Error::InvalidParams(_)), "got {err:?}");
+
+    // Ordinary isolated create from imported A produces an independent clone B.
+    let ws_b = target
+        .create_workspace(
+            WorkspaceCreate {
+                repository_path: Some(a_checkout.to_string_lossy().into_owned()),
+                branch: Some("feat/from-imported".into()),
+                skip_base_refresh: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("isolated create from imported A")
+        .workspace;
+    let b_checkout = std::path::PathBuf::from(ws_b.worktree_path.as_deref().unwrap());
+    assert_ne!(b_checkout, a_checkout);
+    assert_eq!(ws_b.checkout_mode, Some(CheckoutMode::Direct));
+    std::fs::write(b_checkout.join("b-uncommitted.txt"), "safe work\n").unwrap();
+
+    // Deleting A cleans up A without touching B.
+    target.delete_workspace(ws_a_id.clone()).await.unwrap();
+    target.feature_store_tasks().drain_finite_for_test().await;
+
+    assert!(!a_checkout.exists(), "unreferenced imported A cleaned up");
+    assert!(b_checkout.is_dir(), "independent clone B must survive");
+    assert_eq!(
+        std::fs::read_to_string(b_checkout.join("b-uncommitted.txt")).unwrap(),
+        "safe work\n"
+    );
+    assert!(
+        git2::Repository::open(&b_checkout)
+            .and_then(|r| r.statuses(None).map(|_| ()))
+            .is_ok(),
+        "git status in B remains healthy after deleting A"
+    );
 }

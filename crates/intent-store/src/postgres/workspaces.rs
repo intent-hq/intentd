@@ -1094,6 +1094,98 @@ impl PgStore {
         Ok(paths)
     }
 
+    pub async fn list_workspace_checkout_references(
+        &self,
+        excluding_id: Option<&WorkspaceId>,
+    ) -> Result<crate::WorkspaceCheckoutReferences> {
+        let mut tx = self.begin_read_snapshot().await?;
+        let ws_rows = match excluding_id {
+            Some(excluded) => {
+                sqlx::query(
+                    "SELECT id, path, worktree_path, repository_path, checkout_mode, \
+                     skip_worktree, plain_folder FROM workspace WHERE tenant_id = $1 AND id != $2",
+                )
+                .bind(self.tenant())
+                .bind(&excluded.0)
+                .fetch_all(&mut *tx)
+                .await
+            }
+            None => {
+                sqlx::query(
+                    "SELECT id, path, worktree_path, repository_path, checkout_mode, \
+                     skip_worktree, plain_folder FROM workspace WHERE tenant_id = $1",
+                )
+                .bind(self.tenant())
+                .fetch_all(&mut *tx)
+                .await
+            }
+        }
+        .map_err(db)?;
+
+        let mut workspaces = Vec::with_capacity(ws_rows.len());
+        for row in &ws_rows {
+            let checkout_mode = col::<Option<String>>(row, "checkout_mode")?
+                .map(|s| enum_from_db::<CheckoutMode>(&s))
+                .transpose()?;
+            workspaces.push(crate::WorkspaceCheckoutReference {
+                workspace_id: WorkspaceId(col(row, "id")?),
+                path: col(row, "path")?,
+                worktree_path: col(row, "worktree_path")?,
+                repository_path: col(row, "repository_path")?,
+                checkout_mode,
+                skip_worktree: col::<i64>(row, "skip_worktree")? != 0,
+                plain_folder: col::<i64>(row, "plain_folder")? != 0,
+            });
+        }
+
+        let root_rows = match excluding_id {
+            Some(excluded) => {
+                sqlx::query(
+                    "SELECT workspace_id, path FROM workspace_git_root \
+                     WHERE tenant_id = $1 AND workspace_id != $2 \
+                     AND path IS NOT NULL AND path != ''",
+                )
+                .bind(self.tenant())
+                .bind(&excluded.0)
+                .fetch_all(&mut *tx)
+                .await
+            }
+            None => {
+                sqlx::query(
+                    "SELECT workspace_id, path FROM workspace_git_root \
+                     WHERE tenant_id = $1 AND path IS NOT NULL AND path != ''",
+                )
+                .bind(self.tenant())
+                .fetch_all(&mut *tx)
+                .await
+            }
+        }
+        .map_err(db)?;
+
+        let mut git_root_paths = Vec::with_capacity(root_rows.len());
+        for row in &root_rows {
+            git_root_paths.push((WorkspaceId(col(row, "workspace_id")?), col(row, "path")?));
+        }
+
+        let plain_folder_paths: Vec<String> = sqlx::query_scalar(
+            "SELECT repository_path FROM workspace WHERE tenant_id = $1 AND plain_folder = 1 \
+             AND repository_path IS NOT NULL AND repository_path != '' \
+             UNION SELECT plain_folder_path FROM deleted_workspace_id WHERE tenant_id = $1 \
+             AND plain_folder_path IS NOT NULL AND plain_folder_path != ''",
+        )
+        .bind(self.tenant())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+
+        tx.commit().await.map_err(db)?;
+        Ok(crate::WorkspaceCheckoutReferences {
+            workspaces,
+            git_root_paths,
+            plain_folder_paths,
+        })
+    }
+
     pub async fn workspace_id_ever_used(&self, id: &WorkspaceId) -> Result<bool> {
         let mut tx = self.begin().await?;
         let used = sqlx::query_scalar(
