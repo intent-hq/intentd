@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.468] - 2026-12-15
+
+### ⚡ Performance
+
+- *(store,services)* Optimize SQLite/Postgres indexes and chunked search.events pushdown ([#4474](https://github.com/intent-hq/intentd/pull/4474))
+
+
 ## [0.11.467] - 2026-12-15
 
 ### ⚡ Performance
