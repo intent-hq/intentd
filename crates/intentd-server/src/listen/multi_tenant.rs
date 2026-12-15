@@ -784,6 +784,12 @@ impl MultiTenantListener {
                 .await
             });
             *sock_guard = Some(LocalSocket { stop_tx, task });
+            tracing::info!(
+                ws_port = self.ws_port,
+                socket = %self.config.listen.socket_path.display(),
+                secure = !self.config.listen.insecure,
+                "serving the default tenant's clients"
+            );
         }
 
         Ok(())
