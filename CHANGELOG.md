@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.466] - 2026-12-15
+
+### 🐛 Bug Fixes
+
+- *(services)* Gate test-only helpers for standalone clippy ([#4472](https://github.com/intent-hq/intentd/pull/4472))
+
+### 🔧 Refactor
+
+- Add ProviderCapability constructor for test helpers ([#4468](https://github.com/intent-hq/intentd/pull/4468))
+
+### 🧪 Testing
+
+- *(executor)* Wait for home setup_done before purging idle homes ([#4471](https://github.com/intent-hq/intentd/pull/4471))
+
+
 ## [0.11.465] - 2026-12-15
 
 ### 🐛 Bug Fixes
