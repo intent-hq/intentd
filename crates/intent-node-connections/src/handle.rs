@@ -87,6 +87,8 @@ pub trait MachineAgents: Send + Sync {
     fn launching(&self, id: &AgentId);
     fn reattaches(&self, id: &AgentId) -> bool;
     fn prepare_interrupted_resume<'a>(&'a self, id: &'a AgentId) -> BoxFuture<'a, ()>;
+    fn note_pending_startup_resume(&self, id: &AgentId);
+    fn clear_pending_startup_resume(&self, id: &AgentId);
     fn live_agents(&self) -> usize;
     fn running(&self) -> usize;
     fn turns_in_flight(&self) -> usize;
@@ -284,6 +286,12 @@ impl MachineAgents for RemoteNode {
     }
     fn prepare_interrupted_resume<'a>(&'a self, id: &'a AgentId) -> BoxFuture<'a, ()> {
         Box::pin(RemoteNode::prepare_interrupted_resume(self, id))
+    }
+    fn note_pending_startup_resume(&self, id: &AgentId) {
+        RemoteNode::note_pending_startup_resume(self, id);
+    }
+    fn clear_pending_startup_resume(&self, id: &AgentId) {
+        RemoteNode::clear_pending_startup_resume(self, id);
     }
     fn live_agents(&self) -> usize {
         RemoteNode::live_agents(self)

@@ -207,7 +207,11 @@ impl Services {
         }
         let agent_id = AgentId::from(ctx.run().key.clone());
         match self.store.get_interrupted_agent(&agent_id).await {
-            Ok(None) => return Ok(JobNext::Period),
+            Ok(None) => {
+                self.feature_remote_launch_port()
+                    .clear_pending_startup_resume(self, &agent_id);
+                return Ok(JobNext::Period);
+            }
             Err(e)
                 if matches!(
                     e,
@@ -243,6 +247,9 @@ impl Services {
         let outcome = handle
             .await
             .map_err(|e| Error::Internal(format!("agent.resume task failed to join: {e}")))??;
+        let finished_agent_id = AgentId::from(ctx.run().key.clone());
+        self.feature_remote_launch_port()
+            .clear_pending_startup_resume(self, &finished_agent_id);
         if let AgentResumeOutcome::FailedLeavePending = outcome {
             // Delete the `agent.resume` row under the active job-lease write
             // guard BEFORE publishing `startupRecoveryFailed: true` so any

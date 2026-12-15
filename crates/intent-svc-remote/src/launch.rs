@@ -2181,19 +2181,22 @@ impl RemoteLaunchPort for RemoteLaunch {
         use intent_services::feature_api::feature_ports::RemoteResumeReadiness;
 
         Box::pin(async move {
-            let Ok(Some(record)) = svc.store().get_remote_agent(agent_id).await else {
-                return RemoteResumeReadiness::Ready;
-            };
             let Some(feature) = svc.remote_feature() else {
                 return RemoteResumeReadiness::Ready;
             };
+            let Ok(Some(record)) = svc.store().get_remote_agent(agent_id).await else {
+                feature.clear_pending_startup_resume(agent_id);
+                return RemoteResumeReadiness::Ready;
+            };
             let Ok(Some(row)) = svc.store().get_exposed_machine(&record.node_id).await else {
+                feature.clear_pending_startup_resume(agent_id);
                 return RemoteResumeReadiness::Ready;
             };
             if matches!(
                 row.state,
                 RemoteMachineState::Revoked | RemoteMachineState::UpdateRequired
             ) {
+                feature.clear_pending_startup_resume(agent_id);
                 return RemoteResumeReadiness::Ready;
             }
             if row
@@ -2201,20 +2204,22 @@ impl RemoteLaunchPort for RemoteLaunch {
                 .as_ref()
                 .is_some_and(|cloud| cloud.state != CloudSandboxState::Running)
             {
+                feature.clear_pending_startup_resume(agent_id);
                 return RemoteResumeReadiness::Ready;
             }
             let Ok(node) = feature.node(svc, &record.node_id).await else {
+                feature.clear_pending_startup_resume(agent_id);
                 return RemoteResumeReadiness::Ready;
             };
             if node.status().lease_id != record.lease_id {
+                node.clear_pending_startup_resume(agent_id);
                 return RemoteResumeReadiness::Ready;
             }
             if node.is_link_replayed() {
+                node.clear_pending_startup_resume(agent_id);
                 return RemoteResumeReadiness::Ready;
             }
-            if !node.link_wanted() {
-                node.wake();
-            }
+            node.note_pending_startup_resume(agent_id);
             RemoteResumeReadiness::WaitingForReconnect
         })
     }
@@ -2239,6 +2244,12 @@ impl RemoteLaunchPort for RemoteLaunch {
             }
             node.prepare_interrupted_resume(agent_id).await;
         })
+    }
+
+    fn clear_pending_startup_resume(&self, svc: &Services, agent_id: &AgentId) {
+        if let Some(feature) = svc.remote_feature() {
+            feature.clear_pending_startup_resume(agent_id);
+        }
     }
 }
 

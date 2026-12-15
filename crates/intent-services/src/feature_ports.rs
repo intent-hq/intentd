@@ -2230,6 +2230,12 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
         let _ = (svc, agent_id);
         Box::pin(async {})
     }
+
+    /// Clear `agent_id` from any machine connector's startup-resume reconnect
+    /// wait set once its `agent.resume` job settles or is no longer pending.
+    fn clear_pending_startup_resume(&self, svc: &Services, agent_id: &AgentId) {
+        let _ = (svc, agent_id);
+    }
 }
 
 /// Readiness of a remote runner for an interrupted agent's startup resume.

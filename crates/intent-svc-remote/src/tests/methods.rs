@@ -1773,6 +1773,142 @@ mod at_boot {
             "plain stop keeps the remote agent placement for resume"
         );
     }
+
+    #[tokio::test]
+    async fn deferred_startup_resume_keeps_connector_redialing_after_claim_disconnect() {
+        use intent_services::feature_api::feature_ports::{
+            RemoteLaunchPort as _, RemoteResumeReadiness,
+        };
+
+        let backend = Backend::new().await;
+        let mut machine = backend.machine().await;
+        let agent = restarted_with_a_surviving_agent(&backend, &mut machine).await;
+        backend
+            .store()
+            .insert_interrupted_agent(&agent, &workspace(), "active", &intent_core::now_iso())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            backend.services.resume_exposed_machines().await,
+            vec![machine.id()]
+        );
+        let mut first = machine.accept().await;
+        let stop_id = first.stop_for(&agent).await;
+        first.ack_stop(stop_id, &agent, StopOutcome::Stopped).await;
+        *machine.host.running.lock().unwrap() = Vec::new();
+        let node = backend
+            .services
+            .remote_feature()
+            .unwrap()
+            .running_node(&machine.id())
+            .expect("connector running");
+        // Wait for the stop ack to settle so `wants_link()` drops to false once
+        // the first link disconnects before `ReplayComplete`.
+        tokio::time::timeout(wait(), async {
+            while node.link_wanted() {
+                // timing-guard: poll until stop ack clears queued stops
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stop settled and link no longer wanted");
+        assert!(node.has_claimed());
+
+        first.link.close();
+        drop(first);
+        tokio::time::timeout(wait(), async {
+            while node.current_link().is_some() {
+                // timing-guard: poll until connector observes link close
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first link closed");
+
+        assert_eq!(
+            crate::launch::RemoteLaunch
+                .remote_resume_readiness(&backend.services, &agent)
+                .await,
+            RemoteResumeReadiness::WaitingForReconnect
+        );
+        assert!(
+            node.link_wanted(),
+            "waiting startup resume must keep wants_link() true so connector redials"
+        );
+
+        let second = machine.accept().await;
+        second.replay_complete(0).await;
+        tokio::time::timeout(wait(), async {
+            loop {
+                if crate::launch::RemoteLaunch
+                    .remote_resume_readiness(&backend.services, &agent)
+                    .await
+                    == RemoteResumeReadiness::Ready
+                {
+                    break;
+                }
+                // timing-guard: poll until ReplayComplete is processed on head
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("readiness flips to Ready once second link replays");
+        assert!(
+            !node.link_wanted(),
+            "readiness returning Ready clears the startup-resume link hold"
+        );
+    }
+
+    #[tokio::test]
+    async fn attached_agent_with_pending_interrupted_row_is_not_stopped_on_rebind() {
+        let backend = Backend::new().await;
+        let mut machine = backend.machine().await;
+        let agent = restarted_with_a_surviving_agent(&backend, &mut machine).await;
+
+        assert_eq!(
+            backend.services.resume_exposed_machines().await,
+            vec![machine.id()]
+        );
+        let first = machine.accept().await;
+        first.replay_complete(0).await;
+        let node = backend
+            .services
+            .remote_feature()
+            .unwrap()
+            .running_node(&machine.id())
+            .expect("connector running");
+        tokio::time::timeout(wait(), async {
+            while !node.reattaches(&agent) {
+                // timing-guard: poll until first claim attaches the agent
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("agent attached after first bind");
+
+        // Record a pending interrupted_agent row while the agent is already
+        // attached in this process, then force a link reconnect.
+        backend
+            .store()
+            .insert_interrupted_agent(&agent, &workspace(), "active", &intent_core::now_iso())
+            .await
+            .unwrap();
+        first.link.close();
+        drop(first);
+
+        let mut second = machine.accept().await;
+        second.replay_complete(0).await;
+        second
+            .journal(note(1, &agent, "still attached after rebind"))
+            .await;
+        second.acked(1).await;
+        assert!(
+            node.reattaches(&agent),
+            "rebind must not stop an agent already attached in this process"
+        );
+        assert_eq!(running_agents_listed(&backend).await, 1);
+    }
 }
 
 /// A saved, never-connected machine row with `providers` in its report

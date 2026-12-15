@@ -403,6 +403,11 @@ pub struct Shared {
     /// if the machine still reports them in `welcome.running_agents`, `claim`
     /// queues a plain stop rather than parking them for reattach.
     stop_if_running_at_bind: Mutex<std::collections::HashSet<AgentId>>,
+    /// Interrupted agents whose startup `agent.resume` job is waiting for this
+    /// machine's link to bind and finish journal replay: keeps `wants_link()`
+    /// true so the connector redials with backoff instead of aborting as
+    /// unwanted.
+    pending_startup_resumes: Mutex<std::collections::HashSet<AgentId>>,
     /// The binding generation of the most recent link that finished journal
     /// replay (`ReplayComplete`), or `u64::MAX` before any replay finishes.
     replayed_generation: std::sync::atomic::AtomicU64,
@@ -556,13 +561,29 @@ impl Shared {
     /// it if the runner still reports it running.
     pub async fn prepare_interrupted_resume(&self, agent_id: &AgentId) {
         let _claiming = self.claim_lock.lock().await;
-        if let Some(runtime) = lock(&self.parked).remove(agent_id) {
+        lock(&self.pending_startup_resumes).remove(agent_id);
+        let parked = lock(&self.parked).remove(agent_id);
+        if let Some(runtime) = parked {
             runtime.begin_stop();
             return;
         }
         if !self.claimed.load(std::sync::atomic::Ordering::SeqCst) {
             lock(&self.stop_if_running_at_bind).insert(agent_id.clone());
         }
+    }
+
+    /// Record that `agent_id`'s startup `agent.resume` job is waiting for this
+    /// machine to reconnect and finish journal replay. Wakes the connector on
+    /// first insert so repeated probes do not reset dial backoff.
+    pub fn note_pending_startup_resume(&self, agent_id: &AgentId) {
+        if lock(&self.pending_startup_resumes).insert(agent_id.clone()) {
+            self.wake();
+        }
+    }
+
+    /// Remove `agent_id` from the pending startup-resume wait set.
+    pub fn clear_pending_startup_resume(&self, agent_id: &AgentId) {
+        lock(&self.pending_startup_resumes).remove(agent_id);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -728,6 +749,7 @@ impl Shared {
             || !lock(&self.home_call_waiters).is_empty()
             || self.holds_homes.load(std::sync::atomic::Ordering::SeqCst)
             || self.has_pending_node_resumes()
+            || !lock(&self.pending_startup_resumes).is_empty()
             || !self.terminals.is_empty()
             || !self.home_scripts.is_empty()
             || self.link_callers.load(std::sync::atomic::Ordering::SeqCst) > 0
@@ -2213,6 +2235,7 @@ impl RemoteNode {
             claimed: std::sync::atomic::AtomicBool::new(false),
             claim_lock: tokio::sync::Mutex::new(()),
             stop_if_running_at_bind: Mutex::default(),
+            pending_startup_resumes: Mutex::default(),
             replayed_generation: std::sync::atomic::AtomicU64::new(u64::MAX),
             survivors_unclaimed: std::sync::atomic::AtomicBool::new(false),
             link_callers: std::sync::atomic::AtomicUsize::new(0),
@@ -3218,6 +3241,17 @@ impl RemoteNode {
         self.shared.prepare_interrupted_resume(agent_id).await;
     }
 
+    /// Keep this machine's link wanted while `agent_id`'s startup resume waits
+    /// for reconnect and replay.
+    pub fn note_pending_startup_resume(&self, agent_id: &AgentId) {
+        self.shared.note_pending_startup_resume(agent_id);
+    }
+
+    /// Clear `agent_id` from the startup-resume reconnect wait set.
+    pub fn clear_pending_startup_resume(&self, agent_id: &AgentId) {
+        self.shared.clear_pending_startup_resume(agent_id);
+    }
+
     /// The tail of `agent_id`'s setup output, and whether it was cut.
     #[must_use]
     pub fn setup_output_tail(&self, agent_id: &AgentId) -> Option<(String, bool)> {
@@ -3511,6 +3545,14 @@ async fn run(
                     if update.update == intent_core::machines::UpdateSide::Machine {
                         gate.outdated(shared.as_ref());
                     }
+                }
+                if matches!(
+                    failure,
+                    ConnectFailure::Revoked(_)
+                        | ConnectFailure::UpdateRequired(_)
+                        | ConnectFailure::Orchestrator
+                ) {
+                    lock(&shared.pending_startup_resumes).clear();
                 }
                 if matches!(failure, ConnectFailure::Revoked(_)) {
                     // Revocation stopped this binding's agents on the
@@ -4278,7 +4320,9 @@ async fn claim(shared: &Arc<Shared>, running_agents: &[AgentId], link_generation
             }
             continue;
         }
-        if interrupted.contains(agent_id) || stop_if_running.contains(agent_id) {
+        if !shared.agents.is_attached(agent_id)
+            && (interrupted.contains(agent_id) || stop_if_running.contains(agent_id))
+        {
             tracing::info!(
                 agent = %agent_id,
                 "remote node: stopping an interrupted agent before resume"
