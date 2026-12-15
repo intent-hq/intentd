@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.463] - 2026-12-15
+
+### 🚀 Features
+
+- Report modelEffortLevels in machine capabilities ([#4463](https://github.com/intent-hq/intentd/pull/4463))
+
+
 ## [0.11.462] - 2026-12-14
 
 ### 🚀 Features
