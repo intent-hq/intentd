@@ -967,6 +967,19 @@ impl WsApiServer {
             .clone()
     }
 
+    /// Record a newly bound address after partial-bind recovery (used by a
+    /// shared multi-tenant listener when a skipped public interface comes up).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the bound-set mutex is poisoned.
+    pub fn add_bound_address(&self, addr: IpAddr) {
+        let mut bound = self.inner.bound.lock().expect("ws bound set poisoned");
+        if !bound.contains(&addr) {
+            bound.push(addr);
+        }
+    }
+
     /// The number of currently-connected WebSocket clients (the `/health` count).
     ///
     /// # Panics

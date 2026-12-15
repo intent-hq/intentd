@@ -1255,18 +1255,23 @@ async fn standalone_public_host_routes_to_default_tenant() {
 
 /// Regression test for partial-bind recovery: an unavailable specific
 /// non-loopback interface (`AddrNotAvailable`) is skipped and retried while
-/// loopback still binds and serves connections.
+/// loopback still binds and serves connections; once the interface recovers,
+/// existing and subsequently mounted tenants advertise the recovered address
+/// in pairing info.
 #[tokio::test]
 async fn partial_bind_skips_unavailable_interface_and_serves_loopback() {
     let dir = tempfile::tempdir().unwrap();
+    let recovered = "203.0.113.254".parse::<IpAddr>().unwrap();
     let mut cfg = multi_config(dir.path(), None, None, Some(DEFAULT_TENANT), None);
-    cfg.listen.bind_addresses = vec![
-        "203.0.113.254".parse::<IpAddr>().unwrap(),
-        IpAddr::from([127, 0, 0, 1]),
-    ];
+    cfg.listen.bind_addresses = vec![recovered, IpAddr::from([127, 0, 0, 1])];
     let listener = MultiTenantListener::start(cfg)
         .await
         .expect("unavailable specific interface must be skipped when loopback binds");
+    assert_eq!(
+        listener.bound_addresses(),
+        vec![IpAddr::from([127, 0, 0, 1])]
+    );
+
     let (svc, bus, rev) = sqlite_tenant(dir.path(), DEFAULT_TENANT).await;
     let conn = ClientConnections::default();
     listener
@@ -1287,6 +1292,71 @@ async fn partial_bind_skips_unavailable_interface_and_serves_loopback() {
         .await
         .unwrap();
     result(&ws_rpc(&mut ws, 1, "workspace.list", json!({})).await);
+
+    // Before recovery: listener is loopback-only, so pairing.getInfo refuses
+    // and server.pairingInfo omits the unavailable address.
+    let mut uds = Uds::connect(listener.socket_path()).await;
+    let before = uds.rpc(1, "pairing.getInfo", json!({})).await;
+    assert!(
+        before.get("error").is_some(),
+        "loopback-only listener must not mint pairing info before recovery: {before}"
+    );
+    let before_server = uds.rpc(2, "server.pairingInfo", json!({})).await;
+    assert!(
+        !result(&before_server)["localIps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("203.0.113.254")),
+        "{before_server}"
+    );
+
+    // After recovery: existing tenant's pairing.getInfo and server.pairingInfo
+    // immediately advertise the recovered address, and a subsequently mounted
+    // tenant inherits it too.
+    listener.record_recovered_public_address(recovered);
+    assert_eq!(
+        listener.bound_addresses(),
+        vec![IpAddr::from([127, 0, 0, 1]), recovered]
+    );
+    let after = uds.rpc(3, "pairing.getInfo", json!({})).await;
+    assert_eq!(result(&after)["hosts"], json!(["203.0.113.254"]), "{after}");
+    let after_server = uds.rpc(4, "server.pairingInfo", json!({})).await;
+    assert_eq!(
+        result(&after_server)["localIps"],
+        json!(["203.0.113.254"]),
+        "{after_server}"
+    );
+
+    let (svc_later, bus_later, rev_later) = sqlite_tenant(dir.path(), "later").await;
+    let conn_later = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "later",
+            services: &svc_later,
+            bus: &bus_later,
+            reverse: rev_later,
+            connections: &conn_later,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+    let tok_later = owner_token(&svc_later);
+    let mut ws_later = wss_public(
+        port,
+        "later.example.test",
+        "later.example.test",
+        "/ws",
+        Some(&tok_later),
+        &[],
+    )
+    .await
+    .unwrap();
+    let later_info = ws_rpc(&mut ws_later, 1, "pairing.getSelfInfo", json!({})).await;
+    assert_eq!(
+        result(&later_info)["hosts"],
+        json!(["203.0.113.254"]),
+        "{later_info}"
+    );
 
     listener.stop().await;
 }

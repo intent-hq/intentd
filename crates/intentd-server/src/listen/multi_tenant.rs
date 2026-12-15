@@ -385,11 +385,40 @@ impl LocalSocket {
 /// Shared state read by accept loops on every inbound connection.
 struct SharedRouterState {
     router: PublicRouterConfig,
+    /// Currently bound public listener addresses (never includes internal mTLS
+    /// addresses); updated when a skipped public address recovers.
+    public_bound_addresses: Mutex<Vec<IpAddr>>,
     tenants: RwLock<HashMap<String, MountedTenant>>,
     last_client_ip: Mutex<Option<IpAddr>>,
 }
 
 impl SharedRouterState {
+    fn public_bound_addresses(&self) -> Vec<IpAddr> {
+        self.public_bound_addresses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_recovered_public_address(&self, addr: IpAddr) {
+        {
+            let mut bound = self
+                .public_bound_addresses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !bound.contains(&addr) {
+                bound.push(addr);
+            }
+        }
+        let map = self
+            .tenants
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in map.values() {
+            slot.ws.add_bound_address(addr);
+        }
+    }
+
     fn health_counts(&self) -> (usize, usize, usize) {
         let map = self
             .tenants
@@ -425,7 +454,6 @@ pub struct MultiTenantListener {
     host: HostEnvironment,
     tls: Option<TlsCertificate>,
     ws_port: u16,
-    bound_addresses: Vec<IpAddr>,
     internal_port: Option<u16>,
     shared: Arc<SharedRouterState>,
     handles: Arc<tokio::sync::Mutex<ListenerHandles>>,
@@ -492,6 +520,7 @@ impl MultiTenantListener {
 
         let shared = Arc::new(SharedRouterState {
             router: config.router.clone(),
+            public_bound_addresses: Mutex::new(bound_addresses),
             tenants: RwLock::new(HashMap::new()),
             last_client_ip: Mutex::new(None),
         });
@@ -563,7 +592,6 @@ impl MultiTenantListener {
             host,
             tls,
             ws_port,
-            bound_addresses,
             internal_port,
             shared,
             handles,
@@ -592,9 +620,10 @@ impl MultiTenantListener {
         let weak_services = Arc::downgrade(&api_services);
         let api: Arc<dyn WorkspaceApi> = api_services;
 
+        let current_bound = self.shared.public_bound_addresses();
         let (guest_limits, guest_limits_follower) = tenant_guest_limits(mount.services);
         let options = WsOptions {
-            bind_addresses: self.bound_addresses.clone(),
+            bind_addresses: current_bound.clone(),
             base_port: self.ws_port,
             rpc_limiter: limiter.clone(),
             guest_limits,
@@ -678,8 +707,7 @@ impl MultiTenantListener {
             &limiter,
             &mount.reverse,
         );
-        ws.start_headless(self.ws_port, self.bound_addresses.clone())
-            .await;
+        ws.start_headless(self.ws_port, current_bound).await;
         let ws = Arc::new(ws);
         let _ = ws_slot.set(Arc::downgrade(&ws));
         let _ = port_slot.set(self.ws_port);
@@ -773,6 +801,19 @@ impl MultiTenantListener {
         if let Some(slot) = removed {
             slot.stop().await;
         }
+    }
+
+    /// The currently bound public listener addresses (updated when a skipped
+    /// public interface recovers; never includes internal mTLS addresses).
+    #[must_use]
+    pub fn bound_addresses(&self) -> Vec<IpAddr> {
+        self.shared.public_bound_addresses()
+    }
+
+    /// Record a recovered public bind address (called by skipped-address retry
+    /// and exposed for deterministic recovery tests).
+    pub fn record_recovered_public_address(&self, addr: IpAddr) {
+        self.shared.record_recovered_public_address(addr);
     }
 
     /// The bound public WSS/WS port.
@@ -871,6 +912,9 @@ async fn retry_skipped_bind(
             return;
         }
         tracing::info!(address = %addr, port, hop = hop.as_str(), "multi-tenant listener bound recovered address");
+        if hop == HopKind::Public {
+            shared.record_recovered_public_address(addr);
+        }
         let (tx, rx) = oneshot::channel();
         h.shutdown_txs.push(tx);
         h.accept_tasks.push(tokio::spawn(accept_loop(
