@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
@@ -82,7 +82,7 @@ impl HomeWatch {
 /// edits, deletions, and directory renames invalidate the orchestrator's
 /// mirrored attachment copy via `homeEvents`.
 struct AttachmentMirrorWatch {
-    root_watch: Arc<tokio::sync::Mutex<RootWatch>>,
+    _root_watch: Arc<tokio::sync::Mutex<RootWatch>>,
     _worktree_sub: SubHandle,
     parent_task: JoinHandle<()>,
     scan_task: JoinHandle<()>,
@@ -188,7 +188,7 @@ impl AttachmentMirrorWatch {
         });
 
         Self {
-            root_watch,
+            _root_watch: root_watch,
             _worktree_sub: worktree_sub,
             parent_task,
             scan_task,
@@ -196,8 +196,13 @@ impl AttachmentMirrorWatch {
     }
 
     #[cfg(test)]
+    #[expect(clippy::used_underscore_binding)] // RAII field; read only by this test seam
     async fn wait_established(&self, timeout: std::time::Duration) {
-        self.root_watch.lock().await.wait_established(timeout).await;
+        self._root_watch
+            .lock()
+            .await
+            .wait_established(timeout)
+            .await;
     }
 }
 
@@ -270,7 +275,7 @@ fn snapshot_attachments_dir(worktree: &Path) -> AttachmentSnapshot {
 fn hash_regular_file(path: &Path) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = sha2::Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf).ok()?;
         if n == 0 {

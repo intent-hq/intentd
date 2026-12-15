@@ -589,7 +589,10 @@ fn an_older_machine_refusing_the_root_id_reads_as_home_root_unsupported() {
 }
 
 fn obj_params(value: Value) -> Map<String, Value> {
-    value.as_object().cloned().unwrap_or_default()
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
 }
 
 #[intent_test_macros::daemon_test]
