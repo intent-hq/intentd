@@ -79,9 +79,10 @@ even when you open it from search. Switching away hides that row again.
 The sidebar uses the same status markers as workspace tabs. Outside search,
 new workspaces appear after a brief pause in list navigation. Remote groups
 can appear before Bench finishes sorting them by recent messages.
-Unread counts continue updating. Group by project
-beside Search creates collapsible repository sections. Search also matches
-repository names, machine names, labels and direct agent names.
+Unread counts continue updating. In recent Bench builds, Search matches words
+across workspace titles, repository names, owners, machine names and labels.
+For example, “intent bench” matches intent-bench. Matching results show the
+repository when available. Search also matches direct agent names.
 When a workspace on the current machine matches only through one agent,
 the result shows that agent’s name and opens its chat. Other results open
 the workspace. Press Enter to open the first result. Use Up and Down to
