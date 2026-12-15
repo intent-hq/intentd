@@ -323,15 +323,7 @@ fn mac_studio() -> ExposedMachine {
 }
 
 fn provider(id: &str, status: ProviderStatus, models: Vec<String>) -> ProviderCapability {
-    ProviderCapability {
-        id: id.into(),
-        visible: true,
-        status,
-        models,
-        model_labels: std::collections::BTreeMap::new(),
-        model_effort_levels: std::collections::BTreeMap::new(),
-        models_stale: false,
-    }
+    ProviderCapability::new(id, status, models)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]

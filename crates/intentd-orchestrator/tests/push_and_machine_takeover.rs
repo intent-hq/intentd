@@ -235,15 +235,11 @@ fn capabilities() -> MachineCapabilities {
         2,
         intent_core::now_iso(),
     );
-    capabilities.providers.push(ProviderCapability {
-        id: "mock".into(),
-        visible: true,
-        status: ProviderStatus::SignedIn,
-        models: vec!["mock-model".into()],
-        model_labels: std::collections::BTreeMap::new(),
-        model_effort_levels: std::collections::BTreeMap::new(),
-        models_stale: false,
-    });
+    capabilities.providers.push(ProviderCapability::new(
+        "mock",
+        ProviderStatus::SignedIn,
+        ["mock-model"],
+    ));
     capabilities
 }
 
