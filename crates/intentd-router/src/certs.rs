@@ -140,13 +140,11 @@ impl TenantCertManager {
         let domain = self.public_domain.clone();
         let tenant_owned = tenant.to_owned();
         let stored = ensure_tenant_tls_cert(&self.pool, &tid, &self.keyring, move || {
-            let mut sans = vec!["localhost".to_owned(), "127.0.0.1".to_owned()];
-            if let Some(d) = &domain {
-                sans.push(format!("{tenant_owned}.{d}"));
-            } else {
-                sans.push(tenant_owned.clone());
-            }
-            let generated = generate_certificate(sans)?;
+            let san = match &domain {
+                Some(d) => format!("{tenant_owned}.{d}"),
+                None => tenant_owned.clone(),
+            };
+            let generated = generate_certificate(vec![san])?;
             Ok((generated.cert, generated.key, generated.fingerprint256))
         })
         .await?;

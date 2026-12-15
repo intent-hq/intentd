@@ -753,11 +753,7 @@ async fn resolve_router_fingerprint(
         .map_err(|e| format!("tenant {tenant}: invalid tenant id: {e}"))?;
     let host = format!("{tenant}.{domain}");
     let stored = intent_store::postgres::ensure_tenant_tls_cert(pool, &tid, keyring, move || {
-        let cert = intent_transport::generate_certificate(vec![
-            "localhost".to_owned(),
-            "127.0.0.1".to_owned(),
-            host,
-        ])?;
+        let cert = intent_transport::generate_certificate(vec![host])?;
         Ok((cert.cert, cert.key, cert.fingerprint256))
     })
     .await

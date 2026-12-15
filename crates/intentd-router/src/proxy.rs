@@ -36,7 +36,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::certs::{parse_server_name, TenantCertManager};
-use crate::config::{InternalHopTls, RouterConfig};
+use crate::config::{is_loopback_target, InternalHopTls, RouterConfig};
 use crate::holder::{check_startup_compatibility, HolderLookup, HolderResolver, HolderTarget};
 
 /// Paths accepted by the public router listener (all others, including
@@ -359,6 +359,7 @@ impl Router {
         config: RouterConfig,
         expected_protocol: u32,
     ) -> Result<Self> {
+        config.validate().map_err(Error::InvalidParams)?;
         check_startup_compatibility(&pool, expected_protocol).await?;
 
         let internal = match &config.internal_tls {
@@ -888,6 +889,17 @@ async fn dial_upstream(
     };
 
     let dial_fut = async {
+        if matches!(state.internal, InternalConnector::Insecure)
+            && !is_loopback_target(&target.internal_addr)
+        {
+            tracing::error!(
+                tenant,
+                instance = %target.instance_id,
+                addr = %target.internal_addr,
+                "refusing to dial non-loopback internal_addr in --insecure-internal mode"
+            );
+            return UpstreamDialResult::ConnectFailed;
+        }
         let Ok(tcp) = TcpStream::connect(&target.internal_addr).await else {
             tracing::warn!(
                 tenant,

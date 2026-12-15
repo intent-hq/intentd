@@ -120,8 +120,14 @@ pub struct RouterConfig {
     pub build_commit: Option<String>,
 }
 
-impl Default for RouterConfig {
-    fn default() -> Self {
+impl RouterConfig {
+    /// Construct a [`RouterConfig`] with explicit internal hop TLS settings.
+    ///
+    /// There is intentionally no `Default` impl so callers cannot accidentally
+    /// obtain [`InternalHopTls::Insecure`]; production deployments must pass
+    /// [`InternalHopTls::Mtls`].
+    #[must_use]
+    pub fn new(internal_tls: InternalHopTls) -> Self {
         Self {
             bind_addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             port: DEFAULT_PORT,
@@ -130,16 +136,49 @@ impl Default for RouterConfig {
             default_tenant: None,
             single_tenant_tls_dir: None,
             insecure_public: false,
-            internal_tls: InternalHopTls::Insecure,
+            internal_tls,
             holder_poll_interval: DEFAULT_HOLDER_POLL_INTERVAL,
             route_cache_ttl: DEFAULT_ROUTE_CACHE_TTL,
             db_probe_timeout: DEFAULT_DB_PROBE_TIMEOUT,
             build_commit: None,
         }
     }
-}
 
-impl RouterConfig {
+    /// Validate security invariants before binding listeners.
+    ///
+    /// Both `INTENTD_ROUTER_INSECURE` (plain public WS) and
+    /// `--insecure-internal` / `INTENTD_ROUTER_INSECURE_INTERNAL` (plain
+    /// internal hop) are strictly restricted to loopback bind addresses.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if either insecure mode is enabled with
+    /// any non-loopback bind address.
+    pub fn validate(&self) -> Result<(), String> {
+        let non_loopback: Vec<String> = self
+            .bind_addresses
+            .iter()
+            .filter(|ip| !ip.is_loopback())
+            .map(ToString::to_string)
+            .collect();
+        if !non_loopback.is_empty() {
+            if self.insecure_public {
+                return Err(format!(
+                    "{INSECURE_ENV}=1 is only allowed on loopback bind addresses; \
+                     refusing non-loopback bind: {}",
+                    non_loopback.join(", ")
+                ));
+            }
+            if matches!(self.internal_tls, InternalHopTls::Insecure) {
+                return Err(format!(
+                    "--insecure-internal / {INSECURE_INTERNAL_ENV}=1 is only allowed on \
+                     loopback bind addresses; refusing non-loopback bind: {}",
+                    non_loopback.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Parse router configuration from environment variables and CLI flags.
     ///
     /// # Errors
@@ -215,7 +254,7 @@ impl RouterConfig {
             }
         };
 
-        Ok(Self {
+        let config = Self {
             bind_addresses,
             port,
             public_domain,
@@ -228,8 +267,24 @@ impl RouterConfig {
             route_cache_ttl: DEFAULT_ROUTE_CACHE_TTL,
             db_probe_timeout: DEFAULT_DB_PROBE_TIMEOUT,
             build_commit: option_env!("INTENTD_EMBEDDED_BUILD_COMMIT").map(str::to_owned),
-        })
+        };
+        config.validate()?;
+        Ok(config)
     }
+}
+
+/// Whether `addr` (e.g. `"127.0.0.1:5191"`, `"[::1]:5191"`, `"localhost:5191"`)
+/// targets a loopback host. Used to guard `--insecure-internal` so plain TCP
+/// internal hops can never dial a non-loopback address.
+#[must_use]
+pub fn is_loopback_target(addr: &str) -> bool {
+    let host = intent_transport::http_head::strip_host_port(addr)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "localhost" {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn parse_bool_flag(get: &impl Fn(&str) -> Option<String>, name: &str) -> Result<bool, String> {
@@ -335,6 +390,37 @@ mod tests {
         let cfg = RouterConfig::from_env(|_| None, true).unwrap();
         assert_eq!(cfg.internal_tls, InternalHopTls::Insecure);
         assert_eq!(cfg.port, DEFAULT_PORT);
+    }
+
+    #[test]
+    fn insecure_modes_reject_non_loopback_bind_and_targets() {
+        let err = RouterConfig::from_env(
+            |name| match name {
+                BIND_ENV => Some("0.0.0.0".to_owned()),
+                INSECURE_ENV => Some("1".to_owned()),
+                _ => None,
+            },
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains(INSECURE_ENV), "unexpected: {err}");
+
+        let err = RouterConfig::from_env(
+            |name| match name {
+                BIND_ENV => Some("192.0.2.5".to_owned()),
+                _ => None,
+            },
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("insecure-internal"), "unexpected: {err}");
+
+        assert!(is_loopback_target("127.0.0.1:5191"));
+        assert!(is_loopback_target("[::1]:5191"));
+        assert!(is_loopback_target("localhost:5191"));
+        assert!(!is_loopback_target("198.51.100.10:5191"));
+        assert!(!is_loopback_target("server.internal:5191"));
+        assert!(!is_loopback_target("0.0.0.0:5191"));
     }
 
     #[test]

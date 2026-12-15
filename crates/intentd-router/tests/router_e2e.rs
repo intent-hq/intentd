@@ -398,20 +398,18 @@ async fn send_raw_http_over_tls(port: u16, sni: &str, request: &str) -> (String,
 }
 
 fn router_config_mtls(bundle: &MtlsBundle, domain: &str) -> RouterConfig {
-    RouterConfig {
-        bind_addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-        port: 0,
-        public_domain: Some(domain.to_owned()),
-        internal_tls: InternalHopTls::Mtls {
-            client_cert_pem: bundle.client_cert.clone(),
-            client_key_pem: bundle.client_key.clone(),
-            server_ca_pem: bundle.ca.clone(),
-            server_name: Some("localhost".to_owned()),
-        },
-        holder_poll_interval: Duration::from_millis(100),
-        route_cache_ttl: Duration::from_millis(150),
-        ..RouterConfig::default()
-    }
+    let mut cfg = RouterConfig::new(InternalHopTls::Mtls {
+        client_cert_pem: bundle.client_cert.clone(),
+        client_key_pem: bundle.client_key.clone(),
+        server_ca_pem: bundle.ca.clone(),
+        server_name: Some("localhost".to_owned()),
+    });
+    cfg.bind_addresses = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    cfg.port = 0;
+    cfg.public_domain = Some(domain.to_owned());
+    cfg.holder_poll_interval = Duration::from_millis(100);
+    cfg.route_cache_ttl = Duration::from_millis(150);
+    cfg
 }
 
 #[tokio::test]
@@ -1025,5 +1023,68 @@ async fn router_stop_drains_connections_and_delivers_1001_shutdown_close() {
     }
 
     holder.stop().await;
+    db.drop_schema().await;
+}
+
+#[tokio::test]
+async fn insecure_modes_refuse_non_loopback_bind_and_non_loopback_internal_target() {
+    let Some(db) = TestDb::new(true).await else {
+        return;
+    };
+    let bundle = generate_mtls_bundle();
+
+    // 1. Plain public listener on non-loopback bind must refuse to start.
+    let mut non_loopback_public = router_config_mtls(&bundle, "intent.test");
+    non_loopback_public.bind_addresses = vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)];
+    non_loopback_public.insecure_public = true;
+    let Err(err) = Router::start(db.pool.clone(), keyring(), non_loopback_public).await else {
+        panic!("insecure_public on 0.0.0.0 must refuse to start");
+    };
+    assert!(err.to_string().contains("loopback"), "unexpected: {err}");
+
+    // 2. --insecure-internal on non-loopback bind must refuse to start.
+    let mut non_loopback_internal = RouterConfig::new(InternalHopTls::Insecure);
+    non_loopback_internal.bind_addresses = vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)];
+    non_loopback_internal.port = 0;
+    let Err(err) = Router::start(db.pool.clone(), keyring(), non_loopback_internal).await else {
+        panic!("insecure_internal on 0.0.0.0 must refuse to start");
+    };
+    assert!(err.to_string().contains("loopback"), "unexpected: {err}");
+
+    // 3. --insecure-internal on loopback bind starts, but refuses to dial a
+    //    non-loopback server_process.internal_addr (returns 503).
+    let (_store, _lease) = claim_tenant(&db.pool, "alpha", "srv-remote", LONG_TTL).await;
+    let reg = register_server_process(
+        &db.pool,
+        "srv-remote",
+        "198.51.100.10:5191",
+        ROUTER_PROTOCOL_VERSION,
+        "c1",
+        LONG_TTL,
+    )
+    .await
+    .unwrap();
+
+    let mut loopback_insecure = RouterConfig::new(InternalHopTls::Insecure);
+    loopback_insecure.bind_addresses = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    loopback_insecure.port = 0;
+    loopback_insecure.public_domain = Some("intent.test".to_owned());
+    let router = Router::start(db.pool.clone(), keyring(), loopback_insecure)
+        .await
+        .expect("loopback insecure-internal router starts");
+
+    let (resp, _) = send_raw_http_over_tls(
+        router.port(),
+        "alpha.intent.test",
+        "GET /ws HTTP/1.1\r\nHost: alpha.intent.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 503 Service Unavailable") && resp.contains("Retry-After: 1\r\n"),
+        "non-loopback internal target under --insecure-internal must be refused with 503, got: {resp}"
+    );
+
+    let _ = deregister_server_process(&db.pool, &reg).await;
+    router.stop().await;
     db.drop_schema().await;
 }
