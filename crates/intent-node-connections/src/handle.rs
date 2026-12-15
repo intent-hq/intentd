@@ -66,6 +66,7 @@ pub trait MachineLink: Send + Sync {
     fn route(&self) -> Option<String>;
     fn protocol(&self) -> u32;
     fn current_link(&self) -> Option<NodeLink>;
+    fn is_link_replayed(&self) -> bool;
     fn availability(&self) -> PlatformAvailability;
     fn offers_prepared_checkout(&self) -> bool;
     fn view(&self) -> &dyn LinkView;
@@ -85,6 +86,7 @@ pub trait MachineAgents: Send + Sync {
     fn launch(&self, command: LaunchCommand) -> BoxFuture<'_, Result<Arc<RemoteAgentRuntime>>>;
     fn launching(&self, id: &AgentId);
     fn reattaches(&self, id: &AgentId) -> bool;
+    fn prepare_interrupted_resume<'a>(&'a self, id: &'a AgentId) -> BoxFuture<'a, ()>;
     fn live_agents(&self) -> usize;
     fn running(&self) -> usize;
     fn turns_in_flight(&self) -> usize;
@@ -235,6 +237,9 @@ impl MachineLink for RemoteNode {
     fn current_link(&self) -> Option<NodeLink> {
         RemoteNode::current_link(self)
     }
+    fn is_link_replayed(&self) -> bool {
+        RemoteNode::is_link_replayed(self)
+    }
     fn availability(&self) -> PlatformAvailability {
         RemoteNode::availability(self)
     }
@@ -276,6 +281,9 @@ impl MachineAgents for RemoteNode {
     }
     fn reattaches(&self, id: &AgentId) -> bool {
         RemoteNode::reattaches(self, id)
+    }
+    fn prepare_interrupted_resume<'a>(&'a self, id: &'a AgentId) -> BoxFuture<'a, ()> {
+        Box::pin(RemoteNode::prepare_interrupted_resume(self, id))
     }
     fn live_agents(&self) -> usize {
         RemoteNode::live_agents(self)

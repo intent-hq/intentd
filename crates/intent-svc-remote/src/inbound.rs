@@ -104,6 +104,7 @@ impl NodeInbound for ServicesInbound {
     }
 
     fn node_after_bind(&self, link: Arc<dyn LinkView>) {
+        self.services.notify_job_runner();
         let svc = self.services.clone();
         let machine_id = link.machine_id();
         crate::spawn_until_closed(self.services.clone(), async move {

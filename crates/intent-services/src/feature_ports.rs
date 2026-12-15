@@ -2207,6 +2207,40 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
     ) {
         let _ = (svc, machine_id, agent_id);
     }
+
+    /// Whether a startup `agent.resume` candidate placed on a remote runner can
+    /// proceed now or should defer until its runner reconnects and completes
+    /// initial journal replay.
+    fn remote_resume_readiness<'a>(
+        &'a self,
+        svc: &'a Services,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, RemoteResumeReadiness> {
+        let _ = (svc, agent_id);
+        Box::pin(async { RemoteResumeReadiness::Ready })
+    }
+
+    /// Ensure an interrupted remote agent stops any surviving runner process
+    /// rather than reattaching to it before the continuation prompt runs.
+    fn prepare_interrupted_resume<'a>(
+        &'a self,
+        svc: &'a Services,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, ()> {
+        let _ = (svc, agent_id);
+        Box::pin(async {})
+    }
+}
+
+/// Readiness of a remote runner for an interrupted agent's startup resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteResumeReadiness {
+    /// Proceed with resuming the agent now (local agent, runner already bound
+    /// and replayed, paused cloud sandbox, or permanently unavailable runner).
+    Ready,
+    /// Runner is reachable-by-config but not yet bound and replayed; defer and
+    /// retry after the link comes up.
+    WaitingForReconnect,
 }
 
 /// The reason an orchestrator's quick action is unavailable when its list

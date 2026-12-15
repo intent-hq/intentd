@@ -399,6 +399,13 @@ pub struct Shared {
     claimed: std::sync::atomic::AtomicBool,
     /// Serializes claims: a bind's and a retried one ([`RemoteNode::reclaim`]).
     claim_lock: tokio::sync::Mutex<()>,
+    /// Interrupted agents whose resume began before the first bind completed:
+    /// if the machine still reports them in `welcome.running_agents`, `claim`
+    /// queues a plain stop rather than parking them for reattach.
+    stop_if_running_at_bind: Mutex<std::collections::HashSet<AgentId>>,
+    /// The binding generation of the most recent link that finished journal
+    /// replay (`ReplayComplete`), or `u64::MAX` before any replay finishes.
+    replayed_generation: std::sync::atomic::AtomicU64,
     /// Set at start when agents that may still run are recorded on this
     /// lease: the link is wanted, and redialed with backoff, until a bind
     /// claims them.
@@ -532,6 +539,30 @@ impl Shared {
     /// The current link, if one is up.
     pub fn current_link(&self) -> Option<NodeLink> {
         self.link.borrow().clone().filter(|link| !link.is_closed())
+    }
+
+    /// Whether the current link is up and has finished initial journal replay.
+    pub fn is_link_replayed(&self) -> bool {
+        let Some(link) = self.current_link() else {
+            return false;
+        };
+        self.replayed_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == link.binding().generation.0
+    }
+
+    /// Ensure an interrupted agent does not reattach to a surviving runner
+    /// process: stop any parked runtime, or ask the first bind's claim to stop
+    /// it if the runner still reports it running.
+    pub async fn prepare_interrupted_resume(&self, agent_id: &AgentId) {
+        let _claiming = self.claim_lock.lock().await;
+        if let Some(runtime) = lock(&self.parked).remove(agent_id) {
+            runtime.begin_stop();
+            return;
+        }
+        if !self.claimed.load(std::sync::atomic::Ordering::SeqCst) {
+            lock(&self.stop_if_running_at_bind).insert(agent_id.clone());
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2181,6 +2212,8 @@ impl RemoteNode {
             route: Mutex::new(None),
             claimed: std::sync::atomic::AtomicBool::new(false),
             claim_lock: tokio::sync::Mutex::new(()),
+            stop_if_running_at_bind: Mutex::default(),
+            replayed_generation: std::sync::atomic::AtomicU64::new(u64::MAX),
             survivors_unclaimed: std::sync::atomic::AtomicBool::new(false),
             link_callers: std::sync::atomic::AtomicUsize::new(0),
             capability_waiters: Mutex::new(Vec::new()),
@@ -2331,6 +2364,12 @@ impl RemoteNode {
         self.shared
             .claimed
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether the current link is up and has finished initial journal replay.
+    #[must_use]
+    pub fn is_link_replayed(&self) -> bool {
+        self.shared.is_link_replayed()
     }
 
     /// Claim the agents the last welcome reported, if no claim has
@@ -3173,6 +3212,12 @@ impl RemoteNode {
         self.shared.reattaches(agent_id)
     }
 
+    /// Ensure an interrupted agent stops any surviving runner process instead
+    /// of reattaching to it.
+    pub async fn prepare_interrupted_resume(&self, agent_id: &AgentId) {
+        self.shared.prepare_interrupted_resume(agent_id).await;
+    }
+
     /// The tail of `agent_id`'s setup output, and whether it was cut.
     #[must_use]
     pub fn setup_output_tail(&self, agent_id: &AgentId) -> Option<(String, bool)> {
@@ -3923,6 +3968,10 @@ async fn serve(
                             }
                         }
                         acks.flush(lease, link, ingest.ingested()).await;
+                        shared.replayed_generation.store(
+                            link.binding().generation.0,
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
                         if let Some(inbound) = shared.inbound() {
                             inbound.node_after_bind(shared.clone());
                         }
@@ -4148,6 +4197,10 @@ pub async fn has_live_records(store: &Store, lease_id: &str) -> Result<bool> {
 async fn claim(shared: &Arc<Shared>, running_agents: &[AgentId], link_generation: u64) -> bool {
     let _claiming = shared.claim_lock.lock().await;
     if running_agents.is_empty() {
+        lock(&shared.stop_if_running_at_bind).clear();
+        shared
+            .claimed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         return true;
     }
     let lease_id = lock(&shared.status).lease_id.clone();
@@ -4173,7 +4226,15 @@ async fn claim(shared: &Arc<Shared>, running_agents: &[AgentId], link_generation
             .map(|finals| (claimed, finals)),
         Err(error) => Err(error),
     };
-    let (claimed, finals) = match read {
+    let read = match read {
+        Ok((claimed, finals)) => shared
+            .store
+            .list_interrupted_agents()
+            .await
+            .map(|interrupted| (claimed, finals, interrupted)),
+        Err(error) => Err(error),
+    };
+    let (claimed, finals, interrupted_rows) = match read {
         Ok(read) => read,
         Err(error) => {
             // Without the records head cannot tell which agents are its
@@ -4187,6 +4248,10 @@ async fn claim(shared: &Arc<Shared>, running_agents: &[AgentId], link_generation
         .iter()
         .map(|record| (&record.agent_id, record))
         .collect();
+    let interrupted: std::collections::HashSet<&AgentId> =
+        interrupted_rows.iter().map(|row| &row.agent_id).collect();
+    let stop_if_running: std::collections::HashSet<AgentId> =
+        std::mem::take(&mut *lock(&shared.stop_if_running_at_bind));
     for agent_id in running_agents {
         if let Some(recorded) = finals.iter().find(|stop| &stop.agent_id == agent_id) {
             if let Ok(stop_id) = recorded.stop_id.parse::<StopId>() {
@@ -4213,6 +4278,14 @@ async fn claim(shared: &Arc<Shared>, running_agents: &[AgentId], link_generation
             }
             continue;
         }
+        if interrupted.contains(agent_id) || stop_if_running.contains(agent_id) {
+            tracing::info!(
+                agent = %agent_id,
+                "remote node: stopping an interrupted agent before resume"
+            );
+            shared.queue_stop(agent_id);
+            continue;
+        }
         // An agent with a plain stop queued is being stopped: parking a
         // runtime for it would hand a relaunch a runtime that the stopped
         // process's exit then ends (intent-hq/intent#8457).
@@ -4231,6 +4304,9 @@ async fn claim(shared: &Arc<Shared>, running_agents: &[AgentId], link_generation
                 .mark_launched_if_unset(agent_id, link_generation);
         }
     }
+    shared
+        .claimed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     true
 }
 

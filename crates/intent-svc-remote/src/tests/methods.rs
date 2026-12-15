@@ -1732,6 +1732,47 @@ mod at_boot {
         .await
         .expect("the survivor is claimed on the retried bind");
     }
+
+    #[tokio::test]
+    async fn an_interrupted_surviving_agent_is_stopped_instead_of_parked() {
+        let backend = Backend::new().await;
+        let mut machine = backend.machine().await;
+        let agent = restarted_with_a_surviving_agent(&backend, &mut machine).await;
+        backend
+            .store()
+            .insert_interrupted_agent(&agent, &workspace(), "active", &intent_core::now_iso())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            backend.services.resume_exposed_machines().await,
+            vec![machine.id()]
+        );
+        let mut link = machine.accept().await;
+        let stop_id = link.stop_for(&agent).await;
+        let node = backend
+            .services
+            .remote_feature()
+            .unwrap()
+            .running_node(&machine.id())
+            .expect("connector running");
+        assert!(
+            !node.reattaches(&agent),
+            "interrupted survivor must not be parked for reattach"
+        );
+        link.ack_stop(stop_id, &agent, StopOutcome::Stopped).await;
+        link.replay_complete(0).await;
+        assert_eq!(running_agents_listed(&backend).await, 0);
+        assert!(
+            backend
+                .store()
+                .get_remote_agent(&agent)
+                .await
+                .unwrap()
+                .is_some(),
+            "plain stop keeps the remote agent placement for resume"
+        );
+    }
 }
 
 /// A saved, never-connected machine row with `providers` in its report

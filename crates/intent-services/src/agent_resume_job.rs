@@ -206,6 +206,26 @@ impl Services {
             ));
         }
         let agent_id = AgentId::from(ctx.run().key.clone());
+        match self.store.get_interrupted_agent(&agent_id).await {
+            Ok(None) => return Ok(JobNext::Period),
+            Err(e)
+                if matches!(
+                    e,
+                    Error::LeaseLost(_) | Error::TenantClosed(_) | Error::NotOwner(_)
+                ) =>
+            {
+                return Err(e);
+            }
+            Ok(Some(_)) | Err(_) => {}
+        }
+        if matches!(
+            self.feature_remote_launch_port()
+                .remote_resume_readiness(self, &agent_id)
+                .await,
+            crate::feature_ports::RemoteResumeReadiness::WaitingForReconnect
+        ) {
+            return Ok(JobNext::After(AGENT_RESUME_DEFER_DELAY));
+        }
         let this = self.clone();
         // Run the claimed resume inside `settings_tasks.spawn_draining` so a
         // stop never cancels an admitted resume (its durable claim and rollback

@@ -910,12 +910,7 @@ impl TenantRuntime {
         });
         let links = services.clone();
         runner.on_machine_links(move || async move {
-            if let Some(feature) = crate::remote::RemoteServicesExt::remote_feature(&links) {
-                feature.close_links();
-                // The cloud supervisor, home moves and detached cloud calls
-                // end with the links: none may call a provider after this.
-                feature.background_stopped().await;
-            }
+            crate::shutdown::close_machine_links(&links).await;
         });
         restore_registries(services, orchestration).await;
         seed_startup_jobs(services, orchestration).await;

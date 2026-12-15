@@ -2171,6 +2171,75 @@ impl RemoteLaunchPort for RemoteLaunch {
             feature.clear_pending_node_resume_on_machine(machine_id, agent_id);
         }
     }
+
+    fn remote_resume_readiness<'a>(
+        &'a self,
+        svc: &'a Services,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, intent_services::feature_api::feature_ports::RemoteResumeReadiness> {
+        use intent_core::machines::{CloudSandboxState, RemoteMachineState};
+        use intent_services::feature_api::feature_ports::RemoteResumeReadiness;
+
+        Box::pin(async move {
+            let Ok(Some(record)) = svc.store().get_remote_agent(agent_id).await else {
+                return RemoteResumeReadiness::Ready;
+            };
+            let Some(feature) = svc.remote_feature() else {
+                return RemoteResumeReadiness::Ready;
+            };
+            let Ok(Some(row)) = svc.store().get_exposed_machine(&record.node_id).await else {
+                return RemoteResumeReadiness::Ready;
+            };
+            if matches!(
+                row.state,
+                RemoteMachineState::Revoked | RemoteMachineState::UpdateRequired
+            ) {
+                return RemoteResumeReadiness::Ready;
+            }
+            if row
+                .cloud
+                .as_ref()
+                .is_some_and(|cloud| cloud.state != CloudSandboxState::Running)
+            {
+                return RemoteResumeReadiness::Ready;
+            }
+            let Ok(node) = feature.node(svc, &record.node_id).await else {
+                return RemoteResumeReadiness::Ready;
+            };
+            if node.status().lease_id != record.lease_id {
+                return RemoteResumeReadiness::Ready;
+            }
+            if node.is_link_replayed() {
+                return RemoteResumeReadiness::Ready;
+            }
+            if !node.link_wanted() {
+                node.wake();
+            }
+            RemoteResumeReadiness::WaitingForReconnect
+        })
+    }
+
+    fn prepare_interrupted_resume<'a>(
+        &'a self,
+        svc: &'a Services,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let Ok(Some(record)) = svc.store().get_remote_agent(agent_id).await else {
+                return;
+            };
+            let Some(feature) = svc.remote_feature() else {
+                return;
+            };
+            let Ok(node) = feature.node(svc, &record.node_id).await else {
+                return;
+            };
+            if node.status().lease_id != record.lease_id {
+                return;
+            }
+            node.prepare_interrupted_resume(agent_id).await;
+        })
+    }
 }
 
 /// Session metadata key: whether the agent's current run on its machine got
