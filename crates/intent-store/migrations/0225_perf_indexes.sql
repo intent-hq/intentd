@@ -6,8 +6,9 @@
 --    retaining `idx_agent_workspace` for `includeRetired: true` and
 --    `list_top_level_sessions_with_unseen_last_message`.
 -- 2. Add `idx_event_ws_type_time_id` for `(workspace_id, event_type)` queries
---    ordered by `(timestamp DESC, id DESC)`, and drop `idx_event_type` which
---    is redundant with `idx_event_type_time(event_type, timestamp)`.
+--    ordered by `(timestamp DESC, id DESC)`, add `idx_event_time_id` for
+--    unscoped `(timestamp DESC, id DESC)` keyset scans, and drop
+--    `idx_event_type` which is redundant with `idx_event_type_time(event_type, timestamp)`.
 -- 3. Add `idx_agent_message_payload_compactable` over uncompacted tool payload
 --    rows so retention sweeps seek by `(kind, rowid)` instead of scanning the
 --    full `agent_message_payload` table.
@@ -23,6 +24,8 @@ CREATE INDEX IF NOT EXISTS idx_agent_workspace_active
 
 CREATE INDEX IF NOT EXISTS idx_event_ws_type_time_id
     ON event(workspace_id, event_type, timestamp DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_event_time_id
+    ON event(timestamp DESC, id DESC);
 DROP INDEX IF EXISTS idx_event_type;
 
 CREATE INDEX IF NOT EXISTS idx_agent_message_payload_compactable

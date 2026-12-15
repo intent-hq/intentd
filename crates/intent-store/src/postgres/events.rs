@@ -515,55 +515,30 @@ impl PgStore {
             });
         }
         let mut f = Filters::default();
-        let (cte_sql, sentinel_sql) = if let Some(ws) = &q.workspace_id {
+        let ws_clause = if let Some(ws) = &q.workspace_id {
             let ws_p = f.text(ws.0.as_str());
-            let cursor_clause = if let Some(cur) = cursor {
-                let ts_p = f.text(cur.timestamp.as_str());
-                let seq_p = f.arg(Arg::Int(cur.row_seq));
-                format!(
-                    " AND (timestamp COLLATE \"C\" < {ts_p} \
-                     OR (timestamp COLLATE \"C\" = {ts_p} AND row_seq < {seq_p}))"
-                )
-            } else {
-                String::new()
-            };
-            let lim_p = f.arg(Arg::Int(scan_limit));
-            (
-                format!(
-                    "SELECT row_seq AS rid, id, workspace_id, timestamp, event_type, actor, \
-                            session_id, correlation_id, metadata_json, data_json \
-                     FROM event \
-                     WHERE tenant_id = $1 AND workspace_id = {ws_p}{cursor_clause} \
-                     ORDER BY timestamp COLLATE \"C\" DESC, row_seq DESC LIMIT {lim_p}"
-                ),
-                "SELECT 0 AS is_match, rid, ''::text AS id, ''::text AS workspace_id, timestamp, \
-                        ''::text AS event_type, ''::text AS data_json, \
-                        (SELECT COUNT(*) FROM chunk) AS scanned_count \
-                 FROM (SELECT rid, timestamp FROM chunk \
-                       ORDER BY timestamp COLLATE \"C\" ASC, rid ASC LIMIT 1) AS tail",
+            format!(" AND workspace_id = {ws_p}")
+        } else {
+            String::new()
+        };
+        let cursor_clause = if let Some(cur) = cursor {
+            let ts_p = f.text(cur.timestamp.as_str());
+            let id_p = f.text(cur.id.as_str());
+            format!(
+                " AND (timestamp COLLATE \"C\" < {ts_p} \
+                 OR (timestamp COLLATE \"C\" = {ts_p} AND id COLLATE \"C\" < {id_p}))"
             )
         } else {
-            let cursor_clause = if let Some(cur) = cursor {
-                let seq_p = f.arg(Arg::Int(cur.row_seq));
-                format!(" AND row_seq < {seq_p}")
-            } else {
-                String::new()
-            };
-            let lim_p = f.arg(Arg::Int(scan_limit));
-            (
-                format!(
-                    "SELECT row_seq AS rid, id, workspace_id, timestamp, event_type, actor, \
-                            session_id, correlation_id, metadata_json, data_json \
-                     FROM event \
-                     WHERE tenant_id = $1{cursor_clause} \
-                     ORDER BY row_seq DESC LIMIT {lim_p}"
-                ),
-                "SELECT 0 AS is_match, MIN(rid) AS rid, ''::text AS id, ''::text AS workspace_id, \
-                        ''::text AS timestamp, ''::text AS event_type, ''::text AS data_json, \
-                        COUNT(*) AS scanned_count \
-                 FROM chunk HAVING COUNT(*) > 0",
-            )
+            String::new()
         };
+        let lim_p = f.arg(Arg::Int(scan_limit));
+        let cte_sql = format!(
+            "SELECT id, workspace_id, timestamp, event_type, actor, \
+                    session_id, correlation_id, metadata_json, data_json \
+             FROM event \
+             WHERE tenant_id = $1{ws_clause}{cursor_clause} \
+             ORDER BY timestamp COLLATE \"C\" DESC, id COLLATE \"C\" DESC LIMIT {lim_p}"
+        );
         f.push(&format!(
             " AND ({} NOT LIKE 'desktop:%'",
             ascii_lower("event_type")
@@ -693,16 +668,26 @@ impl PgStore {
             let pat = f.text(format!("%{}%", escape_like(needle)));
             let pat = ascii_lower(&pat);
             f.push(&format!(
-                " AND {} LIKE {pat} ESCAPE '\\'",
+                " AND ({} LIKE {pat} ESCAPE '\\' \
+                 OR octet_length(event_type) <> char_length(event_type) \
+                 OR octet_length(data_json) <> char_length(data_json))",
                 ascii_lower("(event_type || ' ' || data_json)"),
             ));
         }
         let sql = format!(
             "WITH chunk AS MATERIALIZED ({cte_sql}) \
-             SELECT 1 AS is_match, rid, id, workspace_id, timestamp, event_type, data_json, \
-                    0::bigint AS scanned_count \
-             FROM chunk AS event WHERE TRUE{} \
-             UNION ALL {sentinel_sql}",
+             SELECT * FROM (\
+                 SELECT 1 AS is_match, id, workspace_id, timestamp, event_type, data_json, \
+                        0::bigint AS scanned_count \
+                 FROM chunk AS event WHERE TRUE{} \
+                 UNION ALL \
+                 SELECT 0 AS is_match, id, ''::text AS workspace_id, timestamp, \
+                        ''::text AS event_type, ''::text AS data_json, \
+                        (SELECT COUNT(*) FROM chunk) AS scanned_count \
+                 FROM (SELECT id, timestamp FROM chunk \
+                       ORDER BY timestamp COLLATE \"C\" ASC, id COLLATE \"C\" ASC LIMIT 1) AS tail\
+             ) AS page \
+             ORDER BY is_match DESC, timestamp COLLATE \"C\" DESC, id COLLATE \"C\" DESC",
             f.sql
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(self.tenant());
@@ -736,7 +721,7 @@ impl PgStore {
                 if scanned_count >= scan_limit {
                     next_cursor = Some(EventSearchCursor {
                         timestamp: col(row, "timestamp")?,
-                        row_seq: col(row, "rid")?,
+                        id: col(row, "id")?,
                     });
                 }
             }

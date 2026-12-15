@@ -386,6 +386,7 @@ fn make_preview_lower(text: &str, query_lower: &str) -> String {
             prev_space = false;
         }
     }
+    let chars: Vec<char> = collapsed.chars().collect();
     let start_char = if query_lower.is_empty() {
         0
     } else if collapsed.is_ascii() && query_lower.is_ascii() {
@@ -396,13 +397,21 @@ fn make_preview_lower(text: &str, query_lower: &str) -> String {
             .position(|w| w.eq_ignore_ascii_case(q))
             .unwrap_or(0)
     } else {
-        let lower = collapsed.to_lowercase();
-        lower
-            .find(query_lower)
-            .map_or(0, |byte_idx| lower[..byte_idx].chars().count())
+        let mut lower = String::with_capacity(collapsed.len());
+        let mut orig_char_lower_bytes = Vec::with_capacity(chars.len());
+        for &ch in &chars {
+            orig_char_lower_bytes.push(lower.len());
+            for lc in ch.to_lowercase() {
+                lower.push(lc);
+            }
+        }
+        lower.find(query_lower).map_or(0, |byte_idx| {
+            orig_char_lower_bytes
+                .partition_point(|&b| b <= byte_idx)
+                .saturating_sub(1)
+        })
     };
-    let chars: Vec<char> = collapsed.chars().collect();
-    let window_start = start_char.saturating_sub(20);
+    let window_start = start_char.saturating_sub(20).min(chars.len());
     let window_end = (window_start + EVENT_PREVIEW_MAX).min(chars.len());
     let mut out = String::new();
     if window_start > 0 {
@@ -448,6 +457,11 @@ pub(crate) fn event_search_row_matches(
     out
 }
 
+/// Cap on ASCII query length forwarded to SQL `LIKE` prefiltering so oversized
+/// queries never trip `SQLite`'s `LIKE or GLOB pattern too complex` limit and
+/// instead fall back safely to the Rust matcher.
+const EVENT_SEARCH_MAX_SQL_LIKE_BYTES: usize = 4_096;
+
 /// Execute `search.events` in bounded keyset chunks, pushing visibility and
 /// ASCII substring prefiltering into SQL, offloading text matching + preview
 /// building to `spawn_blocking`, and honoring `token` cancellation between
@@ -465,7 +479,8 @@ pub(crate) async fn run_event_search_chunks(
     if limit == 0 || query.is_empty() || token.is_cancelled() {
         return Ok(matches);
     }
-    let ascii_substring = query.is_ascii().then_some(query);
+    let ascii_substring =
+        (query.is_ascii() && query.len() <= EVENT_SEARCH_MAX_SQL_LIKE_BYTES).then_some(query);
     let mut cursor = None;
     while matches.len() < limit && !token.is_cancelled() {
         let page = store
@@ -704,5 +719,234 @@ mod tests {
             .await
             .expect("cancelled search");
         assert!(cancelled.is_empty());
+    }
+
+    #[test]
+    fn make_preview_lower_handles_expanding_unicode_lowercase_without_panic() {
+        let row = EventSearchRow {
+            id: "e-expanding".into(),
+            workspace_id: WorkspaceId::from("ws-1"),
+            timestamp: "2026-11-02T00:00:00Z".into(),
+            event_type: "file:changed".into(),
+            data_json: format!(r#"{{"note":"{}needle_tail"}}"#, "\u{0130}".repeat(30)),
+        };
+        let hits = event_search_row_matches(&[row], "needle_tail", 5);
+        assert_eq!(hits.len(), 1);
+        assert!(
+            hits[0].preview.contains("needle_tail"),
+            "preview must contain matched needle without panicking: {:?}",
+            hits[0].preview
+        );
+    }
+
+    #[intent_test_macros::daemon_test]
+    async fn search_events_preserves_unicode_casefold_ordering_and_oversized_queries() {
+        use intent_core::{ActorType, EventActor, WorkspaceApi};
+        use intent_store::NewEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("events-regressions.db"))
+            .await
+            .expect("open store");
+        let ws1 = WorkspaceId::new();
+        let ws2 = WorkspaceId::new();
+        for (ws, title) in [(&ws1, "ws-one"), (&ws2, "ws-two")] {
+            sqlx::query(
+                "INSERT INTO workspace (id, title, branch, status, created_at, updated_at) \
+                 VALUES (?, ?, 'main', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            )
+            .bind(ws.as_str())
+            .bind(title)
+            .execute(store.write_pool())
+            .await
+            .expect("insert ws");
+        }
+
+        // Fix #1: ASCII queries must still match Unicode casefold equivalents
+        // (`K` U+212A -> `k`, `İ` U+0130 -> `i\u{0307}`).
+        let kelvin_ev = store
+            .insert_event(&NewEvent {
+                workspace_id: ws1.clone(),
+                timestamp: "2026-01-02T00:00:00Z".into(),
+                event_type: "note:saved".into(),
+                actor: EventActor {
+                    actor_type: ActorType::System,
+                    ..Default::default()
+                },
+                session_id: None,
+                correlation_id: None,
+                parent_event_id: None,
+                metadata: None,
+                data: serde_json::json!({ "unit": "\u{212A}elvin" }),
+            })
+            .await
+            .expect("insert kelvin");
+        let dotted_i_ev = store
+            .insert_event(&NewEvent {
+                workspace_id: ws1.clone(),
+                timestamp: "2026-01-03T00:00:00Z".into(),
+                event_type: "note:saved".into(),
+                actor: EventActor {
+                    actor_type: ActorType::System,
+                    ..Default::default()
+                },
+                session_id: None,
+                correlation_id: None,
+                parent_event_id: None,
+                metadata: None,
+                data: serde_json::json!({ "sym": "\u{0130}" }),
+            })
+            .await
+            .expect("insert dotted I");
+
+        // Fix #2: Insert a newer timestamp BEFORE an older timestamp so rowid
+        // order opposes timestamp order.
+        let newer_ws1 = store
+            .insert_event(&NewEvent {
+                workspace_id: ws1.clone(),
+                timestamp: "2026-09-01T00:00:00Z".into(),
+                event_type: "file:changed".into(),
+                actor: EventActor {
+                    actor_type: ActorType::System,
+                    ..Default::default()
+                },
+                session_id: None,
+                correlation_id: None,
+                parent_event_id: None,
+                metadata: None,
+                data: serde_json::json!({ "tag": "order_probe_newest" }),
+            })
+            .await
+            .expect("insert newer ws1");
+        let mid_ws2 = store
+            .insert_event(&NewEvent {
+                workspace_id: ws2.clone(),
+                timestamp: "2026-08-01T00:00:00Z".into(),
+                event_type: "file:changed".into(),
+                actor: EventActor {
+                    actor_type: ActorType::System,
+                    ..Default::default()
+                },
+                session_id: None,
+                correlation_id: None,
+                parent_event_id: None,
+                metadata: None,
+                data: serde_json::json!({ "tag": "order_probe_middle" }),
+            })
+            .await
+            .expect("insert mid ws2");
+        let older_ws1 = store
+            .insert_event(&NewEvent {
+                workspace_id: ws1.clone(),
+                timestamp: "2026-07-01T00:00:00Z".into(),
+                event_type: "file:changed".into(),
+                actor: EventActor {
+                    actor_type: ActorType::System,
+                    ..Default::default()
+                },
+                session_id: None,
+                correlation_id: None,
+                parent_event_id: None,
+                metadata: None,
+                data: serde_json::json!({ "tag": "order_probe_oldest" }),
+            })
+            .await
+            .expect("insert older ws1");
+
+        let svc = crate::Services::new_isolated(store.clone());
+
+        // ASCII "kelvin" matches "Kelvin".
+        let kelvin_res = svc
+            .search_events("kelvin".into(), Some(ws1.clone()), None, None)
+            .await
+            .expect("kelvin search");
+        let kelvin_ids: Vec<&str> = kelvin_res["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["eventId"].as_str())
+            .collect();
+        assert_eq!(kelvin_ids, vec![kelvin_ev.id.as_str()]);
+
+        // ASCII "i" matches "İ" (alongside other rows containing 'i').
+        let i_res = svc
+            .search_events("i".into(), Some(ws1.clone()), None, None)
+            .await
+            .expect("i search");
+        let i_ids: Vec<&str> = i_res["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["eventId"].as_str())
+            .collect();
+        assert!(
+            i_ids.contains(&dotted_i_ev.id.as_str()),
+            "ASCII 'i' must match U+0130 'İ': {i_ids:?}"
+        );
+
+        // Out-of-order timestamps under small limit return newest-timestamp-first
+        // for both unscoped and workspace-scoped searches.
+        let unscoped_top1 = svc
+            .search_events("order_probe_".into(), None, Some(1), None)
+            .await
+            .expect("unscoped top1");
+        let unscoped_top1_ids: Vec<&str> = unscoped_top1["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["eventId"].as_str())
+            .collect();
+        assert_eq!(unscoped_top1_ids, vec![newer_ws1.id.as_str()]);
+
+        let unscoped_top2 = svc
+            .search_events("order_probe_".into(), None, Some(2), None)
+            .await
+            .expect("unscoped top2");
+        let unscoped_top2_ids: Vec<&str> = unscoped_top2["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["eventId"].as_str())
+            .collect();
+        assert_eq!(
+            unscoped_top2_ids,
+            vec![newer_ws1.id.as_str(), mid_ws2.id.as_str()]
+        );
+
+        let scoped_top1 = svc
+            .search_events("order_probe_".into(), Some(ws1.clone()), Some(1), None)
+            .await
+            .expect("scoped top1");
+        let scoped_top1_ids: Vec<&str> = scoped_top1["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["eventId"].as_str())
+            .collect();
+        assert_eq!(scoped_top1_ids, vec![newer_ws1.id.as_str()]);
+
+        let scoped_all = svc
+            .search_events("order_probe_".into(), Some(ws1.clone()), Some(5), None)
+            .await
+            .expect("scoped all");
+        let scoped_all_ids: Vec<&str> = scoped_all["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["eventId"].as_str())
+            .collect();
+        assert_eq!(
+            scoped_all_ids,
+            vec![newer_ws1.id.as_str(), older_ws1.id.as_str()]
+        );
+
+        // Fix #4: Oversized 60,000-byte ASCII query falls back cleanly without
+        // SQLite `LIKE or GLOB pattern too complex`.
+        let huge_query = "a".repeat(60_000);
+        let huge_res = svc
+            .search_events(huge_query, Some(ws1), None, None)
+            .await
+            .expect("oversized ASCII query must succeed");
+        assert!(huge_res["matches"].as_array().unwrap().is_empty());
     }
 }

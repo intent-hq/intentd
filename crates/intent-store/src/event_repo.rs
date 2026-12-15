@@ -507,7 +507,7 @@ pub struct EventSearchRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventSearchCursor {
     pub timestamp: String,
-    pub row_seq: i64,
+    pub id: String,
 }
 
 /// One bounded page returned by [`Store::query_event_search_chunk`].
@@ -927,36 +927,29 @@ impl crate::SqliteStore {
         }
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
             "WITH chunk AS MATERIALIZED (\
-             SELECT rowid AS rid, id, workspace_id, timestamp, event_type, actor, \
+             SELECT id, workspace_id, timestamp, event_type, actor, \
                     session_id, correlation_id, metadata_json, data_json \
              FROM event WHERE ",
         );
         if let Some(ws) = &q.workspace_id {
             qb.push("workspace_id = ").push_bind(ws.0.clone());
-            if let Some(cur) = cursor {
-                qb.push(" AND (timestamp, rowid) < (")
-                    .push_bind(cur.timestamp.clone())
-                    .push(", ")
-                    .push_bind(cur.row_seq)
-                    .push(")");
-            }
-            qb.push(" ORDER BY timestamp DESC, rowid DESC LIMIT ")
-                .push_bind(scan_limit)
-                .push(") ");
         } else {
             qb.push("1=1");
-            if let Some(cur) = cursor {
-                qb.push(" AND rowid < ").push_bind(cur.row_seq);
-            }
-            qb.push(" ORDER BY rowid DESC LIMIT ")
-                .push_bind(scan_limit)
-                .push(") ");
         }
-        qb.push(
-            "SELECT 1 AS is_match, rid, id, workspace_id, timestamp, event_type, data_json, \
-                    0 AS scanned_count \
-             FROM chunk AS event WHERE 1=1",
-        );
+        if let Some(cur) = cursor {
+            qb.push(" AND (timestamp, id) < (")
+                .push_bind(cur.timestamp.clone())
+                .push(", ")
+                .push_bind(cur.id.clone())
+                .push(")");
+        }
+        qb.push(" ORDER BY timestamp DESC, id DESC LIMIT ")
+            .push_bind(scan_limit)
+            .push(
+                ") SELECT 1 AS is_match, id, workspace_id, timestamp, event_type, data_json, \
+                         0 AS scanned_count \
+                  FROM chunk AS event WHERE 1=1",
+            );
         push_event_query_filters(&mut qb, q, false)?;
         if q.workspace_id.is_none() {
             if let Some(visible) = visible_workspaces {
@@ -981,27 +974,22 @@ impl crate::SqliteStore {
         }
         if let Some(needle) = ascii_substring {
             let pat = format!("%{}%", escape_like(needle));
-            qb.push(" AND (event_type || ' ' || data_json) LIKE ")
+            qb.push(" AND ((event_type || ' ' || data_json) LIKE ")
                 .push_bind(pat)
-                .push(" ESCAPE '\\'");
+                .push(
+                    " ESCAPE '\\' \
+                     OR LENGTH(CAST(event_type AS BLOB)) != LENGTH(event_type) \
+                     OR LENGTH(CAST(data_json AS BLOB)) != LENGTH(data_json))",
+                );
         }
-        if q.workspace_id.is_some() {
-            qb.push(
-                " UNION ALL \
-                 SELECT 0 AS is_match, rid, '' AS id, '' AS workspace_id, timestamp, \
-                        '' AS event_type, '' AS data_json, \
-                        (SELECT COUNT(*) FROM chunk) AS scanned_count \
-                 FROM (SELECT rid, timestamp FROM chunk ORDER BY timestamp ASC, rid ASC LIMIT 1)",
-            );
-        } else {
-            qb.push(
-                " UNION ALL \
-                 SELECT 0 AS is_match, MIN(rid) AS rid, '' AS id, '' AS workspace_id, \
-                        '' AS timestamp, '' AS event_type, '' AS data_json, \
-                        COUNT(*) AS scanned_count \
-                 FROM chunk HAVING COUNT(*) > 0",
-            );
-        }
+        qb.push(
+            " UNION ALL \
+             SELECT 0 AS is_match, id, '' AS workspace_id, timestamp, \
+                    '' AS event_type, '' AS data_json, \
+                    (SELECT COUNT(*) FROM chunk) AS scanned_count \
+             FROM (SELECT id, timestamp FROM chunk ORDER BY timestamp ASC, id ASC LIMIT 1) \
+             ORDER BY is_match DESC, timestamp DESC, id DESC",
+        );
         let raw_rows = qb
             .build()
             .fetch_all(self.read_pool())
@@ -1024,7 +1012,7 @@ impl crate::SqliteStore {
                 if scanned_count >= scan_limit {
                     next_cursor = Some(EventSearchCursor {
                         timestamp: col(row, "timestamp")?,
-                        row_seq: col(row, "rid")?,
+                        id: col(row, "id")?,
                     });
                 }
             }
@@ -1671,6 +1659,28 @@ mod tests {
                 .any(|d| d.contains("idx_event_type_time")),
             "event_type-only query must use idx_event_type_time after dropping idx_event_type: {type_only_details:?}"
         );
+
+        let unscoped_time_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT id, data_json FROM event \
+             WHERE (timestamp, id) < (?, ?) \
+             ORDER BY timestamp DESC, id DESC LIMIT 50",
+        )
+        .bind("2026-01-01T00:05:00Z")
+        .bind("zzz")
+        .fetch_all(store.read_pool())
+        .await
+        .expect("explain unscoped time+id");
+        let unscoped_details: Vec<&str> = unscoped_time_plan.iter().map(|r| r.3.as_str()).collect();
+        assert!(
+            unscoped_details
+                .iter()
+                .any(|d| d.contains("idx_event_time_id")),
+            "unscoped keyset query must use idx_event_time_id: {unscoped_details:?}"
+        );
+        assert!(
+            !unscoped_details.iter().any(|d| d.contains("TEMP B-TREE")),
+            "unscoped keyset query must not need a sort temp B-tree: {unscoped_details:?}"
+        );
     }
 
     #[tokio::test]
@@ -1693,6 +1703,18 @@ mod tests {
             ),
             (&ws2, "2026-01-01T00:00:04Z", "file:changed", "alpha_ws2"),
             (&ws1, "2026-01-01T00:00:05Z", "file:changed", "café_hit"),
+            (
+                &ws1,
+                "2026-01-01T00:00:06Z",
+                "file:changed",
+                "\u{212A}elvin",
+            ),
+            (
+                &ws1,
+                "2026-01-01T00:00:07Z",
+                "file:changed",
+                "\u{0130}stanbul",
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -1716,6 +1738,8 @@ mod tests {
         store.insert_events(&seeded).await.expect("seed");
 
         // Workspace-scoped chunking with chunk size 2 across duplicate timestamps.
+        // Non-ASCII rows are conservatively retained as prefilter candidates for
+        // the Rust Unicode matcher while pure-ASCII non-matches are filtered out.
         let q = EventQuery {
             workspace_id: Some(ws1.clone()),
             exclude_discussion_events: true,
@@ -1738,20 +1762,26 @@ mod tests {
         assert_eq!(
             vals,
             vec![
+                r#"{"v":"İstanbul"}"#,
+                "{\"v\":\"\u{212A}elvin\"}",
+                r#"{"v":"café_hit"}"#,
                 r#"{"v":"alpha_4"}"#,
                 r#"{"v":"ALPHA_2"}"#,
                 r#"{"v":"alpha_1"}"#,
             ],
-            "discussion events excluded, duplicate-timestamp ties preserved in DESC order"
+            "discussion events excluded, duplicate-timestamp ties preserved in DESC order, non-ASCII retained"
         );
 
-        // LIKE metacharacters (`%`, `_`) must be matched literally.
+        // LIKE metacharacters (`%`, `_`) must be matched literally (pure-ASCII
+        // non-matches are excluded while non-ASCII candidates stay conservative).
         let page = store
             .query_event_search_chunk(&q, None, Some("100%_m"), None, 50)
             .await
             .expect("like metachar");
-        assert_eq!(page.rows.len(), 1);
-        assert!(page.rows[0].data_json.contains("100%_match"));
+        let metachar_vals: Vec<&str> = page.rows.iter().map(|r| r.data_json.as_str()).collect();
+        assert!(metachar_vals.contains(&r#"{"v":"100%_match"}"#));
+        assert!(!metachar_vals.contains(&r#"{"v":"alpha_1"}"#));
+        assert!(!metachar_vals.contains(&r#"{"v":"ALPHA_2"}"#));
 
         // Unscoped query respects visible_workspaces.
         let unscoped = EventQuery {
@@ -1779,5 +1809,112 @@ mod tests {
         }
         assert_eq!(visible_hits.len(), 1);
         assert_eq!(visible_hits[0].workspace_id, ws2);
+    }
+
+    #[tokio::test]
+    async fn query_event_search_chunk_orders_out_of_order_timestamps_desc() {
+        let tmp = TempDb::new();
+        let store = Store::open(&tmp.path).await.expect("open store");
+        let ws1 = WorkspaceId::from("ws-1");
+        let ws2 = WorkspaceId::from("ws-2");
+
+        // Insert a newer timestamp first, then an older timestamp later so
+        // insertion order (rowid) diverges from timestamp order.
+        let newer = store
+            .insert_event(&NewEvent {
+                workspace_id: ws1.clone(),
+                timestamp: "2026-06-01T12:00:00Z".into(),
+                event_type: "file:changed".into(),
+                actor: EventActor {
+                    actor_type: ActorType::System,
+                    ..Default::default()
+                },
+                session_id: None,
+                correlation_id: None,
+                parent_event_id: None,
+                metadata: None,
+                data: json!({"v": "needle_newer"}),
+            })
+            .await
+            .expect("insert newer");
+        let older_ws2 = store
+            .insert_event(&NewEvent {
+                workspace_id: ws2.clone(),
+                timestamp: "2026-05-01T12:00:00Z".into(),
+                event_type: "file:changed".into(),
+                actor: EventActor {
+                    actor_type: ActorType::System,
+                    ..Default::default()
+                },
+                session_id: None,
+                correlation_id: None,
+                parent_event_id: None,
+                metadata: None,
+                data: json!({"v": "needle_older_ws2"}),
+            })
+            .await
+            .expect("insert older ws2");
+        let older_ws1 = store
+            .insert_event(&NewEvent {
+                workspace_id: ws1.clone(),
+                timestamp: "2026-04-01T12:00:00Z".into(),
+                event_type: "file:changed".into(),
+                actor: EventActor {
+                    actor_type: ActorType::System,
+                    ..Default::default()
+                },
+                session_id: None,
+                correlation_id: None,
+                parent_event_id: None,
+                metadata: None,
+                data: json!({"v": "needle_older_ws1"}),
+            })
+            .await
+            .expect("insert older ws1");
+
+        // Unscoped chunking with scan_limit = 1 must yield newest timestamp first.
+        let mut cursor = None;
+        let mut unscoped_ids = Vec::new();
+        loop {
+            let page = store
+                .query_event_search_chunk(
+                    &EventQuery::default(),
+                    None,
+                    Some("needle_"),
+                    cursor.as_ref(),
+                    1,
+                )
+                .await
+                .expect("unscoped");
+            unscoped_ids.extend(page.rows.into_iter().map(|r| r.id));
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(
+            unscoped_ids,
+            vec![newer.id.clone(), older_ws2.id, older_ws1.id.clone()]
+        );
+
+        // Workspace-scoped chunking with scan_limit = 1 must also yield newest first.
+        let scoped = EventQuery {
+            workspace_id: Some(ws1),
+            ..Default::default()
+        };
+        let mut cursor = None;
+        let mut scoped_ids = Vec::new();
+        loop {
+            let page = store
+                .query_event_search_chunk(&scoped, None, Some("needle_"), cursor.as_ref(), 1)
+                .await
+                .expect("scoped");
+            scoped_ids.extend(page.rows.into_iter().map(|r| r.id));
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(scoped_ids, vec![newer.id, older_ws1.id]);
     }
 }

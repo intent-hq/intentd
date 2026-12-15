@@ -2184,7 +2184,7 @@ CREATE INDEX IF NOT EXISTS idx_agent_message_agent_role_seq ON agent_message (te
 CREATE INDEX IF NOT EXISTS agent_message_search_tsv ON agent_message USING gin (search_tsv);
 CREATE INDEX IF NOT EXISTS idx_agent_message_payload_agent ON agent_message_payload (tenant_id, agent_id);
 -- sqlite: 0225_perf_indexes.sql
-CREATE INDEX IF NOT EXISTS idx_agent_message_payload_compactable ON agent_message_payload (tenant_id, kind, row_seq) WHERE kind IN ('tool_use_input', 'tool_result_output');
+CREATE INDEX IF NOT EXISTS idx_agent_message_payload_compactable ON agent_message_payload (tenant_id, row_seq) WHERE kind IN ('tool_use_input', 'tool_result_output');
 CREATE INDEX IF NOT EXISTS idx_agent_message_timeline_requests ON agent_message_timeline_meta (tenant_id, agent_id, seq) WHERE entry_kind IN (1, 2);
 CREATE INDEX IF NOT EXISTS idx_agent_metrics_agent ON agent_metrics (tenant_id, agent_id);
 CREATE INDEX IF NOT EXISTS idx_agent_queue_agent ON agent_queue (tenant_id, agent_id, position);
@@ -2225,7 +2225,8 @@ CREATE INDEX IF NOT EXISTS discussion_reaction_workspace ON discussion_reaction 
 CREATE INDEX IF NOT EXISTS idx_draft_client ON draft (tenant_id, client_id);
 CREATE INDEX IF NOT EXISTS idx_event_type_time ON event (tenant_id, event_type, timestamp);
 CREATE INDEX IF NOT EXISTS idx_event_session ON event (tenant_id, session_id);
-CREATE INDEX IF NOT EXISTS idx_event_ws_type_time_id ON event (tenant_id, workspace_id, event_type, timestamp DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_event_ws_type_time_id ON event (tenant_id, workspace_id, event_type, timestamp COLLATE "C" DESC, id COLLATE "C" DESC);
+CREATE INDEX IF NOT EXISTS idx_event_time_id ON event (tenant_id, timestamp COLLATE "C" DESC, id COLLATE "C" DESC);
 CREATE INDEX IF NOT EXISTS idx_event_ws_time ON event (tenant_id, workspace_id, timestamp);
 -- The seq cursor (event_repo.rs EventSeq): events_after and max_event_seq.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_event_row_seq ON event (tenant_id, row_seq);
