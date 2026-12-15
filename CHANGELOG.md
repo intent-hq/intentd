@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.470] - 2026-12-15
+
+### ⚡ Performance
+
+- Tune SQLite pools, replace sqlx::query tracing, and eliminate N+1s ([#4476](https://github.com/intent-hq/intentd/pull/4476))
+- Single-open branch diff and offload blocking git and sysinfo work ([#4483](https://github.com/intent-hq/intentd/pull/4483))
+
+
 ## [0.11.469] - 2026-12-15
 
 ### 🔧 Refactor
