@@ -780,8 +780,44 @@ pub fn gitlink_hunks(old_sha: Option<&str>, new_sha: Option<&str>) -> Vec<DiffHu
     }]
 }
 
-/// Lazily compute hunks for a single file from its old/new blob SHAs. A `None`
-/// blob is treated as empty (added/deleted file). Both blobs must exist in the
+/// Reusable `Repository` handle for computing blob-to-blob hunks across many
+/// files without reopening the repository on every file.
+pub struct RepoDiffReader {
+    repo: Repository,
+}
+
+impl RepoDiffReader {
+    /// Open the repository at `repo_path` once for repeated hunk reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the repository cannot be opened.
+    pub fn open(repo_path: &Path) -> Result<Self> {
+        let repo = Repository::open(repo_path).map_err(map_git_err)?;
+        Ok(Self { repo })
+    }
+
+    /// Compute hunks between two blob SHAs using the already-open repository.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if a blob SHA is invalid or a blob cannot be read.
+    pub fn hunks_between(
+        &self,
+        old_blob: Option<&str>,
+        new_blob: Option<&str>,
+    ) -> Result<Vec<DiffHunk>> {
+        let old_bytes = load_blob_bytes(&self.repo, old_blob)?;
+        let new_bytes = load_blob_bytes(&self.repo, new_blob)?;
+        let mut opts = DiffOptions::new();
+        let patch = Patch::from_buffers(&old_bytes, None, &new_bytes, None, Some(&mut opts))
+            .map_err(map_git_err)?;
+        patch_to_hunks(&patch)
+    }
+}
+
+/// Compute hunks between two blob SHAs; `None` represents empty content
+/// (added or deleted file). Both SHAs must already be present in the git
 /// object DB (committed/staged content); for an unstaged workdir change whose
 /// post-image is not yet a blob, use [`hunks_index_to_workdir`] instead.
 ///
@@ -793,13 +829,7 @@ pub fn hunks_between(
     old_blob: Option<&str>,
     new_blob: Option<&str>,
 ) -> Result<Vec<DiffHunk>> {
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    let old_bytes = load_blob_bytes(&repo, old_blob)?;
-    let new_bytes = load_blob_bytes(&repo, new_blob)?;
-    let mut opts = DiffOptions::new();
-    let patch = Patch::from_buffers(&old_bytes, None, &new_bytes, None, Some(&mut opts))
-        .map_err(map_git_err)?;
-    patch_to_hunks(&patch)
+    RepoDiffReader::open(repo_path)?.hunks_between(old_blob, new_blob)
 }
 
 #[expect(clippy::similar_names)] // path vs the libgit2 patch - both domain terms

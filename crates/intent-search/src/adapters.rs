@@ -72,6 +72,12 @@ pub fn contains_ci(haystack: &str, query: &str) -> bool {
     if query.is_empty() {
         return false;
     }
+    if haystack.is_ascii() && query.is_ascii() {
+        return haystack
+            .as_bytes()
+            .windows(query.len())
+            .any(|w| w.eq_ignore_ascii_case(query.as_bytes()));
+    }
     haystack.to_lowercase().contains(&query.to_lowercase())
 }
 

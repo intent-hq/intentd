@@ -11,7 +11,7 @@ use std::path::Path;
 
 use grep::matcher::Matcher;
 use grep::regex::{RegexMatcher, RegexMatcherBuilder};
-use grep::searcher::{Searcher, SearcherBuilder, Sink, SinkMatch};
+use grep::searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
 use ignore::WalkBuilder;
 use intent_core::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -144,7 +144,10 @@ pub fn search_in_files(
         return Ok(ContentSearchResult::default());
     }
     let glob_set = build_glob_set(&opts.globs)?;
-    let mut searcher = SearcherBuilder::new().line_number(true).build();
+    let mut searcher = SearcherBuilder::new()
+        .line_number(true)
+        .binary_detection(BinaryDetection::quit(b'\x00'))
+        .build();
     let mut matches: Vec<SearchMatch> = Vec::new();
     let mut truncated = false;
     let mut bytes = 0usize;
