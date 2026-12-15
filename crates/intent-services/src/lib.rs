@@ -909,6 +909,9 @@ pub struct Services {
     /// How far each workspace home's opening has got on its machine
     /// (nodes.md "Opening the home"). In-memory only, shared across clones.
     home_setups: ProcessLocal<home_setup::HomeSetups>,
+    /// Per-(workspace, home) attached-home attachment mirror invalidation state
+    /// (`home_routing`). In-memory only, shared across clones.
+    attached_attachment_invalidations: ProcessLocal<home_routing::AttachedAttachmentInvalidations>,
     /// Per-workspace gates held while an `archiveScript` runs, so a delete or
     /// purge waits for it before removing the folder.
     archive_script_gates: ProcessLocal<archive_script::ArchiveScriptGates>,
@@ -2161,6 +2164,10 @@ impl Services {
                 WorkspaceSetupStates::default(),
             ),
             home_setups: ProcessLocal::new("home_setups", home_setup::HomeSetups::default()),
+            attached_attachment_invalidations: ProcessLocal::new(
+                "attached_attachment_invalidations",
+                home_routing::AttachedAttachmentInvalidations::default(),
+            ),
             archive_script_gates: ProcessLocal::new(
                 "archive_script_gates",
                 archive_script::ArchiveScriptGates::default(),

@@ -1033,7 +1033,7 @@ async fn workspace_create_pull_source_branch_updates_in_place_repo_and_reports_p
 }
 
 #[intent_test_macros::daemon_test]
-async fn workspace_create_orchestrator_machine_home_falls_back_on_32603_and_exists_false() {
+async fn workspace_create_orchestrator_machine_home_short_circuits_local_attachments() {
     let remote = Arc::new(FakeRemote {
         cloud_home: false,
         ..Default::default()
@@ -1076,18 +1076,59 @@ async fn workspace_create_orchestrator_machine_home_falls_back_on_32603_and_exis
     let att_id = agent["fileBlocks"][0]["attachmentId"]
         .as_str()
         .expect("attachmentId");
+    let home = fx
+        .svc
+        .store()
+        .get_workspace_home(&res.workspace.id)
+        .await
+        .expect("load workspace home")
+        .expect("machine home");
+    let node_id = home.node_id.as_deref().expect("attached node_id");
 
-    // Machine home has node_id == Some("node-1"): home returns -32603 for
-    // file.read/file.readChunk/file.stat, { exists: false } for file.exists,
-    // and -32602 for file.getAttachmentInfo — every one must fall back to None
-    // (orchestrator local copy).
+    // Before reconciliation, an attached machine home fails closed and routes
+    // attachment reads to the home.
+    let mut pre_params = Map::new();
+    pre_params.insert("workspaceId".into(), json!(res.workspace.id.0));
+    pre_params.insert("path".into(), json!(".intent/attachments/spec.txt"));
+    assert!(
+        fx.svc.home_route("file.read", &pre_params).await.is_some(),
+        "attached machine home must route to home before attachment reconciliation"
+    );
+    assert_eq!(remote.home_calls.lock().unwrap().len(), 1);
+    remote.home_calls.lock().unwrap().clear();
+
+    // Once the attached runner publishes a matching attachmentSnapshot, all
+    // read-only attachment calls short-circuit directly to None (local
+    // orchestrator copy) with zero home calls.
+    fx.svc
+        .publish_home_events(
+            node_id,
+            intent_core::node_link::HomeEvents {
+                workspace_id: res.workspace.id.clone(),
+                home_id: home.home_id,
+                events: vec![intent_core::node_link::HomeEvent {
+                    event_type: "file:changed".into(),
+                    data: json!({
+                        "path": ".intent/attachments",
+                        "relativePath": ".intent/attachments",
+                        "action": "modify",
+                        "attachmentSnapshot": true,
+                        "files": {
+                            "spec.txt": sha256_hex(b"machine attachment"),
+                        },
+                    }),
+                }],
+            },
+        )
+        .await;
+
     for method in ["file.read", "file.readChunk", "file.stat", "file.exists"] {
         let mut params = Map::new();
         params.insert("workspaceId".into(), json!(res.workspace.id.0));
         params.insert("path".into(), json!(".intent/attachments/spec.txt"));
         assert!(
             fx.svc.home_route(method, &params).await.is_none(),
-            "{method} on machine home missing attachment must fall back to orchestrator"
+            "{method} on reconciled machine home with local attachment must short-circuit to orchestrator"
         );
     }
     let mut info_params = Map::new();
@@ -1098,9 +1139,13 @@ async fn workspace_create_orchestrator_machine_home_falls_back_on_32603_and_exis
             .home_route("file.getAttachmentInfo", &info_params)
             .await
             .is_none(),
-        "file.getAttachmentInfo on machine home missing row must fall back to orchestrator"
+        "file.getAttachmentInfo on reconciled machine home with local attachment must short-circuit to orchestrator"
     );
-    assert_eq!(remote.home_calls.lock().unwrap().len(), 5);
+    assert!(
+        remote.home_calls.lock().unwrap().is_empty(),
+        "expected zero home calls after reconciliation, got {:?}",
+        remote.home_calls.lock().unwrap()
+    );
 }
 
 #[intent_test_macros::daemon_test]

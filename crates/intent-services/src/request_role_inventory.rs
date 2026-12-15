@@ -95,6 +95,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("worktree_presence", Local),
     ("workspace_setup_states", Local),
     ("home_setups", Local),
+    ("attached_attachment_invalidations", Local),
     ("archive_script_gates", Local),
     ("agent_subscriptions", Local),
     ("group_persist_lane", Local),
