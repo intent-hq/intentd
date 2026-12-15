@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.473] - 2026-12-15
+
+### 🚀 Features
+
+- *(store,server)* Add server_process address registry and two-step holder lookup ([#4485](https://github.com/intent-hq/intentd/pull/4485))
+
+
 ## [0.11.472] - 2026-12-15
 
 ### 🚀 Features
