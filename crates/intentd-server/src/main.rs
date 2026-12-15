@@ -433,7 +433,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
     // routers never dial a process before it is ready to accept connections.
     let mut process_keeper = if let Some(addr) = internal_addr {
         let build_commit = intent_transport::build_commit().unwrap_or("");
-        let registering = ServerProcessKeeper::register_and_spawn(
+        let mut registering = Box::pin(ServerProcessKeeper::register_and_spawn(
             pool.clone(),
             &instance,
             &addr,
@@ -441,11 +441,15 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
             build_commit,
             PROCESS_HEARTBEAT_TTL,
             PROCESS_HEARTBEAT_INTERVAL,
-        );
+        ));
         let registered = tokio::select! {
-            res = registering => Some(res),
+            res = &mut registering => Some(res),
             () = &mut shutdown => {
                 tracing::info!("stopping every tenant during process registration");
+                if let Ok(Ok(keeper)) = tokio::time::timeout(DEREGISTER_BUDGET, registering).await {
+                    let mut keeper = Some(keeper);
+                    deregister_process(&mut keeper).await;
+                }
                 return Ok(stop_everything(&mut served, &mut replicas, &mut stopped, mode).await);
             }
         };

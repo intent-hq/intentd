@@ -1829,7 +1829,8 @@ CREATE TABLE IF NOT EXISTS server_process (
     router_protocol_version integer NOT NULL,
     build_commit            text NOT NULL,
     started_at              timestamptz NOT NULL DEFAULT now(),
-    expires_at              timestamptz NOT NULL
+    expires_at              timestamptz NOT NULL,
+    CHECK (router_protocol_version >= 1)
 );
 
 -- Postgres only: the tenant writer lock as a row lock. Every Postgres

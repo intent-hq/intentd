@@ -46,11 +46,10 @@ const REGISTER_SQL: &str = "INSERT INTO server_process ( \
         internal_addr = EXCLUDED.internal_addr, \
         router_protocol_version = EXCLUDED.router_protocol_version, \
         build_commit = EXCLUDED.build_commit, \
-        started_at = CASE \
-            WHEN server_process.started_at >= clock_timestamp() \
-            THEN server_process.started_at + interval '1 microsecond' \
-            ELSE clock_timestamp() \
-        END, \
+        started_at = GREATEST( \
+            clock_timestamp(), \
+            server_process.started_at + interval '1 microsecond' \
+        ), \
         expires_at = EXCLUDED.expires_at \
     RETURNING started_at::text, (extract(epoch FROM expires_at) * 1000)::bigint";
 
@@ -326,9 +325,9 @@ impl ServerProcessKeeper {
         ttl: Duration,
         interval: Duration,
     ) -> Result<Self> {
-        if interval.is_zero() {
+        if interval.is_zero() || interval >= ttl {
             return Err(Error::InvalidParams(
-                "server_process heartbeat interval must be > 0".to_owned(),
+                "server_process heartbeat interval must be > 0 and < ttl".to_owned(),
             ));
         }
         let registration = register_server_process(

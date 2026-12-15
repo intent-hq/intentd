@@ -98,9 +98,14 @@ pub fn internal_addr_from_env(raw: Option<&str>) -> Result<Option<String>, Strin
                 "{INTERNAL_ADDR_ENV}: {trimmed:?} must be [ipv6]:port"
             ));
         };
-        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+        let Ok(v6) = ip.parse::<std::net::Ipv6Addr>() else {
             return Err(format!(
                 "{INTERNAL_ADDR_ENV}: {trimmed:?} has an invalid IPv6 address"
+            ));
+        };
+        if v6.is_unspecified() {
+            return Err(format!(
+                "{INTERNAL_ADDR_ENV}: {trimmed:?} must be a dialable address, not unspecified"
             ));
         }
         (ip, port_part)
@@ -115,7 +120,15 @@ pub fn internal_addr_from_env(raw: Option<&str>) -> Result<Option<String>, Strin
                 "{INTERNAL_ADDR_ENV}: {trimmed:?} must be host:port (wrap IPv6 in brackets)"
             ));
         }
-        let valid_ip = host.parse::<std::net::Ipv4Addr>().is_ok();
+        let valid_ip = match host.parse::<std::net::Ipv4Addr>() {
+            Ok(v4) if v4.is_unspecified() => {
+                return Err(format!(
+                    "{INTERNAL_ADDR_ENV}: {trimmed:?} must be a dialable address, not unspecified"
+                ));
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        };
         let valid_hostname = !host.starts_with('.')
             && !host.ends_with('.')
             && host.split('.').all(|label| {
@@ -802,6 +815,8 @@ mod tests {
         }
         for bad in [
             "127.0.0.1",
+            "0.0.0.0:5191",
+            "[::]:5191",
             "127.0.0.1:0",
             "127.0.0.1:99999",
             "127.0.0.1:abc",

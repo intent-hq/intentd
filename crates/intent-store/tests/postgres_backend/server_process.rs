@@ -339,7 +339,41 @@ async fn superseded_instance_cannot_renew_or_deregister_its_successor() {
         .await
         .unwrap()
         .is_some());
-    assert!(deregister_server_process(&db.app, &new).await.unwrap());
+
+    // In-place restart reusing both the same instance_id and the same internal_addr:
+    // monotonic started_at must still prevent the superseded handle from renewing or deleting.
+    let restarted = register_server_process(
+        &db.app,
+        "srv-same",
+        "10.0.0.2:5192",
+        ROUTER_PROTOCOL_VERSION,
+        "new3333",
+        LONG,
+    )
+    .await
+    .expect("re-register same instance_id and internal_addr");
+    assert_eq!(
+        renew_server_process(&db.app, &new, LONG).await.unwrap(),
+        None,
+        "same-addr superseded registration must not renew"
+    );
+    assert!(
+        !deregister_server_process(&db.app, &new).await.unwrap(),
+        "same-addr superseded registration must not deregister"
+    );
+    assert_eq!(
+        live_server_process(&db.app, "srv-same").await.unwrap(),
+        Some(ServerProcessInfo {
+            instance_id: "srv-same".into(),
+            internal_addr: "10.0.0.2:5192".into(),
+            router_protocol_version: ROUTER_PROTOCOL_VERSION,
+            build_commit: "new3333".into(),
+        })
+    );
+
+    assert!(deregister_server_process(&db.app, &restarted)
+        .await
+        .unwrap());
     assert_eq!(
         live_server_process(&db.app, "srv-same").await.unwrap(),
         None
@@ -353,8 +387,8 @@ async fn keeper_renews_heartbeat_and_deregisters_on_stop() {
     let Some(db) = test_db(false).await else {
         return;
     };
-    let ttl = Duration::from_millis(800);
-    let interval = Duration::from_millis(200);
+    let ttl = Duration::from_millis(1500);
+    let interval = Duration::from_millis(250);
     let keeper = ServerProcessKeeper::register_and_spawn(
         db.app.clone(),
         "srv-keeper",
@@ -367,9 +401,9 @@ async fn keeper_renews_heartbeat_and_deregisters_on_stop() {
     .await
     .expect("register and spawn keeper");
 
-    // Sleep past the initial TTL so at least two renewals must succeed.
+    // Sleep past the initial TTL so multiple renewals must succeed.
     // timing-guard: real-clock wait to prove the keeper renews past the initial database-clock TTL
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(1800)).await;
     assert_eq!(
         live_server_process(&db.app, "srv-keeper").await.unwrap(),
         Some(ServerProcessInfo {
