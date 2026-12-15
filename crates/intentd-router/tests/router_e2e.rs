@@ -968,3 +968,62 @@ async fn req3_replaced_process_with_same_instance_id_closes_old_addr_and_reroute
     new_addr_holder.stop().await;
     db.drop_schema().await;
 }
+
+#[tokio::test]
+async fn router_stop_drains_connections_and_delivers_1001_shutdown_close() {
+    let Some(db) = TestDb::new(true).await else {
+        return;
+    };
+    let bundle = generate_mtls_bundle();
+    let holder = MockMtlsHolder::start("srv-drain", &bundle).await;
+
+    let (_store, _lease) = claim_tenant(&db.pool, "alpha", "srv-drain", LONG_TTL).await;
+    let _reg = register_server_process(
+        &db.pool,
+        "srv-drain",
+        &holder.addr,
+        ROUTER_PROTOCOL_VERSION,
+        "c1",
+        LONG_TTL,
+    )
+    .await
+    .unwrap();
+
+    let router = Router::start(
+        db.pool.clone(),
+        keyring(),
+        router_config_mtls(&bundle, "intent.test"),
+    )
+    .await
+    .expect("start router");
+
+    let (tls, _) = connect_tls_client(router.port(), "alpha.intent.test").await;
+    let (mut ws, _) = tokio_tungstenite::client_async("wss://alpha.intent.test/ws", tls)
+        .await
+        .expect("connect to holder");
+    ws.send(Message::Text("hi".into())).await.unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Text("srv-drain:hi".into())
+    );
+
+    // Stopping the router must send 1001 ("router shutting down") and drain
+    // the connection task before `stop()` returns.
+    let stop_fut = router.stop();
+    let recv_fut = tokio::time::timeout(test_timeout(Duration::from_secs(5)), ws.next());
+    let ((), close_msg) = tokio::join!(stop_fut, recv_fut);
+    let close_msg = close_msg
+        .expect("client must receive 1001 on router shutdown")
+        .expect("close frame")
+        .expect("valid close message");
+    match close_msg {
+        Message::Close(Some(frame)) => {
+            assert_eq!(frame.code, CloseCode::Away);
+            assert_eq!(frame.reason.as_str(), "router shutting down");
+        }
+        other => panic!("expected Close(1001 router shutting down), got {other:?}"),
+    }
+
+    holder.stop().await;
+    db.drop_schema().await;
+}

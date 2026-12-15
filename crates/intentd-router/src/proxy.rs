@@ -61,8 +61,12 @@ const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum time allowed to send a single WebSocket message during relay so a
-/// stalled peer cannot block `close_rx` indefinitely.
+/// stalled peer cannot hang indefinitely.
 const RELAY_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum time `Router::stop()` waits for in-flight connection tasks to send
+/// their `1001` shutdown close frames before aborting them.
+const STOP_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Reported NATS health state surfaced in `GET /health` (Phase 1: NATS loss
 /// never fails `GET /ready`).
@@ -240,6 +244,9 @@ struct RouterState {
     holders: Arc<HolderResolver>,
     internal: InternalConnector,
     active: Arc<ActiveRegistry>,
+    conn_tasks: Arc<Mutex<HashMap<u64, JoinHandle<()>>>>,
+    next_conn_task_id: AtomicU64,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     known_tenants: RwLock<HashSet<String>>,
     draining: AtomicBool,
     nats_health: AtomicU8,
@@ -393,6 +400,7 @@ impl Router {
             .await
             .map_err(|e| Error::Internal(format!("router bind failed: {e}")))?;
 
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
         let state = Arc::new(RouterState {
             pool,
             config,
@@ -400,6 +408,9 @@ impl Router {
             holders,
             internal,
             active: Arc::new(ActiveRegistry::default()),
+            conn_tasks: Arc::new(Mutex::new(HashMap::new())),
+            next_conn_task_id: AtomicU64::new(1),
+            shutdown_tx,
             known_tenants: RwLock::new(HashSet::new()),
             draining: AtomicBool::new(false),
             nats_health: AtomicU8::new(NatsHealth::NotUsed as u8),
@@ -442,9 +453,10 @@ impl Router {
 
     /// Gracefully stop the router: mark `/ready` `503`, stop accepting new
     /// connections, close all active proxied `WebSockets` with `1001 Going Away`,
-    /// and wait for tasks to finish.
+    /// and wait for in-flight connection tasks to drain within a bounded budget.
     pub async fn stop(mut self) {
         self.state.draining.store(true, Ordering::Relaxed);
+        self.state.shutdown_tx.send_replace(true);
         for tx in self.shutdown_txs.drain(..) {
             let _ = tx.send(());
         }
@@ -457,6 +469,26 @@ impl Router {
         }
         if let Some(task) = self.poll_task.take() {
             let _ = task.await;
+        }
+        // No accept loop is running anymore, so no new connection tasks can be
+        // inserted. Close any connection that raced registration, then join
+        // tracked connection tasks with a bounded drain before aborting.
+        self.state.active.close_all(CloseReason::RouterShutdown);
+        let handles: Vec<JoinHandle<()>> = {
+            let mut map = self
+                .state
+                .conn_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.drain().map(|(_, h)| h).collect()
+        };
+        let drain_deadline = tokio::time::Instant::now() + STOP_DRAIN_TIMEOUT;
+        for mut handle in handles {
+            let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, &mut handle).await.is_err() {
+                handle.abort();
+                let _ = handle.await;
+            }
         }
     }
 }
@@ -532,13 +564,36 @@ async fn accept_loop(
                         tracing::info!(failures, "router accept recovered");
                     }
                     let peer_ip = peer.ip();
-                    let state = state.clone();
-                    tokio::spawn(async move {
+                    let state_for_task = state.clone();
+                    let task_id = state.next_conn_task_id.fetch_add(1, Ordering::Relaxed);
+                    let tasks_map = state.conn_tasks.clone();
+                    let mut guard_map = tasks_map
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let cleanup_map = tasks_map.clone();
+                    let handle = tokio::spawn(async move {
+                        struct ConnTaskGuard {
+                            map: Arc<Mutex<HashMap<u64, JoinHandle<()>>>>,
+                            id: u64,
+                        }
+                        impl Drop for ConnTaskGuard {
+                            fn drop(&mut self) {
+                                self.map
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(&self.id);
+                            }
+                        }
+                        let _task_guard = ConnTaskGuard {
+                            map: cleanup_map,
+                            id: task_id,
+                        };
                         let _ = tcp.set_nodelay(true);
-                        if let Err(err) = handle_tcp(tcp, peer_ip, state).await {
+                        if let Err(err) = handle_tcp(tcp, peer_ip, state_for_task).await {
                             tracing::debug!(peer_ip = %peer_ip, %err, "router connection ended");
                         }
                     });
+                    guard_map.insert(task_id, handle);
                 }
                 Err(e) => match backoff.on_error(&e) {
                     AcceptFailure::Backoff { delay, streak, warn } => {
@@ -563,42 +618,59 @@ async fn accept_loop(
     }
 }
 
+async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    let _ = rx.changed().await;
+}
+
 async fn handle_tcp(
     tcp: TcpStream,
     peer_ip: IpAddr,
     state: Arc<RouterState>,
 ) -> std::io::Result<()> {
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
     if state.config.insecure_public {
-        return handle_client_stream(tcp, peer_ip, None, state).await;
+        return handle_client_stream(tcp, peer_ip, None, state, shutdown_rx).await;
     }
 
-    let start = tokio::time::timeout(
-        CLIENT_HANDSHAKE_TIMEOUT,
-        LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp),
-    )
-    .await
-    .map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS ClientHello timed out")
-    })??;
+    let start = tokio::select! {
+        biased;
+        () = wait_shutdown(&mut shutdown_rx) => return Ok(()),
+        res = tokio::time::timeout(
+            CLIENT_HANDSHAKE_TIMEOUT,
+            LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp),
+        ) => res.map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS ClientHello timed out")
+        })??,
+    };
     let sni = start.client_hello().server_name().map(str::to_owned);
-    let server_config = tokio::time::timeout(
-        CLIENT_HANDSHAKE_TIMEOUT,
-        state.certs.resolve_for_sni(sni.as_deref()),
-    )
-    .await
-    .map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "SNI cert resolution timed out",
-        )
-    })?
-    .map_err(|e| std::io::Error::other(format!("SNI cert resolution failed: {e}")))?;
-    let tls = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, start.into_stream(server_config))
-        .await
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS handshake timed out")
-        })??;
-    handle_client_stream(tls, peer_ip, sni, state).await
+    let server_config = tokio::select! {
+        biased;
+        () = wait_shutdown(&mut shutdown_rx) => return Ok(()),
+        res = tokio::time::timeout(
+            CLIENT_HANDSHAKE_TIMEOUT,
+            state.certs.resolve_for_sni(sni.as_deref()),
+        ) => res
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "SNI cert resolution timed out",
+                )
+            })?
+            .map_err(|e| std::io::Error::other(format!("SNI cert resolution failed: {e}")))?,
+    };
+    let tls = tokio::select! {
+        biased;
+        () = wait_shutdown(&mut shutdown_rx) => return Ok(()),
+        res = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, start.into_stream(server_config)) => {
+            res.map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS handshake timed out")
+            })??
+        }
+    };
+    handle_client_stream(tls, peer_ip, sni, state, shutdown_rx).await
 }
 
 async fn handle_client_stream<S>(
@@ -606,13 +678,18 @@ async fn handle_client_stream<S>(
     peer_ip: IpAddr,
     sni: Option<String>,
     state: Arc<RouterState>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let raw_head = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, read_request_head(&mut stream))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP head timed out"))??;
+    let raw_head = tokio::select! {
+        biased;
+        () = wait_shutdown(&mut shutdown_rx) => return Ok(()),
+        res = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, read_request_head(&mut stream)) => {
+            res.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP head timed out"))??
+        }
+    };
     let Some(head) = parse_upgrade_head(&raw_head) else {
         return reject(&mut stream, 400, "Bad Request").await;
     };
@@ -1020,6 +1097,22 @@ async fn forward_http_rejection<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+async fn close_both_on_signal<C, U>(
+    mut client_ws: tokio_tungstenite::WebSocketStream<C>,
+    mut upstream_ws: tokio_tungstenite::WebSocketStream<U>,
+    reason: CloseReason,
+) where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let frame = CloseFrame {
+        code: CloseCode::Away,
+        reason: reason.message().into(),
+    };
+    let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, client_ws.close(Some(frame.clone()))).await;
+    let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, upstream_ws.close(Some(frame))).await;
+}
+
 async fn relay_websockets<C, U>(
     mut client_ws: tokio_tungstenite::WebSocketStream<C>,
     mut upstream_ws: tokio_tungstenite::WebSocketStream<U>,
@@ -1032,14 +1125,14 @@ async fn relay_websockets<C, U>(
 {
     loop {
         tokio::select! {
+            biased;
             reason = &mut close_rx => {
-                let reason = reason.unwrap_or(CloseReason::HolderChanged);
-                let frame = CloseFrame {
-                    code: CloseCode::Away,
-                    reason: reason.message().into(),
-                };
-                let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, client_ws.close(Some(frame.clone()))).await;
-                let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, upstream_ws.close(Some(frame))).await;
+                close_both_on_signal(
+                    client_ws,
+                    upstream_ws,
+                    reason.unwrap_or(CloseReason::HolderChanged),
+                )
+                .await;
                 break;
             }
             msg = client_ws.next() => {
@@ -1049,7 +1142,22 @@ async fn relay_websockets<C, U>(
                         break;
                     }
                     Some(Ok(m)) => {
-                        if !matches!(tokio::time::timeout(RELAY_SEND_TIMEOUT, upstream_ws.send(m)).await, Ok(Ok(()))) {
+                        // Keep holder-change / shutdown cancellation effective even while
+                        // forwarding a write to a stalled upstream holder.
+                        let send_res = tokio::select! {
+                            biased;
+                            reason = &mut close_rx => {
+                                close_both_on_signal(
+                                    client_ws,
+                                    upstream_ws,
+                                    reason.unwrap_or(CloseReason::HolderChanged),
+                                )
+                                .await;
+                                return;
+                            }
+                            res = tokio::time::timeout(RELAY_SEND_TIMEOUT, upstream_ws.send(m)) => res,
+                        };
+                        if !matches!(send_res, Ok(Ok(()))) {
                             holders.invalidate(tenant);
                             let _ = tokio::time::timeout(
                                 CLOSE_FLUSH_TIMEOUT,
@@ -1083,7 +1191,22 @@ async fn relay_websockets<C, U>(
                         break;
                     }
                     Some(Ok(m)) => {
-                        if !matches!(tokio::time::timeout(RELAY_SEND_TIMEOUT, client_ws.send(m)).await, Ok(Ok(()))) {
+                        // Keep holder-change / shutdown cancellation effective even while
+                        // forwarding a write to a stalled client.
+                        let send_res = tokio::select! {
+                            biased;
+                            reason = &mut close_rx => {
+                                close_both_on_signal(
+                                    client_ws,
+                                    upstream_ws,
+                                    reason.unwrap_or(CloseReason::HolderChanged),
+                                )
+                                .await;
+                                return;
+                            }
+                            res = tokio::time::timeout(RELAY_SEND_TIMEOUT, client_ws.send(m)) => res,
+                        };
+                        if !matches!(send_res, Ok(Ok(()))) {
                             let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, upstream_ws.close(None)).await;
                             break;
                         }
