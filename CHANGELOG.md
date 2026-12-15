@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.475] - 2026-12-15
+
+### 📚 Documentation
+
+- Describe experimental desktop views and Bench permissions ([#4460](https://github.com/intent-hq/intentd/pull/4460))
+
+
 ## [0.11.474] - 2026-12-15
 
 ### 🚀 Features
