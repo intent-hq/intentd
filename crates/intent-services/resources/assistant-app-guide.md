@@ -24,6 +24,8 @@ and keep headings unique and descriptive. -->
 
 ## Experimental downloadable desktop views
 
+On Intent Web, Settings → Advanced → Labs shows Bench only when the site operator has deployed it. Enabling it grants that build full app access in this browser. Save work and reload to apply changes. Changed code needs fresh approval. Older versions may differ.
+
 On desktops with Settings → Labs → Show custom views, if a repository field
 is present, paste a trusted public GitHub repository URL, review the release
 and permissions, then install. Choose the view in View and open Home.
