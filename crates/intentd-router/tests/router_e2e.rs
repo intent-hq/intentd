@@ -31,22 +31,17 @@ use intent_store::postgres::{
 };
 use intent_store::{OrchestratorOnly, Store};
 use intent_transport::http_head::{parse_upgrade_head, read_request_head, reject};
-use intent_transport::{
-    build_mtls_server_tls_config, fingerprint_from_der, ROUTER_PROTOCOL_VERSION,
-};
+use intent_transport::{build_mtls_server_tls_config, ROUTER_PROTOCOL_VERSION};
 use intentd_router::{
     check_startup_compatibility, InternalHopTls, NatsHealth, Router, RouterConfig,
 };
+use intentd_test_support::mtls::{connect_tls_client, generate_mtls_bundle, MtlsBundle};
 use intentd_test_support::test_timeout;
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
 use sqlx::postgres::PgPoolOptions;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::Barrier;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::http;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::Message;
@@ -145,51 +140,6 @@ async fn claim_tenant(
     )
     .await
     .expect("claim tenant")
-}
-
-/// Self-signed cluster CA + leaf certs for router (client) and server (server)
-/// to test real mTLS on the internal hop.
-struct MtlsBundle {
-    ca: String,
-    server_cert: String,
-    server_key: String,
-    client_cert: String,
-    client_key: String,
-}
-
-fn generate_mtls_bundle() -> MtlsBundle {
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, "Intent Cluster CA");
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-    let issuer = Issuer::new(ca_params, ca_key);
-
-    let mut srv_params =
-        CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
-    srv_params
-        .distinguished_name
-        .push(DnType::CommonName, "intentd-server");
-    let srv_key = KeyPair::generate().unwrap();
-    let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
-
-    let mut cli_params = CertificateParams::new(vec!["intentd-router".to_owned()]).unwrap();
-    cli_params
-        .distinguished_name
-        .push(DnType::CommonName, "intentd-router");
-    let cli_key = KeyPair::generate().unwrap();
-    let cli_cert = cli_params.signed_by(&cli_key, &issuer).unwrap();
-
-    MtlsBundle {
-        ca: ca_cert.pem(),
-        server_cert: srv_cert.pem(),
-        server_key: srv_key.serialize_pem(),
-        client_cert: cli_cert.pem(),
-        client_key: cli_key.serialize_pem(),
-    }
 }
 
 /// Captured metadata from one connection arriving at a mock mTLS holder.
@@ -313,79 +263,6 @@ impl MockMtlsHolder {
         }
         let _ = self.task.await;
     }
-}
-
-/// Custom verifier that accepts self-signed certs (matching `cloudlands-fe`'s
-/// `rejectUnauthorized: false` + fingerprint pinning) and records the peer's
-/// SHA-256 fingerprint.
-#[derive(Debug)]
-struct FingerprintCapturingVerifier {
-    seen: Arc<Mutex<Option<String>>>,
-}
-
-impl ServerCertVerifier for FingerprintCapturingVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        *self.seen.lock().unwrap() = Some(fingerprint_from_der(end_entity.as_ref()));
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-async fn connect_tls_client(
-    port: u16,
-    sni: &str,
-) -> (tokio_rustls::client::TlsStream<TcpStream>, String) {
-    let seen = Arc::new(Mutex::new(None));
-    let verifier = Arc::new(FingerprintCapturingVerifier { seen: seen.clone() });
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(verifier)
-    .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(cfg));
-    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-        .await
-        .expect("connect router tcp");
-    let server_name = ServerName::try_from(sni.to_owned()).unwrap();
-    let tls = connector
-        .connect(server_name, tcp)
-        .await
-        .expect("router TLS handshake");
-    let fp = seen.lock().unwrap().clone().expect("fingerprint captured");
-    (tls, fp)
 }
 
 async fn send_raw_http_over_tls(port: u16, sni: &str, request: &str) -> (String, String) {

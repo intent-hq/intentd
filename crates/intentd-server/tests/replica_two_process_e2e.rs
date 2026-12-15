@@ -38,6 +38,8 @@
 mod common;
 #[path = "replica_two_process_e2e/nats_events.rs"]
 mod nats_events;
+#[path = "replica_two_process_e2e/router_takeover.rs"]
+mod router_takeover;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

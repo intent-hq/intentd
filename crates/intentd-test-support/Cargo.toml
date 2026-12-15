@@ -13,9 +13,18 @@ description = "Workspace-internal test support for the intentd e2e suites (proce
 # still never published or tagged: release-plz publishes nothing
 # (`publish = false` in release-plz.toml) and does not opt this crate in.
 
+[features]
+# Shared mTLS bundle and TLS-fingerprint-capturing client helpers for the
+# intentd-router and intentd-server e2e suites.
+mtls = ["dep:rcgen", "dep:rustls", "dep:sha2", "dep:tokio-rustls"]
+
 [dependencies]
 # PausePoint: async waits and the tokio::test fixtures that use it.
 tokio = { workspace = true }
+rcgen = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+sha2 = { version = "0.11", optional = true }
+tokio-rustls = { workspace = true, optional = true }
 
 [target."cfg(unix)".dependencies]
 nix = { workspace = true }
