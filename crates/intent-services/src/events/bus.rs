@@ -240,8 +240,8 @@ impl EventBus {
     }
 
     /// Wait at the projection commit park, when a test set one.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) async fn projection_commit_parked(&self) {
-        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(park) = self.projection_commit_park.get() {
             park.pause().await;
         }

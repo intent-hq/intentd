@@ -676,10 +676,15 @@ jobs:
       # The second pass lints intentd tests behind repository-test-fixtures,
       # which the workspace pass never compiles: five lint errors reached main
       # in e2e_repository_context_wire unseen (intentd#3846).
+      # The third pass lints intent-services standalone without workspace
+      # feature unification: workspace dev-dependencies enable `test-hooks`,
+      # which hid dead_code and unused_async errors in default-feature builds
+      # and broke focused `make check-changed` runs (intentd#4435).
       - name: Clippy
         run: |
           ./scripts/ci-lld-retry.sh cargo clippy --workspace --all-targets -- -D warnings
           ./scripts/ci-lld-retry.sh cargo clippy -p intentd --tests --features repository-test-fixtures -- -D warnings
+          ./scripts/ci-lld-retry.sh cargo clippy --no-deps -p intent-services --all-targets -- -D warnings
       # Source lints: every `crates/*/tests/*_lint.rs` integration test is a
       # source-scanning lint and is selected by the `--test` glob, so a new
       # lint needs no wiring here. Each lint's rationale lives in its module

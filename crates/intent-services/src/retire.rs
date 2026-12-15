@@ -162,13 +162,10 @@ impl Services {
         }
     }
 
-    /// The automatic-retire entry point (PROTOCOL §5.1 "Automatic retire"):
-    /// retire `id` only if it is STILL archived (not Active, not already
-    /// retired) with an `archivedAt` before `archived_before`, re-checked
-    /// under the archive fence right before the flip. Never archives an
-    /// Active workspace — a workspace unarchived (or unarchived and
-    /// re-archived) after the sweep listed it is left alone. `Ok(None)`
-    /// when the preconditions no longer hold and nothing changed.
+    /// Test helper wrapping [`Self::auto_retire_attempt`]: returns
+    /// `Ok(Some(ws))` when retired and `Ok(None)` when the preconditions no
+    /// longer hold or remote agents are still pending.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) async fn auto_retire_workspace_op(
         &self,
         id: WorkspaceId,
@@ -180,7 +177,13 @@ impl Services {
         })
     }
 
-    /// [`Self::auto_retire_workspace_op`], saying why it declined.
+    /// The automatic-retire entry point (PROTOCOL §5.1 "Automatic retire"):
+    /// retire `id` only if it is STILL archived (not Active, not already
+    /// retired) with an `archivedAt` before `archived_before`, re-checked
+    /// under the archive fence right before the flip. Never archives an
+    /// Active workspace — a workspace unarchived (or unarchived and
+    /// re-archived) after the sweep listed it is left alone. Returns why it
+    /// declined when nothing changed.
     pub(crate) async fn auto_retire_attempt(
         &self,
         id: WorkspaceId,
@@ -193,7 +196,7 @@ impl Services {
     /// Shared retire body. `archived_before` is `None` for a manual
     /// `workspace.retire` (always returns [`RetireAttempt::Retired`] or an
     /// error) and the automatic cutoff otherwise (see
-    /// [`Self::auto_retire_workspace_op`]).
+    /// [`Self::auto_retire_attempt`]).
     async fn retire_workspace_inner(
         &self,
         id: WorkspaceId,
