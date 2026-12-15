@@ -3373,34 +3373,24 @@ async fn run_stages(
                         companion.state.lock().map_err(denied)?.witness = witness;
                     }
                     // Attribution follows the retained primitive receipt.
-                    for path in outcome.files {
-                        let key = crate::file_tracking::normalize_path(&path);
-                        let staged_failed = c
-                            .services
-                            .store
-                            .set_tracked_change_stage(
-                                &op.query.workspace_id,
-                                &key,
-                                "staged",
-                                "committed",
-                            )
-                            .await
-                            .is_err();
-                        let unstaged_failed = c
-                            .services
-                            .store
-                            .set_tracked_change_stage(
-                                &op.query.workspace_id,
-                                &key,
-                                "unstaged",
-                                "committed",
-                            )
-                            .await
-                            .is_err();
-                        if staged_failed || unstaged_failed {
-                            if let Some(companion) = &op.companion {
-                                companion.state.lock().map_err(denied)?.witness = None;
-                            }
+                    let keys: Vec<String> = outcome
+                        .files
+                        .iter()
+                        .map(|path| crate::file_tracking::normalize_path(path))
+                        .collect();
+                    if c.services
+                        .store
+                        .set_tracked_change_stage_batch(
+                            &op.query.workspace_id,
+                            &keys,
+                            &["staged", "unstaged"],
+                            "committed",
+                        )
+                        .await
+                        .is_err()
+                    {
+                        if let Some(companion) = &op.companion {
+                            companion.state.lock().map_err(denied)?.witness = None;
                         }
                     }
                     true

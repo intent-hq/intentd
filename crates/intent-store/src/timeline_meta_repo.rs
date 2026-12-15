@@ -544,6 +544,7 @@ impl crate::SqliteStore {
             separated.push_unseparated(") ORDER BY seq ASC");
             let rows = qb
                 .build()
+                .persistent(false)
                 .fetch_all(self.read_pool())
                 .await
                 .map_err(|e| Error::Internal(format!("get messages by seqs failed: {e}")))?;

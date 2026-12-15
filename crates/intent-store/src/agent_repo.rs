@@ -82,6 +82,16 @@ pub use prepared_monitor_message::PreparedMonitorMessage;
 pub(crate) mod monitor_message_provenance;
 pub use monitor_message_provenance::MonitorMessageProvenance;
 
+/// Narrow projection of an in-flight `agent_session` row for daemon-startup
+/// stale-session healing (`heal_stale_agent_sessions`). Avoids joining
+/// `agent_session_prompt` and hydrating 41 unused columns on startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleInFlightAgentSession {
+    pub id: AgentId,
+    pub workspace_id: WorkspaceId,
+    pub status: AgentStatus,
+}
+
 /// Last confirmed turn selection and the provider default to restore after a
 /// resume. A missing record is an unobserved baseline; `effort: None` is Auto.
 /// Kept outside [`AgentSession`] projections so picker updates cannot overwrite it.
@@ -2240,6 +2250,19 @@ impl Store {
         dispatch!(self, backend => backend.list_all_agent_sessions().await)
     }
 
+    /// Narrow startup scan for stale in-flight sessions (`Active`,
+    /// `Processing`, `Waiting`), reading only `(id, workspace_id, status)` from
+    /// `agent_session` without joining `agent_session_prompt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_stale_in_flight_agent_sessions(
+        &self,
+    ) -> Result<Vec<StaleInFlightAgentSession>> {
+        dispatch!(self, backend => backend.list_stale_in_flight_agent_sessions().await)
+    }
+
     /// Update mutable session state, enforcing the `acp_session_id` write-once
     /// and `provider` immutability invariants (§9.5). Scoped to `workspace_id`
     /// as a defense-in-depth guard so a caller bound to workspace B cannot
@@ -3509,7 +3532,7 @@ impl crate::SqliteStore {
         for chunk in ids.chunks(IDS_PER_STATEMENT) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = format!("SELECT id, status FROM agent_session WHERE id IN ({placeholders})");
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
             for id in chunk {
                 query = query.bind(&id.0);
             }
@@ -3608,7 +3631,7 @@ impl crate::SqliteStore {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql =
                 format!("SELECT id, updated_at FROM agent_session WHERE id IN ({placeholders})");
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
             for id in chunk {
                 query = query.bind(&id.0);
             }
@@ -3680,7 +3703,7 @@ impl crate::SqliteStore {
             "SELECT {columns} FROM agent_session \
              WHERE workspace_id IN ({placeholders}) ORDER BY workspace_id, created_at"
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
         for id in workspace_ids {
             query = query.bind(&id.0);
         }
@@ -3990,7 +4013,7 @@ impl crate::SqliteStore {
              FROM agent_session INDEXED BY {UNREAD_TOP_LEVEL_SESSION_INDEX} \
              WHERE workspace_id IN ({placeholders}) AND {UNREAD_TOP_LEVEL_SESSION_PREDICATE}"
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
         for id in workspace_ids {
             query = query.bind(&id.0);
         }
@@ -4010,7 +4033,7 @@ impl crate::SqliteStore {
             return Ok(Vec::new());
         }
         let sql = legacy_question_tail_candidates_sql(workspace_ids.len());
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
         for id in workspace_ids {
             query = query.bind(&id.0);
         }
@@ -4605,6 +4628,39 @@ impl crate::SqliteStore {
             .await
             .map_err(|e| Error::Internal(format!("list all agent sessions failed: {e}")))?;
         rows.iter().map(map_session_row).collect()
+    }
+
+    pub async fn list_stale_in_flight_agent_sessions(
+        &self,
+    ) -> Result<Vec<StaleInFlightAgentSession>> {
+        let statuses = [
+            AgentStatus::Active,
+            AgentStatus::Processing,
+            AgentStatus::Waiting,
+        ]
+        .iter()
+        .map(enum_to_db)
+        .collect::<Result<Vec<_>>>()?;
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, status FROM agent_session \
+             WHERE status IN (?1, ?2, ?3) ORDER BY created_at",
+        )
+        .bind(&statuses[0])
+        .bind(&statuses[1])
+        .bind(&statuses[2])
+        .fetch_all(self.read_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("list stale in-flight agent sessions failed: {e}")))?;
+        rows.iter()
+            .map(|row| {
+                let status_str: String = col(row, "status")?;
+                Ok(StaleInFlightAgentSession {
+                    id: AgentId(col(row, "id")?),
+                    workspace_id: WorkspaceId(col(row, "workspace_id")?),
+                    status: enum_from_db(&status_str)?,
+                })
+            })
+            .collect()
     }
 
     pub async fn update_agent_session(
@@ -7383,9 +7439,10 @@ impl Store {
     /// compacted it. Legacy inline-body blocks are returned as stored.
     ///
     /// Message SELECT and payload SELECT share one read snapshot like
-    /// [`Store::hydrate_message_payloads`]. Side rows are paged by rowid in
+    /// [`Store::get_agent_messages`]. Side rows are paged by rowid in
     /// small batches and each full body is decoded → stringified → truncated
-    /// as soon as it is read, so at most one page of full bodies is ever
+    /// as soon as it is read (offloaded to `spawn_blocking` when a page exceeds
+    /// the zlib threshold), so at most one page of full bodies is ever
     /// materialized at once — never the whole transcript's. Rows whose
     /// message is missing from the log (0109 staged rows) are skipped.
     ///
@@ -8430,10 +8487,11 @@ impl crate::SqliteStore {
             .fetch_all(&mut *tx)
             .await
             .map_err(|e| Error::Internal(format!("get agent messages failed: {e}")))?;
-        let mut messages: Vec<AgentMessage> =
+        let messages: Vec<AgentMessage> =
             rows.iter().map(map_message_row).collect::<Result<_>>()?;
-        Self::hydrate_message_payloads(&mut tx, &mut messages).await?;
-        Ok(messages)
+        let raw_payloads = Self::fetch_raw_message_payloads(&mut tx, &messages).await?;
+        drop(tx);
+        crate::message_payload::hydrate_messages_from_raw(messages, raw_payloads).await
     }
 
     /// Open a read-pool transaction serving as a CONSISTENT SNAPSHOT for a
@@ -8442,7 +8500,8 @@ impl crate::SqliteStore {
     /// SELECT with the payload SELECT inside one of these, so a concurrent
     /// `replace_agent_messages` / session delete between the two statements
     /// can never yield a message whose side rows have been swept out from
-    /// under it. Dropped without commit — read-only.
+    /// under it. Dropped immediately after SELECTs finish so zlib decode never
+    /// pins a WAL read mark.
     async fn begin_read_snapshot(&self) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>> {
         self.read_pool()
             .begin()
@@ -8450,35 +8509,19 @@ impl crate::SqliteStore {
             .map_err(|e| Error::Internal(format!("begin read snapshot failed: {e}")))
     }
 
-    /// Splice externalized heavy bodies (0108 `agent_message_payload`) back
-    /// into `messages`' content — the full-fidelity read path's inverse of
-    /// the write-time extraction, so callers see pre-0108 wire shapes.
-    /// Cost is O(side rows for the fetched page): one bounded IN-list SELECT
-    /// per 32k-id chunk, and legacy messages (no side rows) add zero decode
-    /// work. A side row that fails to decode is skipped with a WARN — the
-    /// block degrades to its stored slim preview rather than failing the
-    /// read. Takes the caller's read transaction: message SELECT and payload
-    /// SELECT must share one WAL snapshot ([`Store::begin_read_snapshot`]),
-    /// or a concurrent replace/delete between them would strand the old
-    /// message rows without their side rows. Only the two FULL-body kinds
-    /// are selected: `*_replay` rows (retention-pruned bodies, see
-    /// [`Store::compact_tool_payloads_before`]) are ignored, so a pruned
-    /// block keeps serving its inline slim preview + `*Truncated` flags.
-    async fn hydrate_message_payloads(
+    /// Fetch raw externalized heavy-body rows (`0108 agent_message_payload`)
+    /// inside the caller's WAL read snapshot transaction so the caller can drop
+    /// `tx` before running zlib decompression and JSON splicing.
+    async fn fetch_raw_message_payloads(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        messages: &mut [AgentMessage],
-    ) -> Result<()> {
+        messages: &[AgentMessage],
+    ) -> Result<Vec<crate::message_payload::RawPayloadRow>> {
         const IDS_PER_STATEMENT: usize = 32_000;
         if messages.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let index_by_id: std::collections::HashMap<&str, usize> = messages
-            .iter()
-            .enumerate()
-            .map(|(i, m)| (m.id.as_str(), i))
-            .collect();
         let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
-        let mut spliced: Vec<(usize, i64, String, serde_json::Value)> = Vec::new();
+        let mut raw_rows: Vec<crate::message_payload::RawPayloadRow> = Vec::new();
         for chunk in ids.chunks(IDS_PER_STATEMENT) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = format!(
@@ -8488,7 +8531,7 @@ impl crate::SqliteStore {
                 crate::message_payload::KIND_TOOL_USE_INPUT,
                 crate::message_payload::KIND_TOOL_RESULT_OUTPUT
             );
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
             for id in chunk {
                 query = query.bind(id);
             }
@@ -8496,38 +8539,18 @@ impl crate::SqliteStore {
                 .fetch_all(&mut **tx)
                 .await
                 .map_err(|e| Error::Internal(format!("get message payloads failed: {e}")))?;
+            raw_rows.reserve(rows.len());
             for row in &rows {
-                let message_id: String = col(row, "message_id")?;
-                let Some(&idx) = index_by_id.get(message_id.as_str()) else {
-                    continue;
-                };
-                let block_ordinal: i64 = col(row, "block_ordinal")?;
-                let kind: String = col(row, "kind")?;
-                let encoding: String = col(row, "encoding")?;
-                let body: Vec<u8> = col(row, "body")?;
-                match crate::message_payload::decode_body(&encoding, &body) {
-                    Ok(v) => spliced.push((idx, block_ordinal, kind, v)),
-                    Err(e) => {
-                        tracing::warn!(
-                            message = %message_id,
-                            block_ordinal,
-                            kind,
-                            error = %e,
-                            "decode message payload failed; serving stored preview"
-                        );
-                    }
-                }
+                raw_rows.push(crate::message_payload::RawPayloadRow {
+                    message_id: col(row, "message_id")?,
+                    block_ordinal: col(row, "block_ordinal")?,
+                    kind: col(row, "kind")?,
+                    encoding: col(row, "encoding")?,
+                    body: col(row, "body")?,
+                });
             }
         }
-        for (idx, block_ordinal, kind, body) in spliced {
-            crate::message_payload::splice_payload(
-                &mut messages[idx].content,
-                block_ordinal,
-                &kind,
-                body,
-            );
-        }
-        Ok(())
+        Ok(raw_rows)
     }
 
     pub async fn get_agent_messages_for_replay(
@@ -8548,6 +8571,7 @@ impl crate::SqliteStore {
         let mut messages: Vec<AgentMessage> =
             rows.iter().map(map_message_row).collect::<Result<_>>()?;
         if messages.is_empty() {
+            drop(tx);
             return Ok(messages);
         }
         let index_by_id: std::collections::HashMap<String, usize> = messages
@@ -8575,49 +8599,37 @@ impl crate::SqliteStore {
                 .await
                 .map_err(|e| Error::Internal(format!("get replay payloads failed: {e}")))?;
             let page_len = rows.len();
+            let mut page = Vec::with_capacity(page_len);
             for row in &rows {
                 after_rowid = col(row, "rid")?;
                 let message_id: String = col(row, "message_id")?;
-                let Some(&idx) = index_by_id.get(&message_id) else {
+                let Some(&msg_idx) = index_by_id.get(&message_id) else {
                     continue;
                 };
-                let block_ordinal: i64 = col(row, "block_ordinal")?;
-                let kind: String = col(row, "kind")?;
-                let encoding: String = col(row, "encoding")?;
-                let body: Vec<u8> = col(row, "body")?;
-                let preview = crate::message_payload::decode_body(&encoding, &body).and_then(|v| {
-                    if crate::message_payload::is_replay_kind(&kind) {
-                        crate::message_payload::ReplayPreview::from_row_body(v)
-                    } else {
-                        Ok(crate::message_payload::ReplayPreview::from_body(
-                            &v,
-                            replay_chars,
-                        ))
-                    }
+                page.push(crate::message_payload::RawReplayPageRow {
+                    msg_idx,
+                    message_id,
+                    block_ordinal: col(row, "block_ordinal")?,
+                    kind: col(row, "kind")?,
+                    encoding: col(row, "encoding")?,
+                    body: col(row, "body")?,
                 });
-                match preview {
-                    Ok(preview) => crate::message_payload::splice_replay_preview(
-                        &mut messages[idx].content,
-                        block_ordinal,
-                        &kind,
-                        &preview,
-                        replay_chars,
-                    ),
-                    Err(e) => {
-                        tracing::warn!(
-                            message = %message_id,
-                            block_ordinal,
-                            kind,
-                            error = %e,
-                            "decode replay payload failed; serving stored preview"
-                        );
-                    }
-                }
+            }
+            drop(rows);
+            for decoded in crate::message_payload::decode_replay_page(page, replay_chars).await? {
+                crate::message_payload::splice_replay_preview(
+                    &mut messages[decoded.msg_idx].content,
+                    decoded.block_ordinal,
+                    &decoded.kind,
+                    &decoded.preview,
+                    replay_chars,
+                );
             }
             if i64::try_from(page_len).unwrap_or(i64::MAX) < ROWS_PER_PAGE {
                 break;
             }
         }
+        drop(tx);
         Ok(messages)
     }
 
@@ -8822,10 +8834,13 @@ impl crate::SqliteStore {
             .map_err(|e| Error::Internal(format!("get last non-system message failed: {e}")))?;
         match row.as_ref().map(map_message_row).transpose()? {
             Some(msg) => {
-                let mut messages = [msg];
-                Self::hydrate_message_payloads(&mut tx, &mut messages).await?;
-                let [msg] = messages;
-                Ok(Some(msg))
+                let messages = vec![msg];
+                let raw_payloads = Self::fetch_raw_message_payloads(&mut tx, &messages).await?;
+                drop(tx);
+                let mut hydrated =
+                    crate::message_payload::hydrate_messages_from_raw(messages, raw_payloads)
+                        .await?;
+                Ok(hydrated.pop())
             }
             None => Ok(None),
         }
@@ -8853,7 +8868,17 @@ impl crate::SqliteStore {
         message_id: &str,
     ) -> Result<Option<AgentMessage>> {
         let mut tx = self.begin_read_snapshot().await?;
-        Self::get_agent_message_by_id_in(&mut tx, agent_id, message_id).await
+        let fetched = Self::fetch_agent_message_by_id_raw_in(&mut tx, agent_id, message_id).await?;
+        drop(tx);
+        match fetched {
+            Some((msg, raw_payloads)) => {
+                let mut hydrated =
+                    crate::message_payload::hydrate_messages_from_raw(vec![msg], raw_payloads)
+                        .await?;
+                Ok(hydrated.pop())
+            }
+            None => Ok(None),
+        }
     }
 
     pub async fn get_agent_message_for_block_with_pruned<F>(
@@ -8874,7 +8899,7 @@ impl crate::SqliteStore {
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| Error::Internal(format!("get agent message by id failed: {e}")))?;
-        let Some(mut msg) = row.as_ref().map(map_message_row).transpose()? else {
+        let Some(msg) = row.as_ref().map(map_message_row).transpose()? else {
             return Ok(None);
         };
         let Some(ordinal) = resolve_ordinal(&msg).and_then(|i| i64::try_from(i).ok()) else {
@@ -8889,35 +8914,27 @@ impl crate::SqliteStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| Error::Internal(format!("get single message block payload failed: {e}")))?;
+        drop(tx);
         let mut present_kinds: Vec<String> = Vec::with_capacity(payload_rows.len());
-        let mut full_rows: Vec<(String, String, Vec<u8>)> = Vec::new();
+        let mut full_rows: Vec<crate::message_payload::RawPayloadRow> = Vec::new();
         for row in &payload_rows {
             let kind: String = col(row, "kind")?;
             present_kinds.push(kind.clone());
             if kind == crate::message_payload::KIND_TOOL_USE_INPUT
                 || kind == crate::message_payload::KIND_TOOL_RESULT_OUTPUT
             {
-                let encoding: String = col(row, "encoding")?;
-                let body: Vec<u8> = col(row, "body")?;
-                full_rows.push((kind, encoding, body));
+                full_rows.push(crate::message_payload::RawPayloadRow {
+                    message_id: message_id.to_string(),
+                    block_ordinal: ordinal,
+                    kind,
+                    encoding: col(row, "encoding")?,
+                    body: col(row, "body")?,
+                });
             }
         }
-        for (kind, encoding, body) in full_rows {
-            match crate::message_payload::decode_body(&encoding, &body) {
-                Ok(v) => {
-                    crate::message_payload::splice_payload(&mut msg.content, ordinal, &kind, v);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        message = %message_id,
-                        block_ordinal = ordinal,
-                        kind,
-                        error = %e,
-                        "decode message payload failed; serving stored preview"
-                    );
-                }
-            }
-        }
+        let mut hydrated =
+            crate::message_payload::hydrate_messages_from_raw(vec![msg], full_rows).await?;
+        let msg = hydrated.pop().expect("single message hydrated");
         let mut pruned: Vec<PrunedToolPayload> = present_kinds
             .iter()
             .filter_map(|kind| {
@@ -8939,20 +8956,23 @@ impl crate::SqliteStore {
         message_id: &str,
     ) -> Result<Option<(AgentMessage, Vec<PrunedToolPayload>)>> {
         let mut tx = self.begin_read_snapshot().await?;
-        match Self::get_agent_message_by_id_in(&mut tx, agent_id, message_id).await? {
-            Some(msg) => {
-                let pruned = Self::pruned_tool_payloads_in(&mut tx, message_id).await?;
-                Ok(Some((msg, pruned)))
-            }
-            None => Ok(None),
-        }
+        let fetched = Self::fetch_agent_message_by_id_raw_in(&mut tx, agent_id, message_id).await?;
+        let Some((msg, raw_payloads)) = fetched else {
+            return Ok(None);
+        };
+        let pruned = Self::pruned_tool_payloads_in(&mut tx, message_id).await?;
+        drop(tx);
+        let mut hydrated =
+            crate::message_payload::hydrate_messages_from_raw(vec![msg], raw_payloads).await?;
+        let msg = hydrated.pop().expect("single message hydrated");
+        Ok(Some((msg, pruned)))
     }
 
-    async fn get_agent_message_by_id_in(
+    async fn fetch_agent_message_by_id_raw_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         agent_id: &AgentId,
         message_id: &str,
-    ) -> Result<Option<AgentMessage>> {
+    ) -> Result<Option<(AgentMessage, Vec<crate::message_payload::RawPayloadRow>)>> {
         let sql =
             format!("SELECT {MESSAGE_COLUMNS} FROM agent_message WHERE agent_id = ? AND id = ?");
         let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
@@ -8963,10 +8983,9 @@ impl crate::SqliteStore {
             .map_err(|e| Error::Internal(format!("get agent message by id failed: {e}")))?;
         match row.as_ref().map(map_message_row).transpose()? {
             Some(msg) => {
-                let mut messages = [msg];
-                Self::hydrate_message_payloads(tx, &mut messages).await?;
-                let [msg] = messages;
-                Ok(Some(msg))
+                let raw_payloads =
+                    Self::fetch_raw_message_payloads(tx, std::slice::from_ref(&msg)).await?;
+                Ok(Some((msg, raw_payloads)))
             }
             None => Ok(None),
         }
@@ -9075,10 +9094,11 @@ impl crate::SqliteStore {
     ) -> Result<Vec<AgentMessage>> {
         let mut tx = self.begin_read_snapshot().await?;
         let rows = Self::select_messages_page(&mut tx, agent_id, offset, limit).await?;
-        let mut messages: Vec<AgentMessage> =
+        let messages: Vec<AgentMessage> =
             rows.iter().map(map_message_row).collect::<Result<_>>()?;
-        Self::hydrate_message_payloads(&mut tx, &mut messages).await?;
-        Ok(messages)
+        let raw_payloads = Self::fetch_raw_message_payloads(&mut tx, &messages).await?;
+        drop(tx);
+        crate::message_payload::hydrate_messages_from_raw(messages, raw_payloads).await
     }
 
     pub async fn get_agent_messages_page_as_stored(
@@ -9267,7 +9287,9 @@ impl crate::SqliteStore {
                AND m.id IN ({placeholders})",
             crate::message_payload::KIND_THUMBNAILS
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(&agent_id.0);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .persistent(false)
+            .bind(&agent_id.0);
         for id in message_ids {
             query = query.bind(id);
         }

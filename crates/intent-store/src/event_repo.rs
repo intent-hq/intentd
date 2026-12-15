@@ -833,6 +833,7 @@ impl crate::SqliteStore {
 
             qb.push(" RETURNING id, rowid");
             qb.build()
+                .persistent(false)
                 .fetch_all(&mut *conn)
                 .await
                 .map_err(|e| Error::Internal(format!("insert events failed: {e}")))
@@ -905,6 +906,7 @@ impl crate::SqliteStore {
         }
         let rows = qb
             .build()
+            .persistent(false)
             .fetch_all(self.read_pool())
             .await
             .map_err(|e| Error::Internal(format!("query events failed: {e}")))?;

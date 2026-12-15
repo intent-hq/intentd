@@ -400,7 +400,7 @@ impl crate::SqliteStore {
             let placeholders = vec![row.as_str(); chunk.len()].join(",");
             let sql =
                 format!("INSERT OR REPLACE INTO script ({SCRIPT_COLUMNS}) VALUES {placeholders}");
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
             for s in chunk {
                 query = query
                     .bind(&s.id)

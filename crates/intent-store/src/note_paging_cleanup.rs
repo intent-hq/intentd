@@ -157,6 +157,7 @@ impl crate::SqliteStore {
             let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} LIMIT ?)"
             )))
+            .persistent(false)
             .bind(i64::from(batch_rows.max(1)))
             .execute(self.write_pool())
             .await
@@ -169,6 +170,7 @@ impl crate::SqliteStore {
                 });
             }
             sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
+                .persistent(false)
                 .execute(self.write_pool())
                 .await
                 .map_err(|e| Error::Internal(format!("drop retired {table}: {e}")))?;
@@ -329,6 +331,7 @@ impl crate::SqliteStore {
                 // the workspace delete sweep (intent-hq/intent#7705).
                 let removed = crate::with_write_txn_retry(|| async {
                     match sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                        .persistent(false)
                         .bind(workspace_id)
                         .bind(batch)
                         .execute(self.write_pool())

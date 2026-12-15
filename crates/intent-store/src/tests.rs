@@ -13025,3 +13025,329 @@ async fn home_records_are_never_listed() {
         .unwrap();
     assert_eq!(marked, 0, "no deletion marker");
 }
+
+#[tokio::test]
+async fn list_stale_in_flight_agent_sessions_matches_exact_status_casing() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let ws = WorkspaceId::from("ws-stale-scan");
+    store
+        .insert_workspace(&sample_workspace(&ws, "Stale Scan", false))
+        .await
+        .unwrap();
+
+    for (idx, status) in AgentStatus::ALL.iter().copied().enumerate() {
+        let id = AgentId::from(format!("agent-status-{idx:02}"));
+        let mut session = sample_agent_session(&id, &ws);
+        session.status = status;
+        session.created_at = format!("2026-01-01T00:00:{idx:02}Z");
+        store.insert_agent_session(&session).await.unwrap();
+    }
+
+    // Confirm raw DB casing of the three in-flight statuses.
+    let db_statuses: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM agent_session WHERE status IN ('active', 'Processing', 'Waiting') ORDER BY created_at",
+    )
+    .fetch_all(store.read_pool())
+    .await
+    .unwrap();
+    assert_eq!(db_statuses.len(), 3, "raw statuses: {db_statuses:?}");
+
+    // Narrow scan must return only Active, Processing, Waiting without needing
+    // agent_session_prompt rows.
+    sqlx::query("DELETE FROM agent_session_prompt")
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    let stale = store.list_stale_in_flight_agent_sessions().await.unwrap();
+    let statuses: Vec<AgentStatus> = stale.iter().map(|s| s.status).collect();
+    assert_eq!(
+        statuses,
+        vec![
+            AgentStatus::Active,
+            AgentStatus::Waiting,
+            AgentStatus::Processing,
+        ]
+    );
+    assert!(stale.iter().all(|s| s.workspace_id == ws));
+}
+
+#[tokio::test]
+async fn startup_orphan_payload_sweep_uses_covering_pk_index_and_reaps_orphans() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let ws = WorkspaceId::from("ws-orphan-sweep");
+    store
+        .insert_workspace(&sample_workspace(&ws, "Orphan Sweep", false))
+        .await
+        .unwrap();
+    let agent = AgentId::from("agent-orphan-sweep");
+    store
+        .insert_agent_session(&sample_agent_session(&agent, &ws))
+        .await
+        .unwrap();
+
+    // Verify EXPLAIN QUERY PLAN uses the compact covering PK autoindex on
+    // agent_message_payload instead of scanning the bloated table B-tree.
+    let plan_rows: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN QUERY PLAN {}",
+        crate::ORPHANED_PAYLOAD_SWEEP_SQL
+    )))
+    .fetch_all(store.read_pool())
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| row.get::<String, _>("detail"))
+    .collect();
+    let joined = plan_rows.join("\n");
+    assert!(
+        joined.contains("COVERING INDEX sqlite_autoindex_agent_message_payload_1"),
+        "expected covering PK index scan on agent_message_payload, got:\n{joined}"
+    );
+
+    // Seed one live message + payload and one orphaned pre-staged payload row.
+    let live_msg = store
+        .append_agent_message(
+            &agent,
+            "assistant",
+            &serde_json::json!([{"type": "text", "text": "live"}]),
+            &now_iso(),
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_message_payload (message_id, block_ordinal, kind, agent_id, encoding, body) \
+         VALUES (?, 0, 'tool_result_output', ?, 'none', X'7B7D'), \
+                ('msg-orphan', 0, 'tool_result_output', ?, 'none', X'7B7D')",
+    )
+    .bind(&live_msg.id)
+    .bind(&agent.0)
+    .bind(&agent.0)
+    .execute(store.write_pool())
+    .await
+    .unwrap();
+    store.close().await;
+    drop(store);
+
+    // Reopening via open_for_daemon must reap the orphan and keep the live row.
+    let owned = Store::open_for_daemon(&tmp.path)
+        .await
+        .expect("open_for_daemon");
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT message_id FROM agent_message_payload ORDER BY message_id")
+            .fetch_all(owned.read_pool())
+            .await
+            .unwrap();
+    assert_eq!(remaining, vec![live_msg.id]);
+    owned.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_pool_pragmas_apply_to_owned_and_unowned_pools_without_mmap() {
+    for owned in [false, true] {
+        let tmp = TempDb::new();
+        let store = if owned {
+            Store::open_for_daemon(&tmp.path).await.unwrap()
+        } else {
+            Store::open(&tmp.path).await.unwrap()
+        };
+
+        let write_cache: i64 = sqlx::query_scalar("PRAGMA cache_size")
+            .fetch_one(store.write_pool())
+            .await
+            .unwrap();
+        let write_temp: i64 = sqlx::query_scalar("PRAGMA temp_store")
+            .fetch_one(store.write_pool())
+            .await
+            .unwrap();
+        let write_mmap: i64 = sqlx::query_scalar("PRAGMA mmap_size")
+            .fetch_one(store.write_pool())
+            .await
+            .unwrap();
+        assert_eq!(write_cache, -16_000, "owned={owned}");
+        assert_eq!(write_temp, 2, "temp_store=MEMORY (2), owned={owned}");
+        assert_eq!(
+            write_mmap, 0,
+            "mmap_size must remain disabled, owned={owned}"
+        );
+
+        let read_cache: i64 = sqlx::query_scalar("PRAGMA cache_size")
+            .fetch_one(store.read_pool())
+            .await
+            .unwrap();
+        let read_temp: i64 = sqlx::query_scalar("PRAGMA temp_store")
+            .fetch_one(store.read_pool())
+            .await
+            .unwrap();
+        let read_mmap: i64 = sqlx::query_scalar("PRAGMA mmap_size")
+            .fetch_one(store.read_pool())
+            .await
+            .unwrap();
+        assert_eq!(read_cache, -4_000, "owned={owned}");
+        assert_eq!(read_temp, 2, "temp_store=MEMORY (2), owned={owned}");
+        assert_eq!(
+            read_mmap, 0,
+            "mmap_size must remain disabled, owned={owned}"
+        );
+
+        store.close().await;
+    }
+}
+
+#[tokio::test]
+async fn list_note_versions_full_matches_summary_plus_get_in_order() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let ws1 = WorkspaceId::from("ws-nv-1");
+    let ws2 = WorkspaceId::from("ws-nv-2");
+    store
+        .insert_workspace(&sample_workspace(&ws1, "NV1", false))
+        .await
+        .unwrap();
+    store
+        .insert_workspace(&sample_workspace(&ws2, "NV2", false))
+        .await
+        .unwrap();
+
+    let note_id = NoteId::from("spec");
+    let mut note1 = task_note(&ws1, "Spec 1", None);
+    note1.id = note_id.clone();
+    note1.content = "line 1".to_string();
+    let author = version_author();
+    store
+        .insert_note_with_version(&note1, &author, "2026-01-01T00:00:01Z")
+        .await
+        .unwrap();
+    for v in 2..=5 {
+        note1.content = format!("line 1\nline {v}");
+        store
+            .append_note_version(&note1, &author, &format!("2026-01-01T00:00:0{v}Z"), v)
+            .await
+            .unwrap();
+    }
+
+    // Same note_id in another workspace must not leak into ws1's full list.
+    let mut note2 = task_note(&ws2, "Spec 2", None);
+    note2.id = note_id.clone();
+    note2.content = "other workspace".to_string();
+    store
+        .insert_note_with_version(&note2, &author, "2026-01-01T00:00:10Z")
+        .await
+        .unwrap();
+
+    let full = store.list_note_versions_full(&ws1, &note_id).await.unwrap();
+    let summaries = store.list_note_versions(&ws1, &note_id).await.unwrap();
+    assert_eq!(full.len(), 5);
+    assert_eq!(full.len(), summaries.len());
+    for (got, summary) in full.iter().zip(&summaries) {
+        let single = store
+            .get_note_version(&ws1, &note_id, summary.v)
+            .await
+            .unwrap();
+        assert_eq!(got, &single);
+    }
+}
+
+#[tokio::test]
+async fn payload_hydration_parity_across_offload_threshold() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let ws = WorkspaceId::from("ws-hydrate-parity");
+    store
+        .insert_workspace(&sample_workspace(&ws, "Hydrate", false))
+        .await
+        .unwrap();
+    let agent = AgentId::from("agent-hydrate-parity");
+    store
+        .insert_agent_session(&sample_agent_session(&agent, &ws))
+        .await
+        .unwrap();
+
+    // Small externalized payload (below 32 KiB compressed threshold: inline decode).
+    let small_output = "a".repeat(8_192);
+    // High-entropy payload whose compressed size exceeds 32 KiB (hits spawn_blocking offload).
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut large_output = String::with_capacity(64 * 1024);
+    for _ in 0..(64 * 1024) {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let ch = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            [((state >> 58) & 63) as usize];
+        large_output.push(ch as char);
+    }
+
+    let small_content = serde_json::json!([
+        {"type": "tool_result", "toolCallId": "tc-small", "output": small_output},
+    ]);
+    let large_content = serde_json::json!([
+        {"type": "tool_result", "toolCallId": "tc-large", "output": large_output},
+    ]);
+
+    let _m1 = store
+        .append_agent_message(&agent, "assistant", &small_content, &now_iso())
+        .await
+        .unwrap();
+    let m2 = store
+        .append_agent_message(&agent, "assistant", &large_content, &now_iso())
+        .await
+        .unwrap();
+
+    // Confirm the large payload's compressed bytes genuinely exceed the 32 KiB
+    // offload threshold so this test exercises the spawn_blocking path.
+    let large_stored_bytes: i64 =
+        sqlx::query_scalar("SELECT LENGTH(body) FROM agent_message_payload WHERE message_id = ?")
+            .bind(&m2.id)
+            .fetch_one(store.read_pool())
+            .await
+            .unwrap();
+    assert!(
+        usize::try_from(large_stored_bytes).unwrap()
+            > crate::message_payload::DECODE_OFFLOAD_THRESHOLD_BYTES,
+        "expected compressed body > 32 KiB, got {large_stored_bytes}"
+    );
+
+    let all = store.get_agent_messages(&agent, None).await.unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].content, small_content);
+    assert_eq!(all[1].content, large_content);
+
+    let page = store.get_agent_messages_page(&agent, 0, 10).await.unwrap();
+    assert_eq!(page[0].content, small_content);
+    assert_eq!(page[1].content, large_content);
+
+    let last = store
+        .get_last_non_system_message(&agent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(last.content, large_content);
+
+    let (by_id, pruned) = store
+        .get_agent_message_by_id_with_pruned(&agent, &m2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(by_id.content, large_content);
+    assert!(pruned.is_empty());
+
+    let (by_block, block_pruned) = store
+        .get_agent_message_for_block_with_pruned(&agent, &m2.id, |_| Some(0))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(by_block.content, large_content);
+    assert!(block_pruned.is_empty());
+
+    let replay = store
+        .get_agent_messages_for_replay(&agent, 256)
+        .await
+        .unwrap();
+    assert_eq!(replay.len(), 2);
+    let replay_output = replay[1].content[0]["output"].as_str().unwrap();
+    assert!(
+        replay_output.starts_with(&large_output[..64]),
+        "replay preview must carry prefix of decoded large payload"
+    );
+    assert!(replay_output.len() < large_output.len());
+}

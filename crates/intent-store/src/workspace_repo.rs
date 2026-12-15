@@ -1003,6 +1003,7 @@ impl crate::SqliteStore {
             separated.push_unseparated(")");
             let rows = query
                 .build()
+                .persistent(false)
                 .fetch_all(&self.read_pool)
                 .await
                 .map_err(|e| {

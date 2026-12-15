@@ -5291,7 +5291,7 @@ impl Services {
     /// Cheap per-workspace `taskStats` read for lite/list paths: delegates to
     /// the store-level counting query ([`Store::count_task_stats`]) which
     /// hydrates only the spec note's content (for the linked-id filter) — no
-    /// other note bodies — and matches [`compute_task_stats`] semantics
+    /// other note bodies — and matches `compute_task_stats` semantics
     /// exactly. Wired into `list_workspaces_lite` so the workspace.subscribe
     /// seq-0 snapshot is self-sufficient for client status rendering.
     pub(crate) async fn cheap_task_stats(
@@ -6310,7 +6310,7 @@ impl Services {
     ///
     /// Returns `Error::Internal` if listing the agent sessions or persisting a status heal fails.
     pub async fn heal_stale_agent_sessions(&self) -> Result<usize> {
-        let sessions = self.store.list_all_agent_sessions().await?;
+        let sessions = self.store.list_stale_in_flight_agent_sessions().await?;
         let mut healed = 0usize;
         let now = now_iso();
         for session in sessions {
@@ -12502,38 +12502,39 @@ impl Services {
         note_id: &NoteId,
     ) -> Result<LineAttributionData> {
         let note = fetch_note(&self.store, workspace_id, note_id).await?;
-        let summaries = self.store.list_note_versions(workspace_id, note_id).await?;
-        let mut versions: Vec<NoteVersion> = Vec::with_capacity(summaries.len());
-        for summary in &summaries {
-            versions.push(
-                self.store
-                    .get_note_version(workspace_id, note_id, summary.v)
-                    .await?,
-            );
-        }
-        let attributions = line_attribution::attribute_lines(&note.content, &versions);
-        let mut map: std::collections::BTreeMap<String, LineAttributionInfo> =
-            std::collections::BTreeMap::new();
-        for attr in &attributions {
-            let Some(version) = &attr.version else {
-                continue;
-            };
-            let timestamp = iso_to_epoch_ms(&version.date);
-            let author = Some(LineAttributionAuthor {
-                id: version.author.id.clone(),
-                name: version.author.name.clone(),
-                author_type: version.author.author_type.clone(),
-                // The daemon does not yet carry per-turn context on note
-                // versions (§5.2 version-history extensions still stamps every
-                // version with the system author); wired through on future
-                // author-aware mutations.
-                turn_number: None,
-            });
-            map.insert(
-                attr.line_number.to_string(),
-                LineAttributionInfo { timestamp, author },
-            );
-        }
+        let versions = self
+            .store
+            .list_note_versions_full(workspace_id, note_id)
+            .await?;
+        let content_for_diff = note.content.clone();
+        let map = tokio::task::spawn_blocking(move || {
+            let attributions = line_attribution::attribute_lines(&content_for_diff, &versions);
+            let mut map: std::collections::BTreeMap<String, LineAttributionInfo> =
+                std::collections::BTreeMap::new();
+            for attr in &attributions {
+                let Some(version) = &attr.version else {
+                    continue;
+                };
+                let timestamp = iso_to_epoch_ms(&version.date);
+                let author = Some(LineAttributionAuthor {
+                    id: version.author.id.clone(),
+                    name: version.author.name.clone(),
+                    author_type: version.author.author_type.clone(),
+                    // The daemon does not yet carry per-turn context on note
+                    // versions (§5.2 version-history extensions still stamps every
+                    // version with the system author); wired through on future
+                    // author-aware mutations.
+                    turn_number: None,
+                });
+                map.insert(
+                    attr.line_number.to_string(),
+                    LineAttributionInfo { timestamp, author },
+                );
+            }
+            map
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("line attribution task failed: {e}")))?;
         let data = LineAttributionData {
             note_id: note.id.clone(),
             workspace_id: note.workspace_id.clone(),
@@ -13350,6 +13351,7 @@ fn extract_spec_task_ids(content: &str) -> HashSet<String> {
 /// (`blocked` is excluded from `inProgress`, like `discussion_needed`). When
 /// the spec body has no task links, all direct children with task metadata count
 /// (TS backward-compat fallback).
+#[cfg(test)]
 pub(crate) fn compute_task_stats(notes: &[Note]) -> WorkspaceTaskStats {
     let linked = notes
         .iter()
@@ -33268,20 +33270,25 @@ impl WorkspaceApi for Services {
                     // rows (staged/unstaged → committed) so the audit trail stays
                     // consistent with the git stage. Best-effort, but loud — a
                     // stuck row makes the next filtered commit resurrect the path.
-                    for path in &outcome.files {
-                        let key = crate::file_tracking::normalize_path(path);
-                        for from in ["staged", "unstaged"] {
-                            if let Err(e) = store
-                                .set_tracked_change_stage(&workspace_id, &key, from, "committed")
-                                .await
-                            {
-                                tracing::warn!(
-                                    path = %key,
-                                    error = %e,
-                                    "agentCommit: failed to advance attribution row to committed"
-                                );
-                            }
-                        }
+                    let keys: Vec<String> = outcome
+                        .files
+                        .iter()
+                        .map(|path| crate::file_tracking::normalize_path(path))
+                        .collect();
+                    if let Err(e) = store
+                        .set_tracked_change_stage_batch(
+                            &workspace_id,
+                            &keys,
+                            &["staged", "unstaged"],
+                            "committed",
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            count = keys.len(),
+                            error = %e,
+                            "agentCommit: failed to advance attribution rows to committed"
+                        );
                     }
                 }
                 // Report the commit's actual delta (`outcome.files`), not the
@@ -39609,13 +39616,16 @@ impl WorkspaceApi for Services {
             })?;
             intent_git::stage::stage(&worktree, &path_list)?;
             // Preserve attribution: move each file's audit row unstaged → staged.
-            for raw in &path_list {
-                let rel = file_tracking_ops::worktree_relative(&worktree, raw);
-                let key = crate::file_tracking::normalize_path(&rel);
-                store
-                    .set_tracked_change_stage(&workspace_id, &key, "unstaged", "staged")
-                    .await?;
-            }
+            let keys: Vec<String> = path_list
+                .iter()
+                .map(|raw| {
+                    let rel = file_tracking_ops::worktree_relative(&worktree, raw);
+                    crate::file_tracking::normalize_path(&rel)
+                })
+                .collect();
+            store
+                .set_tracked_change_stage_batch(&workspace_id, &keys, &["unstaged"], "staged")
+                .await?;
             Ok(serde_json::json!({ "ok": true }))
         })
     }
@@ -39639,13 +39649,16 @@ impl WorkspaceApi for Services {
             })?;
             intent_git::stage::unstage(&worktree, &path_list)?;
             // Preserve attribution: move each file's audit row staged → unstaged.
-            for raw in &path_list {
-                let rel = file_tracking_ops::worktree_relative(&worktree, raw);
-                let key = crate::file_tracking::normalize_path(&rel);
-                store
-                    .set_tracked_change_stage(&workspace_id, &key, "staged", "unstaged")
-                    .await?;
-            }
+            let keys: Vec<String> = path_list
+                .iter()
+                .map(|raw| {
+                    let rel = file_tracking_ops::worktree_relative(&worktree, raw);
+                    crate::file_tracking::normalize_path(&rel)
+                })
+                .collect();
+            store
+                .set_tracked_change_stage_batch(&workspace_id, &keys, &["staged"], "unstaged")
+                .await?;
             Ok(serde_json::json!({ "ok": true }))
         })
     }
@@ -41027,17 +41040,20 @@ impl Services {
         }
         let outcome = intent_git::commit::commit(worktree, &message)?;
 
-        for path in &outcome.files {
-            let key = crate::file_tracking::normalize_path(path);
-            let _ = self
-                .store
-                .set_tracked_change_stage(workspace_id, &key, "staged", "committed")
-                .await;
-            let _ = self
-                .store
-                .set_tracked_change_stage(workspace_id, &key, "unstaged", "committed")
-                .await;
-        }
+        let keys: Vec<String> = outcome
+            .files
+            .iter()
+            .map(|path| crate::file_tracking::normalize_path(path))
+            .collect();
+        let _ = self
+            .store
+            .set_tracked_change_stage_batch(
+                workspace_id,
+                &keys,
+                &["staged", "unstaged"],
+                "committed",
+            )
+            .await;
         Ok(outcome.hash)
     }
 
@@ -41270,23 +41286,13 @@ impl Services {
         Ok(status)
     }
 
-    /// Move every distinct tracked-change path for the workspace from `from`
-    /// stage to `to` stage (attribution restore across a git stage transition).
+    /// Move every tracked-change row for the workspace from `from` stage to
+    /// `to` stage (attribution restore across a git stage transition).
     async fn ac_move_stage(&self, workspace_id: &WorkspaceId, from: &str, to: &str) {
-        let rows = self
+        let _ = self
             .store
-            .list_tracked_changes(workspace_id)
-            .await
-            .unwrap_or_default();
-        let mut seen = HashSet::new();
-        for row in rows {
-            if row.stage == from && seen.insert(row.path.clone()) {
-                let _ = self
-                    .store
-                    .set_tracked_change_stage(workspace_id, &row.path, from, to)
-                    .await;
-            }
-        }
+            .set_workspace_tracked_change_stage(workspace_id, from, to)
+            .await;
     }
 
     /// `undo-commit`: soft-reset `HEAD` to `up_to_commit_hash` (keeping the undone

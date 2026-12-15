@@ -81,7 +81,7 @@ impl crate::SqliteStore {
         for chunk in ids.chunks(IDS_PER_STATEMENT) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = session_sql(&placeholders);
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
             for id in chunk {
                 query = query.bind(&id.0);
             }
@@ -120,7 +120,7 @@ impl crate::SqliteStore {
                 );
             }
             let sql = hooks_sql(&placeholders);
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
             for id in chunk {
                 query = query.bind(&id.0);
             }
@@ -142,7 +142,7 @@ impl crate::SqliteStore {
                 }
             }
             let sql = monitors_sql(&placeholders);
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
             for id in chunk {
                 query = query.bind(&id.0);
             }
