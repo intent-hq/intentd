@@ -11,7 +11,10 @@
 //! The home's file and git events come back as `homeEvents` and are
 //! published here for the workspace ([`Services::publish_home_events`]).
 
+use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -19,7 +22,7 @@ use intent_core::node_link::{
     HomeCallError, HomeCallFailure, HomeEvents, GIT_ROOT_PATH_PARAM, HOME_EVENT_TYPES,
     HOME_METHODS, HOME_ROOT_OUTSIDE_CHECKOUT, HOME_ROOT_UNSUPPORTED, MAX_HOME_EVENTS,
 };
-use intent_core::{Error, Result, WorkspaceHome, WorkspaceId};
+use intent_core::{Error, HomeId, Result, WorkspaceHome, WorkspaceId};
 use serde_json::{json, Map, Value};
 use sha2::Digest as _;
 
@@ -289,46 +292,221 @@ fn has_git_root_id(params: &Map<String, Value>) -> bool {
         .is_some_and(|id| !id.trim().is_empty())
 }
 
-/// Resolve `raw` to a confined file directly inside `worktree/.intent/attachments/`.
-fn resolve_local_attachment_path(worktree: &Path, raw: &str) -> Option<PathBuf> {
+#[derive(Default)]
+struct AttachedAttachmentState {
+    /// When true, pre-existing mirrored attachments bypass the attached-home
+    /// short-circuit unless re-recorded in `fresh_paths` by a later placement.
+    bypass_all: bool,
+    fresh_paths: HashSet<String>,
+}
+
+/// Per-`(workspace, home)` invalidation state for attached-home attachment
+/// short-circuiting.
+#[derive(Clone, Default)]
+pub(crate) struct AttachedAttachmentInvalidations {
+    inner: Arc<Mutex<HashMap<(WorkspaceId, HomeId), AttachedAttachmentState>>>,
+}
+
+impl AttachedAttachmentInvalidations {
+    fn is_bypassed(&self, workspace_id: &WorkspaceId, home_id: &HomeId, norm_rel: &str) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(&(workspace_id.clone(), home_id.clone()))
+            .is_some_and(|state| state.bypass_all && !state.fresh_paths.contains(norm_rel))
+    }
+
+    pub(crate) fn invalidate_home(&self, workspace_id: &WorkspaceId, home_id: &HomeId) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard
+            .entry((workspace_id.clone(), home_id.clone()))
+            .or_default();
+        entry.bypass_all = true;
+        entry.fresh_paths.clear();
+    }
+
+    fn mark_fresh(&self, workspace_id: &WorkspaceId, home_id: &HomeId, norm_rel: &str) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(&(workspace_id.clone(), home_id.clone())) {
+            if entry.bypass_all {
+                entry.fresh_paths.insert(norm_rel.to_owned());
+            }
+        }
+    }
+
+    fn invalidate_path(&self, workspace_id: &WorkspaceId, home_id: &HomeId, norm_rel: &str) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(&(workspace_id.clone(), home_id.clone())) {
+            entry.fresh_paths.remove(norm_rel);
+        }
+    }
+
+    fn clear_fresh(&self, workspace_id: &WorkspaceId, home_id: &HomeId) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(&(workspace_id.clone(), home_id.clone())) {
+            entry.fresh_paths.clear();
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LocalAttachmentTarget {
+    /// A direct child file inside `.intent/attachments/` (normalized with `/`).
+    File(String),
+    /// `.intent` or `.intent/attachments` itself.
+    Directory,
+}
+
+/// Normalize `raw` relative to `worktree`, stripping `Component::CurDir` (`.`)
+/// and rejecting `ParentDir`, `RootDir`, or `Prefix`, then classify whether it
+/// targets a direct attachment file or the `.intent` / `.intent/attachments`
+/// directory.
+fn classify_local_attachment_target(worktree: &Path, raw: &str) -> Option<LocalAttachmentTarget> {
     let rel = checkout_relative(worktree, raw.trim())?;
-    let under_attachments = Path::new(&rel)
-        .strip_prefix(crate::file_ops::ATTACHMENTS_DIR)
-        .is_ok_and(|rest| {
-            rest.components().count() == 1
-                && rest
-                    .components()
-                    .all(|part| matches!(part, Component::Normal(_)))
-        });
-    if !under_attachments {
+    let mut parts = Vec::new();
+    for part in Path::new(&rel).components() {
+        match part {
+            Component::CurDir => {}
+            Component::Normal(seg) => parts.push(seg.to_str()?),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    match parts.as_slice() {
+        [".intent"] | [".intent", "attachments"] => Some(LocalAttachmentTarget::Directory),
+        [".intent", "attachments", name] if !name.is_empty() => Some(LocalAttachmentTarget::File(
+            format!("{}/{name}", crate::file_ops::ATTACHMENTS_DIR),
+        )),
+        _ => None,
+    }
+}
+
+/// Verify that both `.intent` and `.intent/attachments` inside `worktree` are
+/// real directories (never symlinks) and confined within `worktree`.
+async fn verify_unlinked_attachments_dir(worktree: &Path) -> Option<PathBuf> {
+    let dot_intent = worktree.join(".intent");
+    if !tokio::fs::symlink_metadata(&dot_intent)
+        .await
+        .is_ok_and(|meta| meta.is_dir())
+    {
+        return None;
+    }
+    let att_dir = dot_intent.join("attachments");
+    if !tokio::fs::symlink_metadata(&att_dir)
+        .await
+        .is_ok_and(|meta| meta.is_dir())
+    {
         return None;
     }
     let root = worktree.to_string_lossy();
-    crate::file_ops::resolve_within(&root, &rel).ok()
+    crate::file_ops::resolve_within(&root, crate::file_ops::ATTACHMENTS_DIR).ok()
 }
 
-async fn local_attachment_file_exists(worktree: &Path, raw: &str) -> bool {
-    let Some(target) = resolve_local_attachment_path(worktree, raw) else {
-        return false;
-    };
-    tokio::fs::metadata(&target)
+/// Resolve a normalized `.intent/attachments/<name>` path to a symlink-free
+/// regular file inside `worktree`.
+async fn resolve_verified_local_attachment_file(
+    worktree: &Path,
+    norm_rel: &str,
+) -> Option<PathBuf> {
+    verify_unlinked_attachments_dir(worktree).await?;
+    let root = worktree.to_string_lossy();
+    let target = crate::file_ops::resolve_within(&root, norm_rel).ok()?;
+    tokio::fs::symlink_metadata(&target)
         .await
         .is_ok_and(|meta| meta.is_file())
+        .then_some(target)
 }
 
-/// Collect any orchestrator-mirrored attachment copies targeted by a home
-/// mutation so they can be removed once the home mutation succeeds.
-fn local_attachment_eviction_targets(
+/// Return the normalized `.intent/attachments/<name>` path when `raw` resolves
+/// to a real, symlink-free regular file mirrored on the orchestrator.
+async fn verified_local_attachment_path(worktree: &Path, raw: &str) -> Option<String> {
+    let LocalAttachmentTarget::File(norm_rel) = classify_local_attachment_target(worktree, raw)?
+    else {
+        return None;
+    };
+    resolve_verified_local_attachment_file(worktree, &norm_rel)
+        .await
+        .map(|_| norm_rel)
+}
+
+async fn local_attachment_sha256(worktree: &Path, norm_rel: &str) -> Option<String> {
+    let target = resolve_verified_local_attachment_file(worktree, norm_rel).await?;
+    tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::open(&target).ok()?;
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Some(
+            hasher
+                .finalize()
+                .iter()
+                .fold(String::with_capacity(64), |mut hex, byte| {
+                    use std::fmt::Write as _;
+                    let _ = write!(hex, "{byte:02x}");
+                    hex
+                }),
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn evict_local_attachment_file(worktree: &Path, norm_rel: &str) {
+    if verify_unlinked_attachments_dir(worktree).await.is_none() {
+        return;
+    }
+    let root = worktree.to_string_lossy();
+    if let Ok(target) = crate::file_ops::resolve_within(&root, norm_rel) {
+        let _ = tokio::fs::remove_file(&target).await;
+    }
+}
+
+async fn evict_local_attachments_dir(worktree: &Path) {
+    if let Some(att_dir) = verify_unlinked_attachments_dir(worktree).await {
+        let _ = tokio::fs::remove_dir_all(&att_dir).await;
+    }
+}
+
+#[derive(Default)]
+struct LocalAttachmentEvictionPlan {
+    evict_dir: bool,
+    files: Vec<String>,
+}
+
+/// Collect any orchestrator-mirrored attachment copies (or the entire confined
+/// `.intent/attachments` directory) targeted by a home mutation so they can be
+/// removed once the home mutation succeeds.
+fn local_attachment_eviction_plan(
     worktree: &Path,
     method: &str,
     params: &Map<String, Value>,
-) -> Vec<PathBuf> {
+) -> LocalAttachmentEvictionPlan {
     let keys: &[&str] = match method {
-        "file.delete" | "file.write" => &["path", "filePath"],
+        "file.delete" | "file.write" => &["path"],
         "file.rename" => &["oldPath", "newPath"],
-        _ => return Vec::new(),
+        _ => return LocalAttachmentEvictionPlan::default(),
     };
-    let mut targets = Vec::new();
+    let mut plan = LocalAttachmentEvictionPlan::default();
     for key in keys {
         let Some(raw) = params
             .get(*key)
@@ -338,11 +516,13 @@ fn local_attachment_eviction_targets(
         else {
             continue;
         };
-        if let Some(target) = resolve_local_attachment_path(worktree, raw) {
-            targets.push(target);
+        match classify_local_attachment_target(worktree, raw) {
+            Some(LocalAttachmentTarget::Directory) => plan.evict_dir = true,
+            Some(LocalAttachmentTarget::File(norm_rel)) => plan.files.push(norm_rel),
+            None => {}
         }
     }
-    targets
+    plan
 }
 
 impl Services {
@@ -394,7 +574,58 @@ impl Services {
             let Value::Object(mut data) = event.data else {
                 continue;
             };
-            if !event.event_type.starts_with("file:") {
+            if event.event_type.starts_with("file:") {
+                if data.get("burst").and_then(Value::as_bool) == Some(true) {
+                    self.attached_attachment_invalidations
+                        .invalidate_home(&workspace_id, &frame.home_id);
+                } else if let Some(raw) = data
+                    .get("path")
+                    .or_else(|| data.get("relativePath"))
+                    .and_then(Value::as_str)
+                {
+                    if row.is_none() {
+                        row = self.store.get_workspace(&workspace_id).await.ok();
+                    }
+                    if let Some(worktree) = row.as_ref().and_then(crate::git_ops::worktree_path) {
+                        match classify_local_attachment_target(&worktree, raw) {
+                            Some(LocalAttachmentTarget::Directory) => {
+                                evict_local_attachments_dir(&worktree).await;
+                                self.attached_attachment_invalidations
+                                    .invalidate_home(&workspace_id, &frame.home_id);
+                                continue;
+                            }
+                            Some(LocalAttachmentTarget::File(norm_rel)) => {
+                                let should_evict = if event.event_type == "file:deleted" {
+                                    true
+                                } else {
+                                    let expected_sha = data.get("sha256").and_then(Value::as_str);
+                                    match expected_sha {
+                                        Some(expected) => {
+                                            local_attachment_sha256(&worktree, &norm_rel)
+                                                .await
+                                                .as_deref()
+                                                != Some(expected)
+                                        }
+                                        None => true,
+                                    }
+                                };
+                                if should_evict {
+                                    evict_local_attachment_file(&worktree, &norm_rel).await;
+                                    self.attached_attachment_invalidations.invalidate_path(
+                                        &workspace_id,
+                                        &frame.home_id,
+                                        &norm_rel,
+                                    );
+                                }
+                                // Keep internal `.intent/attachments` invalidation
+                                // signals off the client-visible `file:*` stream.
+                                continue;
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            } else {
                 data.insert("workspaceId".into(), json!(workspace_id.as_str()));
             }
             if event.event_type == intent_core::events::CHANGES_GIT_STATUS {
@@ -500,16 +731,17 @@ impl Services {
         // Attachments placed through the orchestrator (creation-time or via
         // `place_on_home`) are mirrored locally on the orchestrator. Serve
         // read-only attachment lookups directly from the orchestrator without
-        // round-tripping to the runner or booting a stopped cloud home.
+        // round-tripping to the runner or booting a stopped cloud home, unless
+        // invalidated by runner-side activity on the attached home.
         if self
-            .orchestrator_holds_attachment_for_call(workspace_id, &worktree, method, params)
+            .orchestrator_holds_attachment_for_call(workspace_id, home, &worktree, method, params)
             .await
         {
             return Ok(None);
         }
         if method == EXEC_STREAM {
             return self
-                .home_exec_stream(workspace_id, &worktree, params)
+                .home_exec_stream(workspace_id, &home.home_id, &worktree, params)
                 .await
                 .map(|request_id| Some(Ok(json!({ "requestId": request_id }))));
         }
@@ -517,7 +749,16 @@ impl Services {
             // Refused here as a local exec refuses it (`secretEnv`, a
             // missing command), before the home is asked.
             crate::host_exec::parse_args(params).map_err(crate::host_exec::domain_err)?;
+            // Any shell command on the runner may modify or delete
+            // `.intent/attachments/*`; bypass the attached-home short-circuit
+            // immediately so reads never race the home watcher.
+            self.attached_attachment_invalidations
+                .invalidate_home(workspace_id, &home.home_id);
         }
+        // `file.delete` / `file.write` / `file.rename` always act on the
+        // primary checkout on the home (ignoring `gitRootId`), so compute
+        // eviction targets from the caller's original params unconditionally.
+        let evict_plan = local_attachment_eviction_plan(&worktree, method, params);
         let root_path = self.home_root_path(&workspace, &worktree, params).await?;
         let root_named = root_path.is_some();
         if method == "git.agentCommit" {
@@ -562,11 +803,6 @@ impl Services {
             params.insert("requestId".into(), Value::String(id.clone()));
             id
         });
-        let evict_targets = if root_named {
-            Vec::new()
-        } else {
-            local_attachment_eviction_targets(&worktree, method, &params)
-        };
         let call = port.home_call(self, home, workspace_id, method, params, timeout);
         let result = match search_id {
             Some(request_id) => {
@@ -589,8 +825,19 @@ impl Services {
             None => call.await?,
         };
         if result.is_ok() {
-            for target in evict_targets {
-                let _ = tokio::fs::remove_file(&target).await;
+            if evict_plan.evict_dir {
+                evict_local_attachments_dir(&worktree).await;
+                self.attached_attachment_invalidations
+                    .clear_fresh(workspace_id, &home.home_id);
+            } else {
+                for norm_rel in evict_plan.files {
+                    evict_local_attachment_file(&worktree, &norm_rel).await;
+                    self.attached_attachment_invalidations.invalidate_path(
+                        workspace_id,
+                        &home.home_id,
+                        &norm_rel,
+                    );
+                }
             }
         }
         let result = match result {
@@ -607,15 +854,18 @@ impl Services {
     /// True when `method` reads an attachment that the orchestrator already
     /// holds locally for `workspace_id` (creation-time attachments or mirrored
     /// copies from `keep_home_placement`). Both registry metadata and the
-    /// underlying regular file on local disk must be present; reads scoped to a
-    /// secondary `gitRootId` are never short-circuited.
+    /// underlying symlink-free regular file on local disk must be present;
+    /// reads scoped to a secondary `gitRootId` or invalidated on an attached
+    /// home are never short-circuited.
     async fn orchestrator_holds_attachment_for_call(
         &self,
         workspace_id: &WorkspaceId,
+        home: &WorkspaceHome,
         worktree: &Path,
         method: &str,
         params: &Map<String, Value>,
     ) -> bool {
+        let attached = home.node_id.is_some();
         if method == "file.getAttachmentInfo" {
             let Some(id) = params
                 .get("attachmentId")
@@ -631,7 +881,16 @@ impl Services {
             if rec.workspace_id != *workspace_id {
                 return false;
             }
-            return local_attachment_file_exists(worktree, &rec.stored_path).await;
+            let Some(norm_rel) = verified_local_attachment_path(worktree, &rec.stored_path).await
+            else {
+                return false;
+            };
+            return !attached
+                || !self.attached_attachment_invalidations.is_bypassed(
+                    workspace_id,
+                    &home.home_id,
+                    &norm_rel,
+                );
         }
         if matches!(
             method,
@@ -642,14 +901,21 @@ impl Services {
             }
             let Some(raw) = params
                 .get("path")
-                .or_else(|| params.get("filePath"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
             else {
                 return false;
             };
-            return local_attachment_file_exists(worktree, raw).await;
+            let Some(norm_rel) = verified_local_attachment_path(worktree, raw).await else {
+                return false;
+            };
+            return !attached
+                || !self.attached_attachment_invalidations.is_bypassed(
+                    workspace_id,
+                    &home.home_id,
+                    &norm_rel,
+                );
         }
         false
     }
@@ -694,6 +960,7 @@ impl Services {
     async fn home_exec_stream(
         &self,
         workspace_id: &WorkspaceId,
+        home_id: &HomeId,
         worktree: &Path,
         params: &Map<String, Value>,
     ) -> Result<String> {
@@ -710,6 +977,8 @@ impl Services {
             .event_bus
             .clone()
             .ok_or_else(|| Error::Internal("host.execStream requires an event bus".into()))?;
+        self.attached_attachment_invalidations
+            .invalidate_home(workspace_id, home_id);
         crate::host_exec_stream::start_home_stream(self, bus, workspace_id, args, cwd).await
     }
 
@@ -798,7 +1067,7 @@ impl Services {
             )
             .await;
         if let Ok(placed) = &placed {
-            self.keep_home_placement(workspace_id, placed, source, mime_type)
+            self.keep_home_placement(workspace_id, &home.home_id, placed, source, mime_type)
                 .await;
         }
         Some(placed)
@@ -810,12 +1079,13 @@ impl Services {
     async fn keep_home_placement(
         &self,
         workspace_id: &WorkspaceId,
+        home_id: &HomeId,
         placed: &Value,
         source: &crate::file_ops::AttachmentSource<'_>,
         mime_type: Option<&str>,
     ) {
         if let Err(error) = self
-            .keep_home_placement_inner(workspace_id, placed, source, mime_type)
+            .keep_home_placement_inner(workspace_id, home_id, placed, source, mime_type)
             .await
         {
             tracing::warn!(workspace = %workspace_id, %error, "could not keep a copy of an attachment placed on the home");
@@ -825,6 +1095,7 @@ impl Services {
     async fn keep_home_placement_inner(
         &self,
         workspace_id: &WorkspaceId,
+        home_id: &HomeId,
         placed: &Value,
         source: &crate::file_ops::AttachmentSource<'_>,
         mime_type: Option<&str>,
@@ -895,9 +1166,16 @@ impl Services {
                     .and_then(Value::as_i64)
                     .unwrap_or_default(),
                 uploaded_at: text("uploadedAt").unwrap_or_else(intent_core::now_iso),
-                stored_path: path,
+                stored_path: path.clone(),
             })
-            .await
+            .await?;
+        if let Some(LocalAttachmentTarget::File(norm_rel)) =
+            classify_local_attachment_target(Path::new(&root), &path)
+        {
+            self.attached_attachment_invalidations
+                .mark_fresh(workspace_id, home_id, &norm_rel);
+        }
+        Ok(())
     }
 
     async fn place_pieces(
