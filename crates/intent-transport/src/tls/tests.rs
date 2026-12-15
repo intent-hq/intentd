@@ -159,3 +159,87 @@ fn generated_pem_parses_with_rustls_pemfile() {
         .expect("key PEM must contain a private key");
     assert!(matches!(key, rustls::pki_types::PrivateKeyDer::Pkcs8(_)));
 }
+
+#[test]
+fn stateless_load_or_generate_and_parse_tls_certificate() {
+    let dir_a = unique_dir("stateless_a");
+    let dir_b = unique_dir("stateless_b");
+    let cert_a = load_or_generate_cert(dir_a.path()).unwrap();
+    let cert_b = load_or_generate_cert(dir_b.path()).unwrap();
+    assert_ne!(
+        cert_a.fingerprint256, cert_b.fingerprint256,
+        "stateless loader does not share the process-global cache"
+    );
+    let parsed = parse_tls_certificate(&cert_a.cert, &cert_a.key).unwrap();
+    assert_eq!(parsed.fingerprint256, cert_a.fingerprint256);
+    assert!(parse_tls_certificate("not a cert", &cert_a.key).is_err());
+    assert!(parse_tls_certificate(&cert_a.cert, "not a key").is_err());
+}
+
+#[tokio::test]
+async fn mtls_server_accepts_trusted_client_and_rejects_untrusted() {
+    use rcgen::{
+        BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let make_ca = |cn: &str| {
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let issuer = Issuer::new(params, key);
+        (cert, issuer)
+    };
+    let sign_leaf = |issuer: &Issuer<'_, KeyPair>, san: &str| {
+        let params = CertificateParams::new(vec![san.to_owned()]).unwrap();
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = params.signed_by(&key, issuer).unwrap();
+        (cert.pem(), key.serialize_pem())
+    };
+
+    let (ca_cert, ca_issuer) = make_ca("Cluster CA");
+    let (_other_ca_cert, other_ca_issuer) = make_ca("Rogue CA");
+    let (server_cert, server_key) = sign_leaf(&ca_issuer, "localhost");
+    let (router_cert, router_key) = sign_leaf(&ca_issuer, "router");
+    let (rogue_cert, rogue_key) = sign_leaf(&other_ca_issuer, "rogue");
+
+    let server_cfg =
+        build_mtls_server_tls_config(&server_cert, &server_key, &ca_cert.pem()).unwrap();
+    let client_cfg =
+        build_internal_client_tls_config(&router_cert, &router_key, &ca_cert.pem()).unwrap();
+    let rogue_cfg =
+        build_internal_client_tls_config(&rogue_cert, &rogue_key, &ca_cert.pem()).unwrap();
+
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+    let (a, b) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn({
+        let acceptor = acceptor.clone();
+        async move {
+            let mut tls = acceptor.accept(a).await.unwrap();
+            tls.write_all(b"ok").await.unwrap();
+            tls.shutdown().await.unwrap();
+        }
+    });
+    let connector = tokio_rustls::TlsConnector::from(client_cfg);
+    let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+    let mut tls = connector.connect(name.clone(), b).await.unwrap();
+    let mut buf = Vec::new();
+    tls.read_to_end(&mut buf).await.unwrap();
+    server_task.await.unwrap();
+    assert_eq!(buf, b"ok");
+
+    // Rogue client signed by another CA is rejected by the mTLS server.
+    let (a2, b2) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn(async move { acceptor.accept(a2).await });
+    let rogue_connector = tokio_rustls::TlsConnector::from(rogue_cfg);
+    let client_res = rogue_connector.connect(name, b2).await;
+    let server_res = server_task.await.unwrap();
+    assert!(
+        server_res.is_err() || client_res.is_err(),
+        "rogue client cert must be rejected"
+    );
+}

@@ -404,29 +404,46 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
         }
     }
 
-    // The default tenant's clients, once it is served (so a process that
-    // does not hold its lease never binds); its fence closes them.
+    // One shared client listener for every tenant served by this process
+    // (owners and replicas alike), selecting tenant per connection.
     #[cfg(unix)]
-    let mut listeners = match listen_for_default_tenant(&served, &replicas, &data_dir).await {
-        Ok(listeners) => listeners,
-        Err(error) => {
-            stop_everything(&mut served, &mut replicas, &mut stopped, mode).await;
-            return Err(error);
+    let listeners = {
+        let default_tenant = raw.is_none().then(|| DEFAULT_TENANT.to_owned());
+        match start_multi_tenant_listener(&served, &replicas, &data_dir, default_tenant).await {
+            Ok(listeners) => Some(listeners),
+            Err(error) => {
+                stop_everything(&mut served, &mut replicas, &mut stopped, mode).await;
+                return Err(error);
+            }
         }
     };
 
     loop {
         if served.is_empty() && replicas.is_empty() {
+            #[cfg(unix)]
+            if let Some(listeners) = listeners {
+                listeners.stop().await;
+            }
             tracing::error!("every tenant stopped");
             return Ok(ExitCode::FAILURE);
         }
         tokio::select! {
-            Some(tenant) = stopped.recv() => served.retain(|served| served.tenant() != tenant),
+            Some(tenant) = stopped.recv() => {
+                #[cfg(unix)]
+                if let Some(listeners) = &listeners {
+                    listeners.unmount_tenant(&tenant).await;
+                }
+                served.retain(|served| served.tenant() != tenant);
+            }
             Some(tenant) = replica_closed.recv() => {
                 // Also sent once a replica's watcher stopped (it claimed the
                 // tenant, or stopped): only a replica still listed stops.
                 if let Some(at) = replicas.iter().position(|replica| replica.tenant() == tenant) {
                     tracing::warn!(tenant, "the tenant is closed: this replica stops serving it");
+                    #[cfg(unix)]
+                    if let Some(listeners) = &listeners {
+                        listeners.unmount_tenant(&tenant).await;
+                    }
                     stop_replica(replicas.swap_remove(at)).await;
                 }
             }
@@ -463,21 +480,19 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                 match reclaim {
                     Some(Reclaim::Owner(owner)) => {
                         claim_failures.remove(&tenant);
-                        // The replica's clients reconnect to the owner: its
-                        // listeners go first, so the owner can bind.
+                        // Unmount the replica before stopping it, then mount
+                        // the newly promoted owner on the shared listener
+                        // without disturbing any other tenant.
                         #[cfg(unix)]
-                        if tenant == DEFAULT_TENANT {
-                            if let Some(old) = listeners.take() {
-                                old.stop().await;
-                            }
+                        if let Some(listeners) = &listeners {
+                            listeners.unmount_tenant(&tenant).await;
                         }
                         stop_replica(replica).await;
                         let mut owner = *owner;
                         #[cfg(unix)]
-                        if !stopping && tenant == DEFAULT_TENANT {
-                            match listen_for_default_tenant(std::slice::from_ref(&owner), &[], &data_dir).await {
-                                Ok(started) => listeners = started,
-                                Err(error) => {
+                        if !stopping {
+                            if let Some(listeners) = &listeners {
+                                if let Err(error) = mount_owner(listeners, &owner).await {
                                     // Stopped as a crash is, not closed: a
                                     // close would stop every instance's
                                     // replica of the tenant, and none of them
@@ -486,7 +501,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                                     tracing::error!(
                                         tenant,
                                         %error,
-                                        "the claimed tenant's client listeners did not start: it stops without closing and gives its lease back"
+                                        "the claimed tenant could not mount on the client listener: it stops without closing and gives its lease back"
                                     );
                                     owner.fence().fire("its client listeners did not start");
                                     let report = owner.stopped().await;
@@ -509,10 +524,8 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                     Some(Reclaim::Failed(_) | Reclaim::NotOpen(_)) => {
                         claim_failures.remove(&tenant);
                         #[cfg(unix)]
-                        if tenant == DEFAULT_TENANT {
-                            if let Some(old) = listeners.take() {
-                                old.stop().await;
-                            }
+                        if let Some(listeners) = &listeners {
+                            listeners.unmount_tenant(&tenant).await;
                         }
                         stop_replica(replica).await;
                     }
@@ -531,11 +544,19 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                     }
                 }
                 if stopping {
+                    #[cfg(unix)]
+                    if let Some(listeners) = listeners {
+                        listeners.stop().await;
+                    }
                     return Ok(stop_everything(&mut served, &mut replicas, &mut stopped, mode).await);
                 }
             }
             () = &mut shutdown => {
                 tracing::info!("stopping every tenant");
+                #[cfg(unix)]
+                if let Some(listeners) = listeners {
+                    listeners.stop().await;
+                }
                 return Ok(stop_everything(&mut served, &mut replicas, &mut stopped, mode).await);
             }
         }
@@ -611,42 +632,68 @@ fn watch(tenant: &mut ServedTenant, stopped: &tokio::sync::mpsc::UnboundedSender
     tenant.watch_report(move |report| on_stopped(&name, &report, &tx));
 }
 
-/// Start the client listeners of [`DEFAULT_TENANT`] when this process
-/// serves it ([`intentd_server::listen`]); `None` when it does not.
+/// Start the shared multi-tenant client listener and mount every opened
+/// tenant (owners and replicas).
 #[cfg(unix)]
-async fn listen_for_default_tenant(
+async fn start_multi_tenant_listener(
     served: &[ServedTenant],
     replicas: &[ServedReplica],
     data_dir: &std::path::Path,
-) -> Result<Option<intentd_server::listen::ClientListeners>, String> {
-    let owner = served
-        .iter()
-        .find(|tenant| tenant.tenant() == DEFAULT_TENANT);
-    let replica = replicas
-        .iter()
-        .find(|tenant| tenant.tenant() == DEFAULT_TENANT);
-    if owner.is_none() && replica.is_none() {
-        tracing::info!(
-            tenant = DEFAULT_TENANT,
-            "the default tenant is not served: no client listener"
-        );
-        return Ok(None);
-    }
+    default_tenant: Option<String>,
+) -> Result<intentd_server::listen::MultiTenantListener, String> {
     let var = |name: &str| std::env::var(name).ok();
-    let config = intentd_server::listen::ListenConfig::from_env(var, data_dir)?;
-    let public_hosts = intentd_server::listen::public_hosts_from_env(var)?;
-    let listening = match (owner, replica) {
-        (Some(owner), _) => owner.listen_with_public_hosts(&config, public_hosts).await,
-        (None, Some(replica)) => {
-            replica
-                .listen_with_public_hosts(&config, public_hosts)
-                .await
+    let config =
+        intentd_server::listen::MultiTenantListenConfig::from_env(var, data_dir, default_tenant)?;
+    let listener = intentd_server::listen::MultiTenantListener::start(config).await?;
+    for owner in served {
+        if let Err(error) = mount_owner(&listener, owner).await {
+            listener.stop().await;
+            return Err(error);
         }
-        (None, None) => return Ok(None),
-    };
-    listening
-        .map(Some)
-        .map_err(|e| format!("tenant {DEFAULT_TENANT}: client listeners: {e}"))
+    }
+    for replica in replicas {
+        if let Err(error) = mount_replica(&listener, replica).await {
+            listener.stop().await;
+            return Err(error);
+        }
+    }
+    Ok(listener)
+}
+
+#[cfg(unix)]
+async fn mount_owner(
+    listener: &intentd_server::listen::MultiTenantListener,
+    owner: &ServedTenant,
+) -> Result<(), String> {
+    listener
+        .mount_tenant(intentd_server::listen::TenantMount {
+            tenant: owner.tenant(),
+            services: owner.services(),
+            bus: owner.bus(),
+            reverse: owner.reverse().clone(),
+            connections: owner.connections(),
+            router_fingerprint: None,
+        })
+        .await
+        .map_err(|e| format!("tenant {}: client listener: {e}", owner.tenant()))
+}
+
+#[cfg(unix)]
+async fn mount_replica(
+    listener: &intentd_server::listen::MultiTenantListener,
+    replica: &ServedReplica,
+) -> Result<(), String> {
+    listener
+        .mount_tenant(intentd_server::listen::TenantMount {
+            tenant: replica.tenant(),
+            services: replica.services(),
+            bus: replica.bus(),
+            reverse: replica.reverse().clone(),
+            connections: replica.connections(),
+            router_fingerprint: None,
+        })
+        .await
+        .map_err(|e| format!("tenant {}: client listener: {e}", replica.tenant()))
 }
 
 /// What a tenant's start found: this process owns it, or serves it as a

@@ -8,10 +8,11 @@
 pub use intent_core::Result;
 pub use intent_services::Services;
 
+pub use accept_backoff::{sleep_unless_shutdown, AcceptBackoff, AcceptFailure};
 pub use agent_rpc::LoopbackAgentRpc;
 pub use auth::{
-    generate_token, get_or_create_token, hash_token, AsyncTokenStore, FileTokenStore,
-    SecretTokenStore, TokenStore,
+    generate_token, get_or_create_token, hash_token, is_allowed_origin, AsyncTokenStore,
+    FileTokenStore, OriginPolicy, SecretTokenStore, TokenStore,
 };
 pub use connection_set::{ConnectionGuard, ConnectionHook, ConnectionSet};
 pub use context::{
@@ -31,7 +32,10 @@ pub use listener::pipe_name_for_socket_path;
 #[cfg(unix)]
 pub use listener::{bind_uds, serve_bound_uds_with_connections, serve_uds_with_connections};
 pub use listener::{serve_uds, serve_uds_with_reverse};
-pub use protocol::{MAX_INBOUND_MESSAGE_BYTES, MAX_OUTBOUND_MESSAGE_BYTES, PROTOCOL_VERSION};
+pub use protocol::{
+    MAX_INBOUND_MESSAGE_BYTES, MAX_OUTBOUND_MESSAGE_BYTES, PROTOCOL_VERSION,
+    ROUTER_PROTOCOL_VERSION,
+};
 pub use reverse::{
     ClientPresence, ClientTransition, LiveClient, PrimaryReverseGuard, PrimaryReverseRegistry,
     ResolvedClient, ReverseChannel, ReverseClientIdentity, ReverseTransport,
@@ -39,11 +43,14 @@ pub use reverse::{
 pub use router::handle_message;
 pub use rpc_limit::RpcLimiter;
 pub use server::{
-    advertised_hosts, collect_bind_interfaces, collect_local_ips, collect_local_ipv6s,
+    advertised_hosts, collect_bind_interfaces, collect_local_ips, collect_local_ipv6s, parse_bind,
     MachineRoutesResolver, PairingSnapshot, ServerPairingInfo,
 };
 pub use tls::{
-    ensure_tls_certificate, generate_certificate, inspect_cert, CertStatus, TlsCertificate,
+    build_internal_client_tls_config, build_mtls_server_tls_config, build_server_tls_config,
+    ensure_tls_certificate, fingerprint_from_der, generate_certificate, inspect_cert,
+    load_or_generate_cert, parse_certs_pem, parse_key_pem, parse_tls_certificate, CertStatus,
+    TlsCertificate,
 };
 pub use ws::{
     GuestConnectionLimits, SharedGuestLimits, SharedGuestSeats, SharedSeat, WsApiServer, WsOptions,
@@ -82,7 +89,7 @@ fn disable_node_compile_cache() {
     std::env::set_var("NODE_DISABLE_COMPILE_CACHE", "1");
 }
 
-mod accept_backoff;
+pub mod accept_backoff;
 pub mod agent_rpc;
 mod agent_workers;
 mod app_conn;
@@ -103,6 +110,7 @@ mod future_size_tests;
 pub mod host;
 pub mod host_env;
 mod host_ops;
+pub mod http_head;
 mod invite;
 pub mod lifecycle;
 pub mod listener;

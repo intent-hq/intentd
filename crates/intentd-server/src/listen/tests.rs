@@ -120,3 +120,38 @@ fn public_hosts_are_a_trimmed_list_of_bare_names_or_addresses() {
         assert!(error.contains(PUBLIC_HOSTS_ENV), "{invalid}: {error}");
     }
 }
+
+#[test]
+fn multi_tenant_config_parses_router_domain_port_and_default_tenant() {
+    let vars: HashMap<String, String> = [
+        (PUBLIC_DOMAIN_ENV, "Intent.Example.COM."),
+        (PUBLIC_PORT_ENV, "8443"),
+        (DEFAULT_TENANT_ENV, "acme"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let cfg =
+        MultiTenantListenConfig::from_env(|name| vars.get(name).cloned(), Path::new("/data"), None)
+            .unwrap();
+    assert_eq!(cfg.router.domain.as_deref(), Some("intent.example.com"));
+    assert_eq!(cfg.router.port, Some(8443));
+    assert_eq!(cfg.router.default_tenant.as_deref(), Some("acme"));
+    assert_eq!(
+        cfg.router.hosts_for_tenant("alpha"),
+        vec!["alpha.intent.example.com".to_owned()]
+    );
+    assert!(cfg.internal.is_none());
+}
+
+#[test]
+fn multi_tenant_config_rejects_partial_internal_mtls() {
+    let vars: HashMap<String, String> = [(INTERNAL_PORT_ENV, "5192")]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let err =
+        MultiTenantListenConfig::from_env(|name| vars.get(name).cloned(), Path::new("/data"), None)
+            .unwrap_err();
+    assert!(err.contains(INTERNAL_CERT_ENV), "{err}");
+}

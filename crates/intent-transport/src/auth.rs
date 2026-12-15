@@ -820,8 +820,78 @@ fn percent_decode(input: &str) -> String {
 /// Whether a WebSocket upgrade `Origin` is allowed. Native clients (iOS, CLI)
 /// send no Origin and pass; cross-origin browser upgrades are rejected. Port of
 /// `isAllowedWebSocketApiOrigin`.
-pub(crate) fn is_allowed_origin(origin: Option<&str>) -> bool {
+#[must_use]
+pub fn is_allowed_origin(origin: Option<&str>) -> bool {
     is_allowed_origin_with_host(origin, &local_hostname())
+}
+
+/// Configurable origin allow-list for WebSocket upgrades.
+///
+/// Always permits everything [`is_allowed_origin`] permits (absent/empty
+/// `Origin`, `file://`, loopback, and the local hostname), plus any configured
+/// public router domains (`<domain>` and `*.<domain>`) and exact public hosts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OriginPolicy {
+    /// Allowed public domains (e.g. `"intent.example.com"`), matching both
+    /// `<domain>` and `*.<domain>` case-insensitively.
+    pub allowed_domains: Vec<String>,
+    /// Additional exact allowed hostnames (e.g. configured public hosts).
+    pub allowed_hosts: Vec<String>,
+}
+
+impl OriginPolicy {
+    /// Check whether `origin` is permitted under this policy using the local
+    /// machine's hostname.
+    #[must_use]
+    pub fn is_allowed(&self, origin: Option<&str>) -> bool {
+        self.is_allowed_with_local_host(origin, &local_hostname())
+    }
+
+    /// Core matcher parameterized on `local_host` for hermetic tests.
+    #[must_use]
+    pub fn is_allowed_with_local_host(&self, origin: Option<&str>, local_host: &str) -> bool {
+        if is_allowed_origin_with_host(origin, local_host) {
+            return true;
+        }
+        let Some(origin) = origin else {
+            return true;
+        };
+        if origin.is_empty() || origin == "null" {
+            return false;
+        }
+        let Some(hostname) = origin_hostname(origin) else {
+            return false;
+        };
+        let clean_host = hostname
+            .to_lowercase()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_owned();
+        if clean_host.is_empty() {
+            return false;
+        }
+        if self.allowed_hosts.iter().any(|allowed| {
+            let allowed = allowed
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.');
+            !allowed.is_empty() && clean_host.eq_ignore_ascii_case(allowed)
+        }) {
+            return true;
+        }
+        self.allowed_domains.iter().any(|domain| {
+            let domain = domain.trim().trim_matches('.').to_lowercase();
+            if domain.is_empty() {
+                return false;
+            }
+            clean_host == domain
+                || clean_host
+                    .strip_suffix(&domain)
+                    .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
+        })
+    }
 }
 
 /// Lowercased OS hostname (`os.hostname()` equivalent), or empty on failure.
