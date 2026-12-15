@@ -20,7 +20,7 @@
 //! call on a tracked connection would leak the tracker and leave a stale
 //! entry.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_int, c_uint, c_void, CStr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -29,75 +29,80 @@ use std::time::{Duration, Instant};
 
 use libsqlite3_sys as ffi;
 
+struct RpcSqlCounterStack {
+    active: Option<Arc<AtomicU64>>,
+    nested: Vec<Arc<AtomicU64>>,
+}
+
+impl RpcSqlCounterStack {
+    const fn new() -> Self {
+        Self {
+            active: None,
+            nested: Vec::new(),
+        }
+    }
+}
+
 thread_local! {
-    /// Active per-RPC SQL statement counter on this thread, set by
+    /// Active per-RPC SQL statement counter stack on this thread, set by
     /// `RpcProfileLayer::on_enter`/`on_exit` so `sqlite3_trace_v2` can count
-    /// statements with zero allocations and without enabling `sqlx::query=TRACE`.
-    static ACTIVE_RPC_SQL_COUNTER: Cell<Option<*const AtomicU64>> = const { Cell::new(None) };
-    /// Nesting depth of stacked `rpc_dispatch` spans on this thread (0 in the
-    /// common case so enter/exit touch only `Cell`s without borrowing `RefCell`).
-    static NESTED_RPC_SQL_DEPTH: Cell<usize> = const { Cell::new(0) };
-    static NESTED_RPC_SQL_STACK: RefCell<Vec<*const AtomicU64>> = const { RefCell::new(Vec::new()) };
+    /// statements without enabling `sqlx::query=TRACE`. Holding strong `Arc`s
+    /// makes dangling pointers impossible even if a span guard is forgotten
+    /// (`std::mem::forget(span.enter())`).
+    static RPC_SQL_COUNTERS: RefCell<RpcSqlCounterStack> = const { RefCell::new(RpcSqlCounterStack::new()) };
 }
 
 /// Bind `counter` as the active RPC SQL statement counter on the current thread
 /// until the matching [`exit_rpc_sql_counter`] call completes.
-///
-/// # Safety
-/// `counter` must point to a valid `AtomicU64` that stays alive until the
-/// matching [`exit_rpc_sql_counter`] call on this thread returns.
-pub unsafe fn enter_rpc_sql_counter(counter: *const AtomicU64) {
-    if let Some(prev) = ACTIVE_RPC_SQL_COUNTER.replace(Some(counter)) {
-        NESTED_RPC_SQL_DEPTH.set(NESTED_RPC_SQL_DEPTH.get() + 1);
-        NESTED_RPC_SQL_STACK.with(|stack| stack.borrow_mut().push(prev));
-    }
+pub fn enter_rpc_sql_counter(counter: Arc<AtomicU64>) {
+    let _ = RPC_SQL_COUNTERS.try_with(|cell| {
+        if let Ok(mut stack) = cell.try_borrow_mut() {
+            if let Some(prev) = stack.active.replace(counter) {
+                stack.nested.push(prev);
+            }
+        }
+    });
 }
 
 /// Unbind `counter` from the current thread, restoring any enclosing RPC SQL
-/// statement counter (safe even for out-of-order span exits).
-pub fn exit_rpc_sql_counter(counter: *const AtomicU64) {
-    if ACTIVE_RPC_SQL_COUNTER.get() == Some(counter) {
-        let depth = NESTED_RPC_SQL_DEPTH.get();
-        if depth == 0 {
-            ACTIVE_RPC_SQL_COUNTER.set(None);
-        } else {
-            NESTED_RPC_SQL_DEPTH.set(depth - 1);
-            let prev = NESTED_RPC_SQL_STACK.with(|stack| stack.borrow_mut().pop());
-            ACTIVE_RPC_SQL_COUNTER.set(prev);
-        }
-        return;
-    }
-    let depth = NESTED_RPC_SQL_DEPTH.get();
-    if depth > 0 {
-        let removed = NESTED_RPC_SQL_STACK.with(|stack| {
-            let mut stack = stack.borrow_mut();
-            stack
+/// statement counter (safe even for out-of-order span exits or thread teardown).
+pub fn exit_rpc_sql_counter(counter: &Arc<AtomicU64>) {
+    let _ = RPC_SQL_COUNTERS.try_with(|cell| {
+        if let Ok(mut stack) = cell.try_borrow_mut() {
+            if stack
+                .active
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, counter))
+            {
+                stack.active = stack.nested.pop();
+                return;
+            }
+            if let Some(idx) = stack
+                .nested
                 .iter()
-                .rposition(|&p| p == counter)
-                .map(|idx| stack.remove(idx))
-                .is_some()
-        });
-        if removed {
-            NESTED_RPC_SQL_DEPTH.set(depth - 1);
+                .rposition(|prev| Arc::ptr_eq(prev, counter))
+            {
+                stack.nested.remove(idx);
+            }
         }
-    }
+    });
 }
 
 /// Record a statement string against the current thread's active RPC SQL
-/// counter if it passes [`should_count_rpc_sql`]. Used by the `sqlite3_trace_v2`
-/// callback and unit tests of `RpcProfileLayer`.
+/// counter if it passes [`should_count_rpc_sql`]. Used by unit tests of
+/// `RpcProfileLayer` and safe during thread teardown.
 pub fn record_rpc_sql_statement(sql: &[u8]) {
-    let Some(ptr) = ACTIVE_RPC_SQL_COUNTER.get() else {
-        return;
-    };
-    if !should_count_rpc_sql(sql) {
-        return;
-    }
-    // SAFETY: `enter_rpc_sql_counter` guarantees `ptr` stays alive until
-    // `exit_rpc_sql_counter` clears it on this thread.
-    unsafe {
-        (*ptr).fetch_add(1, Ordering::Relaxed);
-    }
+    let _ = RPC_SQL_COUNTERS.try_with(|cell| {
+        let Ok(stack) = cell.try_borrow() else {
+            return;
+        };
+        let Some(counter) = stack.active.as_ref() else {
+            return;
+        };
+        if should_count_rpc_sql(sql) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    });
 }
 
 fn trim_ascii_start(mut bytes: &[u8]) -> &[u8] {
@@ -181,26 +186,30 @@ pub(crate) fn should_count_rpc_sql(sql: &[u8]) -> bool {
 #[inline]
 unsafe fn record_rpc_sql_c(text: *const u8) -> bool {
     const RPC_SQL_PREFIX_BYTES: usize = 64;
-    // Fast path: when no RPC dispatch span is active on this thread, avoid
-    // scanning the SQL text altogether.
-    let Some(ptr) = ACTIVE_RPC_SQL_COUNTER.get() else {
-        return false;
-    };
-    let mut len = 0;
-    // SAFETY: caller guarantees `text` is NUL-terminated; stop at NUL or cap.
-    while len < RPC_SQL_PREFIX_BYTES && unsafe { *text.add(len) } != 0 {
-        len += 1;
-    }
-    // SAFETY: first `len` bytes were just read.
-    let slice = unsafe { std::slice::from_raw_parts(text, len) };
-    if should_count_rpc_sql(slice) {
-        // SAFETY: `ptr` is valid while active on this thread.
-        unsafe {
-            (*ptr).fetch_add(1, Ordering::Relaxed);
-        }
-        return true;
-    }
-    false
+    // Fast path + panic-free during thread teardown: `try_with` never panics
+    // across the `extern "C"` boundary if TLS has already been destroyed.
+    RPC_SQL_COUNTERS
+        .try_with(|cell| {
+            let Ok(stack) = cell.try_borrow() else {
+                return false;
+            };
+            let Some(counter) = stack.active.as_ref() else {
+                return false;
+            };
+            let mut len = 0;
+            // SAFETY: caller guarantees `text` is NUL-terminated; stop at NUL or cap.
+            while len < RPC_SQL_PREFIX_BYTES && unsafe { *text.add(len) } != 0 {
+                len += 1;
+            }
+            // SAFETY: first `len` bytes were just read.
+            let slice = unsafe { std::slice::from_raw_parts(text, len) };
+            if should_count_rpc_sql(slice) {
+                counter.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            false
+        })
+        .unwrap_or(false)
 }
 
 const SQL_BYTES: usize = 200;
@@ -690,35 +699,30 @@ mod tests {
 
     #[test]
     fn nested_and_out_of_order_rpc_sql_counters_restore_cleanly() {
-        let outer = AtomicU64::new(0);
-        let inner = AtomicU64::new(0);
+        let outer = Arc::new(AtomicU64::new(0));
+        let inner = Arc::new(AtomicU64::new(0));
 
         record_rpc_sql_statement(b"SELECT 1");
         assert_eq!(outer.load(Ordering::Relaxed), 0);
 
-        // SAFETY: `outer` and `inner` outlive the enter/exit pairs below.
-        unsafe {
-            enter_rpc_sql_counter(&raw const outer);
-            record_rpc_sql_statement(b"SELECT 1");
-            record_rpc_sql_statement(b"BEGIN");
-            enter_rpc_sql_counter(&raw const inner);
-            record_rpc_sql_statement(b"SELECT 2");
-            exit_rpc_sql_counter(&raw const inner);
-            record_rpc_sql_statement(b"SELECT 3");
-            exit_rpc_sql_counter(&raw const outer);
-        }
+        enter_rpc_sql_counter(Arc::clone(&outer));
+        record_rpc_sql_statement(b"SELECT 1");
+        record_rpc_sql_statement(b"BEGIN");
+        enter_rpc_sql_counter(Arc::clone(&inner));
+        record_rpc_sql_statement(b"SELECT 2");
+        exit_rpc_sql_counter(&inner);
+        record_rpc_sql_statement(b"SELECT 3");
+        exit_rpc_sql_counter(&outer);
         assert_eq!(outer.load(Ordering::Relaxed), 2);
         assert_eq!(inner.load(Ordering::Relaxed), 1);
 
         // Out-of-order exit: outer exits while inner is still active.
-        unsafe {
-            enter_rpc_sql_counter(&raw const outer);
-            enter_rpc_sql_counter(&raw const inner);
-            exit_rpc_sql_counter(&raw const outer);
-            record_rpc_sql_statement(b"SELECT 4");
-            exit_rpc_sql_counter(&raw const inner);
-            record_rpc_sql_statement(b"SELECT 5");
-        }
+        enter_rpc_sql_counter(Arc::clone(&outer));
+        enter_rpc_sql_counter(Arc::clone(&inner));
+        exit_rpc_sql_counter(&outer);
+        record_rpc_sql_statement(b"SELECT 4");
+        exit_rpc_sql_counter(&inner);
+        record_rpc_sql_statement(b"SELECT 5");
         assert_eq!(outer.load(Ordering::Relaxed), 2);
         assert_eq!(inner.load(Ordering::Relaxed), 2);
     }

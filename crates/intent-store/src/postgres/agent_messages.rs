@@ -933,14 +933,18 @@ impl PgStore {
             .fetch_all(&mut *tx)
             .await
             .map_err(internal("get agent messages for replay failed"))?;
-        let messages: Vec<AgentMessage> =
+        let mut messages: Vec<AgentMessage> =
             rows.iter().map(map_message_row).collect::<Result<_>>()?;
         if messages.is_empty() {
             tx.commit().await.map_err(db)?;
             return Ok(messages);
         }
+        let index_by_id: HashMap<String, usize> = messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.id.clone(), i))
+            .collect();
         let mut after: i64 = 0;
-        let mut raw_rows: Vec<payload::RawPayloadRow> = Vec::new();
         loop {
             let rows = sqlx::query(
                 "SELECT row_seq, message_id, block_ordinal, kind, encoding, body \
@@ -961,23 +965,38 @@ impl PgStore {
             .await
             .map_err(internal("get replay payloads failed"))?;
             let page_len = rows.len();
-            raw_rows.reserve(page_len);
+            let mut page = Vec::with_capacity(page_len);
             for row in &rows {
                 after = col(row, "row_seq")?;
-                raw_rows.push(payload::RawPayloadRow {
-                    message_id: col(row, "message_id")?,
+                let message_id: String = col(row, "message_id")?;
+                let Some(&msg_idx) = index_by_id.get(&message_id) else {
+                    continue;
+                };
+                page.push(payload::RawReplayPageRow {
+                    msg_idx,
+                    message_id,
                     block_ordinal: col(row, "block_ordinal")?,
                     kind: col(row, "kind")?,
                     encoding: col(row, "encoding")?,
                     body: col(row, "body")?,
                 });
             }
+            drop(rows);
+            for decoded in payload::decode_replay_page(page, replay_chars).await? {
+                payload::splice_replay_preview(
+                    &mut messages[decoded.msg_idx].content,
+                    decoded.block_ordinal,
+                    &decoded.kind,
+                    &decoded.preview,
+                    replay_chars,
+                );
+            }
             if i64::try_from(page_len).unwrap_or(i64::MAX) < ROWS_PER_PAGE {
                 break;
             }
         }
         tx.commit().await.map_err(db)?;
-        payload::hydrate_replay_from_raw(messages, raw_rows, replay_chars).await
+        Ok(messages)
     }
 
     pub async fn compact_tool_payloads_before(

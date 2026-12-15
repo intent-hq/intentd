@@ -60,13 +60,14 @@
 //! increment per statement.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
-use tracing::Subscriber;
-use tracing_subscriber::filter::{LevelFilter, Targets};
-use tracing_subscriber::layer::{Context, Layer};
+use tracing::subscriber::Interest;
+use tracing::{Level, Metadata, Subscriber};
+use tracing_subscriber::layer::{Context, Filter, Layer};
 use tracing_subscriber::registry::LookupSpan;
 
 use intent_transport::router::{
@@ -226,12 +227,60 @@ fn per_method_statement_budget(method: &str) -> Option<u64> {
 /// Target the layer's own WARN events are emitted under.
 const WARN_TARGET: &str = "intentd::rpc_profile";
 
-/// Per-layer filter for [`RpcProfileLayer`]: enables only the router's
-/// `rpc_dispatch` span, independent of the output layers' `EnvFilter`. SQL
-/// statements are counted zero-alloc inside `intent-store`'s `sqlite3_trace_v2`
-/// hook instead of enabling `sqlx::query=TRACE` in production.
-pub fn profile_filter() -> Targets {
-    Targets::new().with_target(RPC_DISPATCH_SPAN_TARGET, LevelFilter::INFO)
+/// Per-layer filter for [`RpcProfileLayer`]:
+/// - rejects all events at callsite registration (`Interest::never()`), so
+///   `sqlx::query` DEBUG/TRACE events stay disabled in production unless
+///   requested by an output layer's `RUST_LOG`;
+/// - always enables the router's `rpc_dispatch` span (`INFO`);
+/// - enables child spans created inside an active `rpc_dispatch` span so
+///   `Filtered::on_enter`/`on_exit` still forward to [`RpcProfileLayer`] when
+///   `sqlx-sqlite` carries a child span onto its worker thread.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RpcProfileFilter;
+
+impl RpcProfileFilter {
+    fn is_rpc_dispatch_span(meta: &Metadata<'_>) -> bool {
+        meta.is_span()
+            && meta.target() == RPC_DISPATCH_SPAN_TARGET
+            && meta.name() == RPC_DISPATCH_SPAN_NAME
+            && *meta.level() <= Level::INFO
+    }
+}
+
+impl<S> Filter<S> for RpcProfileFilter
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn callsite_enabled(&self, meta: &'static Metadata<'static>) -> Interest {
+        // Reject events AND `tracing::enabled!` hints (`Kind::HINT`, where both
+        // `is_event()` and `is_span()` are false) so `sqlx::query` DEBUG/TRACE
+        // checks stay disabled unless requested by an output layer's `RUST_LOG`.
+        if !meta.is_span() {
+            return Interest::never();
+        }
+        if Self::is_rpc_dispatch_span(meta) {
+            return Interest::always();
+        }
+        Interest::sometimes()
+    }
+
+    fn enabled(&self, meta: &Metadata<'_>, cx: &Context<'_, S>) -> bool {
+        if !meta.is_span() {
+            return false;
+        }
+        if Self::is_rpc_dispatch_span(meta) {
+            return true;
+        }
+        cx.lookup_current().is_some_and(|span| {
+            span.scope()
+                .any(|ancestor| ancestor.extensions().get::<DispatchProfile>().is_some())
+        })
+    }
+}
+
+/// Per-layer filter for [`RpcProfileLayer`]. See [`RpcProfileFilter`].
+pub fn profile_filter() -> RpcProfileFilter {
+    RpcProfileFilter
 }
 
 /// Tracing layer that counts SQL statements and times each RPC dispatch,
@@ -323,9 +372,9 @@ struct DispatchProfile {
     /// attributable to a read shape (intent-hq/intent#5531). `None` when
     /// the handler recorded nothing; the field is then omitted.
     request_shape: Option<String>,
-    /// Heap-allocated counter with a stable address for the span's lifetime so
-    /// `on_enter`/`on_exit` can point `intent-store`'s TLS hook directly at it.
-    statements: Box<AtomicU64>,
+    /// Shared atomic counter held by the span and cloned into `intent-store`'s
+    /// TLS stack on `on_enter` so even forgotten span guards remain memory-safe.
+    statements: Arc<AtomicU64>,
     started: Instant,
     response_bytes: u64,
     encode_elapsed_ms: u64,
@@ -394,7 +443,7 @@ where
             span.extensions_mut().insert(DispatchProfile {
                 method,
                 request_shape: None,
-                statements: Box::new(AtomicU64::new(0)),
+                statements: Arc::new(AtomicU64::new(0)),
                 started: Instant::now(),
                 response_bytes: 0,
                 encode_elapsed_ms: 0,
@@ -417,12 +466,7 @@ where
         if let Some(span) = ctx.span(id) {
             for ancestor in span.scope() {
                 if let Some(profile) = ancestor.extensions().get::<DispatchProfile>() {
-                    // SAFETY: `profile.statements` is heap-allocated (`Box<AtomicU64>`)
-                    // and lives inside this span's extensions until `on_close`, which
-                    // cannot run until after every `on_exit` for this span completes.
-                    unsafe {
-                        intent_store::enter_rpc_sql_counter(&raw const *profile.statements);
-                    }
+                    intent_store::enter_rpc_sql_counter(Arc::clone(&profile.statements));
                     return;
                 }
             }
@@ -433,7 +477,7 @@ where
         if let Some(span) = ctx.span(id) {
             for ancestor in span.scope() {
                 if let Some(profile) = ancestor.extensions().get::<DispatchProfile>() {
-                    intent_store::exit_rpc_sql_counter(&raw const *profile.statements);
+                    intent_store::exit_rpc_sql_counter(&profile.statements);
                     return;
                 }
             }
@@ -1452,5 +1496,67 @@ mod tests {
             intent_store::record_rpc_sql_statement(b"COMMIT");
         });
         assert!(warns.is_empty(), "warns: {warns:?}");
+    }
+
+    #[test]
+    fn child_span_sql_is_counted_including_worker_thread_forwarding() {
+        let layer =
+            RpcProfileLayer::new(2, 2, Duration::from_secs(3600), Duration::from_secs(3600));
+        let warns = run_dispatch(layer, "workspace.get", || {
+            // Directly inside a non-rpc_dispatch child span (filtered by profile_filter).
+            let child = tracing::debug_span!(target: "intent_services::worker", "child_op");
+            let _child_guard = child.enter();
+            sqlx_event();
+
+            // Simulate sqlx-sqlite forwarding the child span to a dedicated worker thread.
+            let forwarded = tracing::Span::current();
+            let dispatch = tracing::dispatcher::get_default(Clone::clone);
+            std::thread::spawn(move || {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    let _worker_guard = forwarded.enter();
+                    sqlx_event();
+                    sqlx_event();
+                });
+            })
+            .join()
+            .expect("worker thread");
+        });
+        assert_eq!(warns.len(), 1, "expected budget warn, got: {warns:?}");
+        assert!(
+            warns[0].contains("statements=3"),
+            "expected all 3 statements inside child span to be counted: {warns:?}"
+        );
+    }
+
+    #[test]
+    fn forgotten_enter_guard_and_dropped_span_remain_memory_safe() {
+        // Run on a dedicated thread so forgetting the enter guard does not leave
+        // a leaked TLS entry on the test runner thread and also exercises thread
+        // teardown of the TLS `Arc<AtomicU64>`.
+        std::thread::spawn(|| {
+            let subscriber = tracing_subscriber::registry().with(
+                RpcProfileLayer::new(
+                    25,
+                    100,
+                    Duration::from_secs(3600),
+                    Duration::from_secs(3600),
+                )
+                .with_filter(profile_filter()),
+            );
+            tracing::subscriber::with_default(subscriber, || {
+                let span = tracing::info_span!(
+                    target: RPC_DISPATCH_SPAN_TARGET,
+                    "rpc_dispatch",
+                    method = "workspace.get",
+                );
+                let guard = span.enter();
+                std::mem::forget(guard);
+                drop(span);
+                // Must not UAF even though the span closed before exiting.
+                intent_store::record_rpc_sql_statement(b"SELECT 1");
+            });
+        })
+        .join()
+        .expect("forgotten guard thread must not panic");
     }
 }

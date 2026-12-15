@@ -545,20 +545,31 @@ pub(crate) async fn hydrate_messages_from_raw(
     }
 }
 
-fn apply_replay_payloads(
-    messages: &mut [AgentMessage],
-    raw_rows: Vec<RawPayloadRow>,
+/// One matched side-table row in a bounded replay page (already filtered to
+/// messages present in the replay transcript before reading `body`).
+pub(crate) struct RawReplayPageRow {
+    pub(crate) msg_idx: usize,
+    pub(crate) message_id: String,
+    pub(crate) block_ordinal: i64,
+    pub(crate) kind: String,
+    pub(crate) encoding: String,
+    pub(crate) body: Vec<u8>,
+}
+
+/// Decoded, bounded replay preview produced from one [`RawReplayPageRow`].
+pub(crate) struct DecodedReplayRow {
+    pub(crate) msg_idx: usize,
+    pub(crate) block_ordinal: i64,
+    pub(crate) kind: String,
+    pub(crate) preview: ReplayPreview,
+}
+
+fn decode_replay_page_sync(
+    page: Vec<RawReplayPageRow>,
     replay_chars: usize,
-) {
-    let index_by_id: HashMap<String, usize> = messages
-        .iter()
-        .enumerate()
-        .map(|(i, m)| (m.id.clone(), i))
-        .collect();
-    for row in raw_rows {
-        let Some(&idx) = index_by_id.get(&row.message_id) else {
-            continue;
-        };
+) -> Vec<DecodedReplayRow> {
+    let mut decoded = Vec::with_capacity(page.len());
+    for row in page {
         let preview = decode_body(&row.encoding, &row.body).and_then(|v| {
             if is_replay_kind(&row.kind) {
                 ReplayPreview::from_row_body(v)
@@ -567,13 +578,12 @@ fn apply_replay_payloads(
             }
         });
         match preview {
-            Ok(preview) => splice_replay_preview(
-                &mut messages[idx].content,
-                row.block_ordinal,
-                &row.kind,
-                &preview,
-                replay_chars,
-            ),
+            Ok(preview) => decoded.push(DecodedReplayRow {
+                msg_idx: row.msg_idx,
+                block_ordinal: row.block_ordinal,
+                kind: row.kind,
+                preview,
+            }),
             Err(e) => {
                 tracing::warn!(
                     message = %row.message_id,
@@ -585,30 +595,27 @@ fn apply_replay_payloads(
             }
         }
     }
+    decoded
 }
 
-/// Decode and splice fetched replay payload rows into `messages`, offloading
-/// CPU work to `spawn_blocking` once total compressed bytes exceed
-/// [`DECODE_OFFLOAD_THRESHOLD_BYTES`].
-pub(crate) async fn hydrate_replay_from_raw(
-    mut messages: Vec<AgentMessage>,
-    raw_rows: Vec<RawPayloadRow>,
+/// Decode and truncate one bounded page of replay payload rows into small
+/// [`ReplayPreview`] values, offloading CPU work to `spawn_blocking` when the
+/// page's compressed bytes exceed [`DECODE_OFFLOAD_THRESHOLD_BYTES`]. Consumes
+/// `page` so its raw `body` buffers are dropped before the next page is read.
+pub(crate) async fn decode_replay_page(
+    page: Vec<RawReplayPageRow>,
     replay_chars: usize,
-) -> Result<Vec<AgentMessage>> {
-    if raw_rows.is_empty() {
-        return Ok(messages);
+) -> Result<Vec<DecodedReplayRow>> {
+    if page.is_empty() {
+        return Ok(Vec::new());
     }
-    let total_bytes: usize = raw_rows.iter().map(|r| r.body.len()).sum();
+    let total_bytes: usize = page.iter().map(|r| r.body.len()).sum();
     if total_bytes > DECODE_OFFLOAD_THRESHOLD_BYTES {
-        tokio::task::spawn_blocking(move || {
-            apply_replay_payloads(&mut messages, raw_rows, replay_chars);
-            messages
-        })
-        .await
-        .map_err(|e| Error::Internal(format!("replay payload decode task failed: {e}")))
+        tokio::task::spawn_blocking(move || decode_replay_page_sync(page, replay_chars))
+            .await
+            .map_err(|e| Error::Internal(format!("replay payload decode task failed: {e}")))
     } else {
-        apply_replay_payloads(&mut messages, raw_rows, replay_chars);
-        Ok(messages)
+        Ok(decode_replay_page_sync(page, replay_chars))
     }
 }
 

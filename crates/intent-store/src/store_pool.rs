@@ -66,18 +66,19 @@ impl StorePool {
         if self.writes {
             intent_core::request_scope::record_write_opened();
         }
-        if let Some(conn) = self.pool.try_acquire() {
-            return Box::pin(std::future::ready(Ok(conn)));
-        }
-        if !self.owned {
-            return Box::pin(self.pool.acquire());
-        }
         let pool = self.pool.clone();
+        let owned = self.owned;
         // Caller cancellation drops only the JoinHandle. The task keeps the pool
         // owned until initialization completes. Internal SQLx timeout is separate:
         // owned pools install their SQLite destructor before blocking PRAGMAs.
         // Keep the wrapper future small in deeply nested service operations.
         Box::pin(async move {
+            if let Some(conn) = pool.try_acquire() {
+                return Ok(conn);
+            }
+            if !owned {
+                return pool.acquire().await;
+            }
             // request-scope: allow — awaited in place; acquires a pooled connection and writes nothing
             tokio::spawn(async move { pool.acquire().await })
                 .await
@@ -190,7 +191,7 @@ impl<'c> sqlx::Acquire<'c> for &'c StorePool {
     }
 
     fn begin(self) -> BoxFuture<'c, Result<Transaction<'c, Sqlite>, sqlx::Error>> {
-        Box::pin(async move { Transaction::begin(StorePool::acquire(self).await?, None).await })
+        Box::pin(async move { Transaction::begin(self.acquire_inner().await?, None).await })
     }
 }
 
@@ -504,6 +505,12 @@ mod tests {
         }
         assert!(store.read_pool().num_idle() >= 1);
         assert!(store.write_pool().num_idle() >= 1);
+
+        // Dropping an unpolled acquire() future must not eagerly check out a connection.
+        let idle_before = store.read_pool().num_idle();
+        let unpolled = store.read_pool().acquire();
+        assert_eq!(store.read_pool().num_idle(), idle_before);
+        drop(unpolled);
 
         // With an idle connection available, acquire() must resolve synchronously
         // on the first poll without spawning a tokio task.

@@ -7439,9 +7439,10 @@ impl Store {
     /// compacted it. Legacy inline-body blocks are returned as stored.
     ///
     /// Message SELECT and payload SELECT share one read snapshot like
-    /// [`Store::hydrate_message_payloads`]. Side rows are paged by rowid in
+    /// [`Store::get_agent_messages`]. Side rows are paged by rowid in
     /// small batches and each full body is decoded → stringified → truncated
-    /// as soon as it is read, so at most one page of full bodies is ever
+    /// as soon as it is read (offloaded to `spawn_blocking` when a page exceeds
+    /// the zlib threshold), so at most one page of full bodies is ever
     /// materialized at once — never the whole transcript's. Rows whose
     /// message is missing from the log (0109 staged rows) are skipped.
     ///
@@ -8567,12 +8568,17 @@ impl crate::SqliteStore {
             .fetch_all(&mut *tx)
             .await
             .map_err(|e| Error::Internal(format!("get agent messages for replay failed: {e}")))?;
-        let messages: Vec<AgentMessage> =
+        let mut messages: Vec<AgentMessage> =
             rows.iter().map(map_message_row).collect::<Result<_>>()?;
         if messages.is_empty() {
             drop(tx);
             return Ok(messages);
         }
+        let index_by_id: std::collections::HashMap<String, usize> = messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.id.clone(), i))
+            .collect();
         let page_sql = format!(
             "SELECT rowid AS rid, message_id, block_ordinal, kind, encoding, body \
              FROM agent_message_payload \
@@ -8584,7 +8590,6 @@ impl crate::SqliteStore {
             crate::message_payload::KIND_TOOL_RESULT_OUTPUT_REPLAY,
         );
         let mut after_rowid: i64 = 0;
-        let mut raw_rows: Vec<crate::message_payload::RawPayloadRow> = Vec::new();
         loop {
             let rows = sqlx::query(sqlx::AssertSqlSafe(page_sql.as_str()))
                 .bind(&agent_id.0)
@@ -8594,23 +8599,38 @@ impl crate::SqliteStore {
                 .await
                 .map_err(|e| Error::Internal(format!("get replay payloads failed: {e}")))?;
             let page_len = rows.len();
-            raw_rows.reserve(page_len);
+            let mut page = Vec::with_capacity(page_len);
             for row in &rows {
                 after_rowid = col(row, "rid")?;
-                raw_rows.push(crate::message_payload::RawPayloadRow {
-                    message_id: col(row, "message_id")?,
+                let message_id: String = col(row, "message_id")?;
+                let Some(&msg_idx) = index_by_id.get(&message_id) else {
+                    continue;
+                };
+                page.push(crate::message_payload::RawReplayPageRow {
+                    msg_idx,
+                    message_id,
                     block_ordinal: col(row, "block_ordinal")?,
                     kind: col(row, "kind")?,
                     encoding: col(row, "encoding")?,
                     body: col(row, "body")?,
                 });
             }
+            drop(rows);
+            for decoded in crate::message_payload::decode_replay_page(page, replay_chars).await? {
+                crate::message_payload::splice_replay_preview(
+                    &mut messages[decoded.msg_idx].content,
+                    decoded.block_ordinal,
+                    &decoded.kind,
+                    &decoded.preview,
+                    replay_chars,
+                );
+            }
             if i64::try_from(page_len).unwrap_or(i64::MAX) < ROWS_PER_PAGE {
                 break;
             }
         }
         drop(tx);
-        crate::message_payload::hydrate_replay_from_raw(messages, raw_rows, replay_chars).await
+        Ok(messages)
     }
 
     pub async fn compact_tool_payloads_before(
