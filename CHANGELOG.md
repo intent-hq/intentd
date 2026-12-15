@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.474] - 2026-12-15
+
+### 🚀 Features
+
+- *(router)* Add intentd-router holder-sticky TLS/WebSocket router ([#4492](https://github.com/intent-hq/intentd/pull/4492))
+
+
 ## [0.11.473] - 2026-12-15
 
 ### 🚀 Features
