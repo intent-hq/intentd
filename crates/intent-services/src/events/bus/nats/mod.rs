@@ -14,7 +14,7 @@
 //! replica that claimed its tenant keeps serving beside the new owner)
 //! hand each other their envelopes in process, numbered as on the wire.
 //!
-//! Behind the `nats` feature, which only `intentd-orchestrator` turns on:
+//! Behind the `nats` feature, which only `intentd-server` turns on:
 //! the desktop daemon never links the client.
 mod wire;
 
@@ -250,7 +250,7 @@ impl NatsLink {
         let events = Arc::downgrade(&fabrics);
         let state = Arc::clone(&state_tx);
         options = options
-            .name(format!("intentd-orchestrator {origin}"))
+            .name(format!("intentd-server {origin}"))
             .no_echo()
             .retry_on_initial_connect()
             .require_tls(config.require_tls)
@@ -678,7 +678,7 @@ async fn publish(mut rx: mpsc::Receiver<Outbound>, sender: Sender) {
             sibling.receive(
                 &origin,
                 out.oseq,
-                RemoteBody::Event(Box::new(event.clone()), *link),
+                RemoteBody::Event(Box::new((**event).clone()), *link),
             );
         }
         if !*connected.borrow() {

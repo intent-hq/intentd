@@ -2439,7 +2439,7 @@ dependencies = [
 
 [[package]]
 name = "intent-acp"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "agent-client-protocol",
  "ctor",
@@ -2468,7 +2468,7 @@ dependencies = [
 
 [[package]]
 name = "intent-app"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "intent-context"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "async-trait",
  "ctor",
@@ -2507,7 +2507,7 @@ dependencies = [
 
 [[package]]
 name = "intent-core"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "async-trait",
  "ctor",
@@ -2531,7 +2531,7 @@ dependencies = [
 
 [[package]]
 name = "intent-git"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "ctor",
  "git2",
@@ -2554,7 +2554,7 @@ dependencies = [
 
 [[package]]
 name = "intent-js"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "intentd-test-support",
  "rquickjs",
@@ -2565,7 +2565,7 @@ dependencies = [
 
 [[package]]
 name = "intent-linear"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "async-trait",
  "intent-core",
@@ -2579,7 +2579,7 @@ dependencies = [
 
 [[package]]
 name = "intent-node-connections"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "base64 0.23.1",
  "git2",
@@ -2602,7 +2602,7 @@ dependencies = [
 
 [[package]]
 name = "intent-node-link"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "futures-util",
  "getrandom 0.4.3",
@@ -2627,7 +2627,7 @@ dependencies = [
 
 [[package]]
 name = "intent-nodes"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -2651,7 +2651,7 @@ dependencies = [
 
 [[package]]
 name = "intent-providers"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "ctor",
  "intent-core",
@@ -2664,7 +2664,7 @@ dependencies = [
 
 [[package]]
 name = "intent-pty"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "anyhow",
  "intent-core",
@@ -2679,7 +2679,7 @@ dependencies = [
 
 [[package]]
 name = "intent-search"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "globset",
  "grep",
@@ -2692,7 +2692,7 @@ dependencies = [
 
 [[package]]
 name = "intent-sentry"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "async-trait",
  "reqwest 0.12.28",
@@ -2703,7 +2703,7 @@ dependencies = [
 
 [[package]]
 name = "intent-services"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "aho-corasick",
  "async-nats",
@@ -2767,7 +2767,7 @@ dependencies = [
 
 [[package]]
 name = "intent-sourcecontrol"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2794,7 +2794,7 @@ dependencies = [
 
 [[package]]
 name = "intent-store"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "async-stream",
  "base64 0.23.1",
@@ -2829,7 +2829,7 @@ dependencies = [
 
 [[package]]
 name = "intent-svc-remote"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "base64 0.23.1",
  "git2",
@@ -2860,7 +2860,7 @@ dependencies = [
 
 [[package]]
 name = "intent-svc-runtime"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2893,7 +2893,7 @@ dependencies = [
 
 [[package]]
 name = "intent-svc-transfer"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "base64 0.23.1",
  "git2",
@@ -2927,7 +2927,7 @@ dependencies = [
 
 [[package]]
 name = "intent-transport"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "base64 0.23.1",
  "ctor",
@@ -2986,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "intentd"
-version = "0.11.461"
+version = "0.11.474"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3017,6 +3017,7 @@ dependencies = [
  "intentd-sitter",
  "intentd-test-support",
  "libc",
+ "mimalloc",
  "nix 0.32.0",
  "openssl-sys",
  "portable-pty",
@@ -3043,7 +3044,33 @@ dependencies = [
 ]
 
 [[package]]
-name = "intentd-orchestrator"
+name = "intentd-router"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "futures-util",
+ "intent-core",
+ "intent-store",
+ "intent-transport",
+ "intentd-test-support",
+ "nix 0.32.0",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "intentd-server"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
@@ -3058,6 +3085,7 @@ dependencies = [
  "intent-transport",
  "intentd-test-support",
  "nix 0.32.0",
+ "rcgen",
  "regex",
  "rustls",
  "rustls-pki-types",
@@ -3319,6 +3347,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "libredox"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3472,6 +3509,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
 ]
 
 [[package]]

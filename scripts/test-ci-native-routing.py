@@ -57,14 +57,14 @@ REQUIRED = {
     "pull_request": ALWAYS_REQUIRED | WINDOWS_LINT_JOBS | MACOS_LINT_JOBS | {
         "pr-static", "monorepo-consumer-checks", "check-lint", "check-contracts",
         "coverage-changed", "release-scripts",
-        "store-postgres-backend", "store-postgres-orchestrator", "store-postgres-clippy",
+        "store-postgres-backend", "store-postgres-server", "store-postgres-clippy",
         "passkey", "release-build",
     },
     "merge_group": ALWAYS_REQUIRED | RUNTIME | WINDOWS_LINT_JOBS | MACOS_LINT_JOBS | {
         "cache-smoke", "daemon-lifecycle", "check-lint", "check-contracts",
         "gitlab-fixtures", "build", "coverage-e2e", "coverage-all", "coverage-all-report",
         "monorepo-consumer-checks",
-        "store-postgres-backend", "store-postgres-orchestrator", "store-postgres-clippy",
+        "store-postgres-backend", "store-postgres-server", "store-postgres-clippy",
         "passkey",
     },
     "push": ALWAYS_REQUIRED | RUNTIME | WINDOWS_JOBS | {"build"},
@@ -75,7 +75,7 @@ PR_METADATA = {"pr-title", "docs-pr-scope", "conflict-markers"}
 FAST_PATH_SKIPS = {
     "check-lint", "check-contracts", "windows-cross-lint", "macos-cross-lint",
     "coverage-changed",
-    "store-postgres-backend", "store-postgres-orchestrator", "store-postgres-clippy",
+    "store-postgres-backend", "store-postgres-server", "store-postgres-clippy",
     "passkey", "release-build",
 }
 # release-scripts tests only scripts/ and .github/, which a release-metadata
@@ -781,6 +781,7 @@ def gitlab_errors(workflow):
 
 WORKSPACE_CLIPPY = "./scripts/ci-lld-retry.sh cargo clippy --workspace --all-targets -- -D warnings"
 FIXTURE_CLIPPY = "./scripts/ci-lld-retry.sh cargo clippy -p intentd --tests --features repository-test-fixtures -- -D warnings"
+SERVICES_STANDALONE_CLIPPY = "./scripts/ci-lld-retry.sh cargo clippy --no-deps -p intent-services --all-targets -- -D warnings"
 
 
 def fixture_clippy_errors(workflow):
@@ -788,9 +789,12 @@ def fixture_clippy_errors(workflow):
     if not step:
         return ["missing check-lint job Clippy step"]
     errors = []
-    # Exact lines: any `set +e` or `|| true` would let the first pass fail silently.
-    if step.get("run", "").splitlines() != [WORKSPACE_CLIPPY, FIXTURE_CLIPPY]:
-        errors.append("Clippy must lint the workspace, then intentd tests with repository-test-fixtures, denying warnings")
+    # Exact lines: any `set +e` or `|| true` would let an earlier pass fail silently.
+    if step.get("run", "").splitlines() != [WORKSPACE_CLIPPY, FIXTURE_CLIPPY, SERVICES_STANDALONE_CLIPPY]:
+        errors.append(
+            "Clippy must lint the workspace, intentd tests with repository-test-fixtures, "
+            "and standalone intent-services without test-hooks, denying warnings"
+        )
     if "shell" in step or workflow["jobs"]["check-lint"].get("defaults") or workflow.get("defaults"):
         errors.append("Clippy must keep the default fail-fast bash shell")
     if "if" in step or step.get("continue-on-error") or workflow["jobs"]["check-lint"].get("continue-on-error"):
@@ -1716,6 +1720,25 @@ class NativeRoutingTests(unittest.TestCase):
             "no-feature": lambda w: clippy(w).__setitem__("run", clippy(w)["run"].replace(" --features repository-test-fixtures", "")),
             "warnings": lambda w: clippy(w).__setitem__("run", clippy(w)["run"].replace(FIXTURE_CLIPPY, FIXTURE_CLIPPY.removesuffix(" -- -D warnings"))),
             "commented": lambda w: clippy(w).__setitem__("run", clippy(w)["run"].replace(FIXTURE_CLIPPY, "# " + FIXTURE_CLIPPY)),
+            "drop-standalone-services": lambda w: clippy(w).__setitem__("run", clippy(w)["run"].replace(SERVICES_STANDALONE_CLIPPY, "")),
+            "standalone-with-test-hooks": lambda w: clippy(w).__setitem__(
+                "run",
+                clippy(w)["run"].replace(
+                    SERVICES_STANDALONE_CLIPPY,
+                    SERVICES_STANDALONE_CLIPPY.replace(" -- -D warnings", " --features test-hooks -- -D warnings"),
+                ),
+            ),
+            "standalone-warnings": lambda w: clippy(w).__setitem__(
+                "run",
+                clippy(w)["run"].replace(
+                    SERVICES_STANDALONE_CLIPPY,
+                    SERVICES_STANDALONE_CLIPPY.removesuffix(" -- -D warnings"),
+                ),
+            ),
+            "standalone-commented": lambda w: clippy(w).__setitem__(
+                "run",
+                clippy(w)["run"].replace(SERVICES_STANDALONE_CLIPPY, "# " + SERVICES_STANDALONE_CLIPPY),
+            ),
             "queue-only": lambda w: clippy(w).__setitem__("if", "github.event_name == 'merge_group'"),
             "optional": lambda w: clippy(w).__setitem__("continue-on-error", True),
             "drop-workspace": lambda w: clippy(w).__setitem__("run", FIXTURE_CLIPPY + "\n"),

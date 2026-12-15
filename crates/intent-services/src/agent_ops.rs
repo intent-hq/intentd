@@ -1600,17 +1600,27 @@ fn resolve_delegate_reasoning_effort(
 ///    resolution bottomed out at the first registered provider (auggie),
 ///    silently spawning a binary that may not be installed. Resolution that
 ///    falls through entirely now fails loudly at the front door instead.
+///
+/// When `placed` is `true`, the child's provider runs on a remote machine, so
+/// `ensure_selectable_provider` still runs while the local-host
+/// `ensure_provider_available_for` check is skipped (remote admission checks
+/// the target machine's reported capabilities instead).
 fn resolve_delegate_provider(
     services: &Services,
     specialist: Option<&str>,
     workspace_path: Option<&Path>,
     inherited: Option<&str>,
+    placed: bool,
 ) -> Result<Option<String>> {
     let settings = services.effective_settings();
 
-    if let Some(provider) =
-        resolve_specialist_provider(services, "agent.delegate", specialist, workspace_path)?
-    {
+    if let Some(provider) = resolve_specialist_provider(
+        services,
+        "agent.delegate",
+        specialist,
+        workspace_path,
+        placed,
+    )? {
         return Ok(Some(provider));
     }
 
@@ -1623,7 +1633,9 @@ fn resolve_delegate_provider(
     match crate::agent_session::derived_default_provider(&settings) {
         Some(derived) => {
             services.ensure_selectable_provider("agent.delegate", &derived)?;
-            services.ensure_provider_available_for("agent.delegate", &derived, &settings)?;
+            if !placed {
+                services.ensure_provider_available_for("agent.delegate", &derived, &settings)?;
+            }
             Ok(Some(derived))
         }
         None => Err(crate::agent_session::no_default_provider_error(
@@ -1636,11 +1648,16 @@ fn resolve_delegate_provider(
 /// and delegate before model resolution; an absent pin leaves each caller's
 /// existing settings-default behavior intact. Call on the blocking pool:
 /// specialist resolution walks the project > user > bundled directories.
+///
+/// When `placed` is `true`, the child's provider runs on a remote machine, so
+/// local-host `ensure_provider_available_for` is skipped while
+/// `ensure_selectable_provider` still runs.
 fn resolve_specialist_provider(
     services: &Services,
     method: &str,
     specialist: Option<&str>,
     workspace_path: Option<&Path>,
+    placed: bool,
 ) -> Result<Option<String>> {
     let provider = specialist.and_then(|id| {
         services
@@ -1649,7 +1666,13 @@ fn resolve_specialist_provider(
     });
     if let Some(provider) = provider.as_deref() {
         services.ensure_selectable_provider(method, provider)?;
-        services.ensure_provider_available_for(method, provider, &services.effective_settings())?;
+        if !placed {
+            services.ensure_provider_available_for(
+                method,
+                provider,
+                &services.effective_settings(),
+            )?;
+        }
     }
     Ok(provider)
 }
@@ -4476,18 +4499,18 @@ fn project_lite_from_projection(
 /// `hasUnresolvedToolUse` content-block branch: a tool call that has been
 /// emitted but whose result block has not yet been appended is "unresolved"
 /// (the agent is blocked awaiting the tool).
-fn has_unresolved_tool_use(blocks: &[Value]) -> bool {
+pub(crate) fn has_unresolved_tool_use(blocks: &[Value]) -> bool {
+    let resolved: HashSet<&str> = blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .filter_map(|b| b.get("tool_use_id").and_then(Value::as_str))
+        .collect();
     blocks.iter().any(|block| {
-        if block.get("type").and_then(Value::as_str) != Some("tool_use") {
-            return false;
-        }
-        let Some(id) = block.get("toolCallId").and_then(Value::as_str) else {
-            return false;
-        };
-        !blocks.iter().any(|candidate| {
-            candidate.get("type").and_then(Value::as_str) == Some("tool_result")
-                && candidate.get("tool_use_id").and_then(Value::as_str) == Some(id)
-        })
+        block.get("type").and_then(Value::as_str) == Some("tool_use")
+            && block
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !resolved.contains(id))
     })
 }
 
@@ -4496,7 +4519,7 @@ fn has_unresolved_tool_use(blocks: &[Value]) -> bool {
 /// from a message before serving it. Pre-fix daemons persisted this malformed
 /// pair when an interrupt landed mid-tool-call; the FE conversation load chokes
 /// on the empty name. Messages without such blocks pass through unchanged.
-fn is_anonymous_tool_use_block(b: &Value) -> bool {
+pub(crate) fn is_anonymous_tool_use_block(b: &Value) -> bool {
     b.get("type").and_then(Value::as_str) == Some("tool_use")
         && b.get("name")
             .and_then(Value::as_str)
@@ -4594,7 +4617,7 @@ fn degrade_legacy_file_blocks(mut message: AgentMessage) -> AgentMessage {
 
 /// Classification only for withholding: persisted metadata never grants access.
 /// These general read/event routes have no original monitor delivery receipt.
-fn is_qualified_monitor_metadata(metadata: Option<&Value>) -> bool {
+pub(crate) fn is_qualified_monitor_metadata(metadata: Option<&Value>) -> bool {
     metadata.is_some_and(|metadata| {
         metadata["type"] == "pr_monitor_wake"
             && (metadata.get("resource").is_some() || metadata.get("availability").is_some())
@@ -5305,30 +5328,59 @@ impl Services {
         if session.harness_features.is_none() {
             session.harness_features = self.current_agent_features_snapshot();
         }
-        let (is_responding, is_waiting_on_tool, is_waiting_for_other_agents, waiting_for_agent_ids) =
-            self.agent_activity_flags_for(&session);
-        let (turn_in_flight, last_stream_activity_at) =
-            self.live_turn_liveness_for(&session, is_responding);
+        let terminal = matches!(
+            session.status,
+            AgentStatus::Completed | AgentStatus::Error | AgentStatus::Deleted
+        );
+        // Coalesce the three live-turn reads (`has_unresolved_tool`,
+        // `last_activity_at`, `text_blocks` + `final_text_block_open`) into a
+        // single per-agent slot lock acquisition per responding agent.
+        let (
+            is_responding,
+            is_waiting_on_tool,
+            is_waiting_for_other_agents,
+            waiting_for_agent_ids,
+            turn_in_flight,
+            last_stream_activity_at,
+            live_overlay,
+        ) = if terminal {
+            (false, false, false, Vec::new(), false, None, None)
+        } else {
+            let is_responding = self.agent_is_busy(session.id.clone());
+            let live_proj = if is_responding {
+                self.live_turn_lite_projection(&session.id)
+            } else {
+                None
+            };
+            let (is_waiting_on_tool, turn_in_flight, last_stream_activity_at, live_overlay) =
+                match live_proj {
+                    Some(proj) => (
+                        proj.has_unresolved_tool,
+                        true,
+                        Some(proj.last_activity_at),
+                        Some(live_response_and_digest_from_blocks(
+                            &proj.text_blocks,
+                            proj.final_text_block_open,
+                        )),
+                    ),
+                    None => (false, false, None, None),
+                };
+            let (is_waiting_for_other_agents, waiting_for_agent_ids) =
+                self.waiting_for_other_agents_for(&session.id);
+            (
+                is_responding,
+                is_waiting_on_tool,
+                is_waiting_for_other_agents,
+                waiting_for_agent_ids,
+                turn_in_flight,
+                last_stream_activity_at,
+                live_overlay,
+            )
+        };
         // monorepo#940: derived on emit (never persisted) so a client
         // rehydrating via agent.list/agent.get after the failure event still
         // sees the corrupted flag.
         let session_corrupted = self.session_poisoned(&session);
-        // Live-turn overlay: while a worker is draining an in-flight turn,
-        // derive `lastAgentResponse`/`digest` from the live slot's streamed
-        // text blocks so `agent.get`/`agent.list` track the
-        // turn instead of staying pinned on the previous turn's persisted
-        // preview. The live variant clips the trailing partial line only
-        // while the final text block is still streaming; a final block
-        // closed by a tool-call boundary surfaces its last line unclipped.
-        // Per-field: a turn that has streamed no completed line yet (or no
-        // digest yet) yields `None` for that field and the persisted-preview
-        // value is kept.
-        let live_overlay = if is_responding {
-            self.live_turn_text_blocks(&session.id)
-                .map(|(blocks, open)| live_response_and_digest_from_blocks(&blocks, open))
-        } else {
-            None
-        };
         // Delete grace window (§5.5): overlay the pending-deletion deadline
         // from the in-memory registry (O(1) map lookup, never persisted).
         let pending_delete_at = self.pending_agent_deletes.deadline(&crate::delete_grace::PendingDeleteSubject::Agent { workspace_id: session.workspace_id.clone(), agent_id: session.id.clone() }).unwrap_or_else(|error| {
@@ -5462,7 +5514,18 @@ impl Services {
         }
         let is_responding = self.agent_is_busy(session.id.clone());
         let is_waiting_on_tool = is_responding && self.live_turn_has_unresolved_tool(&session.id);
-        let watches = self.waiting_watches_for_parent(&session.id);
+        let (is_waiting_for_other_agents, waiting_for_agent_ids) =
+            self.waiting_for_other_agents_for(&session.id);
+        (
+            is_responding,
+            is_waiting_on_tool,
+            is_waiting_for_other_agents,
+            waiting_for_agent_ids,
+        )
+    }
+
+    fn waiting_for_other_agents_for(&self, agent_id: &AgentId) -> (bool, Vec<AgentId>) {
+        let watches = self.waiting_watches_for_parent(agent_id);
         // Distinct child ids in registration order — a parent can register
         // multiple watches against the same child (e.g. successive `immediate`
         // delegates), but the FE only wants each waiting-on agent once.
@@ -5473,19 +5536,13 @@ impl Services {
             }
         }
         let is_waiting_for_other_agents = !waiting_for_agent_ids.is_empty();
-        (
-            is_responding,
-            is_waiting_on_tool,
-            is_waiting_for_other_agents,
-            waiting_for_agent_ids,
-        )
+        (is_waiting_for_other_agents, waiting_for_agent_ids)
     }
 
     /// Whether the agent's in-flight live turn (if any) is blocked on an
     /// unresolved tool call. `false` when no turn is streaming.
     fn live_turn_has_unresolved_tool(&self, agent_id: &AgentId) -> bool {
-        self.live_turn(agent_id)
-            .is_some_and(|live| has_unresolved_tool_use(&live.blocks))
+        self.live_turn_has_unresolved_tool_flag(agent_id)
     }
 
     /// Turn-liveness for `session` (STAB-125): `(turnInFlight,
@@ -6131,28 +6188,64 @@ impl Services {
                 m
             }
             // In-progress fallback (monorepo#3647): an unpersisted id that
-            // matches the live-turn slot's in-flight message resolves from
-            // the slot's streamed blocks, so blocks slim-truncated on the
-            // `includeInProgress` tail row hydrate mid-turn too.
-            None => match self
-                .live_turn(&agent_id)
-                .filter(|l| l.message_id == message_id)
-            {
-                Some(live) => AgentMessage {
-                    id: live.message_id,
+            // matches the live-turn slot's in-flight message resolves ONLY the
+            // target block from the slot (without cloning sibling blocks), so
+            // blocks slim-truncated on the `includeInProgress` tail row hydrate
+            // mid-turn too.
+            None => match self.live_turn_message_block(&agent_id, &message_id, &block_id) {
+                crate::agent_session::LiveTurnBlockLookup::Found {
+                    block,
+                    last_activity_at,
+                    is_qualified_monitor: false,
+                } => AgentMessage {
+                    id: message_id.clone(),
                     agent_id: agent_id.clone(),
                     seq: i64::MAX,
                     role: "assistant".to_string(),
-                    content: Value::Array(live.blocks),
+                    content: Value::Array(vec![block]),
                     metadata: None,
                     app_message_id: None,
                     author: None,
-                    created_at: live.last_activity_at,
+                    created_at: last_activity_at,
                 },
-                None => {
+                crate::agent_session::LiveTurnBlockLookup::BlockNotFound {
+                    is_qualified_monitor: false,
+                } => {
+                    return Err(Error::InvalidParams(format!(
+                        "unknown block id: {block_id}"
+                    )));
+                }
+                crate::agent_session::LiveTurnBlockLookup::Found {
+                    is_qualified_monitor: true,
+                    ..
+                }
+                | crate::agent_session::LiveTurnBlockLookup::BlockNotFound {
+                    is_qualified_monitor: true,
+                } => match self
+                    .live_turn(&agent_id)
+                    .filter(|l| l.message_id == message_id)
+                {
+                    Some(live) => AgentMessage {
+                        id: live.message_id,
+                        agent_id: agent_id.clone(),
+                        seq: i64::MAX,
+                        role: "assistant".to_string(),
+                        content: Value::Array(live.blocks),
+                        metadata: None,
+                        app_message_id: None,
+                        author: None,
+                        created_at: live.last_activity_at,
+                    },
+                    None => {
+                        return Err(Error::InvalidParams(format!(
+                            "unknown message id: {message_id}"
+                        )));
+                    }
+                },
+                crate::agent_session::LiveTurnBlockLookup::NoMatchingTurn => {
                     return Err(Error::InvalidParams(format!(
                         "unknown message id: {message_id}"
-                    )))
+                    )));
                 }
             },
         };
@@ -8031,6 +8124,21 @@ impl Services {
         // every other effective provider. Persist the effective pin so
         // spawn and previews use the same pair; reject unusable pins here,
         // before even workspace.create's workspace row can be written.
+        // A child placed on another machine (explicitly, inherited from a
+        // remote parent, or on an orchestrator that cannot run agents locally)
+        // runs its provider there: this backend's installation and sign-in say
+        // nothing about it, and remote admission checks the machine's report
+        // instead.
+        let placed_remotely = match placement.as_ref() {
+            Some(p) => !p.runs_on_backend().unwrap_or(true),
+            None => {
+                !self.may_run_agents_locally()
+                    || self
+                        .inherited_placement(parent_agent_id.as_ref())
+                        .await?
+                        .is_some()
+            }
+        };
         let provider = if provider.is_none() && model.is_none() && specialist.is_some() {
             let services = self.clone();
             let specialist = specialist.clone();
@@ -8041,6 +8149,7 @@ impl Services {
                     method,
                     specialist.as_deref(),
                     spec_wp.as_deref(),
+                    placed_remotely,
                 )
             })
             .await
@@ -8053,11 +8162,6 @@ impl Services {
         // A sub-agent created without a provider (and without a specialist
         // pin) inherits its creator's provider ahead of the settings default
         // (intent-hq/intent#8479).
-        // A child placed on another machine keeps the existing resolution:
-        // this backend's install and sign-in say nothing about that machine.
-        let placed_remotely = placement
-            .as_ref()
-            .is_some_and(|p| !p.runs_on_backend().unwrap_or(true));
         let provider = match (provider, &parent_agent_id) {
             (None, Some(parent)) if !placed_remotely => {
                 self.inheritable_parent_provider(method, parent, model.as_deref())
@@ -15299,7 +15403,8 @@ impl Services {
                 "agent.delegate: a remote agent's sub-agents run on its machine, so isolation does not apply".to_string(),
             ));
         }
-        let placed = inherits || explicit_remote;
+        let placed =
+            inherits || explicit_remote || (any_unplaced && !self.may_run_agents_locally());
         // `isolation` keeps unplaced tasks on this backend: they never walk
         // the ordered machine list (nodes.md "Batch placement").
         let mut input = input;
@@ -15563,6 +15668,7 @@ impl Services {
                         specialist_param.as_deref(),
                         ws_path.as_deref(),
                         inherited_provider.as_deref(),
+                        placed,
                     )?
                 } else {
                     // An explicit model keeps the parent's provider only when
@@ -24746,6 +24852,9 @@ impl Services {
         if let Some(park) = &self.interrupted_resume_park {
             park.pause().await;
         }
+        self.feature_remote_launch_port()
+            .prepare_interrupted_resume(self, agent_id)
+            .await;
         let send_result = match self.agent_manager() {
             Some(manager) => {
                 let interrupt_priority = interrupted.reason.as_deref()

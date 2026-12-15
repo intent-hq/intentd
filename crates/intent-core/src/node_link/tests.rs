@@ -171,22 +171,9 @@ fn capabilities() -> MachineCapabilities {
             host_memory_short: None,
         },
         providers: vec![
-            ProviderCapability {
-                id: "claude".into(),
-                visible: true,
-                status: ProviderStatus::SignedIn,
-                models: vec!["opus".into(), "sonnet".into()],
-                model_labels: std::collections::BTreeMap::new(),
-                models_stale: false,
-            },
-            ProviderCapability {
-                id: "codex".into(),
-                visible: true,
-                status: ProviderStatus::CliMissing,
-                models: vec![],
-                model_labels: std::collections::BTreeMap::new(),
-                models_stale: true,
-            },
+            ProviderCapability::new("claude", ProviderStatus::SignedIn, ["opus", "sonnet"]),
+            ProviderCapability::new("codex", ProviderStatus::CliMissing, Vec::<String>::new())
+                .with_models_stale(true),
         ],
         disabled_providers: vec![],
         observed_at: "2026-10-30T00:00:00Z".into(),
@@ -220,6 +207,26 @@ fn the_capabilities_report_matches_the_documented_shape() {
         serde_json::from_value::<MachineCapabilities>(canonical).unwrap(),
         capabilities()
     );
+    let mut with_efforts = capabilities();
+    with_efforts.providers[0].model_effort_levels.insert(
+        "opus".into(),
+        vec!["low".into(), "medium".into(), "high".into()],
+    );
+    let serialized = serde_json::to_value(&with_efforts).unwrap();
+    assert_eq!(
+        serialized["providers"][0]["modelEffortLevels"],
+        json!({ "opus": ["low", "medium", "high"] })
+    );
+    assert!(
+        serialized["providers"][1]
+            .get("modelEffortLevels")
+            .is_none(),
+        "empty modelEffortLevels is omitted"
+    );
+    assert_eq!(
+        serde_json::from_value::<MachineCapabilities>(serialized).unwrap(),
+        with_efforts
+    );
     let mut unlimited = capabilities();
     unlimited.capacity.memory_budget_bytes = None;
     let value = serde_json::to_value(&unlimited).unwrap();
@@ -231,6 +238,29 @@ fn the_capabilities_report_matches_the_documented_shape() {
         serde_json::from_value::<MachineCapabilities>(value).unwrap(),
         unlimited
     );
+}
+
+#[test]
+fn provider_capability_constructor_and_helpers_populate_expected_fields() {
+    let from_slice: &[&str] = &["opus", "sonnet"];
+    let cap = ProviderCapability::new("claude", ProviderStatus::SignedIn, from_slice);
+    assert_eq!(cap.id, "claude");
+    assert!(cap.visible);
+    assert_eq!(cap.status, ProviderStatus::SignedIn);
+    assert_eq!(cap.models, vec!["opus".to_owned(), "sonnet".to_owned()]);
+    assert!(cap.model_labels.is_empty());
+    assert!(cap.model_effort_levels.is_empty());
+    assert!(!cap.models_stale);
+
+    let customized =
+        ProviderCapability::new("codex", ProviderStatus::CliMissing, Vec::<String>::new())
+            .with_visible(false)
+            .with_models_stale(true);
+    assert_eq!(customized.id, "codex");
+    assert!(!customized.visible);
+    assert_eq!(customized.status, ProviderStatus::CliMissing);
+    assert!(customized.models.is_empty());
+    assert!(customized.models_stale);
 }
 
 /// `disabledProviders` names the providers switched off in the machine's

@@ -104,6 +104,9 @@ mod comment_repo;
 mod completion_wake_delivery_repo;
 mod completion_watch_repo;
 mod connection_tracking;
+pub use connection_tracking::{
+    enter_rpc_sql_counter, exit_rpc_sql_counter, record_rpc_sql_statement,
+};
 mod context_usage_repo;
 mod daemon_ownership;
 pub use agent_counts_repo::AgentCounts;
@@ -267,11 +270,11 @@ pub use agent_repo::{
     AgentUsageCellRow, AttentionRequestState, ChildAgentCounts, MessageFtsMatch, MetadataEdit,
     MonitorMessageProvenance, PreparedMonitorMessage, PrunedToolField, PrunedToolPayload,
     ReplaceMessage, ReviewContextEnrollment, ReviewContextEnrollmentIntent, ReviewContextOwnerKey,
-    SessionMessageProjection, UsageMessageOrigin, UserMessageIndexItem, UserMessageIndexPage,
-    UserMessageIndexPageRequest, AGENT_RESUME_JOB_KIND, AGENT_RESUME_KEYED_KIND,
-    ANTIGRAVITY_WORKSPACE_API_REF_PENDING_METADATA_KEY, CREATED_BY_PRINCIPAL_METADATA_KEY,
-    DAEMON_OWNED_METADATA_KEYS, MANUAL_CHOICE_METADATA_KEY, PROJECTION_TEXT_BLOCK_CAP,
-    PROVIDER_RETURN_METADATA_KEY,
+    SessionMessageProjection, StaleInFlightAgentSession, UsageMessageOrigin, UserMessageIndexItem,
+    UserMessageIndexPage, UserMessageIndexPageRequest, AGENT_RESUME_JOB_KIND,
+    AGENT_RESUME_KEYED_KIND, ANTIGRAVITY_WORKSPACE_API_REF_PENDING_METADATA_KEY,
+    CREATED_BY_PRINCIPAL_METADATA_KEY, DAEMON_OWNED_METADATA_KEYS, MANUAL_CHOICE_METADATA_KEY,
+    PROJECTION_TEXT_BLOCK_CAP, PROVIDER_RETURN_METADATA_KEY,
 };
 pub use attachment_repo::{AttachmentIdempotencyBinding, AttachmentRecord};
 pub use completion_watch_repo::{
@@ -285,7 +288,8 @@ pub use diffs_repo::NewDiff;
 pub use discussion_activity_repo::DiscussionActivityReceipt;
 pub use discussion_agent_repo::DiscussionDelivery;
 pub use event_repo::{
-    CommittedEvents, EventLink, EventQuery, EventSeq, NewEvent, NoHandOff, TxEvents,
+    CommittedEvents, EventLink, EventQuery, EventSearchCursor, EventSearchPage, EventSearchRow,
+    EventSeq, NewEvent, NoHandOff, TxEvents,
 };
 pub use event_subscription_repo::PersistedEventSubscription;
 pub use executor_repo::ExecutorRevocation;
@@ -340,7 +344,8 @@ pub use usage_rate_repo::{UsageRateDelta, UsageRateRow};
 pub use usage_stats_repo::{LocalStamp, UsageStatsDelta, UsageStatsRow};
 pub use workspace_repo::{
     PendingDelete, PullRequestLink, RepositoryWorkspaceDeleteDisposition,
-    RepositoryWorkspaceDeleteOutcome, WorkspaceContentClock,
+    RepositoryWorkspaceDeleteOutcome, WorkspaceCheckoutReference, WorkspaceCheckoutReferences,
+    WorkspaceContentClock,
 };
 
 /// Total retry window for the `SQLITE_BUSY` retry helpers (monorepo#1139).
@@ -657,6 +662,24 @@ impl Store {
 }
 
 impl Store {
+    /// Monotonic primary-process authorization epoch bumped synchronously
+    /// after every `SQLite` commit that changes host role, principal/credential
+    /// authority, workspace lifecycle/membership, or script purpose/archive.
+    ///
+    /// Returns `None` on Postgres because replica daemons can commit
+    /// authorization mutations (e.g. `workspace.members.setRole`) directly
+    /// against the shared database without incrementing this process's counter;
+    /// callers skip cross-event caching and rely on the single-SELECT
+    /// [`Self::event_delivery_access`] query instead.
+    #[must_use]
+    pub fn auth_epoch(&self) -> Option<u64> {
+        match &self.backend {
+            Backend::Sqlite(store) => Some(store.auth_epoch()),
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(_) => None,
+        }
+    }
+
     /// The tenant whose writes guard a lease kept on this store
     /// (`lease_write_guard`); `None` on `SQLite`.
     pub(crate) fn lease_guard_tenant(&self) -> Option<String> {
@@ -785,6 +808,14 @@ impl Store {
 /// writer-vs-writer `busy_timeout` contention, and a **read pool** (32 connections)
 /// for concurrent read (SELECT) queries, enforced with `PRAGMA query_only`.
 /// See `connect_write` / `connect_read` for the pool configurations.
+/// Process-local atomic flags/counters shared across clones of a `SqliteStore`
+/// behind a single `Arc` so adding counters does not grow `size_of::<Store>()`.
+#[derive(Debug, Default)]
+pub(crate) struct SqliteProcessFlags {
+    pub(crate) task_events_enabled: std::sync::atomic::AtomicBool,
+    pub(crate) auth_epoch: std::sync::atomic::AtomicU64,
+}
+
 #[derive(Clone)]
 pub(crate) struct SqliteStore {
     // Also retained by connection options and SQLite handles; see retain_owner.
@@ -800,7 +831,7 @@ pub(crate) struct SqliteStore {
     desktop_delete_barrier:
         std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<intentd_test_support::PausePoint>>>>,
     task_event_baselines: std::sync::Arc<TaskEventBaselines>,
-    task_events_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    process_flags: std::sync::Arc<SqliteProcessFlags>,
     /// Per-note content-write locks; see `note_write_lock`.
     note_write_lanes: std::sync::Arc<note_write_lock::NoteWriteLanes>,
     /// This process's leases; see `lease_repo`.
@@ -1030,6 +1061,18 @@ impl Store {
 }
 
 impl crate::SqliteStore {
+    pub(crate) fn auth_epoch(&self) -> u64 {
+        self.process_flags
+            .auth_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_auth_epoch(&self) {
+        self.process_flags
+            .auth_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
     pub async fn open(db_path: &Path) -> Result<Self> {
         Self::open_with_owner(db_path, None, None).await
     }
@@ -1055,7 +1098,7 @@ impl crate::SqliteStore {
         Ok(Self {
             repository_lifecycle: repository_lifecycle::in_memory_domain(),
             task_event_baselines: std::sync::Arc::default(),
-            task_events_enabled: std::sync::Arc::default(),
+            process_flags: std::sync::Arc::default(),
             note_write_lanes: std::sync::Arc::default(),
             leases: crate::lease_repo::LocalLeases::default(),
             write_pool: StorePool::new(pool.clone(), false).for_writes(),
@@ -1141,7 +1184,7 @@ impl crate::SqliteStore {
         Ok(Self {
             repository_lifecycle,
             task_event_baselines: std::sync::Arc::default(),
-            task_events_enabled: std::sync::Arc::default(),
+            process_flags: std::sync::Arc::default(),
             note_write_lanes: std::sync::Arc::default(),
             leases: crate::lease_repo::LocalLeases::default(),
             write_pool: StorePool::new(write_pool, owner.is_some()).for_writes(),
@@ -1196,14 +1239,11 @@ impl crate::SqliteStore {
         let store = Self::open_with_owner(&physical, Some(owner), startup).await?;
         // No Store has escaped this constructor yet, and the OS lock excludes
         // competing daemon startups. The delete trigger rebalances byte counts.
-        let reaped = sqlx::query(
-            "DELETE FROM agent_message_payload WHERE NOT EXISTS \
-             (SELECT 1 FROM agent_message m WHERE m.id = agent_message_payload.message_id)",
-        )
-        .execute(store.write_pool())
-        .await
-        .map_err(|e| Error::Internal(format!("orphaned payload sweep failed: {e}")))?
-        .rows_affected();
+        let reaped = sqlx::query(ORPHANED_PAYLOAD_SWEEP_SQL)
+            .execute(store.write_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("orphaned payload sweep failed: {e}")))?
+            .rows_affected();
         if reaped > 0 {
             tracing::info!(
                 reaped,
@@ -1319,6 +1359,7 @@ impl crate::SqliteStore {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA incremental_vacuum({pages})"
         )))
+        .persistent(false)
         .execute(&mut *conn)
         .await
         .map_err(|e| Error::Internal(format!("incremental_vacuum failed: {e}")))?;
@@ -1495,6 +1536,14 @@ pub async fn connect_write(db_path: &Path) -> Result<SqlitePool> {
 /// WAL frames (about 64 MiB at 4 KiB pages) above which the periodic tick
 /// forces a TRUNCATE checkpoint (intent-hq/intent#10613).
 pub(crate) const WAL_FORCE_CHECKPOINT_FRAMES: i64 = 16_384;
+/// Startup sweep deleting orphaned `agent_message_payload` rows via the compact
+/// covering PK index (`sqlite_autoindex_agent_message_payload_1`) instead of a
+/// full table B-tree scan across inline payload blobs.
+pub(crate) const ORPHANED_PAYLOAD_SWEEP_SQL: &str =
+    "DELETE FROM agent_message_payload WHERE rowid IN \
+     (SELECT p.rowid FROM agent_message_payload p WHERE NOT EXISTS \
+      (SELECT 1 FROM agent_message m WHERE m.id = p.message_id))";
+
 /// Bytes of WAL file kept after `SQLite` rewinds it (64 MiB). A macro so the
 /// owned pools' `after_connect` batch can `concat!` it.
 macro_rules! wal_journal_size_limit {
@@ -1503,6 +1552,24 @@ macro_rules! wal_journal_size_limit {
     };
 }
 const WAL_JOURNAL_SIZE_LIMIT: &str = wal_journal_size_limit!();
+/// Write-pool per-connection `SQLite` pager cache: 16 MiB (single connection).
+macro_rules! write_pool_cache_size {
+    () => {
+        "-16000"
+    };
+}
+const WRITE_POOL_CACHE_SIZE: &str = write_pool_cache_size!();
+/// Read-pool per-connection `SQLite` pager cache: 4 MiB (modest across up to 32
+/// connections, reclaimed via idle timeout).
+macro_rules! read_pool_cache_size {
+    () => {
+        "-4000"
+    };
+}
+const READ_POOL_CACHE_SIZE: &str = read_pool_cache_size!();
+const WRITE_POOL_STATEMENT_CACHE_CAPACITY: usize = 512;
+const READ_POOL_STATEMENT_CACHE_CAPACITY: usize = 256;
+const READ_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Ticks skipped after a forced checkpoint stays pinned. Each further
 /// pinned attempt in a row doubles it, up to [`WAL_FORCE_BACKOFF_MAX_TICKS`]:
 /// a pin lasts hours, and every attempt stalls reads for the drain.
@@ -2019,17 +2086,22 @@ async fn connect_write_owned(
         .filename(sqlite_file(db_path))
         .create_if_missing(false)
         .foreign_keys(true)
-        .busy_timeout(Duration::from_secs(5));
+        .busy_timeout(Duration::from_secs(5))
+        .statement_cache_capacity(WRITE_POOL_STATEMENT_CACHE_CAPACITY);
     let opts = if owner.is_none() {
         opts.journal_mode(SqliteJournalMode::Wal)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
             .pragma("journal_size_limit", WAL_JOURNAL_SIZE_LIMIT)
+            .pragma("cache_size", WRITE_POOL_CACHE_SIZE)
+            .pragma("temp_store", "MEMORY")
     } else {
         opts
     };
 
     retain_pool_owner(SqlitePoolOptions::new(), owner.clone(), "write")
         .max_connections(1)
+        .max_lifetime(None)
+        .idle_timeout(None)
         .acquire_timeout(acquire_timeout)
         .connect_with(retain_owner(opts, owner))
         .await
@@ -2370,11 +2442,14 @@ async fn connect_read_owned_timeout(
         .filename(sqlite_file(db_path))
         .create_if_missing(false)
         .foreign_keys(true)
-        .busy_timeout(Duration::from_secs(5));
+        .busy_timeout(Duration::from_secs(5))
+        .statement_cache_capacity(READ_POOL_STATEMENT_CACHE_CAPACITY);
     let opts = if owner.is_none() {
         opts.journal_mode(SqliteJournalMode::Wal)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
             .pragma("journal_size_limit", WAL_JOURNAL_SIZE_LIMIT)
+            .pragma("cache_size", READ_POOL_CACHE_SIZE)
+            .pragma("temp_store", "MEMORY")
     } else {
         opts
     };
@@ -2382,7 +2457,7 @@ async fn connect_read_owned_timeout(
     // `query_only` a read connection cannot write, so a stray write fails
     // with SQLITE_READONLY instead of becoming a second concurrent writer
     // beside the single write connection. SQLite's WAL-reset corruption bug
-    // (fixed in 3.51.3; this build bundles 3.46.0) needs two connections
+    // (fixed in 3.51.3; this build bundles 3.51.3) needs two connections
     // writing or checkpointing at once. This narrows it but does not stop a
     // read connection from checkpointing (explicitly, or as the last one to
     // close). The WAL PRAGMAs that follow are no-ops on an existing WAL
@@ -2391,6 +2466,8 @@ async fn connect_read_owned_timeout(
 
     retain_pool_owner(SqlitePoolOptions::new(), owner.clone(), "read")
         .max_connections(32)
+        .max_lifetime(None)
+        .idle_timeout(Some(READ_POOL_IDLE_TIMEOUT))
         .acquire_timeout(acquire_timeout)
         .connect_with(retain_owner(opts, owner))
         .await
@@ -2412,10 +2489,30 @@ fn retain_pool_owner(
     owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
     role: &'static str,
 ) -> SqlitePoolOptions {
+    const OWNED_WRITE_PRAGMAS: &str = concat!(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; ",
+        "PRAGMA journal_size_limit = ",
+        wal_journal_size_limit!(),
+        "; PRAGMA cache_size = ",
+        write_pool_cache_size!(),
+        "; PRAGMA temp_store = MEMORY"
+    );
+    const OWNED_READ_PRAGMAS: &str = concat!(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; ",
+        "PRAGMA journal_size_limit = ",
+        wal_journal_size_limit!(),
+        "; PRAGMA cache_size = ",
+        read_pool_cache_size!(),
+        "; PRAGMA temp_store = MEMORY"
+    );
+    let owned_pragmas = if role == "write" {
+        OWNED_WRITE_PRAGMAS
+    } else {
+        OWNED_READ_PRAGMAS
+    };
     options.after_connect(move |connection, _metadata| {
         let owner = owner.clone();
         Box::pin(async move {
-            connection_tracking::install(connection, role).await?;
             if let Some(owner) = owner {
                 connection.lock_handle().await?.create_collation(
                     "intent_daemon_ownership",
@@ -2425,17 +2522,15 @@ fn retain_pool_owner(
                     },
                 )?;
                 // Neither pool sets `auto_vacuum`: `create_database_file`
-                // establishes it once (see `connect_write_owned`).
-                // Spaced like sqlx's own batch so intentd's rpc_profile
-                // marker (`PRAGMA journal_mode = `) recognizes it as setup.
-                sqlx::query(concat!(
-                    "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; ",
-                    "PRAGMA journal_size_limit = ",
-                    wal_journal_size_limit!()
-                ))
-                .execute(connection)
-                .await?;
+                // establishes it once (see `connect_write_owned`). Runs before
+                // `connection_tracking::install` so connect PRAGMAs never
+                // pollute connection openers or RPC statement counts.
+                sqlx::query(owned_pragmas)
+                    .persistent(false)
+                    .execute(&mut *connection)
+                    .await?;
             }
+            connection_tracking::install(connection, role).await?;
             Ok(())
         })
     })

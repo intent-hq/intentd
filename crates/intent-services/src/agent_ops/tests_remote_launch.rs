@@ -666,14 +666,7 @@ fn offered(
     status: intent_core::node_link::ProviderStatus,
     models: &[&str],
 ) -> intent_core::node_link::ProviderCapability {
-    intent_core::node_link::ProviderCapability {
-        id: id.into(),
-        visible: true,
-        status,
-        models: models.iter().map(|m| (*m).to_owned()).collect(),
-        model_labels: std::collections::BTreeMap::new(),
-        models_stale: false,
-    }
+    intent_core::node_link::ProviderCapability::new(id, status, models)
 }
 
 async fn remote_agent(svc: &Services, ws: &WorkspaceId) -> AgentId {
@@ -2280,4 +2273,420 @@ async fn an_isolated_walk_tries_the_local_runner_once() {
     let admitted = remote.admitted.lock().unwrap().clone();
     assert_eq!(admitted.len(), 1, "{admitted:?}");
     assert_eq!(admitted[0].node_id.as_deref(), Some("node-2"));
+}
+
+fn write_specialist_with_coding_agent(dir: &std::path::Path, id: &str, coding_agent: &str) {
+    std::fs::create_dir_all(dir).expect("specialists dir");
+    std::fs::write(
+        dir.join(format!("{id}.md")),
+        format!(
+            "---\nname: \"{id}\"\ndescription: \"Test specialist\"\ncodingAgent: \"{coding_agent}\"\n---\n\nTest prompt"
+        ),
+    )
+    .expect("write specialist");
+}
+
+/// Regression test for intent-hq/intent#11505: a placed remote `agent.delegate`
+/// omitting `provider` must not reject a specialist's `codingAgent` just
+/// because that provider is not installed/available on the orchestrator host;
+/// remote admission validates the target machine's capabilities instead, while
+/// unknown provider ids still reject at the front door.
+#[tokio::test]
+async fn placed_delegate_omitting_provider_allows_specialist_provider_unavailable_locally() {
+    let (tmp, svc, ws) = setup().await;
+    let specialists = tmp.path.parent().unwrap().join("specialists");
+    write_specialist_with_coding_agent(&specialists, "remote-only-dev", "mock");
+    write_specialist_with_coding_agent(&specialists, "broken-provider-dev", "nonexistent-provider");
+    let remote = Arc::new(FakeRemote::default());
+    let svc = svc
+        .with_specialist_dirs(Some(specialists.clone()), Some(specialists))
+        .with_remote_launch_port(remote.clone());
+    let parent = remote_agent(&svc, &ws).await;
+    let task_id = seed_task(&svc, &ws, "Remote specialist batch task").await;
+
+    // Make `mock` deterministically unavailable on the local/orchestrator host.
+    let _env = crate::agent_manager::tests::EnvGuard::apply(&[("MOCK_AGENT_SCRIPT_PATH", None)]);
+
+    // 1. Explicit remote placement, omitting `provider` and `model`.
+    let before = remote.needs.lock().unwrap().len();
+    let explicit = svc
+        .agent_delegate_op(
+            ws.clone(),
+            AgentDelegateInput {
+                task_text: Some("Run on remote node".into()),
+                specialist: Some("remote-only-dev".into()),
+                placement: Some(placement(json!({"target": "remote", "nodeId": "node-2"}))),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("explicit remote delegate must not check local host availability");
+    assert_eq!(explicit["provider"].as_str(), Some("mock"), "{explicit}");
+    let needs = remote.needs.lock().unwrap()[before..].to_vec();
+    assert_eq!(needs.len(), 1, "{needs:?}");
+    assert_eq!(needs[0].provider, "mock");
+
+    // 2. Inherited remote placement from a remote parent, omitting `provider` and `model`.
+    let before = remote.needs.lock().unwrap().len();
+    let inherited = batch_from(
+        &svc,
+        &ws,
+        &parent,
+        AgentDelegateInput {
+            task_text: Some("Inherit remote node".into()),
+            specialist: Some("remote-only-dev".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("inherited remote delegate must not check local host availability");
+    assert_eq!(inherited["provider"].as_str(), Some("mock"), "{inherited}");
+    let needs = remote.needs.lock().unwrap()[before..].to_vec();
+    assert_eq!(needs.len(), 1, "{needs:?}");
+    assert_eq!(needs[0].provider, "mock");
+
+    // 3. Batch delegation from a remote parent omitting `provider`.
+    let before = remote.needs.lock().unwrap().len();
+    let batch = batch_from(
+        &svc,
+        &ws,
+        &parent,
+        AgentDelegateInput {
+            specialist: Some("remote-only-dev".into()),
+            tasks: Some(vec![bare(&task_id)]),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("batch remote delegate");
+    assert_eq!(batch["summary"]["started"], 1, "{batch}");
+    let batch_child = child(&svc, &ws, row(&batch, &task_id)).await;
+    assert_eq!(batch_child.provider.as_deref(), Some("mock"));
+    let needs = remote.needs.lock().unwrap()[before..].to_vec();
+    assert_eq!(needs.len(), 1, "{needs:?}");
+    assert_eq!(needs[0].provider, "mock");
+
+    // 4. Unknown specialist `codingAgent` still rejects via `ensure_selectable_provider`.
+    let err = svc
+        .agent_delegate_op(
+            ws.clone(),
+            AgentDelegateInput {
+                task_text: Some("Unknown provider".into()),
+                specialist: Some("broken-provider-dev".into()),
+                placement: Some(placement(json!({"target": "remote", "nodeId": "node-2"}))),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("unknown specialist provider must still reject on remote delegate");
+    assert!(
+        matches!(&err, Error::InvalidParams(m) if m.contains("unknown provider")),
+        "expected InvalidParams unknown provider, got: {err:?}"
+    );
+}
+
+/// Regression test for intent-hq/intent#11505: a placed remote `agent.delegate`
+/// omitting `provider` and falling back to `model.defaultProvider` must not
+/// reject when that default provider is unavailable on the orchestrator host.
+#[tokio::test]
+async fn placed_delegate_omitting_provider_allows_default_provider_unavailable_locally() {
+    let (_t, svc, ws) = setup().await;
+    let remote = ordered_remote(vec![machine_key("node-2")], None);
+    let svc = svc.with_remote_launch_port(remote.clone());
+    let parent = remote_agent(&svc, &ws).await;
+
+    svc.settings_registry()
+        .expect("registry")
+        .apply(&[("model.defaultProvider".into(), json!("mock"))])
+        .expect("set default provider to mock");
+    let _env = crate::agent_manager::tests::EnvGuard::apply(&[("MOCK_AGENT_SCRIPT_PATH", None)]);
+
+    // 1. Explicit remote placement falling back to `model.defaultProvider`.
+    let before = remote.needs.lock().unwrap().len();
+    let explicit = svc
+        .agent_delegate_op(
+            ws.clone(),
+            AgentDelegateInput {
+                task_text: Some("Default on remote node".into()),
+                placement: Some(placement(json!({"target": "remote", "nodeId": "node-2"}))),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("explicit remote delegate must allow locally unavailable default provider");
+    assert_eq!(explicit["provider"].as_str(), Some("mock"), "{explicit}");
+    let needs = remote.needs.lock().unwrap()[before..].to_vec();
+    assert_eq!(needs.len(), 1, "{needs:?}");
+    assert_eq!(needs[0].provider, "mock");
+
+    // 2. Inherited remote placement falling back to `model.defaultProvider`.
+    let before = remote.needs.lock().unwrap().len();
+    let inherited = batch_from(
+        &svc,
+        &ws,
+        &parent,
+        AgentDelegateInput {
+            task_text: Some("Inherited default on remote node".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("inherited remote delegate must allow locally unavailable default provider");
+    assert_eq!(inherited["provider"].as_str(), Some("mock"), "{inherited}");
+    let needs = remote.needs.lock().unwrap()[before..].to_vec();
+    assert_eq!(needs.len(), 1, "{needs:?}");
+    assert_eq!(needs[0].provider, "mock");
+
+    // 3. Unplaced delegation in orchestrator mode (nothing can run locally).
+    let orch = svc.clone().with_orchestrator_mode(true);
+    let before = remote.needs.lock().unwrap().len();
+    let orchestrator = orch
+        .agent_delegate_op(
+            ws.clone(),
+            AgentDelegateInput {
+                task_text: Some("Orchestrator default on remote node".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("unplaced orchestrator delegate must allow locally unavailable default provider");
+    assert_eq!(
+        orchestrator["provider"].as_str(),
+        Some("mock"),
+        "{orchestrator}"
+    );
+    let needs = remote.needs.lock().unwrap()[before..].to_vec();
+    assert_eq!(needs.len(), 1, "{needs:?}");
+    assert_eq!(needs[0].provider, "mock");
+}
+
+/// Regression test for intent-hq/intent#11505: local (non-placed and explicit
+/// `target: "local"`) `agent.delegate` calls omitting `provider` must still
+/// reject locally unavailable specialist and default providers with `-32602`.
+#[tokio::test]
+async fn local_delegate_omitting_provider_still_rejects_unavailable_provider() {
+    let (tmp, svc, ws) = setup().await;
+    let specialists = tmp.path.parent().unwrap().join("specialists");
+    write_specialist_with_coding_agent(&specialists, "local-mock-dev", "mock");
+    let remote = Arc::new(FakeRemote::default());
+    let svc = svc
+        .with_specialist_dirs(Some(specialists.clone()), Some(specialists))
+        .with_remote_launch_port(remote.clone());
+    let parent = remote_agent(&svc, &ws).await;
+    let before_agents = agent_count(&svc).await;
+
+    svc.settings_registry()
+        .expect("registry")
+        .apply(&[("model.defaultProvider".into(), json!("mock"))])
+        .expect("set default provider to mock");
+    let _env = crate::agent_manager::tests::EnvGuard::apply(&[("MOCK_AGENT_SCRIPT_PATH", None)]);
+
+    let cases = [
+        (
+            "local unplaced default",
+            None,
+            AgentDelegateInput {
+                task_text: Some("Local default".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "local unplaced specialist",
+            None,
+            AgentDelegateInput {
+                task_text: Some("Local specialist".into()),
+                specialist: Some("local-mock-dev".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "remote parent explicit local target default",
+            Some(parent.clone()),
+            AgentDelegateInput {
+                task_text: Some("Explicit local default".into()),
+                placement: Some(placement(json!({"target": "local"}))),
+                ..Default::default()
+            },
+        ),
+        (
+            "remote parent explicit local target specialist",
+            Some(parent),
+            AgentDelegateInput {
+                task_text: Some("Explicit local specialist".into()),
+                specialist: Some("local-mock-dev".into()),
+                placement: Some(placement(json!({"target": "local"}))),
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (label, maybe_parent, input) in cases {
+        let err = match maybe_parent {
+            Some(p) => batch_from(&svc, &ws, &p, input).await.unwrap_err(),
+            None => svc
+                .agent_delegate_op(ws.clone(), input, None)
+                .await
+                .unwrap_err(),
+        };
+        assert!(
+            matches!(&err, Error::InvalidParams(m) if m.contains("mock") && m.contains("is not available")),
+            "{label}: expected -32602 unavailable provider, got {err:?}"
+        );
+    }
+    assert_eq!(
+        agent_count(&svc).await,
+        before_agents,
+        "rejected local delegations must persist no agent"
+    );
+}
+
+/// Regression test for intent-hq/intent#11505: `agent.create` (`plan_agent_create`)
+/// has the same specialist provider resolution seam — remote/placed creates
+/// omitting `provider` and `model` must allow a specialist pinning a locally
+/// unavailable provider, while local creates still reject it and unknown
+/// providers still reject everywhere.
+#[tokio::test]
+async fn placed_create_omitting_provider_allows_specialist_provider_unavailable_locally() {
+    let (tmp, svc, ws) = setup().await;
+    let specialists = tmp.path.parent().unwrap().join("specialists");
+    write_specialist_with_coding_agent(&specialists, "remote-only-dev", "mock");
+    write_specialist_with_coding_agent(&specialists, "broken-provider-dev", "nonexistent-provider");
+    let remote = ordered_remote(vec![machine_key("node-2")], None);
+    let svc = svc
+        .with_specialist_dirs(Some(specialists.clone()), Some(specialists))
+        .with_remote_launch_port(remote.clone());
+    let parent = remote_agent(&svc, &ws).await;
+
+    let _env = crate::agent_manager::tests::EnvGuard::apply(&[("MOCK_AGENT_SCRIPT_PATH", None)]);
+
+    // 1. Explicit remote `agent.create` with specialist pinning unavailable local provider.
+    let before = remote.needs.lock().unwrap().len();
+    let explicit = svc
+        .agent_create_op(
+            ws.clone(),
+            Some("Explicit remote create".into()),
+            None,
+            Some("remote-only-dev".into()),
+            None,
+            None,
+            false,
+            AgentCreateExtra {
+                placement: Some(placement(json!({"target": "remote", "nodeId": "node-2"}))),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("explicit remote agent.create must not require local provider availability");
+    assert_eq!(explicit["agent"]["provider"], "mock", "{explicit}");
+    let needs = remote.needs.lock().unwrap()[before..].to_vec();
+    assert_eq!(needs.len(), 1, "{needs:?}");
+    assert_eq!(needs[0].provider, "mock");
+
+    // 2. Inherited remote `agent.create` from a remote parent.
+    let before = remote.needs.lock().unwrap().len();
+    let caller = intent_core::Caller::Agent {
+        agent_id: parent.clone(),
+    };
+    let inherited = intent_core::with_caller(caller, async {
+        svc.agent_create_op(
+            ws.clone(),
+            Some("Inherited remote create".into()),
+            None,
+            Some("remote-only-dev".into()),
+            Some(parent.clone()),
+            None,
+            false,
+            AgentCreateExtra::default(),
+        )
+        .await
+    })
+    .await
+    .expect("inherited remote agent.create must not require local provider availability");
+    assert_eq!(inherited["agent"]["provider"], "mock", "{inherited}");
+    let needs = remote.needs.lock().unwrap()[before..].to_vec();
+    assert_eq!(needs.len(), 1, "{needs:?}");
+    assert_eq!(needs[0].provider, "mock");
+
+    // 3. Orchestrator-mode unplaced `agent.create`.
+    let orch = svc.clone().with_orchestrator_mode(true);
+    let before = remote.needs.lock().unwrap().len();
+    let orchestrator = orch
+        .agent_create_op(
+            ws.clone(),
+            Some("Orchestrator create".into()),
+            None,
+            Some("remote-only-dev".into()),
+            None,
+            None,
+            false,
+            AgentCreateExtra::default(),
+        )
+        .await
+        .expect("orchestrator agent.create must not require local provider availability");
+    assert_eq!(orchestrator["agent"]["provider"], "mock", "{orchestrator}");
+    let needs = remote.needs.lock().unwrap()[before..].to_vec();
+    assert_eq!(needs.len(), 1, "{needs:?}");
+    assert_eq!(needs[0].provider, "mock");
+
+    // 4. Local `agent.create` (unplaced on local host and explicit `target: "local"`) still rejects.
+    let before_agents = agent_count(&svc).await;
+    for (label, place) in [
+        ("local unplaced", None),
+        (
+            "explicit local",
+            Some(placement(json!({"target": "local"}))),
+        ),
+    ] {
+        let err = svc
+            .agent_create_op(
+                ws.clone(),
+                Some("Local create".into()),
+                None,
+                Some("remote-only-dev".into()),
+                None,
+                None,
+                false,
+                AgentCreateExtra {
+                    placement: place,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidParams(m) if m.contains("mock") && m.contains("is not available")),
+            "{label}: expected -32602 unavailable provider, got {err:?}"
+        );
+    }
+    assert_eq!(
+        agent_count(&svc).await,
+        before_agents,
+        "rejected local creates must persist no agent"
+    );
+
+    // 5. Unknown specialist provider still rejects on placed remote `agent.create`.
+    let err = svc
+        .agent_create_op(
+            ws.clone(),
+            Some("Unknown provider create".into()),
+            None,
+            Some("broken-provider-dev".into()),
+            None,
+            None,
+            false,
+            AgentCreateExtra {
+                placement: Some(placement(json!({"target": "remote", "nodeId": "node-2"}))),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("unknown specialist provider must still reject on remote agent.create");
+    assert!(
+        matches!(&err, Error::InvalidParams(m) if m.contains("unknown provider")),
+        "expected InvalidParams unknown provider, got: {err:?}"
+    );
 }

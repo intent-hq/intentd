@@ -9,6 +9,26 @@ use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 use tokio_tungstenite::tungstenite::Message;
 
+/// Write `frame` followed by `\n` using a single vectored write (`writev`)
+/// without cross-frame buffering. Advancing `written` handles partial writes
+/// and falls back to `poll_write` once only the trailing newline remains.
+fn poll_write_frame_line_vectored<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    cx: &mut Context<'_>,
+    frame: &[u8],
+    written: usize,
+) -> Poll<std::io::Result<usize>> {
+    if written < frame.len() {
+        let bufs = [
+            std::io::IoSlice::new(&frame[written..]),
+            std::io::IoSlice::new(b"\n"),
+        ];
+        std::pin::Pin::new(writer).poll_write_vectored(cx, &bufs)
+    } else {
+        std::pin::Pin::new(writer).poll_write(cx, b"\n")
+    }
+}
+
 pub(crate) struct PrivateOutput(Arc<dyn RepositoryPrivateOutput>);
 
 /// An item in the existing bounded native outbound lanes. Private items retain
@@ -73,20 +93,31 @@ impl OutboundFrame {
         match &self.0 {
             Frame::Private(output) => output.write_uds(writer).await,
             Frame::Public(text) => {
-                writer.write_all(text.as_bytes()).await.map_err(|_| ())?;
-                writer.write_all(b"\n").await.map_err(|_| ())?;
+                let bytes = text.as_bytes();
+                let total = bytes.len() + 1;
+                let mut written = 0;
+                while written < total {
+                    let n =
+                        poll_fn(|cx| poll_write_frame_line_vectored(writer, cx, bytes, written))
+                            .await
+                            .map_err(|_| ())?;
+                    if n == 0 {
+                        return Err(());
+                    }
+                    written += n;
+                }
                 writer.flush().await.map_err(|_| ())
             }
         }
     }
-    pub(crate) async fn write_wss<S>(&self, sink: &mut S) -> Result<(), ()>
+    pub(crate) async fn write_wss<S>(self, sink: &mut S) -> Result<(), ()>
     where
         S: Sink<Message> + Unpin + Send,
         S::Error: Send,
     {
-        match &self.0 {
+        match self.0 {
             Frame::Private(output) => output.write_wss(sink).await,
-            Frame::Public(text) => futures::SinkExt::send(sink, Message::Text(text.clone().into()))
+            Frame::Public(text) => futures::SinkExt::send(sink, Message::Text(text.into()))
                 .await
                 .map_err(|_| ()),
         }
@@ -146,20 +177,20 @@ impl PrivateOutput {
     ) -> Result<(), ()> {
         #[cfg(feature = "repository-test-fixtures")]
         fixture_hold(self.0.frame(), "uds-before-write").await?;
-        for bytes in [self.0.frame().as_bytes(), b"\n"] {
-            let mut offset = 0;
-            while offset < bytes.len() {
-                let written = poll_fn(|cx| {
-                    self.poll(cx, |cx| {
-                        std::pin::Pin::new(&mut *writer).poll_write(cx, &bytes[offset..])
-                    })
+        let bytes = self.0.frame().as_bytes();
+        let total = bytes.len() + 1;
+        let mut written = 0;
+        while written < total {
+            let n = poll_fn(|cx| {
+                self.poll(cx, |cx| {
+                    poll_write_frame_line_vectored(writer, cx, bytes, written)
                 })
-                .await?;
-                if written == 0 {
-                    return Err(());
-                }
-                offset += written;
+            })
+            .await?;
+            if n == 0 {
+                return Err(());
             }
+            written += n;
         }
         poll_fn(|cx| self.poll(cx, |cx| std::pin::Pin::new(&mut *writer).poll_flush(cx))).await
     }
@@ -436,7 +467,6 @@ mod tests {
     #[tokio::test]
     async fn recovery_private_wss_write_cancels_without_flushing_queued_bytes() {
         let owner = owner();
-        let frame = OutboundFrame::private(owner.clone());
         let (tx, mut rx) = crate::conn::outbound_channel();
         let mut socket = Socket {
             owner: owner.clone(),
@@ -444,10 +474,11 @@ mod tests {
             sent: 0,
             flushed: false,
         };
+        let first_frame = OutboundFrame::private(owner.clone());
+        let prepared = tx.recovery.prepare_frame(&first_frame);
         assert!(
-            tx.recovery
-                .prepare_frame(&frame)
-                .finish(async { frame.write_wss(&mut socket).await.is_ok() })
+            prepared
+                .finish(async { first_frame.write_wss(&mut socket).await.is_ok() })
                 .await
         );
         assert!(socket.flushed);
@@ -455,10 +486,9 @@ mod tests {
         socket.flushed = false;
         tx.send_bulk("later public frame".into()).await.unwrap();
         {
-            let send = tx
-                .recovery
-                .prepare_frame(&frame)
-                .finish(async { frame.write_wss(&mut socket).await.is_ok() });
+            let second_frame = OutboundFrame::private(owner.clone());
+            let prepared = tx.recovery.prepare_frame(&second_frame);
+            let send = prepared.finish(async { second_frame.write_wss(&mut socket).await.is_ok() });
             tokio::pin!(send);
             assert!(futures::poll!(&mut send).is_pending());
             assert!(!owner.inside.load(Ordering::Acquire));
@@ -469,15 +499,204 @@ mod tests {
         assert!(tx.recovery.is_closed());
         let queued = rx.recv().await.unwrap();
         socket.pending = false;
+        let prepared = tx.recovery.prepare_frame(&queued);
         assert!(
-            !tx.recovery
-                .prepare_frame(&queued)
+            !prepared
                 .finish(async { queued.write_wss(&mut socket).await.is_ok() })
                 .await
         );
         assert!(
             !socket.flushed,
             "later traffic must not flush canceled private bytes"
+        );
+    }
+
+    struct VectoredSpyWriter {
+        written: Vec<u8>,
+        max_per_call: usize,
+        vectored_calls: usize,
+        plain_calls: usize,
+        flushes: usize,
+        fail_after_bytes: Option<usize>,
+    }
+
+    impl VectoredSpyWriter {
+        fn new(max_per_call: usize) -> Self {
+            Self {
+                written: Vec::new(),
+                max_per_call,
+                vectored_calls: 0,
+                plain_calls: 0,
+                flushes: 0,
+                fail_after_bytes: None,
+            }
+        }
+    }
+
+    impl AsyncWrite for VectoredSpyWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.plain_calls += 1;
+            if self
+                .fail_after_bytes
+                .is_some_and(|limit| self.written.len() >= limit)
+            {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected error",
+                )));
+            }
+            let take = buf.len().min(self.max_per_call);
+            self.written.extend_from_slice(&buf[..take]);
+            Poll::Ready(Ok(take))
+        }
+
+        fn poll_write_vectored(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[std::io::IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            self.vectored_calls += 1;
+            if self
+                .fail_after_bytes
+                .is_some_and(|limit| self.written.len() >= limit)
+            {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected error",
+                )));
+            }
+            let mut remaining = self.max_per_call;
+            let mut copied = 0;
+            for slice in bufs {
+                if remaining == 0 {
+                    break;
+                }
+                let take = slice.len().min(remaining);
+                self.written.extend_from_slice(&slice[..take]);
+                copied += take;
+                remaining -= take;
+            }
+            Poll::Ready(Ok(copied))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn vectored_uds_write_uses_single_writev_for_public_and_private() {
+        let public = OutboundFrame::from("{\"jsonrpc\":\"2.0\",\"result\":true}");
+        let mut spy = VectoredSpyWriter::new(1024);
+        public.write_uds(&mut spy).await.unwrap();
+        assert_eq!(spy.written, b"{\"jsonrpc\":\"2.0\",\"result\":true}\n");
+        assert_eq!(
+            spy.vectored_calls, 1,
+            "public frame + newline must write in 1 writev"
+        );
+        assert_eq!(spy.plain_calls, 0);
+        assert_eq!(spy.flushes, 1);
+
+        let owner = owner();
+        let private = OutboundFrame::private(owner.clone());
+        let mut private_spy = VectoredSpyWriter::new(1024);
+        private.write_uds(&mut private_spy).await.unwrap();
+        assert_eq!(private_spy.written, format!("{}\n", owner.frame).as_bytes());
+        assert_eq!(
+            private_spy.vectored_calls, 1,
+            "private frame + newline must write in 1 writev"
+        );
+        assert_eq!(private_spy.plain_calls, 0);
+        assert_eq!(private_spy.flushes, 1);
+    }
+
+    #[tokio::test]
+    async fn vectored_uds_write_handles_partial_writes_and_private_isolation() {
+        // Partial write stopping exactly at frame.len(), leaving only `\n`.
+        let text = "{\"ok\":1}";
+        let public = OutboundFrame::from(text);
+        let mut spy = VectoredSpyWriter::new(text.len());
+        public.write_uds(&mut spy).await.unwrap();
+        assert_eq!(spy.written, b"{\"ok\":1}\n");
+        assert_eq!(spy.vectored_calls, 1);
+        assert_eq!(spy.plain_calls, 1, "remaining newline uses single write");
+
+        // Partial write on PrivateOutput followed by error does not leak or buffer
+        // retired bytes into a subsequent public write.
+        let owner = owner();
+        let private = OutboundFrame::private(owner.clone());
+        let mut iso_spy = VectoredSpyWriter::new(4);
+        iso_spy.fail_after_bytes = Some(4);
+        assert!(private.write_uds(&mut iso_spy).await.is_err());
+        assert_eq!(iso_spy.written, &owner.frame.as_bytes()[..4]);
+        assert_eq!(iso_spy.flushes, 0);
+
+        iso_spy.fail_after_bytes = None;
+        iso_spy.max_per_call = 1024;
+        OutboundFrame::from("{\"pub\":1}")
+            .write_uds(&mut iso_spy)
+            .await
+            .unwrap();
+        assert_eq!(
+            &iso_spy.written[4..],
+            b"{\"pub\":1}\n",
+            "no un-flushed private tail may leak ahead of a later public frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn public_wss_write_moves_owned_frame_without_cloning() {
+        struct CaptureSink(Vec<Message>);
+        impl Sink<Message> for CaptureSink {
+            type Error = ();
+            fn poll_ready(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), ()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn start_send(mut self: std::pin::Pin<&mut Self>, item: Message) -> Result<(), ()> {
+                self.0.push(item);
+                Ok(())
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), ()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), ()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut sink = CaptureSink(Vec::new());
+        let frame = OutboundFrame::from("{\"jsonrpc\":\"2.0\",\"result\":42}");
+        frame.write_wss(&mut sink).await.unwrap();
+        assert_eq!(
+            sink.0,
+            vec![Message::Text("{\"jsonrpc\":\"2.0\",\"result\":42}".into())]
         );
     }
 }

@@ -78,7 +78,11 @@ impl PreparedMonitorWrite {
             #[cfg(feature = "postgres")]
             PreparedInner::Postgres(write) => return write.finish().await,
         };
-        let result = query.build().execute(&mut *transaction).await;
+        let result = query
+            .build()
+            .persistent(false)
+            .execute(&mut *transaction)
+            .await;
         let changed = match result {
             Ok(result) => result.rows_affected() == 1,
             Err(error)

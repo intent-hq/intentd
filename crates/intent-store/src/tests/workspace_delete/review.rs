@@ -454,7 +454,7 @@ async fn deletion_indexes_upgrade_preserves_existing_data() {
     legacy.run(&pool).await.unwrap();
     let store = Store::from_sqlite(crate::SqliteStore {
         task_event_baselines: std::sync::Arc::default(),
-        task_events_enabled: std::sync::Arc::default(),
+        process_flags: std::sync::Arc::default(),
         note_write_lanes: std::sync::Arc::default(),
         leases: crate::lease_repo::LocalLeases::default(),
         _daemon_owner: None,

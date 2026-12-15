@@ -10,12 +10,13 @@
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose,
     PKCS_ECDSA_P256_SHA256,
 };
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -59,12 +60,159 @@ pub fn ensure_tls_certificate(data_dir: &Path) -> Result<TlsCertificate> {
     if let Some(cert) = CACHE.lock().expect("tls cache poisoned").clone() {
         return Ok(cert);
     }
-    let cert = match load_existing_cert(data_dir) {
-        Some(cert) => cert,
-        None => generate_new_cert(data_dir)?,
-    };
+    let cert = load_or_generate_cert(data_dir)?;
     *CACHE.lock().expect("tls cache poisoned") = Some(cert.clone());
     Ok(cert)
+}
+
+/// Load a valid persisted certificate under `data_dir` or generate and persist
+/// a new one, without reading or writing the process-global cache.
+///
+/// # Errors
+///
+/// Returns an error if generating or persisting a new certificate fails.
+pub fn load_or_generate_cert(data_dir: &Path) -> Result<TlsCertificate> {
+    match load_existing_cert(data_dir) {
+        Some(cert) => Ok(cert),
+        None => generate_new_cert(data_dir),
+    }
+}
+
+/// Parse a PEM certificate + private key pair into a [`TlsCertificate`] with
+/// its SHA-256 fingerprint, without touching the process-global cache.
+///
+/// # Errors
+///
+/// Returns an error if either PEM is missing or malformed.
+pub fn parse_tls_certificate(cert_pem: &str, key_pem: &str) -> Result<TlsCertificate> {
+    let certs = parse_certs_pem(cert_pem)?;
+    let _ = parse_key_pem(key_pem)?;
+    let fingerprint256 = fingerprint_from_der(certs[0].as_ref());
+    Ok(TlsCertificate {
+        cert: cert_pem.to_owned(),
+        key: key_pem.to_owned(),
+        fingerprint256,
+    })
+}
+
+/// Compute the colon-separated UPPERCASE hex SHA-256 fingerprint over a DER body.
+#[must_use]
+pub fn fingerprint_from_der(der: &[u8]) -> String {
+    compute_fingerprint(der)
+}
+
+/// Parse one or more X.509 certificates from PEM.
+///
+/// # Errors
+///
+/// Returns an error if the PEM is malformed or contains no certificates.
+pub fn parse_certs_pem(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
+    let mut reader: &[u8] = pem.as_bytes();
+    let certs: std::result::Result<Vec<_>, _> = rustls_pemfile::certs(&mut reader).collect();
+    let certs = certs.map_err(|e| Error::Internal(format!("parse certificate pem: {e}")))?;
+    if certs.is_empty() {
+        return Err(Error::Internal("no certificate found in PEM".to_string()));
+    }
+    Ok(certs)
+}
+
+/// Parse a single private key from PEM.
+///
+/// # Errors
+///
+/// Returns an error if the PEM is malformed or contains no private key.
+pub fn parse_key_pem(pem: &str) -> Result<PrivateKeyDer<'static>> {
+    let mut reader: &[u8] = pem.as_bytes();
+    rustls_pemfile::private_key(&mut reader)
+        .map_err(|e| Error::Internal(format!("parse private key pem: {e}")))?
+        .ok_or_else(|| Error::Internal("no private key found in PEM".to_string()))
+}
+
+/// Build a rustls [`rustls::ServerConfig`] from a self-signed certificate/key
+/// pair without client authentication, pinning the ring crypto provider.
+///
+/// # Errors
+///
+/// Returns an error if the PEM cannot be parsed or rejected by rustls.
+pub fn build_server_tls_config(tls: &TlsCertificate) -> Result<Arc<rustls::ServerConfig>> {
+    let certs = parse_certs_pem(&tls.cert)?;
+    let key = parse_key_pem(&tls.key)?;
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| Error::Internal(format!("tls protocol versions: {e}")))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| Error::Internal(format!("tls certificate: {e}")))?;
+    Ok(Arc::new(config))
+}
+
+/// Build a rustls [`rustls::ServerConfig`] that requires a valid client
+/// certificate signed by `client_ca_pem` (mTLS for the router → server hop).
+///
+/// # Errors
+///
+/// Returns an error if any PEM is invalid or rejected by rustls.
+pub fn build_mtls_server_tls_config(
+    server_cert_pem: &str,
+    server_key_pem: &str,
+    client_ca_pem: &str,
+) -> Result<Arc<rustls::ServerConfig>> {
+    let certs = parse_certs_pem(server_cert_pem)?;
+    let key = parse_key_pem(server_key_pem)?;
+    let ca_certs = parse_certs_pem(client_ca_pem)?;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in ca_certs {
+        roots
+            .add(cert)
+            .map_err(|e| Error::Internal(format!("client CA certificate: {e}")))?;
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()
+    .map_err(|e| Error::Internal(format!("mTLS client verifier: {e}")))?;
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Internal(format!("tls protocol versions: {e}")))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certs, key)
+        .map_err(|e| Error::Internal(format!("mTLS server certificate: {e}")))?;
+    Ok(Arc::new(config))
+}
+
+/// Build a rustls [`rustls::ClientConfig`] that authenticates with a client
+/// certificate and verifies the server against `server_ca_pem` (mTLS for the
+/// router → server hop).
+///
+/// # Errors
+///
+/// Returns an error if any PEM is invalid or rejected by rustls.
+pub fn build_internal_client_tls_config(
+    client_cert_pem: &str,
+    client_key_pem: &str,
+    server_ca_pem: &str,
+) -> Result<Arc<rustls::ClientConfig>> {
+    let client_certs = parse_certs_pem(client_cert_pem)?;
+    let client_key = parse_key_pem(client_key_pem)?;
+    let ca_certs = parse_certs_pem(server_ca_pem)?;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in ca_certs {
+        roots
+            .add(cert)
+            .map_err(|e| Error::Internal(format!("server CA certificate: {e}")))?;
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Internal(format!("tls protocol versions: {e}")))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(client_certs, client_key)
+        .map_err(|e| Error::Internal(format!("mTLS client certificate: {e}")))?;
+    Ok(Arc::new(config))
 }
 
 /// SHA-256 fingerprint of the cached certificate, or `None` before one has been

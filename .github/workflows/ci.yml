@@ -676,10 +676,15 @@ jobs:
       # The second pass lints intentd tests behind repository-test-fixtures,
       # which the workspace pass never compiles: five lint errors reached main
       # in e2e_repository_context_wire unseen (intentd#3846).
+      # The third pass lints intent-services standalone without workspace
+      # feature unification: workspace dev-dependencies enable `test-hooks`,
+      # which hid dead_code and unused_async errors in default-feature builds
+      # and broke focused `make check-changed` runs (intentd#4435).
       - name: Clippy
         run: |
           ./scripts/ci-lld-retry.sh cargo clippy --workspace --all-targets -- -D warnings
           ./scripts/ci-lld-retry.sh cargo clippy -p intentd --tests --features repository-test-fixtures -- -D warnings
+          ./scripts/ci-lld-retry.sh cargo clippy --no-deps -p intent-services --all-targets -- -D warnings
       # Source lints: every `crates/*/tests/*_lint.rs` integration test is a
       # source-scanning lint and is selected by the `--test` glob, so a new
       # lint needs no wiring here. Each lint's rationale lives in its module
@@ -3322,7 +3327,7 @@ jobs:
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 -I -B scripts/cargo-deps-cache.py save --flavor store-postgres --profile debug
 
-  store-postgres-orchestrator:
+  store-postgres-server:
     if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
     needs: [route, release-fast-path]
     runs-on: ubuntu-24.04
@@ -3382,12 +3387,14 @@ jobs:
       # tests/nats_fabric.rs: two processes' buses on one NATS server. The
       # NATS tests fail here, not skip, without nats-server.
       - uses: ./.github/actions/nats-server
-      # The orchestrator binary (crates/intentd-orchestrator, never shipped)
+      # The orchestrator binary (crates/intentd-server, never shipped)
       # builds only with its `postgres` feature: tests, two real tenants in
       # one process among them.
-      - name: Orchestrator tests
-        run: cargo nextest run -p intentd-orchestrator --features postgres
-      # Stage C's request-write switch (INTENTD_ORCHESTRATOR_REQUEST_WRITES,
+      - name: Server tests
+        run: cargo nextest run -p intentd-server --features postgres
+      - name: Router tests
+        run: cargo nextest run -p intentd-router --features postgres
+      # Stage C's request-write switch (INTENTD_SERVER_REQUEST_WRITES,
       # off by default in production) on: the suites that serve a tenant's
       # clients through the router in process turn it on from the env
       # (tests/common), so their request-safe RPCs run in the request-write
@@ -3399,16 +3406,16 @@ jobs:
       # No rebuild (same features); about 30 s. The two-process gate suites
       # call Services directly, not the router, so the switch would not
       # change them.
-      - name: Orchestrator tests (request writes on)
+      - name: Server tests (request writes on)
         env:
-          INTENTD_ORCHESTRATOR_REQUEST_WRITES: '1'
+          INTENTD_SERVER_REQUEST_WRITES: '1'
         run: >-
-          cargo nextest run -p intentd-orchestrator --features postgres
+          cargo nextest run -p intentd-server --features postgres
           -E 'binary(client_listener) | binary(status_extras) | binary(tenant_settings)
           | binary(remote_agent_turn) | binary(fence_shutdown_logs) | binary(lease_wait)
           | binary(clean_shutdown) | binary(process_startup)'
 
-  # Postgres feature Clippy for intent-store and intentd-orchestrator: needs no
+  # Postgres feature Clippy for intent-store and intentd-server: needs no
   # Postgres service, so it runs on free self-hosted 8-core intent-cache slots
   # (bursting to WarpBuild 8x) in parallel with the two Postgres test jobs.
   store-postgres-clippy:
@@ -3462,8 +3469,10 @@ jobs:
         run: ./scripts/ci-lld-retry.sh cargo clippy -p intent-store --features postgres --all-targets -- -D warnings
       # Clippy lints only this crate (`--no-deps`): the other members are linted
       # by check-lint, in the feature set they ship with.
-      - name: Clippy (orchestrator, postgres feature)
-        run: ./scripts/ci-lld-retry.sh cargo clippy -p intentd-orchestrator --features postgres --all-targets --no-deps -- -D warnings
+      - name: Clippy (server, postgres feature)
+        run: ./scripts/ci-lld-retry.sh cargo clippy -p intentd-server --features postgres --all-targets --no-deps -- -D warnings
+      - name: Clippy (router, postgres feature)
+        run: ./scripts/ci-lld-retry.sh cargo clippy -p intentd-router --features postgres --all-targets --no-deps -- -D warnings
       - name: Save prebuilt Cargo dependencies
         shell: bash
         env:
@@ -3536,7 +3545,7 @@ jobs:
     name: CI Gate
     if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ${{ fromJSON(needs.route.outputs.runners || '{}')['ubuntu-24.04'] || fromJSON('["ubuntu-24.04"]') }}
-    needs: [route, pr-static, release-fast-path, supersede, cache-smoke, release-build, daemon-lifecycle, check-lint, check-contracts, gitlab-fixtures, windows-cross-lint, macos-cross-lint, build, windows, coverage-e2e, coverage-all, coverage-all-report, coverage-changed, pr-title, docs-pr-scope, conflict-markers, monorepo-consumer-checks, deb-packaging, release-scripts, install-ps1, pi-session-paths, store-postgres-backend, store-postgres-orchestrator, store-postgres-clippy, passkey]
+    needs: [route, pr-static, release-fast-path, supersede, cache-smoke, release-build, daemon-lifecycle, check-lint, check-contracts, gitlab-fixtures, windows-cross-lint, macos-cross-lint, build, windows, coverage-e2e, coverage-all, coverage-all-report, coverage-changed, pr-title, docs-pr-scope, conflict-markers, monorepo-consumer-checks, deb-packaging, release-scripts, install-ps1, pi-session-paths, store-postgres-backend, store-postgres-server, store-postgres-clippy, passkey]
     steps:
       - name: Check results
         run: |
@@ -3554,7 +3563,7 @@ jobs:
               # degrade to full CI, never block the PR. Release-metadata PRs
               # skip the slow compile jobs (`check-lint`, `check-contracts`,
               # `windows-cross-lint`, `macos-cross-lint`, `coverage-changed`,
-              # `store-postgres-backend`, `store-postgres-orchestrator`,
+              # `store-postgres-backend`, `store-postgres-server`,
               # `store-postgres-clippy`, `release-build`; see `check-lint`) and
               # `release-scripts`; the skip is accepted
               # only when the classifier job succeeded and reported the fast
@@ -3586,7 +3595,7 @@ jobs:
               optional install-ps1 "${{ needs.install-ps1.result }}"
               optional pi-session-paths "${{ needs.pi-session-paths.result }}"
               "$slow" store-postgres-backend "${{ needs.store-postgres-backend.result }}"
-              "$slow" store-postgres-orchestrator "${{ needs.store-postgres-orchestrator.result }}"
+              "$slow" store-postgres-server "${{ needs.store-postgres-server.result }}"
               "$slow" store-postgres-clippy "${{ needs.store-postgres-clippy.result }}"
               "$slow" passkey "${{ needs.passkey.result }}"
               ;;
@@ -3616,7 +3625,7 @@ jobs:
               optional install-ps1 "${{ needs.install-ps1.result }}"
               require pi-session-paths "${{ needs.pi-session-paths.result }}"
               require store-postgres-backend "${{ needs.store-postgres-backend.result }}"
-              require store-postgres-orchestrator "${{ needs.store-postgres-orchestrator.result }}"
+              require store-postgres-server "${{ needs.store-postgres-server.result }}"
               require store-postgres-clippy "${{ needs.store-postgres-clippy.result }}"
               require passkey "${{ needs.passkey.result }}"
               ;;
@@ -3663,7 +3672,7 @@ jobs:
               require install-ps1 "${{ needs.install-ps1.result }}"
               require pi-session-paths "${{ needs.pi-session-paths.result }}"
               optional store-postgres-backend "${{ needs.store-postgres-backend.result }}"
-              optional store-postgres-orchestrator "${{ needs.store-postgres-orchestrator.result }}"
+              optional store-postgres-server "${{ needs.store-postgres-server.result }}"
               optional store-postgres-clippy "${{ needs.store-postgres-clippy.result }}"
               optional passkey "${{ needs.passkey.result }}"
               ;;

@@ -444,6 +444,9 @@ fn machine_models_json(
             if !entry.model_labels.is_empty() {
                 value["modelLabels"] = json!(entry.model_labels);
             }
+            if !entry.model_effort_levels.is_empty() {
+                value["modelEffortLevels"] = json!(entry.model_effort_levels);
+            }
             value
         })
         .collect();
@@ -1232,14 +1235,11 @@ mod capacity_tests {
                 platform,
                 intentd_version: "0.11.372".into(),
                 homes: None,
-                providers: vec![ProviderCapability {
-                    id: "claude-code".into(),
-                    visible: true,
-                    status: ProviderStatus::SignedIn,
-                    models: vec!["claude-sonnet-4-6".into()],
-                    model_labels: std::collections::BTreeMap::new(),
-                    models_stale: false,
-                }],
+                providers: vec![ProviderCapability::new(
+                    "claude-code",
+                    ProviderStatus::SignedIn,
+                    ["claude-sonnet-4-6"],
+                )],
                 disabled_providers: vec![],
                 capacity: MachineCapacity {
                     running_agents: reported_running,

@@ -43,10 +43,19 @@ pub(crate) async fn compute_and_store(
     rel_path: &str,
     staged: bool,
 ) -> Result<Option<DiffSummary>> {
-    let entries = diff_index_to_workdir_with_hunks(worktree_path, Some(&[rel_path]))?;
-    // The pathspec prunes the walk but can match more than the exact path;
-    // keep the strict equality match.
-    let Some(entry) = entries.into_iter().find(|e| e.file.path == rel_path) else {
+    let worktree = worktree_path.to_path_buf();
+    let target_path = rel_path.to_string();
+    let entry = tokio::task::spawn_blocking(move || {
+        let entries = diff_index_to_workdir_with_hunks(&worktree, Some(&[target_path.as_str()]))?;
+        // The pathspec prunes the walk but can match more than the exact path;
+        // keep the strict equality match.
+        Ok::<_, intent_core::Error>(entries.into_iter().find(|e| e.file.path == target_path))
+    })
+    .await
+    .map_err(|e| {
+        intent_core::Error::Internal(format!("diffs.compute_and_store task failed: {e}"))
+    })??;
+    let Some(entry) = entry else {
         return Ok(None);
     };
     let fd = entry.file;
@@ -112,5 +121,77 @@ fn line_kind_word(kind: DiffLineKind) -> &'static str {
         DiffLineKind::Addition => "add",
         DiffLineKind::Deletion => "remove",
         DiffLineKind::Context => "context",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compute_and_store_offloads_git_diff_and_persists_summary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let repo = git2::Repository::init(dir).unwrap();
+        let mut cfg = repo.config().unwrap();
+        cfg.set_str("user.name", "Test").unwrap();
+        cfg.set_str("user.email", "test@example.com").unwrap();
+        let sig = repo.signature().unwrap();
+
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        {
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new("a.txt")).unwrap();
+            index.write().unwrap();
+            let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "seed", &tree, &[])
+                .unwrap();
+        }
+        std::fs::write(dir.join("a.txt"), "one\nTWO\nthree\n").unwrap();
+        std::fs::write(dir.join("bin.dat"), [0u8, 1, 2, 255]).unwrap();
+
+        let store = Store::open_in_memory().await.unwrap();
+        let ws = WorkspaceId::from("ws-diffs-offload");
+        store
+            .insert_workspace(&intent_core::Workspace {
+                id: ws.clone(),
+                title: "Diffs".to_string(),
+                worktree_path: Some(dir.to_string_lossy().into_owned()),
+                branch: "main".to_string(),
+                status: intent_core::WorkspaceStatus::Active,
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let summary = compute_and_store(&store, dir, &ws, "a.txt", false)
+            .await
+            .unwrap()
+            .expect("modified file produces summary");
+        assert_eq!(summary.additions, 2);
+        assert_eq!(summary.deletions, 1);
+        assert!(!summary.is_binary);
+        assert!(summary.old_blob_sha.is_some());
+
+        let bin = compute_and_store(&store, dir, &ws, "bin.dat", false)
+            .await
+            .unwrap()
+            .expect("binary file produces summary");
+        assert_eq!(bin.additions, 0);
+        assert_eq!(bin.deletions, 0);
+
+        let clean = compute_and_store(&store, dir, &ws, "missing.txt", false)
+            .await
+            .unwrap();
+        assert!(clean.is_none());
+
+        let rows = store.list_diffs(&ws).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        let a_row = rows.iter().find(|r| r.file_path == "a.txt").unwrap();
+        assert_ne!(a_row.hunks_json, "[]");
+        let bin_row = rows.iter().find(|r| r.file_path == "bin.dat").unwrap();
+        assert_eq!(bin_row.hunks_json, "[]");
     }
 }

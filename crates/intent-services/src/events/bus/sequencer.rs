@@ -386,7 +386,7 @@ impl Sequencer {
         }
         queue.push_back(match body {
             RemoteBody::Event(event, link) => Entry::Envelope(Arc::new(BroadcastEvent::Public(
-                *event,
+                Arc::new(*event),
                 link,
                 EnvelopeOrigin::Remote(Arc::clone(origin)),
             ))),
@@ -525,12 +525,16 @@ impl Sequencer {
                 (head.chained()?.0 == seq).then(|| queue.pop_front().expect("head"))
             });
             let entry = match held {
-                Some(Entry::Reference(link, origin)) => Entry::Envelope(Arc::new(
-                    BroadcastEvent::Public(event, Some(link), EnvelopeOrigin::Remote(origin)),
-                )),
+                Some(Entry::Reference(link, origin)) => {
+                    Entry::Envelope(Arc::new(BroadcastEvent::Public(
+                        Arc::new(event),
+                        Some(link),
+                        EnvelopeOrigin::Remote(origin),
+                    )))
+                }
                 Some(entry) => entry,
                 None => Entry::Envelope(Arc::new(BroadcastEvent::Public(
-                    event,
+                    Arc::new(event),
                     Some(EventLink::unchained(seq)),
                     EnvelopeOrigin::Remote(LOG_ORIGIN.into()),
                 ))),

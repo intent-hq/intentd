@@ -4,8 +4,8 @@
 //! caches/egress after commit. No workspace grant is synthesized for members.
 
 use intent_core::{
-    now_iso, HostInvite, HostMember, HostMembershipState, HostRole, Principal, PrincipalId,
-    PrincipalIdentity, WorkspaceId,
+    now_iso, EventDeliveryAccess, HostInvite, HostMember, HostMembershipState, HostRole, Principal,
+    PrincipalId, PrincipalIdentity, WorkspaceId, WorkspaceRole,
 };
 use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
 
@@ -13,7 +13,7 @@ use crate::principal_repo::{
     bind_identity, bind_principal, map_principal_row, principal_authority_changes, INVITE_OPEN,
     PRINCIPAL_BY_IDENTITY, PRINCIPAL_COLUMNS, PRINCIPAL_UPSERT_SET,
 };
-use crate::{Error, Result, Store};
+use crate::{enum_from_db, Error, Result, Store};
 
 const HOST_INVITE_COLUMNS: &str = "id, secret_hash, secret, created_by_principal_id, \
     pin_identity_provider, pin_instance_host, pin_external_user_id, pin_login, \
@@ -152,6 +152,20 @@ impl Store {
         dispatch!(self, backend => backend.get_host_role(principal_id).await)
     }
 
+    /// Resolve host role, workspace access, and optional active-saved script
+    /// status in one narrow query for `MembershipGate::allows`.
+    ///
+    /// # Errors
+    /// Returns `Internal` on database or decoding failure.
+    pub async fn event_delivery_access(
+        &self,
+        principal_id: &PrincipalId,
+        workspace_id: Option<&WorkspaceId>,
+        script_id: Option<&str>,
+    ) -> Result<EventDeliveryAccess> {
+        dispatch!(self, backend => backend.event_delivery_access(principal_id, workspace_id, script_id).await)
+    }
+
     /// Owner first, then members by grant time and ID. Profiles and revision
     /// are read in the same statement, including on a no-repository host.
     ///
@@ -280,6 +294,58 @@ impl crate::SqliteStore {
         } else {
             HostRole::Guest
         })
+    }
+
+    pub async fn event_delivery_access(
+        &self,
+        principal_id: &PrincipalId,
+        workspace_id: Option<&WorkspaceId>,
+        script_id: Option<&str>,
+    ) -> Result<EventDeliveryAccess> {
+        let ws_str = workspace_id.map(WorkspaceId::as_str);
+        let row = sqlx::query(
+            "SELECT p.is_primary, \
+                    h.principal_id IS NOT NULL AS is_host_member, \
+                    w.id IS NOT NULL AS workspace_exists, \
+                    m.role AS direct_role, \
+                    s.id IS NOT NULL AS script_is_active_saved \
+             FROM principal p \
+             LEFT JOIN host_member h ON h.principal_id = p.id \
+             LEFT JOIN workspace w ON ? IS NOT NULL AND w.id = ? \
+             LEFT JOIN workspace_member m ON m.workspace_id = w.id AND m.principal_id = p.id \
+             LEFT JOIN script s ON ? IS NOT NULL AND s.workspace_id = w.id AND s.id = ? \
+                  AND s.archived_at IS NULL AND s.purpose = 'saved' \
+             WHERE p.id = ?",
+        )
+        .bind(ws_str)
+        .bind(ws_str)
+        .bind(script_id)
+        .bind(script_id)
+        .bind(&principal_id.0)
+        .fetch_optional(self.read_pool())
+        .await
+        .map_err(db_error)?;
+        let Some(row) = row else {
+            return Ok(EventDeliveryAccess::denied());
+        };
+        let direct_role = row
+            .get::<Option<String>, _>("direct_role")
+            .map(|r| enum_from_db::<WorkspaceRole>(&r))
+            .transpose()?;
+        let host_role = if row.get::<bool, _>("is_primary") {
+            HostRole::Owner
+        } else if row.get::<bool, _>("is_host_member") {
+            HostRole::Member
+        } else {
+            HostRole::Guest
+        };
+        Ok(build_event_delivery_access(
+            host_role,
+            row.get::<bool, _>("workspace_exists"),
+            workspace_id,
+            direct_role,
+            row.get::<bool, _>("script_is_active_saved"),
+        ))
     }
 
     pub async fn list_host_members(&self) -> Result<HostMembersSnapshot> {
@@ -552,6 +618,7 @@ impl crate::SqliteStore {
         }
         let revision = state_in_tx(&mut tx).await?.revision;
         tx.commit().await.map_err(db_error)?;
+        self.bump_auth_epoch();
         lifecycle.settle_after_retirement().await?;
         Ok(HostInviteJoinOutcome::Joined {
             principal: Box::new(principal),
@@ -689,8 +756,43 @@ impl crate::SqliteStore {
                 .bind(&principal_id.0).execute(&mut *tx).await.map_err(db_error)?;
         }
         tx.commit().await.map_err(db_error)?;
+        self.bump_auth_epoch();
         lifecycle.settle_after_retirement().await?;
         Ok(result)
+    }
+}
+
+pub(crate) fn build_event_delivery_access(
+    host_role: HostRole,
+    workspace_exists: bool,
+    workspace_id: Option<&WorkspaceId>,
+    direct_role: Option<WorkspaceRole>,
+    script_row_matched: bool,
+) -> EventDeliveryAccess {
+    let is_chief = workspace_id.is_some_and(WorkspaceId::is_chief);
+    let workspace_accessible = match host_role {
+        HostRole::Owner => workspace_exists,
+        HostRole::Member => workspace_exists && !is_chief,
+        HostRole::Guest => workspace_exists && direct_role.is_some(),
+    };
+    let can_manage = workspace_accessible
+        && matches!(
+            (host_role, direct_role),
+            (HostRole::Owner | HostRole::Member, _) | (HostRole::Guest, Some(WorkspaceRole::Owner))
+        );
+    let my_role = if workspace_accessible {
+        direct_role.or_else(|| {
+            (host_role == HostRole::Member && !is_chief).then_some(WorkspaceRole::Collaborator)
+        })
+    } else {
+        None
+    };
+    EventDeliveryAccess {
+        host_role: Some(host_role),
+        workspace_accessible,
+        can_manage,
+        my_role,
+        script_is_active_saved: workspace_accessible && script_row_matched,
     }
 }
 

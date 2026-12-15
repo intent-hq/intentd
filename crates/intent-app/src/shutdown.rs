@@ -59,3 +59,13 @@ pub async fn checkpoint_agents(
     services.shutdown_agent_deliveries().await;
     phase(None);
 }
+
+/// Close every outbound machine link and wait for remote background tasks
+/// to end before local runtime teardown, so remote agents detach without
+/// sending `Stop` frames over closing links.
+pub async fn close_machine_links(services: &Services) {
+    if let Some(feature) = crate::remote::RemoteServicesExt::remote_feature(services) {
+        feature.close_links();
+        feature.background_stopped().await;
+    }
+}

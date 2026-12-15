@@ -1793,6 +1793,29 @@ CREATE TABLE IF NOT EXISTS tenant_secrets (
     CHECK (octet_length(ciphertext) >= 16)
 );
 
+-- Per-tenant self-signed TLS certificate for `intentd-router` SNI termination.
+-- Each tenant keeps one stable certificate and SHA-256 fingerprint across all
+-- router replicas and `intentd-server` failovers. The private key is sealed
+-- with `SecretKeyring` (XChaCha20-Poly1305, AAD binds tenant_id, purpose, and
+-- key_id); no plaintext private key is stored. Created once via
+-- `INSERT ... ON CONFLICT (tenant_id) DO NOTHING` then re-read so concurrent
+-- routers converge on the same certificate.
+--
+-- Keyed by tenant_id first, no identity column, so it routes to the tenant's
+-- shard on Neki. Postgres only; no SQLite counterpart.
+CREATE TABLE IF NOT EXISTS tenant_tls_cert (
+    tenant_id text NOT NULL,
+    cert_pem text NOT NULL,
+    key_id text NOT NULL,
+    nonce bytea NOT NULL,
+    ciphertext bytea NOT NULL,
+    fingerprint256 text NOT NULL,
+    created_at text NOT NULL,
+    PRIMARY KEY (tenant_id),
+    CHECK (octet_length(nonce) = 24),
+    CHECK (octet_length(ciphertext) >= 16)
+);
+
 -- Tenant settings document (orchestrator mode). The desktop keeps its
 -- non-secret settings in `config.toml`; an orchestrator keeps each tenant's
 -- document here, so it follows the tenant to the process that takes it
@@ -1814,6 +1837,23 @@ CREATE TABLE IF NOT EXISTS tenant_config (
     updated_at text NOT NULL,
     PRIMARY KEY (tenant_id),
     CHECK (revision >= 1)
+);
+
+-- Postgres only (cluster-scoped): registry of live `intentd-server`
+-- processes so `intentd-router` can resolve a tenant's lease holder to its
+-- internal address. Has no `tenant_id` column, so on PlanetScale Neki it lives
+-- on the default shard group; lookups resolve `tenant_id -> instance_id` on
+-- the tenant shard and `instance_id -> server_process` here in two separate
+-- single-shard queries (never a cross-shard JOIN). Heartbeat expiry uses the
+-- database clock (`expires_at > clock_timestamp()`).
+CREATE TABLE IF NOT EXISTS server_process (
+    instance_id             text PRIMARY KEY,
+    internal_addr           text NOT NULL,
+    router_protocol_version integer NOT NULL,
+    build_commit            text NOT NULL,
+    started_at              timestamptz NOT NULL DEFAULT now(),
+    expires_at              timestamptz NOT NULL,
+    CHECK (router_protocol_version >= 1)
 );
 
 -- Postgres only: the tenant writer lock as a row lock. Every Postgres
@@ -2183,6 +2223,8 @@ CREATE INDEX IF NOT EXISTS idx_agent_message_usage ON agent_message (tenant_id, 
 CREATE INDEX IF NOT EXISTS idx_agent_message_agent_role_seq ON agent_message (tenant_id, agent_id, role, seq DESC);
 CREATE INDEX IF NOT EXISTS agent_message_search_tsv ON agent_message USING gin (search_tsv);
 CREATE INDEX IF NOT EXISTS idx_agent_message_payload_agent ON agent_message_payload (tenant_id, agent_id);
+-- sqlite: 0225_perf_indexes.sql
+CREATE INDEX IF NOT EXISTS idx_agent_message_payload_compactable ON agent_message_payload (tenant_id, row_seq) WHERE kind IN ('tool_use_input', 'tool_result_output');
 CREATE INDEX IF NOT EXISTS idx_agent_message_timeline_requests ON agent_message_timeline_meta (tenant_id, agent_id, seq) WHERE entry_kind IN (1, 2);
 CREATE INDEX IF NOT EXISTS idx_agent_metrics_agent ON agent_metrics (tenant_id, agent_id);
 CREATE INDEX IF NOT EXISTS idx_agent_queue_agent ON agent_queue (tenant_id, agent_id, position);
@@ -2195,7 +2237,8 @@ CREATE INDEX IF NOT EXISTS idx_agent_session_unread_top_level ON agent_session (
     AND retired_at IS NULL
     AND notifications_muted = 0;
 CREATE INDEX IF NOT EXISTS idx_agent_workspace_retired ON agent_session (tenant_id, workspace_id) WHERE retired_at IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_agent_parent ON agent_session (tenant_id, parent_agent_id);
+CREATE INDEX IF NOT EXISTS idx_agent_parent ON agent_session (tenant_id, parent_agent_id) WHERE parent_agent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_agent_workspace_active ON agent_session (tenant_id, workspace_id) WHERE retired_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_agent_workspace ON agent_session (tenant_id, workspace_id);
 CREATE INDEX IF NOT EXISTS idx_attachment_idempotency_keys_attachment ON attachment_idempotency_keys (tenant_id, attachment_id, workspace_id);
 CREATE INDEX IF NOT EXISTS idx_attachment_idempotency_keys_created ON attachment_idempotency_keys (tenant_id, created_at);
@@ -2222,7 +2265,8 @@ CREATE INDEX IF NOT EXISTS discussion_reaction_workspace ON discussion_reaction 
 CREATE INDEX IF NOT EXISTS idx_draft_client ON draft (tenant_id, client_id);
 CREATE INDEX IF NOT EXISTS idx_event_type_time ON event (tenant_id, event_type, timestamp);
 CREATE INDEX IF NOT EXISTS idx_event_session ON event (tenant_id, session_id);
-CREATE INDEX IF NOT EXISTS idx_event_type ON event (tenant_id, event_type);
+CREATE INDEX IF NOT EXISTS idx_event_ws_type_time_id ON event (tenant_id, workspace_id, event_type, timestamp COLLATE "C" DESC, id COLLATE "C" DESC);
+CREATE INDEX IF NOT EXISTS idx_event_time_id ON event (tenant_id, timestamp COLLATE "C" DESC, id COLLATE "C" DESC);
 CREATE INDEX IF NOT EXISTS idx_event_ws_time ON event (tenant_id, workspace_id, timestamp);
 -- The seq cursor (event_repo.rs EventSeq): events_after and max_event_seq.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_event_row_seq ON event (tenant_id, row_seq);

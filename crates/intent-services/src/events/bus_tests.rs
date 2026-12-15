@@ -1888,3 +1888,62 @@ async fn remote_envelopes_reach_subscribers_unless_local_origin_only() {
         "a local-origin-only subscriber must skip the remote envelope"
     );
 }
+
+#[tokio::test]
+async fn fanout_shares_single_arc_event_across_subscribers() {
+    use std::sync::Arc;
+
+    let (_tmp, bus) = bus().await;
+    let mut sub_immediate_a = bus.subscribe(SubscriptionFilter::default());
+    let mut sub_immediate_b = bus.subscribe(SubscriptionFilter::default());
+    let mut sub_batched = bus.subscribe(SubscriptionFilter {
+        batch_window: Some(Duration::from_millis(10)),
+        ..Default::default()
+    });
+    let wait = intentd_test_support::test_timeout(Duration::from_secs(2));
+
+    // Transient event fanout shares one Arc<Event> across all subscribers.
+    let transient = bus.publish_transient(&new_event("chat:stream:delta", None, ActorType::Agent));
+    let a = timeout(wait, sub_immediate_a.recv_shared())
+        .await
+        .unwrap()
+        .unwrap();
+    let b = timeout(wait, sub_immediate_b.recv_shared())
+        .await
+        .unwrap()
+        .unwrap();
+    let c = timeout(wait, sub_batched.recv_shared())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a[0].id, transient.id);
+    assert!(
+        Arc::ptr_eq(&a[0], &b[0]),
+        "unbatched subscribers share the same Arc<Event>"
+    );
+    assert!(
+        Arc::ptr_eq(&a[0], &c[0]),
+        "batched subscriber shares the same Arc<Event>"
+    );
+
+    // Persisted event fanout also shares one Arc<Event> across all subscribers.
+    let persisted = bus
+        .publish(&new_event("note:updated", Some("u1"), ActorType::User))
+        .await
+        .unwrap();
+    let pa = timeout(wait, sub_immediate_a.recv_shared())
+        .await
+        .unwrap()
+        .unwrap();
+    let pb = timeout(wait, sub_immediate_b.recv_shared())
+        .await
+        .unwrap()
+        .unwrap();
+    let pc = timeout(wait, sub_batched.recv_shared())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pa[0].id, persisted.id);
+    assert!(Arc::ptr_eq(&pa[0], &pb[0]));
+    assert!(Arc::ptr_eq(&pa[0], &pc[0]));
+}

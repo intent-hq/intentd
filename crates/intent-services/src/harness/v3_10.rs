@@ -274,14 +274,8 @@ mod tests {
             arch: NodeArch::Aarch64,
         };
         let mut caps = MachineCapabilities::new(platform, "0.11.163", 4, observed_at);
-        caps.providers.push(ProviderCapability {
-            id: "claude-code".into(),
-            visible: true,
-            status,
-            models: models.iter().map(|m| (*m).to_owned()).collect(),
-            model_labels: std::collections::BTreeMap::new(),
-            models_stale: false,
-        });
+        caps.providers
+            .push(ProviderCapability::new("claude-code", status, models));
         row.platform = Some(platform);
         row.observed_at = Some(observed_at.into());
         row.capabilities = Some(caps);

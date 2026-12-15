@@ -64,7 +64,17 @@ pub use lease::{
 pub use neki_topology::{neki_topology_gap, NekiTopologyGap};
 pub(crate) use notes::PgNoteWriteTx;
 pub use secrets::{SecretKeyring, TenantSecretStore, SECRET_KEY_LEN};
+pub use server_process::{
+    deregister_server_process, incompatible_server_processes, live_server_process,
+    live_tenant_holder_process, ping_pool, register_server_process, renew_server_process,
+    ServerProcessInfo, ServerProcessKeeper, ServerProcessRegistration, PROCESS_HEARTBEAT_INTERVAL,
+    PROCESS_HEARTBEAT_TTL, ROUTER_PROTOCOL_VERSION,
+};
 pub use tenant_config::{ConfigWrite, StoredConfig, TenantConfigStore};
+pub use tenant_tls_cert::{
+    ensure_tenant_tls_cert, get_tenant_tls_cert, get_tenant_tls_cert_fingerprint, tenant_exists,
+    TenantTlsCert,
+};
 
 mod agent_counts;
 mod agent_messages;
@@ -111,12 +121,14 @@ mod repositories;
 mod script_monitors;
 mod scripts;
 mod secrets;
+mod server_process;
 mod settings;
 mod storage;
 mod system_notice;
 mod task_projection;
 mod tenant_config;
 mod tenant_registry;
+mod tenant_tls_cert;
 mod timeline_meta;
 mod usage_metrics;
 mod workspaces;

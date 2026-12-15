@@ -1,6 +1,6 @@
 [package]
 name = "intentd"
-version = "0.11.461"
+version = "0.11.474"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -222,6 +222,11 @@ libc = { workspace = true }
 # (git2 https+ssh) is self-contained. No-op for gnu/windows builds.
 [target.'cfg(any(all(target_os = "linux", target_env = "musl"), target_os = "macos"))'.dependencies]
 openssl-sys = { version = "0.9", features = ["vendored"] }
+
+# Static musl builds ship with musl's global-lock `mallocng`. Use mimalloc as
+# Rust's global allocator on Linux musl (default features, no `override`).
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+mimalloc = "0.1"
 
 [lints]
 workspace = true

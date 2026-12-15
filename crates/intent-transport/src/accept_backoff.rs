@@ -23,7 +23,7 @@ const WARN_INTERVAL: Duration = Duration::from_secs(5);
 
 /// What the accept loop should do after one failed `accept`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AcceptFailure {
+pub enum AcceptFailure {
     /// Transient resource exhaustion: sleep `delay` before the next accept.
     /// `warn` is true when this failure should be logged (first of the streak,
     /// then at most once per [`WARN_INTERVAL`]); `streak` counts consecutive
@@ -39,7 +39,7 @@ pub(crate) enum AcceptFailure {
 
 /// Per-listener backoff state. One instance per accept loop.
 #[derive(Debug, Default)]
-pub(crate) struct AcceptBackoff {
+pub struct AcceptBackoff {
     streak: u32,
     base: Duration,
     /// Last WARN instant; deliberately kept across streaks so the rate limit
@@ -52,12 +52,12 @@ pub(crate) struct AcceptBackoff {
 
 impl AcceptBackoff {
     /// Classify `err` and advance the streak; see [`AcceptFailure`].
-    pub(crate) fn on_error(&mut self, err: &io::Error) -> AcceptFailure {
+    pub fn on_error(&mut self, err: &io::Error) -> AcceptFailure {
         self.on_error_at(err, Instant::now())
     }
 
     /// [`Self::on_error`] with an injectable clock for the WARN rate limit.
-    pub(crate) fn on_error_at(&mut self, err: &io::Error, now: Instant) -> AcceptFailure {
+    pub fn on_error_at(&mut self, err: &io::Error, now: Instant) -> AcceptFailure {
         if !is_resource_exhaustion(err) {
             return AcceptFailure::Other;
         }
@@ -87,7 +87,7 @@ impl AcceptBackoff {
     /// in progress or the streak never warned (a silent streak gets a silent
     /// recovery, so flapping cannot emit an INFO per cycle). The WARN clock is
     /// left running across streaks.
-    pub(crate) fn on_success(&mut self) -> Option<u32> {
+    pub fn on_success(&mut self) -> Option<u32> {
         let ended = (self.streak > 0 && self.warned).then_some(self.streak);
         self.streak = 0;
         self.base = Duration::ZERO;
@@ -98,7 +98,7 @@ impl AcceptBackoff {
 
 /// Sleep for `delay` unless `shutdown` resolves first. Returns `true` when
 /// shutdown won, so an accept loop exits without waiting out the backoff.
-pub(crate) async fn sleep_unless_shutdown(delay: Duration, shutdown: impl Future) -> bool {
+pub async fn sleep_unless_shutdown(delay: Duration, shutdown: impl Future) -> bool {
     tokio::select! {
         () = tokio::time::sleep(delay) => false,
         _ = shutdown => true,

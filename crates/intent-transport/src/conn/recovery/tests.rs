@@ -124,7 +124,7 @@ fn file_item(value: &str) -> EventItem {
         metadata: None,
         data: json!({"path":"same-file","value":value}),
     };
-    EventItem::new(&conflate::event_key(&event).unwrap(), event)
+    EventItem::new(&conflate::event_key(&event).unwrap(), Arc::new(event))
 }
 
 #[tokio::test]
@@ -902,7 +902,7 @@ fn private_item(kind: &str) -> EventItem {
     let mut event = file_item("private").event().clone();
     event.event_type = kind.into();
     event.data = json!({"unprojectedSecret":"must not escape"});
-    EventItem::Latest(event)
+    EventItem::Latest(Arc::new(event))
 }
 
 #[tokio::test]

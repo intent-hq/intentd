@@ -29,7 +29,7 @@ fn tenant() -> String {
 
 fn durable(id: &str, link: EventLink) -> Arc<BroadcastEvent> {
     Arc::new(BroadcastEvent::Public(
-        event(id),
+        Arc::new(event(id)),
         Some(link),
         EnvelopeOrigin::Local,
     ))
@@ -37,7 +37,7 @@ fn durable(id: &str, link: EventLink) -> Arc<BroadcastEvent> {
 
 fn transient(id: &str) -> Arc<BroadcastEvent> {
     Arc::new(BroadcastEvent::Public(
-        event(id),
+        Arc::new(event(id)),
         None,
         EnvelopeOrigin::Local,
     ))
@@ -458,14 +458,14 @@ async fn an_oversize_durable_envelope_goes_as_a_reference() {
     big.data = serde_json::json!({ "blob": "x".repeat(2 * 1024 * 1024) });
     let link = log.commit_event(big.clone(), 7);
     a.publish(Arc::new(BroadcastEvent::Public(
-        big.clone(),
+        Arc::new(big.clone()),
         Some(link),
         EnvelopeOrigin::Local,
     )));
     let mut huge = event("huge-delta");
     huge.data = big.data.clone();
     a.publish(Arc::new(BroadcastEvent::Public(
-        huge,
+        Arc::new(huge),
         None,
         EnvelopeOrigin::Local,
     )));

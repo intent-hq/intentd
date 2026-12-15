@@ -775,6 +775,9 @@ use std::time::{Duration, Instant};
 // later removed without a version bump: no client ever adopted it.
 pub const PROTOCOL_VERSION: &str = "18.1";
 
+/// Version of the internal router-to-server hop contract (`X-Intent-Router-Protocol`).
+pub const ROUTER_PROTOCOL_VERSION: u32 = 1;
+
 /// Maximum size in bytes of a single inbound JSON-RPC message accepted by
 /// either transport (one newline-delimited UDS frame, one WebSocket text
 /// message). Sized to comfortably cover the largest legitimate payload: the

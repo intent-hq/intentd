@@ -952,6 +952,43 @@ impl PgStore {
         rows.iter().map(|r| map_session(r, true)).collect()
     }
 
+    pub async fn list_stale_in_flight_agent_sessions(
+        &self,
+    ) -> Result<Vec<crate::StaleInFlightAgentSession>> {
+        let statuses = [
+            AgentStatus::Active,
+            AgentStatus::Processing,
+            AgentStatus::Waiting,
+        ]
+        .iter()
+        .map(enum_to_db)
+        .collect::<Result<Vec<_>>>()?;
+        let mut tx = self.begin().await?;
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, status FROM agent_session \
+             WHERE tenant_id = $1 AND status IN ($2, $3, $4) \
+             ORDER BY created_at COLLATE \"C\", row_seq",
+        )
+        .bind(self.tenant())
+        .bind(&statuses[0])
+        .bind(&statuses[1])
+        .bind(&statuses[2])
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        rows.iter()
+            .map(|row| {
+                let status_str: String = col(row, "status")?;
+                Ok(crate::StaleInFlightAgentSession {
+                    id: AgentId(col(row, "id")?),
+                    workspace_id: WorkspaceId(col(row, "workspace_id")?),
+                    status: enum_from_db(&status_str)?,
+                })
+            })
+            .collect()
+    }
+
     // ---- usage ----------------------------------------------------------------
 
     pub async fn set_agent_session_token_usage(

@@ -12,16 +12,18 @@
 use std::collections::HashMap;
 
 use intent_core::{
-    now_iso, Error, HostInvite, HostMember, HostMembershipState, HostRole, Principal,
-    PrincipalCredential, PrincipalId, PrincipalIdentity, Result, WorkspaceId, WorkspaceInvite,
-    WorkspaceMember, WorkspaceMembership, WorkspaceRole, WorkspaceStatus, CHIEF_WORKSPACE_ID,
+    now_iso, Error, EventDeliveryAccess, HostInvite, HostMember, HostMembershipState, HostRole,
+    Principal, PrincipalCredential, PrincipalId, PrincipalIdentity, Result, WorkspaceId,
+    WorkspaceInvite, WorkspaceMember, WorkspaceMembership, WorkspaceRole, WorkspaceStatus,
+    CHIEF_WORKSPACE_ID,
 };
 use sqlx::postgres::{PgConnection, PgRow, Postgres};
 use sqlx::{Row, Transaction};
 
 use super::{db, PgStore, WriteTx};
 use crate::host_membership_repo::{
-    HostInviteJoinOutcome, HostMemberRemoval, HostMembersSnapshot, OwnerQueuePermit,
+    build_event_delivery_access, HostInviteJoinOutcome, HostMemberRemoval, HostMembersSnapshot,
+    OwnerQueuePermit,
 };
 use crate::identity_transition_repo::{identity_conflict, identity_locked};
 use crate::principal_repo::{
@@ -1907,6 +1909,56 @@ impl PgStore {
         Ok(host_role(
             col::<i64>(&row, "is_primary")? != 0,
             col(&row, "is_member")?,
+        ))
+    }
+
+    pub async fn event_delivery_access(
+        &self,
+        principal_id: &PrincipalId,
+        workspace_id: Option<&WorkspaceId>,
+        script_id: Option<&str>,
+    ) -> Result<EventDeliveryAccess> {
+        let mut tx = self.begin().await?;
+        let row = sqlx::query(
+            "SELECT p.is_primary, \
+                    h.principal_id IS NOT NULL AS is_host_member, \
+                    w.id IS NOT NULL AS workspace_exists, \
+                    m.role AS direct_role, \
+                    s.id IS NOT NULL AS script_is_active_saved \
+             FROM principal p \
+             LEFT JOIN host_member h ON h.tenant_id = $1 AND h.principal_id = p.id \
+             LEFT JOIN workspace w ON $3::text IS NOT NULL AND w.tenant_id = $1 AND w.id = $3 \
+             LEFT JOIN workspace_member m ON m.tenant_id = $1 AND m.workspace_id = w.id \
+                  AND m.principal_id = p.id \
+             LEFT JOIN script s ON $4::text IS NOT NULL AND s.tenant_id = $1 \
+                  AND s.workspace_id = w.id AND s.id = $4 \
+                  AND s.archived_at IS NULL AND s.purpose = 'saved' \
+             WHERE p.tenant_id = $1 AND p.id = $2",
+        )
+        .bind(self.tenant())
+        .bind(&principal_id.0)
+        .bind(workspace_id.map(WorkspaceId::as_str))
+        .bind(script_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        let Some(row) = row else {
+            return Ok(EventDeliveryAccess::denied());
+        };
+        let direct_role = col::<Option<String>>(&row, "direct_role")?
+            .map(|r| enum_from_db::<WorkspaceRole>(&r))
+            .transpose()?;
+        let role = host_role(
+            col::<i64>(&row, "is_primary")? != 0,
+            col(&row, "is_host_member")?,
+        );
+        Ok(build_event_delivery_access(
+            role,
+            col(&row, "workspace_exists")?,
+            workspace_id,
+            direct_role,
+            col(&row, "script_is_active_saved")?,
         ))
     }
 

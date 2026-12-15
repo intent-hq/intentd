@@ -84,10 +84,17 @@ fn src() -> PathBuf {
 }
 
 /// Tables that belong to the schema rather than a tenant, with why.
-const NON_TENANT_TABLES: &[(&str, &str)] = &[(
-    "intent_schema_migrations",
-    "applied-migration ledger written by postgres::migrate, one per schema",
-)];
+const NON_TENANT_TABLES: &[(&str, &str)] = &[
+    (
+        "intent_schema_migrations",
+        "applied-migration ledger written by postgres::migrate, one per schema",
+    ),
+    (
+        "server_process",
+        "cluster-scoped registry of live intentd-server processes on Neki's default shard group, \
+         queried in a separate single-shard step after resolving the tenant lease holder",
+    ),
+];
 
 fn non_tenant_tables() -> Vec<&'static str> {
     NON_TENANT_TABLES.iter().map(|(t, _)| *t).collect()
@@ -226,6 +233,13 @@ const UNLOCKED_TABLE_WRITES: &[(&str, &str, &str, &str)] = &[
          fired and its writes settled; it matches the claim's lease id and token and never \
          extends the lease",
     ),
+    (
+        "tenant_tls_cert.rs",
+        "insert_tenant_tls_cert_if_absent",
+        "tenant_tls_cert",
+        "routers do not hold tenant leases and race safely on certificate creation via \
+         INSERT ... ON CONFLICT (tenant_id) DO NOTHING followed by a re-read of the winning row",
+    ),
 ];
 
 /// Reads allowed to run more than one statement without one snapshot (on
@@ -249,6 +263,12 @@ const MULTI_READ_ALLOWED: &[(&str, &str, &str)] = &[
         "neki_topology_gap",
         "not a tenant read: reads the Neki data topology and the schema's catalog for the \
          migrate job and operators, on one detached connection in multi-shard mode",
+    ),
+    (
+        "tenant_tls_cert.rs",
+        "ensure_tenant_tls_cert",
+        "race-safe insert-if-absent: reads existing cert, inserts ON CONFLICT (tenant_id) DO NOTHING \
+         if absent, then re-reads the winning row so concurrent routers converge on one certificate",
     ),
 ];
 

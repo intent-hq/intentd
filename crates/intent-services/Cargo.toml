@@ -1,6 +1,6 @@
 [package]
 name = "intent-services"
-version = "0.11.461"
+version = "0.11.474"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -18,7 +18,7 @@ repository-test-fixtures = []
 # `intentd-test-support` gives its test seams the bounded `PausePoint`;
 # intent-store's `test-support` gives `JobContext::lease_loss` its seam.
 test-hooks = ["dep:async-trait", "dep:intentd-test-support", "intent-store/test-support"]
-# The NATS event fabric (`EventBus::with_nats`): only intentd-orchestrator
+# The NATS event fabric (`EventBus::with_nats`): only intentd-server
 # turns it on, through its `postgres` feature, so the desktop daemon never
 # links the NATS client.
 nats = ["dep:async-nats", "dep:futures-util"]

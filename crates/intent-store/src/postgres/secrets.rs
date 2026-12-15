@@ -193,7 +193,7 @@ impl SecretKeyring {
             .map(|key| XChaCha20Poly1305::new(key.as_ref().as_ref().into()))
     }
 
-    fn seal(&self, tenant: &str, account: &str, value: &str) -> Result<Sealed> {
+    pub(crate) fn seal(&self, tenant: &str, account: &str, value: &str) -> Result<Sealed> {
         let cipher = self
             .cipher(&self.active)
             .ok_or_else(|| key_error("the active key is missing"))?;
@@ -215,7 +215,12 @@ impl SecretKeyring {
         })
     }
 
-    fn open(&self, tenant: &str, account: &str, row: &Sealed) -> Result<Zeroizing<String>> {
+    pub(crate) fn open(
+        &self,
+        tenant: &str,
+        account: &str,
+        row: &Sealed,
+    ) -> Result<Zeroizing<String>> {
         let fail = |why: &str| {
             Error::Internal(format!(
                 "tenant secret {account:?} of tenant {tenant:?} (key {:?}) cannot be read: {why}",
@@ -264,9 +269,9 @@ fn associated_data(tenant: &str, account: &str, key_id: &str) -> Vec<u8> {
 /// One stored row: what the database holds for a secret.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub(crate) struct Sealed {
-    key_id: String,
-    nonce: Vec<u8>,
-    ciphertext: Vec<u8>,
+    pub(crate) key_id: String,
+    pub(crate) nonce: Vec<u8>,
+    pub(crate) ciphertext: Vec<u8>,
 }
 
 impl PgStore {

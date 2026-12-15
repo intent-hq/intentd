@@ -497,7 +497,8 @@ impl crate::SqliteStore {
              UNION SELECT workspace_id FROM script_monitor WHERE state='active' \
              AND workspace_id IN ({placeholders})"
         );
-        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql.as_str()));
+        let mut query =
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
         for _ in 0..2 {
             for id in workspace_ids {
                 query = query.bind(id.as_str());

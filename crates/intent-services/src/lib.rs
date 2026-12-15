@@ -101,6 +101,7 @@ mod link_traffic_ops;
 pub mod lock_order;
 mod workspace_lineage;
 pub use lock_order::{OrderedGate, OrderedGuard, RetirementGate, RetirementGuard};
+mod checkout_ownership;
 mod node_invite_ops;
 mod orchestrator_create;
 mod plain_folder;
@@ -908,6 +909,9 @@ pub struct Services {
     /// How far each workspace home's opening has got on its machine
     /// (nodes.md "Opening the home"). In-memory only, shared across clones.
     home_setups: ProcessLocal<home_setup::HomeSetups>,
+    /// Per-(workspace, home) attached-home attachment mirror invalidation state
+    /// (`home_routing`). In-memory only, shared across clones.
+    attached_attachment_invalidations: ProcessLocal<home_routing::AttachedAttachmentInvalidations>,
     /// Per-workspace gates held while an `archiveScript` runs, so a delete or
     /// purge waits for it before removing the folder.
     archive_script_gates: ProcessLocal<archive_script::ArchiveScriptGates>,
@@ -1106,6 +1110,10 @@ pub struct Services {
     /// `accept-changes.execute` commit/push path never races concurrent agents
     /// or operations on the same worktree.
     worktree_locks: ProcessLocal<intent_git::worktree::WorktreeLocks>,
+    /// Lifecycle gate serializing checkout reference admission (`create`,
+    /// `update`, `transfer.import`) against destructive detachment (`delete`,
+    /// `cleanup`, `retire`) (`intent-hq/intent#6229`).
+    checkout_lifecycle: ProcessLocal<Arc<checkout_ownership::CheckoutLifecycleGate>>,
     /// Root directory `workspace.create` provisions worktrees under
     /// (`<root>/<workspaceId>/<repo-slug>`). `None` resolves the default at
     /// call time: `$INTENTD_WORKSPACES_DIR`, else `~/intent/workspaces` (the
@@ -2156,6 +2164,10 @@ impl Services {
                 WorkspaceSetupStates::default(),
             ),
             home_setups: ProcessLocal::new("home_setups", home_setup::HomeSetups::default()),
+            attached_attachment_invalidations: ProcessLocal::new(
+                "attached_attachment_invalidations",
+                home_routing::AttachedAttachmentInvalidations::default(),
+            ),
             archive_script_gates: ProcessLocal::new(
                 "archive_script_gates",
                 archive_script::ArchiveScriptGates::default(),
@@ -2260,6 +2272,10 @@ impl Services {
                 "worktree_locks",
                 intent_git::worktree::WorktreeLocks::new(),
             ),
+            checkout_lifecycle: ProcessLocal::new(
+                "checkout_lifecycle",
+                Arc::new(checkout_ownership::CheckoutLifecycleGate::new()),
+            ),
             workspaces_root: None,
             base_refresh_timeout: None,
             warm_in_flight: ProcessLocal::new("warm_in_flight", Arc::new(Mutex::new(None))),
@@ -2333,7 +2349,10 @@ impl Services {
                 "context_engine",
                 Arc::new(intent_context::AuggieContextEngine::new()),
             ),
-            live_turns: ProcessLocal::new("live_turns", Arc::new(Mutex::new(HashMap::new()))),
+            live_turns: ProcessLocal::new(
+                "live_turns",
+                Arc::new(std::sync::RwLock::new(HashMap::new())),
+            ),
             context_usages: ProcessLocal::new(
                 "context_usages",
                 Arc::new(Mutex::new(HashMap::new())),
@@ -5272,7 +5291,7 @@ impl Services {
     /// Cheap per-workspace `taskStats` read for lite/list paths: delegates to
     /// the store-level counting query ([`Store::count_task_stats`]) which
     /// hydrates only the spec note's content (for the linked-id filter) — no
-    /// other note bodies — and matches [`compute_task_stats`] semantics
+    /// other note bodies — and matches `compute_task_stats` semantics
     /// exactly. Wired into `list_workspaces_lite` so the workspace.subscribe
     /// seq-0 snapshot is self-sufficient for client status rendering.
     pub(crate) async fn cheap_task_stats(
@@ -6291,7 +6310,7 @@ impl Services {
     ///
     /// Returns `Error::Internal` if listing the agent sessions or persisting a status heal fails.
     pub async fn heal_stale_agent_sessions(&self) -> Result<usize> {
-        let sessions = self.store.list_all_agent_sessions().await?;
+        let sessions = self.store.list_stale_in_flight_agent_sessions().await?;
         let mut healed = 0usize;
         let now = now_iso();
         for session in sessions {
@@ -6939,14 +6958,54 @@ impl Services {
     /// (a merge never touches the PR columns, so it cannot move the rung).
     /// A plain-folder workspace has no git roots (§5.1): refused before any
     /// write or event.
+    #[cfg(test)]
     pub(crate) async fn register_git_root(
         &self,
         root: &intent_core::WorkspaceGitRoot,
     ) -> Result<intent_core::WorkspaceGitRoot> {
+        self.register_git_root_inner(root, false).await
+    }
+
+    /// Variant of [`Self::register_git_root`] for live filesystem callers
+    /// (`ws.git.registerRoot`, submodule auto-detection) that also verifies
+    /// under `checkout_lifecycle` that `root.path` is still present on disk
+    /// before persisting, closing the detach ↔ register race
+    /// (`intent-hq/intent#6229`).
+    pub(crate) async fn register_git_root_existing(
+        &self,
+        root: &intent_core::WorkspaceGitRoot,
+    ) -> Result<intent_core::WorkspaceGitRoot> {
+        self.register_git_root_inner(root, true).await
+    }
+
+    async fn register_git_root_inner(
+        &self,
+        root: &intent_core::WorkspaceGitRoot,
+        require_existing_dir: bool,
+    ) -> Result<intent_core::WorkspaceGitRoot> {
         if self.is_plain_folder(&root.workspace_id).await {
             return Err(plain_folder::git_only_refusal("Registering a git root"));
         }
+        // Serialize secondary git-root admission with checkout detachment so a
+        // concurrent delete/retire cannot observe a stale snapshot without this
+        // row while removing the directory (`intent-hq/intent#6229`).
+        let lifecycle_lock = self.checkout_lifecycle.lock().await;
+        self.validate_update_checkout_paths_locked(
+            &lifecycle_lock,
+            &root.workspace_id,
+            None,
+            None,
+            Some(root.path.as_str()),
+        )
+        .await?;
+        if require_existing_dir && !std::fs::metadata(&root.path).is_ok_and(|m| m.is_dir()) {
+            return Err(Error::InvalidParams(format!(
+                "git root path '{}' is no longer present on disk",
+                root.path
+            )));
+        }
         let (stored, inserted) = self.store.upsert_workspace_git_root(root).await?;
+        drop(lifecycle_lock);
         let event_type = if inserted {
             GIT_ROOT_REGISTERED
         } else {
@@ -12443,38 +12502,39 @@ impl Services {
         note_id: &NoteId,
     ) -> Result<LineAttributionData> {
         let note = fetch_note(&self.store, workspace_id, note_id).await?;
-        let summaries = self.store.list_note_versions(workspace_id, note_id).await?;
-        let mut versions: Vec<NoteVersion> = Vec::with_capacity(summaries.len());
-        for summary in &summaries {
-            versions.push(
-                self.store
-                    .get_note_version(workspace_id, note_id, summary.v)
-                    .await?,
-            );
-        }
-        let attributions = line_attribution::attribute_lines(&note.content, &versions);
-        let mut map: std::collections::BTreeMap<String, LineAttributionInfo> =
-            std::collections::BTreeMap::new();
-        for attr in &attributions {
-            let Some(version) = &attr.version else {
-                continue;
-            };
-            let timestamp = iso_to_epoch_ms(&version.date);
-            let author = Some(LineAttributionAuthor {
-                id: version.author.id.clone(),
-                name: version.author.name.clone(),
-                author_type: version.author.author_type.clone(),
-                // The daemon does not yet carry per-turn context on note
-                // versions (§5.2 version-history extensions still stamps every
-                // version with the system author); wired through on future
-                // author-aware mutations.
-                turn_number: None,
-            });
-            map.insert(
-                attr.line_number.to_string(),
-                LineAttributionInfo { timestamp, author },
-            );
-        }
+        let versions = self
+            .store
+            .list_note_versions_full(workspace_id, note_id)
+            .await?;
+        let content_for_diff = note.content.clone();
+        let map = tokio::task::spawn_blocking(move || {
+            let attributions = line_attribution::attribute_lines(&content_for_diff, &versions);
+            let mut map: std::collections::BTreeMap<String, LineAttributionInfo> =
+                std::collections::BTreeMap::new();
+            for attr in &attributions {
+                let Some(version) = &attr.version else {
+                    continue;
+                };
+                let timestamp = iso_to_epoch_ms(&version.date);
+                let author = Some(LineAttributionAuthor {
+                    id: version.author.id.clone(),
+                    name: version.author.name.clone(),
+                    author_type: version.author.author_type.clone(),
+                    // The daemon does not yet carry per-turn context on note
+                    // versions (§5.2 version-history extensions still stamps every
+                    // version with the system author); wired through on future
+                    // author-aware mutations.
+                    turn_number: None,
+                });
+                map.insert(
+                    attr.line_number.to_string(),
+                    LineAttributionInfo { timestamp, author },
+                );
+            }
+            map
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("line attribution task failed: {e}")))?;
         let data = LineAttributionData {
             note_id: note.id.clone(),
             workspace_id: note.workspace_id.clone(),
@@ -13291,6 +13351,7 @@ fn extract_spec_task_ids(content: &str) -> HashSet<String> {
 /// (`blocked` is excluded from `inProgress`, like `discussion_needed`). When
 /// the spec body has no task links, all direct children with task metadata count
 /// (TS backward-compat fallback).
+#[cfg(test)]
 pub(crate) fn compute_task_stats(notes: &[Note]) -> WorkspaceTaskStats {
     let linked = notes
         .iter()
@@ -14824,7 +14885,25 @@ fn sweep_orphaned_worktree_trash_keeping(root: &Path, keep: &dyn Fn(&Path) -> bo
             }
         }
         let ws_dir = ws_entry.path();
-        if keep(&ws_dir) {
+        // Top-level `.deleting-*` entries produced by atomic workspace-dir
+        // detachment (`detached_dir_trash_path`) can be removed directly once
+        // verified unreferenced.
+        if ws_entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".deleting-")
+        {
+            if keep(&ws_dir) {
+                continue;
+            }
+            match intent_git::fs_remove::remove_dir_all_parallel(&ws_dir) {
+                Ok(()) => removed += 1,
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    path = %ws_dir.display(),
+                    "orphaned trash sweep: failed to remove workspace trash dir"
+                ),
+            }
             continue;
         }
         let children = match std::fs::read_dir(&ws_dir) {
@@ -14871,6 +14950,14 @@ fn sweep_orphaned_worktree_trash_keeping(root: &Path, keep: &dyn Fn(&Path) -> bo
                 }
             }
             let trash = child.path();
+            // Check each trash child individually (not its `<root>/<ws-id>`
+            // parent): a sibling live/retired checkout under `<root>/<ws-id>`
+            // must not block sweeping leaked `.deleting-*` siblings, while a
+            // plain folder at `<root>/<ws-id>` still protects every descendant
+            // via `CheckoutReferenceGuard::protects_dir`.
+            if keep(&trash) {
+                continue;
+            }
             // The parallel helper folds `NotFound` into `Ok`; skip silently
             // here (like the serial original) so a dir a concurrent removal
             // already won doesn't log or count as a phantom removal.
@@ -14901,7 +14988,7 @@ fn sweep_orphaned_worktree_trash_keeping(root: &Path, keep: &dyn Fn(&Path) -> bo
         // Only a workspace dir we actually swept trash from is a deletion
         // leftover; the empty-only `remove_dir` never touches live content.
         // A non-empty dir (live sibling) or already-gone dir is expected.
-        if swept_any {
+        if swept_any && !keep(&ws_dir) {
             if let Err(e) = std::fs::remove_dir(&ws_dir) {
                 if !matches!(
                     e.kind(),
@@ -14931,17 +15018,26 @@ impl Services {
     pub async fn sweep_orphaned_worktree_trash(&self) -> usize {
         let root = self.workspaces_root.clone();
         let location = self.configured_worktrees_location();
-        // Never inside a plain folder (§5.1); a failed lookup skips the sweep.
-        let plain_guard = match plain_folder::PlainFolderGuard::load(&self.store).await {
+        // Never inside a plain folder or any directory referenced by a live /
+        // archived workspace (`intent-hq/intent#6229`); a failed lookup skips
+        // the sweep (fail closed).
+        let ref_guard = match checkout_ownership::CheckoutReferenceGuard::load(
+            &self.store,
+            &self.checkout_lifecycle,
+            None,
+            None,
+        )
+        .await
+        {
             Ok(guard) => guard,
             Err(e) => {
-                tracing::warn!(error = %e, "orphaned trash sweep: plain-folder lookup failed; skipped");
+                tracing::warn!(error = %e, "orphaned trash sweep: workspace reference lookup failed; skipped");
                 return 0;
             }
         };
         let task = tokio::task::spawn_blocking(move || {
             let root = root.unwrap_or_else(default_workspaces_root);
-            let keep = |dir: &Path| plain_guard.protects(dir);
+            let keep = |dir: &Path| ref_guard.protects_dir(dir);
             let mut removed = sweep_orphaned_worktree_trash_keeping(&root, &keep);
             if let Some(location) = location.filter(|l| *l != root) {
                 removed += sweep_orphaned_worktree_trash_keeping(&location, &keep);
@@ -15035,6 +15131,52 @@ mod orphan_trash_sweep_tests {
         seed_dir_with_file(&root.join("ws-a").join("repo.deleting-1-0"));
         assert_eq!(sweep_orphaned_worktree_trash(&root), 1);
         assert!(root.join("stray.txt").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sweeps_sibling_trash_in_retained_workspace_but_protects_plain_folder_descendants() {
+        let root = temp_root("sibling-trash-vs-plain");
+        // Live/retired workspace `ws-live` references `ws-live/repo`, with a
+        // leaked sibling `ws-live/.deleting-cache-1` and `ws-live/repo.deleting-2`.
+        let live_repo = root.join("ws-live").join("repo");
+        let leaked_cache = root.join("ws-live").join(".deleting-cache-1");
+        let leaked_wt = root.join("ws-live").join("repo.deleting-2");
+        seed_dir_with_file(&live_repo);
+        seed_dir_with_file(&leaked_cache);
+        seed_dir_with_file(&leaked_wt);
+
+        // Plain-folder workspace `ws-plain` contains a user directory whose
+        // name happens to contain `.deleting-`.
+        let plain_dir = root.join("ws-plain");
+        let plain_user_dir = plain_dir.join("notes.deleting-keep");
+        seed_dir_with_file(&plain_user_dir);
+
+        let refs = intent_store::WorkspaceCheckoutReferences {
+            workspaces: vec![intent_store::WorkspaceCheckoutReference {
+                workspace_id: intent_core::WorkspaceId("ws-live".into()),
+                path: Some(live_repo.to_string_lossy().into_owned()),
+                worktree_path: Some(live_repo.to_string_lossy().into_owned()),
+                repository_path: Some(live_repo.to_string_lossy().into_owned()),
+                checkout_mode: Some(intent_core::CheckoutMode::Direct),
+                skip_worktree: false,
+                plain_folder: false,
+            }],
+            git_root_paths: vec![],
+            plain_folder_paths: vec![plain_dir.to_string_lossy().into_owned()],
+        };
+        let guard = crate::checkout_ownership::CheckoutReferenceGuard::from_parts(&refs, &[], None);
+        let removed =
+            super::sweep_orphaned_worktree_trash_keeping(&root, &|dir| guard.protects_dir(dir));
+
+        assert_eq!(removed, 2, "both leaked sibling trash dirs must be swept");
+        assert!(!leaked_cache.exists());
+        assert!(!leaked_wt.exists());
+        assert!(live_repo.is_dir(), "referenced live/retired repo survives");
+        assert!(
+            plain_user_dir.is_dir(),
+            "plain folder descendant with .deleting- name must never be touched"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
@@ -16611,6 +16753,43 @@ async fn git_fetch_bounded(
     .map_err(|e| Error::Internal(format!("git.fetch task failed: {e}")))?
 }
 
+/// Run a blocking `intent_git` operation on Tokio's blocking pool so it never
+/// pins an async runtime worker thread.
+async fn run_git_blocking<T, F>(op: &'static str, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Internal(format!("{op} task failed: {e}")))?
+}
+
+/// Read `intent_git::status::status` on the blocking pool and serialize to JSON
+/// for follow-up `changes:git-status` events, falling back to `empty_status()`.
+async fn read_git_status_json(worktree: &Path) -> serde_json::Value {
+    let wt = worktree.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let status =
+            intent_git::status::status(&wt).unwrap_or_else(|_| intent_git::status::empty_status());
+        serde_json::to_value(&status).unwrap_or(serde_json::Value::Null)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        serde_json::to_value(intent_git::status::empty_status()).unwrap_or(serde_json::Value::Null)
+    })
+}
+
+/// Best-effort read of `origin` remote URL on the blocking pool.
+async fn read_origin_url(worktree: &Path) -> Option<String> {
+    let wt = worktree.to_path_buf();
+    tokio::task::spawn_blocking(move || intent_git::remote::origin_url(&wt))
+        .await
+        .ok()?
+        .ok()
+        .flatten()
+}
+
 /// The [`intent_sourcecontrol::TokenSource`] to use for git-credential token
 /// resolution: the effective `sourceControl.github.tokenSource`, deserialized
 /// via the `TokenSource` serde derive (kebab-case, same wire spelling as the
@@ -16636,7 +16815,7 @@ async fn github_git_token(
     worktree: &std::path::Path,
     secrets: intent_core::SharedSecretStore,
 ) -> Option<String> {
-    let origin = intent_git::remote::origin_url(worktree).ok().flatten()?;
+    let origin = read_origin_url(worktree).await?;
     github_git_token_for_url(registry, &origin, secrets).await
 }
 
@@ -20345,6 +20524,7 @@ impl Services {
             #[cfg(all(test, unix))]
             let cleanup_gate = services.pending_delete_test_gate.clone();
             let services_bg = services.clone();
+            let checkout_lifecycle_bg = (*services.checkout_lifecycle).clone();
             let cleanup_task = services.store_tasks.spawn_draining(async move {
                 #[cfg(all(test, unix))]
                 cleanup_gate.pause("background", &id_bg.0).await;
@@ -20533,8 +20713,28 @@ impl Services {
                                     // repo is not starved by bulk deletes; only
                                     // the rare rename-failure fallback removes
                                     // in place under the lock.
+                                    let store_for_detach = store_bg.clone();
+                                    let lifecycle_for_detach = checkout_lifecycle_bg.clone();
+                                    let plain_for_detach = ws_for_cleanup_plain_folder.clone();
                                     let (trash, detached) = worktree_locks_bg
                                         .with_lock(&repo_dir, move || async move {
+                                            let _lifecycle_guard =
+                                                lifecycle_for_detach.lock().await;
+                                            let ref_guard =
+                                                checkout_ownership::CheckoutReferenceGuard::load(
+                                                    &store_for_detach,
+                                                    &lifecycle_for_detach,
+                                                    None,
+                                                    plain_for_detach.as_deref(),
+                                                )
+                                                .await;
+                                            if !checkout_ownership::CheckoutReferenceGuard::checkout_removable(
+                                                &ref_guard,
+                                                &wt_locked,
+                                                "workspace.delete checkout",
+                                            ) {
+                                                return (None, ref_guard.is_ok());
+                                            }
                                             let task = tokio::task::spawn_blocking(move || {
                                                 if is_standalone {
                                                     cleanup_workspace_cow_checkout_locked(
@@ -20577,14 +20777,33 @@ impl Services {
                                         }
                                         // Retry the empty-only parent `remove_dir`
                                         // the trash sibling blocked — back under
-                                        // the per-repo lock, so it can't race a
-                                        // same-slug recreate's freshly created
-                                        // parent between its `create_dir_all` and
-                                        // `git worktree add`. O(1) while held.
+                                        // the per-repo lock and lifecycle gate so it
+                                        // can't race a concurrent create/import.
                                         if let Some(parent) = wt.parent().map(Path::to_path_buf) {
+                                            let store_for_parent = store_bg.clone();
+                                            let lifecycle_for_parent =
+                                                checkout_lifecycle_bg.clone();
+                                            let plain_for_parent =
+                                                ws_for_cleanup_plain_folder.clone();
                                             worktree_locks_bg
                                                 .with_lock(&repo_dir, move || async move {
-                                                    let _ = std::fs::remove_dir(&parent);
+                                                    let _lifecycle_guard =
+                                                        lifecycle_for_parent.lock().await;
+                                                    let ref_guard =
+                                                        checkout_ownership::CheckoutReferenceGuard::load(
+                                                            &store_for_parent,
+                                                            &lifecycle_for_parent,
+                                                            None,
+                                                            plain_for_parent.as_deref(),
+                                                        )
+                                                        .await;
+                                                    if checkout_ownership::CheckoutReferenceGuard::removable(
+                                                        &ref_guard,
+                                                        &parent,
+                                                        "workspace.delete parent",
+                                                    ) {
+                                                        let _ = std::fs::remove_dir(&parent);
+                                                    }
                                                 })
                                                 .await;
                                         }
@@ -20659,41 +20878,68 @@ impl Services {
                     if recreated_parent.as_deref() == Some(dir.as_path()) {
                         continue;
                     }
-                    if !plain_folder::PlainFolderGuard::removable(
-                        &plain_guard,
+                    // Verify no other workspace (active, archived, retired),
+                    // secondary git root, plain folder, or active admission
+                    // reservation references `dir` or a descendant, and
+                    // atomically rename `dir` to a hidden `.deleting-*` trash
+                    // sibling under the lifecycle gate before deleting unlocked.
+                    match checkout_ownership::try_detach_dir_locked(
+                        &checkout_lifecycle_bg,
+                        &store_bg,
+                        None,
+                        ws_for_cleanup_plain_folder.as_deref(),
                         &dir,
                         "workspace.delete",
-                    ) {
-                        continue;
-                    }
-                    // Shared parallel removal helper; `NotFound` is already
-                    // folded into `Ok` there.
-                    #[cfg(all(test, unix))]
-                    let worker_gate = cleanup_gate.clone();
-                    #[cfg(all(test, unix))]
-                    let worker_id = id_bg.0.clone();
-                    let cleanup = tokio::task::spawn_blocking(move || {
-                        #[cfg(all(test, unix))]
-                        worker_gate.pause_worker(&worker_id);
-                        let result = intent_git::fs_remove::remove_dir_all_parallel(&dir);
-                        #[cfg(all(test, unix))]
-                        worker_gate.worker_finished(&worker_id);
-                        result
-                    })
-                    .await;
-                    known_completion &= matches!(&cleanup, Ok(Ok(())));
-                    match cleanup {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => tracing::warn!(
-                            workspace = %id_bg.as_str(),
-                            error = %e,
-                            "background cleanup: failed to remove workspace directory"
-                        ),
-                        Err(join_err) => tracing::warn!(
-                            workspace = %id_bg.as_str(),
-                            error = %join_err,
-                            "background cleanup: workspace-dir task failed"
-                        ),
+                    )
+                    .await
+                    {
+                        checkout_ownership::DetachDirOutcome::Protected => {}
+                        checkout_ownership::DetachDirOutcome::LookupFailed
+                        | checkout_ownership::DetachDirOutcome::Failed => {
+                            known_completion = false;
+                        }
+                        checkout_ownership::DetachDirOutcome::NotFound => {
+                            #[cfg(all(test, unix))]
+                            {
+                                let worker_gate = cleanup_gate.clone();
+                                let worker_id = id_bg.0.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    worker_gate.pause_worker(&worker_id);
+                                    worker_gate.worker_finished(&worker_id);
+                                })
+                                .await;
+                            }
+                        }
+                        checkout_ownership::DetachDirOutcome::Detached(trash_dir) => {
+                            #[cfg(all(test, unix))]
+                            let worker_gate = cleanup_gate.clone();
+                            #[cfg(all(test, unix))]
+                            let worker_id = id_bg.0.clone();
+                            let cleanup = tokio::task::spawn_blocking(move || {
+                                #[cfg(all(test, unix))]
+                                worker_gate.pause_worker(&worker_id);
+                                let result =
+                                    intent_git::fs_remove::remove_dir_all_parallel(&trash_dir);
+                                #[cfg(all(test, unix))]
+                                worker_gate.worker_finished(&worker_id);
+                                result
+                            })
+                            .await;
+                            known_completion &= matches!(&cleanup, Ok(Ok(())));
+                            match cleanup {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => tracing::warn!(
+                                    workspace = %id_bg.as_str(),
+                                    error = %e,
+                                    "background cleanup: failed to remove workspace directory"
+                                ),
+                                Err(join_err) => tracing::warn!(
+                                    workspace = %id_bg.as_str(),
+                                    error = %join_err,
+                                    "background cleanup: workspace-dir task failed"
+                                ),
+                            }
+                        }
                     }
                 }
                 // Only this original worker can confirm its terminal Store/FS work.
@@ -22421,30 +22667,28 @@ impl WorkspaceApi for Services {
                 ..Default::default()
             };
             // Multiplayer w3: a collaborator searches allowlisted rows only,
-            // and an unscoped query only its member workspaces (the query
-            // carries no SQL limit, so the post-filter is exact).
-            let mut events = if self.narrow_event_query_for_caller(&mut q).await? {
-                store.query_events(&q).await?
+            // and an unscoped query only its member workspaces.
+            let matches = if self.narrow_event_query_for_caller(&mut q).await? {
+                let visible_workspaces = if workspace_id.is_none() {
+                    self.visible_workspace_ids()
+                        .await?
+                        .map(|set| set.into_iter().collect::<Vec<_>>())
+                } else {
+                    None
+                };
+                search_ops::run_event_search_chunks(
+                    &store,
+                    &q,
+                    visible_workspaces.as_deref(),
+                    &query,
+                    limit,
+                    search_ops::EVENT_SEARCH_SCAN_CHUNK,
+                    &token,
+                )
+                .await?
             } else {
                 Vec::new()
             };
-            if workspace_id.is_none() {
-                if let Some(visible) = self.visible_workspace_ids().await? {
-                    // Narrowing above admits these safe global invalidations
-                    // only for current members, without exposing other globals.
-                    events.retain(|ev| {
-                        visible.contains(&ev.workspace_id)
-                            || (ev.workspace_id.as_str().is_empty()
-                                && (intent_core::events::is_client_event_type(&ev.event_type)
-                                    || matches!(
-                                        ev.event_type.as_str(),
-                                        intent_core::events::HOST_MEMBERS_CHANGED
-                                            | intent_core::events::HOST_EXECUTION_CONTEXT_CHANGED
-                                    )))
-                    });
-                }
-            }
-            let matches = search_ops::event_matches(&events, &query, limit);
             let matches = to_value_vec(matches)?;
             Ok(services.deliver_search(&request_id, workspace_id.as_ref(), matches, token))
         })
@@ -24535,6 +24779,13 @@ impl WorkspaceApi for Services {
                             })
                             .map(str::to_string);
                         if let (Some(repo), Some(branch)) = (pull_repo, pull_branch) {
+                            boxed_await(|| {
+                                services.reject_if_other_owned_checkout(
+                                    Path::new(&repo),
+                                    Some(&workspaces_root),
+                                )
+                            })
+                            .await?;
                             if Path::new(&repo).join(".git").exists() {
                                 boxed_await(|| {
                                     services.pull_source_branch_for_create(&repo, &branch)
@@ -24572,6 +24823,16 @@ impl WorkspaceApi for Services {
                         boxed_await(|| checkout.current()).await?;
                         checkout.configure(&mut input, &workspaces_root, &id)?;
                     }
+                    // Ownership & serialization gate (`intent-hq/intent#6229`):
+                    // validate that caller-supplied paths do not alias another
+                    // workspace's daemon-owned checkout, detect when isolated
+                    // local creation targets another workspace's standalone
+                    // checkout (must clone independently), and hold an RAII
+                    // reservation across provisioning through row insertion.
+                    let (_checkout_reservation, standalone_source_clone) = boxed_await(|| {
+                        services.admit_create_checkout(&id, &input, &workspaces_root)
+                    })
+                    .await?;
                     let progress = progress_id.and_then(|pid| {
                         bus.clone().map(|b| {
                             std::sync::Arc::new(create_progress::CreateProgress::new(
@@ -25800,7 +26061,52 @@ impl WorkspaceApi for Services {
                         }
                     } else if let Some(repo_dir) = repo_dir.filter(|_| !ws.plain_folder) {
                         if !ws.is_remote && !ws.skip_worktree && !has_worktree {
-                            if repo_dir.join(".git").exists() {
+                            if standalone_source_clone && repo_dir.join(".git").is_dir() {
+                                // Source is another workspace's daemon-owned
+                                // standalone checkout (`intent-hq/intent#6229`):
+                                // provision an independent `CoW` (or non-hardlinked
+                                // `Direct` fallback) clone so deleting/retiring the
+                                // source workspace never breaks this checkout.
+                                let repo_name = known_repo_name(
+                                    ws.repository_name.as_deref(),
+                                    &repo_dir.to_string_lossy(),
+                                );
+                                let ws_dir = workspaces_root_pathbuf.join(&ws.id.0);
+                                let checkout_path =
+                                    ws_dir.join(worktree_folder_slug(&repo_name));
+                                let branch = ws.branch.clone();
+                                let base_ref = ws.base_ref.clone();
+                                let remote =
+                                    input.remote.unwrap_or_else(|| "origin".to_string());
+                                let (sha, mode) = boxed_await(|| {
+                                    services.provision_independent_standalone_checkout(
+                                        repo_dir.clone(),
+                                        ws_dir.clone(),
+                                        checkout_path.clone(),
+                                        branch,
+                                        base_ref,
+                                        remote,
+                                    )
+                                })
+                                .await?;
+                                let checkout_str =
+                                    checkout_path.to_string_lossy().into_owned();
+                                ws.repository_path = Some(checkout_str.clone());
+                                ws.worktree_path = Some(checkout_str);
+                                ws.checkout_mode = Some(mode);
+                                provisioned_checkout = true;
+                                if ws.base_commit_sha.is_none() {
+                                    ws.base_commit_sha = Some(if pr_derived_branch {
+                                        pr_aware_base_commit_sha(
+                                            &checkout_path,
+                                            ws.base_ref.as_deref(),
+                                            sha,
+                                        )
+                                    } else {
+                                        sha
+                                    });
+                                }
+                            } else if repo_dir.join(".git").exists() {
                                 let repo_name = known_repo_name(
                                     ws.repository_name.as_deref(),
                                     &repo_dir.to_string_lossy(),
@@ -26940,6 +27246,23 @@ impl WorkspaceApi for Services {
             if let Some(v) = update.tags {
                 ws.tags = v;
             }
+            let checkout_paths_changing = update.path.is_some()
+                || update.repository_path.is_some()
+                || update.worktree_path.is_some();
+            let checkout_update_lock = if checkout_paths_changing && !ws.id.is_chief() {
+                let lock = this.checkout_lifecycle.lock().await;
+                this.validate_update_checkout_paths_locked(
+                    &lock,
+                    &ws.id,
+                    update.path.as_deref(),
+                    update.worktree_path.as_deref(),
+                    update.repository_path.as_deref(),
+                )
+                .await?;
+                Some(lock)
+            } else {
+                None
+            };
             if let Some(v) = update.path {
                 ws.path = Some(v);
             }
@@ -27021,6 +27344,7 @@ impl WorkspaceApi for Services {
                 ws.branch = store
                     .update_workspace_with_branch(&ws, branch_update.as_deref())
                     .await?;
+                drop(checkout_update_lock);
                 // The full-row write leaves `label` alone so a stale snapshot
                 // elsewhere cannot revert it; persist an explicit change here.
                 if let Some(label) = normalised.label.as_ref() {
@@ -27209,6 +27533,7 @@ impl WorkspaceApi for Services {
 
     fn cleanup_workspace(&self, id: WorkspaceId) -> BoxFuture<'_, Result<()>> {
         let store = self.store.clone();
+        let checkout_lifecycle = (*self.checkout_lifecycle).clone();
         let workspaces_root = self
             .workspaces_root
             .clone()
@@ -27226,16 +27551,10 @@ impl WorkspaceApi for Services {
             // surfaces a `NotFound` at the trait layer instead of silently
             // sweeping a random directory.
             let ws = store.get_workspace(&id).await?;
-            // Never inside a plain folder (§5.1); fail closed on a failed
-            // lookup.
-            let plain_guard = plain_folder::PlainFolderGuard::load(&store).await;
             // Best-effort recursive delete of the daemon-owned cache directory
-            // (`<parent>/<id>/cache`). The parent candidates cover the
-            // persisted worktree's parent (the location in force at create
-            // time) plus the boot root and the current
-            // `workspace.worktreesLocation`, so caches under a custom
-            // location are cleaned too. Missing / non-existent is a success;
-            // other errors are logged and swallowed.
+            // (`<parent>/<id>/cache`). Atomically detach under the lifecycle
+            // gate after verifying no other workspace, plain folder, or active
+            // admission reservation references `cache_dir` or a descendant.
             for dir in workspace_dir_candidates(
                 &id,
                 ws.worktree_path.as_deref(),
@@ -27243,16 +27562,22 @@ impl WorkspaceApi for Services {
                 worktrees_location.as_deref(),
             ) {
                 let cache_dir = dir.join("cache");
-                if !plain_folder::PlainFolderGuard::removable(
-                    &plain_guard,
-                    &cache_dir,
-                    "workspace.cleanup",
-                ) {
+                let checkout_ownership::DetachDirOutcome::Detached(trash_dir) =
+                    checkout_ownership::try_detach_dir_locked(
+                        &checkout_lifecycle,
+                        &store,
+                        Some(&id),
+                        None,
+                        &cache_dir,
+                        "workspace.cleanup",
+                    )
+                    .await
+                else {
                     continue;
-                }
+                };
                 let cache_task =
                     tokio::task::spawn_blocking(move || {
-                        match std::fs::remove_dir_all(&cache_dir) {
+                        match std::fs::remove_dir_all(&trash_dir) {
                             Ok(()) => Ok(()),
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                             Err(e) => Err(e),
@@ -31664,7 +31989,7 @@ impl WorkspaceApi for Services {
                 created_at: ts.clone(),
                 updated_at: ts,
             };
-            let stored = svc.register_git_root(&root).await?;
+            let stored = svc.register_git_root_existing(&root).await?;
             // The wire row's live branch read is git I/O — off the RPC task.
             let row = tokio::task::spawn_blocking(move || {
                 git_root_wire_rows(std::slice::from_ref(&stored))
@@ -31847,7 +32172,12 @@ impl WorkspaceApi for Services {
             let worktree = git_ops::worktree_path(&ws).ok_or_else(|| {
                 Error::Internal("Failed to stage files: workspace has no worktree".to_string())
             })?;
-            intent_git::stage::stage(&worktree, &path_list)?;
+            let wt = worktree.clone();
+            let paths_for_stage = path_list.clone();
+            run_git_blocking("git.stage", move || {
+                intent_git::stage::stage(&wt, &paths_for_stage)
+            })
+            .await?;
             // Index moved → the cached scan describes the pre-stage tree
             // (monorepo#1648).
             status_cache.invalidate(&worktree);
@@ -31877,7 +32207,12 @@ impl WorkspaceApi for Services {
                 Error::Internal("Failed to unstage files: workspace has no worktree".to_string())
             })?;
             // `reset_default` is a no-op on already-unstaged paths → idempotent.
-            intent_git::stage::unstage(&worktree, &path_list)?;
+            let wt = worktree.clone();
+            let paths_for_unstage = path_list.clone();
+            run_git_blocking("git.unstage", move || {
+                intent_git::stage::unstage(&wt, &paths_for_unstage)
+            })
+            .await?;
             status_cache.invalidate(&worktree);
             Ok(path_list)
         })
@@ -31913,7 +32248,12 @@ impl WorkspaceApi for Services {
             })?;
             // Tracked paths → checkout from index; untracked → delete from
             // disk. Idempotent on clean/missing paths (matches reference).
-            intent_git::stage::discard(&worktree, &path_list)?;
+            let wt = worktree.clone();
+            let paths_for_discard = path_list.clone();
+            run_git_blocking("git.discard", move || {
+                intent_git::stage::discard(&wt, &paths_for_discard)
+            })
+            .await?;
             status_cache.invalidate(&worktree);
             Ok(path_list)
         })
@@ -31947,13 +32287,17 @@ impl WorkspaceApi for Services {
             // published outside the lock (payload is already a Value).
             let status_json = locks
                 .with_lock(&worktree, || async {
-                    intent_git::stage::stage_hunk(&worktree, &file_path, &hunk_patch)?;
+                    let wt = worktree.clone();
+                    let fp = file_path.clone();
+                    let hp = hunk_patch.clone();
+                    run_git_blocking("git.stageHunk", move || {
+                        intent_git::stage::stage_hunk(&wt, &fp, &hp)
+                    })
+                    .await?;
                     // Tree/index moved under the lock → the cached scan is
                     // now the pre-mutation snapshot (monorepo#1648).
                     status_cache.invalidate(&worktree);
-                    let status = intent_git::status::status(&worktree)
-                        .unwrap_or_else(|_| intent_git::status::empty_status());
-                    Ok::<_, Error>(serde_json::to_value(&status).unwrap_or(serde_json::Value::Null))
+                    Ok::<_, Error>(read_git_status_json(&worktree).await)
                 })
                 .await?;
             // Notify the FE bridge so the changes view refreshes without a
@@ -31987,11 +32331,15 @@ impl WorkspaceApi for Services {
             // `git_stage_hunk` above.
             let status_json = locks
                 .with_lock(&worktree, || async {
-                    intent_git::stage::unstage_hunk(&worktree, &file_path, &hunk_patch)?;
+                    let wt = worktree.clone();
+                    let fp = file_path.clone();
+                    let hp = hunk_patch.clone();
+                    run_git_blocking("git.unstageHunk", move || {
+                        intent_git::stage::unstage_hunk(&wt, &fp, &hp)
+                    })
+                    .await?;
                     status_cache.invalidate(&worktree);
-                    let status = intent_git::status::status(&worktree)
-                        .unwrap_or_else(|_| intent_git::status::empty_status());
-                    Ok::<_, Error>(serde_json::to_value(&status).unwrap_or(serde_json::Value::Null))
+                    Ok::<_, Error>(read_git_status_json(&worktree).await)
                 })
                 .await?;
             publish_event(bus.as_ref(), changes_git_status_event(&ws.id, &status_json)).await;
@@ -32051,36 +32399,34 @@ impl WorkspaceApi for Services {
             // `git_stage_hunk`/`git_unstage_hunk`).
             let (outcome, status_json) = locks
                 .with_lock(&worktree, || async {
-                    let branch =
-                        intent_git::status::current_branch_at(&worktree).ok_or_else(|| {
-                            Error::Internal(
-                                "Failed to push: no branch checked out (detached HEAD?)"
-                                    .to_string(),
-                            )
-                        })?;
-                    let outcome = intent_git::push::push(
-                        &worktree,
-                        "origin",
-                        &branch,
-                        force,
-                        token.as_deref(),
-                    )
-                    .map_err(|e| {
-                        execution_call::git_error(
-                            e,
-                            intent_git::remote::origin_url(&worktree)
-                                .ok()
-                                .flatten()
-                                .as_deref(),
-                        )
-                    })?;
+                    let wt = worktree.clone();
+                    let push_token = token.clone();
+                    let push_result = tokio::task::spawn_blocking(move || {
+                        let branch =
+                            intent_git::status::current_branch_at(&wt).ok_or_else(|| {
+                                (
+                                    Error::Internal(
+                                        "Failed to push: no branch checked out (detached HEAD?)"
+                                            .to_string(),
+                                    ),
+                                    None,
+                                )
+                            })?;
+                        intent_git::push::push(&wt, "origin", &branch, force, push_token.as_deref())
+                            .map_err(|e| (e, intent_git::remote::origin_url(&wt).ok().flatten()))
+                    })
+                    .await
+                    .map_err(|e| Error::Internal(format!("git.push task failed: {e}")))?;
+                    let outcome = match push_result {
+                        Ok(outcome) => outcome,
+                        Err((e, origin)) => {
+                            return Err(execution_call::git_error(e, origin.as_deref()));
+                        }
+                    };
                     // The remote-tracking ref advanced → the cached scan's
                     // ahead/behind is stale (monorepo#1648).
                     status_cache.invalidate(&worktree);
-                    let status = intent_git::status::status(&worktree)
-                        .unwrap_or_else(|_| intent_git::status::empty_status());
-                    let status_json =
-                        serde_json::to_value(&status).unwrap_or(serde_json::Value::Null);
+                    let status_json = read_git_status_json(&worktree).await;
                     Ok::<_, Error>((outcome, status_json))
                 })
                 .await?;
@@ -32134,29 +32480,26 @@ impl WorkspaceApi for Services {
             // `git_stage_hunk`/`git_unstage_hunk`).
             let status_json = locks
                 .with_lock(&worktree, || async {
-                    let branch =
-                        intent_git::status::current_branch_at(&worktree).ok_or_else(|| {
+                    let wt = worktree.clone();
+                    let branch = run_git_blocking("git.fetch.branch", move || {
+                        intent_git::status::current_branch_at(&wt).ok_or_else(|| {
                             Error::Internal(
                                 "Failed to fetch: no branch checked out (detached HEAD?)"
                                     .to_string(),
                             )
-                        })?;
-                    intent_git::fetch::fetch(&worktree, "origin", &branch, token.as_deref())
-                        .map_err(|e| {
-                            execution_call::git_error(
-                                e,
-                                intent_git::remote::origin_url(&worktree)
-                                    .ok()
-                                    .flatten()
-                                    .as_deref(),
-                            )
-                        })?;
+                        })
+                    })
+                    .await?;
+                    if let Err(e) =
+                        git_fetch_bounded(&worktree, "origin", &branch, token.as_deref()).await
+                    {
+                        let origin = read_origin_url(&worktree).await;
+                        return Err(execution_call::git_error(e, origin.as_deref()));
+                    }
                     // Remote-tracking refs moved → cached ahead/behind is
                     // stale (monorepo#1648).
                     status_cache.invalidate(&worktree);
-                    let status = intent_git::status::status(&worktree)
-                        .unwrap_or_else(|_| intent_git::status::empty_status());
-                    Ok::<_, Error>(serde_json::to_value(&status).unwrap_or(serde_json::Value::Null))
+                    Ok::<_, Error>(read_git_status_json(&worktree).await)
                 })
                 .await?;
             // Refresh the FE change view without a follow-up `git.status` read.
@@ -32191,7 +32534,12 @@ impl WorkspaceApi for Services {
             let name = branch_name.clone();
             locks
                 .with_lock(&worktree, || async {
-                    let created = intent_git::branches::create_branch(&worktree, &name, checkout);
+                    let wt = worktree.clone();
+                    let branch = name.clone();
+                    let created = run_git_blocking("git.createBranch", move || {
+                        intent_git::branches::create_branch(&wt, &branch, checkout)
+                    })
+                    .await;
                     if checkout {
                         // HEAD moved → the cached scan's branch (and diff
                         // against it) is stale (monorepo#1648).
@@ -32206,9 +32554,7 @@ impl WorkspaceApi for Services {
             )
             .await;
             if checkout {
-                let status = intent_git::status::status(&worktree)
-                    .unwrap_or_else(|_| intent_git::status::empty_status());
-                let status_json = serde_json::to_value(&status).unwrap_or(serde_json::Value::Null);
+                let status_json = read_git_status_json(&worktree).await;
                 publish_event(bus.as_ref(), changes_git_status_event(&ws.id, &status_json)).await;
             }
             Ok(serde_json::json!({ "branch": branch_name }))
@@ -32240,7 +32586,12 @@ impl WorkspaceApi for Services {
             let name = branch_name.clone();
             locks
                 .with_lock(&worktree, || async {
-                    let out = intent_git::branches::checkout_branch(&worktree, &name);
+                    let wt = worktree.clone();
+                    let branch = name.clone();
+                    let out = run_git_blocking("git.checkoutBranch", move || {
+                        intent_git::branches::checkout_branch(&wt, &branch)
+                    })
+                    .await;
                     // HEAD and the working tree both moved (monorepo#1648).
                     status_cache.invalidate(&worktree);
                     out
@@ -32251,9 +32602,7 @@ impl WorkspaceApi for Services {
                 git_branch_event(&ws.id, "checkout", &branch_name, None),
             )
             .await;
-            let status = intent_git::status::status(&worktree)
-                .unwrap_or_else(|_| intent_git::status::empty_status());
-            let status_json = serde_json::to_value(&status).unwrap_or(serde_json::Value::Null);
+            let status_json = read_git_status_json(&worktree).await;
             publish_event(bus.as_ref(), changes_git_status_event(&ws.id, &status_json)).await;
             Ok(serde_json::json!({ "branch": branch_name }))
         })
@@ -32302,7 +32651,13 @@ impl WorkspaceApi for Services {
             let new = trimmed_new.clone();
             locks
                 .with_lock(&worktree, || async {
-                    let out = intent_git::branches::rename_branch(&worktree, &old, &new);
+                    let wt = worktree.clone();
+                    let old_name = old.clone();
+                    let new_name = new.clone();
+                    let out = run_git_blocking("git.renameBranch", move || {
+                        intent_git::branches::rename_branch(&wt, &old_name, &new_name)
+                    })
+                    .await;
                     // Renaming the checked-out branch changes the cached
                     // scan's `branch` field (monorepo#1648).
                     status_cache.invalidate(&worktree);
@@ -32316,9 +32671,7 @@ impl WorkspaceApi for Services {
             .await;
             // Renaming the currently-checked-out branch changes the
             // `git.status` `branch` field, so refresh the FE change view.
-            let status = intent_git::status::status(&worktree)
-                .unwrap_or_else(|_| intent_git::status::empty_status());
-            let status_json = serde_json::to_value(&status).unwrap_or(serde_json::Value::Null);
+            let status_json = read_git_status_json(&worktree).await;
             publish_event(bus.as_ref(), changes_git_status_event(&ws.id, &status_json)).await;
             Ok(serde_json::json!({
                 "oldBranch": old_branch_name,
@@ -32354,7 +32707,11 @@ impl WorkspaceApi for Services {
             // with a healthy in-flight write and delete its live `index.lock`.
             let removed = locks
                 .with_lock(&worktree, || async {
-                    intent_git::worktree::remove_index_lock(&worktree)
+                    let wt = worktree.clone();
+                    run_git_blocking("git.removeLockFile", move || {
+                        intent_git::worktree::remove_index_lock(&wt)
+                    })
+                    .await
                 })
                 .await?;
             Ok(serde_json::json!({ "removed": removed }))
@@ -32374,8 +32731,11 @@ impl WorkspaceApi for Services {
             // member checkouts (multiplayer w3).
             self.require_member_repo_path(&repo_path, "git.getBranches")
                 .await?;
-            git_ops::validate_repo_path(&repo_path)?;
-            intent_git::branches::get_branches(std::path::Path::new(&repo_path), include_remote)
+            run_git_blocking("git.getBranches", move || {
+                git_ops::validate_repo_path(&repo_path)?;
+                intent_git::branches::get_branches(std::path::Path::new(&repo_path), include_remote)
+            })
+            .await
         })
     }
 
@@ -32388,8 +32748,11 @@ impl WorkspaceApi for Services {
             // Same repo-path validation as `git_get_branches` (PROTOCOL §5.6).
             self.require_member_repo_path(&repo_path, "git.branchStatus")
                 .await?;
-            git_ops::validate_repo_path(&repo_path)?;
-            intent_git::branches::branch_status(std::path::Path::new(&repo_path), &branch_name)
+            run_git_blocking("git.branchStatus", move || {
+                git_ops::validate_repo_path(&repo_path)?;
+                intent_git::branches::branch_status(std::path::Path::new(&repo_path), &branch_name)
+            })
+            .await
         })
     }
 
@@ -32411,7 +32774,11 @@ impl WorkspaceApi for Services {
             // checkouts (multiplayer w3) — the pull runs with the owner's token.
             self.require_member_repo_path(&repo_path, "git.pull")
                 .await?;
-            git_ops::validate_repo_path(&repo_path)?;
+            let validate_path = repo_path.clone();
+            run_git_blocking("git.pull.validate", move || {
+                git_ops::validate_repo_path(&validate_path)
+            })
+            .await?;
             if branch_name.trim().is_empty() {
                 return Err(Error::InvalidParams("branchName is required".to_string()));
             }
@@ -32443,9 +32810,7 @@ impl WorkspaceApi for Services {
             let outcome = match outcome {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    let origin = intent_git::remote::origin_url(std::path::Path::new(&repo_path))
-                        .ok()
-                        .flatten();
+                    let origin = read_origin_url(std::path::Path::new(&repo_path)).await;
                     match execution_call::git_error(error, origin.as_deref()) {
                         Error::GitAuthorization(message) => intent_core::GitPullResult {
                             ok: false,
@@ -32474,10 +32839,7 @@ impl WorkspaceApi for Services {
                     // `git:status-changed` relay so the UI refreshes without a
                     // follow-up `git.status` read.
                     publish_event(event_bus.as_ref(), git_pull_event(&ws.id, &branch_name)).await;
-                    let status = intent_git::status::status(std::path::Path::new(&repo_path))
-                        .unwrap_or_else(|_| intent_git::status::empty_status());
-                    let status_json =
-                        serde_json::to_value(&status).unwrap_or(serde_json::Value::Null);
+                    let status_json = read_git_status_json(std::path::Path::new(&repo_path)).await;
                     publish_event(
                         event_bus.as_ref(),
                         changes_git_status_event(&ws.id, &status_json),
@@ -32816,16 +33178,27 @@ impl WorkspaceApi for Services {
                             .list_workspace_git_roots(&workspace_id)
                             .await
                             .unwrap_or_default();
-                        git_ops::reject_submodule_or_git_root_files(
-                            &worktree,
-                            &f,
-                            &registered_roots,
-                            git_root_id.as_ref(),
-                        )?;
+                        let wt = worktree.clone();
+                        let check_files = f.clone();
+                        let target_root = git_root_id.clone();
+                        run_git_blocking("git.agentCommit.validateFiles", move || {
+                            git_ops::reject_submodule_or_git_root_files(
+                                &wt,
+                                &check_files,
+                                &registered_roots,
+                                target_root.as_ref(),
+                            )
+                        })
+                        .await?;
                         (f, true, false)
                     }
                     _ if user_requested => {
-                        (intent_git::commit::staged_paths(&worktree)?, false, false)
+                        let wt = worktree.clone();
+                        let staged = run_git_blocking("git.agentCommit.stagedPaths", move || {
+                            intent_git::commit::staged_paths(&wt)
+                        })
+                        .await?;
+                        (staged, false, false)
                     }
                     _ if git_root_id.is_some() => {
                         // The file-tracking attribution pipeline only observes the
@@ -32856,19 +33229,27 @@ impl WorkspaceApi for Services {
                             })
                             .map(|r| crate::file_tracking::normalize_path(&r.path))
                             .collect();
-                        let changed = intent_git::commit::all_changed_paths(&worktree)?;
-                        let filtered: Vec<String> = changed
-                            .iter()
-                            .filter(|p| {
-                                attributed.contains(&crate::file_tracking::normalize_path(p))
+                        let wt = worktree.clone();
+                        let (filtered, dropped_by_submodule, dirty_count) =
+                            run_git_blocking("git.agentCommit.changedPaths", move || {
+                                let changed = intent_git::commit::all_changed_paths(&wt)?;
+                                let dirty_count = changed.len();
+                                let filtered: Vec<String> = changed
+                                    .iter()
+                                    .filter(|p| {
+                                        attributed
+                                            .contains(&crate::file_tracking::normalize_path(p))
+                                    })
+                                    .cloned()
+                                    .collect();
+                                // Drop submodule-internal paths before the emptiness
+                                // check (monorepo#1714 follow-up): auto-commit must never
+                                // flatten a submodule's gitlink into the superproject.
+                                let (filtered, dropped_by_submodule) =
+                                    git_ops::drop_submodule_internal_paths(&wt, filtered);
+                                Ok((filtered, dropped_by_submodule, dirty_count))
                             })
-                            .cloned()
-                            .collect();
-                        // Drop submodule-internal paths before the emptiness
-                        // check (monorepo#1714 follow-up): auto-commit must never
-                        // flatten a submodule's gitlink into the superproject.
-                        let (filtered, dropped_by_submodule) =
-                            git_ops::drop_submodule_internal_paths(&worktree, filtered);
+                            .await?;
                         for (submodule, dropped) in &dropped_by_submodule {
                             tracing::debug!(
                                 workspace = %workspace_id.0,
@@ -32879,7 +33260,7 @@ impl WorkspaceApi for Services {
                                  attribution-filtered commit set"
                             );
                         }
-                        if filtered.is_empty() && !changed.is_empty() {
+                        if filtered.is_empty() && dirty_count > 0 {
                             // Diagnosable skip (monorepo#939 trade-off): agent
                             // work not visible to the attribution pipeline (e.g.
                             // terminal/shell edits) is no longer swept — surface
@@ -32889,7 +33270,7 @@ impl WorkspaceApi for Services {
                             tracing::debug!(
                                 workspace = %workspace_id.0,
                                 agent = %agent.as_str(),
-                                dirty = changed.len(),
+                                dirty = dirty_count,
                                 "agentCommit: worktree is dirty but no changes are \
                                  attributed to this agent; nothing will be committed"
                             );
@@ -32901,11 +33282,16 @@ impl WorkspaceApi for Services {
                 // without changing HEAD's tree. Let the full-index commit path
                 // preserve its parents and attribution; empty automatic commits
                 // and ordinary empty checkpoints remain rejected.
-                if to_commit.is_empty()
-                    && !(user_requested
-                        && !needs_stage
-                        && intent_git::commit::has_pending_merge(&worktree)?)
-                {
+                let allow_empty_merge = if to_commit.is_empty() && user_requested && !needs_stage {
+                    let wt = worktree.clone();
+                    run_git_blocking("git.agentCommit.pendingMerge", move || {
+                        intent_git::commit::has_pending_merge(&wt)
+                    })
+                    .await?
+                } else {
+                    false
+                };
+                if to_commit.is_empty() && !allow_empty_merge {
                     return Err(Error::Internal(if user_requested {
                         "No staged changes found to commit".to_string()
                     } else {
@@ -32918,13 +33304,22 @@ impl WorkspaceApi for Services {
                 // into this commit. The `userRequested` staged-only checkpoint
                 // commits the index as-is.
                 let outcome = if needs_stage {
-                    match intent_git::commit::commit_paths_with_trailers(
-                        &worktree,
-                        &message,
-                        agent_id.as_ref().map(AgentId::as_str),
-                        linked_note_id.as_ref().map(NoteId::as_str),
-                        &to_commit,
-                    ) {
+                    let wt = worktree.clone();
+                    let commit_msg = message.clone();
+                    let commit_agent = agent_id.clone();
+                    let commit_note = linked_note_id.clone();
+                    let commit_paths = to_commit.clone();
+                    match run_git_blocking("git.agentCommit", move || {
+                        intent_git::commit::commit_paths_with_trailers(
+                            &wt,
+                            &commit_msg,
+                            commit_agent.as_ref().map(AgentId::as_str),
+                            commit_note.as_ref().map(NoteId::as_str),
+                            &commit_paths,
+                        )
+                    })
+                    .await
+                    {
                         Ok(o) => o,
                         Err(e) => {
                             // Remediation hint (monorepo#2053): a primary-target
@@ -32953,12 +33348,19 @@ impl WorkspaceApi for Services {
                         }
                     }
                 } else {
-                    intent_git::commit::commit_with_trailers(
-                        &worktree,
-                        &message,
-                        agent_id.as_ref().map(AgentId::as_str),
-                        linked_note_id.as_ref().map(NoteId::as_str),
-                    )?
+                    let wt = worktree.clone();
+                    let commit_msg = message.clone();
+                    let commit_agent = agent_id.clone();
+                    let commit_note = linked_note_id.clone();
+                    run_git_blocking("git.agentCommit", move || {
+                        intent_git::commit::commit_with_trailers(
+                            &wt,
+                            &commit_msg,
+                            commit_agent.as_ref().map(AgentId::as_str),
+                            commit_note.as_ref().map(NoteId::as_str),
+                        )
+                    })
+                    .await?
                 };
                 #[cfg(test)]
                 this.hold_periodic_commit("git").await;
@@ -32982,20 +33384,25 @@ impl WorkspaceApi for Services {
                     // rows (staged/unstaged → committed) so the audit trail stays
                     // consistent with the git stage. Best-effort, but loud — a
                     // stuck row makes the next filtered commit resurrect the path.
-                    for path in &outcome.files {
-                        let key = crate::file_tracking::normalize_path(path);
-                        for from in ["staged", "unstaged"] {
-                            if let Err(e) = store
-                                .set_tracked_change_stage(&workspace_id, &key, from, "committed")
-                                .await
-                            {
-                                tracing::warn!(
-                                    path = %key,
-                                    error = %e,
-                                    "agentCommit: failed to advance attribution row to committed"
-                                );
-                            }
-                        }
+                    let keys: Vec<String> = outcome
+                        .files
+                        .iter()
+                        .map(|path| crate::file_tracking::normalize_path(path))
+                        .collect();
+                    if let Err(e) = store
+                        .set_tracked_change_stage_batch(
+                            &workspace_id,
+                            &keys,
+                            &["staged", "unstaged"],
+                            "committed",
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            count = keys.len(),
+                            error = %e,
+                            "agentCommit: failed to advance attribution rows to committed"
+                        );
                     }
                 }
                 // Report the commit's actual delta (`outcome.files`), not the
@@ -33016,9 +33423,7 @@ impl WorkspaceApi for Services {
                     ),
                 )
                 .await;
-                let status = intent_git::status::status(&worktree)
-                    .unwrap_or_else(|_| intent_git::status::empty_status());
-                let status_json = serde_json::to_value(&status).unwrap_or(serde_json::Value::Null);
+                let status_json = read_git_status_json(&worktree).await;
                 publish_event(
                     bus.as_ref(),
                     tag_git_root_id(
@@ -33076,50 +33481,56 @@ impl WorkspaceApi for Services {
             let worktree = git_ops::worktree_path(&ws)
                 .ok_or_else(|| Error::Internal("Could not find workspace git info".to_string()))?;
 
-            let current_branch = intent_git::conflicts::current_branch(&worktree)?;
-            if current_branch.is_empty() {
-                return Err(Error::Internal(
-                    "Failed to get current branch: No branch checked out (detached HEAD?)"
-                        .to_string(),
-                ));
-            }
+            run_git_blocking("git.checkMergeConflicts", move || {
+                let current_branch = intent_git::conflicts::current_branch(&worktree)?;
+                if current_branch.is_empty() {
+                    return Err(Error::Internal(
+                        "Failed to get current branch: No branch checked out (detached HEAD?)"
+                            .to_string(),
+                    ));
+                }
 
-            let target = match target_branch {
-                Some(t) => t,
-                None => intent_git::conflicts::detect_default_branch(&worktree)?.ok_or_else(
-                    || {
-                        Error::Internal(
-                            "Could not determine target branch. Please specify a targetBranch parameter."
-                                .to_string(),
-                        )
+                let target = match target_branch {
+                    Some(t) => t,
+                    None => intent_git::conflicts::detect_default_branch(&worktree)?.ok_or_else(
+                        || {
+                            Error::Internal(
+                                "Could not determine target branch. Please specify a targetBranch parameter."
+                                    .to_string(),
+                            )
+                        },
+                    )?,
+                };
+
+                // Same branch can't conflict with itself (TS short-circuit).
+                if current_branch == target {
+                    return Ok(intent_core::GitMergeConflicts {
+                        has_conflicts: false,
+                        conflicted_files: Vec::new(),
+                        cannot_determine: None,
+                        target_branch: target,
+                        current_branch,
+                    });
+                }
+
+                let mc = intent_git::conflicts::detect_merge_conflicts(
+                    &worktree,
+                    &current_branch,
+                    &target,
+                )?;
+                Ok(intent_core::GitMergeConflicts {
+                    has_conflicts: mc.has_conflicts,
+                    conflicted_files: mc.conflicted_files,
+                    cannot_determine: if mc.cannot_determine {
+                        Some(true)
+                    } else {
+                        None
                     },
-                )?,
-            };
-
-            // Same branch can't conflict with itself (TS short-circuit).
-            if current_branch == target {
-                return Ok(intent_core::GitMergeConflicts {
-                    has_conflicts: false,
-                    conflicted_files: Vec::new(),
-                    cannot_determine: None,
                     target_branch: target,
                     current_branch,
-                });
-            }
-
-            let mc =
-                intent_git::conflicts::detect_merge_conflicts(&worktree, &current_branch, &target)?;
-            Ok(intent_core::GitMergeConflicts {
-                has_conflicts: mc.has_conflicts,
-                conflicted_files: mc.conflicted_files,
-                cannot_determine: if mc.cannot_determine {
-                    Some(true)
-                } else {
-                    None
-                },
-                target_branch: target,
-                current_branch,
+                })
             })
+            .await
         })
     }
 
@@ -33482,7 +33893,10 @@ impl WorkspaceApi for Services {
             if !worktree.join(".git").exists() {
                 return Ok(empty);
             }
-            let content = intent_git::show::show_file(&worktree, &git_ref, &file_path)?;
+            let content = run_git_blocking("git.showFile", move || {
+                intent_git::show::show_file(&worktree, &git_ref, &file_path)
+            })
+            .await?;
             Ok(serde_json::json!({ "content": content }))
         })
     }
@@ -33553,17 +33967,19 @@ impl WorkspaceApi for Services {
                 return Ok(empty);
             }
             let target = target_ref
-                .as_deref()
                 .filter(|s| !s.is_empty())
-                .unwrap_or("HEAD");
-            git_ops::build_numstat(
-                &worktree,
-                staged,
-                base_ref.as_deref(),
-                base_sha.as_deref(),
-                target,
-                paths.as_deref(),
-            )
+                .unwrap_or_else(|| "HEAD".to_string());
+            run_git_blocking("git.numstat", move || {
+                git_ops::build_numstat(
+                    &worktree,
+                    staged,
+                    base_ref.as_deref(),
+                    base_sha.as_deref(),
+                    &target,
+                    paths.as_deref(),
+                )
+            })
+            .await
         })
     }
 
@@ -33635,18 +34051,20 @@ impl WorkspaceApi for Services {
                 return Ok(empty);
             }
             let target = target_ref
-                .as_deref()
                 .filter(|s| !s.is_empty())
-                .unwrap_or("HEAD");
-            git_ops::build_branch_diff(
-                &worktree,
-                base_ref.as_deref(),
-                base_sha.as_deref(),
-                target,
-                paths.as_deref(),
-                budget,
-                after.as_deref(),
-            )
+                .unwrap_or_else(|| "HEAD".to_string());
+            run_git_blocking("git.branchDiff", move || {
+                git_ops::build_branch_diff(
+                    &worktree,
+                    base_ref.as_deref(),
+                    base_sha.as_deref(),
+                    &target,
+                    paths.as_deref(),
+                    budget,
+                    after.as_deref(),
+                )
+            })
+            .await
         })
     }
 
@@ -33661,12 +34079,14 @@ impl WorkspaceApi for Services {
             // collaborator is confined to its member checkouts.
             self.require_member_repo_path(&repo_path, "git.getRemoteUrl")
                 .await?;
-            git_ops::validate_repo_path(&repo_path)?;
             let name = remote_name
-                .as_deref()
                 .filter(|s| !s.is_empty())
-                .unwrap_or("origin");
-            let url = intent_git::remote::remote_url(std::path::Path::new(&repo_path), name)?;
+                .unwrap_or_else(|| "origin".to_string());
+            let url = run_git_blocking("git.getRemoteUrl", move || {
+                git_ops::validate_repo_path(&repo_path)?;
+                intent_git::remote::remote_url(std::path::Path::new(&repo_path), &name)
+            })
+            .await?;
             Ok(serde_json::json!({ "url": url }))
         })
     }
@@ -38468,6 +38888,27 @@ impl WorkspaceApi for Services {
         Box::pin(async move { self.store.get_host_role(&principal_id).await })
     }
 
+    fn auth_epoch(&self) -> Option<u64> {
+        if self.is_replica() {
+            None
+        } else {
+            self.store.auth_epoch()
+        }
+    }
+
+    fn event_delivery_access(
+        &self,
+        principal_id: intent_core::PrincipalId,
+        workspace_id: Option<WorkspaceId>,
+        script_id: Option<String>,
+    ) -> BoxFuture<'_, Result<intent_core::EventDeliveryAccess>> {
+        Box::pin(async move {
+            self.store
+                .event_delivery_access(&principal_id, workspace_id.as_ref(), script_id.as_deref())
+                .await
+        })
+    }
+
     fn guest_preview_admit(
         &self,
         principal_id: intent_core::PrincipalId,
@@ -39323,13 +39764,16 @@ impl WorkspaceApi for Services {
             })?;
             intent_git::stage::stage(&worktree, &path_list)?;
             // Preserve attribution: move each file's audit row unstaged → staged.
-            for raw in &path_list {
-                let rel = file_tracking_ops::worktree_relative(&worktree, raw);
-                let key = crate::file_tracking::normalize_path(&rel);
-                store
-                    .set_tracked_change_stage(&workspace_id, &key, "unstaged", "staged")
-                    .await?;
-            }
+            let keys: Vec<String> = path_list
+                .iter()
+                .map(|raw| {
+                    let rel = file_tracking_ops::worktree_relative(&worktree, raw);
+                    crate::file_tracking::normalize_path(&rel)
+                })
+                .collect();
+            store
+                .set_tracked_change_stage_batch(&workspace_id, &keys, &["unstaged"], "staged")
+                .await?;
             Ok(serde_json::json!({ "ok": true }))
         })
     }
@@ -39353,13 +39797,16 @@ impl WorkspaceApi for Services {
             })?;
             intent_git::stage::unstage(&worktree, &path_list)?;
             // Preserve attribution: move each file's audit row staged → unstaged.
-            for raw in &path_list {
-                let rel = file_tracking_ops::worktree_relative(&worktree, raw);
-                let key = crate::file_tracking::normalize_path(&rel);
-                store
-                    .set_tracked_change_stage(&workspace_id, &key, "staged", "unstaged")
-                    .await?;
-            }
+            let keys: Vec<String> = path_list
+                .iter()
+                .map(|raw| {
+                    let rel = file_tracking_ops::worktree_relative(&worktree, raw);
+                    crate::file_tracking::normalize_path(&rel)
+                })
+                .collect();
+            store
+                .set_tracked_change_stage_batch(&workspace_id, &keys, &["staged"], "unstaged")
+                .await?;
             Ok(serde_json::json!({ "ok": true }))
         })
     }
@@ -40408,7 +40855,10 @@ impl Services {
         let Some(worktree) = git_ops::worktree_path(&ws) else {
             return Ok(accept_changes::prepare_invalid("Workspace has no path"));
         };
-        accept_changes::build_prepare_value(&worktree, &ws, &action, files.as_deref())
+        run_git_blocking("accept-changes.prepare", move || {
+            accept_changes::build_prepare_value(&worktree, &ws, &action, files.as_deref())
+        })
+        .await
     }
 
     /// `accept-changes.execute`: dispatch the action under the worktree lock.
@@ -40731,27 +41181,34 @@ impl Services {
             .filter(|m| !m.trim().is_empty())
             .ok_or_else(|| Error::Internal("Commit message is required".to_string()))?;
 
-        let to_stage = match files {
-            Some(f) if !f.is_empty() => f,
-            _ if stage_unstaged => intent_git::commit::all_changed_paths(worktree)?,
-            _ => Vec::new(),
-        };
-        if !to_stage.is_empty() {
-            intent_git::stage::stage(worktree, &to_stage)?;
-        }
-        let outcome = intent_git::commit::commit(worktree, &message)?;
+        let wt = worktree.to_path_buf();
+        let outcome = run_git_blocking("accept-changes.commit", move || {
+            let to_stage = match files {
+                Some(f) if !f.is_empty() => f,
+                _ if stage_unstaged => intent_git::commit::all_changed_paths(&wt)?,
+                _ => Vec::new(),
+            };
+            if !to_stage.is_empty() {
+                intent_git::stage::stage(&wt, &to_stage)?;
+            }
+            intent_git::commit::commit(&wt, &message)
+        })
+        .await?;
 
-        for path in &outcome.files {
-            let key = crate::file_tracking::normalize_path(path);
-            let _ = self
-                .store
-                .set_tracked_change_stage(workspace_id, &key, "staged", "committed")
-                .await;
-            let _ = self
-                .store
-                .set_tracked_change_stage(workspace_id, &key, "unstaged", "committed")
-                .await;
-        }
+        let keys: Vec<String> = outcome
+            .files
+            .iter()
+            .map(|path| crate::file_tracking::normalize_path(path))
+            .collect();
+        let _ = self
+            .store
+            .set_tracked_change_stage_batch(
+                workspace_id,
+                &keys,
+                &["staged", "unstaged"],
+                "committed",
+            )
+            .await;
         Ok(outcome.hash)
     }
 
@@ -40773,13 +41230,24 @@ impl Services {
         worktree: &Path,
         branch: &str,
     ) -> Result<String> {
-        if intent_git::remote::origin_url(worktree)?.is_none() {
+        let wt = worktree.to_path_buf();
+        if run_git_blocking("accept-changes.push.origin", move || {
+            intent_git::remote::origin_url(&wt)
+        })
+        .await?
+        .is_none()
+        {
             return Err(Error::Internal(
                 "No remote configured for this repository".to_string(),
             ));
         }
         let token = self.ac_git_token(worktree).await;
-        let outcome = intent_git::push::push(worktree, "origin", branch, false, token.as_deref())?;
+        let wt = worktree.to_path_buf();
+        let branch_owned = branch.to_string();
+        let outcome = run_git_blocking("accept-changes.push", move || {
+            intent_git::push::push(&wt, "origin", &branch_owned, false, token.as_deref())
+        })
+        .await?;
         self.ac_move_stage(workspace_id, "committed", "pushed")
             .await;
         Ok(outcome.pushed_sha)
@@ -40970,12 +41438,22 @@ impl Services {
         } else {
             ws.branch.clone()
         };
-        intent_git::remote::add_origin(&worktree, trimmed, &desired)?;
+        let wt = worktree.clone();
+        let url_owned = trimmed.to_string();
+        run_git_blocking("accept-changes.addRemote", move || {
+            intent_git::remote::add_origin(&wt, &url_owned, &desired)
+        })
+        .await?;
         // Gaining `origin` (and possibly an init + branch rename) changes what
         // a scan reports (monorepo#1648).
         self.git_status_cache.invalidate(&worktree);
 
-        let status = accept_changes::build_git_status_value(&worktree, &ws)?;
+        let wt = worktree.clone();
+        let ws_for_status = ws.clone();
+        let status = run_git_blocking("accept-changes.addRemote.status", move || {
+            accept_changes::build_git_status_value(&wt, &ws_for_status)
+        })
+        .await?;
         publish_event(
             self.event_bus.as_ref(),
             changes_git_status_event(&workspace_id, &status.clone()),
@@ -40984,23 +41462,13 @@ impl Services {
         Ok(status)
     }
 
-    /// Move every distinct tracked-change path for the workspace from `from`
-    /// stage to `to` stage (attribution restore across a git stage transition).
+    /// Move every tracked-change row for the workspace from `from` stage to
+    /// `to` stage (attribution restore across a git stage transition).
     async fn ac_move_stage(&self, workspace_id: &WorkspaceId, from: &str, to: &str) {
-        let rows = self
+        let _ = self
             .store
-            .list_tracked_changes(workspace_id)
-            .await
-            .unwrap_or_default();
-        let mut seen = HashSet::new();
-        for row in rows {
-            if row.stage == from && seen.insert(row.path.clone()) {
-                let _ = self
-                    .store
-                    .set_tracked_change_stage(workspace_id, &row.path, from, to)
-                    .await;
-            }
-        }
+            .set_workspace_tracked_change_stage(workspace_id, from, to)
+            .await;
     }
 
     /// `undo-commit`: soft-reset `HEAD` to `up_to_commit_hash` (keeping the undone
@@ -41025,7 +41493,13 @@ impl Services {
             ));
         };
 
-        if let Err(e) = intent_git::reset::reset_soft(worktree, hash) {
+        let wt = worktree.to_path_buf();
+        let hash_owned = hash.to_string();
+        if let Err(e) = run_git_blocking("accept-changes.undoCommit", move || {
+            intent_git::reset::reset_soft(&wt, &hash_owned)
+        })
+        .await
+        {
             return Err(ac_step_failure(
                 steps.clone(),
                 "undo-commit",
@@ -41064,7 +41538,12 @@ impl Services {
         if metadata.is_empty() {
             return;
         }
-        let Ok(files) = intent_git::status::files_without_renames(worktree) else {
+        let wt = worktree.to_path_buf();
+        let Ok(files) = run_git_blocking("accept-changes.restoreUndoAttribution", move || {
+            intent_git::status::files_without_renames(&wt)
+        })
+        .await
+        else {
             return;
         };
         let mut by_path: HashMap<String, (bool, &'static str)> = HashMap::new();
@@ -41130,8 +41609,21 @@ impl Services {
         };
 
         let token = self.ac_git_token(worktree).await;
-        if let Err(e) =
-            intent_git::push::push_refspec(worktree, "origin", hash, branch, true, token.as_deref())
+        let wt = worktree.to_path_buf();
+        let hash_owned = hash.to_string();
+        let branch_owned = branch.to_string();
+        let push_token = token.clone();
+        if let Err(e) = run_git_blocking("accept-changes.undoPush", move || {
+            intent_git::push::push_refspec(
+                &wt,
+                "origin",
+                &hash_owned,
+                &branch_owned,
+                true,
+                push_token.as_deref(),
+            )
+        })
+        .await
         {
             return Err(ac_step_failure(
                 steps.clone(),
@@ -41168,7 +41660,12 @@ impl Services {
         steps: &mut Vec<serde_json::Value>,
         result: &mut serde_json::Map<String, serde_json::Value>,
     ) -> std::result::Result<(), serde_json::Value> {
-        let Ok(status) = intent_git::status::status(worktree) else {
+        let wt = worktree.to_path_buf();
+        let Ok(status) = run_git_blocking("accept-changes.resetToTrunk.status", move || {
+            intent_git::status::status(&wt)
+        })
+        .await
+        else {
             return Err(ac_step_failure(
                 steps.clone(),
                 "reset-to-trunk",
@@ -41198,7 +41695,7 @@ impl Services {
             ));
         }
 
-        let has_remote = intent_git::remote::origin_url(worktree).is_ok_and(|u| u.is_some());
+        let has_remote = read_origin_url(worktree).await.is_some();
         if has_remote {
             let token = self.ac_git_token(worktree).await;
             let _ = git_fetch_bounded(worktree, "origin", trunk, token.as_deref()).await;
@@ -41209,16 +41706,13 @@ impl Services {
             trunk.to_string()
         };
 
-        if let Err(e) = intent_git::reset::reset_hard(worktree, &reset_target) {
-            return Err(ac_step_failure(
-                steps.clone(),
-                "reset-to-trunk",
-                "Reset to trunk",
-                Some(&e.to_string()),
-                "Failed to reset to trunk".to_string(),
-            ));
-        }
-        let new_head = match intent_git::refs::rev_parse(worktree, "HEAD") {
+        let wt = worktree.to_path_buf();
+        let new_head = match run_git_blocking("accept-changes.resetToTrunk", move || {
+            intent_git::reset::reset_hard(&wt, &reset_target)?;
+            intent_git::refs::rev_parse(&wt, "HEAD")
+        })
+        .await
+        {
             Ok(h) => h,
             Err(e) => {
                 return Err(ac_step_failure(
@@ -41273,7 +41767,7 @@ impl Services {
             ));
         }
 
-        let has_remote = intent_git::remote::origin_url(worktree).is_ok_and(|u| u.is_some());
+        let has_remote = read_origin_url(worktree).await.is_some();
         let trunk_ref = if has_remote {
             format!("origin/{trunk}")
         } else {
@@ -41284,9 +41778,14 @@ impl Services {
             let _ = git_fetch_bounded(worktree, "origin", trunk, token.as_deref()).await;
         }
 
-        let has_conflicts =
-            intent_git::conflicts::detect_merge_conflicts(worktree, branch, &trunk_ref)
-                .is_ok_and(|m| m.has_conflicts);
+        let wt = worktree.to_path_buf();
+        let branch_owned = branch.to_string();
+        let trunk_ref_check = trunk_ref.clone();
+        let has_conflicts = run_git_blocking("accept-changes.rebase.conflicts", move || {
+            intent_git::conflicts::detect_merge_conflicts(&wt, &branch_owned, &trunk_ref_check)
+        })
+        .await
+        .is_ok_and(|m| m.has_conflicts);
         if has_conflicts {
             return Err(ac_step_failure(
                 steps.clone(),
@@ -41297,9 +41796,15 @@ impl Services {
             ));
         }
 
-        let captured = intent_git::refs::rev_parse(worktree, &trunk_ref).ok();
-        let outcome = match intent_git::rebase::rebase_with_autostash(worktree, &trunk_ref) {
-            Ok(o) => o,
+        let wt = worktree.to_path_buf();
+        let (captured, outcome) = match run_git_blocking("accept-changes.rebase", move || {
+            let captured = intent_git::refs::rev_parse(&wt, &trunk_ref).ok();
+            let outcome = intent_git::rebase::rebase_with_autostash(&wt, &trunk_ref)?;
+            Ok((captured, outcome))
+        })
+        .await
+        {
+            Ok(pair) => pair,
             Err(e) => {
                 return Err(ac_step_failure(
                     steps.clone(),
@@ -41355,7 +41860,12 @@ impl Services {
         let trunk = extras.trunk.as_str();
 
         // Commit any staged changes first (separate `commit` step, like the TS).
-        let status = match intent_git::status::status(worktree) {
+        let wt = worktree.to_path_buf();
+        let status = match run_git_blocking("accept-changes.merge.status", move || {
+            intent_git::status::status(&wt)
+        })
+        .await
+        {
             Ok(s) => s,
             Err(e) => {
                 return Err(ac_step_failure(
@@ -41395,29 +41905,59 @@ impl Services {
             }
         }
 
-        let has_remote = intent_git::remote::origin_url(worktree).is_ok_and(|u| u.is_some());
+        let wt = worktree.to_path_buf();
+        let branch_owned = branch.to_string();
+        let (has_remote, is_pushed, has_diverged) =
+            match run_git_blocking("accept-changes.merge.remoteState", move || {
+                let has_remote = intent_git::remote::origin_url(&wt).is_ok_and(|u| u.is_some());
+                let is_pushed = has_remote
+                    && intent_git::remote::remote_tracking_exists(&wt, "origin", &branch_owned)
+                        .unwrap_or(false);
+                let has_diverged = is_pushed
+                    && !intent_git::refs::is_ancestor(
+                        &wt,
+                        &format!("origin/{branch_owned}"),
+                        &branch_owned,
+                    )
+                    .unwrap_or(false);
+                Ok((has_remote, is_pushed, has_diverged))
+            })
+            .await
+            {
+                Ok(state) => state,
+                Err(e) => {
+                    return Err(ac_step_failure(
+                        steps.clone(),
+                        "merge",
+                        "Merge to trunk",
+                        Some(&e.to_string()),
+                        e.to_string(),
+                    ));
+                }
+            };
         let token = if has_remote {
             self.ac_git_token(worktree).await
         } else {
             None
         };
-        let is_pushed = has_remote
-            && intent_git::remote::remote_tracking_exists(worktree, "origin", branch)
-                .unwrap_or(false);
-        let has_diverged = is_pushed
-            && !intent_git::refs::is_ancestor(worktree, &format!("origin/{branch}"), branch)
-                .unwrap_or(false);
 
         // Decide whether the remote carries the trunk branch.
         let has_remote_trunk = if extras.local_only || !has_remote {
             false
         } else {
-            match intent_git::remote::ls_remote_has_branch(
-                worktree,
-                "origin",
-                trunk,
-                token.as_deref(),
-            ) {
+            let wt = worktree.to_path_buf();
+            let trunk_owned = trunk.to_string();
+            let ls_token = token.clone();
+            match run_git_blocking("accept-changes.merge.lsRemote", move || {
+                intent_git::remote::ls_remote_has_branch(
+                    &wt,
+                    "origin",
+                    &trunk_owned,
+                    ls_token.as_deref(),
+                )
+            })
+            .await
+            {
                 Ok(intent_git::remote::RemoteBranch::Present) => true,
                 Ok(intent_git::remote::RemoteBranch::Missing) => false,
                 Err(_) => {
@@ -41453,7 +41993,13 @@ impl Services {
         };
 
         if extras.rebase_first {
-            let outcome = match intent_git::rebase::rebase_with_autostash(worktree, &trunk_ref) {
+            let wt = worktree.to_path_buf();
+            let trunk_ref_owned = trunk_ref.clone();
+            let outcome = match run_git_blocking("accept-changes.merge.rebase", move || {
+                intent_git::rebase::rebase_with_autostash(&wt, &trunk_ref_owned)
+            })
+            .await
+            {
                 Ok(o) => o,
                 Err(e) => {
                     return Err(ac_step_failure(
@@ -41488,14 +42034,21 @@ impl Services {
         // diverged) so the remote feature ref matches local before the trunk move.
         if has_remote_trunk {
             let needs_force = (extras.rebase_first && is_pushed) || has_diverged;
-            if let Err(e) = intent_git::push::push_refspec(
-                worktree,
-                "origin",
-                "HEAD",
-                branch,
-                needs_force,
-                token.as_deref(),
-            ) {
+            let wt = worktree.to_path_buf();
+            let branch_owned = branch.to_string();
+            let push_token = token.clone();
+            if let Err(e) = run_git_blocking("accept-changes.merge.pushBranch", move || {
+                intent_git::push::push_refspec(
+                    &wt,
+                    "origin",
+                    "HEAD",
+                    &branch_owned,
+                    needs_force,
+                    push_token.as_deref(),
+                )
+            })
+            .await
+            {
                 return Err(ac_step_failure(
                     steps.clone(),
                     "merge",
@@ -41506,16 +42059,26 @@ impl Services {
             }
         }
 
-        let can_fast_forward =
-            intent_git::refs::is_ancestor(worktree, &trunk_ref, "HEAD").unwrap_or(false);
+        let wt = worktree.to_path_buf();
+        let trunk_ref_owned = trunk_ref.clone();
+        let can_fast_forward = run_git_blocking("accept-changes.merge.isAncestor", move || {
+            intent_git::refs::is_ancestor(&wt, &trunk_ref_owned, "HEAD")
+        })
+        .await
+        .unwrap_or(false);
 
         let mut auto_rebased = false;
         let mut rebase_base_sha: Option<String> = None;
 
         if !can_fast_forward {
-            let fresh_conflicts =
-                intent_git::conflicts::detect_merge_conflicts(worktree, branch, &trunk_ref)
-                    .is_ok_and(|m| m.has_conflicts);
+            let wt = worktree.to_path_buf();
+            let branch_owned = branch.to_string();
+            let trunk_ref_owned = trunk_ref.clone();
+            let fresh_conflicts = run_git_blocking("accept-changes.merge.conflicts", move || {
+                intent_git::conflicts::detect_merge_conflicts(&wt, &branch_owned, &trunk_ref_owned)
+            })
+            .await
+            .is_ok_and(|m| m.has_conflicts);
             if fresh_conflicts {
                 return Err(ac_step_failure(
                     steps.clone(),
@@ -41526,19 +42089,27 @@ impl Services {
                 ));
             }
 
-            let captured = intent_git::refs::rev_parse(worktree, &trunk_ref).ok();
-            let outcome = match intent_git::rebase::rebase_with_autostash(worktree, &trunk_ref) {
-                Ok(o) => o,
-                Err(e) => {
-                    return Err(ac_step_failure(
-                        steps.clone(),
-                        "merge",
-                        "Merge to trunk",
-                        Some(&e.to_string()),
-                        e.to_string(),
-                    ));
-                }
-            };
+            let wt = worktree.to_path_buf();
+            let trunk_ref_owned = trunk_ref.clone();
+            let (captured, outcome) =
+                match run_git_blocking("accept-changes.merge.autoRebase", move || {
+                    let captured = intent_git::refs::rev_parse(&wt, &trunk_ref_owned).ok();
+                    let outcome = intent_git::rebase::rebase_with_autostash(&wt, &trunk_ref_owned)?;
+                    Ok((captured, outcome))
+                })
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        return Err(ac_step_failure(
+                            steps.clone(),
+                            "merge",
+                            "Merge to trunk",
+                            Some(&e.to_string()),
+                            e.to_string(),
+                        ));
+                    }
+                };
             if !outcome.success {
                 let msg = outcome.error.clone().unwrap_or_else(|| {
                     "Auto-rebase failed. Please try rebasing manually.".to_string()
@@ -41554,24 +42125,31 @@ impl Services {
             auto_rebased = true;
             rebase_base_sha = captured;
 
-            if has_remote_trunk
-                && intent_git::push::push_refspec(
-                    worktree,
-                    "origin",
-                    "HEAD",
-                    branch,
-                    true,
-                    token.as_deref(),
-                )
+            if has_remote_trunk {
+                let wt = worktree.to_path_buf();
+                let branch_owned = branch.to_string();
+                let push_token = token.clone();
+                if run_git_blocking("accept-changes.merge.pushAfterRebase", move || {
+                    intent_git::push::push_refspec(
+                        &wt,
+                        "origin",
+                        "HEAD",
+                        &branch_owned,
+                        true,
+                        push_token.as_deref(),
+                    )
+                })
+                .await
                 .is_err()
-            {
-                return Err(ac_step_failure(
-                    steps.clone(),
-                    "merge",
-                    "Merge to trunk",
-                    Some("Failed to push after rebase."),
-                    "Failed to push after rebase.".to_string(),
-                ));
+                {
+                    return Err(ac_step_failure(
+                        steps.clone(),
+                        "merge",
+                        "Merge to trunk",
+                        Some("Failed to push after rebase."),
+                        "Failed to push after rebase.".to_string(),
+                    ));
+                }
             }
         }
 
@@ -41579,23 +42157,18 @@ impl Services {
         // current HEAD. The parent/merge-base is the trunk tip (an ancestor of HEAD
         // in every reachable path here, post fast-forward-check or rebase).
         let merge_commit_hash = if extras.merge_strategy.as_deref() == Some("squash") {
-            let parent = match intent_git::refs::rev_parse(worktree, &trunk_ref) {
-                Ok(p) => p,
-                Err(e) => {
-                    return Err(ac_step_failure(
-                        steps.clone(),
-                        "merge",
-                        "Merge to trunk",
-                        Some(&e.to_string()),
-                        e.to_string(),
-                    ));
-                }
-            };
             let message = commit_message
                 .clone()
                 .filter(|m| !m.trim().is_empty())
                 .unwrap_or_else(|| format!("Squashed commit from {branch}"));
-            let commit_hash = match intent_git::squash::commit_tree(worktree, &parent, &message) {
+            let wt = worktree.to_path_buf();
+            let trunk_ref_owned = trunk_ref.clone();
+            let commit_hash = match run_git_blocking("accept-changes.merge.squash", move || {
+                let parent = intent_git::refs::rev_parse(&wt, &trunk_ref_owned)?;
+                intent_git::squash::commit_tree(&wt, &parent, &message)
+            })
+            .await
+            {
                 Ok(h) => h,
                 Err(e) => {
                     return Err(ac_step_failure(
@@ -41607,13 +42180,16 @@ impl Services {
                     ));
                 }
             };
-            if let Err(e) = self.ac_advance_trunk(
-                worktree,
-                trunk,
-                &commit_hash,
-                has_remote_trunk,
-                token.as_deref(),
-            ) {
+            if let Err(e) = self
+                .ac_advance_trunk(
+                    worktree,
+                    trunk,
+                    &commit_hash,
+                    has_remote_trunk,
+                    token.as_deref(),
+                )
+                .await
+            {
                 return Err(ac_step_failure(
                     steps.clone(),
                     "merge",
@@ -41624,7 +42200,12 @@ impl Services {
             }
             commit_hash
         } else {
-            let current = match intent_git::refs::rev_parse(worktree, "HEAD") {
+            let wt = worktree.to_path_buf();
+            let current = match run_git_blocking("accept-changes.merge.revParseHead", move || {
+                intent_git::refs::rev_parse(&wt, "HEAD")
+            })
+            .await
+            {
                 Ok(h) => h,
                 Err(e) => {
                     return Err(ac_step_failure(
@@ -41636,13 +42217,16 @@ impl Services {
                     ));
                 }
             };
-            if let Err(e) = self.ac_advance_trunk(
-                worktree,
-                trunk,
-                &current,
-                has_remote_trunk,
-                token.as_deref(),
-            ) {
+            if let Err(e) = self
+                .ac_advance_trunk(
+                    worktree,
+                    trunk,
+                    &current,
+                    has_remote_trunk,
+                    token.as_deref(),
+                )
+                .await
+            {
                 return Err(ac_step_failure(
                     steps.clone(),
                     "merge",
@@ -41678,8 +42262,7 @@ impl Services {
     /// trunk when it exists, else a local `update-ref` of `refs/heads/<trunk>`.
     /// `token` is the caller-resolved GitHub token (the merge flow resolves it
     /// once via [`Self::ac_git_token`] and threads it through).
-    #[expect(clippy::unused_self)] // instance method for parity with the other ac_* steps
-    fn ac_advance_trunk(
+    async fn ac_advance_trunk(
         &self,
         worktree: &Path,
         trunk: &str,
@@ -41687,12 +42270,30 @@ impl Services {
         has_remote_trunk: bool,
         token: Option<&str>,
     ) -> Result<()> {
-        if has_remote_trunk {
-            intent_git::push::push_refspec(worktree, "origin", sha, trunk, false, token)?;
-        } else {
-            intent_git::squash::update_ref(worktree, &format!("refs/heads/{trunk}"), sha)?;
-        }
-        Ok(())
+        let wt = worktree.to_path_buf();
+        let trunk_owned = trunk.to_string();
+        let sha_owned = sha.to_string();
+        let token_owned = token.map(str::to_owned);
+        run_git_blocking("accept-changes.advanceTrunk", move || {
+            if has_remote_trunk {
+                intent_git::push::push_refspec(
+                    &wt,
+                    "origin",
+                    &sha_owned,
+                    &trunk_owned,
+                    false,
+                    token_owned.as_deref(),
+                )?;
+            } else {
+                intent_git::squash::update_ref(
+                    &wt,
+                    &format!("refs/heads/{trunk_owned}"),
+                    &sha_owned,
+                )?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Recompute the workspace's durable line-change aggregates from its
@@ -41741,7 +42342,11 @@ impl Services {
             } else {
                 None
             };
-            if let Ok(status) = accept_changes::build_git_status_value_with(worktree, &ws, scanned)
+            let wt = worktree.to_path_buf();
+            if let Ok(status) = run_git_blocking("accept-changes.emitAfterMutation", move || {
+                accept_changes::build_git_status_value_with(&wt, &ws, scanned)
+            })
+            .await
             {
                 publish_event(
                     self.event_bus.as_ref(),

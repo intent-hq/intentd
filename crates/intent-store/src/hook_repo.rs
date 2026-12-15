@@ -553,7 +553,9 @@ impl crate::SqliteStore {
             "SELECT {LIST_COLUMNS} FROM hook WHERE workspace_id = ?{agent_clause}{state_clause} \
              ORDER BY created_at"
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(&workspace_id.0);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .persistent(false)
+            .bind(&workspace_id.0);
         if let Some(a) = agent_id {
             query = query.bind(&a.0);
         }
@@ -585,7 +587,9 @@ impl crate::SqliteStore {
             "SELECT {LIST_COLUMNS} FROM hook WHERE workspace_id = ?{state_clause}{after_clause} \
              ORDER BY created_at, hook_id LIMIT ?"
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(&workspace_id.0);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .persistent(false)
+            .bind(&workspace_id.0);
         if let Some((created_at, hook_id)) = after {
             query = query.bind(created_at).bind(hook_id);
         }
@@ -644,7 +648,7 @@ impl crate::SqliteStore {
             "SELECT DISTINCT workspace_id FROM hook WHERE workspace_id IN ({placeholders}) \
              AND state IN ('scheduled', 'running')"
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
         for id in workspace_ids {
             query = query.bind(&id.0);
         }

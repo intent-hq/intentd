@@ -550,6 +550,53 @@ fn origin_rejects_empty_authority_and_missing_scheme() {
     assert!(!is_allowed_origin_with_host(Some("https://:5180"), LOCAL));
 }
 
+#[test]
+fn origin_policy_allows_configured_domains_and_hosts_and_rejects_others() {
+    let policy = OriginPolicy {
+        allowed_domains: vec!["intent.example.com".to_owned()],
+        allowed_hosts: vec!["custom.example.org".to_owned()],
+    };
+    assert!(policy.is_allowed_with_local_host(None, LOCAL));
+    assert!(policy.is_allowed_with_local_host(Some("http://localhost:5180"), LOCAL));
+    assert!(policy.is_allowed_with_local_host(Some("https://intent.example.com"), LOCAL));
+    assert!(
+        policy.is_allowed_with_local_host(Some("https://tenant-a.intent.example.com:443"), LOCAL)
+    );
+    assert!(policy.is_allowed_with_local_host(Some("https://custom.example.org:5191"), LOCAL));
+    assert!(!policy.is_allowed_with_local_host(Some("https://evilintent.example.com"), LOCAL));
+    assert!(!policy.is_allowed_with_local_host(Some("https://evil.example.net"), LOCAL));
+    assert!(!policy.is_allowed_with_local_host(Some("null"), LOCAL));
+}
+
+#[test]
+fn origin_policy_default_matches_desktop_origin_table_unchanged() {
+    let default_policy = OriginPolicy::default();
+    let cases = [
+        None,
+        Some(""),
+        Some("file://"),
+        Some("file:///Applications/Intent.app/index.html"),
+        Some("http://localhost:5180"),
+        Some("https://127.0.0.1:5181"),
+        Some("https://[::1]:5181"),
+        Some("https://clement-mac:5181"),
+        Some("https://clement-mac.local:5181"),
+        Some("null"),
+        Some("https://evil.example"),
+        Some("https://tenant-a.intent.example"),
+        Some("not a url"),
+        Some("https:///path"),
+        Some("https://:5180"),
+    ];
+    for origin in cases {
+        assert_eq!(
+            default_policy.is_allowed_with_local_host(origin, LOCAL),
+            is_allowed_origin_with_host(origin, LOCAL),
+            "default OriginPolicy must match desktop origin table for {origin:?}"
+        );
+    }
+}
+
 /// A wedged keychain: `load_token` returns `None` within the timeout and the
 /// caller sees an unset token instead of hanging forever.
 ///

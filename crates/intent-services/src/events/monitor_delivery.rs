@@ -8,10 +8,11 @@ use intent_core::repository_request::{
 use intent_core::{review_monitor::ReviewMonitorBinding, Event, Result};
 
 pub(crate) enum BroadcastEvent {
-    /// A public event, its stored seq and chain link (`None` when
-    /// transient) and the process that published it.
-    Public(Event, Option<intent_store::EventLink>, EnvelopeOrigin),
-    Monitor(MonitorEvent),
+    /// A public event (shared via `Arc<Event>` so fanout clones pointers, not
+    /// payloads), its stored seq and chain link (`None` when transient) and the
+    /// process that published it.
+    Public(Arc<Event>, Option<intent_store::EventLink>, EnvelopeOrigin),
+    Monitor(Box<MonitorEvent>),
     // Routing identity only; no message, binding, or private content.
     HistoryChanged(String),
     /// Local-only marker a networked fabric places where it lost `n`

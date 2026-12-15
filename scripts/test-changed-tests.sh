@@ -2138,6 +2138,17 @@ run_script --base HEAD --instrumented
 expect_cov "-p orch --test gated"
 [[ "$stdout" == *"[coverage-changed] note: -p orch --test gated runs no tests: its targets build only with FEATURES=orch/postgres"* ]] || fail "$case_name: no note: $stdout"
 
+case_name="renaming a crate directory skips the removed crate in instrumented mode"
+reset_repo
+write crates/old-bin/Cargo.toml $'[package]\nname = "old-bin"'
+write crates/old-bin/src/main.rs 'fn main() {}'
+commit_all "add old-bin"
+git -C "$repo" mv crates/old-bin crates/new-bin
+run_script --base HEAD --instrumented
+[[ "$status" -eq 0 ]] || fail "$case_name exited $status: $stderr"
+[[ "$cargo_log" != *"-p old-bin "* && "$cargo_log" != *"-p old-bin"$'\n'* ]] || fail "$case_name selected removed crate old-bin: $cargo_log"
+expect_cov "-p new-bin"
+
 case_name="--features needs a value"
 reset_repo
 run_script --features

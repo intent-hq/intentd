@@ -1638,8 +1638,48 @@ pub struct ProviderCapability {
     /// from an older machine and for a model it gave no name.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub model_labels: std::collections::BTreeMap<String, String>,
+    /// Supported reasoning effort levels by model id, for models that
+    /// advertise them. Absent from an older machine and when no model has
+    /// effort levels.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_effort_levels: std::collections::BTreeMap<String, Vec<String>>,
     /// The model list is a cached one the machine could not refresh.
     pub models_stale: bool,
+}
+
+impl ProviderCapability {
+    /// A visible, non-stale provider entry with no model labels or effort
+    /// levels.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        status: ProviderStatus,
+        models: impl IntoIterator<Item: AsRef<str>>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            visible: true,
+            status,
+            models: models.into_iter().map(|m| m.as_ref().to_owned()).collect(),
+            model_labels: std::collections::BTreeMap::new(),
+            model_effort_levels: std::collections::BTreeMap::new(),
+            models_stale: false,
+        }
+    }
+
+    /// Set whether the provider is shown in the machine's own provider list.
+    #[must_use]
+    pub fn with_visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
+    }
+
+    /// Set whether `models` is a cached list the machine could not refresh.
+    #[must_use]
+    pub fn with_models_stale(mut self, stale: bool) -> Self {
+        self.models_stale = stale;
+        self
+    }
 }
 
 /// A provider's readiness on a machine, for its default account only.

@@ -162,13 +162,10 @@ impl Services {
         }
     }
 
-    /// The automatic-retire entry point (PROTOCOL §5.1 "Automatic retire"):
-    /// retire `id` only if it is STILL archived (not Active, not already
-    /// retired) with an `archivedAt` before `archived_before`, re-checked
-    /// under the archive fence right before the flip. Never archives an
-    /// Active workspace — a workspace unarchived (or unarchived and
-    /// re-archived) after the sweep listed it is left alone. `Ok(None)`
-    /// when the preconditions no longer hold and nothing changed.
+    /// Test helper wrapping [`Self::auto_retire_attempt`]: returns
+    /// `Ok(Some(ws))` when retired and `Ok(None)` when the preconditions no
+    /// longer hold or remote agents are still pending.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) async fn auto_retire_workspace_op(
         &self,
         id: WorkspaceId,
@@ -180,7 +177,13 @@ impl Services {
         })
     }
 
-    /// [`Self::auto_retire_workspace_op`], saying why it declined.
+    /// The automatic-retire entry point (PROTOCOL §5.1 "Automatic retire"):
+    /// retire `id` only if it is STILL archived (not Active, not already
+    /// retired) with an `archivedAt` before `archived_before`, re-checked
+    /// under the archive fence right before the flip. Never archives an
+    /// Active workspace — a workspace unarchived (or unarchived and
+    /// re-archived) after the sweep listed it is left alone. Returns why it
+    /// declined when nothing changed.
     pub(crate) async fn auto_retire_attempt(
         &self,
         id: WorkspaceId,
@@ -193,7 +196,7 @@ impl Services {
     /// Shared retire body. `archived_before` is `None` for a manual
     /// `workspace.retire` (always returns [`RetireAttempt::Retired`] or an
     /// error) and the automatic cutoff otherwise (see
-    /// [`Self::auto_retire_workspace_op`]).
+    /// [`Self::auto_retire_attempt`]).
     async fn retire_workspace_inner(
         &self,
         id: WorkspaceId,
@@ -217,6 +220,8 @@ impl Services {
             retire_supported(&current)?;
             self.require_owned_worktree(&current)?;
             self.refuse_checkout_in_plain_folder(&current).await?;
+            self.refuse_checkout_referenced_by_other_workspace(&current)
+                .await?;
             // The automatic sweep already ran this scan; it re-runs under
             // the fence below.
             if archived_before.is_none() {
@@ -286,6 +291,8 @@ impl Services {
             retire_supported(&fresh)?;
             self.require_owned_worktree(&fresh)?;
             self.refuse_checkout_in_plain_folder(&fresh).await?;
+            self.refuse_checkout_referenced_by_other_workspace(&fresh)
+                .await?;
         }
         // Stop every running script and refuse new launches until the folder
         // is gone, so nothing writes into the checkout being removed. After
@@ -606,24 +613,50 @@ impl Services {
             let repo = repo.clone();
             let wt = wt.clone();
             let previous = previous_branch.clone();
+            let store = self.store.clone();
+            let checkout_lifecycle = (*self.checkout_lifecycle).clone();
+            let ws_id = ws.id.clone();
             self.worktree_locks
                 .with_lock(&repo.clone(), move || async move {
-                    tokio::task::spawn_blocking(move || -> Result<_> {
-                        let trash = if wt.exists() {
+                    let trash = if wt.exists() {
+                        let _lifecycle_lock = checkout_lifecycle.lock().await;
+                        let ref_guard = crate::checkout_ownership::CheckoutReferenceGuard::load(
+                            &store,
+                            &checkout_lifecycle,
+                            Some(&ws_id),
+                            None,
+                        )
+                        .await;
+                        if !crate::checkout_ownership::CheckoutReferenceGuard::checkout_removable(
+                            &ref_guard,
+                            &wt,
+                            "workspace.revive",
+                        ) {
+                            return Err(Error::InvalidParams(format!(
+                                "cannot revive workspace {ws_id}: leftover checkout at {} is referenced by another workspace",
+                                wt.display()
+                            )));
+                        }
+                        let (repo_d, wt_d, name_d) = (repo.clone(), wt.clone(), name.clone());
+                        tokio::task::spawn_blocking(move || -> Result<_> {
                             // Only a linked worktree registered in the
                             // source repository is detached; any other
                             // folder at the path is left untouched.
-                            if !intent_git::worktree::is_registered_worktree(&repo, &wt) {
+                            if !intent_git::worktree::is_registered_worktree(&repo_d, &wt_d) {
                                 return Err(Error::RetireUnsupported {
-                                    workspace_id: name.clone(),
+                                    workspace_id: name_d,
                                     checkout_mode,
                                     plain_folder: false,
                                 });
                             }
-                            intent_git::worktree::detach_worktree(&repo, &wt)?
-                        } else {
-                            None
-                        };
+                            intent_git::worktree::detach_worktree(&repo_d, &wt_d)
+                        })
+                        .await
+                        .map_err(|e| Error::Internal(format!("revive detach task failed: {e}")))??
+                    } else {
+                        None
+                    };
+                    tokio::task::spawn_blocking(move || -> Result<_> {
                         let base = intent_git::branches::repo_default_branch(&repo)?;
                         let desired = if previous.is_empty() {
                             "revived".to_string()
@@ -747,6 +780,30 @@ impl Services {
         Ok(())
     }
 
+    async fn refuse_checkout_referenced_by_other_workspace(&self, ws: &Workspace) -> Result<()> {
+        let Some(wt) = ws.worktree_path.as_deref().filter(|p| !p.is_empty()) else {
+            return Ok(());
+        };
+        let guard = Ok(crate::checkout_ownership::CheckoutReferenceGuard::load(
+            &self.store,
+            &self.checkout_lifecycle,
+            Some(&ws.id),
+            None,
+        )
+        .await?);
+        if !crate::checkout_ownership::CheckoutReferenceGuard::checkout_removable(
+            &guard,
+            Path::new(wt),
+            "workspace.retire",
+        ) {
+            return Err(Error::InvalidParams(format!(
+                "cannot retire workspace {}: its checkout is still referenced by another workspace",
+                ws.id
+            )));
+        }
+        Ok(())
+    }
+
     /// Ownership proof before anything is deleted (the `workspace.delete`
     /// root-anchored rule): the checkout's parent directory is named after
     /// the workspace id AND sits under a root the daemon provisions into
@@ -865,26 +922,52 @@ impl Services {
             ))
         })?;
         let name = ws.id.0.clone();
+        let ws_id = ws.id.clone();
         let checkout_mode = ws.checkout_mode;
         let wt = wt.to_path_buf();
         let previous = previous_branch.to_string();
+        let store = self.store.clone();
+        let checkout_lifecycle = (*self.checkout_lifecycle).clone();
         self.worktree_locks
             .with_lock(&wt.clone(), move || async move {
-                intent_git::repo_cache::with_cache_lock_blocking(&cache.clone(), move || {
-                    let trash = if wt.exists() {
-                        if !std::fs::symlink_metadata(wt.join(".git"))
+                let trash = if wt.exists() {
+                    let _lifecycle_lock = checkout_lifecycle.lock().await;
+                    let ref_guard = crate::checkout_ownership::CheckoutReferenceGuard::load(
+                        &store,
+                        &checkout_lifecycle,
+                        Some(&ws_id),
+                        None,
+                    )
+                    .await;
+                    if !crate::checkout_ownership::CheckoutReferenceGuard::checkout_removable(
+                        &ref_guard,
+                        &wt,
+                        "workspace.revive",
+                    ) {
+                        return Err(Error::InvalidParams(format!(
+                            "cannot revive workspace {ws_id}: leftover checkout at {} is referenced by another workspace",
+                            wt.display()
+                        )));
+                    }
+                    let (wt_d, name_d) = (wt.clone(), name.clone());
+                    tokio::task::spawn_blocking(move || -> Result<_> {
+                        if !std::fs::symlink_metadata(wt_d.join(".git"))
                             .is_ok_and(|m| m.file_type().is_dir())
                         {
                             return Err(Error::RetireUnsupported {
-                                workspace_id: name,
+                                workspace_id: name_d,
                                 checkout_mode,
                                 plain_folder: false,
                             });
                         }
-                        intent_git::worktree::detach_checkout_dir(&wt)?
-                    } else {
-                        None
-                    };
+                        intent_git::worktree::detach_checkout_dir(&wt_d)
+                    })
+                    .await
+                    .map_err(|e| Error::Internal(format!("revive detach task failed: {e}")))??
+                } else {
+                    None
+                };
+                intent_git::repo_cache::with_cache_lock_blocking(&cache.clone(), move || {
                     let base = intent_git::branches::repo_default_branch(&cache)?;
                     let origin = intent_git::remote::origin_url(&cache)?.ok_or_else(|| {
                         Error::InvalidInput(format!(
@@ -1015,9 +1098,27 @@ impl Services {
             let branch = ws.branch.clone();
             let repo = repo_dir.clone();
             let standalone = is_standalone_checkout(ws);
+            let store_for_retire = self.store.clone();
+            let lifecycle_for_retire = (*self.checkout_lifecycle).clone();
+            let ws_id_for_retire = ws.id.clone();
             trash = self
                 .worktree_locks
                 .with_lock(&repo_dir, move || async move {
+                    let _lifecycle_guard = lifecycle_for_retire.lock().await;
+                    let ref_guard = crate::checkout_ownership::CheckoutReferenceGuard::load(
+                        &store_for_retire,
+                        &lifecycle_for_retire,
+                        Some(&ws_id_for_retire),
+                        None,
+                    )
+                    .await;
+                    if !crate::checkout_ownership::CheckoutReferenceGuard::checkout_removable(
+                        &ref_guard,
+                        &wt,
+                        "workspace.retire checkout",
+                    ) {
+                        return None;
+                    }
                     // A standalone checkout is its own repository: rename it
                     // to trash, with no worktree prune against a source
                     // repository. A linked worktree is detached keeping its
@@ -1043,7 +1144,10 @@ impl Services {
         }
         // Sweep only candidates that canonically resolve inside a managed
         // root: a `<root>/<id>` that is a symlink to elsewhere is skipped.
-        let dirs: Vec<PathBuf> = workspace_dir_candidates(
+        // Atomically detach each unreferenced candidate under the lifecycle
+        // gate before spawning unlocked recursive removal.
+        let mut detached_dirs: Vec<PathBuf> = Vec::new();
+        for dir in workspace_dir_candidates(
             &ws.id,
             worktree_path.as_deref(),
             &workspaces_root,
@@ -1054,11 +1158,21 @@ impl Services {
             std::iter::once(workspaces_root.as_path())
                 .chain(worktrees_location.as_deref())
                 .any(|root| resolve_within_root(dir, root).is_some())
-        })
-        .filter(|dir| {
-            crate::plain_folder::PlainFolderGuard::removable(&plain_guard, dir, "workspace.retire")
-        })
-        .collect();
+        }) {
+            if let crate::checkout_ownership::DetachDirOutcome::Detached(trash_dir) =
+                crate::checkout_ownership::try_detach_dir_locked(
+                    &self.checkout_lifecycle,
+                    &self.store,
+                    Some(&ws.id),
+                    None,
+                    &dir,
+                    "workspace.retire",
+                )
+                .await
+            {
+                detached_dirs.push(trash_dir);
+            }
+        }
         let id = ws.id.clone();
         let removal = async move {
             let _fence = fence;
@@ -1066,7 +1180,7 @@ impl Services {
                 let _ =
                     tokio::task::spawn_blocking(move || cleanup_detached_worktree(&trash)).await;
             }
-            for dir in dirs {
+            for dir in detached_dirs {
                 let result = tokio::task::spawn_blocking(move || {
                     intent_git::fs_remove::remove_dir_all_parallel(&dir)
                 })

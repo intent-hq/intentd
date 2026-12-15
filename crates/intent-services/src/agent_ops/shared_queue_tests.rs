@@ -1,7 +1,7 @@
 //! The shared-store queue paths on `SQLite` (one writer): the claimed pop is
 //! the plain pop with nothing lost, a refresh changes nothing, and the
 //! write-through is the plain replace. The two-process behavior is covered on
-//! Postgres by `intentd-orchestrator/tests/shared_agent_queue.rs` and the
+//! Postgres by `intentd-server/tests/shared_agent_queue.rs` and the
 //! store's `queue_syncs_from_two_processes_merge_and_claim_once`.
 use super::tests::{create_agent, setup};
 use super::*;

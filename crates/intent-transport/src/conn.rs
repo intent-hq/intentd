@@ -2001,10 +2001,15 @@ pub(crate) async fn handle_fast_path(
                 let scoped_workspace = workspace_id.clone();
                 let membership_events = gate.as_ref().map(|_| {
                     bus.subscribe(SubscriptionFilter {
-                        event_types: vec![WORKSPACE_UPDATED.to_string()],
-                        workspace_id: workspace_id.clone(),
+                        event_types: vec![
+                            WORKSPACE_UPDATED.to_string(),
+                            intent_core::events::WORKSPACE_DELETED.to_string(),
+                            intent_core::events::HOST_MEMBERS_CHANGED.to_string(),
+                        ],
+                        workspace_id: None,
                         batch_window: None,
                         collaborator_only: true,
+                        member_execution_events: true,
                         ..Default::default()
                     })
                 });
@@ -2319,10 +2324,15 @@ pub(crate) async fn handle_sub_fast_path(
                 let gate = events::MembershipGate::for_current_caller(api);
                 let membership_events = gate.as_ref().map(|_| {
                     bus.subscribe(SubscriptionFilter {
-                        event_types: vec![WORKSPACE_UPDATED.to_string()],
+                        event_types: vec![
+                            WORKSPACE_UPDATED.to_string(),
+                            intent_core::events::WORKSPACE_DELETED.to_string(),
+                            intent_core::events::HOST_MEMBERS_CHANGED.to_string(),
+                        ],
                         workspace_id: None,
                         batch_window: None,
                         collaborator_only: true,
+                        member_execution_events: true,
                         ..Default::default()
                     })
                 });
@@ -2532,10 +2542,15 @@ impl ChannelMembership {
     ) -> Option<Self> {
         let gate = events::MembershipGate::for_current_caller(api)?;
         let events = bus.subscribe(SubscriptionFilter {
-            event_types: vec![WORKSPACE_UPDATED.to_string()],
-            workspace_id: Some(workspace_id.to_string()),
+            event_types: vec![
+                WORKSPACE_UPDATED.to_string(),
+                intent_core::events::WORKSPACE_DELETED.to_string(),
+                intent_core::events::HOST_MEMBERS_CHANGED.to_string(),
+            ],
+            workspace_id: None,
             batch_window: None,
             collaborator_only: true,
+            member_execution_events: true,
             ..Default::default()
         });
         Some(Self {
@@ -2553,19 +2568,19 @@ impl ChannelMembership {
 async fn recv_visible(
     subscription: &mut Subscription,
     membership: &mut Option<ChannelMembership>,
-) -> Option<Vec<Event>> {
+) -> Option<Vec<Arc<Event>>> {
     let Some(ChannelMembership {
         gate,
         events,
         workspace_id,
     }) = membership.as_mut()
     else {
-        return subscription.recv().await;
+        return subscription.recv_shared().await;
     };
     loop {
         tokio::select! {
             biased;
-            maybe = async { events.as_mut().expect("guarded").recv().await },
+            maybe = async { events.as_mut().expect("guarded").recv_shared().await },
                 if events.is_some() =>
             {
                 match maybe {
@@ -2582,7 +2597,7 @@ async fn recv_visible(
                     None => *events = None,
                 }
             },
-            maybe = subscription.recv() => {
+            maybe = subscription.recv_shared() => {
                 let batch = maybe?;
                 let mut visible = Vec::with_capacity(batch.len());
                 for event in batch {

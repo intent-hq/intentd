@@ -676,3 +676,368 @@ async fn sharing_capped_invite_observes_serialized_direct_add_and_expiry() {
         expired
     );
 }
+
+#[tokio::test]
+async fn event_delivery_access_single_query_and_auth_epoch_bumps() {
+    use intent_core::{
+        EventDeliveryAccess, HostInvite, HostRole, Script, ScriptLastRun, ScriptMode,
+        ScriptPurpose, ScriptRunOutcome, WorkspaceRole, CHIEF_WORKSPACE_ID,
+    };
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.unwrap();
+    let owner = store.get_primary_principal().await.unwrap();
+
+    let mut last_epoch = store
+        .auth_epoch()
+        .expect("SQLite store must expose auth_epoch");
+    let mut expect_bump = |label: &str, store: &Store| {
+        let now = store
+            .auth_epoch()
+            .expect("SQLite store must expose auth_epoch");
+        assert!(
+            now > last_epoch,
+            "{label} must synchronously bump auth_epoch ({last_epoch} -> {now})"
+        );
+        last_epoch = now;
+    };
+
+    let ws = WorkspaceId::new();
+    store
+        .insert_workspace(&sample_workspace(&ws, "Access", false))
+        .await
+        .unwrap();
+    expect_bump("insert_workspace", &store);
+
+    let member = guest_identity(701);
+    let owner_guest = guest_identity(702);
+    let manager_guest = guest_identity(703);
+    let collab_guest = guest_identity(704);
+    let outsider = guest_identity(705);
+
+    for p in [&owner_guest, &manager_guest, &collab_guest, &outsider] {
+        store.upsert_principal(p).await.unwrap();
+        expect_bump("upsert_principal", &store);
+    }
+
+    // Join host member via invite.
+    let host_invite = HostInvite::new(
+        "hi-access".into(),
+        owner.id.clone(),
+        member.identity_key().unwrap(),
+        member.login.clone().unwrap(),
+        "hi-hash".into(),
+        Some("hi-secret".into()),
+    )
+    .unwrap();
+    store.insert_host_invite(&host_invite).await.unwrap();
+    let auth_gen = store
+        .host_membership_state()
+        .await
+        .unwrap()
+        .authorization_generation;
+    store
+        .join_host_by_invite(
+            "hi-access",
+            &member,
+            crate::HostJoinCredential::Proof {
+                token_hash: "member-tok",
+                authorization_generation: auth_gen,
+            },
+        )
+        .await
+        .unwrap();
+    expect_bump("join_host_by_invite", &store);
+
+    // Seat workspace roles. Note: workspace has primary as owner initially; replace owner for owner_guest test on a second workspace.
+    let guest_owned_ws = WorkspaceId::new();
+    store
+        .insert_workspace(&sample_workspace(&guest_owned_ws, "GuestOwned", false))
+        .await
+        .unwrap();
+    expect_bump("insert_workspace guest_owned_ws", &store);
+    store
+        .remove_workspace_member(&guest_owned_ws, &owner.id)
+        .await
+        .unwrap();
+    expect_bump("remove_workspace_member", &store);
+    store
+        .add_workspace_member(&guest_owned_ws, &owner_guest.id, WorkspaceRole::Owner)
+        .await
+        .unwrap();
+    expect_bump("add_workspace_member owner_guest", &store);
+
+    store
+        .add_workspace_member(&ws, &manager_guest.id, WorkspaceRole::Collaborator)
+        .await
+        .unwrap();
+    expect_bump("add_workspace_member manager_guest", &store);
+    store
+        .set_workspace_guest_role(&ws, &manager_guest.id, WorkspaceRole::Manager, None)
+        .await
+        .unwrap();
+    expect_bump("set_workspace_guest_role", &store);
+
+    store
+        .add_workspace_member(&ws, &collab_guest.id, WorkspaceRole::Collaborator)
+        .await
+        .unwrap();
+    expect_bump("add_workspace_member collab_guest", &store);
+
+    let mk_script = |id: &str, purpose: ScriptPurpose| Script {
+        purpose,
+        archived_at: None,
+        last_run: None,
+        id: id.into(),
+        workspace_id: ws.0.clone(),
+        name: id.into(),
+        command: "echo ok".into(),
+        cwd: None,
+        env: None,
+        mode: ScriptMode::Command,
+        category: None,
+        source: "user".into(),
+        auto_start: None,
+        created_at: now_iso(),
+        updated_at: None,
+        remote_author: None,
+    };
+    let saved_script = mk_script("s-saved", ScriptPurpose::Saved);
+    let oneoff_script = mk_script("s-oneoff", ScriptPurpose::OneOff);
+    store
+        .upsert_script_in_workspace(&saved_script)
+        .await
+        .unwrap();
+    expect_bump("upsert_script_in_workspace saved", &store);
+    store
+        .upsert_script_in_workspace(&oneoff_script)
+        .await
+        .unwrap();
+    expect_bump("upsert_script_in_workspace oneOff", &store);
+
+    let count_one = |p: PrincipalId, w: Option<WorkspaceId>, s: Option<&'static str>| {
+        let store = store.clone();
+        async move {
+            store
+                .event_delivery_access(&p, w.as_ref(), s)
+                .await
+                .unwrap()
+        }
+    };
+
+    // Unknown principal -> denied.
+    assert_eq!(
+        count_one(PrincipalId::from("unknown"), Some(ws.clone()), None).await,
+        EventDeliveryAccess::denied()
+    );
+    // Primary owner -> accessible + can_manage on ordinary & chief.
+    let chief = WorkspaceId::from(CHIEF_WORKSPACE_ID);
+    assert_eq!(
+        count_one(owner.id.clone(), Some(ws.clone()), Some("s-saved")).await,
+        EventDeliveryAccess {
+            host_role: Some(HostRole::Owner),
+            workspace_accessible: true,
+            can_manage: true,
+            my_role: Some(WorkspaceRole::Owner),
+            script_is_active_saved: true,
+        }
+    );
+    assert!(
+        count_one(owner.id.clone(), Some(chief.clone()), None)
+            .await
+            .workspace_accessible
+    );
+
+    // Host member -> accessible + can_manage on ordinary, denied on chief.
+    assert_eq!(
+        count_one(member.id.clone(), Some(ws.clone()), Some("s-oneoff")).await,
+        EventDeliveryAccess {
+            host_role: Some(HostRole::Member),
+            workspace_accessible: true,
+            can_manage: true,
+            my_role: Some(WorkspaceRole::Collaborator),
+            script_is_active_saved: false,
+        }
+    );
+    assert_eq!(
+        count_one(member.id.clone(), Some(chief.clone()), None).await,
+        EventDeliveryAccess {
+            host_role: Some(HostRole::Member),
+            workspace_accessible: false,
+            can_manage: false,
+            my_role: None,
+            script_is_active_saved: false,
+        }
+    );
+
+    // Owner Guest -> accessible + can_manage on owned workspace, denied on other.
+    assert_eq!(
+        count_one(owner_guest.id.clone(), Some(guest_owned_ws.clone()), None).await,
+        EventDeliveryAccess {
+            host_role: Some(HostRole::Guest),
+            workspace_accessible: true,
+            can_manage: true,
+            my_role: Some(WorkspaceRole::Owner),
+            script_is_active_saved: false,
+        }
+    );
+    assert!(
+        !count_one(owner_guest.id.clone(), Some(ws.clone()), None)
+            .await
+            .workspace_accessible
+    );
+
+    // Manager Guest -> saved script active vs oneOff.
+    assert_eq!(
+        count_one(manager_guest.id.clone(), Some(ws.clone()), Some("s-saved")).await,
+        EventDeliveryAccess {
+            host_role: Some(HostRole::Guest),
+            workspace_accessible: true,
+            can_manage: false,
+            my_role: Some(WorkspaceRole::Manager),
+            script_is_active_saved: true,
+        }
+    );
+    assert_eq!(
+        count_one(manager_guest.id.clone(), Some(ws.clone()), Some("s-oneoff")).await,
+        EventDeliveryAccess {
+            host_role: Some(HostRole::Guest),
+            workspace_accessible: true,
+            can_manage: false,
+            my_role: Some(WorkspaceRole::Manager),
+            script_is_active_saved: false,
+        }
+    );
+
+    // Collaborator Guest & Outsider.
+    assert_eq!(
+        count_one(collab_guest.id.clone(), Some(ws.clone()), None).await,
+        EventDeliveryAccess {
+            host_role: Some(HostRole::Guest),
+            workspace_accessible: true,
+            can_manage: false,
+            my_role: Some(WorkspaceRole::Collaborator),
+            script_is_active_saved: false,
+        }
+    );
+    assert_eq!(
+        count_one(outsider.id.clone(), Some(ws.clone()), Some("s-saved")).await,
+        EventDeliveryAccess {
+            host_role: Some(HostRole::Guest),
+            workspace_accessible: false,
+            can_manage: false,
+            my_role: None,
+            script_is_active_saved: false,
+        }
+    );
+
+    // Global lookup (workspace_id = None).
+    assert_eq!(
+        count_one(member.id.clone(), None, None).await,
+        EventDeliveryAccess {
+            host_role: Some(HostRole::Member),
+            workspace_accessible: false,
+            can_manage: false,
+            my_role: None,
+            script_is_active_saved: false,
+        }
+    );
+
+    // Verify remaining mutation paths bump auth_epoch synchronously and flip access.
+    let mut reclassified = saved_script.clone();
+    reclassified.purpose = ScriptPurpose::OneOff;
+    store
+        .upsert_script_in_workspace(&reclassified)
+        .await
+        .unwrap();
+    expect_bump("reclassify script saved -> oneOff", &store);
+    assert!(
+        !count_one(manager_guest.id.clone(), Some(ws.clone()), Some("s-saved"))
+            .await
+            .script_is_active_saved
+    );
+
+    // Restore saved then archive it.
+    store
+        .upsert_script_in_workspace(&saved_script)
+        .await
+        .unwrap();
+    expect_bump("reclassify script oneOff -> saved", &store);
+    store
+        .set_script_archived_at(&ws, "s-saved", Some(&now_iso()))
+        .await
+        .unwrap();
+    expect_bump("set_script_archived_at", &store);
+    assert!(
+        !count_one(manager_guest.id.clone(), Some(ws.clone()), Some("s-saved"))
+            .await
+            .script_is_active_saved
+    );
+
+    store
+        .remove_script_in_workspace(&ws, "s-saved")
+        .await
+        .unwrap();
+    expect_bump("remove_script_in_workspace", &store);
+
+    store
+        .admit_script_run(&ws, "s-oneoff", "tok-1")
+        .await
+        .unwrap();
+    let settled = store
+        .settle_script_run(
+            &ws,
+            "s-oneoff",
+            "tok-1",
+            &ScriptLastRun {
+                run_id: Some("tok-1".into()),
+                outcome: ScriptRunOutcome::Succeeded,
+                exit_code: Some(0),
+                started_at: Some(now_iso()),
+                stopped_at: now_iso(),
+                error: None,
+                started_by: None,
+                exit_reason: None,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(settled);
+    expect_bump("settle_script_run", &store);
+
+    store
+        .insert_principal_credential(&collab_guest.id, "collab-tok")
+        .await
+        .unwrap();
+    expect_bump("insert_principal_credential", &store);
+    store
+        .revoke_principal_credential("collab-tok")
+        .await
+        .unwrap();
+    expect_bump("revoke_principal_credential", &store);
+
+    store
+        .remove_workspace_guest(&ws, &collab_guest.id)
+        .await
+        .unwrap();
+    expect_bump("remove_workspace_guest", &store);
+
+    store
+        .archive_workspace_detaching_guests(&ws, &now_iso())
+        .await
+        .unwrap();
+    expect_bump("archive_workspace_detaching_guests", &store);
+
+    store.remove_host_member(&member.id).await.unwrap();
+    expect_bump("remove_host_member", &store);
+
+    let before_delete = store.auth_epoch().unwrap();
+    store.delete_workspace(&ws).await.unwrap();
+    expect_bump("delete_workspace", &store);
+    let after_delete = store.auth_epoch().unwrap();
+    assert!(
+        after_delete >= before_delete + 2,
+        "delete_workspace with scripts must bump auth_epoch for script pre-sweep and final workspace commit ({before_delete} -> {after_delete})"
+    );
+}

@@ -95,17 +95,21 @@ impl crate::SqliteStore {
             return Ok(None);
         }
         let workspace_id = WorkspaceId(row.get("workspace_id"));
-        let Some(message) = Self::get_agent_message_by_id_in(&mut tx, agent, message_id).await?
+        let Some((message, raw_payloads)) =
+            Self::fetch_agent_message_by_id_raw_in(&mut tx, agent, message_id).await?
         else {
             return Ok(None);
         };
+        tx.commit()
+            .await
+            .map_err(|_| Error::Internal("monitor history read failed".into()))?;
+        let mut hydrated =
+            crate::message_payload::hydrate_messages_from_raw(vec![message], raw_payloads).await?;
+        let message = hydrated.pop().expect("single message hydrated");
         let actual = envelope_digest(&message, &workspace_id, &binding)?;
         if digest != actual {
             return Ok(None);
         }
-        tx.commit()
-            .await
-            .map_err(|_| Error::Internal("monitor history read failed".into()))?;
         Ok(Some(MonitorMessageProvenance {
             message,
             workspace_id,

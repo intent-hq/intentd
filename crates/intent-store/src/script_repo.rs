@@ -337,6 +337,7 @@ impl crate::SqliteStore {
         if result.rows_affected() == 0 {
             return Err(Error::NotFound(format!("script {}", s.id)));
         }
+        self.bump_auth_epoch();
         Ok(())
     }
 
@@ -400,7 +401,7 @@ impl crate::SqliteStore {
             let placeholders = vec![row.as_str(); chunk.len()].join(",");
             let sql =
                 format!("INSERT OR REPLACE INTO script ({SCRIPT_COLUMNS}) VALUES {placeholders}");
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
             for s in chunk {
                 query = query
                     .bind(&s.id)
@@ -436,6 +437,7 @@ impl crate::SqliteStore {
         tx.commit()
             .await
             .map_err(|e| Error::Internal(format!("bulk upsert scripts commit failed: {e}")))?;
+        self.bump_auth_epoch();
         Ok(true)
     }
 
@@ -445,7 +447,12 @@ impl crate::SqliteStore {
             .execute(self.write_pool())
             .await
             .map_err(|e| Error::Internal(format!("remove script failed: {e}")))?;
-        Ok(res.rows_affected() > 0)
+        if res.rows_affected() > 0 {
+            self.bump_auth_epoch();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub async fn remove_script_in_workspace(
@@ -462,6 +469,7 @@ impl crate::SqliteStore {
         if res.rows_affected() == 0 {
             return Err(Error::NotFound(format!("script {id}")));
         }
+        self.bump_auth_epoch();
         Ok(())
     }
 
@@ -527,6 +535,7 @@ impl crate::SqliteStore {
         if result.rows_affected() == 0 {
             return Err(Error::NotFound(format!("script {id}")));
         }
+        self.bump_auth_epoch();
         Ok(())
     }
 
@@ -578,7 +587,12 @@ impl crate::SqliteStore {
         let result = sqlx::query("UPDATE script SET last_run = CASE WHEN mode = 'command' THEN ? ELSE last_run END, latest_run_result = ?, archived_at = CASE WHEN purpose = 'oneOff' THEN coalesce(archived_at, ?) ELSE archived_at END, pending_run_id = NULL, pending_started_at = NULL, was_running = CASE WHEN ? THEN CASE WHEN mode = 'command' THEN 1 ELSE was_running END ELSE 0 END WHERE workspace_id = ? AND id = ? AND pending_run_id = ?")
             .bind(&encoded).bind(&encoded).bind(&result.stopped_at).bind(recovery).bind(ws.as_str()).bind(id).bind(token)
             .execute(self.write_pool()).await.map_err(|e| Error::Internal(format!("settle script run failed: {e}")))?;
-        Ok(result.rows_affected() != 0)
+        if result.rows_affected() != 0 {
+            self.bump_auth_epoch();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub async fn pending_script_runs(

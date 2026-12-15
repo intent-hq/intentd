@@ -618,6 +618,7 @@ impl crate::SqliteStore {
             .collect::<Vec<_>>()
             .join(" UNION ALL ");
         let rows = sqlx::query_as::<_, (i64, i64, i64)>(sqlx::AssertSqlSafe(sql.as_str()))
+            .persistent(false)
             .bind(&workspace_id.0)
             .fetch_all(self.read_pool())
             .await
@@ -648,6 +649,7 @@ impl crate::SqliteStore {
         let rows = sqlx::query_as::<_, (i64, String)>(sqlx::AssertSqlSafe(format!(
             "SELECT cid, name FROM pragma_table_info('{table}') ORDER BY cid"
         )))
+        .persistent(false)
         .fetch_all(self.read_pool())
         .await
         .map_err(|e| Error::Internal(format!("table_info for {table} failed: {e}")))?;
@@ -667,6 +669,7 @@ impl crate::SqliteStore {
         for (table, predicate) in TRANSFER_TABLES {
             let sql = export_select(table, predicate);
             let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .persistent(false)
                 .bind(&workspace_id.0)
                 .fetch_all(&mut *tx)
                 .await
@@ -712,6 +715,7 @@ impl crate::SqliteStore {
             let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT * FROM \"{table}\" WHERE {predicate}"
             )))
+            .persistent(false)
             .bind(&workspace_id.0)
             .fetch_all(&mut *tx)
             .await
@@ -871,7 +875,7 @@ impl crate::SqliteStore {
                     columns.join(",")
                 );
                 let empty_activity = serde_json::json!("[]");
-                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
                 for (key, value) in map
                     .iter()
                     .filter(|(key, _)| !session_prompt_key(key.as_str()))
@@ -1110,6 +1114,7 @@ impl crate::SqliteStore {
         tx.commit()
             .await
             .map_err(|e| Error::Internal(format!("transfer import commit failed: {e}")))?;
+        self.bump_auth_epoch();
         lifecycle.settle_after_retirement().await?;
         Ok(inserted)
     }
@@ -1183,6 +1188,7 @@ async fn reclaim_imported_metadata(
                 "DELETE FROM {table} WHERE {key} = ?1 AND workspace_id = ?2 \
                  AND NOT EXISTS (SELECT 1 FROM workspace WHERE id = ?2){agent_guard}"
             )))
+            .persistent(false)
             .bind(id)
             .bind(workspace)
             .execute(&mut **tx)

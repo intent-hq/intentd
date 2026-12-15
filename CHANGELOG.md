@@ -2,6 +2,116 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.474] - 2026-12-15
+
+### 🚀 Features
+
+- *(router)* Add intentd-router holder-sticky TLS/WebSocket router ([#4492](https://github.com/intent-hq/intentd/pull/4492))
+
+
+## [0.11.473] - 2026-12-15
+
+### 🚀 Features
+
+- *(store,server)* Add server_process address registry and two-step holder lookup ([#4485](https://github.com/intent-hq/intentd/pull/4485))
+
+
+## [0.11.472] - 2026-12-15
+
+### 🚀 Features
+
+- *(server)* Multi-tenant listener with SNI/Host and router mTLS selection ([#4486](https://github.com/intent-hq/intentd/pull/4486))
+
+### 🐛 Bug Fixes
+
+- Skip local provider install check on placed remote delegate and create ([#4470](https://github.com/intent-hq/intentd/pull/4470))
+- Resume in-flight remote runner agents after orchestrator update ([#4477](https://github.com/intent-hq/intentd/pull/4477))
+
+
+## [0.11.471] - 2026-12-15
+
+### ⚡ Performance
+
+- *(transport)* Single-query MembershipGate access and auth_epoch cache ([#4481](https://github.com/intent-hq/intentd/pull/4481))
+
+
+## [0.11.470] - 2026-12-15
+
+### ⚡ Performance
+
+- Tune SQLite pools, replace sqlx::query tracing, and eliminate N+1s ([#4476](https://github.com/intent-hq/intentd/pull/4476))
+- Single-open branch diff and offload blocking git and sysinfo work ([#4483](https://github.com/intent-hq/intentd/pull/4483))
+
+
+## [0.11.469] - 2026-12-15
+
+### 🔧 Refactor
+
+- Rename intentd-orchestrator to intentd-server ([#4479](https://github.com/intent-hq/intentd/pull/4479))
+
+### ⚡ Performance
+
+- Incremental per-agent live_turns and zero-clone event fanout ([#4480](https://github.com/intent-hq/intentd/pull/4480))
+
+
+## [0.11.468] - 2026-12-15
+
+### ⚡ Performance
+
+- *(store,services)* Optimize SQLite/Postgres indexes and chunked search.events pushdown ([#4474](https://github.com/intent-hq/intentd/pull/4474))
+
+
+## [0.11.467] - 2026-12-15
+
+### ⚡ Performance
+
+- *(services)* Short-circuit local attachment reads on orchestrator ([#4469](https://github.com/intent-hq/intentd/pull/4469))
+
+
+## [0.11.466] - 2026-12-15
+
+### 🐛 Bug Fixes
+
+- *(services)* Gate test-only helpers for standalone clippy ([#4472](https://github.com/intent-hq/intentd/pull/4472))
+
+### 🔧 Refactor
+
+- Add ProviderCapability constructor for test helpers ([#4468](https://github.com/intent-hq/intentd/pull/4468))
+
+### 🧪 Testing
+
+- *(executor)* Wait for home setup_done before purging idle homes ([#4471](https://github.com/intent-hq/intentd/pull/4471))
+
+
+## [0.11.465] - 2026-12-15
+
+### 🐛 Bug Fixes
+
+- *(workspace)* Protect shared checkouts across lifecycle and ownership boundaries ([#4453](https://github.com/intent-hq/intentd/pull/4453))
+
+
+## [0.11.464] - 2026-12-15
+
+### ⚡ Performance
+
+- *(intent-pty)* Replace 20ms idle PTY polling with event-driven wakeups ([#4466](https://github.com/intent-hq/intentd/pull/4466))
+- *(intentd)* Use mimalloc global allocator on Linux musl ([#4464](https://github.com/intent-hq/intentd/pull/4464))
+
+
+## [0.11.463] - 2026-12-15
+
+### 🚀 Features
+
+- Report modelEffortLevels in machine capabilities ([#4463](https://github.com/intent-hq/intentd/pull/4463))
+
+
+## [0.11.462] - 2026-12-14
+
+### 🚀 Features
+
+- Make workspace labels discoverable to the Assistant ([#4439](https://github.com/intent-hq/intentd/pull/4439))
+
+
 ## [0.11.461] - 2026-12-14
 
 ### 🐛 Bug Fixes

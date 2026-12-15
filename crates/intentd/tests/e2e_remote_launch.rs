@@ -61,6 +61,7 @@ mod machine_transfer;
 mod node_invite;
 mod node_restart;
 mod orchestrator;
+mod orchestrator_restart;
 mod orchestrator_switch;
 mod push_on_commit;
 mod runner_load;
@@ -1710,6 +1711,7 @@ async fn serve_backend(
         .env("INTENTD_WORKSPACES_DIR", data_dir.join("workspaces"))
         .env("INTENTD_ASSERT_HERMETIC_ROOT", "1")
         .env("INTENTD_AUTH_TOKEN", TOKEN)
+        .env_remove("MOCK_AGENT_SCRIPT_PATH")
         .envs(env.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::from(

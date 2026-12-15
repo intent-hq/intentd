@@ -29,7 +29,7 @@ use intent_core::{
 };
 use intent_store::NewEvent;
 
-use crate::{compute_task_stats, publish_event, system_actor, Services};
+use crate::{publish_event, system_actor, Services};
 
 /// Last-observed derived value per workspace: the recompute-and-compare seam
 /// behind [`Services::maybe_emit_display_status_changed`] (as
@@ -573,10 +573,9 @@ impl Services {
         let Ok(ws) = self.store.get_workspace(workspace_id).await else {
             return;
         };
-        let Ok(notes) = self.store.list_notes(workspace_id).await else {
+        let Ok(task_stats) = self.cheap_task_stats(workspace_id).await else {
             return;
         };
-        let task_stats = compute_task_stats(&notes);
         let signals = self
             .workspace_attention_signals(workspace_id, ws.attention, None)
             .await;

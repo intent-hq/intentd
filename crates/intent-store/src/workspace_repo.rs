@@ -60,6 +60,29 @@ pub enum RepositoryWorkspaceDeleteDisposition {
     Unknown,
 }
 
+/// Checkout-path fields of a workspace row used by `CheckoutReferenceGuard`
+/// and ownership validation (`intent-hq/intent#6229`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceCheckoutReference {
+    pub workspace_id: WorkspaceId,
+    pub path: Option<String>,
+    pub worktree_path: Option<String>,
+    pub repository_path: Option<String>,
+    pub checkout_mode: Option<CheckoutMode>,
+    pub skip_worktree: bool,
+    pub plain_folder: bool,
+}
+
+/// Snapshot of every persisted path that destructive workspace cleanup must
+/// keep intact (other workspaces' rows across all lifecycle states, secondary
+/// `workspace_git_root` entries, and plain-folder paths including tombstones).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceCheckoutReferences {
+    pub workspaces: Vec<WorkspaceCheckoutReference>,
+    pub git_root_paths: Vec<(WorkspaceId, String)>,
+    pub plain_folder_paths: Vec<String>,
+}
+
 /// A delete that started and did not finish; see [`Store::pending_deletes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingDelete {
@@ -559,6 +582,26 @@ impl Store {
         dispatch!(self, backend => backend.plain_folder_paths().await)
     }
 
+    /// Checkout-path references across all persisted workspaces (active,
+    /// archived, and retired) excluding `excluding_id`, plus secondary
+    /// `workspace_git_root` entries and plain-folder paths (including deleted
+    /// tombstones). Used by destructive cleanup guards and create/update
+    /// ownership checks (`intent-hq/intent#6229`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database query fails; callers fail
+    /// closed.
+    pub async fn list_workspace_checkout_references(
+        &self,
+        excluding_id: Option<&WorkspaceId>,
+    ) -> Result<WorkspaceCheckoutReferences> {
+        dispatch!(
+            self,
+            backend => backend.list_workspace_checkout_references(excluding_id).await
+        )
+    }
+
     /// Whether a workspace id was ever used — a live row exists **or** a
     /// delete tombstone is recorded. `workspace.create` uses this to uniquify
     /// derived slug ids so a deleted workspace's id is never recycled.
@@ -960,6 +1003,7 @@ impl crate::SqliteStore {
             separated.push_unseparated(")");
             let rows = query
                 .build()
+                .persistent(false)
                 .fetch_all(&self.read_pool)
                 .await
                 .map_err(|e| {
@@ -1145,6 +1189,7 @@ impl crate::SqliteStore {
                 .await
                 .map_err(|e| Error::Internal(format!("insert workspace failed: {e}")))?;
         }
+        self.bump_auth_epoch();
         lifecycle.settle_after_retirement().await?;
         Ok(())
     }
@@ -1575,6 +1620,7 @@ impl crate::SqliteStore {
         .await
         .map_err(|e| Error::Internal(format!("conditional unarchive failed: {e}")))?;
         if res.rows_affected() > 0 {
+            self.bump_auth_epoch();
             lifecycle.settle_after_retirement().await?;
             return Ok(true);
         }
@@ -1748,11 +1794,51 @@ impl crate::SqliteStore {
             tokio::task::yield_now().await;
         }
 
-        // These registries have no workspace FK. Retry keys must precede
-        // attachments (their FK is NO ACTION). A foreign workspace's
-        // reference must block deletion, never be swept.
+        // These registries have no workspace FK. Sweep `script` rows directly
+        // in detached batches so every committed batch bumps `auth_epoch`
+        // immediately (if workspace deletion stalls or aborts before the final
+        // workspace commit, MembershipGate must not retain stale script rows).
+        loop {
+            let store = self.clone();
+            let id = id.clone();
+            let removed = intent_core::spawn_detached(async move {
+                let res = crate::with_write_txn_retry(|| async {
+                    sqlx::query(
+                        "DELETE FROM script WHERE rowid IN \
+                         (SELECT rowid FROM script WHERE workspace_id = ?1 LIMIT ?2)",
+                    )
+                    .bind(&id.0)
+                    .bind(DELETE_CASCADE_BATCH)
+                    .execute(store.write_pool())
+                    .await
+                    .map_err(|e| Error::Internal(format!("batched script delete failed: {e}")))
+                })
+                .await;
+                match res {
+                    Ok(done) => {
+                        let rows = done.rows_affected();
+                        if rows > 0 {
+                            store.bump_auth_epoch();
+                        }
+                        Ok::<_, Error>(rows)
+                    }
+                    Err(e) => {
+                        // Bump defensively in case the statement committed before returning an error.
+                        store.bump_auth_epoch();
+                        Err(e)
+                    }
+                }
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("delete workspace script task failed: {e}")))??;
+            if removed < DELETE_CASCADE_BATCH.unsigned_abs() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        // Retry keys must precede attachments (their FK is NO ACTION). A
+        // foreign workspace's reference must block deletion, never be swept.
         for (table, predicate) in [
-            ("script", "workspace_id = ?1"),
             (
                 "attachment_idempotency_keys",
                 "workspace_id = ?1 AND EXISTS (SELECT 1 FROM attachments \
@@ -1940,9 +2026,13 @@ impl crate::SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Internal(format!("record deleted workspace id failed: {e}")))?;
-            tx.commit()
+            let commit_res = tx
+                .commit()
                 .await
-                .map_err(|e| Error::Internal(format!("delete workspace commit failed: {e}")))?;
+                .map_err(|e| Error::Internal(format!("delete workspace commit failed: {e}")));
+            // Always bump inside the detached final task, even on an ambiguous commit error.
+            self.bump_auth_epoch();
+            commit_res?;
             Ok(tab_ids)
         })
         .await?;
@@ -1961,6 +2051,85 @@ impl crate::SqliteStore {
         .fetch_all(self.read_pool())
         .await
         .map_err(|e| Error::Internal(format!("plain folder paths lookup failed: {e}")))
+    }
+
+    pub async fn list_workspace_checkout_references(
+        &self,
+        excluding_id: Option<&WorkspaceId>,
+    ) -> Result<WorkspaceCheckoutReferences> {
+        let ws_rows = match excluding_id {
+            Some(excluded) => {
+                sqlx::query(
+                    "SELECT id, path, worktree_path, repository_path, checkout_mode, \
+                     skip_worktree, plain_folder FROM workspace WHERE id != ?",
+                )
+                .bind(&excluded.0)
+                .fetch_all(self.read_pool())
+                .await
+            }
+            None => {
+                sqlx::query(
+                    "SELECT id, path, worktree_path, repository_path, checkout_mode, \
+                     skip_worktree, plain_folder FROM workspace",
+                )
+                .fetch_all(self.read_pool())
+                .await
+            }
+        }
+        .map_err(|e| {
+            Error::Internal(format!("workspace checkout references lookup failed: {e}"))
+        })?;
+
+        let mut workspaces = Vec::with_capacity(ws_rows.len());
+        for row in &ws_rows {
+            let checkout_mode = col::<Option<String>>(row, "checkout_mode")?
+                .map(|s| enum_from_db::<CheckoutMode>(&s))
+                .transpose()?;
+            workspaces.push(WorkspaceCheckoutReference {
+                workspace_id: WorkspaceId(col(row, "id")?),
+                path: col(row, "path")?,
+                worktree_path: col(row, "worktree_path")?,
+                repository_path: col(row, "repository_path")?,
+                checkout_mode,
+                skip_worktree: col::<i64>(row, "skip_worktree")? != 0,
+                plain_folder: col::<i64>(row, "plain_folder")? != 0,
+            });
+        }
+
+        let root_rows = match excluding_id {
+            Some(excluded) => {
+                sqlx::query(
+                    "SELECT workspace_id, path FROM workspace_git_root \
+                     WHERE workspace_id != ? AND path IS NOT NULL AND path != ''",
+                )
+                .bind(&excluded.0)
+                .fetch_all(self.read_pool())
+                .await
+            }
+            None => {
+                sqlx::query(
+                    "SELECT workspace_id, path FROM workspace_git_root \
+                     WHERE path IS NOT NULL AND path != ''",
+                )
+                .fetch_all(self.read_pool())
+                .await
+            }
+        }
+        .map_err(|e| {
+            Error::Internal(format!("workspace git root references lookup failed: {e}"))
+        })?;
+
+        let mut git_root_paths = Vec::with_capacity(root_rows.len());
+        for row in &root_rows {
+            git_root_paths.push((WorkspaceId(col(row, "workspace_id")?), col(row, "path")?));
+        }
+
+        let plain_folder_paths = self.plain_folder_paths().await?;
+        Ok(WorkspaceCheckoutReferences {
+            workspaces,
+            git_root_paths,
+            plain_folder_paths,
+        })
     }
 
     pub async fn workspace_id_ever_used(&self, id: &WorkspaceId) -> Result<bool> {
@@ -2218,6 +2387,7 @@ impl crate::SqliteStore {
         .await
         .map_err(|e| Error::Internal(format!("conditional retire failed: {e}")))?;
         if res.rows_affected() > 0 {
+            self.bump_auth_epoch();
             return Ok(true);
         }
         let present: i64 =
@@ -2336,6 +2506,9 @@ impl crate::SqliteStore {
         .await;
         let result =
             crate::commit_with_rollback_guard(conn, body, "revive workspace commit failed").await;
+        if !matches!(result, Ok(false)) {
+            self.bump_auth_epoch();
+        }
         let settled = lifecycle.settle_after_retirement().await;
         let flipped = result?;
         settled?;
@@ -2360,6 +2533,7 @@ impl crate::SqliteStore {
             .execute(self.write_pool())
             .await
             .map_err(|e| Error::Internal(format!("delete home record failed: {e}")))?;
+        self.bump_auth_epoch();
         Ok(())
     }
 
@@ -2698,6 +2872,120 @@ mod row_mapper_tests {
             missing.is_empty(),
             "WORKSPACE_COLUMNS lists columns map_workspace_row never reads: {missing:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn list_workspace_checkout_references_includes_active_archived_retired_git_roots_and_plain_tombstones(
+    ) {
+        use intent_core::{
+            CheckoutMode, Workspace, WorkspaceGitRoot, WorkspaceId, WorkspaceStatus,
+        };
+
+        let store = crate::Store::open_in_memory().await.unwrap();
+        let now = intent_core::now_iso();
+
+        let make_ws =
+            |id: &str, repo: &str, wt: Option<&str>, archived: bool, retired: bool| Workspace {
+                id: WorkspaceId::from_string(id),
+                title: id.into(),
+                branch: "main".into(),
+                status: if retired {
+                    WorkspaceStatus::Deleted
+                } else if archived {
+                    WorkspaceStatus::Archived
+                } else {
+                    WorkspaceStatus::Active
+                },
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                last_activity: Some(now.clone()),
+                last_content_activity: Some(now.clone()),
+                path: Some(wt.unwrap_or(repo).into()),
+                repository_path: Some(repo.into()),
+                worktree_path: wt.map(str::to_string),
+                checkout_mode: Some(CheckoutMode::Direct),
+                archived,
+                archived_at: archived.then(|| now.clone()),
+                retired_at: retired.then(|| now.clone()),
+                ..Default::default()
+            };
+
+        let ws_target = make_ws(
+            "ws-target",
+            "/tmp/shared",
+            Some("/tmp/shared"),
+            false,
+            false,
+        );
+        let ws_active = make_ws("ws-active", "/tmp/active-repo", None, false, false);
+        let ws_archived = make_ws(
+            "ws-archived",
+            "/tmp/arch-repo",
+            Some("/tmp/arch-wt"),
+            true,
+            false,
+        );
+        let ws_retired = make_ws(
+            "ws-retired",
+            "/tmp/ret-repo",
+            Some("/tmp/ret-wt"),
+            false,
+            true,
+        );
+        for ws in [&ws_target, &ws_active, &ws_archived, &ws_retired] {
+            store.insert_workspace(ws).await.unwrap();
+        }
+        let active_root: WorkspaceGitRoot = serde_json::from_value(serde_json::json!({
+            "id": "gitroot-active",
+            "workspaceId": ws_active.id,
+            "path": "/tmp/active-extra-root",
+            "source": "agent",
+            "createdAt": now,
+            "updatedAt": now,
+        }))
+        .unwrap();
+        let target_root: WorkspaceGitRoot = serde_json::from_value(serde_json::json!({
+            "id": "gitroot-target",
+            "workspaceId": ws_target.id,
+            "path": "/tmp/target-extra-root",
+            "source": "agent",
+            "createdAt": now,
+            "updatedAt": now,
+        }))
+        .unwrap();
+        store.upsert_workspace_git_root(&active_root).await.unwrap();
+        store.upsert_workspace_git_root(&target_root).await.unwrap();
+        let mut ws_plain = make_ws("ws-plain", "/tmp/plain-tombstone", None, false, false);
+        ws_plain.plain_folder = true;
+        ws_plain.branch = String::new();
+        store.insert_workspace(&ws_plain).await.unwrap();
+        store.delete_workspace(&ws_plain.id).await.unwrap();
+
+        let refs = store
+            .list_workspace_checkout_references(Some(&ws_target.id))
+            .await
+            .unwrap();
+        let ids: Vec<&str> = refs
+            .workspaces
+            .iter()
+            .map(|w| w.workspace_id.as_str())
+            .collect();
+        assert!(!ids.contains(&"ws-target"));
+        assert!(ids.contains(&"ws-active"));
+        assert!(ids.contains(&"ws-archived"));
+        assert!(ids.contains(&"ws-retired"));
+        assert!(refs
+            .git_root_paths
+            .iter()
+            .any(|(_, p)| p == "/tmp/active-extra-root"));
+        assert!(!refs
+            .git_root_paths
+            .iter()
+            .any(|(_, p)| p == "/tmp/target-extra-root"));
+        assert!(refs
+            .plain_folder_paths
+            .iter()
+            .any(|p| p == "/tmp/plain-tombstone"));
     }
 }
 

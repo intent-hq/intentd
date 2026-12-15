@@ -840,19 +840,20 @@ impl PgStore {
         limit: Option<i64>,
     ) -> Result<Vec<AgentMessage>> {
         let mut tx = self.begin_read_snapshot().await?;
-        let messages = self.messages_in(&mut tx, agent_id, limit).await?;
+        let (messages, raw_payloads) = self.fetch_messages_raw_in(&mut tx, agent_id, limit).await?;
         tx.commit().await.map_err(db)?;
-        Ok(messages)
+        payload::hydrate_messages_from_raw(messages, raw_payloads).await
     }
 
-    /// One agent's messages (the newest `limit`, or all) in `seq` order, with
-    /// their payloads spliced back in.
-    async fn messages_in(
+    /// One agent's messages (the newest `limit`, or all) in `seq` order, along
+    /// with raw side-table payload rows fetched inside the same snapshot
+    /// transaction so the caller can commit/drop `tx` before zlib decode.
+    async fn fetch_messages_raw_in(
         &self,
         conn: &mut PgConnection,
         agent_id: &AgentId,
         limit: Option<i64>,
-    ) -> Result<Vec<AgentMessage>> {
+    ) -> Result<(Vec<AgentMessage>, Vec<payload::RawPayloadRow>)> {
         let sql = match limit {
             Some(_) => format!(
                 "SELECT {MESSAGE_COLUMNS} FROM (SELECT {MESSAGE_COLUMNS} FROM agent_message \
@@ -874,28 +875,22 @@ impl PgStore {
             .fetch_all(&mut *conn)
             .await
             .map_err(internal("get agent messages failed"))?;
-        let mut messages: Vec<AgentMessage> =
+        let messages: Vec<AgentMessage> =
             rows.iter().map(map_message_row).collect::<Result<_>>()?;
-        self.hydrate_message_payloads(conn, &mut messages).await?;
-        Ok(messages)
+        let raw_payloads = self.fetch_raw_message_payloads(conn, &messages).await?;
+        Ok((messages, raw_payloads))
     }
 
-    /// Splice the full-body payload rows back into `messages` (the read
-    /// side of write-time extraction). Replay rows are ignored; an
-    /// undecodable row leaves the stored preview in place.
-    async fn hydrate_message_payloads(
+    /// Fetch raw full-body payload rows for `messages` inside the caller's
+    /// read snapshot transaction.
+    async fn fetch_raw_message_payloads(
         &self,
         conn: &mut PgConnection,
-        messages: &mut [AgentMessage],
-    ) -> Result<()> {
+        messages: &[AgentMessage],
+    ) -> Result<Vec<payload::RawPayloadRow>> {
         if messages.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let index_by_id: HashMap<String, usize> = messages
-            .iter()
-            .enumerate()
-            .map(|(i, m)| (m.id.clone(), i))
-            .collect();
         let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
         let rows = sqlx::query(
             "SELECT message_id, block_ordinal, kind, encoding, body FROM agent_message_payload \
@@ -908,29 +903,17 @@ impl PgStore {
         .fetch_all(conn)
         .await
         .map_err(internal("get message payloads failed"))?;
+        let mut raw_rows = Vec::with_capacity(rows.len());
         for row in &rows {
-            let message_id: String = col(row, "message_id")?;
-            let Some(&idx) = index_by_id.get(&message_id) else {
-                continue;
-            };
-            let block_ordinal: i64 = col(row, "block_ordinal")?;
-            let kind: String = col(row, "kind")?;
-            let encoding: String = col(row, "encoding")?;
-            let body: Vec<u8> = col(row, "body")?;
-            match payload::decode_body(&encoding, &body) {
-                Ok(v) => {
-                    payload::splice_payload(&mut messages[idx].content, block_ordinal, &kind, v);
-                }
-                Err(e) => tracing::warn!(
-                    message = %message_id,
-                    block_ordinal,
-                    kind,
-                    error = %e,
-                    "decode message payload failed; serving stored preview"
-                ),
-            }
+            raw_rows.push(payload::RawPayloadRow {
+                message_id: col(row, "message_id")?,
+                block_ordinal: col(row, "block_ordinal")?,
+                kind: col(row, "kind")?,
+                encoding: col(row, "encoding")?,
+                body: col(row, "body")?,
+            });
         }
-        Ok(())
+        Ok(raw_rows)
     }
 
     pub async fn get_agent_messages_for_replay(
@@ -953,6 +936,7 @@ impl PgStore {
         let mut messages: Vec<AgentMessage> =
             rows.iter().map(map_message_row).collect::<Result<_>>()?;
         if messages.is_empty() {
+            tx.commit().await.map_err(db)?;
             return Ok(messages);
         }
         let index_by_id: HashMap<String, usize> = messages
@@ -981,39 +965,31 @@ impl PgStore {
             .await
             .map_err(internal("get replay payloads failed"))?;
             let page_len = rows.len();
+            let mut page = Vec::with_capacity(page_len);
             for row in &rows {
                 after = col(row, "row_seq")?;
                 let message_id: String = col(row, "message_id")?;
-                let Some(&idx) = index_by_id.get(&message_id) else {
+                let Some(&msg_idx) = index_by_id.get(&message_id) else {
                     continue;
                 };
-                let block_ordinal: i64 = col(row, "block_ordinal")?;
-                let kind: String = col(row, "kind")?;
-                let encoding: String = col(row, "encoding")?;
-                let body: Vec<u8> = col(row, "body")?;
-                let preview = payload::decode_body(&encoding, &body).and_then(|v| {
-                    if payload::is_replay_kind(&kind) {
-                        payload::ReplayPreview::from_row_body(v)
-                    } else {
-                        Ok(payload::ReplayPreview::from_body(&v, replay_chars))
-                    }
+                page.push(payload::RawReplayPageRow {
+                    msg_idx,
+                    message_id,
+                    block_ordinal: col(row, "block_ordinal")?,
+                    kind: col(row, "kind")?,
+                    encoding: col(row, "encoding")?,
+                    body: col(row, "body")?,
                 });
-                match preview {
-                    Ok(preview) => payload::splice_replay_preview(
-                        &mut messages[idx].content,
-                        block_ordinal,
-                        &kind,
-                        &preview,
-                        replay_chars,
-                    ),
-                    Err(e) => tracing::warn!(
-                        message = %message_id,
-                        block_ordinal,
-                        kind,
-                        error = %e,
-                        "decode replay payload failed; serving stored preview"
-                    ),
-                }
+            }
+            drop(rows);
+            for decoded in payload::decode_replay_page(page, replay_chars).await? {
+                payload::splice_replay_preview(
+                    &mut messages[decoded.msg_idx].content,
+                    decoded.block_ordinal,
+                    &decoded.kind,
+                    &decoded.preview,
+                    replay_chars,
+                );
             }
             if i64::try_from(page_len).unwrap_or(i64::MAX) < ROWS_PER_PAGE {
                 break;
@@ -1034,12 +1010,15 @@ impl PgStore {
         let mut after: i64 = 0;
         loop {
             let mut read = self.begin().await?;
+            debug_assert_eq!(KIND_TOOL_USE_INPUT, "tool_use_input");
+            debug_assert_eq!(KIND_TOOL_RESULT_OUTPUT, "tool_result_output");
             let rows = sqlx::query(
                 "SELECT p.row_seq, p.message_id, p.agent_id, p.block_ordinal, p.kind, \
                         p.encoding, p.body \
                  FROM agent_message_payload p \
                  JOIN agent_message m ON m.tenant_id = $1 AND m.id = p.message_id \
-                 WHERE p.tenant_id = $1 AND p.row_seq > $2 AND p.kind IN ($5, $6) \
+                 WHERE p.tenant_id = $1 AND p.row_seq > $2 \
+                   AND p.kind IN ('tool_use_input', 'tool_result_output') \
                    AND m.created_at COLLATE \"C\" < $3 \
                  ORDER BY p.row_seq LIMIT $4",
             )
@@ -1047,8 +1026,6 @@ impl PgStore {
             .bind(after)
             .bind(cutoff_iso)
             .bind(CHUNK)
-            .bind(KIND_TOOL_USE_INPUT)
-            .bind(KIND_TOOL_RESULT_OUTPUT)
             .fetch_all(&mut *read)
             .await
             .map_err(internal("scan tool payloads failed"))?;
@@ -1190,12 +1167,11 @@ impl PgStore {
         let Some(message) = row.as_ref().map(map_message_row).transpose()? else {
             return Ok(None);
         };
-        let mut messages = [message];
-        self.hydrate_message_payloads(&mut tx, &mut messages)
-            .await?;
+        let messages = vec![message];
+        let raw_payloads = self.fetch_raw_message_payloads(&mut tx, &messages).await?;
         tx.commit().await.map_err(db)?;
-        let [message] = messages;
-        Ok(Some(message))
+        let mut hydrated = payload::hydrate_messages_from_raw(messages, raw_payloads).await?;
+        Ok(hydrated.pop())
     }
 
     pub async fn persisted_queue_message_ids(&self, agent_id: &AgentId) -> Result<HashSet<String>> {
@@ -1220,11 +1196,18 @@ impl PgStore {
         message_id: &str,
     ) -> Result<Option<AgentMessage>> {
         let mut tx = self.begin_read_snapshot().await?;
-        let message = self
-            .get_agent_message_by_id_in(&mut tx, agent_id, message_id)
+        let fetched = self
+            .fetch_agent_message_by_id_raw_in(&mut tx, agent_id, message_id)
             .await?;
         tx.commit().await.map_err(db)?;
-        Ok(message)
+        match fetched {
+            Some((message, raw_payloads)) => {
+                let mut hydrated =
+                    payload::hydrate_messages_from_raw(vec![message], raw_payloads).await?;
+                Ok(hydrated.pop())
+            }
+            None => Ok(None),
+        }
     }
 
     pub async fn get_agent_message_for_block_with_pruned<F>(
@@ -1248,7 +1231,7 @@ impl PgStore {
             .fetch_optional(&mut *tx)
             .await
             .map_err(internal("get agent message by id failed"))?;
-        let Some(mut msg) = row.as_ref().map(map_message_row).transpose()? else {
+        let Some(msg) = row.as_ref().map(map_message_row).transpose()? else {
             tx.commit().await.map_err(db)?;
             return Ok(None);
         };
@@ -1266,31 +1249,24 @@ impl PgStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(internal("get single message block payload failed"))?;
+        tx.commit().await.map_err(db)?;
         let mut present_kinds: Vec<String> = Vec::with_capacity(payload_rows.len());
-        let mut full_rows: Vec<(String, String, Vec<u8>)> = Vec::new();
+        let mut full_rows: Vec<payload::RawPayloadRow> = Vec::new();
         for row in &payload_rows {
             let kind: String = col(row, "kind")?;
             present_kinds.push(kind.clone());
             if kind == KIND_TOOL_USE_INPUT || kind == KIND_TOOL_RESULT_OUTPUT {
-                let encoding: String = col(row, "encoding")?;
-                let body: Vec<u8> = col(row, "body")?;
-                full_rows.push((kind, encoding, body));
-            }
-        }
-        for (kind, encoding, body) in full_rows {
-            match payload::decode_body(&encoding, &body) {
-                Ok(v) => {
-                    payload::splice_payload(&mut msg.content, ordinal, &kind, v);
-                }
-                Err(e) => tracing::warn!(
-                    message = %message_id,
-                    block_ordinal = ordinal,
+                full_rows.push(payload::RawPayloadRow {
+                    message_id: message_id.to_string(),
+                    block_ordinal: ordinal,
                     kind,
-                    error = %e,
-                    "decode message payload failed; serving stored preview"
-                ),
+                    encoding: col(row, "encoding")?,
+                    body: col(row, "body")?,
+                });
             }
         }
+        let mut hydrated = payload::hydrate_messages_from_raw(vec![msg], full_rows).await?;
+        let msg = hydrated.pop().expect("single message hydrated");
         let mut pruned: Vec<PrunedToolPayload> = present_kinds
             .iter()
             .filter_map(|kind| {
@@ -1303,7 +1279,6 @@ impl PgStore {
             })
             .collect();
         pruned.sort_by_key(|p| (p.block_ordinal, p.field));
-        tx.commit().await.map_err(db)?;
         Ok(Some((msg, pruned)))
     }
 
@@ -1313,23 +1288,25 @@ impl PgStore {
         message_id: &str,
     ) -> Result<Option<(AgentMessage, Vec<PrunedToolPayload>)>> {
         let mut tx = self.begin_read_snapshot().await?;
-        let Some(message) = self
-            .get_agent_message_by_id_in(&mut tx, agent_id, message_id)
+        let Some((message, raw_payloads)) = self
+            .fetch_agent_message_by_id_raw_in(&mut tx, agent_id, message_id)
             .await?
         else {
             return Ok(None);
         };
         let pruned = self.pruned_tool_payloads_in(&mut tx, message_id).await?;
         tx.commit().await.map_err(db)?;
+        let mut hydrated = payload::hydrate_messages_from_raw(vec![message], raw_payloads).await?;
+        let message = hydrated.pop().expect("single message hydrated");
         Ok(Some((message, pruned)))
     }
 
-    async fn get_agent_message_by_id_in(
+    async fn fetch_agent_message_by_id_raw_in(
         &self,
         conn: &mut PgConnection,
         agent_id: &AgentId,
         message_id: &str,
-    ) -> Result<Option<AgentMessage>> {
+    ) -> Result<Option<(AgentMessage, Vec<payload::RawPayloadRow>)>> {
         let sql = format!(
             "SELECT {MESSAGE_COLUMNS} FROM agent_message \
              WHERE tenant_id = $1 AND agent_id = $2 AND id = $3"
@@ -1344,10 +1321,10 @@ impl PgStore {
         let Some(message) = row.as_ref().map(map_message_row).transpose()? else {
             return Ok(None);
         };
-        let mut messages = [message];
-        self.hydrate_message_payloads(conn, &mut messages).await?;
-        let [message] = messages;
-        Ok(Some(message))
+        let raw_payloads = self
+            .fetch_raw_message_payloads(conn, std::slice::from_ref(&message))
+            .await?;
+        Ok(Some((message, raw_payloads)))
     }
 
     pub async fn count_agent_messages(&self, agent_id: &AgentId) -> Result<i64> {
@@ -1392,13 +1369,12 @@ impl PgStore {
         limit: i64,
     ) -> Result<Vec<AgentMessage>> {
         let mut tx = self.begin_read_snapshot().await?;
-        let mut messages = self
+        let messages = self
             .select_messages_page(&mut tx, agent_id, offset, limit)
             .await?;
-        self.hydrate_message_payloads(&mut tx, &mut messages)
-            .await?;
+        let raw_payloads = self.fetch_raw_message_payloads(&mut tx, &messages).await?;
         tx.commit().await.map_err(db)?;
-        Ok(messages)
+        payload::hydrate_messages_from_raw(messages, raw_payloads).await
     }
 
     pub async fn get_agent_messages_page_as_stored(
@@ -2202,17 +2178,19 @@ impl PgStore {
             return Ok(None);
         }
         let workspace_id = WorkspaceId(workspace_id);
-        let Some(message) = self
-            .get_agent_message_by_id_in(&mut tx, agent, message_id)
+        let Some((message, raw_payloads)) = self
+            .fetch_agent_message_by_id_raw_in(&mut tx, agent, message_id)
             .await?
         else {
             return Ok(None);
         };
+        tx.commit().await.map_err(failed)?;
+        let mut hydrated = payload::hydrate_messages_from_raw(vec![message], raw_payloads).await?;
+        let message = hydrated.pop().expect("single message hydrated");
         let actual = envelope_digest(&message, &workspace_id, &binding)?;
         if digest != actual {
             return Ok(None);
         }
-        tx.commit().await.map_err(failed)?;
         Ok(Some(MonitorMessageProvenance {
             message,
             workspace_id,
@@ -2335,8 +2313,9 @@ impl PgStore {
         .map_err(internal("get agent session failed"))?
         .ok_or_else(|| Error::NotFound(format!("agent session {id}")))?;
         let mut session = map_session(&row, true)?;
-        session.messages = self.messages_in(&mut tx, id, None).await?;
+        let (messages, raw_payloads) = self.fetch_messages_raw_in(&mut tx, id, None).await?;
         tx.commit().await.map_err(db)?;
+        session.messages = payload::hydrate_messages_from_raw(messages, raw_payloads).await?;
         Ok(session)
     }
 
@@ -2354,13 +2333,20 @@ impl PgStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(internal("list agent sessions failed"))?;
-        let mut sessions = Vec::with_capacity(rows.len());
+        let mut pending = Vec::with_capacity(rows.len());
         for row in &rows {
-            let mut session = map_session(row, true)?;
-            session.messages = self.messages_in(&mut tx, &session.id, None).await?;
-            sessions.push(session);
+            let session = map_session(row, true)?;
+            let (messages, raw_payloads) = self
+                .fetch_messages_raw_in(&mut tx, &session.id, None)
+                .await?;
+            pending.push((session, messages, raw_payloads));
         }
         tx.commit().await.map_err(db)?;
+        let mut sessions = Vec::with_capacity(pending.len());
+        for (mut session, messages, raw_payloads) in pending {
+            session.messages = payload::hydrate_messages_from_raw(messages, raw_payloads).await?;
+            sessions.push(session);
+        }
         Ok(sessions)
     }
 }

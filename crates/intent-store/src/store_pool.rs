@@ -66,15 +66,19 @@ impl StorePool {
         if self.writes {
             intent_core::request_scope::record_write_opened();
         }
-        if !self.owned {
-            return Box::pin(self.pool.acquire());
-        }
         let pool = self.pool.clone();
+        let owned = self.owned;
         // Caller cancellation drops only the JoinHandle. The task keeps the pool
         // owned until initialization completes. Internal SQLx timeout is separate:
         // owned pools install their SQLite destructor before blocking PRAGMAs.
         // Keep the wrapper future small in deeply nested service operations.
         Box::pin(async move {
+            if let Some(conn) = pool.try_acquire() {
+                return Ok(conn);
+            }
+            if !owned {
+                return pool.acquire().await;
+            }
             // request-scope: allow — awaited in place; acquires a pooled connection and writes nothing
             tokio::spawn(async move { pool.acquire().await })
                 .await
@@ -84,12 +88,35 @@ impl StorePool {
         })
     }
 
+    async fn acquire_inner(&self) -> Result<PoolConnection<Sqlite>, sqlx::Error> {
+        if self.writes {
+            intent_core::request_scope::record_write_opened();
+        }
+        if let Some(conn) = self.pool.try_acquire() {
+            return Ok(conn);
+        }
+        self.acquire_slow().await
+    }
+
+    async fn acquire_slow(&self) -> Result<PoolConnection<Sqlite>, sqlx::Error> {
+        if !self.owned {
+            return self.pool.acquire().await;
+        }
+        let pool = self.pool.clone();
+        // request-scope: allow — awaited in place; acquires a pooled connection and writes nothing
+        tokio::spawn(async move { pool.acquire().await })
+            .await
+            .map_err(|error| {
+                sqlx::Error::Protocol(format!("pool acquisition task failed: {error}"))
+            })?
+    }
+
     /// Acquire and begin a transaction through the same guarded path as queries.
     ///
     /// # Errors
     /// Returns an acquisition or transaction-begin error.
     pub async fn begin(&self) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {
-        Transaction::begin(self.acquire().await?, None).await
+        Transaction::begin(self.acquire_inner().await?, None).await
     }
 
     /// Acquire and start a transaction with an explicit BEGIN statement.
@@ -100,7 +127,7 @@ impl StorePool {
         &self,
         statement: impl sqlx::SqlSafeStr,
     ) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {
-        Transaction::begin(self.acquire().await?, Some(statement.into_sql_str())).await
+        Transaction::begin(self.acquire_inner().await?, Some(statement.into_sql_str())).await
     }
 
     /// Take an existing idle connection without opening a new one.
@@ -164,7 +191,7 @@ impl<'c> sqlx::Acquire<'c> for &'c StorePool {
     }
 
     fn begin(self) -> BoxFuture<'c, Result<Transaction<'c, Sqlite>, sqlx::Error>> {
-        Box::pin(async move { Transaction::begin(StorePool::acquire(self).await?, None).await })
+        Box::pin(async move { Transaction::begin(self.acquire_inner().await?, None).await })
     }
 }
 
@@ -181,7 +208,7 @@ impl<'c> Executor<'c> for &'c StorePool {
     {
         Box::pin(async_stream::try_stream! {
             {
-                let mut connection = self.acquire().await?;
+                let mut connection = self.acquire_inner().await?;
                 let mut rows = (&mut *connection).fetch_many(query);
                 while let Some(row) = rows.try_next().await? { yield row; }
             }
@@ -201,7 +228,9 @@ impl<'c> Executor<'c> for &'c StorePool {
         E: 'q + Execute<'q, Sqlite>,
     {
         Box::pin(async move {
-            let row = (&mut *self.acquire().await?).fetch_optional(query).await?;
+            let row = (&mut *self.acquire_inner().await?)
+                .fetch_optional(query)
+                .await?;
             #[cfg(any(test, feature = "test-support"))]
             if self.writes {
                 crate::cancel_point::mark("store.write_query.after").await;
@@ -219,7 +248,7 @@ impl<'c> Executor<'c> for &'c StorePool {
         'c: 'e,
     {
         Box::pin(async move {
-            (&mut *self.acquire().await?)
+            (&mut *self.acquire_inner().await?)
                 .prepare_with(sql, parameters)
                 .await
         })
@@ -229,7 +258,7 @@ impl<'c> Executor<'c> for &'c StorePool {
     where
         'c: 'e,
     {
-        Box::pin(async move { (&mut *self.acquire().await?).describe(sql).await })
+        Box::pin(async move { (&mut *self.acquire_inner().await?).describe(sql).await })
     }
 }
 
@@ -445,5 +474,67 @@ mod tests {
             "read pool queries must not emit write cancel boundaries: {:?}",
             read_handle.seen()
         );
+    }
+
+    #[tokio::test]
+    async fn owned_pool_acquire_uses_try_acquire_fast_path_for_idle_connections() {
+        use futures_util::FutureExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fast_path.db");
+        let store = crate::Store::open_for_daemon(&db).await.unwrap();
+
+        // Warm one idle connection on both owned pools.
+        let _: i64 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(store.read_pool())
+            .await
+            .unwrap();
+        let _: i64 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(store.write_pool())
+            .await
+            .unwrap();
+
+        // Wait briefly for sqlx's async PoolConnection::drop return_to_pool task
+        // to place both connections back in idle_conns.
+        let deadline = tokio::time::Instant::now()
+            + intentd_test_support::test_timeout(Duration::from_secs(5));
+        while (store.read_pool().num_idle() == 0 || store.write_pool().num_idle() == 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::task::yield_now().await;
+        }
+        assert!(store.read_pool().num_idle() >= 1);
+        assert!(store.write_pool().num_idle() >= 1);
+
+        // Dropping an unpolled acquire() future must not eagerly check out a connection.
+        let idle_before = store.read_pool().num_idle();
+        let unpolled = store.read_pool().acquire();
+        assert_eq!(store.read_pool().num_idle(), idle_before);
+        drop(unpolled);
+
+        // With an idle connection available, acquire() must resolve synchronously
+        // on the first poll without spawning a tokio task.
+        let read_conn = store
+            .read_pool()
+            .acquire()
+            .now_or_never()
+            .expect("owned read pool acquire must hit try_acquire fast path")
+            .expect("read conn");
+        drop(read_conn);
+
+        let write_conn = store
+            .write_pool()
+            .acquire()
+            .now_or_never()
+            .expect("owned write pool acquire must hit try_acquire fast path")
+            .expect("write conn");
+        drop(write_conn);
+
+        // Closed pool must still fall through to Err(PoolClosed).
+        store.close().await;
+        assert!(matches!(
+            store.read_pool().acquire().await,
+            Err(sqlx::Error::PoolClosed)
+        ));
     }
 }

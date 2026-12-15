@@ -163,6 +163,22 @@ impl Store {
         dispatch!(self, backend => backend.list_note_versions(workspace_id, note_id).await)
     }
 
+    /// List a note's stored versions ascending by `v`, including full snapshot
+    /// `content` in a single query. Avoids the N+1 `list_note_versions` +
+    /// per-version `get_note_version` loop (and its concurrent-prune TOCTOU
+    /// race) when computing line attribution.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_note_versions_full(
+        &self,
+        workspace_id: &WorkspaceId,
+        note_id: &NoteId,
+    ) -> Result<Vec<NoteVersion>> {
+        dispatch!(self, backend => backend.list_note_versions_full(workspace_id, note_id).await)
+    }
+
     /// Fetch one stored version (with content), or `NotFound`. Scoped by
     /// `(workspace_id, note_id)`.
     ///
@@ -370,6 +386,23 @@ impl crate::SqliteStore {
         .await
         .map_err(|e| Error::Internal(format!("list note_versions failed: {e}")))?;
         rows.iter().map(map_summary_row).collect()
+    }
+
+    pub async fn list_note_versions_full(
+        &self,
+        workspace_id: &WorkspaceId,
+        note_id: &NoteId,
+    ) -> Result<Vec<NoteVersion>> {
+        let rows = sqlx::query(
+            "SELECT v, date, author_id, author_name, author_type, title, content \
+             FROM note_version WHERE note_id = ? AND workspace_id = ? ORDER BY v",
+        )
+        .bind(&note_id.0)
+        .bind(&workspace_id.0)
+        .fetch_all(self.read_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("list full note_versions failed: {e}")))?;
+        rows.iter().map(map_version_row).collect()
     }
 
     pub async fn get_note_version(

@@ -240,8 +240,8 @@ impl EventBus {
     }
 
     /// Wait at the projection commit park, when a test set one.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) async fn projection_commit_parked(&self) {
-        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(park) = self.projection_commit_park.get() {
             park.pause().await;
         }
@@ -524,15 +524,15 @@ impl EventBus {
         if ev.workspace_id.is_home_record() {
             return self.tap_home_record(ev);
         }
-        let event = unpublished(ev);
+        let event = Arc::new(unpublished(ev));
         // Broadcast on the same channel so transient/persisted events interleave
         // correctly for subscribers (ordering preserved from a single publisher).
         self.tx.publish(Arc::new(BroadcastEvent::Public(
-            event.clone(),
+            Arc::clone(&event),
             None,
             EnvelopeOrigin::Local,
         )));
-        event
+        Arc::unwrap_or_clone(event)
     }
 
     /// Subscribe with `filter`. The returned [`Subscription`] yields batches of
@@ -628,11 +628,11 @@ impl EventBus {
         source: Arc<dyn intent_core::repository_request::RepositoryMonitorEventSource>,
     ) -> Result<()> {
         let fence = source.clone();
-        let mut envelope = Some(BroadcastEvent::Monitor(MonitorEvent {
+        let mut envelope = Some(BroadcastEvent::Monitor(Box::new(MonitorEvent {
             event,
             binding,
             source,
-        }));
+        })));
         fence.with_current(&mut || {
             if let Some(envelope) = envelope.take() {
                 self.tx.publish(Arc::new(envelope));
@@ -711,7 +711,7 @@ impl intent_store::CommittedEvents for EventBus {
     fn committed(&self, events: &[(Event, intent_store::EventLink)]) {
         for (event, link) in events {
             self.tx.publish(Arc::new(BroadcastEvent::Public(
-                event.clone(),
+                Arc::new(event.clone()),
                 Some(*link),
                 EnvelopeOrigin::Local,
             )));
@@ -734,8 +734,9 @@ impl Drop for EventBus {
 /// may not have matched this subscription's filter.
 #[derive(Debug)]
 pub enum Delivery {
-    /// A batch of matched events (single-element when `batch_window` is `None`).
-    Batch(Vec<Event>),
+    /// A batch of matched events (single-element when `batch_window` is `None`),
+    /// shared via `Arc<Event>` so multi-subscriber fanout copies pointers only.
+    Batch(Vec<Arc<Event>>),
     /// The subscriber fell behind and the broadcast ring dropped `n` events
     /// before delivery (slow consumer). Persisted events remain in the log;
     /// transient events are lost. Consumers that need convergence (the chat
@@ -792,6 +793,14 @@ impl Subscription {
     /// skipped transparently — consumers that must react to upstream loss
     /// (the chat forwarder) use [`Subscription::recv_delivery`] instead.
     pub async fn recv(&mut self) -> Option<Vec<Event>> {
+        self.recv_batch_with_seq()
+            .await
+            .map(|(batch, _)| batch.into_iter().map(Arc::unwrap_or_clone).collect())
+    }
+
+    /// Zero-clone variant of [`Subscription::recv`] yielding shared `Arc<Event>`
+    /// handles directly from [`Delivery::Batch`].
+    pub async fn recv_shared(&mut self) -> Option<Vec<Arc<Event>>> {
         self.recv_batch_with_seq().await.map(|(batch, _)| batch)
     }
 
@@ -800,7 +809,7 @@ impl Subscription {
     /// batch were transient).
     pub(crate) async fn recv_batch_with_seq(
         &mut self,
-    ) -> Option<(Vec<Event>, Option<intent_store::EventSeq>)> {
+    ) -> Option<(Vec<Arc<Event>>, Option<intent_store::EventSeq>)> {
         loop {
             let item = self.rx.recv().await?;
             match item.delivery {
@@ -817,7 +826,7 @@ impl Subscription {
     /// the ring dropped `n` envelopes (durable ones included) at this point.
     pub(crate) async fn recv_batch_or_lag(
         &mut self,
-    ) -> Option<std::result::Result<(Vec<Event>, Option<intent_store::EventSeq>), u64>> {
+    ) -> Option<std::result::Result<(Vec<Arc<Event>>, Option<intent_store::EventSeq>), u64>> {
         loop {
             let item = self.rx.recv().await?;
             match item.delivery {
@@ -1042,12 +1051,15 @@ pub(crate) async fn flush_prepared<F, Fut, B>(
                 // ordering `publish_transient` documents (an agent's closing
                 // text overtook a parallel `tool_result`,
                 // intent-hq/intent#7296).
+                let shared = Arc::new(evt);
                 broadcast_tx.publish(Arc::new(BroadcastEvent::Public(
-                    evt.clone(),
+                    Arc::clone(&shared),
                     Some(link),
                     EnvelopeOrigin::Local,
                 )));
-                let _ = tx.send(Ok(evt));
+                if !tx.is_closed() {
+                    let _ = tx.send(Ok(Arc::unwrap_or_clone(shared)));
+                }
             }
         }
         Err(e) => {
@@ -1160,7 +1172,7 @@ async fn delivery_task(
     let mut pending: Option<FenceRequest> = None;
     let mut controls_open = true;
     let batch_window = filter.batch_window;
-    let mut buffer: Vec<Event> = Vec::new();
+    let mut buffer: Vec<Arc<Event>> = Vec::new();
     let mut buffer_max_seq: Option<intent_store::EventSeq> = None;
     let mut lag_warn = LagWarnThrottle::default();
     // A pending flush deadline, armed on the first matched event of a batch.
@@ -1252,14 +1264,14 @@ async fn delivery_task(
                     match batch_window {
                         None => {
                             if out.send(QueuedDelivery {
-                                delivery: Delivery::Batch(vec![(*ev).clone()]),
+                                delivery: Delivery::Batch(vec![Arc::clone(ev)]),
                                 max_seq: seq,
                             }).await.is_err() {
                                 return;
                             }
                         }
                         Some(window) => {
-                            buffer.push((*ev).clone());
+                            buffer.push(Arc::clone(ev));
                             if let Some(s) = seq {
                                 buffer_max_seq = Some(buffer_max_seq.map_or(s, |cur| cur.max(s)));
                             }

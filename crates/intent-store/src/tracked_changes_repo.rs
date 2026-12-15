@@ -118,6 +118,40 @@ impl Store {
         dispatch!(self, backend => backend.set_tracked_change_stage(workspace_id, path, from_stage, to_stage).await)
     }
 
+    /// Batched variant of [`Store::set_tracked_change_stage`]: transition all
+    /// tracked-change rows in `workspace_id` whose `path` is in `paths` and
+    /// whose `stage` is in `from_stages` to `to_stage` inside a single write
+    /// transaction. Returns the total number of rows transitioned.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn set_tracked_change_stage_batch(
+        &self,
+        workspace_id: &WorkspaceId,
+        paths: &[String],
+        from_stages: &[&str],
+        to_stage: &str,
+    ) -> Result<u64> {
+        dispatch!(self, backend => backend.set_tracked_change_stage_batch(workspace_id, paths, from_stages, to_stage).await)
+    }
+
+    /// Transition every tracked-change row in `workspace_id` currently at
+    /// `from_stage` to `to_stage` in a single `UPDATE`. Returns the number of
+    /// rows transitioned.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn set_workspace_tracked_change_stage(
+        &self,
+        workspace_id: &WorkspaceId,
+        from_stage: &str,
+        to_stage: &str,
+    ) -> Result<u64> {
+        dispatch!(self, backend => backend.set_workspace_tracked_change_stage(workspace_id, from_stage, to_stage).await)
+    }
+
     /// Ids of the workspaces that have at least one tracked change at a
     /// working stage (`unstaged`/`staged`) — the candidate set for the
     /// stale-row sweep (intent-hq/intent#7266), so a pass never scans a
@@ -281,6 +315,77 @@ impl crate::SqliteStore {
         Ok(result.rows_affected())
     }
 
+    pub async fn set_tracked_change_stage_batch(
+        &self,
+        workspace_id: &WorkspaceId,
+        paths: &[String],
+        from_stages: &[&str],
+        to_stage: &str,
+    ) -> Result<u64> {
+        const CHUNK: usize = 500;
+        if paths.is_empty() || from_stages.is_empty() {
+            return Ok(0);
+        }
+        let now = now_iso();
+        let stage_placeholders = vec!["?"; from_stages.len()].join(", ");
+        let mut tx = self
+            .write_pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| Error::Internal(format!("begin tracked change batch tx failed: {e}")))?;
+        let mut updated = 0u64;
+        for chunk in paths.chunks(CHUNK) {
+            let path_placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "UPDATE tracked_changes SET stage = ?, updated_at = ? \
+                 WHERE workspace_id = ? AND stage IN ({stage_placeholders}) \
+                 AND path IN ({path_placeholders})"
+            );
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .persistent(false)
+                .bind(to_stage)
+                .bind(&now)
+                .bind(&workspace_id.0);
+            for stage in from_stages {
+                q = q.bind(*stage);
+            }
+            for path in chunk {
+                q = q.bind(path);
+            }
+            let result = q.execute(&mut *tx).await.map_err(|e| {
+                Error::Internal(format!("batch transition tracked changes failed: {e}"))
+            })?;
+            updated += result.rows_affected();
+        }
+        tx.commit()
+            .await
+            .map_err(|e| Error::Internal(format!("commit tracked change batch tx failed: {e}")))?;
+        Ok(updated)
+    }
+
+    pub async fn set_workspace_tracked_change_stage(
+        &self,
+        workspace_id: &WorkspaceId,
+        from_stage: &str,
+        to_stage: &str,
+    ) -> Result<u64> {
+        let now = now_iso();
+        let result = sqlx::query(
+            "UPDATE tracked_changes SET stage = ?, updated_at = ? \
+             WHERE workspace_id = ? AND stage = ?",
+        )
+        .bind(to_stage)
+        .bind(&now)
+        .bind(&workspace_id.0)
+        .bind(from_stage)
+        .execute(self.write_pool())
+        .await
+        .map_err(|e| {
+            Error::Internal(format!("transition workspace tracked changes failed: {e}"))
+        })?;
+        Ok(result.rows_affected())
+    }
+
     pub async fn list_workspaces_with_working_tracked_changes(&self) -> Result<Vec<WorkspaceId>> {
         let rows = sqlx::query(
             "SELECT DISTINCT workspace_id FROM tracked_changes \
@@ -310,7 +415,9 @@ impl crate::SqliteStore {
                  AND stage IN ('unstaged', 'staged') \
                  AND (id, updated_at) IN (VALUES {pairs})"
             );
-            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(&workspace_id.0);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .persistent(false)
+                .bind(&workspace_id.0);
             for (id, updated_at) in chunk {
                 q = q.bind(id).bind(updated_at);
             }
@@ -504,5 +611,109 @@ mod tests {
             1_000
         );
         assert!(store.list_tracked_changes(&ws).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_tracked_change_stage_batch_handles_multi_stage_isolation_and_chunking() {
+        let (_dir, store) = store().await;
+        let w1 = WorkspaceId("w1".to_string());
+        let w2 = WorkspaceId("w2".to_string());
+
+        // Empty inputs are no-ops.
+        assert_eq!(
+            store
+                .set_tracked_change_stage_batch(&w1, &[], &["staged"], "committed")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .set_tracked_change_stage_batch(&w1, &["a.rs".to_string()], &[], "committed")
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Seed 600 paths in w1 (crossing the 500-path chunk boundary):
+        // even -> staged, odd -> unstaged, plus an untouched pushed row and a w2 row.
+        let mut paths = Vec::with_capacity(600);
+        for i in 0..600 {
+            let path = format!("src/f{i}.rs");
+            let stage = if i % 2 == 0 { "staged" } else { "unstaged" };
+            store
+                .upsert_tracked_change(&change("w1", &path, stage))
+                .await
+                .unwrap();
+            paths.push(path);
+        }
+        store
+            .upsert_tracked_change(&change("w1", "src/pushed.rs", "pushed"))
+            .await
+            .unwrap();
+        store
+            .upsert_tracked_change(&change("w2", "src/f0.rs", "staged"))
+            .await
+            .unwrap();
+
+        let moved = store
+            .set_tracked_change_stage_batch(&w1, &paths, &["staged", "unstaged"], "committed")
+            .await
+            .unwrap();
+        assert_eq!(moved, 600);
+
+        let w1_rows = store.list_tracked_changes(&w1).await.unwrap();
+        assert_eq!(
+            w1_rows.iter().filter(|r| r.stage == "committed").count(),
+            600
+        );
+        assert_eq!(
+            w1_rows
+                .iter()
+                .find(|r| r.path == "src/pushed.rs")
+                .unwrap()
+                .stage,
+            "pushed"
+        );
+        // Workspace w2 must be unaffected.
+        let w2_rows = store.list_tracked_changes(&w2).await.unwrap();
+        assert_eq!(w2_rows.len(), 1);
+        assert_eq!(w2_rows[0].stage, "staged");
+    }
+
+    #[tokio::test]
+    async fn set_workspace_tracked_change_stage_moves_matching_stage_only() {
+        let (_dir, store) = store().await;
+        let w1 = WorkspaceId("w1".to_string());
+        let w2 = WorkspaceId("w2".to_string());
+
+        store
+            .upsert_tracked_change(&change("w1", "a.rs", "committed"))
+            .await
+            .unwrap();
+        store
+            .upsert_tracked_change(&change("w1", "b.rs", "committed"))
+            .await
+            .unwrap();
+        store
+            .upsert_tracked_change(&change("w1", "c.rs", "unstaged"))
+            .await
+            .unwrap();
+        store
+            .upsert_tracked_change(&change("w2", "a.rs", "committed"))
+            .await
+            .unwrap();
+
+        let moved = store
+            .set_workspace_tracked_change_stage(&w1, "committed", "pushed")
+            .await
+            .unwrap();
+        assert_eq!(moved, 2);
+
+        let w1_rows = store.list_tracked_changes(&w1).await.unwrap();
+        assert_eq!(w1_rows.iter().filter(|r| r.stage == "pushed").count(), 2);
+        assert_eq!(w1_rows.iter().filter(|r| r.stage == "unstaged").count(), 1);
+        let w2_rows = store.list_tracked_changes(&w2).await.unwrap();
+        assert_eq!(w2_rows[0].stage, "committed");
     }
 }

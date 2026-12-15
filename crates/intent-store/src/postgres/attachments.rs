@@ -391,6 +391,61 @@ impl PgStore {
         Ok(moved)
     }
 
+    pub async fn set_tracked_change_stage_batch(
+        &self,
+        workspace_id: &WorkspaceId,
+        paths: &[String],
+        from_stages: &[&str],
+        to_stage: &str,
+    ) -> Result<u64> {
+        if paths.is_empty() || from_stages.is_empty() {
+            return Ok(0);
+        }
+        let stages: Vec<&str> = from_stages.to_vec();
+        let mut tx = self.begin_write().await?;
+        let moved = sqlx::query(
+            "UPDATE tracked_changes SET stage = $2, updated_at = $3 \
+             WHERE tenant_id = $1 AND workspace_id = $4 \
+               AND stage = ANY($5::text[]) AND path = ANY($6::text[])",
+        )
+        .bind(self.tenant())
+        .bind(to_stage)
+        .bind(now_iso())
+        .bind(&workspace_id.0)
+        .bind(&stages)
+        .bind(paths)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(moved)
+    }
+
+    pub async fn set_workspace_tracked_change_stage(
+        &self,
+        workspace_id: &WorkspaceId,
+        from_stage: &str,
+        to_stage: &str,
+    ) -> Result<u64> {
+        let mut tx = self.begin_write().await?;
+        let moved = sqlx::query(
+            "UPDATE tracked_changes SET stage = $2, updated_at = $3 \
+             WHERE tenant_id = $1 AND workspace_id = $4 AND stage = $5",
+        )
+        .bind(self.tenant())
+        .bind(to_stage)
+        .bind(now_iso())
+        .bind(&workspace_id.0)
+        .bind(from_stage)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(moved)
+    }
+
     pub async fn list_workspaces_with_working_tracked_changes(&self) -> Result<Vec<WorkspaceId>> {
         let mut tx = self.begin().await?;
         let ids: Vec<String> = sqlx::query_scalar(

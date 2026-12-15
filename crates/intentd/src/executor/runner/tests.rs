@@ -262,6 +262,24 @@ async fn wait_for(
     }
 }
 
+/// Wait until `home_id`'s setup task has published `SetupFinished` and cleared
+/// its busy state (`setup_done = true`), so `purge_idle_homes` can observe it
+/// as idle.
+async fn wait_for_home_setup_done(
+    runner: &Runner,
+    workspace_id: &WorkspaceId,
+    home_id: &intent_core::HomeId,
+) {
+    let opened = runner
+        .leased_home(workspace_id, home_id)
+        .expect("home must be open while waiting for setup");
+    let mut setup_done = opened.setup_done.subscribe();
+    tokio::time::timeout(wait(), setup_done.wait_for(|done| *done))
+        .await
+        .expect("timed out waiting for home setup_done")
+        .expect("home setup_done channel closed unexpectedly");
+}
+
 fn exited(id: &str) -> impl Fn(&JournalRecord) -> bool + '_ {
     move |r| r.agent_id().is_some_and(|a| a.0 == id) && matches!(r.body, JournalBody::Exited { .. })
 }
@@ -5452,10 +5470,7 @@ async fn idle_purge_recreates_workspace_home_and_notifies_resuming_agents_only()
         opened.outcome,
         intent_core::node_link::HomeOpenOutcome::Ready
     );
-    wait_for(&h.runner, "initial home setup", |r| {
-        matches!(r.body, JournalBody::SetupFinished { .. })
-    })
-    .await;
+    wait_for_home_setup_done(&h.runner, &ws, &home_id).await;
 
     let resuming_agent = AgentId::from("home-agent-1");
     h.runner
@@ -5512,26 +5527,15 @@ async fn idle_purge_recreates_workspace_home_and_notifies_resuming_agents_only()
         reopened.outcome,
         intent_core::node_link::HomeOpenOutcome::Ready
     );
-    let mut appended = h.runner.appended();
-    let deadline = tokio::time::Instant::now() + wait();
-    loop {
-        let all = records(&h.runner).await;
-        if all
-            .iter()
+    wait_for_home_setup_done(&h.runner, &ws, &home_id).await;
+    let all = records(&h.runner).await;
+    assert_eq!(
+        all.iter()
             .filter(|r| matches!(r.body, JournalBody::SetupFinished { .. }))
-            .count()
-            >= 2
-        {
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(
-            tokio::time::timeout(remaining, appended.changed())
-                .await
-                .is_ok(),
-            "timed out waiting for second home setup; journal: {all:#?}"
-        );
-    }
+            .count(),
+        2,
+        "reopened home must journal a second setupFinished; journal: {all:#?}"
+    );
     let wt = h.checkouts.existing_home(&home_id).expect("home recreated");
     assert_eq!(std::fs::read_to_string(wt.join(setup_marker)).unwrap(), "+");
     assert!(h.checkouts.read_home_idle_purge(&home_id).is_none());
@@ -5606,10 +5610,7 @@ async fn idle_home_purge_holds_home_opens_and_home_push_handles_purged_home() {
         opened.outcome,
         intent_core::node_link::HomeOpenOutcome::Ready
     );
-    wait_for(&h.runner, "initial home setup", |r| {
-        matches!(r.body, JournalBody::SetupFinished { .. })
-    })
-    .await;
+    wait_for_home_setup_done(&h.runner, &ws, &home_id).await;
 
     let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
     let cutoff = old + std::time::Duration::from_secs(86_400);
@@ -5676,26 +5677,15 @@ async fn idle_home_purge_holds_home_opens_and_home_push_handles_purged_home() {
     // Wait for setup to settle, backdate and purge again, then verify
     // `home_push` succeeds on the idle-purged leased home without failing with
     // `node-home-unknown`, while an unleased/other-workspace home still fails.
-    let mut appended = h.runner.appended();
-    let deadline = tokio::time::Instant::now() + wait();
-    loop {
-        let all = records(&h.runner).await;
-        if all
-            .iter()
+    wait_for_home_setup_done(&h.runner, &ws, &home_id).await;
+    let all = records(&h.runner).await;
+    assert_eq!(
+        all.iter()
             .filter(|r| matches!(r.body, JournalBody::SetupFinished { .. }))
-            .count()
-            >= 2
-        {
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(
-            tokio::time::timeout(remaining, appended.changed())
-                .await
-                .is_ok(),
-            "timed out waiting for second setup"
-        );
-    }
+            .count(),
+        2,
+        "reopened home must journal a second setupFinished; journal: {all:#?}"
+    );
     h.checkouts.touch_home(&home_id, old);
     let purged_again = h
         .runner

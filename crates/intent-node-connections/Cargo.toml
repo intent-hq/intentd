@@ -1,6 +1,6 @@
 [package]
 name = "intent-node-connections"
-version = "0.11.461"
+version = "0.11.474"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true

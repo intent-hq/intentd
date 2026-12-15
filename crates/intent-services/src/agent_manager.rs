@@ -8769,8 +8769,8 @@ impl AgentManager {
         let turn_in_flight = self.is_busy(agent_id);
         let had_output = self
             .services
-            .live_turn(agent_id)
-            .is_some_and(|live| !live.blocks.is_empty());
+            .live_turn_has_output(agent_id)
+            .unwrap_or(false);
         let redelivery = if reason == InterruptReason::UserStop && turn_in_flight && !had_output {
             self.derive_stop_redelivery(agent_id, None).await
         } else {
@@ -11798,11 +11798,7 @@ impl AgentManager {
         // if we checked the transcript. The LiveTurn.blocks are assistant
         // blocks by construction (see Transcript::snapshot_blocks), so
         // non-empty means output exists.
-        let Some(has_output) = self
-            .services
-            .live_turn(agent_id)
-            .map(|live| !live.blocks.is_empty())
-        else {
+        let Some(has_output) = self.services.live_turn_has_output(agent_id) else {
             return false;
         };
         if !matches!(self.live_cancel(agent_id), LiveCancel::Session { .. }) {

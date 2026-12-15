@@ -133,7 +133,8 @@ pub use error::{
 pub use events::is_known_event_type;
 pub use git_remote_url::GitRemoteUrl;
 pub use host_membership::{
-    HostInvite, HostMember, HostMembershipState, HostRole, InviteScope, PrincipalRevocation,
+    EventDeliveryAccess, HostInvite, HostMember, HostMembershipState, HostRole, InviteScope,
+    PrincipalRevocation,
 };
 pub use ids::is_home_record_id;
 pub use ids::{

@@ -466,7 +466,7 @@ impl crate::SqliteStore {
             "SELECT {COLUMNS} FROM workspace_git_root WHERE pull_requests IS NOT NULL \
              AND workspace_id IN ({placeholders}) ORDER BY created_at"
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
         for id in workspace_ids {
             query = query.bind(&id.0);
         }

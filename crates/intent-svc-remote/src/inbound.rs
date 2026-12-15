@@ -66,6 +66,7 @@ impl NodeInbound for ServicesInbound {
 
     fn machine_runs_lost<'a>(&'a self, machine_id: &'a str, reason: &'a str) -> BoxFuture<'a, ()> {
         let svc = &self.services;
+        svc.invalidate_attached_attachments_for_node(machine_id);
         svc.feature_runtime()
             .machine_link_lost(svc, machine_id, reason)
     }
@@ -103,6 +104,7 @@ impl NodeInbound for ServicesInbound {
     }
 
     fn node_after_bind(&self, link: Arc<dyn LinkView>) {
+        self.services.notify_job_runner();
         let svc = self.services.clone();
         let machine_id = link.machine_id();
         crate::spawn_until_closed(self.services.clone(), async move {

@@ -412,6 +412,12 @@ impl RemoteFeature {
         closed
     }
 
+    pub(crate) fn clear_pending_startup_resume(&self, agent_id: &intent_core::AgentId) {
+        for node in self.connections.0.all() {
+            node.clear_pending_startup_resume(agent_id);
+        }
+    }
+
     /// The GitHub token the machines hold, its watcher started.
     fn forge(&self, svc: &Services) -> Arc<link::forge_token::ForgeTokens> {
         let tuning = self.tuning();

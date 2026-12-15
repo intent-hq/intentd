@@ -120,6 +120,8 @@ mod script_monitors;
 mod scripts;
 #[path = "postgres_backend/self_fence.rs"]
 mod self_fence;
+#[path = "postgres_backend/server_process.rs"]
+mod server_process;
 #[path = "postgres_backend/settings.rs"]
 mod settings;
 #[path = "postgres_backend/task_projection.rs"]
@@ -132,6 +134,8 @@ mod tenant_lease;
 mod tenant_secrets;
 #[path = "postgres_backend/tenant_state.rs"]
 mod tenant_state;
+#[path = "postgres_backend/tenant_tls_cert.rs"]
+mod tenant_tls_cert;
 #[path = "postgres_backend/tx_events.rs"]
 mod tx_events;
 #[path = "postgres_backend/usage_metrics.rs"]

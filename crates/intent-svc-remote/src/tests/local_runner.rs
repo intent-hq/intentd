@@ -13,18 +13,10 @@ const RUNNER: &str = "runner-1";
 /// The runner's row with one `codex` entry, models `stale` or listed.
 async fn runner_row(backend: &Backend, stale: bool) {
     let mut caps = capabilities(0);
-    caps.providers = vec![ProviderCapability {
-        id: "codex".into(),
-        visible: true,
-        status: ProviderStatus::Unknown,
-        models: if stale {
-            Vec::new()
-        } else {
-            vec!["gpt-9".into()]
-        },
-        model_labels: std::collections::BTreeMap::new(),
-        models_stale: stale,
-    }];
+    let models: &[&str] = if stale { &[] } else { &["gpt-9"] };
+    caps.providers = vec![
+        ProviderCapability::new("codex", ProviderStatus::Unknown, models).with_models_stale(stale),
+    ];
     let row = ExposedMachine {
         id: RUNNER.into(),
         name: "This computer (isolated)".into(),

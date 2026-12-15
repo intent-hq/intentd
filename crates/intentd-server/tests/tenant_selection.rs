@@ -1,0 +1,1493 @@
+//! R2: Multi-tenant selection in `intentd-server`'s shared listener.
+//!
+//! Verifies all five R2 design-review conditions:
+//! 1. Forwarded headers (`X-Intent-Tenant`, `X-Forwarded-For`,
+//!    `X-Intent-Router-Protocol`) are trusted ONLY on the authenticated
+//!    router-to-server mTLS listener, never on a public connection.
+//! 2. Every peer-address-sensitive decision behind the router (origin policy,
+//!    local-only / loopback exemptions, guest connection caps, `/invite` rate
+//!    limits, and client-IP logging) works per-tenant / per-client rather than
+//!    conflating every client with the router's peer IP.
+//! 3. Tenant selection by host name (SNI + `Host`, mismatch `421`), unknown
+//!    tenant (`404`), tenant-not-served (`421`), and incompatible router
+//!    protocol (`426`).
+//! 4. A credential of tenant A is refused (`401`) for tenant B.
+//! 5. The default single-tenant setup keeps working unchanged, and pairing /
+//!    invite links advertise the tenant's public router host, port, and
+//!    certificate fingerprint.
+#![cfg(unix)]
+
+mod common;
+#[cfg(feature = "postgres")]
+mod lease_timing;
+
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::Arc;
+
+use common::{refused_status, result, ws_rpc, Uds, Wss};
+use intent_app::tenant::ClientConnections;
+use intent_services::{EventBus, Services};
+use intent_transport::auth::TOKEN_ACCOUNT;
+use intent_transport::{
+    build_internal_client_tls_config, PrimaryReverseRegistry, ROUTER_PROTOCOL_VERSION,
+};
+use intentd_server::listen::{
+    InternalMtlsConfig, ListenConfig, MultiTenantListenConfig, MultiTenantListener,
+    PublicRouterConfig, TenantMount,
+};
+use intentd_server::DEFAULT_TENANT;
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
+
+#[derive(Debug)]
+struct AcceptAnyCert {
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for AcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+struct MtlsFixture {
+    ca_cert: String,
+    server_cert: String,
+    server_key: String,
+    router_cert: String,
+    router_key: String,
+    rogue_cert: String,
+    rogue_key: String,
+}
+
+impl MtlsFixture {
+    fn generate() -> Self {
+        let make_ca = |cn: &str| {
+            let mut params = CertificateParams::default();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, cn);
+            let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            let issuer = Issuer::new(params, key);
+            (cert, issuer)
+        };
+        let sign_leaf = |issuer: &Issuer<'_, KeyPair>, san: &str| {
+            let params = CertificateParams::new(vec![san.to_owned()]).unwrap();
+            let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+            let cert = params.signed_by(&key, issuer).unwrap();
+            (cert.pem(), key.serialize_pem())
+        };
+        let (ca_cert, ca_issuer) = make_ca("Cluster CA");
+        let (_rogue_ca, rogue_issuer) = make_ca("Rogue CA");
+        let (server_cert, server_key) = sign_leaf(&ca_issuer, "localhost");
+        let (router_cert, router_key) = sign_leaf(&ca_issuer, "router");
+        let (rogue_cert, rogue_key) = sign_leaf(&rogue_issuer, "rogue");
+        Self {
+            ca_cert: ca_cert.pem(),
+            server_cert,
+            server_key,
+            router_cert,
+            router_key,
+            rogue_cert,
+            rogue_key,
+        }
+    }
+
+    fn internal_config(&self) -> InternalMtlsConfig {
+        InternalMtlsConfig {
+            bind_addresses: vec![IpAddr::from([127, 0, 0, 1])],
+            port: 0,
+            server_cert_pem: self.server_cert.clone(),
+            server_key_pem: self.server_key.clone(),
+            client_ca_pem: self.ca_cert.clone(),
+        }
+    }
+
+    fn router_client_config(&self) -> Arc<ClientConfig> {
+        build_internal_client_tls_config(&self.router_cert, &self.router_key, &self.ca_cert)
+            .unwrap()
+    }
+
+    fn rogue_client_config(&self) -> Arc<ClientConfig> {
+        build_internal_client_tls_config(&self.rogue_cert, &self.rogue_key, &self.ca_cert).unwrap()
+    }
+}
+
+async fn sqlite_tenant(
+    dir: &Path,
+    name: &str,
+) -> (Services, EventBus, Arc<PrimaryReverseRegistry>) {
+    let root = dir.join(name);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = intent_store::Store::open(&root.join("db.sqlite"))
+        .await
+        .unwrap();
+    let bus = EventBus::new(store.clone());
+    let reverse = Arc::new(PrimaryReverseRegistry::new());
+    let services = Services::new_isolated(store)
+        .with_event_bus(bus.clone())
+        .with_reverse_dispatch(reverse.clone())
+        .with_workspaces_root(root.join("workspaces"));
+    (services, bus, reverse)
+}
+
+async fn sqlite_tenant_with_guest_cap(
+    dir: &Path,
+    name: &str,
+    max_guests: u32,
+) -> (Services, EventBus, Arc<PrimaryReverseRegistry>) {
+    let root = dir.join(name);
+    std::fs::create_dir_all(&root).unwrap();
+    let config_path = root.join("config.toml");
+    std::fs::write(
+        &config_path,
+        format!("[sharing]\nmaxGuestConnections = {max_guests}\nmaxConnectionsPerGuest = {max_guests}\n"),
+    )
+    .unwrap();
+    let registry = Arc::new(intent_services::SettingsRegistry::load(config_path).unwrap());
+    let store = intent_store::Store::open(&root.join("db.sqlite"))
+        .await
+        .unwrap();
+    let bus = EventBus::new(store.clone());
+    let reverse = Arc::new(PrimaryReverseRegistry::new());
+    let services = Services::new_isolated(store)
+        .with_event_bus(bus.clone())
+        .with_reverse_dispatch(reverse.clone())
+        .with_settings_registry(registry)
+        .with_workspaces_root(root.join("workspaces"));
+    (services, bus, reverse)
+}
+
+fn owner_token(services: &Services) -> String {
+    services
+        .secret_source()
+        .load(TOKEN_ACCOUNT)
+        .unwrap()
+        .expect("owner token created on mount")
+}
+
+/// Dial the public WSS port with explicit SNI, HTTP `Host`, path, token, and extra headers.
+async fn wss_public(
+    port: u16,
+    sni: &str,
+    host_header: &str,
+    path: &str,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> Result<Wss, tokio_tungstenite::tungstenite::Error> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert { provider }))
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+    let server_name = ServerName::try_from(sni.to_owned()).unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(server_name, tcp)
+        .await?;
+    let url = match token {
+        Some(t) => format!("wss://{host_header}{path}?token={t}"),
+        None => format!("wss://{host_header}{path}"),
+    };
+    let mut builder = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(&url)
+        .header("Host", host_header)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+        );
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = builder.body(()).unwrap();
+    tokio_tungstenite::client_async(req, tls)
+        .await
+        .map(|(ws, _)| ws)
+}
+
+/// Dial the internal mTLS listener as the router.
+async fn wss_internal(
+    port: u16,
+    client_config: Arc<ClientConfig>,
+    path: &str,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> Result<Wss, tokio_tungstenite::tungstenite::Error> {
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+    let tls = tokio_rustls::TlsConnector::from(client_config)
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await?;
+    let url = match token {
+        Some(t) => format!("wss://localhost:{port}{path}?token={t}"),
+        None => format!("wss://localhost:{port}{path}"),
+    };
+    let mut builder = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(&url)
+        .header("Host", format!("localhost:{port}"))
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+        );
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = builder.body(()).unwrap();
+    tokio_tungstenite::client_async(req, tls)
+        .await
+        .map(|(ws, _)| ws)
+}
+
+fn multi_config(
+    dir: &Path,
+    domain: Option<&str>,
+    public_port: Option<u16>,
+    default_tenant: Option<&str>,
+    internal: Option<InternalMtlsConfig>,
+) -> MultiTenantListenConfig {
+    MultiTenantListenConfig {
+        listen: ListenConfig {
+            socket_path: dir.join("server.sock"),
+            bind_addresses: vec![IpAddr::from([127, 0, 0, 1])],
+            ws_port: 0,
+            tls_dir: dir.join("tls"),
+            insecure: false,
+        },
+        router: PublicRouterConfig {
+            domain: domain.map(str::to_owned),
+            port: public_port,
+            public_hosts: Vec::new(),
+            default_tenant: default_tenant.map(str::to_owned),
+        },
+        internal,
+    }
+}
+
+/// R0 §7.2 test that fails first: a credential of tenant A is refused for
+/// tenant B, an unserved tenant returns 421, and an invalid/unknown host
+/// returns 404.
+#[tokio::test]
+async fn credential_of_tenant_a_is_refused_for_tenant_b_and_unserved_tenant_returns_421() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = MultiTenantListener::start(multi_config(
+        dir.path(),
+        Some("intent.example"),
+        None,
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    let (svc_a, bus_a, rev_a) = sqlite_tenant(dir.path(), "alpha").await;
+    let (svc_b, bus_b, rev_b) = sqlite_tenant(dir.path(), "beta").await;
+    let conn_a = ClientConnections::default();
+    let conn_b = ClientConnections::default();
+
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "alpha",
+            services: &svc_a,
+            bus: &bus_a,
+            reverse: rev_a,
+            connections: &conn_a,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "beta",
+            services: &svc_b,
+            bus: &bus_b,
+            reverse: rev_b,
+            connections: &conn_b,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+
+    let port = listener.ws_port();
+    let tok_a = owner_token(&svc_a);
+    let tok_b = owner_token(&svc_b);
+    assert_ne!(tok_a, tok_b);
+
+    // Tenant A's credential is refused for Tenant B, and vice versa.
+    let err_ab = wss_public(
+        port,
+        "beta.intent.example",
+        "beta.intent.example",
+        "/ws",
+        Some(&tok_a),
+        &[],
+    )
+    .await
+    .expect_err("tenant A token must be refused for tenant B");
+    assert_eq!(refused_status(&err_ab), Some(401));
+
+    let err_ba = wss_public(
+        port,
+        "alpha.intent.example",
+        "alpha.intent.example",
+        "/ws",
+        Some(&tok_b),
+        &[],
+    )
+    .await
+    .expect_err("tenant B token must be refused for tenant A");
+    assert_eq!(refused_status(&err_ba), Some(401));
+
+    // Unserved tenant returns 421 Misdirected Request.
+    let err_unserved = wss_public(
+        port,
+        "gamma.intent.example",
+        "gamma.intent.example",
+        "/ws",
+        Some(&tok_a),
+        &[],
+    )
+    .await
+    .expect_err("unserved tenant must be refused");
+    assert_eq!(refused_status(&err_unserved), Some(421));
+
+    // Wrong domain or bare IP with no default tenant returns 404 Not Found.
+    let err_wrong_domain = wss_public(
+        port,
+        "alpha.other.test",
+        "alpha.other.test",
+        "/ws",
+        Some(&tok_a),
+        &[],
+    )
+    .await
+    .expect_err("unknown domain must return 404");
+    assert_eq!(refused_status(&err_wrong_domain), Some(404));
+
+    let err_bare = wss_public(port, "127.0.0.1", "127.0.0.1", "/ws", Some(&tok_a), &[])
+        .await
+        .expect_err("bare IP without default tenant must return 404");
+    assert_eq!(refused_status(&err_bare), Some(404));
+
+    // Each tenant connects with its own token and sees only its own workspaces.
+    let mut ws_a = wss_public(
+        port,
+        "alpha.intent.example",
+        "alpha.intent.example",
+        "/ws",
+        Some(&tok_a),
+        &[],
+    )
+    .await
+    .unwrap();
+    let mut ws_b = wss_public(
+        port,
+        "beta.intent.example",
+        "beta.intent.example",
+        "/ws",
+        Some(&tok_b),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    result(
+        &ws_rpc(
+            &mut ws_a,
+            1,
+            "workspace.create",
+            json!({ "title": "Only Alpha" }),
+        )
+        .await,
+    );
+    let listed_b = ws_rpc(&mut ws_b, 1, "workspace.list", json!({})).await;
+    assert!(
+        result(&listed_b)["workspaces"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "tenant B must not see tenant A's workspaces: {listed_b}"
+    );
+
+    listener.stop().await;
+}
+
+/// R2(3): SNI and HTTP `Host` mismatch returns 421 Misdirected Request.
+#[tokio::test]
+async fn sni_host_mismatch_returns_421() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = MultiTenantListener::start(multi_config(
+        dir.path(),
+        Some("intent.example"),
+        None,
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    let (svc_a, bus_a, rev_a) = sqlite_tenant(dir.path(), "alpha").await;
+    let conn_a = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "alpha",
+            services: &svc_a,
+            bus: &bus_a,
+            reverse: rev_a,
+            connections: &conn_a,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+    let tok_a = owner_token(&svc_a);
+    let port = listener.ws_port();
+
+    let err = wss_public(
+        port,
+        "alpha.intent.example",
+        "beta.intent.example",
+        "/ws",
+        Some(&tok_a),
+        &[],
+    )
+    .await
+    .expect_err("SNI/Host mismatch must return 421");
+    assert_eq!(refused_status(&err), Some(421));
+
+    // Matching SNI + Host with :port succeeds.
+    let host_with_port = format!("alpha.intent.example:{port}");
+    let mut ws = wss_public(
+        port,
+        "alpha.intent.example",
+        &host_with_port,
+        "/ws",
+        Some(&tok_a),
+        &[],
+    )
+    .await
+    .unwrap();
+    result(&ws_rpc(&mut ws, 1, "workspace.list", json!({})).await);
+
+    listener.stop().await;
+}
+
+/// R2(1): Public connections carrying `X-Intent-Tenant` or `X-Forwarded-For`
+/// have those headers ignored.
+#[tokio::test]
+async fn public_listener_ignores_forwarded_tenant_and_client_ip_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = MultiTenantListener::start(multi_config(
+        dir.path(),
+        Some("intent.example"),
+        None,
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    let (svc_a, bus_a, rev_a) = sqlite_tenant(dir.path(), "alpha").await;
+    let (svc_b, bus_b, rev_b) = sqlite_tenant(dir.path(), "beta").await;
+    let conn_a = ClientConnections::default();
+    let conn_b = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "alpha",
+            services: &svc_a,
+            bus: &bus_a,
+            reverse: rev_a,
+            connections: &conn_a,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "beta",
+            services: &svc_b,
+            bus: &bus_b,
+            reverse: rev_b,
+            connections: &conn_b,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+    let tok_a = owner_token(&svc_a);
+    let tok_b = owner_token(&svc_b);
+    let port = listener.ws_port();
+
+    // Public client tries to spoof X-Intent-Tenant: beta while dialing alpha.
+    let err = wss_public(
+        port,
+        "alpha.intent.example",
+        "alpha.intent.example",
+        "/ws",
+        Some(&tok_b),
+        &[
+            ("X-Intent-Tenant", "beta"),
+            ("X-Forwarded-For", "198.51.100.99"),
+        ],
+    )
+    .await
+    .expect_err("public X-Intent-Tenant must be ignored");
+    assert_eq!(refused_status(&err), Some(401));
+
+    // Same spoofed headers with alpha's token connect to alpha, and client_ip
+    // stays the TCP peer (127.0.0.1), never the spoofed X-Forwarded-For.
+    let mut ws = wss_public(
+        port,
+        "alpha.intent.example",
+        "alpha.intent.example",
+        "/ws",
+        Some(&tok_a),
+        &[
+            ("X-Intent-Tenant", "beta"),
+            ("X-Forwarded-For", "198.51.100.99"),
+        ],
+    )
+    .await
+    .unwrap();
+    result(&ws_rpc(&mut ws, 1, "workspace.list", json!({})).await);
+    assert_eq!(
+        listener.last_client_ip(),
+        Some(IpAddr::from([127, 0, 0, 1])),
+        "public hop must ignore X-Forwarded-For"
+    );
+
+    listener.stop().await;
+}
+
+/// R2(1) + R2(3): Internal mTLS listener trusts `X-Intent-Tenant` and
+/// `X-Forwarded-For` from the authenticated router, rejects untrusted client
+/// certs, rejects wrong protocol version with 426, and returns 421 for
+/// unserved or unmounted tenants.
+#[tokio::test]
+async fn internal_mtls_trusts_router_headers_and_rejects_untrusted_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = MtlsFixture::generate();
+    let listener = MultiTenantListener::start(multi_config(
+        dir.path(),
+        Some("intent.example"),
+        None,
+        Some("alpha"),
+        Some(mtls.internal_config()),
+    ))
+    .await
+    .unwrap();
+    let (svc_a, bus_a, rev_a) = sqlite_tenant(dir.path(), "alpha").await;
+    let (svc_b, bus_b, rev_b) = sqlite_tenant(dir.path(), "beta").await;
+    let conn_a = ClientConnections::default();
+    let conn_b = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "alpha",
+            services: &svc_a,
+            bus: &bus_a,
+            reverse: rev_a,
+            connections: &conn_a,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "beta",
+            services: &svc_b,
+            bus: &bus_b,
+            reverse: rev_b,
+            connections: &conn_b,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+
+    let internal_port = listener.internal_port().expect("internal mTLS bound");
+    let tok_a = owner_token(&svc_a);
+    let tok_b = owner_token(&svc_b);
+    let proto = ROUTER_PROTOCOL_VERSION.to_string();
+
+    // Rogue client cert is rejected at TLS handshake.
+    let rogue_err = wss_internal(
+        internal_port,
+        mtls.rogue_client_config(),
+        "/ws",
+        Some(&tok_b),
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", "beta"),
+        ],
+    )
+    .await;
+    assert!(rogue_err.is_err(), "rogue CA client cert must be rejected");
+
+    // Wrong router protocol version -> 426 Upgrade Required.
+    let err_426 = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&tok_b),
+        &[
+            ("X-Intent-Router-Protocol", "99"),
+            ("X-Intent-Tenant", "beta"),
+        ],
+    )
+    .await
+    .expect_err("incompatible router protocol must return 426");
+    assert_eq!(refused_status(&err_426), Some(426));
+
+    // Unserved tenant -> 421 Misdirected Request.
+    let err_421 = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&tok_b),
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", "gamma"),
+        ],
+    )
+    .await
+    .expect_err("unserved tenant on internal hop must return 421");
+    assert_eq!(refused_status(&err_421), Some(421));
+
+    // Missing or empty X-Intent-Tenant on internal mTLS hop -> 400 Bad Request,
+    // never falls back to default_tenant.
+    let err_missing = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&tok_a),
+        &[("X-Intent-Router-Protocol", &proto)],
+    )
+    .await
+    .expect_err("missing X-Intent-Tenant on internal hop must be refused");
+    assert_eq!(refused_status(&err_missing), Some(400));
+
+    let err_empty = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&tok_a),
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", "   "),
+        ],
+    )
+    .await
+    .expect_err("empty X-Intent-Tenant on internal hop must be refused");
+    assert_eq!(refused_status(&err_empty), Some(400));
+
+    // Tenant A token refused for Tenant B on internal hop.
+    let err_401 = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&tok_a),
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", "beta"),
+        ],
+    )
+    .await
+    .expect_err("tenant A token must be refused for tenant B on internal hop");
+    assert_eq!(refused_status(&err_401), Some(401));
+
+    // Authenticated router hop selects beta and adopts X-Forwarded-For.
+    let mut ws = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&tok_b),
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", "beta"),
+            ("X-Forwarded-For", "203.0.113.42, 10.0.0.1"),
+        ],
+    )
+    .await
+    .unwrap();
+    result(&ws_rpc(&mut ws, 1, "workspace.list", json!({})).await);
+    assert_eq!(
+        listener.last_client_ip(),
+        Some("203.0.113.42".parse::<IpAddr>().unwrap()),
+        "internal mTLS hop must adopt trusted X-Forwarded-For"
+    );
+
+    // Unmounting beta returns 421 for beta while alpha keeps serving.
+    listener.unmount_tenant("beta").await;
+    let after_unmount = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&tok_b),
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", "beta"),
+        ],
+    )
+    .await
+    .expect_err("unmounted tenant must return 421");
+    assert_eq!(refused_status(&after_unmount), Some(421));
+
+    let mut ws_a = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&tok_a),
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", "alpha"),
+        ],
+    )
+    .await
+    .unwrap();
+    result(&ws_rpc(&mut ws_a, 1, "workspace.list", json!({})).await);
+
+    listener.stop().await;
+}
+
+/// R2(2): Origin check, local-only / loopback exemptions, guest caps, and
+/// `/invite` rate limits on the router mTLS hop (where every TCP peer is the
+/// router's loopback IP).
+#[tokio::test]
+async fn router_hop_enforces_origin_local_only_guest_caps_and_invite_throttle() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = MtlsFixture::generate();
+    let listener = MultiTenantListener::start(multi_config(
+        dir.path(),
+        Some("intent.example"),
+        None,
+        None,
+        Some(mtls.internal_config()),
+    ))
+    .await
+    .unwrap();
+    let (svc_a, bus_a, rev_a) = sqlite_tenant_with_guest_cap(dir.path(), "alpha", 1).await;
+    let (svc_b, bus_b, rev_b) = sqlite_tenant_with_guest_cap(dir.path(), "beta", 1).await;
+    let conn_a = ClientConnections::default();
+    let conn_b = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "alpha",
+            services: &svc_a,
+            bus: &bus_a,
+            reverse: rev_a,
+            connections: &conn_a,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "beta",
+            services: &svc_b,
+            bus: &bus_b,
+            reverse: rev_b,
+            connections: &conn_b,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+
+    let internal_port = listener.internal_port().unwrap();
+    let tok_a = owner_token(&svc_a);
+    let proto = ROUTER_PROTOCOL_VERSION.to_string();
+
+    // (2a) Origin check: evil origin AND another tenant's origin are rejected
+    // with 403 even on router loopback hop; only this tenant's host is allowed.
+    for disallowed in ["https://evil.example", "https://beta.intent.example"] {
+        let bad_origin = wss_internal(
+            internal_port,
+            mtls.router_client_config(),
+            "/ws",
+            Some(&tok_a),
+            &[
+                ("X-Intent-Router-Protocol", &proto),
+                ("X-Intent-Tenant", "alpha"),
+                ("X-Forwarded-For", "203.0.113.10"),
+                ("Origin", disallowed),
+            ],
+        )
+        .await
+        .expect_err("disallowed or cross-tenant origin must be rejected on router hop");
+        assert_eq!(refused_status(&bad_origin), Some(403), "{disallowed}");
+    }
+
+    let mut ws_a = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&tok_a),
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", "alpha"),
+            ("X-Forwarded-For", "127.0.0.1"),
+            ("Origin", "https://alpha.intent.example"),
+        ],
+    )
+    .await
+    .unwrap();
+
+    // (2b) Local-only / loopback exemptions: even though peer is 127.0.0.1 and
+    // X-Forwarded-For is 127.0.0.1, server.pairingInfo and pairing.getInfo stay refused.
+    for method in ["server.pairingInfo", "pairing.getInfo"] {
+        let resp = ws_rpc(&mut ws_a, 10, method, json!({})).await;
+        assert_eq!(
+            resp["error"]["code"],
+            json!(-32001),
+            "{method} must stay local-only on router hop: {resp}"
+        );
+    }
+
+    // (2c) Guest connection caps: per-tenant and per-principal, never conflated by router IP.
+    let seed_guest = |services: &Services, login: &str| {
+        let store = services.store().clone();
+        let login = login.to_owned();
+        async move {
+            let ws_id = intent_core::WorkspaceId::new();
+            store
+                .insert_workspace(&intent_services::test_support::fixtures::workspace(&ws_id))
+                .await
+                .unwrap();
+            let principal = intent_core::Principal {
+                id: intent_core::PrincipalId::new(),
+                identity: None,
+                github_user_id: None,
+                login: Some(login.clone()),
+                display_name: Some(login),
+                avatar_url: None,
+                is_primary: false,
+                created_at: intent_core::now_iso(),
+                updated_at: intent_core::now_iso(),
+            };
+            store.upsert_principal(&principal).await.unwrap();
+            store
+                .add_workspace_member(
+                    &ws_id,
+                    &principal.id,
+                    intent_core::WorkspaceRole::Collaborator,
+                )
+                .await
+                .unwrap();
+            let token = format!("guest-{}", uuid::Uuid::new_v4().simple());
+            store
+                .insert_principal_credential(
+                    &principal.id,
+                    &intent_transport::auth::hash_token(&token),
+                )
+                .await
+                .unwrap();
+            token
+        }
+    };
+    let alpha_guest_tok = seed_guest(&svc_a, "guest-a").await;
+    let beta_guest_tok = seed_guest(&svc_b, "guest-b").await;
+
+    let _ga1 = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&alpha_guest_tok),
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", "alpha"),
+            ("X-Forwarded-For", "198.51.100.1"),
+        ],
+    )
+    .await
+    .unwrap();
+    // Second guest on alpha hits alpha's cap (503).
+    let ga2 = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&alpha_guest_tok),
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", "alpha"),
+            ("X-Forwarded-For", "198.51.100.2"),
+        ],
+    )
+    .await
+    .expect_err("second guest on alpha must hit alpha's guest cap");
+    assert_eq!(refused_status(&ga2), Some(503));
+    // Guest on beta is unaffected by alpha's cap even though both arrive from the same router IP.
+    let _gb1 = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&beta_guest_tok),
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", "beta"),
+            ("X-Forwarded-For", "198.51.100.3"),
+        ],
+    )
+    .await
+    .expect("beta's guest cap must be independent of alpha");
+
+    // (2d) /invite rate limit (RedeemThrottle): exhausting alpha's /invite bucket
+    // must NOT throttle beta's /invite endpoint.
+    let mut inv_a = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/invite",
+        None,
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", "alpha"),
+            ("X-Forwarded-For", "203.0.113.50"),
+        ],
+    )
+    .await
+    .unwrap();
+    let mut throttled = false;
+    for i in 1..=20 {
+        let r = ws_rpc(
+            &mut inv_a,
+            i,
+            "invite.inspect",
+            json!({ "inviteId": "nope", "secret": "bad" }),
+        )
+        .await;
+        if r["error"]["data"]["code"] == json!("invite-flow-busy") {
+            throttled = true;
+            break;
+        }
+    }
+    assert!(throttled, "alpha's /invite throttle must trip under burst");
+
+    let mut inv_b = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/invite",
+        None,
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", "beta"),
+            ("X-Forwarded-For", "203.0.113.51"),
+        ],
+    )
+    .await
+    .unwrap();
+    let r_b = ws_rpc(
+        &mut inv_b,
+        1,
+        "invite.inspect",
+        json!({ "inviteId": "nope", "secret": "bad" }),
+    )
+    .await;
+    assert_ne!(
+        r_b["error"]["data"]["code"],
+        json!("invite-flow-busy"),
+        "beta's /invite throttle must not be affected by alpha: {r_b}"
+    );
+
+    listener.stop().await;
+}
+
+/// Pairing info and invite links name the tenant's public router host, port,
+/// and certificate fingerprint.
+#[tokio::test]
+async fn pairing_and_invite_links_name_public_router_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = MultiTenantListener::start(multi_config(
+        dir.path(),
+        Some("intent.example"),
+        Some(8443),
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    let (svc_a, bus_a, rev_a) = sqlite_tenant(dir.path(), "alpha").await;
+    let conn_a = ClientConnections::default();
+    let router_fp = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "alpha",
+            services: &svc_a,
+            bus: &bus_a,
+            reverse: rev_a,
+            connections: &conn_a,
+            router_fingerprint: Some(router_fp.to_owned()),
+        })
+        .await
+        .unwrap();
+
+    let port = listener.ws_port();
+    let tok_a = owner_token(&svc_a);
+    let mut ws = wss_public(
+        port,
+        "alpha.intent.example",
+        "alpha.intent.example",
+        "/ws",
+        Some(&tok_a),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // pairing.getSelfInfo advertises alpha.intent.example:8443 and router_fp.
+    let self_info = ws_rpc(&mut ws, 1, "pairing.getSelfInfo", json!({})).await;
+    let self_res = result(&self_info);
+    assert_eq!(self_res["hosts"], json!(["alpha.intent.example"]));
+    assert_eq!(self_res["port"], json!(8443));
+    assert_eq!(self_res["fingerprint"], json!(router_fp));
+    let uri = self_res["uri"].as_str().unwrap();
+    assert!(uri.contains("host=alpha.intent.example"), "{uri}");
+    assert!(uri.contains("port=8443"), "{uri}");
+    assert!(uri.contains(&format!("fp={router_fp}")), "{uri}");
+
+    // workspace.invite.list (through InviteLinkResolver) advertises alpha.intent.example:8443 and router_fp.
+    let created = ws_rpc(&mut ws, 2, "workspace.create", json!({ "title": "WS" })).await;
+    let ws_id = result(&created)["workspace"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let owner = svc_a.store().get_primary_principal().await.unwrap();
+    svc_a
+        .store()
+        .insert_workspace_invite(&intent_core::WorkspaceInvite {
+            id: "inv-router".into(),
+            workspace_id: intent_core::WorkspaceId(ws_id.clone()),
+            secret_hash: "unused".into(),
+            secret: Some("s3cret".into()),
+            created_by_principal_id: owner.id,
+            pin_identity: None,
+            pin_github_user_id: None,
+            pin_login: None,
+            created_at: intent_core::now_iso(),
+            expires_at: "2999-01-01T00:00:00Z".into(),
+            redeemed_at: None,
+            redeemed_by_principal_id: None,
+            revoked_at: None,
+            redemption_count: 0,
+        })
+        .await
+        .unwrap();
+    let listed = ws_rpc(
+        &mut ws,
+        3,
+        "workspace.invite.list",
+        json!({ "workspaceId": ws_id }),
+    )
+    .await;
+    let rows = result(&listed)["invites"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{listed}");
+    let inv_url = rows[0]["url"].as_str().unwrap();
+    assert!(inv_url.contains("host=alpha.intent.example"), "{inv_url}");
+    assert!(inv_url.contains("port=8443"), "{inv_url}");
+    assert!(inv_url.contains(&format!("fp={router_fp}")), "{inv_url}");
+
+    listener.stop().await;
+}
+
+/// R2(5): The default single-tenant setup keeps working unchanged (bare IP /
+/// localhost WSS, local UDS socket, `GET /health`).
+#[tokio::test]
+async fn default_single_tenant_setup_keeps_working_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = MultiTenantListener::start(multi_config(
+        dir.path(),
+        None,
+        None,
+        Some(DEFAULT_TENANT),
+        None,
+    ))
+    .await
+    .unwrap();
+    let (svc, bus, rev) = sqlite_tenant(dir.path(), DEFAULT_TENANT).await;
+    let conn = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: DEFAULT_TENANT,
+            services: &svc,
+            bus: &bus,
+            reverse: rev,
+            connections: &conn,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+
+    let port = listener.ws_port();
+    let tok = owner_token(&svc);
+
+    // Bare localhost WSS (default tenant fallback).
+    let mut ws = wss_public(port, "localhost", "127.0.0.1", "/ws", Some(&tok), &[])
+        .await
+        .unwrap();
+    result(
+        &ws_rpc(
+            &mut ws,
+            1,
+            "workspace.create",
+            json!({ "title": "Default WS" }),
+        )
+        .await,
+    );
+
+    // Local UDS works without token and serves server.pairingInfo.
+    let mut uds = Uds::connect(listener.socket_path()).await;
+    let pairing = uds.rpc(1, "server.pairingInfo", json!({})).await;
+    assert_eq!(result(&pairing)["port"], json!(port));
+    assert_eq!(result(&pairing)["token"], json!(tok));
+
+    // GET /health returns 200 OK with aggregated client counts.
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert { provider }))
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    tls.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    tls.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["status"], json!("ok"));
+    assert_eq!(body["clients"], json!(1));
+
+    listener.stop().await;
+}
+
+/// Regression test for standalone `INTENTD_SERVER_PUBLIC_HOSTS` without
+/// `INTENTD_SERVER_PUBLIC_DOMAIN`: dialing the advertised public hostname
+/// routes to the default tenant instead of returning 421.
+#[tokio::test]
+async fn standalone_public_host_routes_to_default_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = multi_config(dir.path(), None, None, Some(DEFAULT_TENANT), None);
+    cfg.router.public_hosts = vec!["server.example.com".to_owned()];
+    let listener = MultiTenantListener::start(cfg).await.unwrap();
+    let (svc, bus, rev) = sqlite_tenant(dir.path(), DEFAULT_TENANT).await;
+    let conn = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: DEFAULT_TENANT,
+            services: &svc,
+            bus: &bus,
+            reverse: rev,
+            connections: &conn,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+
+    let port = listener.ws_port();
+    let tok = owner_token(&svc);
+    let mut ws = wss_public(
+        port,
+        "server.example.com",
+        "server.example.com",
+        "/ws",
+        Some(&tok),
+        &[],
+    )
+    .await
+    .expect("configured standalone public host must route to default tenant");
+    result(&ws_rpc(&mut ws, 1, "workspace.list", json!({})).await);
+
+    listener.stop().await;
+}
+
+/// Regression test for partial-bind recovery: an unavailable specific
+/// non-loopback interface (`AddrNotAvailable`) is skipped and retried while
+/// loopback still binds and serves connections; once the interface recovers,
+/// existing and subsequently mounted tenants advertise the recovered address
+/// in pairing info.
+#[tokio::test]
+async fn partial_bind_skips_unavailable_interface_and_serves_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let recovered = "203.0.113.254".parse::<IpAddr>().unwrap();
+    let mut cfg = multi_config(dir.path(), None, None, Some(DEFAULT_TENANT), None);
+    cfg.listen.bind_addresses = vec![recovered, IpAddr::from([127, 0, 0, 1])];
+    let listener = MultiTenantListener::start(cfg)
+        .await
+        .expect("unavailable specific interface must be skipped when loopback binds");
+    assert_eq!(
+        listener.bound_addresses(),
+        vec![IpAddr::from([127, 0, 0, 1])]
+    );
+
+    let (svc, bus, rev) = sqlite_tenant(dir.path(), DEFAULT_TENANT).await;
+    let conn = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: DEFAULT_TENANT,
+            services: &svc,
+            bus: &bus,
+            reverse: rev,
+            connections: &conn,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+
+    let port = listener.ws_port();
+    let tok = owner_token(&svc);
+    let mut ws = wss_public(port, "localhost", "127.0.0.1", "/ws", Some(&tok), &[])
+        .await
+        .unwrap();
+    result(&ws_rpc(&mut ws, 1, "workspace.list", json!({})).await);
+
+    // Before recovery: listener is loopback-only, so pairing.getInfo refuses
+    // and server.pairingInfo omits the unavailable address.
+    let mut uds = Uds::connect(listener.socket_path()).await;
+    let before = uds.rpc(1, "pairing.getInfo", json!({})).await;
+    assert!(
+        before.get("error").is_some(),
+        "loopback-only listener must not mint pairing info before recovery: {before}"
+    );
+    let before_server = uds.rpc(2, "server.pairingInfo", json!({})).await;
+    assert!(
+        !result(&before_server)["localIps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("203.0.113.254")),
+        "{before_server}"
+    );
+
+    // After recovery: existing tenant's pairing.getInfo and server.pairingInfo
+    // immediately advertise the recovered address, and a subsequently mounted
+    // tenant inherits it too.
+    listener.record_recovered_public_address(recovered);
+    assert_eq!(
+        listener.bound_addresses(),
+        vec![IpAddr::from([127, 0, 0, 1]), recovered]
+    );
+    let after = uds.rpc(3, "pairing.getInfo", json!({})).await;
+    assert_eq!(result(&after)["hosts"], json!(["203.0.113.254"]), "{after}");
+    let after_server = uds.rpc(4, "server.pairingInfo", json!({})).await;
+    assert_eq!(
+        result(&after_server)["localIps"],
+        json!(["203.0.113.254"]),
+        "{after_server}"
+    );
+
+    let (svc_later, bus_later, rev_later) = sqlite_tenant(dir.path(), "later").await;
+    let conn_later = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "later",
+            services: &svc_later,
+            bus: &bus_later,
+            reverse: rev_later,
+            connections: &conn_later,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+    let tok_later = owner_token(&svc_later);
+    let mut ws_later = wss_public(
+        port,
+        "later.example.test",
+        "later.example.test",
+        "/ws",
+        Some(&tok_later),
+        &[],
+    )
+    .await
+    .unwrap();
+    let later_info = ws_rpc(&mut ws_later, 1, "pairing.getSelfInfo", json!({})).await;
+    assert_eq!(
+        result(&later_info)["hosts"],
+        json!(["203.0.113.254"]),
+        "{later_info}"
+    );
+
+    listener.stop().await;
+}
+
+/// Postgres-gated multi-tenant test: two real Postgres tenants served through
+/// one `MultiTenantListener` isolate credentials and workspaces, and firing
+/// one tenant's fence closes only that tenant's connections.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_two_tenants_on_one_listener_isolate_credentials_and_fences() {
+    let Some(url) = std::env::var("INTENT_STORE_TEST_PG_URL").ok() else {
+        assert!(
+            std::env::var("INTENT_STORE_REQUIRE_PG").is_err(),
+            "INTENT_STORE_REQUIRE_PG is set without INTENT_STORE_TEST_PG_URL"
+        );
+        return;
+    };
+    let pool = intent_store::postgres::connect(&url, 8).await.unwrap();
+    let keyring = Arc::new(intent_store::postgres::SecretKeyring::new("k1", &[7u8; 32]).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let tenant_a = format!("r2-a-{}", &suffix[..8]);
+    let tenant_b = format!("r2-b-{}", &suffix[..8]);
+    let instance = format!("r2-inst-{}", &suffix[..8]);
+
+    let mut served_a = intentd_server::serve::serve_tenant(
+        pool.clone(),
+        &tenant_a,
+        dir.path(),
+        &instance,
+        lease_timing::lease_timing(),
+        keyring.clone(),
+        intent_store::OrchestratorOnly::for_tests(),
+    )
+    .await
+    .unwrap();
+    let mut served_b = intentd_server::serve::serve_tenant(
+        pool.clone(),
+        &tenant_b,
+        dir.path(),
+        &instance,
+        lease_timing::lease_timing(),
+        keyring.clone(),
+        intent_store::OrchestratorOnly::for_tests(),
+    )
+    .await
+    .unwrap();
+
+    let mtls = MtlsFixture::generate();
+    let listener = MultiTenantListener::start(multi_config(
+        dir.path(),
+        Some("intent.example"),
+        None,
+        None,
+        Some(mtls.internal_config()),
+    ))
+    .await
+    .unwrap();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: served_a.tenant(),
+            services: served_a.services(),
+            bus: served_a.bus(),
+            reverse: served_a.reverse().clone(),
+            connections: served_a.connections(),
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: served_b.tenant(),
+            services: served_b.services(),
+            bus: served_b.bus(),
+            reverse: served_b.reverse().clone(),
+            connections: served_b.connections(),
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+
+    let tok_a = owner_token(served_a.services());
+    let tok_b = owner_token(served_b.services());
+    let port = listener.ws_port();
+    let internal_port = listener.internal_port().unwrap();
+    let proto = ROUTER_PROTOCOL_VERSION.to_string();
+
+    // Cross-tenant credential refused on public & internal hops.
+    let host_b = format!("{tenant_b}.intent.example");
+    let err = wss_public(port, &host_b, &host_b, "/ws", Some(&tok_a), &[])
+        .await
+        .expect_err("tenant A token must be refused for tenant B");
+    assert_eq!(refused_status(&err), Some(401));
+
+    // Both tenants connect over mTLS internal hop.
+    let mut ws_a = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&tok_a),
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", &tenant_a),
+            ("X-Forwarded-For", "203.0.113.1"),
+        ],
+    )
+    .await
+    .unwrap();
+    let mut ws_b = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&tok_b),
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", &tenant_b),
+            ("X-Forwarded-For", "203.0.113.2"),
+        ],
+    )
+    .await
+    .unwrap();
+
+    // Firing tenant A's fence closes ws_a while ws_b keeps working.
+    served_a.fence().fire("r2 test fence");
+    common::ws_ends(&mut ws_a).await;
+    result(&ws_rpc(&mut ws_b, 1, "workspace.list", json!({})).await);
+
+    listener.stop().await;
+    let _ = served_a.stopped().await;
+    served_b.fence().fire("r2 test cleanup");
+    let _ = served_b.stopped().await;
+    let _ = served_a.lease().release().await;
+    let _ = served_b.lease().release().await;
+}

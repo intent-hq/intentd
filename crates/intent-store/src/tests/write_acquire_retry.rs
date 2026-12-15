@@ -39,7 +39,7 @@ async fn short_acquire_store(tmp: &TempDb) -> Store {
     };
     Store::from_sqlite(crate::SqliteStore {
         task_event_baselines: Arc::default(),
-        task_events_enabled: Arc::default(),
+        process_flags: Arc::default(),
         note_write_lanes: std::sync::Arc::default(),
         leases: crate::lease_repo::LocalLeases::default(),
         _daemon_owner: None,
