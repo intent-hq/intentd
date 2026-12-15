@@ -23,6 +23,7 @@ async fn runner_row(backend: &Backend, stale: bool) {
             vec!["gpt-9".into()]
         },
         model_labels: std::collections::BTreeMap::new(),
+        model_effort_levels: std::collections::BTreeMap::new(),
         models_stale: stale,
     }];
     let row = ExposedMachine {

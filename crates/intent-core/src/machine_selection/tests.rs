@@ -34,6 +34,7 @@ fn provider(id: &str, status: ProviderStatus, models: &[&str]) -> ProviderCapabi
         status,
         models: models.iter().map(|m| (*m).to_owned()).collect(),
         model_labels: std::collections::BTreeMap::new(),
+        model_effort_levels: std::collections::BTreeMap::new(),
         models_stale: false,
     }
 }

@@ -444,6 +444,9 @@ fn machine_models_json(
             if !entry.model_labels.is_empty() {
                 value["modelLabels"] = json!(entry.model_labels);
             }
+            if !entry.model_effort_levels.is_empty() {
+                value["modelEffortLevels"] = json!(entry.model_effort_levels);
+            }
             value
         })
         .collect();
@@ -1238,6 +1241,7 @@ mod capacity_tests {
                     status: ProviderStatus::SignedIn,
                     models: vec!["claude-sonnet-4-6".into()],
                     model_labels: std::collections::BTreeMap::new(),
+                    model_effort_levels: std::collections::BTreeMap::new(),
                     models_stale: false,
                 }],
                 disabled_providers: vec![],

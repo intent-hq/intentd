@@ -1208,6 +1208,7 @@ async fn expose_claude_node(mgr: &AgentManager, models: &[&str]) {
                     status: ProviderStatus::SignedIn,
                     models: models.iter().map(|m| (*m).to_owned()).collect(),
                     model_labels: std::collections::BTreeMap::new(),
+                    model_effort_levels: std::collections::BTreeMap::new(),
                     models_stale: false,
                 }],
                 disabled_providers: vec![],

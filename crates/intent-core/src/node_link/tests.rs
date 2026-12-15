@@ -177,6 +177,7 @@ fn capabilities() -> MachineCapabilities {
                 status: ProviderStatus::SignedIn,
                 models: vec!["opus".into(), "sonnet".into()],
                 model_labels: std::collections::BTreeMap::new(),
+                model_effort_levels: std::collections::BTreeMap::new(),
                 models_stale: false,
             },
             ProviderCapability {
@@ -185,6 +186,7 @@ fn capabilities() -> MachineCapabilities {
                 status: ProviderStatus::CliMissing,
                 models: vec![],
                 model_labels: std::collections::BTreeMap::new(),
+                model_effort_levels: std::collections::BTreeMap::new(),
                 models_stale: true,
             },
         ],
@@ -219,6 +221,26 @@ fn the_capabilities_report_matches_the_documented_shape() {
     assert_eq!(
         serde_json::from_value::<MachineCapabilities>(canonical).unwrap(),
         capabilities()
+    );
+    let mut with_efforts = capabilities();
+    with_efforts.providers[0].model_effort_levels.insert(
+        "opus".into(),
+        vec!["low".into(), "medium".into(), "high".into()],
+    );
+    let serialized = serde_json::to_value(&with_efforts).unwrap();
+    assert_eq!(
+        serialized["providers"][0]["modelEffortLevels"],
+        json!({ "opus": ["low", "medium", "high"] })
+    );
+    assert!(
+        serialized["providers"][1]
+            .get("modelEffortLevels")
+            .is_none(),
+        "empty modelEffortLevels is omitted"
+    );
+    assert_eq!(
+        serde_json::from_value::<MachineCapabilities>(serialized).unwrap(),
+        with_efforts
     );
     let mut unlimited = capabilities();
     unlimited.capacity.memory_budget_bytes = None;
