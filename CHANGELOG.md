@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.462] - 2026-12-14
+
+### 🚀 Features
+
+- Make workspace labels discoverable to the Assistant ([#4439](https://github.com/intent-hq/intentd/pull/4439))
+
+
 ## [0.11.461] - 2026-12-14
 
 ### 🐛 Bug Fixes
