@@ -2172,6 +2172,7 @@ async fn membership_gate_role_parity_immediate_revocation_and_query_counts() {
     struct StoreBackedAccessApi {
         store: Store,
         replica: AtomicBool,
+        disable_epoch_cache: AtomicBool,
         access_calls: AtomicUsize,
         bump_during_read: AtomicBool,
         synthetic_epoch_offset: AtomicU64,
@@ -2186,9 +2187,12 @@ async fn membership_gate_role_parity_immediate_revocation_and_query_counts() {
             self.replica.load(Ordering::SeqCst)
         }
         fn auth_epoch(&self) -> Option<u64> {
-            (!self.is_replica()).then(|| {
-                self.store.auth_epoch() + self.synthetic_epoch_offset.load(Ordering::SeqCst)
-            })
+            if self.is_replica() || self.disable_epoch_cache.load(Ordering::SeqCst) {
+                return None;
+            }
+            self.store
+                .auth_epoch()
+                .map(|e| e + self.synthetic_epoch_offset.load(Ordering::SeqCst))
         }
         fn event_delivery_access(
             &self,
@@ -2376,6 +2380,7 @@ async fn membership_gate_role_parity_immediate_revocation_and_query_counts() {
     let api = Arc::new(StoreBackedAccessApi {
         store: store.clone(),
         replica: AtomicBool::new(false),
+        disable_epoch_cache: AtomicBool::new(false),
         access_calls: AtomicUsize::new(0),
         bump_during_read: AtomicBool::new(false),
         synthetic_epoch_offset: AtomicU64::new(0),
@@ -2643,6 +2648,99 @@ async fn membership_gate_role_parity_immediate_revocation_and_query_counts() {
     assert!(
         replica_gate.script_saved.is_empty(),
         "replica must not leak script cache entries"
+    );
+
+    // (d) Primary with auth_epoch() == None (e.g. Postgres, where a replica
+    //     can commit workspace.members.setRole out-of-process): separate store
+    //     handle demoting Manager -> Collaborator takes effect immediately.
+    api.replica.store(false, Ordering::SeqCst);
+    api.disable_epoch_cache.store(true, Ordering::SeqCst);
+    let shared_ws = WorkspaceId::new();
+    let mut shared_ws_row = intent_core::chief_workspace();
+    shared_ws_row.id = shared_ws.clone();
+    shared_ws_row.title = "Shared".into();
+    store.insert_workspace(&shared_ws_row).await.unwrap();
+    let shared_mgr = mk_principal(806, "shared-mgr");
+    store.upsert_principal(&shared_mgr).await.unwrap();
+    store
+        .add_workspace_member(&shared_ws, &shared_mgr.id, WorkspaceRole::Manager)
+        .await
+        .unwrap();
+    store
+        .upsert_script_in_workspace(&mk_script(&shared_ws, "shared-saved", ScriptPurpose::Saved))
+        .await
+        .unwrap();
+    let shared_saved_ev = mk_event(
+        intent_core::events::SCRIPT_OUTPUT,
+        shared_ws.as_str(),
+        json!({"scriptId": "shared-saved"}),
+    );
+    let mut cross_proc_gate = make_gate(shared_mgr.id.clone(), HostRole::Guest).await;
+    api.take_calls();
+    assert!(
+        cross_proc_gate.allows(&shared_saved_ev).await,
+        "Manager guest must initially see saved script events"
+    );
+    assert_eq!(api.take_calls(), 1);
+    assert!(cross_proc_gate.workspace_access.is_empty());
+    assert!(cross_proc_gate.script_saved.is_empty());
+
+    // Demote via a separate Store handle (different AtomicU64, simulating a
+    // Postgres replica committing workspace.members.setRole without touching
+    // the primary's process-local epoch or emitting an async event).
+    let other_handle = Store::open(&dir.path().join("gate.db")).await.unwrap();
+    other_handle
+        .set_workspace_guest_role(
+            &shared_ws,
+            &shared_mgr.id,
+            WorkspaceRole::Collaborator,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !cross_proc_gate.allows(&shared_saved_ev).await,
+        "demotion through separate store handle must be observed immediately when auth_epoch is None"
+    );
+    assert_eq!(api.take_calls(), 1);
+
+    // (e) Map cap: workspace_access and script_saved stay bounded at
+    //     MEMBERSHIP_GATE_MAX_CACHE_ENTRIES even on hosts with many workspaces/scripts.
+    api.disable_epoch_cache.store(false, Ordering::SeqCst);
+    store
+        .set_workspace_guest_role(&shared_ws, &shared_mgr.id, WorkspaceRole::Manager, None)
+        .await
+        .unwrap();
+    let mut capped_gate = make_gate(shared_mgr.id.clone(), HostRole::Guest).await;
+    let total = MEMBERSHIP_GATE_MAX_CACHE_ENTRIES + 16;
+    for i in 0..total {
+        let ev = mk_event(
+            intent_core::events::CHAT_STREAM_DELTA,
+            &format!("ws-cap-{i}"),
+            json!({}),
+        );
+        assert!(!capped_gate.allows(&ev).await);
+    }
+    assert_eq!(
+        capped_gate.workspace_access.len(),
+        MEMBERSHIP_GATE_MAX_CACHE_ENTRIES,
+        "workspace_access must stay capped"
+    );
+    // Re-seed with a fresh gate on shared_ws (where shared_mgr is Manager) to
+    // exercise script_saved capping.
+    let mut script_capped_gate = make_gate(shared_mgr.id.clone(), HostRole::Guest).await;
+    for i in 0..total {
+        let ev = mk_event(
+            intent_core::events::SCRIPT_OUTPUT,
+            shared_ws.as_str(),
+            json!({"scriptId": format!("script-cap-{i}")}),
+        );
+        assert!(!script_capped_gate.allows(&ev).await);
+    }
+    assert_eq!(
+        script_capped_gate.script_saved.len(),
+        MEMBERSHIP_GATE_MAX_CACHE_ENTRIES,
+        "script_saved must stay capped"
     );
 }
 

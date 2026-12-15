@@ -660,14 +660,20 @@ impl Store {
 
 impl Store {
     /// Monotonic primary-process authorization epoch bumped synchronously
-    /// after every store commit that changes host role, principal/credential
+    /// after every `SQLite` commit that changes host role, principal/credential
     /// authority, workspace lifecycle/membership, or script purpose/archive.
+    ///
+    /// Returns `None` on Postgres because replica daemons can commit
+    /// authorization mutations (e.g. `workspace.members.setRole`) directly
+    /// against the shared database without incrementing this process's counter;
+    /// callers skip cross-event caching and rely on the single-SELECT
+    /// [`Self::event_delivery_access`] query instead.
     #[must_use]
-    pub fn auth_epoch(&self) -> u64 {
+    pub fn auth_epoch(&self) -> Option<u64> {
         match &self.backend {
-            Backend::Sqlite(store) => store.auth_epoch(),
+            Backend::Sqlite(store) => Some(store.auth_epoch()),
             #[cfg(feature = "postgres")]
-            Backend::Postgres(store) => store.auth_epoch(),
+            Backend::Postgres(_) => None,
         }
     }
 

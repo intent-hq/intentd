@@ -417,7 +417,6 @@ impl PgStore {
             .await
             .map_err(|e| Error::Internal(format!("workspace insert failed: {e}")))?;
         tx.commit().await.map_err(db)?;
-        self.bump_auth_epoch();
         lifecycle.settle_after_retirement().await
     }
 
@@ -743,9 +742,6 @@ impl PgStore {
             > 0;
         let present = changed || self.workspace_exists(&mut tx, id).await?;
         tx.commit().await.map_err(db)?;
-        if changed {
-            self.bump_auth_epoch();
-        }
         if !present {
             return Err(not_found(id));
         }
@@ -1077,7 +1073,6 @@ impl PgStore {
         .map_err(db)?;
         super::purge::clear_workspace_purges(&mut tx, tenant, id).await?;
         tx.commit().await.map_err(db)?;
-        self.bump_auth_epoch();
         self.browser_tab_displayed
             .forget_all(tab_ids.iter().map(String::as_str));
         Ok(())
@@ -1466,9 +1461,6 @@ impl PgStore {
             > 0;
         let present = changed || self.workspace_exists(&mut tx, id).await?;
         tx.commit().await.map_err(db)?;
-        if changed {
-            self.bump_auth_epoch();
-        }
         if !present {
             return Err(not_found(id));
         }
@@ -1553,7 +1545,6 @@ impl PgStore {
         .await
         .map_err(|e| Error::Internal(format!("revive final-stop invalidation failed: {e}")))?;
         tx.commit().await.map_err(db)?;
-        self.bump_auth_epoch();
         Ok(true)
     }
 
@@ -1582,9 +1573,7 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        self.bump_auth_epoch();
-        Ok(())
+        tx.commit().await.map_err(db)
     }
 
     pub async fn ordinary_workspace_ids(&self) -> Result<Vec<WorkspaceId>> {

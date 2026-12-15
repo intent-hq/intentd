@@ -34,12 +34,18 @@ struct CachedWorkspaceAccess {
 /// SELECT on the store, without workspace enrichment, sharing snapshots, or
 /// script runtime locks).
 ///
-/// Layer 2: on a primary daemon (`WorkspaceApi::auth_epoch` returns `Some`),
+/// Upper bound on per-connection cached workspace and script entries inside
+/// [`MembershipGate`] so long-lived subscriptions stay bounded on hosts with
+/// many workspaces or scripts.
+pub(crate) const MEMBERSHIP_GATE_MAX_CACHE_ENTRIES: usize = 512;
+
+/// Layer 2: on a primary `SQLite` daemon (`WorkspaceApi::auth_epoch` returns `Some`),
 /// caches `(host_role, workspace_access, script_saved)` under a seqlock check
 /// against the store's synchronous `AtomicU64 auth_epoch` so steady-state
 /// streaming serves hits in 0 SQL queries while any committed host, member,
 /// workspace, or script mutation invalidates immediately without waiting for
-/// an async bus event. On replicas and default test mocks (`auth_epoch` is
+/// an async bus event. On replicas, Postgres stores (where replicas can commit
+/// role mutations out-of-process), and default test mocks (`auth_epoch` is
 /// `None`), nothing is cached and every check runs Layer 1's single query.
 pub(crate) struct MembershipGate {
     api: Arc<dyn WorkspaceApi>,
@@ -200,24 +206,30 @@ impl MembershipGate {
                 self.cached_epoch = Some(e1);
                 self.cached_role = access.host_role;
                 if let Some(ws_id) = workspace_id {
-                    self.workspace_access.insert(
-                        ws_id.to_owned(),
-                        CachedWorkspaceAccess {
-                            accessible: access.workspace_accessible,
-                            can_manage: access.can_manage,
-                            my_role: access.my_role,
-                        },
-                    );
+                    if self.workspace_access.contains_key(ws_id)
+                        || self.workspace_access.len() < MEMBERSHIP_GATE_MAX_CACHE_ENTRIES
+                    {
+                        self.workspace_access.insert(
+                            ws_id.to_owned(),
+                            CachedWorkspaceAccess {
+                                accessible: access.workspace_accessible,
+                                can_manage: access.can_manage,
+                                my_role: access.my_role,
+                            },
+                        );
+                    }
                     if let Some(sid) = script_id {
                         if access.host_role.is_some()
                             && access.workspace_accessible
                             && !access.can_manage
                             && access.my_role == Some(intent_core::WorkspaceRole::Manager)
                         {
-                            self.script_saved.insert(
-                                (ws_id.to_owned(), sid.to_owned()),
-                                access.script_is_active_saved,
-                            );
+                            let key = (ws_id.to_owned(), sid.to_owned());
+                            if self.script_saved.contains_key(&key)
+                                || self.script_saved.len() < MEMBERSHIP_GATE_MAX_CACHE_ENTRIES
+                            {
+                                self.script_saved.insert(key, access.script_is_active_saved);
+                            }
                         }
                     }
                 }

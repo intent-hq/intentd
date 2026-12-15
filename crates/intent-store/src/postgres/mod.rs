@@ -1609,14 +1609,6 @@ pub(crate) struct PgStore {
 }
 
 impl PgStore {
-    pub(crate) fn auth_epoch(&self) -> u64 {
-        self.tenant_state.auth_epoch.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn bump_auth_epoch(&self) {
-        self.tenant_state.auth_epoch.fetch_add(1, Ordering::Release);
-    }
-
     pub(crate) fn tenant(&self) -> &str {
         self.tenant.as_str()
     }

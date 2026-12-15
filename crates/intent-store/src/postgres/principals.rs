@@ -648,9 +648,7 @@ impl PgStore {
     pub async fn upsert_principal(&self, p: &Principal) -> Result<()> {
         let mut tx = self.begin_write().await?;
         write_principal(&mut tx, self.tenant(), p, true).await?;
-        tx.commit().await.map_err(db)?;
-        self.bump_auth_epoch();
-        Ok(())
+        tx.commit().await.map_err(db)
     }
 
     /// See [`crate::Store::upsert_principal_checked`]: the checks run in the
@@ -672,9 +670,7 @@ impl PgStore {
             return Err(identity_locked());
         }
         write_principal(&mut tx, tenant, p, true).await?;
-        tx.commit().await.map_err(db)?;
-        self.bump_auth_epoch();
-        Ok(())
+        tx.commit().await.map_err(db)
     }
 
     pub async fn get_workspace_owner_principal_id(
@@ -950,7 +946,6 @@ impl PgStore {
             .rows_affected();
         sync_workspace_owner(&mut tx, self.tenant(), workspace_id).await?;
         tx.commit().await.map_err(db)?;
-        self.bump_auth_epoch();
         Ok(inserted > 0)
     }
 
@@ -1051,7 +1046,6 @@ impl PgStore {
             .await
             .map_err(|e| map_owner_violation(&e, workspace_id, "capped member add"))?;
         tx.commit().await.map_err(db)?;
-        self.bump_auth_epoch();
         Ok(CollaboratorAddOutcome::Added)
     }
 
@@ -1080,9 +1074,7 @@ impl PgStore {
             )));
         }
         sync_workspace_owner(&mut tx, self.tenant(), workspace_id).await?;
-        tx.commit().await.map_err(db)?;
-        self.bump_auth_epoch();
-        Ok(())
+        tx.commit().await.map_err(db)
     }
 
     pub async fn set_workspace_guest_role(
@@ -1131,9 +1123,6 @@ impl PgStore {
             .map_err(db)?;
         }
         tx.commit().await.map_err(db)?;
-        if changed {
-            self.bump_auth_epoch();
-        }
         Ok(changed)
     }
 
@@ -1167,7 +1156,6 @@ impl PgStore {
             Self::delete_member(&mut tx, self.tenant(), workspace_id, principal_id).await?;
         sync_workspace_owner(&mut tx, self.tenant(), workspace_id).await?;
         tx.commit().await.map_err(db)?;
-        self.bump_auth_epoch();
         Ok(removed)
     }
 
@@ -1192,7 +1180,6 @@ impl PgStore {
         }
         let removed = Self::delete_member(&mut tx, tenant, workspace_id, principal_id).await?;
         tx.commit().await.map_err(db)?;
-        self.bump_auth_epoch();
         Ok(removed)
     }
 
@@ -1205,7 +1192,6 @@ impl PgStore {
         let mut tx = self.begin_write().await?;
         insert_credential(&mut tx, self.tenant(), token_hash, principal_id, &now).await?;
         tx.commit().await.map_err(db)?;
-        self.bump_auth_epoch();
         Ok(PrincipalCredential {
             token_hash: token_hash.to_string(),
             principal_id: principal_id.clone(),
@@ -1294,9 +1280,6 @@ impl PgStore {
         .map_err(db)?
         .rows_affected();
         tx.commit().await.map_err(db)?;
-        if revoked > 0 {
-            self.bump_auth_epoch();
-        }
         Ok(revoked > 0)
     }
 
@@ -1331,9 +1314,6 @@ impl PgStore {
         let revoked =
             revoke_credentials_of(&mut tx, self.tenant(), principal_id, &now_iso()).await?;
         tx.commit().await.map_err(db)?;
-        if revoked > 0 {
-            self.bump_auth_epoch();
-        }
         Ok(revoked)
     }
 
@@ -1556,9 +1536,6 @@ impl PgStore {
             .map_err(db)?
             .rows_affected();
         tx.commit().await.map_err(db)?;
-        if revoked > 0 {
-            self.bump_auth_epoch();
-        }
         Ok(revoked > 0)
     }
 
@@ -1687,7 +1664,6 @@ impl PgStore {
         tx.commit()
             .await
             .map_err(|e| Error::Internal(format!("archive workspace commit failed: {e}")))?;
-        self.bump_auth_epoch();
         Ok(Some(ArchivedGuestSweep {
             removed_collaborators,
             revoked_invites: revoked.rows_affected(),
@@ -1883,7 +1859,6 @@ impl PgStore {
             insert_credential(&mut tx, tenant, credential_hash, &principal.id, &now).await?;
         }
         tx.commit().await.map_err(db)?;
-        self.bump_auth_epoch();
         Ok(if already_member {
             InviteJoinOutcome::Rejoined(principal)
         } else {
@@ -2263,7 +2238,6 @@ impl PgStore {
         }
         let revision = host_state(&mut tx, tenant).await?.revision;
         tx.commit().await.map_err(db)?;
-        self.bump_auth_epoch();
         Ok(HostInviteJoinOutcome::Joined {
             principal: Box::new(principal),
             membership_added,
@@ -2407,7 +2381,6 @@ impl PgStore {
         }
         self.commit_queue_write(tx, queue_write, write_id, bumped)
             .await?;
-        self.bump_auth_epoch();
         Ok(result)
     }
 }

@@ -38755,7 +38755,11 @@ impl WorkspaceApi for Services {
     }
 
     fn auth_epoch(&self) -> Option<u64> {
-        (!self.is_replica()).then(|| self.store.auth_epoch())
+        if self.is_replica() {
+            None
+        } else {
+            self.store.auth_epoch()
+        }
     }
 
     fn event_delivery_access(

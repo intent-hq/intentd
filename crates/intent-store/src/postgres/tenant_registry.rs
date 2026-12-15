@@ -29,7 +29,7 @@
 //! state.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use sqlx::postgres::PgConnectOptions;
@@ -64,9 +64,6 @@ pub(crate) struct TenantState {
     /// `queue_order_tag` counter on its first open; see
     /// `agents::allocate_queue_order_tag_once`.
     pub(crate) queue_order_tag: std::sync::OnceLock<u64>,
-    /// Monotonic process-local epoch bumped after commits affecting delivery
-    /// authorization (`MembershipGate`).
-    pub(crate) auth_epoch: AtomicU64,
 }
 
 static TENANTS: OnceLock<Mutex<HashMap<String, Weak<TenantState>>>> = OnceLock::new();
@@ -311,10 +308,6 @@ mod request_role_inventory {
         ("process_token", PerProcess("names this process in delivery claims")),
         ("foreign_claims_cleared", PerProcess("a once-per-process startup step")),
         ("queue_order_tag", PerProcess("this process's queue order tag")),
-        (
-            "auth_epoch",
-            PerProcess("primary-only seqlock epoch for MembershipGate; replicas return None"),
-        ),
     ];
 
     const PG_STORE: &[(&str, Kind)] = &[

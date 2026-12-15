@@ -688,9 +688,13 @@ async fn event_delivery_access_single_query_and_auth_epoch_bumps() {
     let store = Store::open(&tmp.path).await.unwrap();
     let owner = store.get_primary_principal().await.unwrap();
 
-    let mut last_epoch = store.auth_epoch();
+    let mut last_epoch = store
+        .auth_epoch()
+        .expect("SQLite store must expose auth_epoch");
     let mut expect_bump = |label: &str, store: &Store| {
-        let now = store.auth_epoch();
+        let now = store
+            .auth_epoch()
+            .expect("SQLite store must expose auth_epoch");
         assert!(
             now > last_epoch,
             "{label} must synchronously bump auth_epoch ({last_epoch} -> {now})"
@@ -1028,6 +1032,12 @@ async fn event_delivery_access_single_query_and_auth_epoch_bumps() {
     store.remove_host_member(&member.id).await.unwrap();
     expect_bump("remove_host_member", &store);
 
+    let before_delete = store.auth_epoch().unwrap();
     store.delete_workspace(&ws).await.unwrap();
     expect_bump("delete_workspace", &store);
+    let after_delete = store.auth_epoch().unwrap();
+    assert!(
+        after_delete >= before_delete + 2,
+        "delete_workspace with scripts must bump auth_epoch for script pre-sweep and final workspace commit ({before_delete} -> {after_delete})"
+    );
 }
