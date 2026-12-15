@@ -73,7 +73,7 @@ pub const DEFAULT_ROUTE_CACHE_TTL: Duration = Duration::from_secs(2);
 pub const DEFAULT_DB_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Internal router → `intentd-server` transport security.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum InternalHopTls {
     /// Mutual TLS authenticated against the cluster CA (production default).
     Mtls {
@@ -86,6 +86,21 @@ pub enum InternalHopTls {
     },
     /// Plain TCP internal hop (`--insecure-internal` / dev & e2e only).
     Insecure,
+}
+
+impl std::fmt::Debug for InternalHopTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mtls { server_name, .. } => f
+                .debug_struct("Mtls")
+                .field("client_cert_pem", &"<present>")
+                .field("client_key_pem", &"<redacted>")
+                .field("server_ca_pem", &"<present>")
+                .field("server_name", server_name)
+                .finish(),
+            Self::Insecure => f.write_str("Insecure"),
+        }
+    }
 }
 
 /// Full runtime configuration for [`crate::Router`].
@@ -153,7 +168,9 @@ impl RouterConfig {
             None => DEFAULT_PORT,
         };
 
-        let public_domain = non_empty(PUBLIC_DOMAIN_ENV);
+        let public_domain = non_empty(PUBLIC_DOMAIN_ENV)
+            .map(|d| d.trim_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty());
         let public_hosts = non_empty(PUBLIC_HOSTS_ENV)
             .map(|raw| {
                 raw.split(',')

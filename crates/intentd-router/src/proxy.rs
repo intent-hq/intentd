@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use intent_core::{Error, Result};
@@ -48,6 +49,20 @@ pub const CLOSE_REASON_HOLDER_CHANGED: &str = "tenant holder changed";
 
 /// WebSocket close reason sent with `1001 Going Away` when the router stops.
 pub const CLOSE_REASON_ROUTER_SHUTDOWN: &str = "router shutting down";
+
+/// Maximum time allowed for client TLS + HTTP upgrade handshake.
+const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum time allowed to connect and complete the internal mTLS + WS upgrade
+/// to an `intentd-server` holder.
+const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum time allowed to flush a WebSocket Close frame to a peer.
+const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum time allowed to send a single WebSocket message during relay so a
+/// stalled peer cannot block `close_rx` indefinitely.
+const RELAY_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Reported NATS health state surfaced in `GET /health` (Phase 1: NATS loss
 /// never fails `GET /ready`).
@@ -95,6 +110,7 @@ impl CloseReason {
 struct ActiveConn {
     id: u64,
     holder_instance_id: String,
+    holder_internal_addr: String,
     close_tx: Option<oneshot::Sender<CloseReason>>,
 }
 
@@ -109,6 +125,7 @@ impl ActiveRegistry {
         &self,
         tenant: &str,
         holder_instance_id: String,
+        holder_internal_addr: String,
     ) -> (u64, oneshot::Receiver<CloseReason>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -119,6 +136,7 @@ impl ActiveRegistry {
         map.entry(tenant.to_owned()).or_default().push(ActiveConn {
             id,
             holder_instance_id,
+            holder_internal_addr,
             close_tx: Some(tx),
         });
         (id, rx)
@@ -155,9 +173,9 @@ impl ActiveRegistry {
         (tenants, conns)
     }
 
-    /// Close every active connection for `tenant` whose bound holder does not
-    /// match `current_holder` (or all connections for `tenant` when `None`).
-    fn close_mismatched(&self, tenant: &str, current_holder: Option<&str>) -> usize {
+    /// Close every active connection for `tenant` whose bound `(instance_id, internal_addr)`
+    /// does not match `current_holder` (or all connections for `tenant` when `None`).
+    fn close_mismatched(&self, tenant: &str, current_holder: Option<(&str, &str)>) -> usize {
         let mut map = self
             .by_tenant
             .lock()
@@ -167,7 +185,9 @@ impl ActiveRegistry {
         };
         let mut closed = 0usize;
         for conn in list.iter_mut() {
-            let matches = current_holder.is_some_and(|h| h == conn.holder_instance_id);
+            let matches = current_holder.is_some_and(|(id, addr)| {
+                id == conn.holder_instance_id && addr == conn.holder_internal_addr
+            });
             if !matches {
                 if let Some(tx) = conn.close_tx.take() {
                     let _ = tx.send(CloseReason::HolderChanged);
@@ -452,13 +472,21 @@ async fn holder_poll_loop(state: Arc<RouterState>, mut shutdown: oneshot::Receiv
                 // Poll ONLY tenants that currently have live proxied connections (R0 §9.5).
                 let tenants = state.active.active_tenants();
                 for tenant in tenants {
-                    match state.holders.lookup_fresh(&tenant).await {
+                    let lookup = tokio::select! {
+                        _ = &mut shutdown => return,
+                        res = state.holders.lookup_fresh(&tenant) => res,
+                    };
+                    match lookup {
                         HolderLookup::Live(target) => {
-                            let closed = state.active.close_mismatched(&tenant, Some(&target.instance_id));
+                            let closed = state.active.close_mismatched(
+                                &tenant,
+                                Some((&target.instance_id, &target.internal_addr)),
+                            );
                             if closed > 0 {
                                 tracing::info!(
                                     tenant,
                                     new_holder = %target.instance_id,
+                                    new_addr = %target.internal_addr,
                                     closed,
                                     "tenant holder changed; closed proxied connections with 1001"
                                 );
@@ -544,14 +572,32 @@ async fn handle_tcp(
         return handle_client_stream(tcp, peer_ip, None, state).await;
     }
 
-    let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp).await?;
+    let start = tokio::time::timeout(
+        CLIENT_HANDSHAKE_TIMEOUT,
+        LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp),
+    )
+    .await
+    .map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS ClientHello timed out")
+    })??;
     let sni = start.client_hello().server_name().map(str::to_owned);
-    let server_config = state
-        .certs
-        .resolve_for_sni(sni.as_deref())
+    let server_config = tokio::time::timeout(
+        CLIENT_HANDSHAKE_TIMEOUT,
+        state.certs.resolve_for_sni(sni.as_deref()),
+    )
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "SNI cert resolution timed out",
+        )
+    })?
+    .map_err(|e| std::io::Error::other(format!("SNI cert resolution failed: {e}")))?;
+    let tls = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, start.into_stream(server_config))
         .await
-        .map_err(|e| std::io::Error::other(format!("SNI cert resolution failed: {e}")))?;
-    let tls = start.into_stream(server_config).await?;
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS handshake timed out")
+        })??;
     handle_client_stream(tls, peer_ip, sni, state).await
 }
 
@@ -564,7 +610,9 @@ async fn handle_client_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let raw_head = read_request_head(&mut stream).await?;
+    let raw_head = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, read_request_head(&mut stream))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP head timed out"))??;
     let Some(head) = parse_upgrade_head(&raw_head) else {
         return reject(&mut stream, 400, "Bad Request").await;
     };
@@ -621,15 +669,19 @@ where
     };
 
     // Dial upstream; on 421 Misdirected Request, invalidate cached route and
-    // retry once if a different live holder exists.
-    let (upstream_ws, selected_protocol, bound_holder) =
+    // retry once if a different live holder or address exists.
+    let (mut upstream_ws, selected_protocol, bound_holder) =
         match dial_upstream(&state, &target, &tenant, peer_ip, &head, &raw_head).await {
             UpstreamDialResult::Upgraded { ws, protocol } => (ws, protocol, target),
+            UpstreamDialResult::BadRequest => {
+                return reject(&mut stream, 400, "Bad Request").await;
+            }
             UpstreamDialResult::Misdirected => {
                 state.holders.invalidate(&tenant);
                 match state.holders.lookup_fresh(&tenant).await {
                     HolderLookup::Live(new_target)
-                        if new_target.instance_id != target.instance_id =>
+                        if new_target.instance_id != target.instance_id
+                            || new_target.internal_addr != target.internal_addr =>
                     {
                         match dial_upstream(&state, &new_target, &tenant, peer_ip, &head, &raw_head)
                             .await
@@ -637,12 +689,16 @@ where
                             UpstreamDialResult::Upgraded { ws, protocol } => {
                                 (ws, protocol, new_target)
                             }
+                            UpstreamDialResult::BadRequest => {
+                                return reject(&mut stream, 400, "Bad Request").await;
+                            }
                             UpstreamDialResult::HttpRejection(resp) => {
                                 return forward_http_rejection(&mut stream, *resp).await;
                             }
                             UpstreamDialResult::Misdirected
                             | UpstreamDialResult::IncompatibleProtocol
                             | UpstreamDialResult::ConnectFailed => {
+                                state.holders.invalidate(&tenant);
                                 return reject_retry_after(
                                     &mut stream,
                                     503,
@@ -684,19 +740,36 @@ where
             }
             Ok(resp)
         };
-    let client_ws =
-        tokio_tungstenite::accept_hdr_async_with_config(prepended, header_cb, Some(ws_config))
-            .await
-            .map_err(|e| std::io::Error::other(format!("client WS accept failed: {e}")))?;
+    let mut client_ws = tokio::time::timeout(
+        CLIENT_HANDSHAKE_TIMEOUT,
+        tokio_tungstenite::accept_hdr_async_with_config(prepended, header_cb, Some(ws_config)),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "client WS accept timed out"))?
+    .map_err(|e| std::io::Error::other(format!("client WS accept failed: {e}")))?;
 
-    let (conn_id, close_rx) = state
-        .active
-        .register(&tenant, bound_holder.instance_id.clone());
+    let (conn_id, close_rx) = state.active.register(
+        &tenant,
+        bound_holder.instance_id.clone(),
+        bound_holder.internal_addr.clone(),
+    );
     let _guard = ActiveConnGuard {
         registry: state.active.clone(),
         tenant: tenant.clone(),
         id: conn_id,
     };
+
+    // Re-check draining after registration so a connection racing with
+    // `Router::stop()` never stays open past shutdown.
+    if state.draining.load(Ordering::Relaxed) {
+        let frame = CloseFrame {
+            code: CloseCode::Away,
+            reason: CLOSE_REASON_ROUTER_SHUTDOWN.into(),
+        };
+        let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, client_ws.close(Some(frame))).await;
+        let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, (*upstream_ws).close(None)).await;
+        return Ok(());
+    }
 
     relay_websockets(client_ws, *upstream_ws, close_rx, &state.holders, &tenant).await;
     Ok(())
@@ -711,6 +784,7 @@ enum UpstreamDialResult {
         ws: Box<tokio_tungstenite::WebSocketStream<Pin<BoxedStream>>>,
         protocol: Option<String>,
     },
+    BadRequest,
     Misdirected,
     IncompatibleProtocol,
     HttpRejection(Box<http::Response<Option<Vec<u8>>>>),
@@ -725,46 +799,6 @@ async fn dial_upstream(
     head: &ParsedUpgradeHead,
     raw_head: &[u8],
 ) -> UpstreamDialResult {
-    let Ok(tcp) = TcpStream::connect(&target.internal_addr).await else {
-        tracing::warn!(
-            tenant,
-            instance = %target.instance_id,
-            addr = %target.internal_addr,
-            "failed to connect to holder internal_addr"
-        );
-        return UpstreamDialResult::ConnectFailed;
-    };
-    let _ = tcp.set_nodelay(true);
-
-    let stream: Pin<BoxedStream> = match &state.internal {
-        InternalConnector::Mtls {
-            connector,
-            server_name,
-        } => {
-            let host = server_name
-                .as_deref()
-                .unwrap_or_else(|| strip_host_port(&target.internal_addr));
-            let Ok(sni) = parse_server_name(host) else {
-                tracing::error!(host, "invalid internal TLS server name");
-                return UpstreamDialResult::ConnectFailed;
-            };
-            match connector.connect(sni, tcp).await {
-                Ok(tls) => Pin::new(Box::new(tls)),
-                Err(err) => {
-                    tracing::warn!(
-                        tenant,
-                        instance = %target.instance_id,
-                        addr = %target.internal_addr,
-                        %err,
-                        "mTLS handshake with holder failed"
-                    );
-                    return UpstreamDialResult::ConnectFailed;
-                }
-            }
-        }
-        InternalConnector::Insecure => Pin::new(Box::new(tcp)),
-    };
-
     let Ok(request) = build_upstream_request(
         target,
         tenant,
@@ -773,45 +807,101 @@ async fn dial_upstream(
         raw_head,
         state.holders.expected_protocol(),
     ) else {
-        return UpstreamDialResult::ConnectFailed;
+        return UpstreamDialResult::BadRequest;
     };
 
-    match tokio_tungstenite::client_async_with_config(request, stream, Some(ws_proxy_config()))
-        .await
-    {
-        Ok((ws, response)) => {
-            let protocol = response
-                .headers()
-                .get(http::header::SEC_WEBSOCKET_PROTOCOL)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            UpstreamDialResult::Upgraded {
-                ws: Box::new(ws),
-                protocol,
-            }
-        }
-        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => match resp.status().as_u16() {
-            421 => UpstreamDialResult::Misdirected,
-            426 => {
-                tracing::error!(
-                    tenant,
-                    instance = %target.instance_id,
-                    "holder rejected X-Intent-Router-Protocol with 426 Upgrade Required"
-                );
-                UpstreamDialResult::IncompatibleProtocol
-            }
-            _ => UpstreamDialResult::HttpRejection(resp),
-        },
-        Err(err) => {
+    let dial_fut = async {
+        let Ok(tcp) = TcpStream::connect(&target.internal_addr).await else {
             tracing::warn!(
                 tenant,
                 instance = %target.instance_id,
-                %err,
-                "upstream WebSocket upgrade failed"
+                addr = %target.internal_addr,
+                "failed to connect to holder internal_addr"
+            );
+            return UpstreamDialResult::ConnectFailed;
+        };
+        let _ = tcp.set_nodelay(true);
+
+        let stream: Pin<BoxedStream> = match &state.internal {
+            InternalConnector::Mtls {
+                connector,
+                server_name,
+            } => {
+                let host = server_name
+                    .as_deref()
+                    .unwrap_or_else(|| strip_host_port(&target.internal_addr));
+                let Ok(sni) = parse_server_name(host) else {
+                    tracing::error!(host, "invalid internal TLS server name");
+                    return UpstreamDialResult::ConnectFailed;
+                };
+                match connector.connect(sni, tcp).await {
+                    Ok(tls) => Pin::new(Box::new(tls)),
+                    Err(err) => {
+                        tracing::warn!(
+                            tenant,
+                            instance = %target.instance_id,
+                            addr = %target.internal_addr,
+                            %err,
+                            "mTLS handshake with holder failed"
+                        );
+                        return UpstreamDialResult::ConnectFailed;
+                    }
+                }
+            }
+            InternalConnector::Insecure => Pin::new(Box::new(tcp)),
+        };
+
+        match tokio_tungstenite::client_async_with_config(request, stream, Some(ws_proxy_config()))
+            .await
+        {
+            Ok((ws, response)) => {
+                let protocol = response
+                    .headers()
+                    .get(http::header::SEC_WEBSOCKET_PROTOCOL)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                UpstreamDialResult::Upgraded {
+                    ws: Box::new(ws),
+                    protocol,
+                }
+            }
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                match resp.status().as_u16() {
+                    421 => UpstreamDialResult::Misdirected,
+                    426 => {
+                        tracing::error!(
+                            tenant,
+                            instance = %target.instance_id,
+                            "holder rejected X-Intent-Router-Protocol with 426 Upgrade Required"
+                        );
+                        UpstreamDialResult::IncompatibleProtocol
+                    }
+                    _ => UpstreamDialResult::HttpRejection(resp),
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    tenant,
+                    instance = %target.instance_id,
+                    %err,
+                    "upstream WebSocket upgrade failed"
+                );
+                UpstreamDialResult::ConnectFailed
+            }
+        }
+    };
+
+    tokio::time::timeout(UPSTREAM_DIAL_TIMEOUT, dial_fut)
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!(
+                tenant,
+                instance = %target.instance_id,
+                addr = %target.internal_addr,
+                "upstream dial timed out"
             );
             UpstreamDialResult::ConnectFailed
-        }
-    }
+        })
 }
 
 fn build_upstream_request(
@@ -854,11 +944,11 @@ fn build_upstream_request(
         }
         builder = builder.header(name.as_str(), value.as_str());
     }
-    // Forward Sec-WebSocket-Protocol and Cookie if present in the client head.
-    if let Some(proto) = extract_raw_header(raw_head, "sec-websocket-protocol") {
+    // Forward all Sec-WebSocket-Protocol and Cookie headers if present in the client head.
+    if let Some(proto) = extract_raw_headers_joined(raw_head, "sec-websocket-protocol", ", ") {
         builder = builder.header(http::header::SEC_WEBSOCKET_PROTOCOL, proto);
     }
-    if let Some(cookie) = extract_raw_header(raw_head, "cookie") {
+    if let Some(cookie) = extract_raw_headers_joined(raw_head, "cookie", "; ") {
         builder = builder.header(http::header::COOKIE, cookie);
     }
 
@@ -871,19 +961,26 @@ fn build_upstream_request(
     builder.body(())
 }
 
-fn extract_raw_header(raw_head: &[u8], target_name: &str) -> Option<String> {
+fn extract_raw_headers_joined(raw_head: &[u8], target_name: &str, sep: &str) -> Option<String> {
     let text = std::str::from_utf8(raw_head).ok()?;
-    for line in text.lines().skip(1) {
-        if let Some((name, val)) = line.split_once(':') {
+    let values: Vec<&str> = text
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (name, val) = line.split_once(':')?;
             if name.trim().eq_ignore_ascii_case(target_name) {
                 let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_owned());
-                }
+                (!trimmed.is_empty()).then_some(trimmed)
+            } else {
+                None
             }
-        }
+        })
+        .collect();
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.join(sep))
     }
-    None
 }
 
 async fn forward_http_rejection<W: AsyncWrite + Unpin>(
@@ -941,28 +1038,32 @@ async fn relay_websockets<C, U>(
                     code: CloseCode::Away,
                     reason: reason.message().into(),
                 };
-                let _ = client_ws.close(Some(frame.clone())).await;
-                let _ = upstream_ws.close(Some(frame)).await;
+                let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, client_ws.close(Some(frame.clone()))).await;
+                let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, upstream_ws.close(Some(frame))).await;
                 break;
             }
             msg = client_ws.next() => {
                 match msg {
                     Some(Ok(Message::Close(frame))) => {
-                        let _ = upstream_ws.close(frame).await;
+                        let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, upstream_ws.close(frame)).await;
                         break;
                     }
                     Some(Ok(m)) => {
-                        if upstream_ws.send(m).await.is_err() {
+                        if !matches!(tokio::time::timeout(RELAY_SEND_TIMEOUT, upstream_ws.send(m)).await, Ok(Ok(()))) {
                             holders.invalidate(tenant);
-                            let _ = client_ws.close(Some(CloseFrame {
-                                code: CloseCode::Away,
-                                reason: CLOSE_REASON_HOLDER_CHANGED.into(),
-                            })).await;
+                            let _ = tokio::time::timeout(
+                                CLOSE_FLUSH_TIMEOUT,
+                                client_ws.close(Some(CloseFrame {
+                                    code: CloseCode::Away,
+                                    reason: CLOSE_REASON_HOLDER_CHANGED.into(),
+                                })),
+                            )
+                            .await;
                             break;
                         }
                     }
                     Some(Err(_)) | None => {
-                        let _ = upstream_ws.close(None).await;
+                        let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, upstream_ws.close(None)).await;
                         break;
                     }
                 }
@@ -978,12 +1079,12 @@ async fn relay_websockets<C, U>(
                             other => other,
                         };
                         holders.invalidate(tenant);
-                        let _ = client_ws.close(close_frame).await;
+                        let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, client_ws.close(close_frame)).await;
                         break;
                     }
                     Some(Ok(m)) => {
-                        if client_ws.send(m).await.is_err() {
-                            let _ = upstream_ws.close(None).await;
+                        if !matches!(tokio::time::timeout(RELAY_SEND_TIMEOUT, client_ws.send(m)).await, Ok(Ok(()))) {
+                            let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, upstream_ws.close(None)).await;
                             break;
                         }
                     }
@@ -991,10 +1092,14 @@ async fn relay_websockets<C, U>(
                         // Upstream crashed or dropped TCP: invalidate cached
                         // route and close client with 1001 Going Away.
                         holders.invalidate(tenant);
-                        let _ = client_ws.close(Some(CloseFrame {
-                            code: CloseCode::Away,
-                            reason: CLOSE_REASON_HOLDER_CHANGED.into(),
-                        })).await;
+                        let _ = tokio::time::timeout(
+                            CLOSE_FLUSH_TIMEOUT,
+                            client_ws.close(Some(CloseFrame {
+                                code: CloseCode::Away,
+                                reason: CLOSE_REASON_HOLDER_CHANGED.into(),
+                            })),
+                        )
+                        .await;
                         break;
                     }
                 }

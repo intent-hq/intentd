@@ -889,3 +889,82 @@ async fn req6_health_and_ready_endpoints_survive_nats_loss() {
     router.stop().await;
     db.drop_schema().await;
 }
+
+#[tokio::test]
+async fn req3_replaced_process_with_same_instance_id_closes_old_addr_and_reroutes() {
+    let Some(db) = TestDb::new(true).await else {
+        return;
+    };
+    let bundle = generate_mtls_bundle();
+    let old_addr_holder = MockMtlsHolder::start("srv-old-addr", &bundle).await;
+    let new_addr_holder = MockMtlsHolder::start("srv-new-addr", &bundle).await;
+
+    let (_store, _lease) = claim_tenant(&db.pool, "alpha", "srv-same-id", LONG_TTL).await;
+    let _reg_old = register_server_process(
+        &db.pool,
+        "srv-same-id",
+        &old_addr_holder.addr,
+        ROUTER_PROTOCOL_VERSION,
+        "c1",
+        LONG_TTL,
+    )
+    .await
+    .unwrap();
+
+    let router = Router::start(
+        db.pool.clone(),
+        keyring(),
+        router_config_mtls(&bundle, "intent.test"),
+    )
+    .await
+    .expect("start router");
+
+    let (tls1, _) = connect_tls_client(router.port(), "alpha.intent.test").await;
+    let (mut ws1, _) = tokio_tungstenite::client_async("wss://alpha.intent.test/ws", tls1)
+        .await
+        .expect("connect to old addr");
+    ws1.send(Message::Text("ping".into())).await.unwrap();
+    assert_eq!(
+        ws1.next().await.unwrap().unwrap(),
+        Message::Text("srv-old-addr:ping".into())
+    );
+
+    // Same instance_id re-registers at a new internal_addr (pod restart with stable id).
+    let _reg_new = register_server_process(
+        &db.pool,
+        "srv-same-id",
+        &new_addr_holder.addr,
+        ROUTER_PROTOCOL_VERSION,
+        "c2",
+        LONG_TTL,
+    )
+    .await
+    .unwrap();
+
+    // Router must detect the internal_addr change and close ws1 with 1001.
+    let close_msg = tokio::time::timeout(test_timeout(Duration::from_secs(5)), ws1.next())
+        .await
+        .expect("router must close connection when same instance_id changes address")
+        .expect("close frame")
+        .expect("valid close message");
+    match close_msg {
+        Message::Close(Some(frame)) => assert_eq!(frame.code, CloseCode::Away),
+        other => panic!("expected Close(1001), got {other:?}"),
+    }
+
+    // Next connection reaches the new internal_addr, never the stale one.
+    let (tls2, _) = connect_tls_client(router.port(), "alpha.intent.test").await;
+    let (mut ws2, _) = tokio_tungstenite::client_async("wss://alpha.intent.test/ws", tls2)
+        .await
+        .expect("connect to new addr");
+    ws2.send(Message::Text("ping2".into())).await.unwrap();
+    assert_eq!(
+        ws2.next().await.unwrap().unwrap(),
+        Message::Text("srv-new-addr:ping2".into())
+    );
+
+    router.stop().await;
+    old_addr_holder.stop().await;
+    new_addr_holder.stop().await;
+    db.drop_schema().await;
+}
