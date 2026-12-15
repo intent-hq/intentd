@@ -568,6 +568,35 @@ fn origin_policy_allows_configured_domains_and_hosts_and_rejects_others() {
     assert!(!policy.is_allowed_with_local_host(Some("null"), LOCAL));
 }
 
+#[test]
+fn origin_policy_default_matches_desktop_origin_table_unchanged() {
+    let default_policy = OriginPolicy::default();
+    let cases = [
+        None,
+        Some(""),
+        Some("file://"),
+        Some("file:///Applications/Intent.app/index.html"),
+        Some("http://localhost:5180"),
+        Some("https://127.0.0.1:5181"),
+        Some("https://[::1]:5181"),
+        Some("https://clement-mac:5181"),
+        Some("https://clement-mac.local:5181"),
+        Some("null"),
+        Some("https://evil.example"),
+        Some("https://tenant-a.intent.example"),
+        Some("not a url"),
+        Some("https:///path"),
+        Some("https://:5180"),
+    ];
+    for origin in cases {
+        assert_eq!(
+            default_policy.is_allowed_with_local_host(origin, LOCAL),
+            is_allowed_origin_with_host(origin, LOCAL),
+            "default OriginPolicy must match desktop origin table for {origin:?}"
+        );
+    }
+}
+
 /// A wedged keychain: `load_token` returns `None` within the timeout and the
 /// caller sees an unset token instead of hanging forever.
 ///

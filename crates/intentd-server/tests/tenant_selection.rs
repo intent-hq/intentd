@@ -622,7 +622,7 @@ async fn internal_mtls_trusts_router_headers_and_rejects_untrusted_clients() {
         dir.path(),
         Some("intent.example"),
         None,
-        None,
+        Some("alpha"),
         Some(mtls.internal_config()),
     ))
     .await
@@ -702,6 +702,33 @@ async fn internal_mtls_trusts_router_headers_and_rejects_untrusted_clients() {
     .await
     .expect_err("unserved tenant on internal hop must return 421");
     assert_eq!(refused_status(&err_421), Some(421));
+
+    // Missing or empty X-Intent-Tenant on internal mTLS hop -> 400 Bad Request,
+    // never falls back to default_tenant.
+    let err_missing = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&tok_a),
+        &[("X-Intent-Router-Protocol", &proto)],
+    )
+    .await
+    .expect_err("missing X-Intent-Tenant on internal hop must be refused");
+    assert_eq!(refused_status(&err_missing), Some(400));
+
+    let err_empty = wss_internal(
+        internal_port,
+        mtls.router_client_config(),
+        "/ws",
+        Some(&tok_a),
+        &[
+            ("X-Intent-Router-Protocol", &proto),
+            ("X-Intent-Tenant", "   "),
+        ],
+    )
+    .await
+    .expect_err("empty X-Intent-Tenant on internal hop must be refused");
+    assert_eq!(refused_status(&err_empty), Some(400));
 
     // Tenant A token refused for Tenant B on internal hop.
     let err_401 = wss_internal(
@@ -819,23 +846,25 @@ async fn router_hop_enforces_origin_local_only_guest_caps_and_invite_throttle() 
     let tok_a = owner_token(&svc_a);
     let proto = ROUTER_PROTOCOL_VERSION.to_string();
 
-    // (2a) Origin check: evil origin is rejected with 403 even on router loopback hop;
-    // configured public domain origin is allowed.
-    let bad_origin = wss_internal(
-        internal_port,
-        mtls.router_client_config(),
-        "/ws",
-        Some(&tok_a),
-        &[
-            ("X-Intent-Router-Protocol", &proto),
-            ("X-Intent-Tenant", "alpha"),
-            ("X-Forwarded-For", "203.0.113.10"),
-            ("Origin", "https://evil.example"),
-        ],
-    )
-    .await
-    .expect_err("disallowed origin must be rejected on router hop");
-    assert_eq!(refused_status(&bad_origin), Some(403));
+    // (2a) Origin check: evil origin AND another tenant's origin are rejected
+    // with 403 even on router loopback hop; only this tenant's host is allowed.
+    for disallowed in ["https://evil.example", "https://beta.intent.example"] {
+        let bad_origin = wss_internal(
+            internal_port,
+            mtls.router_client_config(),
+            "/ws",
+            Some(&tok_a),
+            &[
+                ("X-Intent-Router-Protocol", &proto),
+                ("X-Intent-Tenant", "alpha"),
+                ("X-Forwarded-For", "203.0.113.10"),
+                ("Origin", disallowed),
+            ],
+        )
+        .await
+        .expect_err("disallowed or cross-tenant origin must be rejected on router hop");
+        assert_eq!(refused_status(&bad_origin), Some(403), "{disallowed}");
+    }
 
     let mut ws_a = wss_internal(
         internal_port,

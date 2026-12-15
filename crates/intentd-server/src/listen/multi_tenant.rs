@@ -114,13 +114,19 @@ pub struct PublicRouterConfig {
 }
 
 impl PublicRouterConfig {
-    /// Build an [`OriginPolicy`] covering the configured public domain and
-    /// explicit public hosts.
+    /// Build an [`OriginPolicy`] scoped to `tenant`: permits `<tenant>.<domain>`
+    /// (and the bare `<domain>` apex, plus any explicit `public_hosts`), never
+    /// another tenant's subdomain.
     #[must_use]
-    pub fn origin_policy(&self) -> OriginPolicy {
+    pub fn origin_policy_for_tenant(&self, tenant: &str) -> OriginPolicy {
+        let mut allowed_hosts = self.public_hosts.clone();
+        if let Some(domain) = &self.domain {
+            allowed_hosts.push(format!("{tenant}.{domain}"));
+            allowed_hosts.push(domain.clone());
+        }
         OriginPolicy {
-            allowed_domains: self.domain.iter().cloned().collect(),
-            allowed_hosts: self.public_hosts.clone(),
+            allowed_domains: Vec::new(),
+            allowed_hosts,
         }
     }
 
@@ -559,7 +565,7 @@ impl MultiTenantListener {
             base_port: self.ws_port,
             rpc_limiter: limiter.clone(),
             guest_limits,
-            origin_policy: self.config.router.origin_policy(),
+            origin_policy: self.config.router.origin_policy_for_tenant(&tenant),
             ..WsOptions::default()
         };
 
