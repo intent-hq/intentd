@@ -355,6 +355,183 @@ pub fn diff_two_dot(repo_path: &Path, from_sha: &str, to_ref: &str) -> Result<Ve
     diff_to_file_summaries(&diff)
 }
 
+/// Delta metadata for one changed entry in a committed two-dot branch diff,
+/// collected without computing line patches or loading blob contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchDiffDelta {
+    pub path: String,
+    old_oid: Oid,
+    new_oid: Oid,
+    pub old_is_gitlink: bool,
+    pub new_is_gitlink: bool,
+}
+
+impl BranchDiffDelta {
+    /// The old-side object SHA, or `None` when absent (`Oid::zero()`).
+    #[must_use]
+    pub fn old_oid(&self) -> Option<String> {
+        oid_to_opt(self.old_oid)
+    }
+
+    /// The new-side object SHA, or `None` when absent (`Oid::zero()`).
+    #[must_use]
+    pub fn new_oid(&self) -> Option<String> {
+        oid_to_opt(self.new_oid)
+    }
+}
+
+/// Single-open session for branch diffs (`git.branchDiff`): opens the
+/// repository once, resolves the branch boundary and target commit/trees once,
+/// runs `diff_tree_to_tree` extracting only delta metadata (without calling
+/// `Patch::from_diff` or `line_stats()`), and hydrates blob contents directly
+/// from the open repository for only the entries selected by the caller.
+pub struct BranchDiffSession {
+    repo: Repository,
+    boundary: String,
+    target_sha: String,
+    deltas: Vec<BranchDiffDelta>,
+}
+
+impl BranchDiffSession {
+    /// Open `repo_path` once, resolve the branch boundary and `target_ref`
+    /// commit/trees, and collect delta metadata for `<boundary>..<target_ref>`.
+    /// Returns `Ok(None)` when no boundary can be resolved.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the repository cannot be opened or a
+    /// libgit2 diff operation fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a diff delta reported by libgit2 cannot be re-fetched by
+    /// index (an internal libgit2 invariant violation).
+    pub fn open(
+        repo_path: &Path,
+        base_ref: Option<&str>,
+        base_sha: Option<&str>,
+        target_ref: &str,
+    ) -> Result<Option<Self>> {
+        let repo = Repository::open(repo_path).map_err(map_git_err)?;
+        let Some((boundary_oid, target_oid)) =
+            resolve_branch_boundary_in_repo(&repo, base_ref, base_sha, target_ref)
+        else {
+            return Ok(None);
+        };
+
+        let boundary = boundary_oid.to_string();
+        let target_sha = target_oid.to_string();
+
+        let deltas = {
+            let mut deltas: Vec<BranchDiffDelta> = Vec::new();
+            if let (Ok(from_commit), Ok(to_commit)) =
+                (repo.find_commit(boundary_oid), repo.find_commit(target_oid))
+            {
+                if let (Ok(from_tree), Ok(to_tree)) = (from_commit.tree(), to_commit.tree()) {
+                    let diff = repo
+                        .diff_tree_to_tree(Some(&from_tree), Some(&to_tree), None)
+                        .map_err(map_git_err)?;
+                    let len = diff.deltas().len();
+                    deltas.reserve(len);
+                    // libgit2's default tree diff splits type changes (e.g. regular file <->
+                    // symlink or gitlink) into separate delete + add deltas at the same path.
+                    // Coalesce same-path deltas so each path emits one entry carrying both sides.
+                    let mut by_path: std::collections::HashMap<String, usize> =
+                        std::collections::HashMap::with_capacity(len);
+                    for i in 0..len {
+                        let delta = diff.get_delta(i).expect("delta index in range");
+                        let path = delta
+                            .new_file()
+                            .path()
+                            .or_else(|| delta.old_file().path())
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let old_oid = delta.old_file().id();
+                        let new_oid = delta.new_file().id();
+                        let old_is_gitlink = delta.old_file().mode() == FileMode::Commit;
+                        let new_is_gitlink = delta.new_file().mode() == FileMode::Commit;
+                        if let Some(&idx) = by_path.get(&path) {
+                            let existing = &mut deltas[idx];
+                            if existing.old_oid.is_zero() && !old_oid.is_zero() {
+                                existing.old_oid = old_oid;
+                                existing.old_is_gitlink = old_is_gitlink;
+                            }
+                            if existing.new_oid.is_zero() && !new_oid.is_zero() {
+                                existing.new_oid = new_oid;
+                                existing.new_is_gitlink = new_is_gitlink;
+                            }
+                        } else {
+                            let idx = deltas.len();
+                            by_path.insert(path.clone(), idx);
+                            deltas.push(BranchDiffDelta {
+                                path,
+                                old_oid,
+                                new_oid,
+                                old_is_gitlink,
+                                new_is_gitlink,
+                            });
+                        }
+                    }
+                }
+            }
+            deltas
+        };
+
+        Ok(Some(Self {
+            repo,
+            boundary,
+            target_sha,
+            deltas,
+        }))
+    }
+
+    /// The resolved boundary commit SHA.
+    #[must_use]
+    pub fn boundary(&self) -> &str {
+        &self.boundary
+    }
+
+    /// The resolved target commit SHA.
+    #[must_use]
+    pub fn target_sha(&self) -> &str {
+        &self.target_sha
+    }
+
+    /// Delta metadata for every changed entry in `<boundary>..<target_ref>`.
+    #[must_use]
+    pub fn deltas(&self) -> &[BranchDiffDelta] {
+        &self.deltas
+    }
+
+    /// Hydrate `(old_content, new_content)` for `delta` directly from the
+    /// already-open repository's object database.
+    ///
+    /// - `Oid::zero()` (missing side for added/deleted entries) yields `""`.
+    /// - Gitlink (`160000`) sides synthesize `Subproject commit <sha>\n`.
+    /// - Blob sides are read via `Repository::find_blob` and decoded with
+    ///   `String::from_utf8_lossy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if a referenced non-zero blob cannot be read.
+    pub fn read_delta_contents(&self, delta: &BranchDiffDelta) -> Result<(String, String)> {
+        let old_content = self.read_side(delta.old_oid, delta.old_is_gitlink)?;
+        let new_content = self.read_side(delta.new_oid, delta.new_is_gitlink)?;
+        Ok((old_content, new_content))
+    }
+
+    fn read_side(&self, oid: Oid, is_gitlink: bool) -> Result<String> {
+        if oid.is_zero() {
+            return Ok(String::new());
+        }
+        if is_gitlink {
+            return Ok(format!("Subproject commit {oid}\n"));
+        }
+        let blob = self.repo.find_blob(oid).map_err(map_git_err)?;
+        Ok(String::from_utf8_lossy(blob.content()).into_owned())
+    }
+}
+
 /// Resolve the branch boundary the FE branch-base diff/numstat callers use:
 /// prefer the merge-base of `target_ref` and `base_ref` (trying `origin/<base>`
 /// before the bare ref name when `base_ref` has no `/`), else fall back to
@@ -373,14 +550,23 @@ pub fn resolve_branch_boundary(
     target_ref: &str,
 ) -> Result<Option<String>> {
     let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    let target_oid = match repo
+    Ok(
+        resolve_branch_boundary_in_repo(&repo, base_ref, base_sha, target_ref)
+            .map(|(boundary, _target)| boundary.to_string()),
+    )
+}
+
+fn resolve_branch_boundary_in_repo(
+    repo: &Repository,
+    base_ref: Option<&str>,
+    base_sha: Option<&str>,
+    target_ref: &str,
+) -> Option<(Oid, Oid)> {
+    let target_oid = repo
         .revparse_single(target_ref)
         .ok()
-        .and_then(|o| o.peel_to_commit().ok())
-    {
-        Some(c) => c.id(),
-        None => return Ok(None),
-    };
+        .and_then(|o| o.peel_to_commit().ok())?
+        .id();
 
     if let Some(base) = base_ref.filter(|s| !s.is_empty()) {
         let candidates: Vec<String> = if base.contains('/') {
@@ -396,28 +582,28 @@ pub fn resolve_branch_boundary(
                 continue;
             };
             if let Ok(mb) = repo.merge_base(target_oid, commit.id()) {
-                return Ok(Some(mb.to_string()));
+                return Some((mb, target_oid));
             }
         }
     }
 
     if let Some(sha) = base_sha.filter(|s| !s.is_empty()) {
         let Ok(obj) = repo.revparse_single(sha) else {
-            return Ok(None);
+            return None;
         };
         let Ok(commit) = obj.peel_to_commit() else {
-            return Ok(None);
+            return None;
         };
         if repo
             .graph_descendant_of(target_oid, commit.id())
             .unwrap_or(false)
             || target_oid == commit.id()
         {
-            return Ok(Some(commit.id().to_string()));
+            return Some((commit.id(), target_oid));
         }
     }
 
-    Ok(None)
+    None
 }
 
 /// Per-file summaries for the commit `<commit_hash>^..<commit_hash>` (the
@@ -1251,5 +1437,176 @@ mod tests {
         let boundary =
             resolve_branch_boundary(dir.path(), Some("no-such-ref"), None, "HEAD").unwrap();
         assert!(boundary.is_none());
+    }
+
+    #[test]
+    fn branch_diff_session_handles_edge_cases_and_matches_two_dot() {
+        let dir = init_repo("branch-diff-session");
+        let repo = Repository::open(dir.path()).unwrap();
+        let sig = repo.signature().unwrap();
+
+        let old_pin = "1111111111111111111111111111111111111111";
+        let new_pin = "2222222222222222222222222222222222222222";
+        let added_pin = "3333333333333333333333333333333333333333";
+
+        let base_oid = {
+            let mut tb = repo.treebuilder(None).unwrap();
+            let mod_blob = repo.blob(b"old modified\n").unwrap();
+            let del_blob = repo.blob(b"to be deleted\n").unwrap();
+            let ren_blob = repo.blob(b"renamed payload\n").unwrap();
+            let bin_blob = repo.blob(&[0x00, 0xFF, b'a', 0x80]).unwrap();
+            let type_blob = repo.blob(b"regular before\n").unwrap();
+            let link_before_blob = repo.blob(b"old/target").unwrap();
+            let file_to_gitlink_blob = repo.blob(b"was file\n").unwrap();
+            tb.insert("modified.txt", mod_blob, 0o100_644).unwrap();
+            tb.insert("deleted.txt", del_blob, 0o100_644).unwrap();
+            tb.insert("rename_from.txt", ren_blob, 0o100_644).unwrap();
+            tb.insert("binary.bin", bin_blob, 0o100_644).unwrap();
+            tb.insert("typechange", type_blob, 0o100_644).unwrap();
+            tb.insert("link_to_file", link_before_blob, 0o120_000)
+                .unwrap();
+            tb.insert("file_to_gitlink", file_to_gitlink_blob, 0o100_644)
+                .unwrap();
+            tb.insert("sub_bump", Oid::from_str(old_pin).unwrap(), 0o160_000)
+                .unwrap();
+            tb.insert("sub_del", Oid::from_str(old_pin).unwrap(), 0o160_000)
+                .unwrap();
+            let tree = repo.find_tree(tb.write().unwrap()).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+                .unwrap()
+        };
+
+        let tip_oid = {
+            let mut tb = repo.treebuilder(None).unwrap();
+            let mod_blob = repo.blob(b"new modified\n").unwrap();
+            let add_blob = repo.blob(b"brand new\n").unwrap();
+            let ren_blob = repo.blob(b"renamed payload\n").unwrap();
+            let bin_blob = repo.blob(&[0xFF, 0xFE, b'b']).unwrap();
+            let link_blob = repo.blob(b"target/path").unwrap();
+            let file_after_blob = repo.blob(b"now regular\n").unwrap();
+            tb.insert("modified.txt", mod_blob, 0o100_644).unwrap();
+            tb.insert("added.txt", add_blob, 0o100_644).unwrap();
+            tb.insert("rename_to.txt", ren_blob, 0o100_644).unwrap();
+            tb.insert("binary.bin", bin_blob, 0o100_644).unwrap();
+            tb.insert("typechange", link_blob, 0o120_000).unwrap();
+            tb.insert("link_to_file", file_after_blob, 0o100_644)
+                .unwrap();
+            tb.insert(
+                "file_to_gitlink",
+                Oid::from_str(added_pin).unwrap(),
+                0o160_000,
+            )
+            .unwrap();
+            tb.insert("sub_bump", Oid::from_str(new_pin).unwrap(), 0o160_000)
+                .unwrap();
+            tb.insert("sub_add", Oid::from_str(added_pin).unwrap(), 0o160_000)
+                .unwrap();
+            let tree = repo.find_tree(tb.write().unwrap()).unwrap();
+            let parent = repo.find_commit(base_oid).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "tip", &tree, &[&parent])
+                .unwrap()
+        };
+
+        let base_str = base_oid.to_string();
+        let session = BranchDiffSession::open(dir.path(), None, Some(&base_str), "HEAD")
+            .unwrap()
+            .expect("boundary resolves");
+        assert_eq!(session.boundary(), base_str);
+        assert_eq!(session.target_sha(), tip_oid.to_string());
+
+        // Delta list matches deduplicated `diff_two_dot` paths (same-path typechange
+        // delete+add pairs are coalesced into a single entry).
+        let legacy = diff_two_dot(dir.path(), &base_str, "HEAD").unwrap();
+        let session_paths: Vec<&str> = session.deltas().iter().map(|d| d.path.as_str()).collect();
+        let mut legacy_paths: Vec<&str> = legacy.iter().map(|f| f.path.as_str()).collect();
+        legacy_paths.dedup();
+        assert_eq!(session_paths, legacy_paths);
+
+        let by_path = |p: &str| {
+            let d = session
+                .deltas()
+                .iter()
+                .find(|d| d.path == p)
+                .unwrap_or_else(|| panic!("missing delta for {p}"));
+            session.read_delta_contents(d).unwrap()
+        };
+
+        assert_eq!(
+            by_path("modified.txt"),
+            ("old modified\n".to_string(), "new modified\n".to_string())
+        );
+        assert_eq!(
+            by_path("added.txt"),
+            (String::new(), "brand new\n".to_string())
+        );
+        assert_eq!(
+            by_path("deleted.txt"),
+            ("to be deleted\n".to_string(), String::new())
+        );
+        assert_eq!(
+            by_path("rename_from.txt"),
+            ("renamed payload\n".to_string(), String::new())
+        );
+        assert_eq!(
+            by_path("rename_to.txt"),
+            (String::new(), "renamed payload\n".to_string())
+        );
+        assert_eq!(
+            by_path("binary.bin"),
+            (
+                String::from_utf8_lossy(&[0x00, 0xFF, b'a', 0x80]).into_owned(),
+                String::from_utf8_lossy(&[0xFF, 0xFE, b'b']).into_owned()
+            )
+        );
+        assert_eq!(
+            by_path("sub_bump"),
+            (
+                format!("Subproject commit {old_pin}\n"),
+                format!("Subproject commit {new_pin}\n")
+            )
+        );
+        assert_eq!(
+            by_path("sub_add"),
+            (String::new(), format!("Subproject commit {added_pin}\n"))
+        );
+        assert_eq!(
+            by_path("sub_del"),
+            (format!("Subproject commit {old_pin}\n"), String::new())
+        );
+
+        // Typechanges (regular file <-> symlink, regular file -> gitlink) are
+        // coalesced into a single delta per path carrying both revisions.
+        for (path, expected) in [
+            (
+                "typechange",
+                ("regular before\n".to_string(), "target/path".to_string()),
+            ),
+            (
+                "link_to_file",
+                ("old/target".to_string(), "now regular\n".to_string()),
+            ),
+            (
+                "file_to_gitlink",
+                (
+                    "was file\n".to_string(),
+                    format!("Subproject commit {added_pin}\n"),
+                ),
+            ),
+        ] {
+            let matching: Vec<(String, String)> = session
+                .deltas()
+                .iter()
+                .filter(|d| d.path == path)
+                .map(|d| session.read_delta_contents(d).unwrap())
+                .collect();
+            assert_eq!(matching, vec![expected], "coalesced delta for {path}");
+        }
+
+        // Unresolved boundary yields Ok(None).
+        assert!(
+            BranchDiffSession::open(dir.path(), Some("no-such-ref"), None, "HEAD")
+                .unwrap()
+                .is_none()
+        );
     }
 }
