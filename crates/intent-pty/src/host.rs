@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(all(test, unix))]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -375,12 +377,16 @@ struct PtySession {
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     fanout: Arc<Mutex<Fanout>>,
     reader: Mutex<Option<JoinHandle<()>>>,
-    /// Ask the Unix reader to drain queued output and stop without waiting for EOF.
+    /// Ask the Unix reader, writer, and exit watcher to wake and stop without
+    /// waiting for EOF. `None` for remote terminals that have no local Unix I/O.
     #[cfg(unix)]
-    stop_reader: Arc<AtomicBool>,
+    stop_reader: Option<Arc<unix_io::CancelSignal>>,
     /// Exit watcher thread: reaps the child, then releases `slave` once the
     /// reader has drained the queue (see `exit_watch_loop`).
     watcher: Mutex<Option<JoinHandle<()>>>,
+    /// True while `exit_watch_loop` is running and responsible for notifying
+    /// [`Self::exit_notify`] when the child exits.
+    exit_watch_active: AtomicBool,
     /// Set for a terminal whose process runs on another machine (see
     /// `remote.rs`).
     remote: Option<remote::RemoteHandle>,
@@ -388,8 +394,15 @@ struct PtySession {
     /// it survives later teardown/removal (the `portable-pty` child only yields
     /// its status once).
     exit: Mutex<Option<PtyExit>>,
+    /// Wakes async exit waiters (`wait_exit` / `wait`) once an exit is latched
+    /// or `exit_watch_loop` terminates.
+    exit_notify: Arc<tokio::sync::Notify>,
     /// The workload's leaf cgroup, when contained (intent-hq/intent#9809).
     leaf: Option<intent_core::workload::Leaf>,
+    #[cfg(all(test, unix))]
+    reader_waits: Arc<AtomicUsize>,
+    #[cfg(all(test, unix))]
+    watcher_waits: AtomicUsize,
 }
 
 /// Latch and return a session's exit status: returns the cached value, or polls
@@ -429,6 +442,8 @@ fn observe_exit(session: &PtySession) -> Option<PtyExit> {
         }
     };
     *cached = Some(exit.clone());
+    drop(cached);
+    session.exit_notify.notify_waiters();
     Some(exit)
 }
 
@@ -584,10 +599,12 @@ impl PtyHost {
         // Prepare I/O before spawning: an fd/configuration failure must not
         // leave a child behind without a session to own its cleanup.
         #[cfg(unix)]
-        let stop_reader = Arc::new(AtomicBool::new(false));
+        let stop_reader = Arc::new(unix_io::CancelSignal::new().map_err(internal)?);
         #[cfg(unix)]
         let (reader, writer) =
             unix_io::open(pair.master.as_ref(), &stop_reader).map_err(internal)?;
+        #[cfg(all(test, unix))]
+        let reader_waits = reader.wait_calls_counter();
         #[cfg(unix)]
         let (reader, writer): (Box<dyn Read + Send>, Box<dyn Write + Send>) =
             (Box::new(reader), Box::new(writer));
@@ -667,11 +684,17 @@ impl PtyHost {
             fanout,
             reader: Mutex::new(Some(handle)),
             #[cfg(unix)]
-            stop_reader,
+            stop_reader: Some(stop_reader),
             watcher: Mutex::new(None),
+            exit_watch_active: AtomicBool::new(true),
             exit: Mutex::new(None),
+            exit_notify: Arc::default(),
             remote: None,
             leaf,
+            #[cfg(all(test, unix))]
+            reader_waits,
+            #[cfg(all(test, unix))]
+            watcher_waits: AtomicUsize::new(0),
         });
 
         let watcher_session = Arc::clone(&session);
@@ -860,10 +883,17 @@ impl PtyHost {
     pub(crate) async fn wait(&self, id: PtyId) -> Result<PtyExit> {
         let session = self.get(id)?;
         loop {
+            let notified = session.exit_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(exit) = observe_exit(&session) {
                 return Ok(exit);
             }
-            tokio::time::sleep(REAP_POLL).await;
+            if session.exit_watch_active.load(Ordering::Acquire) || session.remote.is_some() {
+                notified.await;
+            } else {
+                tokio::time::sleep(REAP_POLL).await;
+            }
         }
     }
 
@@ -905,11 +935,18 @@ impl PtyHost {
             };
         };
         let exit = loop {
+            let notified = session.exit_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(exit) = observe_exit(&session) {
                 break exit;
             }
-            tail.collect_until(tokio::time::sleep(REAP_POLL), None)
-                .await;
+            if session.exit_watch_active.load(Ordering::Acquire) || session.remote.is_some() {
+                tail.collect_until(notified, None).await;
+            } else {
+                tail.collect_until(tokio::time::sleep(REAP_POLL), None)
+                    .await;
+            }
         };
         if wait.reap_group {
             reap_stragglers(&session).await;
@@ -1250,6 +1287,16 @@ impl PtyHost {
             .get(&id)
             .is_some_and(|s| s.slave.lock().unwrap().is_some())
     }
+
+    /// Blocking wait counts for `(reader, exit_watcher)` (zero-spin inspection).
+    #[cfg(all(test, unix))]
+    fn wakeup_counts(&self, id: PtyId) -> Option<(usize, usize)> {
+        let session = self.sessions.lock().unwrap().get(&id).cloned()?;
+        Some((
+            session.reader_waits.load(Ordering::Relaxed),
+            session.watcher_waits.load(Ordering::Relaxed),
+        ))
+    }
 }
 
 /// Whether the PTY master has unread output pending in the kernel queue
@@ -1445,20 +1492,73 @@ fn pid_gone(_pid: u32) -> bool {
     false
 }
 
-/// Per-PTY exit watcher (own thread): poll until the child is reaped (latching
+/// Check whether teardown already took over (`Some(false)`) or the child has
+/// exited and been latched (`Some(true)`).
+fn check_exit_or_teardown(session: &PtySession) -> Option<bool> {
+    #[cfg(unix)]
+    if session
+        .stop_reader
+        .as_ref()
+        .is_some_and(|stop| stop.is_stopped())
+    {
+        return Some(false);
+    }
+    if session.slave.lock().unwrap().is_none() {
+        return Some(false);
+    }
+    if observe_exit(session).is_some() {
+        return Some(true);
+    }
+    None
+}
+
+/// Wait until the child exits (`true`) or teardown takes over (`false`).
+/// On Unix, registers a kernel exit waiter (`pidfd_open` on Linux, `kqueue`
+/// `EVFILT_PROC`/`NOTE_EXIT` on macOS) and checks `observe_exit` immediately
+/// afterwards to close the spawn-exit race without periodic polling.
+#[cfg(unix)]
+fn wait_for_child_exit(session: &PtySession) -> bool {
+    let Some(wake) = session.stop_reader.as_deref() else {
+        return false;
+    };
+    let mut waiter = unix_io::ExitWaiter::new(session.pid, wake);
+    loop {
+        if let Some(exited) = check_exit_or_teardown(session) {
+            return exited;
+        }
+        #[cfg(test)]
+        session.watcher_waits.fetch_add(1, Ordering::Relaxed);
+        waiter.wait();
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_for_child_exit(session: &PtySession) -> bool {
+    loop {
+        if let Some(exited) = check_exit_or_teardown(session) {
+            return exited;
+        }
+        std::thread::sleep(REAP_POLL);
+    }
+}
+
+/// Per-PTY exit watcher (own thread): wait until the child is reaped (latching
 /// its exit status), then wait — bounded — for the reader to drain any output
 /// still queued on the master, and release the held slave fd so the reader
 /// observes EOF and its thread exits (monorepo#587). Returns early when
-/// teardown has already released the slave.
+/// teardown has already started or released the slave.
 fn exit_watch_loop(session: &PtySession) {
-    loop {
-        if session.slave.lock().unwrap().is_none() {
-            return; // torn down; teardown joins the reader itself
+    struct ActiveGuard<'a>(&'a PtySession);
+    impl Drop for ActiveGuard<'_> {
+        fn drop(&mut self) {
+            self.0.exit_watch_active.store(false, Ordering::Release);
+            self.0.exit_notify.notify_waiters();
         }
-        if observe_exit(session).is_some() {
-            break;
-        }
-        std::thread::sleep(REAP_POLL);
+    }
+    let _active = ActiveGuard(session);
+
+    if !wait_for_child_exit(session) {
+        return; // torn down; teardown joins the reader itself
     }
     // The child is reaped, so no further output arrives from it — only unread
     // bytes can remain queued. Closing the held slave while bytes are queued
@@ -1611,7 +1711,9 @@ fn reap_refused_spawn(session: &PtySession) {
 /// our slave open until queued output has drained (macOS discards it on close).
 fn finish_io(session: &PtySession) {
     #[cfg(unix)]
-    session.stop_reader.store(true, Ordering::Release);
+    if let Some(stop) = &session.stop_reader {
+        stop.signal();
+    }
     #[cfg(not(unix))]
     {
         session.slave.lock().unwrap().take();
@@ -1625,6 +1727,7 @@ fn finish_io(session: &PtySession) {
     if let Some(handle) = session.watcher.lock().unwrap().take() {
         let _ = handle.join();
     }
+    let _ = observe_exit(session);
 }
 
 /// SIGTERM the process group, then escalate to SIGKILL when the group is
@@ -2752,6 +2855,156 @@ mod tests {
         assert_eq!(host.try_exit(id).unwrap(), Some(exit));
         assert!(host.scrollback(id).is_ok());
         assert!(host.kill(id).await);
+    }
+
+    /// Regression test for the spawn-exit race with event-driven exit watchers:
+    /// immediate-exit children must always have their exit code observed, full
+    /// output drained, and held slave/reader cleaned up without needing `kill`.
+    #[tokio::test]
+    async fn fast_exit_event_driven_watcher_closes_spawn_exit_race() {
+        let host = PtyHost::new();
+        for i in 0..24 {
+            let marker = format!("fast-race-{i}");
+            let mut spec = SpawnSpec::new("s", "sh");
+            spec.args = vec!["-c".into(), format!("printf '{marker}'; exit 7")];
+            let id = host.spawn(spec).unwrap();
+            let Attachment { backlog, mut live } = host.attach(id).unwrap();
+
+            let tail = tokio::time::timeout(
+                intentd_test_support::test_timeout(Duration::from_secs(10)),
+                host.wait_exit(id, ExitWait::SCRIPT, Some(&mut live)),
+            )
+            .await
+            .expect("wait_exit settled for fast-exiting child");
+
+            let exit = tail.exit.expect("exit status latched");
+            assert_eq!(exit.exit_code, 7, "{marker}: exit code mismatch");
+            assert!(exit.observed, "{marker}: exit must be observed");
+            assert!(!exit.success);
+            assert!(host.output_eof(id).unwrap(), "{marker}: reader hit EOF");
+
+            let mut combined = backlog.bytes;
+            for item in tail.output {
+                if let TailOutput::Chunk(chunk) = item {
+                    combined.extend_from_slice(&chunk);
+                }
+            }
+            assert!(
+                contains(&combined, marker.as_bytes()),
+                "{marker}: output missing: {:?}",
+                String::from_utf8_lossy(&combined)
+            );
+            assert!(!host.slave_held(id), "{marker}: slave released");
+            assert!(host.reader_finished(id), "{marker}: reader finished");
+            host.kill(id).await;
+        }
+    }
+
+    /// Normal child exit after the watcher is parked in its kernel wait: wakes
+    /// `wait_exit`, preserves the exit code, drains multi-KB output completely,
+    /// and releases the held slave and reader thread.
+    #[tokio::test]
+    async fn normal_child_exit_drains_full_output_and_notifies_wait_exit() {
+        let host = PtyHost::new();
+        let mut spec = SpawnSpec::new("s", "sh");
+        spec.args = vec![
+            "-c".into(),
+            "sleep 0.1; seq 1 4000; printf 'NORMAL-EXIT-SENTINEL'; exit 42".into(),
+        ];
+        let id = host.spawn(spec).unwrap();
+        let Attachment { backlog, mut live } = host.attach(id).unwrap();
+
+        let tail = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(20)),
+            host.wait_exit(id, ExitWait::SCRIPT, Some(&mut live)),
+        )
+        .await
+        .expect("wait_exit woke on child exit");
+
+        let exit = tail.exit.expect("exit status");
+        assert_eq!(exit.exit_code, 42);
+        assert!(exit.observed);
+        assert!(!exit.success);
+        assert!(host.output_eof(id).unwrap());
+
+        let mut combined = backlog.bytes;
+        for item in tail.output {
+            if let TailOutput::Chunk(chunk) = item {
+                combined.extend_from_slice(&chunk);
+            }
+        }
+        assert!(contains(&combined, b"1\r\n"));
+        assert!(contains(&combined, b"4000\r\n"));
+        assert!(contains(&combined, b"NORMAL-EXIT-SENTINEL"));
+        assert!(!host.slave_held(id));
+        assert!(host.reader_finished(id));
+        host.kill(id).await;
+    }
+
+    /// Forced kill wakes a blocked reader and exit watcher immediately via the
+    /// self-pipe even when an external holder keeps the slave fd open.
+    #[tokio::test]
+    async fn forced_kill_wakes_blocked_reader_and_watcher_without_delay() {
+        let host = PtyHost::new();
+        let id = host.spawn(cat_spec("s")).unwrap();
+        let session = host.get(id).unwrap();
+        let mut holder = RetainedSlave::new(&session);
+        let mut rx = host.attach(id).unwrap().live;
+        host.write(id, b"parked\n").unwrap();
+        let out = collect_until(&mut rx, b"parked", Duration::from_secs(5)).await;
+        assert!(contains(&out, b"parked"));
+
+        // Let the reader re-enter its infinite poll before calling kill().
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let killed = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            host.kill(id),
+        )
+        .await
+        .expect("kill completed without stalling on blocked reader/watcher");
+        assert!(killed);
+        assert!(session.reader.lock().unwrap().is_none());
+        assert!(session.watcher.lock().unwrap().is_none());
+        assert!(
+            holder.release(),
+            "teardown must complete while external slave is still held"
+        );
+    }
+
+    /// An idle PTY must not spin its reader or exit-watcher threads on a 20ms
+    /// timer: over 300ms of idle time, steady-state wakeups stay at zero.
+    #[tokio::test]
+    async fn idle_pty_performs_zero_polling_wakeups() {
+        let host = PtyHost::new();
+        let id = host.spawn(cat_spec("s")).unwrap();
+        let mut rx = host.attach(id).unwrap().live;
+        host.write(id, b"idle-ready\n").unwrap();
+        let out = collect_until(&mut rx, b"idle-ready", Duration::from_secs(5)).await;
+        assert!(contains(&out, b"idle-ready"));
+
+        // Allow both threads to settle into their blocking kernel waits.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (r0, w0) = host.wakeup_counts(id).expect("tracked session");
+
+        // 300ms idle window: old 20ms polling would trigger ~15 wakeups each.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (r1, w1) = host.wakeup_counts(id).expect("tracked session");
+        assert!(
+            r1 - r0 <= 1,
+            "idle reader woke {} times during 300ms idle window",
+            r1 - r0
+        );
+        assert!(
+            w1 - w0 <= 1,
+            "idle exit watcher woke {} times during 300ms idle window",
+            w1 - w0
+        );
+
+        // Verify the PTY is still live and responsive after sitting idle.
+        host.write(id, b"after-idle\n").unwrap();
+        let after = collect_until(&mut rx, b"after-idle", Duration::from_secs(5)).await;
+        assert!(contains(&after, b"after-idle"));
+        host.kill(id).await;
     }
 }
 
