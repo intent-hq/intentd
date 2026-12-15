@@ -1041,6 +1041,18 @@ impl ServedReplica {
         &self.bus
     }
 
+    /// The replica's reverse-dispatch registry.
+    #[must_use]
+    pub fn reverse(&self) -> &Arc<PrimaryReverseRegistry> {
+        &self.reverse
+    }
+
+    /// The replica's client connection set.
+    #[must_use]
+    pub fn connections(&self) -> &ClientConnections {
+        &self.connections
+    }
+
     /// The tenant lease's holder as the lease watcher last read it; `None`
     /// while no live lease exists.
     #[must_use]
@@ -1375,6 +1387,18 @@ impl ServedTenant {
     #[must_use]
     pub fn bus(&self) -> &EventBus {
         &self.bus
+    }
+
+    /// The tenant's reverse-dispatch registry.
+    #[must_use]
+    pub fn reverse(&self) -> &Arc<PrimaryReverseRegistry> {
+        &self.reverse
+    }
+
+    /// The tenant's client connection set (closed when its fence fires).
+    #[must_use]
+    pub fn connections(&self) -> &ClientConnections {
+        self.runtime.connections()
     }
 
     /// Start the tenant's client listeners ([`crate::listen`]): every

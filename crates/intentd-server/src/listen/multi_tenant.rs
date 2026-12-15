@@ -1,0 +1,1033 @@
+//! Shared multi-tenant client listener for `intentd-server` (R2).
+//!
+//! One public listener (WSS or `--insecure` plain WS) and one optional internal
+//! router-to-server mTLS listener serve every tenant mounted in this process:
+//!
+//! - **Public listener (`HopKind::Public`):** selects the tenant from TLS SNI
+//!   and HTTP `Host` (`<tenant>.<domain>`, mismatch → `421 Misdirected Request`,
+//!   invalid/unknown → `404 Not Found`, bare IP / `localhost` / bare domain →
+//!   `default_tenant` when configured). **Never** trusts `X-Intent-Tenant`,
+//!   `X-Forwarded-For`, or `X-Intent-Router-Protocol`: any public connection
+//!   carrying those headers has them ignored.
+//! - **Internal router mTLS listener (`HopKind::RouterMtls`):** requires a
+//!   valid client certificate signed by the configured cluster CA, requires
+//!   `X-Intent-Router-Protocol: 1` (mismatch/missing → `426 Upgrade Required`),
+//!   selects the tenant from `X-Intent-Tenant`, and adopts `X-Forwarded-For`
+//!   as the effective client IP.
+//! - **Not-served refusal:** any valid tenant name not currently mounted in
+//!   this process receives `421 Misdirected Request`, which `intentd-router`
+//!   acts on by invalidating its cached route and re-looking up the holder.
+//! - **Per-tenant isolation:** each mounted tenant owns its own headless
+//!   [`WsApiServer`] (its own `AsyncTokenStore`, `Services`, `EventBus`,
+//!   `GuestRegistry` + `StoreGuestSeats`, `/invite` `RedeemThrottle` and
+//!   permits, `RpcLimiter`, `ConnectionHook`, and `ServerPairingInfo`).
+//! - **Local UDS socket:** when [`crate::DEFAULT_TENANT`] is mounted, the
+//!   configured local Unix domain socket serves it identically to the
+//!   single-tenant setup.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+use intent_app::tenant::ClientConnections;
+use intent_core::WorkspaceApi;
+use intent_services::{EventBus, Services};
+use intent_transport::accept_backoff::{sleep_unless_shutdown, AcceptBackoff, AcceptFailure};
+use intent_transport::http_head::{
+    effective_client_ip, parse_upgrade_head, read_request_head, reject, select_public_tenant,
+    ParsedUpgradeHead,
+};
+use intent_transport::{
+    build_mtls_server_tls_config, build_server_tls_config, load_or_generate_cert, parse_bind,
+    AsyncTokenStore, ConnectionHook, HostEnvironment, OriginPolicy, PairingSnapshot,
+    PrimaryReverseRegistry, RpcLimiter, SecretTokenStore, ServerPairingInfo, SystemControl,
+    TlsCertificate, WsApiServer, WsOptions, ROUTER_PROTOCOL_VERSION,
+};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+
+use super::{
+    attach_tenant_surfaces, parse_public_hosts, sample_usage, tenant_guest_limits, AbortOnDrop,
+    ListenConfig, StatusControl, StoreGuestSeats, TenantConnections, UsageSample, GUEST_SEAT_TTL,
+    INSECURE_ENV, PUBLIC_HOSTS_ENV,
+};
+use crate::DEFAULT_TENANT;
+
+/// Public router domain (`<tenant>.<domain>`); unset in standalone/dev mode.
+pub const PUBLIC_DOMAIN_ENV: &str = "INTENTD_SERVER_PUBLIC_DOMAIN";
+
+/// Public router port advertised in pairing info and invite links; defaults to
+/// the listener's bound WSS port when unset.
+pub const PUBLIC_PORT_ENV: &str = "INTENTD_SERVER_PUBLIC_PORT";
+
+/// Default tenant selected on bare IP / `localhost` / bare domain requests to
+/// the public listener. Defaults to [`DEFAULT_TENANT`] when `INTENTD_SERVER_TENANTS`
+/// is unset.
+pub const DEFAULT_TENANT_ENV: &str = "INTENTD_SERVER_DEFAULT_TENANT";
+
+/// Comma-separated bind addresses for the internal router-to-server mTLS
+/// listener; `127.0.0.1` when unset (if internal mTLS is enabled).
+pub const INTERNAL_BIND_ENV: &str = "INTENTD_SERVER_INTERNAL_BIND";
+
+/// Port for the internal router-to-server mTLS listener (`0` for any free port).
+pub const INTERNAL_PORT_ENV: &str = "INTENTD_SERVER_INTERNAL_PORT";
+
+/// Path to the PEM server certificate for the internal mTLS listener.
+pub const INTERNAL_CERT_ENV: &str = "INTENTD_SERVER_INTERNAL_CERT";
+
+/// Path to the PEM server private key for the internal mTLS listener.
+pub const INTERNAL_KEY_ENV: &str = "INTENTD_SERVER_INTERNAL_KEY";
+
+/// Path to the PEM cluster CA certificate used to verify `intentd-router`
+/// client certificates on the internal mTLS listener.
+pub const INTERNAL_CA_ENV: &str = "INTENTD_SERVER_INTERNAL_CA";
+
+/// Configuration for the internal router-to-server mTLS listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InternalMtlsConfig {
+    pub bind_addresses: Vec<IpAddr>,
+    pub port: u16,
+    pub server_cert_pem: String,
+    pub server_key_pem: String,
+    pub client_ca_pem: String,
+}
+
+/// Public router addressing and tenant-selection configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PublicRouterConfig {
+    /// Public router domain (e.g. `"intent.example.com"`): tenant hostnames
+    /// are `<tenant>.<domain>`, and `<domain>` / `*.<domain>` are added to
+    /// [`OriginPolicy`].
+    pub domain: Option<String>,
+    /// Public router port advertised in pairing info and invite links; falls
+    /// back to the listener's bound WSS port when `None`.
+    pub port: Option<u16>,
+    /// Extra public host names (from [`PUBLIC_HOSTS_ENV`]).
+    pub public_hosts: Vec<String>,
+    /// Optional default tenant selected on bare IP / `localhost` / bare
+    /// configured domain requests on the public listener.
+    pub default_tenant: Option<String>,
+}
+
+impl PublicRouterConfig {
+    /// Build an [`OriginPolicy`] covering the configured public domain and
+    /// explicit public hosts.
+    #[must_use]
+    pub fn origin_policy(&self) -> OriginPolicy {
+        OriginPolicy {
+            allowed_domains: self.domain.iter().cloned().collect(),
+            allowed_hosts: self.public_hosts.clone(),
+        }
+    }
+
+    /// Pairing and invite hosts for `tenant`: `<tenant>.<domain>` when a
+    /// public router domain is configured, otherwise `public_hosts`.
+    #[must_use]
+    pub fn hosts_for_tenant(&self, tenant: &str) -> Vec<String> {
+        if let Some(domain) = &self.domain {
+            vec![format!("{tenant}.{domain}")]
+        } else {
+            self.public_hosts.clone()
+        }
+    }
+}
+
+/// Full configuration for [`MultiTenantListener`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiTenantListenConfig {
+    pub listen: ListenConfig,
+    pub router: PublicRouterConfig,
+    pub internal: Option<InternalMtlsConfig>,
+}
+
+impl MultiTenantListenConfig {
+    /// Parse the multi-tenant listener configuration from the environment.
+    ///
+    /// `default_tenant_if_unset` supplies the fallback default tenant when
+    /// [`DEFAULT_TENANT_ENV`] is unset (the binary passes `Some("default")`
+    /// when `INTENTD_SERVER_TENANTS` is unset, and `None` otherwise).
+    ///
+    /// # Errors
+    /// When any environment variable is invalid or internal mTLS config is
+    /// incomplete.
+    pub fn from_env(
+        var: impl Fn(&str) -> Option<String>,
+        data_dir: &Path,
+        default_tenant_if_unset: Option<String>,
+    ) -> Result<Self, String> {
+        let set = |name: &str| var(name).filter(|v| !v.trim().is_empty());
+        let listen = ListenConfig::from_env(&var, data_dir)?;
+        let domain = match set(PUBLIC_DOMAIN_ENV) {
+            Some(raw) => {
+                let cleaned = raw.trim().trim_matches('.').to_ascii_lowercase();
+                let valid = !cleaned.is_empty()
+                    && cleaned
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'));
+                if !valid {
+                    return Err(format!("{PUBLIC_DOMAIN_ENV}: {raw:?} is not a domain name"));
+                }
+                Some(cleaned)
+            }
+            None => None,
+        };
+        let port = match set(PUBLIC_PORT_ENV) {
+            Some(raw) => Some(
+                raw.trim()
+                    .parse()
+                    .map_err(|_| format!("{PUBLIC_PORT_ENV}: {raw:?} is not a port"))?,
+            ),
+            None => None,
+        };
+        let public_hosts = match set(PUBLIC_HOSTS_ENV) {
+            Some(raw) => parse_public_hosts(&raw)?,
+            None => Vec::new(),
+        };
+        let default_tenant = match set(DEFAULT_TENANT_ENV) {
+            Some(raw) => Some(raw.trim().to_owned()),
+            None => default_tenant_if_unset,
+        };
+
+        let internal_vars = [
+            set(INTERNAL_PORT_ENV),
+            set(INTERNAL_CERT_ENV),
+            set(INTERNAL_KEY_ENV),
+            set(INTERNAL_CA_ENV),
+        ];
+        let internal = if internal_vars.iter().any(Option::is_some) {
+            let port_raw = internal_vars[0].as_deref().ok_or_else(|| {
+                format!("{INTERNAL_PORT_ENV} is required when internal mTLS is configured")
+            })?;
+            let internal_port: u16 = port_raw
+                .trim()
+                .parse()
+                .map_err(|_| format!("{INTERNAL_PORT_ENV}: {port_raw:?} is not a port"))?;
+            let cert_path = internal_vars[1].as_deref().ok_or_else(|| {
+                format!("{INTERNAL_CERT_ENV} is required when internal mTLS is configured")
+            })?;
+            let key_path = internal_vars[2].as_deref().ok_or_else(|| {
+                format!("{INTERNAL_KEY_ENV} is required when internal mTLS is configured")
+            })?;
+            let ca_path = internal_vars[3].as_deref().ok_or_else(|| {
+                format!("{INTERNAL_CA_ENV} is required when internal mTLS is configured")
+            })?;
+            let bind_addresses = match set(INTERNAL_BIND_ENV) {
+                Some(raw) => parse_bind(&raw, INTERNAL_BIND_ENV)?,
+                None => vec![IpAddr::from([127, 0, 0, 1])],
+            };
+            let server_cert_pem = std::fs::read_to_string(cert_path.trim())
+                .map_err(|e| format!("{INTERNAL_CERT_ENV} ({cert_path}): {e}"))?;
+            let server_key_pem = std::fs::read_to_string(key_path.trim())
+                .map_err(|e| format!("{INTERNAL_KEY_ENV} ({key_path}): {e}"))?;
+            let client_ca_pem = std::fs::read_to_string(ca_path.trim())
+                .map_err(|e| format!("{INTERNAL_CA_ENV} ({ca_path}): {e}"))?;
+            Some(InternalMtlsConfig {
+                bind_addresses,
+                port: internal_port,
+                server_cert_pem,
+                server_key_pem,
+                client_ca_pem,
+            })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            listen,
+            router: PublicRouterConfig {
+                domain,
+                port,
+                public_hosts,
+                default_tenant,
+            },
+            internal,
+        })
+    }
+}
+
+/// Parameters for mounting one tenant onto a [`MultiTenantListener`].
+pub struct TenantMount<'a> {
+    pub tenant: &'a str,
+    pub services: &'a Services,
+    pub bus: &'a EventBus,
+    pub reverse: Arc<PrimaryReverseRegistry>,
+    pub connections: &'a ClientConnections,
+    /// Optional per-tenant router certificate fingerprint advertised in pairing
+    /// info and invite links. Falls back to this listener's certificate
+    /// fingerprint when `None`.
+    pub router_fingerprint: Option<String>,
+}
+
+/// Which listener accepted a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HopKind {
+    /// Direct public client connection: never trusts forwarded headers.
+    Public,
+    /// Authenticated router-to-server mTLS hop: trusts `X-Intent-Tenant`,
+    /// `X-Forwarded-For`, and checks `X-Intent-Router-Protocol`.
+    RouterMtls,
+}
+
+impl HopKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::RouterMtls => "router-mtls",
+        }
+    }
+}
+
+/// Per-tenant pairing provider wired to public router addressing.
+struct TenantPairing {
+    tls_dir: PathBuf,
+    tokens: AsyncTokenStore,
+    host: HostEnvironment,
+    ws: Arc<OnceLock<std::sync::Weak<WsApiServer>>>,
+    public_port: Option<u16>,
+    public_hosts: Vec<String>,
+    fingerprint_override: Option<String>,
+}
+
+impl ServerPairingInfo for TenantPairing {
+    fn pairing_snapshot(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PairingSnapshot> + Send + '_>> {
+        Box::pin(async move {
+            let (bound_port, bind_addresses) =
+                match self.ws.get().and_then(std::sync::Weak::upgrade) {
+                    Some(ws) => (ws.bound_port().await, Some(ws.bound_addresses())),
+                    None => (None, None),
+                };
+            PairingSnapshot {
+                port: self.public_port.or(bound_port),
+                bind_addresses,
+                tc_address: None,
+            }
+        })
+    }
+
+    fn host_environment(&self) -> HostEnvironment {
+        self.host.clone()
+    }
+
+    fn data_dir(&self) -> &Path {
+        &self.tls_dir
+    }
+
+    fn token_store(&self) -> &AsyncTokenStore {
+        &self.tokens
+    }
+
+    fn invite_hosts(&self) -> Vec<String> {
+        self.public_hosts.clone()
+    }
+
+    fn pairing_hosts_override(&self) -> Option<Vec<String>> {
+        (!self.public_hosts.is_empty()).then(|| self.public_hosts.clone())
+    }
+
+    fn cert_fingerprint_override(&self) -> Option<String> {
+        self.fingerprint_override.clone()
+    }
+
+    fn daemon_mode(&self) -> intent_core::settings_file::DaemonMode {
+        intent_core::settings_file::DaemonMode::Orchestrator
+    }
+}
+
+/// State held for one mounted tenant inside [`MultiTenantListener`].
+struct MountedTenant {
+    ws: Arc<WsApiServer>,
+    reverse: Arc<PrimaryReverseRegistry>,
+    guest_seats: Option<Arc<StoreGuestSeats>>,
+    _guest_limits_follower: Option<AbortOnDrop>,
+    stopped: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl MountedTenant {
+    async fn stop(self) {
+        self.stopped.send_replace(true);
+        self.ws.stop().await;
+        drop(self.ws);
+        if let Some(seats) = self.guest_seats {
+            seats.stop().await;
+        }
+        if let Err(error) = self.reverse.shutdown_publisher().await {
+            tracing::warn!(%error, "the tenant's client-event publisher did not stop cleanly");
+        }
+    }
+}
+
+/// Local UDS socket running for [`DEFAULT_TENANT`] while mounted.
+struct LocalSocket {
+    stop_tx: oneshot::Sender<()>,
+    task: JoinHandle<std::io::Result<()>>,
+}
+
+impl LocalSocket {
+    async fn stop(self) {
+        let _ = self.stop_tx.send(());
+        let _ = self.task.await;
+    }
+}
+
+/// Shared state read by accept loops on every inbound connection.
+struct SharedRouterState {
+    router: PublicRouterConfig,
+    tenants: RwLock<HashMap<String, MountedTenant>>,
+    last_client_ip: Mutex<Option<IpAddr>>,
+}
+
+impl SharedRouterState {
+    fn health_counts(&self) -> (usize, usize, usize) {
+        let map = self
+            .tenants
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tenant_count = map.len();
+        let clients: usize = map.values().map(|t| t.ws.client_count()).sum();
+        let guests: usize = map.values().map(|t| t.ws.guest_connections()).sum();
+        (tenant_count, clients, guests)
+    }
+
+    fn lookup_ws(&self, tenant: &str) -> Option<Arc<WsApiServer>> {
+        let map = self
+            .tenants
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(tenant).map(|slot| slot.ws.clone())
+    }
+}
+
+/// One shared listener serving every tenant of this `intentd-server` process.
+pub struct MultiTenantListener {
+    config: MultiTenantListenConfig,
+    host: HostEnvironment,
+    tls: Option<TlsCertificate>,
+    ws_port: u16,
+    bound_addresses: Vec<IpAddr>,
+    internal_port: Option<u16>,
+    shared: Arc<SharedRouterState>,
+    shutdown_txs: Vec<oneshot::Sender<()>>,
+    accept_tasks: Vec<JoinHandle<()>>,
+    local_socket: tokio::sync::Mutex<Option<LocalSocket>>,
+}
+
+impl MultiTenantListener {
+    /// Bind the public listener (and optional internal mTLS listener) and start
+    /// accepting connections. Mount tenants with [`Self::mount_tenant`].
+    ///
+    /// # Errors
+    /// When TLS setup or socket binding fails.
+    pub async fn start(config: MultiTenantListenConfig) -> Result<Self, String> {
+        let host = tokio::task::spawn_blocking(intent_transport::detect_host_environment)
+            .await
+            .map_err(|e| format!("host environment: {e}"))?;
+
+        let (tls, public_acceptor) = if config.listen.insecure {
+            tracing::warn!(
+                bind = ?config.listen.bind_addresses,
+                port = config.listen.ws_port,
+                "{INSECURE_ENV}: TLS and bearer-token auth are off, plain ws:// — local development only"
+            );
+            (None, None)
+        } else {
+            let cert = load_or_generate_cert(&config.listen.tls_dir).map_err(|e| {
+                format!(
+                    "TLS certificate in {}: {e}",
+                    config.listen.tls_dir.display()
+                )
+            })?;
+            let tls_cfg =
+                build_server_tls_config(&cert).map_err(|e| format!("WSS TLS config: {e}"))?;
+            (Some(cert), Some(TlsAcceptor::from(tls_cfg)))
+        };
+
+        let (public_listeners, ws_port, bound_addresses) =
+            bind_all(&config.listen.bind_addresses, config.listen.ws_port)
+                .await
+                .map_err(|e| format!("WSS listener on port {}: {e}", config.listen.ws_port))?;
+
+        let internal_bound = match &config.internal {
+            Some(mtls) => {
+                let mtls_cfg = build_mtls_server_tls_config(
+                    &mtls.server_cert_pem,
+                    &mtls.server_key_pem,
+                    &mtls.client_ca_pem,
+                )
+                .map_err(|e| format!("internal mTLS config: {e}"))?;
+                let (listeners, port, _) = bind_all(&mtls.bind_addresses, mtls.port)
+                    .await
+                    .map_err(|e| format!("internal mTLS listener on port {}: {e}", mtls.port))?;
+                Some((listeners, port, TlsAcceptor::from(mtls_cfg)))
+            }
+            None => None,
+        };
+
+        let shared = Arc::new(SharedRouterState {
+            router: config.router.clone(),
+            tenants: RwLock::new(HashMap::new()),
+            last_client_ip: Mutex::new(None),
+        });
+
+        let mut shutdown_txs = Vec::new();
+        let mut accept_tasks = Vec::new();
+
+        for listener in public_listeners {
+            let (tx, rx) = oneshot::channel();
+            shutdown_txs.push(tx);
+            let shared = shared.clone();
+            let acceptor = public_acceptor.clone();
+            accept_tasks.push(tokio::spawn(accept_loop(
+                listener,
+                acceptor,
+                HopKind::Public,
+                shared,
+                rx,
+            )));
+        }
+
+        let internal_port = if let Some((listeners, port, acceptor)) = internal_bound {
+            for listener in listeners {
+                let (tx, rx) = oneshot::channel();
+                shutdown_txs.push(tx);
+                let shared = shared.clone();
+                let acceptor = Some(acceptor.clone());
+                accept_tasks.push(tokio::spawn(accept_loop(
+                    listener,
+                    acceptor,
+                    HopKind::RouterMtls,
+                    shared,
+                    rx,
+                )));
+            }
+            Some(port)
+        } else {
+            None
+        };
+
+        tracing::info!(
+            ws_port,
+            internal_port = ?internal_port,
+            secure = !config.listen.insecure,
+            domain = ?config.router.domain,
+            "multi-tenant client listener started"
+        );
+
+        Ok(Self {
+            config,
+            host,
+            tls,
+            ws_port,
+            bound_addresses,
+            internal_port,
+            shared,
+            shutdown_txs,
+            accept_tasks,
+            local_socket: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    /// Mount (or replace) `mount.tenant` on this listener.
+    ///
+    /// # Errors
+    /// When the tenant's owner token, headless WS server, or local socket
+    /// cannot be initialized.
+    pub async fn mount_tenant(&self, mount: TenantMount<'_>) -> Result<(), String> {
+        let tenant = mount.tenant.to_owned();
+        let hook = ConnectionHook::new(Arc::new(TenantConnections(mount.connections.clone())));
+        let limiter = RpcLimiter::new(mount.services.settings_registry().map_or(
+            intent_core::config::DEFAULT_SERVER_MAX_OUTSTANDING_RPCS,
+            |registry| registry.snapshot().effective.server.max_outstanding_rpcs,
+        ))
+        .with_host_exec(mount.services.host_exec_runtime());
+
+        let api_services = Arc::new(mount.services.clone());
+        if let Err(error) = api_services.initialize_repository_wire().await {
+            tracing::debug!(%error, tenant, "native repository context remains unavailable");
+        }
+        let weak_services = Arc::downgrade(&api_services);
+        let api: Arc<dyn WorkspaceApi> = api_services;
+
+        let (guest_limits, guest_limits_follower) = tenant_guest_limits(mount.services);
+        let options = WsOptions {
+            bind_addresses: self.bound_addresses.clone(),
+            base_port: self.ws_port,
+            rpc_limiter: limiter.clone(),
+            guest_limits,
+            origin_policy: self.config.router.origin_policy(),
+            ..WsOptions::default()
+        };
+
+        let port_slot = Arc::new(OnceLock::new());
+        let ws_slot = Arc::new(OnceLock::new());
+        let sample = Arc::new(Mutex::new(UsageSample::default()));
+        let control: Arc<dyn SystemControl> = Arc::new(StatusControl {
+            services: weak_services,
+            host: self.host.clone(),
+            ws: ws_slot.clone(),
+            port: port_slot.clone(),
+            started: std::time::Instant::now(),
+            sample: sample.clone(),
+        });
+
+        let (mut ws, pairing) = if let Some(tls) = &self.tls {
+            let token_source = Arc::new(SecretTokenStore::new(mount.services.secret_source()));
+            let tokens = Arc::new(if mount.services.is_replica() {
+                AsyncTokenStore::new_for_replica(token_source)
+            } else {
+                AsyncTokenStore::new(token_source)
+            });
+            if !mount.services.is_replica() {
+                intent_transport::get_or_create_token(&tokens)
+                    .await
+                    .map_err(|e| format!("tenant {tenant}: owner token: {e}"))?;
+            }
+            let pairing: Arc<dyn ServerPairingInfo> = Arc::new(TenantPairing {
+                tls_dir: self.config.listen.tls_dir.clone(),
+                tokens: (*tokens).clone(),
+                host: self.host.clone(),
+                ws: ws_slot.clone(),
+                public_port: self.config.router.port,
+                public_hosts: self.config.router.hosts_for_tenant(&tenant),
+                fingerprint_override: mount
+                    .router_fingerprint
+                    .or_else(|| Some(tls.fingerprint256.clone())),
+            });
+            let mut ws = WsApiServer::new_with_reverse(
+                api.clone(),
+                mount.bus.clone(),
+                tls,
+                &tokens,
+                options,
+                mount.reverse.clone(),
+                Some(control.clone()),
+            )
+            .map_err(|e| format!("tenant {tenant}: WSS server: {e}"))?;
+            ws.install_pairing_info(pairing.clone());
+            (ws, Some(pairing))
+        } else {
+            let ws = WsApiServer::new_insecure_with_reverse(
+                api.clone(),
+                mount.bus.clone(),
+                options,
+                mount.reverse.clone(),
+                Some(control.clone()),
+            );
+            (ws, None)
+        };
+
+        ws.install_connection_set(hook.clone());
+        let guest_seats = mount
+            .services
+            .store()
+            .shares_guest_seats()
+            .then(|| StoreGuestSeats::start(mount.services.store().clone(), GUEST_SEAT_TTL));
+        if let Some(seats) = &guest_seats {
+            ws.install_guest_seats(seats.clone());
+        }
+        attach_tenant_surfaces(
+            mount.services,
+            &api,
+            mount.bus,
+            &control,
+            pairing.as_ref(),
+            &limiter,
+            &mount.reverse,
+        );
+        ws.start_headless(self.ws_port, self.bound_addresses.clone())
+            .await;
+        let ws = Arc::new(ws);
+        let _ = ws_slot.set(Arc::downgrade(&ws));
+        let _ = port_slot.set(self.ws_port);
+
+        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(false);
+        let stopped = Arc::new(stopped_tx);
+        tokio::spawn(sample_usage(
+            sample,
+            mount
+                .services
+                .configured_workspaces_root()
+                .map(Path::to_path_buf),
+            mount
+                .services
+                .is_replica()
+                .then(|| mount.services.store().clone()),
+            stopped_rx,
+        ));
+
+        let slot = MountedTenant {
+            ws,
+            reverse: mount.reverse.clone(),
+            guest_seats,
+            _guest_limits_follower: guest_limits_follower,
+            stopped,
+        };
+
+        let previous = {
+            let mut map = self
+                .shared
+                .tenants
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.insert(tenant.clone(), slot)
+        };
+        if let Some(old) = previous {
+            old.stop().await;
+        }
+
+        if tenant == DEFAULT_TENANT {
+            let mut sock_guard = self.local_socket.lock().await;
+            if let Some(old) = sock_guard.take() {
+                old.stop().await;
+            }
+            let socket_path = self.config.listen.socket_path.clone();
+            let listener = intent_transport::bind_uds(&socket_path)
+                .map_err(|e| format!("local socket {}: {e}", socket_path.display()))?;
+            let (stop_tx, stop_rx) = oneshot::channel();
+            let bus = mount.bus.clone();
+            let reverse = mount.reverse.clone();
+            let task = tokio::spawn(async move {
+                intent_transport::serve_bound_uds_with_connections(
+                    listener,
+                    api,
+                    bus,
+                    &socket_path,
+                    Some(control),
+                    pairing,
+                    reverse,
+                    limiter,
+                    Some(hook),
+                    async {
+                        let _ = stop_rx.await;
+                    },
+                )
+                .await
+            });
+            *sock_guard = Some(LocalSocket { stop_tx, task });
+        }
+
+        Ok(())
+    }
+
+    /// Unmount `tenant`, stopping its headless server and closing its live
+    /// connections. Subsequent upgrades for `tenant` receive `421`.
+    pub async fn unmount_tenant(&self, tenant: &str) {
+        if tenant == DEFAULT_TENANT {
+            let mut sock_guard = self.local_socket.lock().await;
+            if let Some(old) = sock_guard.take() {
+                old.stop().await;
+            }
+        }
+        let removed = {
+            let mut map = self
+                .shared
+                .tenants
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(tenant)
+        };
+        if let Some(slot) = removed {
+            slot.stop().await;
+        }
+    }
+
+    /// The bound public WSS/WS port.
+    #[must_use]
+    pub fn ws_port(&self) -> u16 {
+        self.ws_port
+    }
+
+    /// The bound internal mTLS port, when internal mTLS is configured.
+    #[must_use]
+    pub fn internal_port(&self) -> Option<u16> {
+        self.internal_port
+    }
+
+    /// The pinned SHA-256 certificate fingerprint of the public listener;
+    /// `None` when insecure.
+    #[must_use]
+    pub fn fingerprint(&self) -> Option<&str> {
+        self.tls.as_ref().map(|t| t.fingerprint256.as_str())
+    }
+
+    /// The configured local UDS socket path (served when [`DEFAULT_TENANT`] is mounted).
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.config.listen.socket_path
+    }
+
+    /// The most recently observed effective client IP (after applying the
+    /// public vs router-mTLS trust rule).
+    #[must_use]
+    pub fn last_client_ip(&self) -> Option<IpAddr> {
+        *self
+            .shared
+            .last_client_ip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Stop all accept loops, the local socket, and every mounted tenant.
+    pub async fn stop(mut self) {
+        for tx in self.shutdown_txs.drain(..) {
+            let _ = tx.send(());
+        }
+        for task in self.accept_tasks.drain(..) {
+            let _ = task.await;
+        }
+        if let Some(sock) = self.local_socket.lock().await.take() {
+            sock.stop().await;
+        }
+        let drained: Vec<MountedTenant> = {
+            let mut map = self
+                .shared
+                .tenants
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.drain().map(|(_, slot)| slot).collect()
+        };
+        for slot in drained {
+            slot.stop().await;
+        }
+    }
+}
+
+/// Bind every address in `addresses` on `port` (when `port == 0`, the first
+/// bind selects an ephemeral port and the rest reuse it).
+async fn bind_all(
+    addresses: &[IpAddr],
+    port: u16,
+) -> std::io::Result<(Vec<TcpListener>, u16, Vec<IpAddr>)> {
+    let mut listeners = Vec::with_capacity(addresses.len());
+    let mut bound_addrs = Vec::with_capacity(addresses.len());
+    let mut actual_port = port;
+    for &addr in addresses {
+        let listener = TcpListener::bind(SocketAddr::new(addr, actual_port)).await?;
+        if actual_port == 0 {
+            actual_port = listener.local_addr()?.port();
+        }
+        listeners.push(listener);
+        bound_addrs.push(addr);
+    }
+    Ok((listeners, actual_port, bound_addrs))
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    acceptor: Option<TlsAcceptor>,
+    hop: HopKind,
+    shared: Arc<SharedRouterState>,
+    mut shutdown: oneshot::Receiver<()>,
+) {
+    let mut backoff = AcceptBackoff::default();
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => match accepted {
+                Ok((tcp, peer)) => {
+                    if let Some(failures) = backoff.on_success() {
+                        tracing::info!(failures, hop = hop.as_str(), "accept recovered");
+                    }
+                    let peer_ip = peer.ip();
+                    let shared = shared.clone();
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let _ = tcp.set_nodelay(true);
+                        let res = match acceptor {
+                            Some(acceptor) => match acceptor.accept(tcp).await {
+                                Ok(tls) => {
+                                    let sni = tls
+                                        .get_ref()
+                                        .1
+                                        .server_name()
+                                        .map(str::to_owned);
+                                    handle_connection(tls, peer_ip, sni, hop, shared).await
+                                }
+                                Err(e) => Err(e),
+                            },
+                            None => handle_connection(tcp, peer_ip, None, hop, shared).await,
+                        };
+                        if let Err(e) = res {
+                            tracing::debug!(
+                                peer_ip = %peer_ip,
+                                hop = hop.as_str(),
+                                error = %e,
+                                "connection setup failed"
+                            );
+                        }
+                    });
+                }
+                Err(e) => match backoff.on_error(&e) {
+                    AcceptFailure::Backoff { delay, streak, warn } => {
+                        if warn {
+                            tracing::warn!(
+                                error = %e,
+                                streak,
+                                hop = hop.as_str(),
+                                delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                                "accept failed: out of descriptors, backing off"
+                            );
+                        }
+                        if sleep_unless_shutdown(delay, &mut shutdown).await {
+                            break;
+                        }
+                    }
+                    AcceptFailure::Other => {
+                        tracing::warn!(error = %e, hop = hop.as_str(), "accept failed");
+                    }
+                },
+            }
+        }
+    }
+}
+
+async fn handle_connection<S>(
+    mut stream: S,
+    peer_ip: IpAddr,
+    sni: Option<String>,
+    hop: HopKind,
+    shared: Arc<SharedRouterState>,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let raw = read_request_head(&mut stream).await?;
+    let Some(head) = parse_upgrade_head(&raw) else {
+        return reject(&mut stream, 400, "Bad Request").await;
+    };
+
+    if head.method.eq_ignore_ascii_case("GET") && head.path == "/health" {
+        return write_health(&mut stream, &shared).await;
+    }
+    if head.method.eq_ignore_ascii_case("GET") && head.path == "/ready" {
+        return write_ready(&mut stream, &shared).await;
+    }
+
+    let (tenant, client_ip) =
+        match resolve_tenant_and_client_ip(&head, peer_ip, sni.as_deref(), hop, &shared.router) {
+            Ok(resolved) => resolved,
+            Err((code, reason)) => {
+                tracing::debug!(
+                    peer_ip = %peer_ip,
+                    hop = hop.as_str(),
+                    code,
+                    reason,
+                    path = %head.path,
+                    "rejecting upgrade during tenant selection"
+                );
+                return reject(&mut stream, code, reason).await;
+            }
+        };
+
+    let Some(ws) = shared.lookup_ws(&tenant) else {
+        tracing::debug!(
+            tenant,
+            client_ip = %client_ip,
+            hop = hop.as_str(),
+            "tenant is not served by this process"
+        );
+        return reject(&mut stream, 421, "Misdirected Request").await;
+    };
+
+    *shared
+        .last_client_ip
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(client_ip);
+
+    tracing::info!(
+        tenant,
+        client_ip = %client_ip,
+        hop = hop.as_str(),
+        path = %head.path,
+        "dispatching tenant upgrade"
+    );
+
+    ws.handle_accepted_stream(stream, head, client_ip).await
+}
+
+fn resolve_tenant_and_client_ip(
+    head: &ParsedUpgradeHead,
+    peer_ip: IpAddr,
+    sni: Option<&str>,
+    hop: HopKind,
+    router: &PublicRouterConfig,
+) -> Result<(String, IpAddr), (u16, &'static str)> {
+    match hop {
+        HopKind::RouterMtls => {
+            let proto_ok = head
+                .router_protocol
+                .as_deref()
+                .and_then(|v| v.parse::<u32>().ok())
+                == Some(ROUTER_PROTOCOL_VERSION);
+            if !proto_ok {
+                return Err((426, "Upgrade Required"));
+            }
+            let Some(tenant) = head.intent_tenant.as_deref() else {
+                return Err((400, "Bad Request"));
+            };
+            let valid = (1..=128).contains(&tenant.len())
+                && tenant
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+            if !valid {
+                return Err((404, "Not Found"));
+            }
+            let client_ip = effective_client_ip(peer_ip, head.forwarded_for.as_deref(), true);
+            Ok((tenant.to_owned(), client_ip))
+        }
+        HopKind::Public => {
+            // Public connections NEVER trust X-Intent-Tenant, X-Forwarded-For,
+            // or X-Intent-Router-Protocol.
+            let client_ip = effective_client_ip(peer_ip, head.forwarded_for.as_deref(), false);
+            let tenant = select_public_tenant(
+                sni,
+                head.host.as_deref(),
+                router.domain.as_deref(),
+                router.default_tenant.as_deref(),
+            )
+            .map_err(intent_transport::http_head::TenantSelectionError::http_status)?;
+            Ok((tenant, client_ip))
+        }
+    }
+}
+
+async fn write_health<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    shared: &SharedRouterState,
+) -> std::io::Result<()> {
+    let (_, clients, guests) = shared.health_counts();
+    let body = format!("{{\"status\":\"ok\",\"clients\":{clients},\"guestConnections\":{guests}}}");
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+async fn write_ready<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    shared: &SharedRouterState,
+) -> std::io::Result<()> {
+    let (tenants, _, _) = shared.health_counts();
+    let (status, body) = if tenants > 0 {
+        ("200 OK", "{\"status\":\"ready\"}")
+    } else {
+        ("503 Service Unavailable", "{\"status\":\"starting\"}")
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}

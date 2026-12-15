@@ -301,7 +301,10 @@ fn pairing_json(
     token: &str,
 ) -> Result<Value> {
     let port = snapshot.port.ok_or(Error::ListenerDown)?;
-    let cert = crate::ensure_tls_certificate(provider.data_dir())?;
+    let fingerprint = match provider.cert_fingerprint_override() {
+        Some(fp) => fp,
+        None => crate::ensure_tls_certificate(provider.data_dir())?.fingerprint256,
+    };
     // Bind-aware hosts: a specific bind advertises exactly its non-loopback
     // addresses (loopback is never dialable from another device, so it is
     // filtered even when bound); only an unspecified/unknown bind enumerates
@@ -309,7 +312,9 @@ fn pairing_json(
     // the tunnel — so an empty set with no tunnel errors instead of minting a
     // payload no other device can connect through. With the tunnel up, an
     // empty host list still pairs: the tc= route carries it.
-    let hosts = pairing_hosts(snapshot);
+    let hosts = provider
+        .pairing_hosts_override()
+        .unwrap_or_else(|| pairing_hosts(snapshot));
     if hosts.is_empty() && snapshot.tc_address.is_none() {
         let enumerated = snapshot
             .bind_addresses
@@ -328,7 +333,7 @@ fn pairing_json(
     let uri = build_pairing_uri(
         &hosts,
         port,
-        &cert.fingerprint256,
+        &fingerprint,
         token,
         node_mode,
         snapshot.tc_address.as_deref(),
@@ -337,7 +342,7 @@ fn pairing_json(
         "uri": uri,
         "hosts": hosts,
         "port": port,
-        "fingerprint": cert.fingerprint256,
+        "fingerprint": fingerprint,
         "token": token,
         "version": PAIRING_PAYLOAD_VERSION,
         "daemonMode": crate::catalog::daemon_mode(provider.daemon_mode()),

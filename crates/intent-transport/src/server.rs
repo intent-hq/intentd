@@ -54,6 +54,20 @@ pub trait ServerPairingInfo: Send + Sync {
     fn invite_hosts(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Optional override for the hosts advertised in pairing payloads
+    /// (`pairing.getInfo`, `pairing.getSelfInfo`, `server.pairingInfo`).
+    /// When `Some`, replaces local LAN/bind IP enumeration (e.g. a multi-tenant
+    /// server behind a public router advertises `<tenant>.<domain>`).
+    fn pairing_hosts_override(&self) -> Option<Vec<String>> {
+        None
+    }
+    /// Optional override for the pinned SHA-256 certificate fingerprint
+    /// advertised in pairing payloads and invite links. When `Some`, used
+    /// instead of reading the local `data_dir` certificate (e.g. a tenant's
+    /// public router certificate fingerprint).
+    fn cert_fingerprint_override(&self) -> Option<String> {
+        None
+    }
     /// Whether the running daemon is in node mode: `pairing.getInfo` reports
     /// it as `daemonMode` and adds the `mode=node` link hint.
     fn node_mode(&self) -> bool {
@@ -165,19 +179,24 @@ pub(crate) async fn handle(
 async fn pairing_info_json(provider: &dyn ServerPairingInfo) -> Result<Value> {
     let snapshot = provider.pairing_snapshot().await;
     let token = crate::get_or_create_token(provider.token_store()).await?;
-    let cert = crate::ensure_tls_certificate(provider.data_dir())?;
+    let fingerprint = match provider.cert_fingerprint_override() {
+        Some(fp) => fp,
+        None => crate::ensure_tls_certificate(provider.data_dir())?.fingerprint256,
+    };
     // Enumerate once: the v4 list is both the unspecified-bind fallback for
     // `localIps` and, verbatim, the `availableIps` bind-candidate set — every
     // non-loopback IPv4 the machine could listen on, deliberately NOT
     // narrowed by the current bind set, so a loopback locked-in daemon still
     // reports what a client could switch the bind to.
     let available_ips = collect_local_ips();
-    let local_ips = pairing_hosts_from(&snapshot, &available_ips, &collect_local_ipv6s());
+    let local_ips = provider
+        .pairing_hosts_override()
+        .unwrap_or_else(|| pairing_hosts_from(&snapshot, &available_ips, &collect_local_ipv6s()));
     let host = provider.host_environment();
 
     let mut result = json!({
         "token": token,
-        "certFingerprint": cert.fingerprint256,
+        "certFingerprint": fingerprint,
         "port": snapshot.port,
         "path": "/ws",
         "localIps": local_ips,
@@ -238,19 +257,26 @@ impl intent_core::machines::MachineRoutesSource for MachineRoutesResolver {
         Box::pin(async move {
             let snapshot = self.provider.pairing_snapshot().await;
             let port = snapshot.port.ok_or(Error::ListenerDown)?;
-            let cert = crate::ensure_tls_certificate(self.provider.data_dir())?;
+            let fingerprint = match self.provider.cert_fingerprint_override() {
+                Some(fp) => fp,
+                None => crate::ensure_tls_certificate(self.provider.data_dir())?.fingerprint256,
+            };
             let host = self.provider.host_environment();
             let name = if host.pretty_hostname.trim().is_empty() {
                 host.hostname
             } else {
                 host.pretty_hostname
             };
+            let hosts = self
+                .provider
+                .pairing_hosts_override()
+                .unwrap_or_else(|| pairing_hosts(&snapshot));
             Ok(intent_core::machines::MachineRoutes {
                 name,
                 port,
-                hosts: pairing_hosts(&snapshot),
+                hosts,
                 tc_address: snapshot.tc_address,
-                fingerprint: cert.fingerprint256,
+                fingerprint,
             })
         })
     }
@@ -410,6 +436,31 @@ pub fn collect_local_ips() -> Vec<String> {
         }
     }
     ips
+}
+
+/// Parse a comma-separated list of IP bind addresses (validated identically to
+/// `server.bindAddress`), appending `127.0.0.1` unless a wildcard or IPv4
+/// loopback is already listed. Shared by `intentd-server` and `intentd-router`.
+///
+/// # Errors
+///
+/// Returns an error naming `env_name` when any entry is invalid or duplicated.
+pub fn parse_bind(raw: &str, env_name: &str) -> std::result::Result<Vec<std::net::IpAddr>, String> {
+    let entries = raw
+        .split(',')
+        .map(|entry| entry.trim().to_owned())
+        .collect();
+    let mut addresses = intent_core::settings_file::BindAddress::Many(entries)
+        .resolve()
+        .map_err(|e| format!("{env_name}: {e}"))?;
+    let loopback = std::net::IpAddr::from([127, 0, 0, 1]);
+    if !addresses
+        .iter()
+        .any(|address| address.is_unspecified() || *address == loopback)
+    {
+        addresses.push(loopback);
+    }
+    Ok(addresses)
 }
 
 #[cfg(test)]

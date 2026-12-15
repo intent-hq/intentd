@@ -405,10 +405,13 @@ async fn link_envelope(provider: Option<&Arc<dyn ServerPairingInfo>>) -> Result<
         }
         InviteRoute::Public(hosts)
     };
-    let cert = crate::ensure_tls_certificate(provider.data_dir())?;
+    let fingerprint = match provider.cert_fingerprint_override() {
+        Some(fp) => fp,
+        None => crate::ensure_tls_certificate(provider.data_dir())?.fingerprint256,
+    };
     Ok(LinkEnvelope {
         port,
-        fingerprint: cert.fingerprint256,
+        fingerprint,
         route,
     })
 }

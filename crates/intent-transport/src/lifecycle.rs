@@ -60,6 +60,25 @@ pub(crate) struct StartState {
 }
 
 impl WsInner {
+    /// Start heartbeat and mark this server running on `port` / `bound_addresses`
+    /// without binding a TCP listener of its own (used when a shared multi-tenant
+    /// listener accepts connections and dispatches upgraded streams here).
+    pub(crate) async fn start_headless(self: &Arc<Self>, port: u16, bound_addresses: Vec<IpAddr>) {
+        let mut st = self.state.lock().await;
+        if st.started {
+            return;
+        }
+        *self.bound.lock().expect("ws bound set poisoned") = bound_addresses;
+        st.started = true;
+        st.port = Some(port);
+        st.running = Some(RunningHandles {
+            accept_tasks: Vec::new(),
+            retry_tasks: Vec::new(),
+            heartbeat_task: tokio::spawn(self.clone().heartbeat_loop()),
+            shutdown_txs: Vec::new(),
+        });
+    }
+
     /// Single-flight start: concurrent callers share one in-flight future;
     /// once running, returns the bound port immediately.
     pub(crate) async fn start(

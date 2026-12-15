@@ -36,6 +36,7 @@ intent-transport = { workspace = true }
 sha2 = "0.11"
 sysinfo = { version = "0.40.3", default-features = false, features = ["system", "disk"] }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
@@ -52,7 +53,7 @@ intent-services = { workspace = true, features = ["test-hooks"] }
 intent-sourcecontrol = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = "1"
-tokio-rustls = { workspace = true }
+rcgen = { workspace = true }
 tokio-tungstenite = { workspace = true }
 intent-store = { workspace = true, features = ["test-support"] }
 # The link-ownership test drives the leased link ownership directly.

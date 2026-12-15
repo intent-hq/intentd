@@ -83,7 +83,7 @@ impl ListenConfig {
             |path| PathBuf::from(path.trim()),
         );
         let bind_addresses = match set(BIND_ENV) {
-            Some(raw) => parse_bind(&raw)?,
+            Some(raw) => intent_transport::parse_bind(&raw, BIND_ENV)?,
             None => vec![IpAddr::from([127, 0, 0, 1])],
         };
         let ws_port = match set(WS_PORT_ENV) {
@@ -108,27 +108,6 @@ impl ListenConfig {
             insecure,
         })
     }
-}
-
-/// `raw` ([`BIND_ENV`]): comma-separated IP addresses, validated as
-/// `server.bindAddress` is, plus the IPv4 loopback unless a wildcard or the
-/// loopback is already listed.
-fn parse_bind(raw: &str) -> Result<Vec<IpAddr>, String> {
-    let entries = raw
-        .split(',')
-        .map(|entry| entry.trim().to_owned())
-        .collect();
-    let mut addresses = intent_core::settings_file::BindAddress::Many(entries)
-        .resolve()
-        .map_err(|e| format!("{BIND_ENV}: {e}"))?;
-    let loopback = IpAddr::from([127, 0, 0, 1]);
-    if !addresses
-        .iter()
-        .any(|address| address.is_unspecified() || *address == loopback)
-    {
-        addresses.push(loopback);
-    }
-    Ok(addresses)
 }
 
 /// The public hosts in [`PUBLIC_HOSTS_ENV`], read through `var`; none
@@ -982,6 +961,12 @@ fn tenant_guest_limits(
 
 mod guest_seats;
 pub use guest_seats::{StoreGuestSeats, GUEST_SEAT_TTL};
+mod multi_tenant;
+pub use multi_tenant::{
+    InternalMtlsConfig, MultiTenantListenConfig, MultiTenantListener, PublicRouterConfig,
+    TenantMount, DEFAULT_TENANT_ENV, INTERNAL_BIND_ENV, INTERNAL_CA_ENV, INTERNAL_CERT_ENV,
+    INTERNAL_KEY_ENV, INTERNAL_PORT_ENV, PUBLIC_DOMAIN_ENV, PUBLIC_PORT_ENV,
+};
 
 #[cfg(test)]
 mod tests;

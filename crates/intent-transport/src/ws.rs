@@ -27,10 +27,9 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use intent_core::{Error, Result, WorkspaceApi};
+use intent_core::{Result, WorkspaceApi};
 use intent_services::EventBus;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
@@ -45,18 +44,18 @@ use tokio_tungstenite::WebSocketStream;
 
 use crate::accept_backoff::{sleep_unless_shutdown, AcceptBackoff, AcceptFailure};
 use crate::auth::{
-    extract_token, is_allowed_origin, validate_token, AsyncTokenStore, ResolvedCredential,
+    extract_token, validate_token, AsyncTokenStore, OriginPolicy, ResolvedCredential,
 };
 use crate::conn::{self, ConnSubs};
 use crate::connection_set::ConnectionHook;
 use crate::context::Caller;
+use crate::http_head::{
+    parse_upgrade_head, read_request_head, reject, reject_retry_after, ParsedUpgradeHead,
+};
 use crate::lifecycle::{StartState, DEFAULT_PORT, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT};
 use crate::reverse::{PrimaryReverseRegistry, ReverseChannel, ReverseTransport};
 use crate::rpc_limit::RpcLimiter;
-use crate::tls::TlsCertificate;
-
-/// Maximum bytes accepted for an HTTP request head before `\r\n\r\n`.
-const MAX_HEAD_BYTES: usize = 16 * 1024;
+use crate::tls::{build_server_tls_config, TlsCertificate};
 
 /// The unauthenticated invite-redemption endpoint (multiplayer w4).
 pub(crate) const INVITE_PATH: &str = "/invite";
@@ -467,6 +466,9 @@ pub struct WsOptions {
     /// to every listener, so a settings change reaches them all at once and
     /// a runtime listener toggle keeps the current values.
     pub guest_limits: SharedGuestLimits,
+    /// Origin allow-list for WebSocket upgrades; default matches desktop
+    /// `intentd` (absent/empty, `file://`, loopback, local hostname).
+    pub origin_policy: OriginPolicy,
     /// Test-only seam: when set, a closing connection's loop parks after it
     /// has left the reverse registry and before the rest of its cleanup runs,
     /// until the watched value becomes `true`. Lets a test hold that window
@@ -498,6 +500,7 @@ impl Default for WsOptions {
             rpc_limiter: RpcLimiter::unlimited(),
             tunnel_limits: crate::tunnel::TunnelLimits::default(),
             guest_limits: SharedGuestLimits::default(),
+            origin_policy: OriginPolicy::default(),
             cleanup_gate: None,
             heartbeat_gate: None,
             recovery_bulk_gate: None,
@@ -543,6 +546,7 @@ pub(crate) struct WsInner {
     pub token_store: Option<AsyncTokenStore>,
     pub enabled: bool,
     pub auth_enabled: bool,
+    pub origin_policy: OriginPolicy,
     /// Resolved connection locality for this listener (§5.14): `true` = local,
     /// `false` = remote. TCP/WSS defaults to remote unless forced via
     /// `WsOptions::locality_override`.
@@ -631,6 +635,7 @@ impl WsApiServer {
             token_store: Some((**token_store).clone()),
             enabled: options.enabled,
             auth_enabled: options.auth_enabled,
+            origin_policy: options.origin_policy,
             // The WSS transport is remote by default; an override forces it
             // local/remote (§5.14).
             locality_is_local: crate::host::resolve_is_local(false, options.locality_override),
@@ -684,6 +689,7 @@ impl WsApiServer {
             token_store: None,
             enabled: options.enabled,
             auth_enabled: false,
+            origin_policy: options.origin_policy,
             locality_is_local: crate::host::resolve_is_local(false, options.locality_override),
             bind_addresses: options.bind_addresses.clone(),
             bound: Mutex::new(Vec::new()),
@@ -729,6 +735,7 @@ impl WsApiServer {
             token_store: token_store.map(|s| (**s).clone()),
             enabled: options.enabled,
             auth_enabled: tls.is_some() && options.auth_enabled,
+            origin_policy: options.origin_policy,
             locality_is_local: crate::host::resolve_is_local(false, options.locality_override),
             bind_addresses: options.bind_addresses.clone(),
             bound: Mutex::new(Vec::new()),
@@ -904,6 +911,36 @@ impl WsApiServer {
             .await
     }
 
+    /// Start heartbeat and record `port` / `bound_addresses` without binding
+    /// a TCP socket of its own (for a shared multi-tenant listener).
+    pub async fn start_headless(&self, port: u16, bound_addresses: Vec<IpAddr>) {
+        self.inner.start_headless(port, bound_addresses).await;
+    }
+
+    /// Handle an already-accepted stream whose HTTP upgrade head has been
+    /// parsed by a front-end multi-tenant listener. `client_ip` is the
+    /// effective client IP (the TCP peer on public connections, or the trusted
+    /// forwarded IP on the router mTLS hop).
+    ///
+    /// # Errors
+    ///
+    /// Propagates underlying I/O errors during the HTTP/WebSocket handshake.
+    pub async fn handle_accepted_stream<S>(
+        &self,
+        stream: S,
+        head: ParsedUpgradeHead,
+        client_ip: IpAddr,
+    ) -> std::io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let epoch = self.inner.executor_links.as_ref().map_or(0, |l| l.epoch());
+        self.inner
+            .clone()
+            .handle_parsed_head(stream, head, epoch, Some(client_ip))
+            .await
+    }
+
     /// Gracefully stop the listener (idempotent).
     pub async fn stop(&self) {
         self.inner.stop().await;
@@ -942,6 +979,12 @@ impl WsApiServer {
             .lock()
             .expect("ws clients poisoned")
             .len()
+    }
+
+    /// The number of currently-connected guest WebSocket clients (the `/health` count).
+    #[must_use]
+    pub fn guest_connections(&self) -> usize {
+        self.inner.guests.connections()
     }
 
     /// The pinned SHA-256 certificate fingerprint (colon-separated hex), or
@@ -987,7 +1030,7 @@ impl WsInner {
             tokio::select! {
                 _ = &mut shutdown => break,
                 accepted = listener.accept() => match accepted {
-                    Ok((tcp, _peer)) => {
+                    Ok((tcp, peer)) => {
                         if let Some(failures) = backoff.on_success() {
                             tracing::info!(failures, "ws accept recovered");
                         }
@@ -996,17 +1039,18 @@ impl WsInner {
                         // an executor connection accepted before a stop can
                         // never bind after it.
                         let epoch = me.executor_links.as_ref().map_or(0, |l| l.epoch());
+                        let peer_ip = peer.ip();
                         tokio::spawn(async move {
                             let _ = tcp.set_nodelay(true);
                             let result = match me.acceptor.clone() {
                                 Some(acceptor) => match acceptor.accept(tcp).await {
-                                    Ok(tls) => me.handle_conn(tls, epoch).await,
+                                    Ok(tls) => me.handle_conn(tls, epoch, Some(peer_ip)).await,
                                     Err(e) => Err(e),
                                 },
-                                None => me.handle_conn(tcp, epoch).await,
+                                None => me.handle_conn(tcp, epoch, Some(peer_ip)).await,
                             };
                             if let Err(e) = result {
-                                tracing::debug!(error = %e, "ws connection setup failed");
+                                tracing::debug!(client_ip = %peer_ip, error = %e, "ws connection setup failed");
                             }
                         });
                     }
@@ -1074,48 +1118,42 @@ impl WsInner {
     /// Parse the HTTP head from an established stream (TLS or plain TCP), and
     /// either answer `/health`, reject a bad `/ws` upgrade (401/403/404), or
     /// perform the WebSocket handshake and start the connection loop.
-    async fn handle_conn<S>(self: Arc<Self>, mut stream: S, epoch: u64) -> std::io::Result<()>
+    async fn handle_conn<S>(
+        self: Arc<Self>,
+        mut stream: S,
+        epoch: u64,
+        client_ip: Option<IpAddr>,
+    ) -> std::io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let head = read_request_head(&mut stream).await?;
-        let mut headers = [httparse::EMPTY_HEADER; 64];
-        let mut req = httparse::Request::new(&mut headers);
-        match req.parse(&head) {
-            Ok(httparse::Status::Complete(_)) => {}
-            _ => return reject(&mut stream, 400, "Bad Request").await,
-        }
-        let method = req.method.unwrap_or("");
-        let target = req.path.unwrap_or("");
-        let path = target.split('?').next().unwrap_or(target);
-        let (mut origin, mut authorization, mut ws_key) = (None, None, None);
-        let mut has_origin = false;
-        let mut binding_headers: Vec<(String, String)> = Vec::new();
-        let mut ws_extensions: Vec<String> = Vec::new();
-        for h in req.headers.iter() {
-            if h.name
-                .get(..9)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-intent-"))
-            {
-                if let Some(v) = header_str(h.value) {
-                    binding_headers.push((h.name.to_owned(), v));
-                }
-            }
-            if h.name.eq_ignore_ascii_case("origin") {
-                has_origin = true;
-                origin = header_str(h.value);
-            } else if h.name.eq_ignore_ascii_case("authorization") {
-                authorization = header_str(h.value);
-            } else if h.name.eq_ignore_ascii_case("sec-websocket-key") {
-                ws_key = header_str(h.value);
-            } else if h.name.eq_ignore_ascii_case("sec-websocket-extensions") {
-                // A client may spread its extension offers over multiple
-                // header lines (RFC 9110 §5.3); collect them all, in order.
-                if let Some(v) = header_str(h.value) {
-                    ws_extensions.push(v);
-                }
-            }
-        }
+        let raw = read_request_head(&mut stream).await?;
+        let Some(head) = parse_upgrade_head(&raw) else {
+            return reject(&mut stream, 400, "Bad Request").await;
+        };
+        self.handle_parsed_head(stream, head, epoch, client_ip)
+            .await
+    }
+
+    async fn handle_parsed_head<S>(
+        self: Arc<Self>,
+        mut stream: S,
+        head: ParsedUpgradeHead,
+        epoch: u64,
+        client_ip: Option<IpAddr>,
+    ) -> std::io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let method = head.method.as_str();
+        let target = head.target.as_str();
+        let path = head.path.as_str();
+        let origin = head.origin;
+        let has_origin = head.has_origin;
+        let authorization = head.authorization;
+        let ws_key = head.ws_key;
+        let binding_headers = head.binding_headers;
+        let ws_extensions = head.ws_extensions;
         if method.eq_ignore_ascii_case("GET") && path == "/health" {
             return self.write_health(&mut stream).await;
         }
@@ -1161,7 +1199,13 @@ impl WsInner {
         if !self.enabled {
             return reject(&mut stream, 403, "Forbidden").await;
         }
-        if !is_allowed_origin(origin.as_deref()) {
+        if !self.origin_policy.is_allowed(origin.as_deref()) {
+            tracing::debug!(
+                client_ip = ?client_ip,
+                origin = ?origin,
+                path,
+                "ws upgrade rejected: disallowed origin"
+            );
             return reject(&mut stream, 403, "Forbidden").await;
         }
         if !ready {
@@ -1260,6 +1304,9 @@ impl WsInner {
         // workspace, and each `OPEN` is checked fresh. Hello fields cannot
         // alter credential-derived authority.
         let mut guest_workspace = None;
+        if let Some(ip) = client_ip {
+            tracing::debug!(client_ip = %ip, path, "ws upgrade admitted");
+        }
         if path == "/tunnel" {
             if let Some(Caller::Wire {
                 principal_id,
@@ -1347,6 +1394,9 @@ impl WsInner {
         } else {
             WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)).await
         };
+        if let Some(ip) = client_ip {
+            tracing::debug!(client_ip = %ip, path, "ws upgrade admitted");
+        }
         if path == "/tunnel" {
             self.spawn_tunnel_connection(
                 ws,
@@ -2172,72 +2222,7 @@ pub(crate) async fn recv_revocation(
 /// Build a rustls `TlsAcceptor` from the self-signed cert/key, pinning the ring
 /// crypto provider so the process never relies on an ambiguous default.
 fn build_acceptor(tls: &TlsCertificate) -> Result<TlsAcceptor> {
-    let certs = parse_certs(&tls.cert)?;
-    let key = parse_key(&tls.key)?;
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| Error::Internal(format!("tls protocol versions: {e}")))?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .map_err(|e| Error::Internal(format!("tls certificate: {e}")))?;
-    Ok(TlsAcceptor::from(Arc::new(config)))
-}
-
-fn parse_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
-    let mut reader: &[u8] = pem.as_bytes();
-    let certs: std::result::Result<Vec<_>, _> = rustls_pemfile::certs(&mut reader).collect();
-    let certs = certs.map_err(|e| Error::Internal(format!("parse certificate pem: {e}")))?;
-    if certs.is_empty() {
-        return Err(Error::Internal("no certificate found in PEM".to_string()));
-    }
-    Ok(certs)
-}
-
-fn parse_key(pem: &str) -> Result<PrivateKeyDer<'static>> {
-    let mut reader: &[u8] = pem.as_bytes();
-    rustls_pemfile::private_key(&mut reader)
-        .map_err(|e| Error::Internal(format!("parse private key pem: {e}")))?
-        .ok_or_else(|| Error::Internal("no private key found in PEM".to_string()))
-}
-
-/// Read an HTTP request head up to and including the terminating `\r\n\r\n`,
-/// without consuming any following bytes (the client waits for `101`).
-async fn read_request_head<S>(stream: &mut S) -> std::io::Result<Vec<u8>>
-where
-    S: AsyncRead + Unpin,
-{
-    let mut buf = Vec::with_capacity(1024);
-    let mut byte = [0u8; 1];
-    loop {
-        let n = stream.read(&mut byte).await?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "connection closed before request head",
-            ));
-        }
-        buf.push(byte[0]);
-        if buf.ends_with(b"\r\n\r\n") {
-            break;
-        }
-        if buf.len() > MAX_HEAD_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "HTTP request head too large",
-            ));
-        }
-    }
-    Ok(buf)
-}
-
-/// Write a bodyless HTTP error status line and destroy the socket.
-async fn reject<W>(stream: &mut W, code: u16, reason: &str) -> std::io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    reject_with_headers(stream, code, reason, "").await
+    Ok(TlsAcceptor::from(build_server_tls_config(tls)?))
 }
 
 /// The guest-cap refusal: `503` plus `Retry-After` (see
@@ -2246,28 +2231,13 @@ async fn reject_guest_cap_spent<W>(stream: &mut W) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    let retry_after = format!("Retry-After: {GUEST_CAP_RETRY_AFTER_SECS}\r\n");
-    reject_with_headers(stream, 503, "Service Unavailable", &retry_after).await
-}
-
-/// Write a bodyless HTTP error status line (plus `extra_headers`, each
-/// CRLF-terminated) and destroy the socket.
-async fn reject_with_headers<W>(
-    stream: &mut W,
-    code: u16,
-    reason: &str,
-    extra_headers: &str,
-) -> std::io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    let response = format!(
-        "HTTP/1.1 {code} {reason}\r\nConnection: close\r\nContent-Length: 0\r\n{extra_headers}\r\n"
-    );
-    stream.write_all(response.as_bytes()).await?;
-    stream.flush().await?;
-    let _ = stream.shutdown().await;
-    Ok(())
+    reject_retry_after(
+        stream,
+        503,
+        "Service Unavailable",
+        GUEST_CAP_RETRY_AFTER_SECS,
+    )
+    .await
 }
 
 /// The server's extension posture for the WSS listener: accept RFC 7692
@@ -2298,14 +2268,6 @@ fn negotiate_extensions(offers: &[String]) -> (Extensions, Option<String>) {
             (Extensions::default(), None)
         }
     }
-}
-
-/// Trim a header value to a non-empty UTF-8 string, or `None`.
-fn header_str(value: &[u8]) -> Option<String> {
-    std::str::from_utf8(value)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 /// Milliseconds elapsed on the **monotonic** clock since this process first
