@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.465] - 2026-12-15
+
+### 🐛 Bug Fixes
+
+- *(workspace)* Protect shared checkouts across lifecycle and ownership boundaries ([#4453](https://github.com/intent-hq/intentd/pull/4453))
+
+
 ## [0.11.464] - 2026-12-15
 
 ### ⚡ Performance
