@@ -92,24 +92,71 @@ pub(crate) fn model_ids(response: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The models, labels and `modelsStale` a report sends from a `models.list`
-/// response. An empty list from a listing that timed out (`warningKind:
-/// "timeout"`) is not final: it is sent stale, so the backend shows the
-/// provider as not listed yet instead of dropping it, and the background
-/// refresh lists it again. Every other failure is final until it changes.
-pub(crate) fn reported_models(
+/// The supported reasoning effort levels of a `models.list` response by model
+/// id, keeping trimmed non-empty unique values in order and leaving out models
+/// with no levels.
+pub(crate) fn model_effort_levels(
     response: &Value,
-) -> (
-    Vec<String>,
-    std::collections::BTreeMap<String, String>,
-    bool,
-) {
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    response
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let id = ["id", "modelId", "value"]
+                .iter()
+                .find_map(|key| model.get(*key).and_then(Value::as_str))?;
+            let raw = model.get("effortLevels").and_then(Value::as_array)?;
+            let mut levels = Vec::new();
+            for item in raw {
+                if let Some(level) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !levels.iter().any(|existing: &String| existing == level) {
+                        levels.push(level.to_owned());
+                    }
+                }
+            }
+            (!levels.is_empty()).then(|| (id.to_owned(), levels))
+        })
+        .collect()
+}
+
+pub(crate) struct ReportedModels {
+    pub(crate) models: Vec<String>,
+    pub(crate) labels: std::collections::BTreeMap<String, String>,
+    pub(crate) effort_levels: std::collections::BTreeMap<String, Vec<String>>,
+    pub(crate) stale: bool,
+}
+
+impl ReportedModels {
+    fn empty(stale: bool) -> Self {
+        Self {
+            models: Vec::new(),
+            labels: std::collections::BTreeMap::new(),
+            effort_levels: std::collections::BTreeMap::new(),
+            stale,
+        }
+    }
+}
+
+/// The models, labels, effort levels and `modelsStale` a report sends from a
+/// `models.list` response. An empty list from a listing that timed out
+/// (`warningKind: "timeout"`) is not final: it is sent stale, so the backend
+/// shows the provider as not listed yet instead of dropping it, and the
+/// background refresh lists it again. Every other failure is final until it
+/// changes.
+pub(crate) fn reported_models(response: &Value) -> ReportedModels {
     let models = model_ids(response);
     let timed_out = models.is_empty()
         && response.get("warningKind").and_then(Value::as_str)
             == Some(crate::model_catalog::ModelWarningKind::Timeout.as_wire());
     let stale = timed_out || response.get("stale").and_then(Value::as_bool) == Some(true);
-    (models, model_labels(response), stale)
+    ReportedModels {
+        models,
+        labels: model_labels(response),
+        effort_levels: model_effort_levels(response),
+        stale,
+    }
 }
 
 impl Services {
@@ -141,6 +188,7 @@ impl Services {
                 status: launch_status(&resolve_provider_launch(provider.id, &settings)),
                 models: Vec::new(),
                 model_labels: std::collections::BTreeMap::new(),
+                model_effort_levels: std::collections::BTreeMap::new(),
                 models_stale: true,
             })
             .collect()
@@ -195,7 +243,7 @@ impl Services {
                     let sign_in = crate::provider_auth::default_sign_in(id, override_path).await;
                     let models = match svc.models_list_op(Some(id.to_owned()), false).await {
                         Ok(response) => reported_models(&response),
-                        Err(_) => (Vec::new(), std::collections::BTreeMap::new(), true),
+                        Err(_) => ReportedModels::empty(true),
                     };
                     (index, sign_in, models)
                 });
@@ -204,13 +252,7 @@ impl Services {
         let mut sign_ins = vec![DefaultSignIn::default(); launchable.len()];
         let mut discovered: Vec<_> = launchable
             .iter()
-            .map(|(_, launch)| {
-                (
-                    Vec::new(),
-                    std::collections::BTreeMap::new(),
-                    *launch == ProviderStatus::Unknown,
-                )
-            })
+            .map(|(_, launch)| ReportedModels::empty(*launch == ProviderStatus::Unknown))
             .collect();
         while let Some(joined) = probes.join_next().await {
             if let Ok((index, sign_in, models)) = joined {
@@ -219,7 +261,7 @@ impl Services {
             }
         }
         let mut providers = Vec::new();
-        for (((provider, launch), sign_in), (models, model_labels, models_stale)) in
+        for (((provider, launch), sign_in), reported) in
             launchable.into_iter().zip(sign_ins).zip(discovered)
         {
             let visible = intent_providers::gated_reason_with_env(provider, &|var| {
@@ -231,9 +273,10 @@ impl Services {
                 id: provider.id.to_owned(),
                 visible,
                 status,
-                models,
-                model_labels,
-                models_stale,
+                models: reported.models,
+                model_labels: reported.labels,
+                model_effort_levels: reported.effort_levels,
+                models_stale: reported.stale,
             });
         }
         providers
@@ -272,9 +315,9 @@ mod tests {
             }
             response
         };
-        let (models, _, stale) = reported_models(&failed(Some("timeout")));
-        assert!(models.is_empty());
-        assert!(stale, "a timed-out listing is not final");
+        let reported = reported_models(&failed(Some("timeout")));
+        assert!(reported.models.is_empty());
+        assert!(reported.stale, "a timed-out listing is not final");
 
         // Failures a retry does not fix stay final: an empty catalog, an auth
         // error, a missing CLI, or a missing runtime.
@@ -284,19 +327,20 @@ mod tests {
             Some("prerequisite-missing"),
             Some("auth-required"),
         ] {
-            assert!(!reported_models(&failed(kind)).2, "{kind:?}");
+            assert!(!reported_models(&failed(kind)).stale, "{kind:?}");
         }
 
         let listed =
             json!({ "models": [{ "id": "opus", "name": "Opus" }], "source": "claude-code" });
-        let (models, labels, stale) = reported_models(&listed);
-        assert_eq!(models, ["opus"]);
-        assert_eq!(labels["opus"], "Opus");
-        assert!(!stale);
+        let reported = reported_models(&listed);
+        assert_eq!(reported.models, ["opus"]);
+        assert_eq!(reported.labels["opus"], "Opus");
+        assert!(reported.effort_levels.is_empty());
+        assert!(!reported.stale);
 
         let cached =
             json!({ "models": [{ "id": "opus" }], "source": "claude-code", "stale": true });
-        assert!(reported_models(&cached).2);
+        assert!(reported_models(&cached).stale);
     }
 
     #[test]
@@ -311,6 +355,23 @@ mod tests {
         assert_eq!(labels.len(), 1);
         assert_eq!(labels["opus[1m]"], "Opus (1M context)");
         assert_eq!(model_ids(&response).len(), 4);
+    }
+
+    #[test]
+    fn model_effort_levels_keep_only_nonempty_trimmed_unique_levels() {
+        let response = json!({ "models": [
+            { "id": "gemini-4-neon", "name": "Gemini 4 Neon", "effortLevels": ["low", " medium ", "high", "low", "", "  ", 42] },
+            { "modelId": "opus", "effortLevels": ["medium", "high", "max"] },
+            { "id": "empty", "effortLevels": [] },
+            { "id": "blanks", "effortLevels": [" ", ""] },
+            { "id": "none" },
+        ]});
+        let levels = model_effort_levels(&response);
+        assert_eq!(levels.len(), 2);
+        assert_eq!(levels["gemini-4-neon"], vec!["low", "medium", "high"]);
+        assert_eq!(levels["opus"], vec!["medium", "high", "max"]);
+        let reported = reported_models(&response);
+        assert_eq!(reported.effort_levels, levels);
     }
 
     #[test]

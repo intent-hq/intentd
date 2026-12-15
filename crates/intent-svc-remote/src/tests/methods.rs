@@ -1794,6 +1794,53 @@ async fn models_forwards_nonempty_model_labels() {
     );
 }
 
+#[tokio::test]
+async fn models_and_list_forward_nonempty_model_effort_levels() {
+    let backend = Backend::new().await;
+    let mut agy = entry(
+        "antigravity",
+        intent_core::node_link::ProviderStatus::SignedIn,
+        &["gemini-4-neon"],
+    );
+    agy.model_effort_levels.insert(
+        "gemini-4-neon".into(),
+        vec!["low".into(), "medium".into(), "high".into()],
+    );
+    let plain = entry(
+        "codex",
+        intent_core::node_link::ProviderStatus::SignedIn,
+        &["gpt-5"],
+    );
+    save_reported(&backend, "m-eff", "Effort box", Some(vec![agy, plain])).await;
+
+    let models_out = backend
+        .call("models", json!({ "nodeId": "m-eff" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        models_out["machines"][0]["providers"][0]["modelEffortLevels"],
+        json!({ "gemini-4-neon": ["low", "medium", "high"] })
+    );
+    assert!(models_out["machines"][0]["providers"][1]
+        .get("modelEffortLevels")
+        .is_none());
+
+    let list_out = backend.call("list", json!({})).await.unwrap();
+    let machine = list_out["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "m-eff")
+        .unwrap();
+    assert_eq!(
+        machine["capabilities"]["providers"][0]["modelEffortLevels"],
+        json!({ "gemini-4-neon": ["low", "medium", "high"] })
+    );
+    assert!(machine["capabilities"]["providers"][1]
+        .get("modelEffortLevels")
+        .is_none());
+}
+
 fn entry(
     id: &str,
     status: intent_core::node_link::ProviderStatus,
@@ -1805,6 +1852,7 @@ fn entry(
         status,
         models: models.iter().map(|m| (*m).to_owned()).collect(),
         model_labels: std::collections::BTreeMap::new(),
+        model_effort_levels: std::collections::BTreeMap::new(),
         models_stale: id == "codex",
     }
 }

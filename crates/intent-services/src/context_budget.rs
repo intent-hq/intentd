@@ -329,6 +329,7 @@ fn provider(id: &str, status: ProviderStatus, models: Vec<String>) -> ProviderCa
         status,
         models,
         model_labels: std::collections::BTreeMap::new(),
+        model_effort_levels: std::collections::BTreeMap::new(),
         models_stale: false,
     }
 }

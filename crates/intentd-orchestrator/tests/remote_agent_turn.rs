@@ -125,6 +125,7 @@ fn capabilities() -> MachineCapabilities {
         status: ProviderStatus::SignedIn,
         models: vec!["mock-model".into()],
         model_labels: std::collections::BTreeMap::new(),
+        model_effort_levels: std::collections::BTreeMap::new(),
         models_stale: false,
     });
     capabilities

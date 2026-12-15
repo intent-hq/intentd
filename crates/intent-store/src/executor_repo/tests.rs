@@ -400,6 +400,7 @@ async fn exposed_machine_state_routes_and_capabilities_are_cached() {
         status: ProviderStatus::SignedIn,
         models: vec!["opus".into(), "sonnet".into()],
         model_labels: std::collections::BTreeMap::new(),
+        model_effort_levels: std::collections::BTreeMap::new(),
         models_stale: false,
     });
     assert!(store

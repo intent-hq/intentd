@@ -1638,6 +1638,11 @@ pub struct ProviderCapability {
     /// from an older machine and for a model it gave no name.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub model_labels: std::collections::BTreeMap<String, String>,
+    /// Supported reasoning effort levels by model id, for models that
+    /// advertise them. Absent from an older machine and when no model has
+    /// effort levels.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_effort_levels: std::collections::BTreeMap<String, Vec<String>>,
     /// The model list is a cached one the machine could not refresh.
     pub models_stale: bool,
 }
