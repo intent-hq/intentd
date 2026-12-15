@@ -118,13 +118,15 @@ impl ChildKiller for Remote {
                 *exit = Some(ExitStatus::with_exit_code(PtyExit::UNOBSERVABLE_CODE));
             }
         }
+        {
+            let mut fanout = self
+                .fanout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            fanout.eof = true;
+            fanout.eof_notify.notify_waiters();
+        }
         self.exit_notify.notify_waiters();
-        let mut fanout = self
-            .fanout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        fanout.eof = true;
-        fanout.eof_notify.notify_waiters();
         Ok(())
     }
 
@@ -350,14 +352,16 @@ impl PtyHost {
                 *latched = Some(exit.clone());
             }
         }
-        session.exit_notify.notify_waiters();
         *slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(ExitStatus::with_exit_code(exit.exit_code));
-        let mut fanout = session.fanout.lock().unwrap();
-        fanout.eof = true;
-        fanout.eof_notify.notify_waiters();
+        {
+            let mut fanout = session.fanout.lock().unwrap();
+            fanout.eof = true;
+            fanout.eof_notify.notify_waiters();
+        }
+        session.exit_notify.notify_waiters();
         Ok(())
     }
 
