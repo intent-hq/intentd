@@ -69,6 +69,82 @@ pub const DEFAULT_TENANT: &str = "default";
 /// start when unset.
 pub const INSTANCE_ENV: &str = "INTENTD_SERVER_INSTANCE";
 
+/// The internal `host:port` (or `[ipv6]:port`) address this process advertises
+/// in the `server_process` registry so `intentd-router` can dial it. Unset or
+/// blank: this process does not register in `server_process`.
+pub const INTERNAL_ADDR_ENV: &str = "INTENTD_SERVER_INTERNAL_ADDR";
+
+/// Parse and validate [`INTERNAL_ADDR_ENV`]: `None` when unset or blank, else
+/// a dialable `host:port` (or `[ipv6]:port`) with a non-zero port.
+///
+/// # Errors
+/// When the value is not a valid `host:port` address.
+pub fn internal_addr_from_env(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.contains("://")
+        || trimmed.contains('/')
+    {
+        return Err(format!(
+            "{INTERNAL_ADDR_ENV}: {trimmed:?} must be host:port with no scheme, path, or whitespace"
+        ));
+    }
+    let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ip, port_part)) = rest.split_once("]:") else {
+            return Err(format!(
+                "{INTERNAL_ADDR_ENV}: {trimmed:?} must be [ipv6]:port"
+            ));
+        };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!(
+                "{INTERNAL_ADDR_ENV}: {trimmed:?} has an invalid IPv6 address"
+            ));
+        }
+        (ip, port_part)
+    } else {
+        let Some((host, port_part)) = trimmed.rsplit_once(':') else {
+            return Err(format!(
+                "{INTERNAL_ADDR_ENV}: {trimmed:?} must be host:port"
+            ));
+        };
+        if host.is_empty() || host.contains(':') {
+            return Err(format!(
+                "{INTERNAL_ADDR_ENV}: {trimmed:?} must be host:port (wrap IPv6 in brackets)"
+            ));
+        }
+        let valid_ip = host.parse::<std::net::Ipv4Addr>().is_ok();
+        let valid_hostname = !host.starts_with('.')
+            && !host.ends_with('.')
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        if !valid_ip && !valid_hostname {
+            return Err(format!(
+                "{INTERNAL_ADDR_ENV}: {trimmed:?} has an invalid host"
+            ));
+        }
+        (host, port_part)
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("{INTERNAL_ADDR_ENV}: {trimmed:?} has an invalid port"))?;
+    if port == 0 {
+        return Err(format!(
+            "{INTERNAL_ADDR_ENV}: {trimmed:?} must use a non-zero port"
+        ));
+    }
+    let _ = host;
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// How long, in seconds, a start may wait for another instance's lease on a
 /// tenant to lapse before it gives up (exit 1); [`DEFAULT_CLAIM_WAIT`] when
 /// unset, `0` to give up at once.
@@ -704,5 +780,45 @@ mod tests {
     fn only_an_overrun_fence_is_fatal() {
         assert!(!is_fatal(&report(Vec::new())));
         assert!(is_fatal(&report(vec![FenceStep::Tasks])));
+    }
+
+    #[test]
+    fn internal_addr_validates_host_and_port() {
+        assert_eq!(internal_addr_from_env(None).unwrap(), None);
+        assert_eq!(internal_addr_from_env(Some("  ")).unwrap(), None);
+        for ok in [
+            "127.0.0.1:5191",
+            " 10.0.1.5:5191 ",
+            "[::1]:5191",
+            "[fd00::1]:8443",
+            "server-0.internal:5191",
+            "localhost:5191",
+        ] {
+            assert_eq!(
+                internal_addr_from_env(Some(ok)).unwrap().as_deref(),
+                Some(ok.trim()),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "127.0.0.1",
+            "127.0.0.1:0",
+            "127.0.0.1:99999",
+            "127.0.0.1:abc",
+            ":5191",
+            "::1:5191",
+            "[not-an-ip]:5191",
+            "http://127.0.0.1:5191",
+            "127.0.0.1:5191/ws",
+            "127.0.0.1 :5191",
+            ".bad.host:5191",
+            "bad..host:5191",
+            "-bad:5191",
+        ] {
+            assert!(
+                internal_addr_from_env(Some(bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }

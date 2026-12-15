@@ -64,6 +64,12 @@ pub use lease::{
 pub use neki_topology::{neki_topology_gap, NekiTopologyGap};
 pub(crate) use notes::PgNoteWriteTx;
 pub use secrets::{SecretKeyring, TenantSecretStore, SECRET_KEY_LEN};
+pub use server_process::{
+    deregister_server_process, live_server_process, live_tenant_holder_process,
+    register_server_process, renew_server_process, ServerProcessInfo, ServerProcessKeeper,
+    ServerProcessRegistration, PROCESS_HEARTBEAT_INTERVAL, PROCESS_HEARTBEAT_TTL,
+    ROUTER_PROTOCOL_VERSION,
+};
 pub use tenant_config::{ConfigWrite, StoredConfig, TenantConfigStore};
 
 mod agent_counts;
@@ -111,6 +117,7 @@ mod repositories;
 mod script_monitors;
 mod scripts;
 mod secrets;
+mod server_process;
 mod settings;
 mod storage;
 mod system_notice;

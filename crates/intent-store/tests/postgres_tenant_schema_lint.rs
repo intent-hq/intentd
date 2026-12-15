@@ -53,6 +53,12 @@ const ONE_ROW_PER_TENANT: &[&str] = &[
     "tenant_writer",
 ];
 
+/// Cluster-scoped tables that intentionally omit `tenant_id` and live on
+/// Neki's default shard group (`server_process`: live `intentd-server`
+/// process addresses, queried in a separate single-shard step after
+/// resolving the tenant lease holder).
+const CLUSTER_TABLES: &[&str] = &["server_process"];
+
 /// Postgres-only columns that export never reads: the tenant key, the
 /// rowid order (`row_seq`) and the multi-process claim leases.
 const POSTGRES_ONLY_COLUMNS: &[&str] = &[
@@ -95,6 +101,10 @@ fn check_tables(file: &str, sql: &str, out: &mut Findings) -> usize {
         let open = start + sql[start..].find('(').expect("table body");
         let body = paren_body(sql, open);
         count += 1;
+        if CLUSTER_TABLES.contains(&name.as_str()) {
+            from = open + body.len();
+            continue;
+        }
         let first = body.trim_start().lines().next().unwrap_or("").trim();
         if !first.starts_with("tenant_id text NOT NULL") {
             out.fail(
@@ -506,5 +516,26 @@ fn only_listed_tables_may_be_keyed_by_the_tenant_alone() {
     assert_eq!(
         other.0,
         ["x.sql: table settings_cache: primary key must lead with tenant_id"]
+    );
+}
+
+#[test]
+fn only_listed_cluster_tables_may_omit_tenant_id() {
+    let table = |name: &str| {
+        format!(
+            "CREATE TABLE IF NOT EXISTS {name} (\n    instance_id text PRIMARY KEY,\n    internal_addr text NOT NULL\n);\n"
+        )
+    };
+    let mut listed = Findings::default();
+    check_tables("x.sql", &table("server_process"), &mut listed);
+    assert!(listed.0.is_empty(), "{:?}", listed.0);
+    let mut other = Findings::default();
+    check_tables("x.sql", &table("unlisted_cluster"), &mut other);
+    assert_eq!(
+        other.0,
+        [
+            "x.sql: table unlisted_cluster: first column must be `tenant_id text NOT NULL`",
+            "x.sql: table unlisted_cluster: primary key must lead with tenant_id",
+        ]
     );
 }

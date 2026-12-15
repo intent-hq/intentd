@@ -1816,6 +1816,22 @@ CREATE TABLE IF NOT EXISTS tenant_config (
     CHECK (revision >= 1)
 );
 
+-- Postgres only (cluster-scoped): registry of live `intentd-server`
+-- processes so `intentd-router` can resolve a tenant's lease holder to its
+-- internal address. Has no `tenant_id` column, so on PlanetScale Neki it lives
+-- on the default shard group; lookups resolve `tenant_id -> instance_id` on
+-- the tenant shard and `instance_id -> server_process` here in two separate
+-- single-shard queries (never a cross-shard JOIN). Heartbeat expiry uses the
+-- database clock (`expires_at > clock_timestamp()`).
+CREATE TABLE IF NOT EXISTS server_process (
+    instance_id             text PRIMARY KEY,
+    internal_addr           text NOT NULL,
+    router_protocol_version integer NOT NULL,
+    build_commit            text NOT NULL,
+    started_at              timestamptz NOT NULL DEFAULT now(),
+    expires_at              timestamptz NOT NULL
+);
+
 -- Postgres only: the tenant writer lock as a row lock. Every Postgres
 -- writer transaction locks its tenant's row here (`SELECT ... FOR UPDATE`)
 -- before it reads or writes anything else. A transaction advisory lock

@@ -1,0 +1,403 @@
+//! Cluster-scoped `server_process` registry (Postgres only).
+//!
+//! Each `intentd-server` process records its advertised internal address,
+//! router protocol version, build commit, and heartbeat expiry (on the
+//! database clock) in `server_process`. The router resolves a tenant to its
+//! live holder's address in two separate single-shard queries (never a
+//! cross-shard JOIN, for `PlanetScale` Neki):
+//! 1. Tenant shard: [`Store::postgres_lease_holder`] -> `Option<instance_id>`.
+//! 2. Default shard group: [`live_server_process`] -> `Option<ServerProcessInfo>`.
+//!
+//! A stopped (deregistered), expired (`expires_at <= clock_timestamp()`), or
+//! superseded process is never returned.
+
+use std::time::Duration;
+
+use intent_core::{Error, Result};
+use time::OffsetDateTime;
+
+use super::{db, PgPool, TenantId};
+use crate::lease_repo::ttl_millis;
+use crate::Store;
+
+/// Default TTL for a `server_process` heartbeat row (30 s, matching `LEASE_TTL`).
+pub const PROCESS_HEARTBEAT_TTL: Duration = Duration::from_secs(30);
+
+/// Default renewal interval for a `server_process` heartbeat row (10 s).
+pub const PROCESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Internal router-to-server protocol version recorded in `server_process`.
+pub const ROUTER_PROTOCOL_VERSION: u32 = 1;
+
+const MAX_INSTANCE_LEN: usize = 256;
+const MAX_INTERNAL_ADDR_LEN: usize = 512;
+const MAX_BUILD_COMMIT_LEN: usize = 128;
+
+/// Registers or replaces `instance_id`'s row in `server_process`, advancing
+/// `started_at` strictly monotonically on conflict so a superseded process
+/// with the same `instance_id` can never renew or delete its successor.
+const REGISTER_SQL: &str = "INSERT INTO server_process ( \
+        instance_id, internal_addr, router_protocol_version, build_commit, started_at, expires_at \
+    ) VALUES ( \
+        $1, $2, $3, $4, clock_timestamp(), \
+        clock_timestamp() + $5::bigint * interval '1 millisecond' \
+    ) \
+    ON CONFLICT (instance_id) DO UPDATE SET \
+        internal_addr = EXCLUDED.internal_addr, \
+        router_protocol_version = EXCLUDED.router_protocol_version, \
+        build_commit = EXCLUDED.build_commit, \
+        started_at = CASE \
+            WHEN server_process.started_at >= clock_timestamp() \
+            THEN server_process.started_at + interval '1 microsecond' \
+            ELSE clock_timestamp() \
+        END, \
+        expires_at = EXCLUDED.expires_at \
+    RETURNING started_at::text, (extract(epoch FROM expires_at) * 1000)::bigint";
+
+/// Extends `expires_at` on the database clock while the row still matches this
+/// exact registration (`instance_id`, `internal_addr`, `started_at`).
+const RENEW_SQL: &str = "UPDATE server_process \
+    SET expires_at = clock_timestamp() + $4::bigint * interval '1 millisecond' \
+    WHERE instance_id = $1 AND internal_addr = $2 AND started_at = $3::timestamptz \
+    RETURNING (extract(epoch FROM expires_at) * 1000)::bigint";
+
+/// Removes the row on clean shutdown while it still matches this exact
+/// registration (`instance_id`, `internal_addr`, `started_at`).
+const DEREGISTER_SQL: &str = "DELETE FROM server_process \
+    WHERE instance_id = $1 AND internal_addr = $2 AND started_at = $3::timestamptz";
+
+/// Reads a live `server_process` row by `instance_id` (`expires_at > clock_timestamp()`).
+const LIVE_PROCESS_SQL: &str =
+    "SELECT instance_id, internal_addr, router_protocol_version, build_commit \
+    FROM server_process \
+    WHERE instance_id = $1 AND expires_at > clock_timestamp()";
+
+/// A live `intentd-server` process entry returned to routers and callers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerProcessInfo {
+    pub instance_id: String,
+    pub internal_addr: String,
+    pub router_protocol_version: u32,
+    pub build_commit: String,
+}
+
+/// Handle representing one active registration in `server_process`.
+///
+/// Carries the exact `started_at` token assigned by Postgres so renewals and
+/// clean-stop deregistrations never clobber a newer process that reused the
+/// same `instance_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerProcessRegistration {
+    pub instance_id: String,
+    pub internal_addr: String,
+    pub router_protocol_version: u32,
+    pub build_commit: String,
+    pub expires_at: OffsetDateTime,
+    started_at_token: String,
+}
+
+fn pool_err(pool: &PgPool, err: sqlx::Error) -> Error {
+    match err {
+        sqlx::Error::PoolTimedOut => Error::StoreBusy(format!(
+            "no postgres connection came free within {} ms",
+            pool.options().get_acquire_timeout().as_millis()
+        )),
+        other => db(other),
+    }
+}
+
+fn timestamp(ms: i64) -> Result<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .map_err(|e| Error::Internal(format!("postgres: server_process expiry out of range: {e}")))
+}
+
+fn check_instance_id(instance_id: &str) -> Result<()> {
+    if instance_id.is_empty() || instance_id.len() > MAX_INSTANCE_LEN || instance_id.contains('\0')
+    {
+        return Err(Error::InvalidParams(format!(
+            "server_process instance_id must be 1-{MAX_INSTANCE_LEN} bytes without NUL"
+        )));
+    }
+    Ok(())
+}
+
+fn check_internal_addr(internal_addr: &str) -> Result<()> {
+    if internal_addr.is_empty()
+        || internal_addr.len() > MAX_INTERNAL_ADDR_LEN
+        || internal_addr
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(Error::InvalidParams(format!(
+            "server_process internal_addr must be 1-{MAX_INTERNAL_ADDR_LEN} non-whitespace bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn check_build_commit(build_commit: &str) -> Result<()> {
+    if build_commit.len() > MAX_BUILD_COMMIT_LEN || build_commit.contains('\0') {
+        return Err(Error::InvalidParams(format!(
+            "server_process build_commit must be at most {MAX_BUILD_COMMIT_LEN} bytes without NUL"
+        )));
+    }
+    Ok(())
+}
+
+fn check_protocol_version(version: u32) -> Result<i32> {
+    if version == 0 {
+        return Err(Error::InvalidParams(
+            "server_process router_protocol_version must be >= 1".to_owned(),
+        ));
+    }
+    i32::try_from(version).map_err(|_| {
+        Error::InvalidParams(format!(
+            "server_process router_protocol_version {version} exceeds Postgres integer range"
+        ))
+    })
+}
+
+/// Register (or supersede) this process in `server_process` with a heartbeat
+/// expiry of `ttl` on the database clock.
+///
+/// # Errors
+/// `Error::InvalidParams` when any argument is invalid; `Error::StoreBusy`
+/// when no pool connection comes free; `Error::Internal` on database error.
+pub async fn register_server_process(
+    pool: &PgPool,
+    instance_id: &str,
+    internal_addr: &str,
+    router_protocol_version: u32,
+    build_commit: &str,
+    ttl: Duration,
+) -> Result<ServerProcessRegistration> {
+    check_instance_id(instance_id)?;
+    check_internal_addr(internal_addr)?;
+    check_build_commit(build_commit)?;
+    let protocol_version = check_protocol_version(router_protocol_version)?;
+    let ttl_ms = ttl_millis(ttl)?;
+
+    let (started_at_token, expires_ms): (String, i64) = sqlx::query_as(REGISTER_SQL)
+        .bind(instance_id)
+        .bind(internal_addr)
+        .bind(protocol_version)
+        .bind(build_commit)
+        .bind(ttl_ms)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| pool_err(pool, e))?;
+
+    Ok(ServerProcessRegistration {
+        instance_id: instance_id.to_owned(),
+        internal_addr: internal_addr.to_owned(),
+        router_protocol_version,
+        build_commit: build_commit.to_owned(),
+        expires_at: timestamp(expires_ms)?,
+        started_at_token,
+    })
+}
+
+/// Renew a registration's heartbeat by `ttl` on the database clock.
+///
+/// Returns `Ok(Some(new_expires_at))` if this registration is still the active
+/// row, or `Ok(None)` if it was deregistered or superseded by a newer process
+/// with the same `instance_id`.
+///
+/// # Errors
+/// `Error::InvalidParams` on invalid `ttl`; `Error::StoreBusy` when no pool
+/// connection comes free; `Error::Internal` on database error.
+pub async fn renew_server_process(
+    pool: &PgPool,
+    registration: &ServerProcessRegistration,
+    ttl: Duration,
+) -> Result<Option<OffsetDateTime>> {
+    let ttl_ms = ttl_millis(ttl)?;
+    let renewed: Option<i64> = sqlx::query_scalar(RENEW_SQL)
+        .bind(&registration.instance_id)
+        .bind(&registration.internal_addr)
+        .bind(&registration.started_at_token)
+        .bind(ttl_ms)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| pool_err(pool, e))?;
+    renewed.map(timestamp).transpose()
+}
+
+/// Delete this registration on clean shutdown.
+///
+/// Returns `Ok(true)` if the row was deleted, or `Ok(false)` if it was already
+/// gone or superseded by a newer process with the same `instance_id`.
+///
+/// # Errors
+/// `Error::StoreBusy` when no pool connection comes free; `Error::Internal` on
+/// database error.
+pub async fn deregister_server_process(
+    pool: &PgPool,
+    registration: &ServerProcessRegistration,
+) -> Result<bool> {
+    let affected = sqlx::query(DEREGISTER_SQL)
+        .bind(&registration.instance_id)
+        .bind(&registration.internal_addr)
+        .bind(&registration.started_at_token)
+        .execute(pool)
+        .await
+        .map_err(|e| pool_err(pool, e))?
+        .rows_affected();
+    Ok(affected > 0)
+}
+
+/// Look up a single live process row by `instance_id` (`expires_at > clock_timestamp()`).
+///
+/// Returns `Ok(None)` when the process never registered, was stopped, or its
+/// heartbeat expired on the database clock.
+///
+/// # Errors
+/// `Error::StoreBusy` when no pool connection comes free; `Error::Internal` on
+/// database error.
+pub async fn live_server_process(
+    pool: &PgPool,
+    instance_id: &str,
+) -> Result<Option<ServerProcessInfo>> {
+    if instance_id.is_empty() {
+        return Ok(None);
+    }
+    let row: Option<(String, String, i32, String)> = sqlx::query_as(LIVE_PROCESS_SQL)
+        .bind(instance_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| pool_err(pool, e))?;
+    row.map(|(instance_id, internal_addr, version, build_commit)| {
+        let router_protocol_version = u32::try_from(version).map_err(|_| {
+            Error::Internal(format!(
+                "postgres: negative router_protocol_version {version} for {instance_id}"
+            ))
+        })?;
+        Ok(ServerProcessInfo {
+            instance_id,
+            internal_addr,
+            router_protocol_version,
+            build_commit,
+        })
+    })
+    .transpose()
+}
+
+/// Two-step lookup from `tenant` to its live lease holder's process entry:
+/// 1. Tenant shard: read the live tenant lease holder (`Store::postgres_lease_holder`).
+/// 2. Default shard group: read that holder's live `server_process` row
+///    (`live_server_process`).
+///
+/// Never joins across shards. Returns `Ok(None)` when the tenant has no live
+/// lease holder, or when that holder has stopped, expired, or not registered.
+///
+/// # Errors
+/// `Error::StoreBusy` when no pool connection comes free; `Error::Internal` on
+/// database error.
+pub async fn live_tenant_holder_process(
+    pool: &PgPool,
+    tenant: TenantId,
+) -> Result<Option<ServerProcessInfo>> {
+    let Some(holder) = Store::postgres_lease_holder(pool.clone(), tenant).await? else {
+        return Ok(None);
+    };
+    live_server_process(pool, &holder).await
+}
+
+/// Keeps one `server_process` registration alive on a background heartbeat
+/// task until [`Self::deregister`] (clean stop) or drop (aborts renewals).
+pub struct ServerProcessKeeper {
+    pool: PgPool,
+    registration: ServerProcessRegistration,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ServerProcessKeeper {
+    /// Register the process and spawn its background heartbeat renewal loop.
+    ///
+    /// # Errors
+    /// As [`register_server_process`], or `Error::InvalidParams` when
+    /// `interval` is zero.
+    pub async fn register_and_spawn(
+        pool: PgPool,
+        instance_id: &str,
+        internal_addr: &str,
+        router_protocol_version: u32,
+        build_commit: &str,
+        ttl: Duration,
+        interval: Duration,
+    ) -> Result<Self> {
+        if interval.is_zero() {
+            return Err(Error::InvalidParams(
+                "server_process heartbeat interval must be > 0".to_owned(),
+            ));
+        }
+        let registration = register_server_process(
+            &pool,
+            instance_id,
+            internal_addr,
+            router_protocol_version,
+            build_commit,
+            ttl,
+        )
+        .await?;
+        let renew_pool = pool.clone();
+        let renew_reg = registration.clone();
+        let task = tokio::spawn(async move {
+            let mut tick =
+                tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                match renew_server_process(&renew_pool, &renew_reg, ttl).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        tracing::warn!(
+                            instance = %renew_reg.instance_id,
+                            internal_addr = %renew_reg.internal_addr,
+                            "server_process row was superseded or removed; stopping heartbeat"
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            instance = %renew_reg.instance_id,
+                            %error,
+                            "server_process heartbeat renewal failed; will retry"
+                        );
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            pool,
+            registration,
+            task: Some(task),
+        })
+    }
+
+    /// The initial registration metadata.
+    #[must_use]
+    pub fn registration(&self) -> &ServerProcessRegistration {
+        &self.registration
+    }
+
+    /// Stop the heartbeat loop and delete the `server_process` row.
+    ///
+    /// # Errors
+    /// As [`deregister_server_process`].
+    pub async fn deregister(mut self) -> Result<bool> {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        deregister_server_process(&self.pool, &self.registration).await
+    }
+}
+
+impl Drop for ServerProcessKeeper {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}

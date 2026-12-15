@@ -1307,3 +1307,103 @@ async fn writer_locks_of_tenants_on_other_shards_do_not_block() {
     .await
     .expect("writer locks on other shards do not block");
 }
+
+/// The two-step holder lookup (`tenant_id -> instance_id` on the tenant shard,
+/// then `instance_id -> server_process` on the default shard group) must run
+/// without any cross-shard JOIN in Neki single-shard mode, even when tenants
+/// live on different shards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_process_two_step_lookup_runs_in_single_shard_mode() {
+    let Some(url) = fixed_sharded_target() else {
+        return;
+    };
+    in_sharded_schema(&url, 4, true, |pool| async move {
+        use std::time::Duration;
+        migrate_bound(&pool)
+            .await
+            .map_err(|e| format!("migrate: {e}"))?;
+        let run = uuid::Uuid::new_v4().simple().to_string();
+        let placed = tenants_on_two_shards(&pool, &format!("neki-proc-{run}"), 32).await?;
+        let (tenant_a, shard_a) = placed[0].clone();
+        let (tenant_b, shard_b) = placed
+            .iter()
+            .find(|(_, shard)| *shard != shard_a)
+            .cloned()
+            .ok_or("no second shard")?;
+        assert_ne!(shard_a, shard_b);
+
+        let long = Duration::from_secs(600);
+        let tid_a = postgres::TenantId::new(&tenant_a).map_err(|e| e.to_string())?;
+        let tid_b = postgres::TenantId::new(&tenant_b).map_err(|e| e.to_string())?;
+        let (_store_a, _lease_a) = intent_store::Store::open_postgres_owned(
+            pool.clone(),
+            tid_a.clone(),
+            postgres::PostgresOptions::default(),
+            "srv-a",
+            long,
+            intent_store::OrchestratorOnly::for_tests(),
+        )
+        .await
+        .map_err(|e| format!("claim {tenant_a}: {e}"))?;
+        let (_store_b, _lease_b) = intent_store::Store::open_postgres_owned(
+            pool.clone(),
+            tid_b.clone(),
+            postgres::PostgresOptions::default(),
+            "srv-b",
+            long,
+            intent_store::OrchestratorOnly::for_tests(),
+        )
+        .await
+        .map_err(|e| format!("claim {tenant_b}: {e}"))?;
+
+        let reg_a = postgres::register_server_process(
+            &pool,
+            "srv-a",
+            "10.0.0.1:5191",
+            postgres::ROUTER_PROTOCOL_VERSION,
+            "aaaa111",
+            long,
+        )
+        .await
+        .map_err(|e| format!("register srv-a: {e}"))?;
+        let reg_b = postgres::register_server_process(
+            &pool,
+            "srv-b",
+            "10.0.0.2:5191",
+            postgres::ROUTER_PROTOCOL_VERSION,
+            "bbbb222",
+            long,
+        )
+        .await
+        .map_err(|e| format!("register srv-b: {e}"))?;
+
+        let got_a = postgres::live_tenant_holder_process(&pool, tid_a.clone())
+            .await
+            .map_err(|e| format!("lookup {tenant_a}: {e}"))?;
+        let got_b = postgres::live_tenant_holder_process(&pool, tid_b.clone())
+            .await
+            .map_err(|e| format!("lookup {tenant_b}: {e}"))?;
+        if got_a.as_ref().map(|p| p.internal_addr.as_str()) != Some("10.0.0.1:5191") {
+            return Err(format!("expected srv-a addr for {tenant_a}, got {got_a:?}"));
+        }
+        if got_b.as_ref().map(|p| p.internal_addr.as_str()) != Some("10.0.0.2:5191") {
+            return Err(format!("expected srv-b addr for {tenant_b}, got {got_b:?}"));
+        }
+
+        postgres::deregister_server_process(&pool, &reg_a)
+            .await
+            .map_err(|e| format!("deregister srv-a: {e}"))?;
+        postgres::deregister_server_process(&pool, &reg_b)
+            .await
+            .map_err(|e| format!("deregister srv-b: {e}"))?;
+        let after = postgres::live_tenant_holder_process(&pool, tid_a)
+            .await
+            .map_err(|e| format!("lookup after deregister: {e}"))?;
+        if after.is_some() {
+            return Err(format!("expected None after deregister, got {after:?}"));
+        }
+        Ok(())
+    })
+    .await
+    .expect("two-step lookup works in Neki single-shard mode");
+}

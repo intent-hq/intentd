@@ -34,17 +34,21 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use intent_services::events::NatsLink;
-use intent_store::postgres::SecretKeyring;
+use intent_store::postgres::{
+    SecretKeyring, ServerProcessKeeper, PROCESS_HEARTBEAT_INTERVAL, PROCESS_HEARTBEAT_TTL,
+    ROUTER_PROTOCOL_VERSION,
+};
 use intentd_server::process::{ceiling_from_env, WORKLOAD_MEMORY_ENV};
 use intentd_server::secrets::{keyring_from_env, KEY_ENV};
 use intentd_server::serve::{
     serve_replica, try_serve_tenant, LeaseTiming, Reclaim, ServedReplica, ServedTenant, Serving,
 };
 use intentd_server::{
-    claim_wait_from_env, handoff_from_env, install_nats, instance_id, is_fatal, nats_from_env,
-    replica_from_env, request_writes_from_env, tenants_from_env, wait_for_lease, StopMode,
-    CLAIM_POLL, CLAIM_WAIT_ENV, DEFAULT_TENANT, FENCE_OVERRAN_EXIT, HANDOFF_ENV, INSTANCE_ENV,
-    NATS_CREDS_ENV, NATS_URL_ENV, POSTGRES_URL_ENV, REPLICA_ENV, REQUEST_WRITES_ENV, TENANTS_ENV,
+    claim_wait_from_env, handoff_from_env, install_nats, instance_id, internal_addr_from_env,
+    is_fatal, nats_from_env, replica_from_env, request_writes_from_env, tenants_from_env,
+    wait_for_lease, StopMode, CLAIM_POLL, CLAIM_WAIT_ENV, DEFAULT_TENANT, FENCE_OVERRAN_EXIT,
+    HANDOFF_ENV, INSTANCE_ENV, INTERNAL_ADDR_ENV, NATS_CREDS_ENV, NATS_URL_ENV, POSTGRES_URL_ENV,
+    REPLICA_ENV, REQUEST_WRITES_ENV, TENANTS_ENV,
 };
 
 /// Connections the shared pool keeps; each tenant writes through it.
@@ -76,6 +80,10 @@ const CLOSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 /// their fences fire anyway and refuse whatever the drains still write.
 const DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(16);
 
+/// How long removing this process's `server_process` row may take on shutdown;
+/// past it the heartbeat lapses after its TTL instead.
+const DEREGISTER_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// How long stopping the replicas may take together on shutdown, before
 /// the owned tenants stop; past it their writers are left to the exit.
 const REPLICA_STOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
@@ -83,11 +91,13 @@ const REPLICA_STOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(
 /// The usual stop grace before SIGKILL (systemd, Kubernetes).
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
-// A stop that overruns every budget (replica stop, drain, close, the self-fence's
-// budgeted steps, mark closed, release) still releases the lease before
-// the stop grace ends, so a standby claims at once instead of waiting a TTL.
+// A stop that overruns every budget (process deregister, replica stop, drain,
+// close, the self-fence's budgeted steps, mark closed, release) still releases
+// the lease before the stop grace ends, so a standby claims at once instead of
+// waiting a TTL.
 const _: () = assert!(
-    REPLICA_STOP_BUDGET.as_millis()
+    DEREGISTER_BUDGET.as_millis()
+        + REPLICA_STOP_BUDGET.as_millis()
         + DRAIN_BUDGET.as_millis()
         + CLOSE_BUDGET.as_millis()
         + intent_core::tenant_fence::SELF_FENCE_STEP_BUDGET.as_millis()
@@ -205,6 +215,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
         .map_err(|e| format!("data dir: {e}"))?
         .data_dir;
     let instance = instance_id(std::env::var(INSTANCE_ENV).ok().as_deref());
+    let internal_addr = internal_addr_from_env(std::env::var(INTERNAL_ADDR_ENV).ok().as_deref())?;
     let claim_wait = claim_wait_from_env(std::env::var(CLAIM_WAIT_ENV).ok().as_deref())?;
     let request_writes =
         request_writes_from_env(std::env::var(REQUEST_WRITES_ENV).ok().as_deref())?;
@@ -418,8 +429,49 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
         }
     };
 
+    // Advertise this process's internal address once listeners are bound, so
+    // routers never dial a process before it is ready to accept connections.
+    let mut process_keeper = if let Some(addr) = internal_addr {
+        let build_commit = intent_transport::build_commit().unwrap_or("");
+        let registering = ServerProcessKeeper::register_and_spawn(
+            pool.clone(),
+            &instance,
+            &addr,
+            ROUTER_PROTOCOL_VERSION,
+            build_commit,
+            PROCESS_HEARTBEAT_TTL,
+            PROCESS_HEARTBEAT_INTERVAL,
+        );
+        let registered = tokio::select! {
+            res = registering => Some(res),
+            () = &mut shutdown => {
+                tracing::info!("stopping every tenant during process registration");
+                return Ok(stop_everything(&mut served, &mut replicas, &mut stopped, mode).await);
+            }
+        };
+        match registered {
+            Some(Ok(keeper)) => {
+                tracing::info!(
+                    instance = %instance,
+                    internal_addr = %addr,
+                    router_protocol_version = ROUTER_PROTOCOL_VERSION,
+                    "registered in server_process"
+                );
+                Some(keeper)
+            }
+            Some(Err(error)) => {
+                stop_everything(&mut served, &mut replicas, &mut stopped, mode).await;
+                return Err(format!("register server_process: {error}"));
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
     loop {
         if served.is_empty() && replicas.is_empty() {
+            deregister_process(&mut process_keeper).await;
             #[cfg(unix)]
             if let Some(listeners) = listeners {
                 listeners.stop().await;
@@ -544,6 +596,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                     }
                 }
                 if stopping {
+                    deregister_process(&mut process_keeper).await;
                     #[cfg(unix)]
                     if let Some(listeners) = listeners {
                         listeners.stop().await;
@@ -552,6 +605,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                 }
             }
             () = &mut shutdown => {
+                deregister_process(&mut process_keeper).await;
                 tracing::info!("stopping every tenant");
                 #[cfg(unix)]
                 if let Some(listeners) = listeners {
@@ -702,6 +756,22 @@ enum Opened {
     // Boxed: both are large.
     Owner(Box<ServedTenant>),
     Replica(Box<ServedReplica>),
+}
+
+/// Stop the `server_process` heartbeat loop and delete this process's row
+/// within [`DEREGISTER_BUDGET`].
+async fn deregister_process(keeper: &mut Option<ServerProcessKeeper>) {
+    let Some(keeper) = keeper.take() else {
+        return;
+    };
+    match tokio::time::timeout(DEREGISTER_BUDGET, keeper.deregister()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "could not deregister server_process row"),
+        Err(_) => tracing::warn!(
+            budget_ms = DEREGISTER_BUDGET.as_millis(),
+            "deregistering server_process row timed out; it lapses after its TTL"
+        ),
+    }
 }
 
 /// Stop every replica (each holds no lease, so this only closes its
