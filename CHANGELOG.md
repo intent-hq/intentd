@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.471] - 2026-12-15
+
+### ⚡ Performance
+
+- *(transport)* Single-query MembershipGate access and auth_epoch cache ([#4481](https://github.com/intent-hq/intentd/pull/4481))
+
+
 ## [0.11.470] - 2026-12-15
 
 ### ⚡ Performance
