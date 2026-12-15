@@ -36,8 +36,8 @@ use std::sync::Arc;
 use intent_services::events::NatsLink;
 use intent_store::postgres::{
     SecretKeyring, ServerProcessKeeper, PROCESS_HEARTBEAT_INTERVAL, PROCESS_HEARTBEAT_TTL,
-    ROUTER_PROTOCOL_VERSION,
 };
+use intent_transport::ROUTER_PROTOCOL_VERSION;
 use intentd_server::process::{ceiling_from_env, WORKLOAD_MEMORY_ENV};
 use intentd_server::secrets::{keyring_from_env, KEY_ENV};
 use intentd_server::serve::{
@@ -450,6 +450,10 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                     let mut keeper = Some(keeper);
                     deregister_process(&mut keeper).await;
                 }
+                #[cfg(unix)]
+                if let Some(listeners) = listeners {
+                    listeners.stop().await;
+                }
                 return Ok(stop_everything(&mut served, &mut replicas, &mut stopped, mode).await);
             }
         };
@@ -464,6 +468,10 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                 Some(keeper)
             }
             Some(Err(error)) => {
+                #[cfg(unix)]
+                if let Some(listeners) = listeners {
+                    listeners.stop().await;
+                }
                 stop_everything(&mut served, &mut replicas, &mut stopped, mode).await;
                 return Err(format!("register server_process: {error}"));
             }
