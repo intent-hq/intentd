@@ -94,6 +94,7 @@ impl RemoteHandle {
 struct Remote {
     io: Arc<dyn RemotePty>,
     exit: ExitSlot,
+    exit_notify: Arc<tokio::sync::Notify>,
     fanout: Arc<Mutex<Fanout>>,
 }
 
@@ -117,12 +118,15 @@ impl ChildKiller for Remote {
                 *exit = Some(ExitStatus::with_exit_code(PtyExit::UNOBSERVABLE_CODE));
             }
         }
-        let mut fanout = self
-            .fanout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        fanout.eof = true;
-        fanout.eof_notify.notify_waiters();
+        {
+            let mut fanout = self
+                .fanout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            fanout.eof = true;
+            fanout.eof_notify.notify_waiters();
+        }
+        self.exit_notify.notify_waiters();
         Ok(())
     }
 
@@ -237,6 +241,7 @@ impl PtyHost {
     /// Panics if the sessions mutex is poisoned.
     pub fn spawn_remote(&self, spec: RemoteSpec, io: Arc<dyn RemotePty>) -> Result<PtyId> {
         let exit: ExitSlot = Arc::default();
+        let exit_notify: Arc<tokio::sync::Notify> = Arc::default();
         let (tx, _rx) = broadcast::channel(FANOUT_CAPACITY);
         let fanout = Arc::new(Mutex::new(Fanout {
             eof: false,
@@ -248,6 +253,7 @@ impl PtyHost {
         let remote = Remote {
             io: io.clone(),
             exit: exit.clone(),
+            exit_notify: Arc::clone(&exit_notify),
             fanout: fanout.clone(),
         };
         let session = Arc::new(PtySession {
@@ -268,9 +274,11 @@ impl PtyHost {
             fanout,
             reader: Mutex::new(None),
             #[cfg(unix)]
-            stop_reader: Arc::default(),
+            stop_reader: None,
             watcher: Mutex::new(None),
+            exit_watch_active: std::sync::atomic::AtomicBool::new(false),
             exit: Mutex::new(None),
+            exit_notify,
             remote: Some(RemoteHandle {
                 io,
                 exit,
@@ -278,6 +286,10 @@ impl PtyHost {
                 lost: Mutex::default(),
             }),
             leaf: None,
+            #[cfg(all(test, unix))]
+            reader_waits: Arc::default(),
+            #[cfg(all(test, unix))]
+            watcher_waits: std::sync::atomic::AtomicUsize::new(0),
         });
         let id = PtyId(
             self.next_id
@@ -344,9 +356,12 @@ impl PtyHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(ExitStatus::with_exit_code(exit.exit_code));
-        let mut fanout = session.fanout.lock().unwrap();
-        fanout.eof = true;
-        fanout.eof_notify.notify_waiters();
+        {
+            let mut fanout = session.fanout.lock().unwrap();
+            fanout.eof = true;
+            fanout.eof_notify.notify_waiters();
+        }
+        session.exit_notify.notify_waiters();
         Ok(())
     }
 
