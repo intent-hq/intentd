@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.469] - 2026-12-15
+
+### 🔧 Refactor
+
+- Rename intentd-orchestrator to intentd-server ([#4479](https://github.com/intent-hq/intentd/pull/4479))
+
+### ⚡ Performance
+
+- Incremental per-agent live_turns and zero-clone event fanout ([#4480](https://github.com/intent-hq/intentd/pull/4480))
+
+
 ## [0.11.468] - 2026-12-15
 
 ### ⚡ Performance
