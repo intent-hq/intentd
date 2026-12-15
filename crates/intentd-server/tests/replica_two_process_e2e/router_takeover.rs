@@ -937,14 +937,16 @@ async fn router_takeover_c_clean_handoff_reconnects_to_new_holder() {
         .unwrap()
         .to_owned();
 
-    // Graceful hand-off stop of holder.
+    // Graceful hand-off stop of holder: read 1001 concurrently with exit so
+    // the client completes the WebSocket close handshake without waiting out
+    // the router's CLOSE_FLUSH_TIMEOUT.
     stack.a.signal("-TERM");
-    assert_eq!(stack.a.exit_code().await, Some(0), "clean hand-off exits 0");
+    let (exit_code, ()) = tokio::join!(
+        stack.a.exit_code(),
+        client.expect_close_1001(Some("tenant holder changed")),
+    );
+    assert_eq!(exit_code, Some(0), "clean hand-off exits 0");
     let tap_a_at_stop = stack.tap_a.accepted_count();
-
-    client
-        .expect_close_1001(Some("tenant holder changed"))
-        .await;
     drop(client);
 
     stack.wait_for_b_owner().await;
@@ -1060,10 +1062,11 @@ async fn router_takeover_d_durable_events_ordered_and_transient_gap_emits_events
 
     // 2. Clean hand-off of orch-a -> orch-b.
     stack.a.signal("-TERM");
-    assert_eq!(stack.a.exit_code().await, Some(0));
-    client
-        .expect_close_1001(Some("tenant holder changed"))
-        .await;
+    let (exit_code, ()) = tokio::join!(
+        stack.a.exit_code(),
+        client.expect_close_1001(Some("tenant holder changed")),
+    );
+    assert_eq!(exit_code, Some(0));
     drop(client);
 
     stack.wait_for_b_owner().await;
@@ -1139,15 +1142,12 @@ async fn router_takeover_d_durable_events_ordered_and_transient_gap_emits_events
             )
             .await;
     }
-    let sentinel = reconnected
+    let _ = reconnected
         .ok(
             "note.create",
             json!({ "workspaceId": stack.ws, "title": "Sentinel", "content": "end" }),
         )
-        .await["note"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+        .await;
     let full_log = stack.log_order().await;
     assert_eq!(
         full_log.len(),
@@ -1160,17 +1160,21 @@ async fn router_takeover_d_durable_events_ordered_and_transient_gap_emits_events
             events.iter().any(|e| e["id"] == final_id)
         })
         .await;
-    let _ = sentinel;
+
+    // Verify post-reconnect live stream emitted no duplicate durable events.
+    let post_live = reconnected.note_event_ids();
+    let post_unique: HashSet<&String> = post_live.iter().collect();
+    assert_eq!(
+        post_unique.len(),
+        post_live.len(),
+        "post-reconnect live stream must not emit duplicate durable events: {post_live:?}"
+    );
 
     // Merge pre_seen + catchup_ids + post-reconnect live events, deduplicating
     // overlap at the subscribe/query boundary while preserving exact arrival order.
     let mut merged: Vec<String> = Vec::new();
     let mut seen_set: HashSet<String> = HashSet::new();
-    for id in pre_seen
-        .into_iter()
-        .chain(catchup_ids)
-        .chain(reconnected.note_event_ids())
-    {
+    for id in pre_seen.into_iter().chain(catchup_ids).chain(post_live) {
         if seen_set.insert(id.clone()) {
             merged.push(id);
         }
@@ -1267,12 +1271,11 @@ async fn router_takeover_e_router_restart_servers_keep_running() {
 
     // Stop router-1 gracefully while both servers stay up.
     stack.router.signal("-TERM");
-    assert_eq!(
-        stack.router.exit_code().await,
-        Some(0),
-        "router clean shutdown must exit 0"
+    let (exit_code, ()) = tokio::join!(
+        stack.router.exit_code(),
+        client.expect_close_1001(Some("router shutting down")),
     );
-    client.expect_close_1001(Some("router shutting down")).await;
+    assert_eq!(exit_code, Some(0), "router clean shutdown must exit 0");
     drop(client);
 
     // Both intentd-server processes are still running and orch-a still holds the lease.
