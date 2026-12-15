@@ -595,6 +595,44 @@ fn obj_params(value: Value) -> Map<String, Value> {
     }
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, b| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+            hex
+        })
+}
+
+async fn send_attachment_snapshot(h: &HomeHarness, files: &[(&str, &[u8])]) {
+    use intent_core::node_link::{HomeEvent, HomeEvents};
+
+    let mut map = Map::new();
+    for (name, bytes) in files {
+        map.insert((*name).to_owned(), Value::String(sha256_hex(bytes)));
+    }
+    h.services
+        .publish_home_events(
+            "node-1",
+            HomeEvents {
+                workspace_id: h.ws.clone(),
+                home_id: h.home_id.clone(),
+                events: vec![HomeEvent {
+                    event_type: "file:changed".into(),
+                    data: json!({
+                        "path": crate::file_ops::ATTACHMENTS_DIR,
+                        "relativePath": crate::file_ops::ATTACHMENTS_DIR,
+                        "action": "modify",
+                        "attachmentSnapshot": true,
+                        "files": Value::Object(map),
+                    }),
+                }],
+            },
+        )
+        .await;
+}
+
 #[intent_test_macros::daemon_test]
 async fn attached_machine_home_short_circuits_local_attachment_reads_without_home_calls() {
     let h = home_harness(Some(json!({ "from": "home" }))).await;
@@ -616,6 +654,24 @@ async fn attached_machine_home_short_circuits_local_attachment_reads_without_hom
         .await
         .unwrap();
 
+    // Default-closed before runner reconciliation: attached home reads route to home.
+    let pre_check = obj_params(json!({
+        "workspaceId": h.ws.as_str(),
+        "path": ".intent/attachments/shot.png",
+    }));
+    assert!(
+        h.services
+            .home_route("file.readChunk", &pre_check)
+            .await
+            .is_some(),
+        "attached home must fail closed before attachment reconciliation"
+    );
+    assert_eq!(lock_sent(&h.home).len(), 1);
+    lock_sent(&h.home).clear();
+
+    // Once the runner reconciles its matching inventory, all read-only lookups short-circuit.
+    send_attachment_snapshot(&h, &[("shot.png", b"png-bytes")]).await;
+
     for method in ["file.read", "file.readChunk", "file.stat", "file.exists"] {
         let p = obj_params(json!({
             "workspaceId": h.ws.as_str(),
@@ -635,11 +691,11 @@ async fn attached_machine_home_short_circuits_local_attachment_reads_without_hom
             .home_route("file.getAttachmentInfo", &info_params)
             .await
             .is_none(),
-        "file.getAttachmentInfo should short-circuit when DB row and local file exist"
+        "file.getAttachmentInfo should short-circuit when DB row and reconciled local file exist"
     );
     assert!(
         lock_sent(&h.home).is_empty(),
-        "expected no home_calls for locally held attachments"
+        "expected no home_calls for reconciled locally held attachments"
     );
 
     // Non-attachment files still route to the attached runner.
@@ -662,6 +718,7 @@ async fn attachment_short_circuit_respects_git_root_id_and_missing_local_file() 
     let att_dir = worktree.join(crate::file_ops::ATTACHMENTS_DIR);
     std::fs::create_dir_all(&att_dir).unwrap();
     std::fs::write(att_dir.join("shot.png"), b"png-bytes").unwrap();
+    send_attachment_snapshot(&h, &[("shot.png", b"png-bytes")]).await;
 
     // Register a secondary git root inside the worktree.
     let sub_root = worktree.join("sub");
@@ -811,6 +868,7 @@ async fn home_attachment_mutations_evict_orchestrator_local_copy() {
     // 4. Leading `./` normalizes for both short-circuit reads and mutation eviction.
     let dot_path = att_dir.join("dot.png");
     std::fs::write(&dot_path, b"dot-bytes").unwrap();
+    send_attachment_snapshot(&h, &[("dot.png", b"dot-bytes")]).await;
     let dot_read = obj_params(json!({
         "workspaceId": h.ws.as_str(),
         "path": "./.intent/attachments/dot.png",
@@ -907,6 +965,11 @@ async fn attachment_short_circuit_rejects_symlinks() {
     std::fs::create_dir_all(&att_dir).unwrap();
     let real_file = worktree.join("secret.txt");
     std::fs::write(&real_file, b"secret").unwrap();
+    // Reconcile while a regular file is present, then swap it for a symlink
+    // to prove the read path itself rejects symlinks even when marked fresh.
+    std::fs::write(att_dir.join("link.png"), b"secret").unwrap();
+    send_attachment_snapshot(&h, &[("link.png", b"secret")]).await;
+    std::fs::remove_file(att_dir.join("link.png")).unwrap();
     symlink(&real_file, att_dir.join("link.png")).unwrap();
 
     // Symlinked attachment file must never short-circuit.
@@ -922,7 +985,11 @@ async fn attachment_short_circuit_rejects_symlinks() {
         "symlink inside .intent/attachments must route to home"
     );
 
-    // Symlinked `.intent/attachments` directory must never short-circuit.
+    // Symlinked `.intent/attachments` directory must never short-circuit even
+    // when previously reconciled.
+    std::fs::remove_file(att_dir.join("link.png")).unwrap();
+    std::fs::write(att_dir.join("img.png"), b"img").unwrap();
+    send_attachment_snapshot(&h, &[("img.png", b"img")]).await;
     std::fs::remove_dir_all(&att_dir).unwrap();
     let target_dir = worktree.join("real-att");
     std::fs::create_dir_all(&target_dir).unwrap();
@@ -1033,10 +1100,11 @@ async fn host_exec_and_home_events_invalidate_attached_attachment_mirror() {
         "read after runner-side edit must route to home"
     );
 
-    // 3. `host.exec` immediately bypasses the attached-home shortcut without
+    // 3. `host.exec` immediately clears verified attached-home entries without
     // deleting local files on disk, while newly placed files stay fresh.
     let kept_path = att_dir.join("kept.png");
     std::fs::write(&kept_path, b"kept").unwrap();
+    send_attachment_snapshot(&h, &[("kept.png", b"kept")]).await;
     let read_kept = obj_params(json!({
         "workspaceId": h.ws.as_str(),
         "path": ".intent/attachments/kept.png",
@@ -1083,6 +1151,7 @@ async fn host_exec_and_home_events_invalidate_attached_attachment_mirror() {
         .keep_home_placement(
             &h.ws,
             &h.home_id,
+            Some("node-1"),
             &placed,
             &crate::file_ops::AttachmentSource::Bytes(b"fresh"),
             Some("image/png"),
@@ -1134,4 +1203,105 @@ async fn host_exec_and_home_events_invalidate_attached_attachment_mirror() {
         .expect("subscription open");
     assert_eq!(received.len(), 1, "{received:?}");
     assert_eq!(received[0].data["burst"], json!(true));
+}
+
+#[intent_test_macros::daemon_test]
+async fn reconnect_reconciliation_evicts_offline_edits_and_deletes_without_further_mutations() {
+    let h = home_harness(Some(json!({ "from": "home" }))).await;
+    let worktree = h.dir.path().join("work");
+    let att_dir = worktree.join(crate::file_ops::ATTACHMENTS_DIR);
+    std::fs::create_dir_all(&att_dir).unwrap();
+
+    let same_path = att_dir.join("same.png");
+    let edited_path = att_dir.join("edited.png");
+    let deleted_path = att_dir.join("deleted.png");
+    std::fs::write(&same_path, b"same-v1").unwrap();
+    std::fs::write(&edited_path, b"edit-v1").unwrap();
+    std::fs::write(&deleted_path, b"gone-v1").unwrap();
+
+    // Initial reconciliation verifies all three mirrors.
+    send_attachment_snapshot(
+        &h,
+        &[
+            ("same.png", b"same-v1"),
+            ("edited.png", b"edit-v1"),
+            ("deleted.png", b"gone-v1"),
+        ],
+    )
+    .await;
+    let read_same = obj_params(json!({
+        "workspaceId": h.ws.as_str(),
+        "path": ".intent/attachments/same.png",
+    }));
+    let read_edited = obj_params(json!({
+        "workspaceId": h.ws.as_str(),
+        "path": ".intent/attachments/edited.png",
+    }));
+    let read_deleted = obj_params(json!({
+        "workspaceId": h.ws.as_str(),
+        "path": ".intent/attachments/deleted.png",
+    }));
+    assert!(h
+        .services
+        .home_route("file.readChunk", &read_same)
+        .await
+        .is_none());
+    assert!(h
+        .services
+        .home_route("file.readChunk", &read_edited)
+        .await
+        .is_none());
+    assert!(h
+        .services
+        .home_route("file.readChunk", &read_deleted)
+        .await
+        .is_none());
+
+    // Runner link drops: orchestrator fails closed immediately until reconnect reconciliation.
+    h.services
+        .invalidate_attached_attachments_for_node("node-1");
+    assert!(
+        h.services
+            .home_route("file.readChunk", &read_same)
+            .await
+            .is_some(),
+        "reads during disconnect/before reconnect reconciliation must fail closed to home"
+    );
+
+    // Runner reconnects and sends its refreshed attachmentSnapshot reflecting an
+    // offline edit (`edited.png` -> `edit-v2`) and offline delete (`deleted.png`
+    // absent), with NO further file mutations.
+    send_attachment_snapshot(&h, &[("same.png", b"same-v1"), ("edited.png", b"edit-v2")]).await;
+
+    assert!(same_path.exists(), "unchanged mirror should be kept");
+    assert!(
+        !edited_path.exists(),
+        "offline-edited mirror must be evicted on reconnect reconciliation"
+    );
+    assert!(
+        !deleted_path.exists(),
+        "offline-deleted mirror must be evicted on reconnect reconciliation"
+    );
+
+    assert!(
+        h.services
+            .home_route("file.readChunk", &read_same)
+            .await
+            .is_none(),
+        "unchanged mirror should short-circuit again after reconnect reconciliation"
+    );
+    assert!(
+        h.services
+            .home_route("file.readChunk", &read_edited)
+            .await
+            .is_some(),
+        "offline-edited attachment must route to home after reconnect"
+    );
+    assert!(
+        h.services
+            .home_route("file.readChunk", &read_deleted)
+            .await
+            .is_some(),
+        "offline-deleted attachment must route to home after reconnect"
+    );
 }

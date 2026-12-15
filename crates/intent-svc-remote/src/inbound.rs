@@ -66,6 +66,7 @@ impl NodeInbound for ServicesInbound {
 
     fn machine_runs_lost<'a>(&'a self, machine_id: &'a str, reason: &'a str) -> BoxFuture<'a, ()> {
         let svc = &self.services;
+        svc.invalidate_attached_attachments_for_node(machine_id);
         svc.feature_runtime()
             .machine_link_lost(svc, machine_id, reason)
     }

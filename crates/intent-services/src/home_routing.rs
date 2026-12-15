@@ -294,31 +294,73 @@ fn has_git_root_id(params: &Map<String, Value>) -> bool {
 
 #[derive(Default)]
 struct AttachedAttachmentState {
-    /// When true, pre-existing mirrored attachments bypass the attached-home
-    /// short-circuit unless re-recorded in `fresh_paths` by a later placement.
-    bypass_all: bool,
+    /// The `node_id` that last reconciled or verified this home's attachments.
+    node_id: Option<String>,
+    /// True once the attached runner has sent an attachment reconciliation
+    /// snapshot or verified attachment event for this `(workspace, home)`.
+    reconciled: bool,
+    /// Normalized `.intent/attachments/<name>` paths verified to match the
+    /// attached home. Default-empty (fail closed until reconciled/verified).
     fresh_paths: HashSet<String>,
 }
 
-/// Per-`(workspace, home)` invalidation state for attached-home attachment
-/// short-circuiting.
+/// Per-`(workspace, home)` freshness state for attached-home attachment
+/// short-circuiting. Default-closed so restarts, link drops, and runners that
+/// do not emit attachment inventory reconciliation never serve stale mirrors.
 #[derive(Clone, Default)]
 pub(crate) struct AttachedAttachmentInvalidations {
     inner: Arc<Mutex<HashMap<(WorkspaceId, HomeId), AttachedAttachmentState>>>,
 }
 
 impl AttachedAttachmentInvalidations {
-    fn is_bypassed(&self, workspace_id: &WorkspaceId, home_id: &HomeId, norm_rel: &str) -> bool {
+    fn is_fresh(
+        &self,
+        workspace_id: &WorkspaceId,
+        home_id: &HomeId,
+        node_id: &str,
+        norm_rel: &str,
+    ) -> bool {
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .get(&(workspace_id.clone(), home_id.clone()))
-            .is_some_and(|state| state.bypass_all && !state.fresh_paths.contains(norm_rel))
+            .is_some_and(|state| {
+                state.reconciled
+                    && state.node_id.as_deref() == Some(node_id)
+                    && state.fresh_paths.contains(norm_rel)
+            })
     }
 
-    pub(crate) fn invalidate_home(&self, workspace_id: &WorkspaceId, home_id: &HomeId) {
+    fn set_reconciled(
+        &self,
+        workspace_id: &WorkspaceId,
+        home_id: &HomeId,
+        node_id: &str,
+        fresh_paths: HashSet<String>,
+    ) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(
+            (workspace_id.clone(), home_id.clone()),
+            AttachedAttachmentState {
+                node_id: Some(node_id.to_owned()),
+                reconciled: true,
+                fresh_paths,
+            },
+        );
+    }
+
+    fn mark_verified_from_home(
+        &self,
+        workspace_id: &WorkspaceId,
+        home_id: &HomeId,
+        node_id: &str,
+        norm_rel: &str,
+    ) {
         let mut guard = self
             .inner
             .lock()
@@ -326,20 +368,56 @@ impl AttachedAttachmentInvalidations {
         let entry = guard
             .entry((workspace_id.clone(), home_id.clone()))
             .or_default();
-        entry.bypass_all = true;
-        entry.fresh_paths.clear();
+        if entry.node_id.as_deref() != Some(node_id) {
+            entry.node_id = Some(node_id.to_owned());
+            entry.fresh_paths.clear();
+        }
+        entry.reconciled = true;
+        entry.fresh_paths.insert(norm_rel.to_owned());
     }
 
-    fn mark_fresh(&self, workspace_id: &WorkspaceId, home_id: &HomeId, norm_rel: &str) {
+    fn mark_fresh_if_reconciled(
+        &self,
+        workspace_id: &WorkspaceId,
+        home_id: &HomeId,
+        node_id: &str,
+        norm_rel: &str,
+    ) {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard.get_mut(&(workspace_id.clone(), home_id.clone())) {
-            if entry.bypass_all {
+            if entry.reconciled && entry.node_id.as_deref() == Some(node_id) {
                 entry.fresh_paths.insert(norm_rel.to_owned());
             }
         }
+    }
+
+    pub(crate) fn clear_fresh(&self, workspace_id: &WorkspaceId, home_id: &HomeId) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(&(workspace_id.clone(), home_id.clone())) {
+            entry.fresh_paths.clear();
+        }
+    }
+
+    pub(crate) fn reset_home(&self, workspace_id: &WorkspaceId, home_id: &HomeId) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&(workspace_id.clone(), home_id.clone()));
+    }
+
+    pub(crate) fn reset_node(&self, node_id: &str) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, state| state.node_id.as_deref() != Some(node_id));
     }
 
     fn invalidate_path(&self, workspace_id: &WorkspaceId, home_id: &HomeId, norm_rel: &str) {
@@ -349,16 +427,6 @@ impl AttachedAttachmentInvalidations {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard.get_mut(&(workspace_id.clone(), home_id.clone())) {
             entry.fresh_paths.remove(norm_rel);
-        }
-    }
-
-    fn clear_fresh(&self, workspace_id: &WorkspaceId, home_id: &HomeId) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = guard.get_mut(&(workspace_id.clone(), home_id.clone())) {
-            entry.fresh_paths.clear();
         }
     }
 }
@@ -487,6 +555,49 @@ async fn evict_local_attachments_dir(worktree: &Path) {
     }
 }
 
+/// Reconcile the orchestrator's local `.intent/attachments` mirror against a
+/// runner's authoritative `attachmentSnapshot` inventory (`name -> sha256`),
+/// evicting any local copy that was deleted or modified while disconnected and
+/// returning the normalized relative paths whose bytes match the runner.
+async fn reconcile_local_attachments_dir(
+    worktree: &Path,
+    remote_files: &Map<String, Value>,
+) -> HashSet<String> {
+    let mut verified = HashSet::new();
+    let Some(att_dir) = verify_unlinked_attachments_dir(worktree).await else {
+        return verified;
+    };
+    let Ok(mut entries) = tokio::fs::read_dir(&att_dir).await else {
+        return verified;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name == ".gitignore" {
+            continue;
+        }
+        let norm_rel = format!("{}/{name}", crate::file_ops::ATTACHMENTS_DIR);
+        let matches_remote = remote_files
+            .get(&name)
+            .and_then(Value::as_str)
+            .is_some_and(|expected| !expected.is_empty());
+        if matches_remote {
+            let expected = remote_files.get(&name).and_then(Value::as_str);
+            if local_attachment_sha256(worktree, &norm_rel)
+                .await
+                .as_deref()
+                == expected
+            {
+                verified.insert(norm_rel);
+                continue;
+            }
+        }
+        evict_local_attachment_file(worktree, &norm_rel).await;
+    }
+    verified
+}
+
 #[derive(Default)]
 struct LocalAttachmentEvictionPlan {
     evict_dir: bool,
@@ -551,6 +662,21 @@ impl Services {
         }
     }
 
+    /// Drop verified attached-home attachment mirror state for one
+    /// `(workspace_id, home_id)` (e.g. when a home opens or reopens), failing
+    /// closed until the runner reconciles its current inventory.
+    pub fn invalidate_attached_attachments(&self, workspace_id: &WorkspaceId, home_id: &HomeId) {
+        self.attached_attachment_invalidations
+            .reset_home(workspace_id, home_id);
+    }
+
+    /// Drop verified attached-home attachment mirror state for every home on
+    /// `node_id` (e.g. when the machine link drops), failing closed until the
+    /// runner reconnects and reconciles.
+    pub fn invalidate_attached_attachments_for_node(&self, node_id: &str) {
+        self.attached_attachment_invalidations.reset_node(node_id);
+    }
+
     /// Publish a machine's `homeEvents` for the workspace they name, as the
     /// client events of their types (node-link.md "File and git events of a
     /// home"). Dropped whole when (`workspaceId`, `homeId`) is not the
@@ -577,7 +703,30 @@ impl Services {
             if event.event_type.starts_with("file:") {
                 if data.get("burst").and_then(Value::as_bool) == Some(true) {
                     self.attached_attachment_invalidations
-                        .invalidate_home(&workspace_id, &frame.home_id);
+                        .clear_fresh(&workspace_id, &frame.home_id);
+                } else if data.get("attachmentSnapshot").and_then(Value::as_bool) == Some(true) {
+                    if data.get("truncated").and_then(Value::as_bool) == Some(true) {
+                        self.attached_attachment_invalidations
+                            .reset_home(&workspace_id, &frame.home_id);
+                    } else if let Some(Value::Object(remote_files)) = data.get("files") {
+                        if row.is_none() {
+                            row = self.store.get_workspace(&workspace_id).await.ok();
+                        }
+                        if let Some(worktree) = row.as_ref().and_then(crate::git_ops::worktree_path)
+                        {
+                            let verified =
+                                reconcile_local_attachments_dir(&worktree, remote_files).await;
+                            self.attached_attachment_invalidations.set_reconciled(
+                                &workspace_id,
+                                &frame.home_id,
+                                node_id,
+                                verified,
+                            );
+                        }
+                    }
+                    // Keep internal `.intent/attachments` reconciliation snapshots
+                    // off the client-visible `file:*` stream.
+                    continue;
                 } else if let Some(raw) = data
                     .get("path")
                     .or_else(|| data.get("relativePath"))
@@ -591,25 +740,32 @@ impl Services {
                             Some(LocalAttachmentTarget::Directory) => {
                                 evict_local_attachments_dir(&worktree).await;
                                 self.attached_attachment_invalidations
-                                    .invalidate_home(&workspace_id, &frame.home_id);
+                                    .clear_fresh(&workspace_id, &frame.home_id);
                                 continue;
                             }
                             Some(LocalAttachmentTarget::File(norm_rel)) => {
-                                let should_evict = if event.event_type == "file:deleted" {
-                                    true
+                                let matched_local = if event.event_type == "file:deleted" {
+                                    false
                                 } else {
-                                    let expected_sha = data.get("sha256").and_then(Value::as_str);
-                                    match expected_sha {
-                                        Some(expected) => {
+                                    match data.get("sha256").and_then(Value::as_str) {
+                                        Some(expected) if !expected.is_empty() => {
                                             local_attachment_sha256(&worktree, &norm_rel)
                                                 .await
                                                 .as_deref()
-                                                != Some(expected)
+                                                == Some(expected)
                                         }
-                                        None => true,
+                                        _ => false,
                                     }
                                 };
-                                if should_evict {
+                                if matched_local {
+                                    self.attached_attachment_invalidations
+                                        .mark_verified_from_home(
+                                            &workspace_id,
+                                            &frame.home_id,
+                                            node_id,
+                                            &norm_rel,
+                                        );
+                                } else {
                                     evict_local_attachment_file(&worktree, &norm_rel).await;
                                     self.attached_attachment_invalidations.invalidate_path(
                                         &workspace_id,
@@ -750,10 +906,10 @@ impl Services {
             // missing command), before the home is asked.
             crate::host_exec::parse_args(params).map_err(crate::host_exec::domain_err)?;
             // Any shell command on the runner may modify or delete
-            // `.intent/attachments/*`; bypass the attached-home short-circuit
+            // `.intent/attachments/*`; clear verified attached-home entries
             // immediately so reads never race the home watcher.
             self.attached_attachment_invalidations
-                .invalidate_home(workspace_id, &home.home_id);
+                .clear_fresh(workspace_id, &home.home_id);
         }
         // `file.delete` / `file.write` / `file.rename` always act on the
         // primary checkout on the home (ignoring `gitRootId`), so compute
@@ -855,8 +1011,9 @@ impl Services {
     /// holds locally for `workspace_id` (creation-time attachments or mirrored
     /// copies from `keep_home_placement`). Both registry metadata and the
     /// underlying symlink-free regular file on local disk must be present;
-    /// reads scoped to a secondary `gitRootId` or invalidated on an attached
-    /// home are never short-circuited.
+    /// reads scoped to a secondary `gitRootId` are never short-circuited, and
+    /// attached homes (`node_id.is_some()`) require verified reconciliation
+    /// with the runner before preferring the local mirror.
     async fn orchestrator_holds_attachment_for_call(
         &self,
         workspace_id: &WorkspaceId,
@@ -865,7 +1022,6 @@ impl Services {
         method: &str,
         params: &Map<String, Value>,
     ) -> bool {
-        let attached = home.node_id.is_some();
         if method == "file.getAttachmentInfo" {
             let Some(id) = params
                 .get("attachmentId")
@@ -885,12 +1041,14 @@ impl Services {
             else {
                 return false;
             };
-            return !attached
-                || !self.attached_attachment_invalidations.is_bypassed(
+            return home.node_id.as_deref().is_none_or(|node_id| {
+                self.attached_attachment_invalidations.is_fresh(
                     workspace_id,
                     &home.home_id,
+                    node_id,
                     &norm_rel,
-                );
+                )
+            });
         }
         if matches!(
             method,
@@ -910,12 +1068,14 @@ impl Services {
             let Some(norm_rel) = verified_local_attachment_path(worktree, raw).await else {
                 return false;
             };
-            return !attached
-                || !self.attached_attachment_invalidations.is_bypassed(
+            return home.node_id.as_deref().is_none_or(|node_id| {
+                self.attached_attachment_invalidations.is_fresh(
                     workspace_id,
                     &home.home_id,
+                    node_id,
                     &norm_rel,
-                );
+                )
+            });
         }
         false
     }
@@ -978,7 +1138,7 @@ impl Services {
             .clone()
             .ok_or_else(|| Error::Internal("host.execStream requires an event bus".into()))?;
         self.attached_attachment_invalidations
-            .invalidate_home(workspace_id, home_id);
+            .clear_fresh(workspace_id, home_id);
         crate::host_exec_stream::start_home_stream(self, bus, workspace_id, args, cwd).await
     }
 
@@ -1067,8 +1227,15 @@ impl Services {
             )
             .await;
         if let Ok(placed) = &placed {
-            self.keep_home_placement(workspace_id, &home.home_id, placed, source, mime_type)
-                .await;
+            self.keep_home_placement(
+                workspace_id,
+                &home.home_id,
+                home.node_id.as_deref(),
+                placed,
+                source,
+                mime_type,
+            )
+            .await;
         }
         Some(placed)
     }
@@ -1080,12 +1247,13 @@ impl Services {
         &self,
         workspace_id: &WorkspaceId,
         home_id: &HomeId,
+        node_id: Option<&str>,
         placed: &Value,
         source: &crate::file_ops::AttachmentSource<'_>,
         mime_type: Option<&str>,
     ) {
         if let Err(error) = self
-            .keep_home_placement_inner(workspace_id, home_id, placed, source, mime_type)
+            .keep_home_placement_inner(workspace_id, home_id, node_id, placed, source, mime_type)
             .await
         {
             tracing::warn!(workspace = %workspace_id, %error, "could not keep a copy of an attachment placed on the home");
@@ -1096,6 +1264,7 @@ impl Services {
         &self,
         workspace_id: &WorkspaceId,
         home_id: &HomeId,
+        node_id: Option<&str>,
         placed: &Value,
         source: &crate::file_ops::AttachmentSource<'_>,
         mime_type: Option<&str>,
@@ -1169,11 +1338,12 @@ impl Services {
                 stored_path: path.clone(),
             })
             .await?;
-        if let Some(LocalAttachmentTarget::File(norm_rel)) =
-            classify_local_attachment_target(Path::new(&root), &path)
-        {
+        if let (Some(node_id), Some(LocalAttachmentTarget::File(norm_rel))) = (
+            node_id,
+            classify_local_attachment_target(Path::new(&root), &path),
+        ) {
             self.attached_attachment_invalidations
-                .mark_fresh(workspace_id, home_id, &norm_rel);
+                .mark_fresh_if_reconciled(workspace_id, home_id, node_id, &norm_rel);
         }
         Ok(())
     }

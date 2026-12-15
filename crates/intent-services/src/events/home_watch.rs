@@ -17,13 +17,14 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use intent_core::{now_iso, ActorType, Event, EventActor, WorkspaceApi, WorkspaceId};
 use intent_store::NewEvent;
 use notify::RecursiveMode;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::Digest as _;
 use tokio::sync::{broadcast, Notify};
 use tokio::task::JoinHandle;
@@ -40,6 +41,14 @@ use super::watcher::FileWatcher;
 /// `sha256` field so the orchestrator fails safe and evicts its mirror.
 const ATTACHMENT_WATCH_HASH_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Maximum entries serialized in one `attachmentSnapshot` reconciliation frame.
+/// Beyond this bound the runner emits a truncated marker so the orchestrator
+/// stays fail-closed rather than shipping an oversized frame.
+const ATTACHMENT_SNAPSHOT_MAX_FILES: usize = 2000;
+
+type AttachmentReconcilers =
+    Arc<std::sync::Mutex<HashMap<WorkspaceId, (Arc<AtomicBool>, Arc<Notify>)>>>;
+
 /// The machine's watches of its home checkouts. Cloning shares them.
 #[derive(Clone)]
 pub struct HomeWatches {
@@ -51,6 +60,7 @@ struct Inner {
     hub: Arc<SharedWatchHub>,
     common: Arc<GitCommonDirWatches>,
     refresher: Arc<GitStatusRefresher>,
+    attachment_reconcilers: AttachmentReconcilers,
     /// Turns a home record's `file:*` events into git status refreshes.
     forward: JoinHandle<()>,
 }
@@ -79,9 +89,11 @@ impl HomeWatch {
 }
 
 /// Watches `<worktree>/.intent/attachments` on a home machine so runner-side
-/// edits, deletions, and directory renames invalidate the orchestrator's
-/// mirrored attachment copy via `homeEvents`.
+/// edits, deletions, directory renames, and reconnect/startup reconciliation
+/// keep the orchestrator's mirrored attachment copy fresh via `homeEvents`.
 struct AttachmentMirrorWatch {
+    record: WorkspaceId,
+    reconcilers: AttachmentReconcilers,
     _root_watch: Arc<tokio::sync::Mutex<RootWatch>>,
     _worktree_sub: SubHandle,
     parent_task: JoinHandle<()>,
@@ -90,6 +102,9 @@ struct AttachmentMirrorWatch {
 
 impl Drop for AttachmentMirrorWatch {
     fn drop(&mut self) {
+        if let Ok(mut guard) = self.reconcilers.lock() {
+            guard.remove(&self.record);
+        }
         self.parent_task.abort();
         self.scan_task.abort();
     }
@@ -99,6 +114,7 @@ impl AttachmentMirrorWatch {
     fn start(
         hub: &Arc<SharedWatchHub>,
         bus: EventBus,
+        reconcilers: AttachmentReconcilers,
         record: WorkspaceId,
         worktree: &Path,
     ) -> Self {
@@ -106,6 +122,13 @@ impl AttachmentMirrorWatch {
         let att_dir = worktree.join(crate::file_ops::ATTACHMENTS_DIR);
         let initial = snapshot_attachments_dir(&worktree);
         let wake = Arc::new(Notify::new());
+        let reconcile_pending = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = reconcilers.lock() {
+            guard.insert(
+                record.clone(),
+                (Arc::clone(&reconcile_pending), Arc::clone(&wake)),
+            );
+        }
 
         let wake_root = Arc::clone(&wake);
         let root_watch = Arc::new(tokio::sync::Mutex::new(watch_root(
@@ -137,10 +160,12 @@ impl AttachmentMirrorWatch {
         let hub_rearm = Arc::clone(hub);
         let root_watch_rearm = Arc::clone(&root_watch);
         let wake_rearm = Arc::clone(&wake);
+        let record_for_task = record.clone();
         let scan_task = intent_core::spawn_daemon(async move {
             let mut prev = initial;
             loop {
                 wake.notified().await;
+                let reconcile = reconcile_pending.swap(false, Ordering::AcqRel);
                 let dir_for_scan = worktree.clone();
                 let Ok(next) =
                     tokio::task::spawn_blocking(move || snapshot_attachments_dir(&dir_for_scan))
@@ -148,9 +173,20 @@ impl AttachmentMirrorWatch {
                 else {
                     return;
                 };
-                let changes = diff_attachment_snapshots(&prev, &next);
                 let dir_disappeared = prev.dir_present && !next.dir_present;
-                prev = next;
+                let changes = if reconcile {
+                    let should_emit = prev.dir_present || next.dir_present;
+                    prev = next;
+                    if should_emit {
+                        vec![("file:changed", attachment_snapshot_event_data(&prev))]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    let diff = diff_attachment_snapshots(&prev, &next);
+                    prev = next;
+                    diff
+                };
                 if dir_disappeared {
                     // Re-arm `RootWatch` so a later re-creation of
                     // `.intent/attachments` promotes cleanly back to watching it.
@@ -165,7 +201,7 @@ impl AttachmentMirrorWatch {
                 }
                 for (event_type, data) in changes {
                     let event = NewEvent {
-                        workspace_id: record.clone(),
+                        workspace_id: record_for_task.clone(),
                         timestamp: now_iso(),
                         event_type: event_type.to_owned(),
                         actor: EventActor {
@@ -188,6 +224,8 @@ impl AttachmentMirrorWatch {
         });
 
         Self {
+            record,
+            reconcilers,
             _root_watch: root_watch,
             _worktree_sub: worktree_sub,
             parent_task,
@@ -354,6 +392,35 @@ fn diff_attachment_snapshots(
     out
 }
 
+fn attachment_snapshot_event_data(snapshot: &AttachmentSnapshot) -> Value {
+    if snapshot.files.len() > ATTACHMENT_SNAPSHOT_MAX_FILES {
+        return json!({
+            "path": crate::file_ops::ATTACHMENTS_DIR,
+            "relativePath": crate::file_ops::ATTACHMENTS_DIR,
+            "action": "modify",
+            "attachmentSnapshot": true,
+            "truncated": true,
+        });
+    }
+    let mut files = Map::with_capacity(snapshot.files.len());
+    for (name, entry) in &snapshot.files {
+        let sha = match entry {
+            AttachmentEntry::Regular {
+                sha256: Some(hex), ..
+            } => Value::String(hex.clone()),
+            AttachmentEntry::Regular { sha256: None, .. } | AttachmentEntry::Other => Value::Null,
+        };
+        files.insert(name.clone(), sha);
+    }
+    json!({
+        "path": crate::file_ops::ATTACHMENTS_DIR,
+        "relativePath": crate::file_ops::ATTACHMENTS_DIR,
+        "action": "modify",
+        "attachmentSnapshot": true,
+        "files": Value::Object(files),
+    })
+}
+
 fn is_attachment_file_event(event: &Event) -> bool {
     event
         .data
@@ -403,6 +470,7 @@ impl HomeWatches {
                 hub: SharedWatchHub::new(),
                 common: GitCommonDirWatches::new(),
                 refresher,
+                attachment_reconcilers: Arc::default(),
                 forward,
             }),
         }
@@ -434,6 +502,7 @@ impl HomeWatches {
         let attachments = AttachmentMirrorWatch::start(
             &self.inner.hub,
             self.inner.bus.clone(),
+            Arc::clone(&self.inner.attachment_reconcilers),
             record.clone(),
             worktree,
         );
@@ -445,10 +514,17 @@ impl HomeWatches {
         }
     }
 
-    /// Refresh `record`'s git status soon: a `changes:git-status` for it
-    /// reaches the home tap.
+    /// Refresh `record`'s git status and attachment mirror inventory soon: a
+    /// `changes:git-status` (and an `attachmentSnapshot` when `.intent/attachments`
+    /// is or was present) reaches the home tap.
     pub fn refresh(&self, record: &WorkspaceId) {
         self.inner.refresher.trigger(record.clone());
+        if let Ok(guard) = self.inner.attachment_reconcilers.lock() {
+            if let Some((pending, wake)) = guard.get(record) {
+                pending.store(true, Ordering::Release);
+                wake.notify_one();
+            }
+        }
     }
 
     /// The events of every hidden home record ([`EventBus::subscribe_home_records`]).

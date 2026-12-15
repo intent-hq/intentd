@@ -222,3 +222,67 @@ async fn home_attachment_edits_deletes_and_dir_renames_reach_home_tap() {
     .await;
     assert_eq!(dir_deleted.data["action"], "delete");
 }
+
+#[tokio::test]
+#[expect(clippy::await_holding_lock)]
+async fn home_attachment_watch_reconciles_on_startup_and_refresh() {
+    let _serial = super::super::WATCHER_TEST_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let work: PathBuf = intent_core::canonicalize(dir.path()).unwrap().join("work");
+    let att_dir = work.join(crate::file_ops::ATTACHMENTS_DIR);
+    std::fs::create_dir_all(&att_dir).unwrap();
+    std::fs::write(att_dir.join("keep.png"), b"keep-v1").unwrap();
+    std::fs::write(att_dir.join("edit.png"), b"edit-v1").unwrap();
+    std::fs::write(att_dir.join("gone.png"), b"gone-v1").unwrap();
+
+    let db = tempfile::tempdir().unwrap();
+    let store = Store::open(&db.path().join("t.db")).await.unwrap();
+    let bus = EventBus::new(store);
+    let record = WorkspaceId::new_home_record();
+    let mut row = intent_core::chief_workspace();
+    row.id = record.clone();
+    row.worktree_path = Some(work.to_string_lossy().into_owned());
+    let watches = HomeWatches::start(
+        bus.clone(),
+        Arc::new(Api(row)),
+        Arc::new(crate::git_status_cache::GitStatusCache::new()),
+        crate::worktree_presence::WorktreePresence::default(),
+    );
+    let mut rx = watches.events();
+    let watch = watches.watch(&record, &work);
+    watch.wait_established(LIVENESS).await;
+
+    // Startup emits an authoritative attachmentSnapshot covering pre-existing files.
+    let startup = next(&mut rx, &record, |event| {
+        event.event_type == "file:changed" && event.data["attachmentSnapshot"] == true
+    })
+    .await;
+    let startup_files = startup.data["files"].as_object().expect("files map");
+    assert_eq!(startup_files.len(), 3, "{startup_files:?}");
+    let edit_v1_sha = startup_files["edit.png"]
+        .as_str()
+        .expect("edit.png sha")
+        .to_owned();
+
+    // Mutate and delete files while "disconnected" (discarding incremental events),
+    // then trigger `refresh` on reconnect with NO further file mutations.
+    std::fs::write(att_dir.join("edit.png"), b"edit-v2").unwrap();
+    std::fs::remove_file(att_dir.join("gone.png")).unwrap();
+    let _ = next(&mut rx, &record, |event| {
+        event.event_type == "file:deleted" && event.data["path"] == ".intent/attachments/gone.png"
+    })
+    .await;
+    watches.refresh(&record);
+    let reconnect = next(&mut rx, &record, |event| {
+        event.event_type == "file:changed" && event.data["attachmentSnapshot"] == true
+    })
+    .await;
+    let reconnect_files = reconnect.data["files"].as_object().expect("files map");
+    assert_eq!(reconnect_files.len(), 2, "{reconnect_files:?}");
+    assert!(reconnect_files.contains_key("keep.png"));
+    assert!(!reconnect_files.contains_key("gone.png"));
+    let edit_v2_sha = reconnect_files["edit.png"].as_str().expect("edit-v2 sha");
+    assert_ne!(edit_v1_sha, edit_v2_sha);
+}

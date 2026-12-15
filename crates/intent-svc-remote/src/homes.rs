@@ -400,6 +400,7 @@ pub(crate) async fn open_home_on_node(
         return Ok(());
     }
     // nodes.md "Opening the home": a home whose open failed reports again.
+    svc.invalidate_attached_attachments(workspace_id, home_id);
     if svc.home_setups().reopening(workspace_id, home_id) {
         svc.publish_workspace_home_changed(workspace_id).await;
     }
