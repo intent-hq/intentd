@@ -139,6 +139,7 @@ impl EventBus {
             // Swap even with no events: the version must move, or a projection
             // another process read before this one could still swap the old
             // version and land its older state after this read.
+            #[cfg(any(test, feature = "test-hooks"))]
             self.projection_commit_parked().await;
             match boxed_await(|| {
                 self.store.commit_task_projection(
