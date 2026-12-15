@@ -31,7 +31,7 @@ pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 pub(crate) const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often a running listener retries an address that was not available
 /// when it started (a Tailscale address before Tailscale is up).
-const SKIPPED_ADDRESS_RETRY: Duration = Duration::from_secs(10);
+pub const SKIPPED_ADDRESS_RETRY: Duration = Duration::from_secs(10);
 
 /// The shared, clonable start future (`io::Error` boxed in `Arc` so it is
 /// `Clone` for the `Shared` combinator).
@@ -361,7 +361,18 @@ where
 /// skipped and returned, so the others — loopback, which the tunnel forwards
 /// to — keep serving; the caller retries the skipped ones. Fails when nothing
 /// else is left to serve.
-async fn bind_all(
+/// Bind every address in `addresses` on `port` (when `port == 0`, the first
+/// bind picks an ephemeral port and the rest reuse it). A specific
+/// non-loopback address that returns `AddrNotAvailable` (e.g. a VPN interface
+/// that is not up yet) is skipped and returned so the caller can serve the
+/// remaining addresses and retry it. Fails when nothing can bind.
+///
+/// # Errors
+///
+/// Returns an I/O error if `addresses` is empty, a bind fails with an error
+/// other than `AddrNotAvailable` on a specific non-loopback address, or no
+/// address could be bound.
+pub async fn bind_all(
     addresses: &[IpAddr],
     mut port: u16,
 ) -> io::Result<((Vec<TcpListener>, Vec<IpAddr>), u16)> {
@@ -407,7 +418,13 @@ async fn bind_all(
 /// (Windows and some Linux configurations default to IPv6-only). Every other
 /// address keeps the plain `TcpListener::bind` path; the socket setup here
 /// mirrors what that path does (non-blocking, `SO_REUSEADDR` on Unix).
-async fn bind_listener(addr: IpAddr, port: u16) -> io::Result<TcpListener> {
+/// Bind one TCP listener at `addr:port` (configuring dual-stack `IPV6_V6ONLY = false`
+/// for `::`).
+///
+/// # Errors
+///
+/// Propagates underlying socket bind/listen errors.
+pub async fn bind_listener(addr: IpAddr, port: u16) -> io::Result<TcpListener> {
     match addr {
         IpAddr::V6(v6) if v6.is_unspecified() => {
             let sock_addr = SocketAddr::new(addr, port);

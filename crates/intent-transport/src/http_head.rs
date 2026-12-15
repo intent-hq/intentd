@@ -251,6 +251,19 @@ pub enum HostTenant {
 /// Extract a tenant from a hostname (TLS SNI or HTTP `Host` with optional `:port`).
 #[must_use]
 pub fn extract_tenant_from_host(raw_host: &str, public_domain: Option<&str>) -> HostTenant {
+    extract_tenant_from_host_with_bare(raw_host, public_domain, &[])
+}
+
+/// Like [`extract_tenant_from_host`], also treating any configured standalone
+/// `bare_hosts` (e.g. `INTENTD_SERVER_PUBLIC_HOSTS`) as [`HostTenant::Bare`]
+/// so standalone single-tenant setups continue routing advertised public hosts
+/// to the default tenant.
+#[must_use]
+pub fn extract_tenant_from_host_with_bare(
+    raw_host: &str,
+    public_domain: Option<&str>,
+    bare_hosts: &[String],
+) -> HostTenant {
     let bare = strip_host_port(raw_host)
         .trim_end_matches('.')
         .to_ascii_lowercase();
@@ -258,6 +271,14 @@ pub fn extract_tenant_from_host(raw_host: &str, public_domain: Option<&str>) -> 
         return HostTenant::Invalid;
     }
     if bare == "localhost" || bare.parse::<IpAddr>().is_ok() {
+        return HostTenant::Bare;
+    }
+    if bare_hosts.iter().any(|h| {
+        let normalized = strip_host_port(h)
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        !normalized.is_empty() && normalized == bare
+    }) {
         return HostTenant::Bare;
     }
     if let Some(domain) = public_domain {
@@ -277,8 +298,14 @@ pub fn extract_tenant_from_host(raw_host: &str, public_domain: Option<&str>) -> 
         return HostTenant::Invalid;
     }
     // Without a configured public domain, a single-label hostname (e.g. a LAN
-    // machine name) is treated as bare; a multi-label hostname uses its
-    // leftmost label as the tenant name.
+    // machine name) or a two-label mDNS `<host>.local` name is treated as bare;
+    // any other multi-label hostname uses its leftmost label as the tenant name.
+    if bare
+        .strip_suffix(".local")
+        .is_some_and(|prefix| !prefix.is_empty() && !prefix.contains('.'))
+    {
+        return HostTenant::Bare;
+    }
     match bare.split_once('.') {
         None => HostTenant::Bare,
         Some((left, _)) => {
@@ -327,6 +354,22 @@ pub fn select_public_tenant(
     public_domain: Option<&str>,
     default_tenant: Option<&str>,
 ) -> std::result::Result<String, TenantSelectionError> {
+    select_public_tenant_with_bare(sni, host, public_domain, &[], default_tenant)
+}
+
+/// Like [`select_public_tenant`], also accepting configured standalone
+/// `bare_hosts` (`INTENTD_SERVER_PUBLIC_HOSTS`) that route to `default_tenant`.
+///
+/// # Errors
+///
+/// As [`select_public_tenant`].
+pub fn select_public_tenant_with_bare(
+    sni: Option<&str>,
+    host: Option<&str>,
+    public_domain: Option<&str>,
+    bare_hosts: &[String],
+    default_tenant: Option<&str>,
+) -> std::result::Result<String, TenantSelectionError> {
     let sni_clean = sni
         .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
         .filter(|s| !s.is_empty());
@@ -343,8 +386,8 @@ pub fn select_public_tenant(
     // agree on Bare for single-tenant local dev).
     match (sni_clean.as_deref(), host_clean.as_deref()) {
         (Some(s), Some(h)) => {
-            let s_tenant = extract_tenant_from_host(s, public_domain);
-            let h_tenant = extract_tenant_from_host(h, public_domain);
+            let s_tenant = extract_tenant_from_host_with_bare(s, public_domain, bare_hosts);
+            let h_tenant = extract_tenant_from_host_with_bare(h, public_domain, bare_hosts);
             if s_tenant != h_tenant {
                 return Err(TenantSelectionError::SniHostMismatch);
             }
@@ -357,7 +400,7 @@ pub fn select_public_tenant(
             }
         }
         (Some(chosen), None) | (None, Some(chosen)) => {
-            match extract_tenant_from_host(chosen, public_domain) {
+            match extract_tenant_from_host_with_bare(chosen, public_domain, bare_hosts) {
                 HostTenant::Tenant(tenant) => Ok(tenant),
                 HostTenant::Bare => default_tenant
                     .map(str::to_owned)
@@ -509,6 +552,31 @@ mod tests {
         assert_eq!(
             select_public_tenant(None, Some("127.0.0.1:5191"), domain, None),
             Err(TenantSelectionError::UnknownTenant)
+        );
+    }
+
+    #[test]
+    fn standalone_public_hosts_and_dot_local_route_to_default_tenant() {
+        let public_hosts = vec!["server.example.com".to_owned()];
+        assert_eq!(
+            select_public_tenant_with_bare(
+                Some("server.example.com"),
+                Some("server.example.com:5191"),
+                None,
+                &public_hosts,
+                Some("default"),
+            ),
+            Ok("default".into())
+        );
+        assert_eq!(
+            select_public_tenant_with_bare(
+                Some("mybox.local"),
+                Some("mybox.local:5191"),
+                None,
+                &[],
+                Some("default"),
+            ),
+            Ok("default".into())
         );
     }
 

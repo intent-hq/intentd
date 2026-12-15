@@ -1213,6 +1213,84 @@ async fn default_single_tenant_setup_keeps_working_unchanged() {
     listener.stop().await;
 }
 
+/// Regression test for standalone `INTENTD_SERVER_PUBLIC_HOSTS` without
+/// `INTENTD_SERVER_PUBLIC_DOMAIN`: dialing the advertised public hostname
+/// routes to the default tenant instead of returning 421.
+#[tokio::test]
+async fn standalone_public_host_routes_to_default_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = multi_config(dir.path(), None, None, Some(DEFAULT_TENANT), None);
+    cfg.router.public_hosts = vec!["server.example.com".to_owned()];
+    let listener = MultiTenantListener::start(cfg).await.unwrap();
+    let (svc, bus, rev) = sqlite_tenant(dir.path(), DEFAULT_TENANT).await;
+    let conn = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: DEFAULT_TENANT,
+            services: &svc,
+            bus: &bus,
+            reverse: rev,
+            connections: &conn,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+
+    let port = listener.ws_port();
+    let tok = owner_token(&svc);
+    let mut ws = wss_public(
+        port,
+        "server.example.com",
+        "server.example.com",
+        "/ws",
+        Some(&tok),
+        &[],
+    )
+    .await
+    .expect("configured standalone public host must route to default tenant");
+    result(&ws_rpc(&mut ws, 1, "workspace.list", json!({})).await);
+
+    listener.stop().await;
+}
+
+/// Regression test for partial-bind recovery: an unavailable specific
+/// non-loopback interface (`AddrNotAvailable`) is skipped and retried while
+/// loopback still binds and serves connections.
+#[tokio::test]
+async fn partial_bind_skips_unavailable_interface_and_serves_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = multi_config(dir.path(), None, None, Some(DEFAULT_TENANT), None);
+    cfg.listen.bind_addresses = vec![
+        "203.0.113.254".parse::<IpAddr>().unwrap(),
+        IpAddr::from([127, 0, 0, 1]),
+    ];
+    let listener = MultiTenantListener::start(cfg)
+        .await
+        .expect("unavailable specific interface must be skipped when loopback binds");
+    let (svc, bus, rev) = sqlite_tenant(dir.path(), DEFAULT_TENANT).await;
+    let conn = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: DEFAULT_TENANT,
+            services: &svc,
+            bus: &bus,
+            reverse: rev,
+            connections: &conn,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+
+    let port = listener.ws_port();
+    let tok = owner_token(&svc);
+    let mut ws = wss_public(port, "localhost", "127.0.0.1", "/ws", Some(&tok), &[])
+        .await
+        .unwrap();
+    result(&ws_rpc(&mut ws, 1, "workspace.list", json!({})).await);
+
+    listener.stop().await;
+}
+
 /// Postgres-gated multi-tenant test: two real Postgres tenants served through
 /// one `MultiTenantListener` isolate credentials and workspaces, and firing
 /// one tenant's fence closes only that tenant's connections.

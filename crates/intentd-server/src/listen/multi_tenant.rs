@@ -26,7 +26,7 @@
 //!   single-tenant setup.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -35,9 +35,10 @@ use intent_core::WorkspaceApi;
 use intent_services::{EventBus, Services};
 use intent_transport::accept_backoff::{sleep_unless_shutdown, AcceptBackoff, AcceptFailure};
 use intent_transport::http_head::{
-    effective_client_ip, parse_upgrade_head, read_request_head, reject, select_public_tenant,
-    ParsedUpgradeHead,
+    effective_client_ip, parse_upgrade_head, read_request_head, reject,
+    select_public_tenant_with_bare, ParsedUpgradeHead,
 };
+use intent_transport::lifecycle::{bind_all, bind_listener, SKIPPED_ADDRESS_RETRY};
 use intent_transport::{
     build_mtls_server_tls_config, build_server_tls_config, load_or_generate_cert, parse_bind,
     AsyncTokenStore, ConnectionHook, HostEnvironment, OriginPolicy, PairingSnapshot,
@@ -409,6 +410,15 @@ impl SharedRouterState {
     }
 }
 
+/// Dynamic listener handles shared with skipped-address retry tasks.
+#[derive(Default)]
+struct ListenerHandles {
+    stopping: bool,
+    shutdown_txs: Vec<oneshot::Sender<()>>,
+    accept_tasks: Vec<JoinHandle<()>>,
+    retry_tasks: Vec<JoinHandle<()>>,
+}
+
 /// One shared listener serving every tenant of this `intentd-server` process.
 pub struct MultiTenantListener {
     config: MultiTenantListenConfig,
@@ -418,8 +428,7 @@ pub struct MultiTenantListener {
     bound_addresses: Vec<IpAddr>,
     internal_port: Option<u16>,
     shared: Arc<SharedRouterState>,
-    shutdown_txs: Vec<oneshot::Sender<()>>,
-    accept_tasks: Vec<JoinHandle<()>>,
+    handles: Arc<tokio::sync::Mutex<ListenerHandles>>,
     local_socket: tokio::sync::Mutex<Option<LocalSocket>>,
 }
 
@@ -453,10 +462,17 @@ impl MultiTenantListener {
             (Some(cert), Some(TlsAcceptor::from(tls_cfg)))
         };
 
-        let (public_listeners, ws_port, bound_addresses) =
+        let ((public_listeners, public_skipped), ws_port) =
             bind_all(&config.listen.bind_addresses, config.listen.ws_port)
                 .await
                 .map_err(|e| format!("WSS listener on port {}: {e}", config.listen.ws_port))?;
+        let bound_addresses: Vec<IpAddr> = config
+            .listen
+            .bind_addresses
+            .iter()
+            .copied()
+            .filter(|addr| !public_skipped.contains(addr))
+            .collect();
 
         let internal_bound = match &config.internal {
             Some(mtls) => {
@@ -466,10 +482,10 @@ impl MultiTenantListener {
                     &mtls.client_ca_pem,
                 )
                 .map_err(|e| format!("internal mTLS config: {e}"))?;
-                let (listeners, port, _) = bind_all(&mtls.bind_addresses, mtls.port)
+                let ((listeners, skipped), port) = bind_all(&mtls.bind_addresses, mtls.port)
                     .await
                     .map_err(|e| format!("internal mTLS listener on port {}: {e}", mtls.port))?;
-                Some((listeners, port, TlsAcceptor::from(mtls_cfg)))
+                Some((listeners, skipped, port, TlsAcceptor::from(mtls_cfg)))
             }
             None => None,
         };
@@ -480,35 +496,53 @@ impl MultiTenantListener {
             last_client_ip: Mutex::new(None),
         });
 
-        let mut shutdown_txs = Vec::new();
-        let mut accept_tasks = Vec::new();
-
-        for listener in public_listeners {
-            let (tx, rx) = oneshot::channel();
-            shutdown_txs.push(tx);
-            let shared = shared.clone();
-            let acceptor = public_acceptor.clone();
-            accept_tasks.push(tokio::spawn(accept_loop(
-                listener,
-                acceptor,
-                HopKind::Public,
-                shared,
-                rx,
-            )));
+        let handles = Arc::new(tokio::sync::Mutex::new(ListenerHandles::default()));
+        {
+            let mut h = handles.lock().await;
+            for listener in public_listeners {
+                let (tx, rx) = oneshot::channel();
+                h.shutdown_txs.push(tx);
+                h.accept_tasks.push(tokio::spawn(accept_loop(
+                    listener,
+                    public_acceptor.clone(),
+                    HopKind::Public,
+                    shared.clone(),
+                    rx,
+                )));
+            }
+            for addr in public_skipped {
+                h.retry_tasks.push(tokio::spawn(retry_skipped_bind(
+                    addr,
+                    ws_port,
+                    public_acceptor.clone(),
+                    HopKind::Public,
+                    shared.clone(),
+                    handles.clone(),
+                )));
+            }
         }
 
-        let internal_port = if let Some((listeners, port, acceptor)) = internal_bound {
+        let internal_port = if let Some((listeners, skipped, port, acceptor)) = internal_bound {
+            let mut h = handles.lock().await;
             for listener in listeners {
                 let (tx, rx) = oneshot::channel();
-                shutdown_txs.push(tx);
-                let shared = shared.clone();
-                let acceptor = Some(acceptor.clone());
-                accept_tasks.push(tokio::spawn(accept_loop(
+                h.shutdown_txs.push(tx);
+                h.accept_tasks.push(tokio::spawn(accept_loop(
                     listener,
-                    acceptor,
+                    Some(acceptor.clone()),
                     HopKind::RouterMtls,
-                    shared,
+                    shared.clone(),
                     rx,
+                )));
+            }
+            for addr in skipped {
+                h.retry_tasks.push(tokio::spawn(retry_skipped_bind(
+                    addr,
+                    port,
+                    Some(acceptor.clone()),
+                    HopKind::RouterMtls,
+                    shared.clone(),
+                    handles.clone(),
                 )));
             }
             Some(port)
@@ -532,8 +566,7 @@ impl MultiTenantListener {
             bound_addresses,
             internal_port,
             shared,
-            shutdown_txs,
-            accept_tasks,
+            handles,
             local_socket: tokio::sync::Mutex::new(None),
         })
     }
@@ -778,12 +811,26 @@ impl MultiTenantListener {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Stop all accept loops, the local socket, and every mounted tenant.
-    pub async fn stop(mut self) {
-        for tx in self.shutdown_txs.drain(..) {
+    /// Stop all accept loops, skipped-address retries, the local socket, and
+    /// every mounted tenant.
+    pub async fn stop(self) {
+        let (retry_tasks, shutdown_txs, accept_tasks) = {
+            let mut h = self.handles.lock().await;
+            h.stopping = true;
+            (
+                std::mem::take(&mut h.retry_tasks),
+                std::mem::take(&mut h.shutdown_txs),
+                std::mem::take(&mut h.accept_tasks),
+            )
+        };
+        for task in retry_tasks {
+            task.abort();
+            let _ = task.await;
+        }
+        for tx in shutdown_txs {
             let _ = tx.send(());
         }
-        for task in self.accept_tasks.drain(..) {
+        for task in accept_tasks {
             let _ = task.await;
         }
         if let Some(sock) = self.local_socket.lock().await.take() {
@@ -803,24 +850,34 @@ impl MultiTenantListener {
     }
 }
 
-/// Bind every address in `addresses` on `port` (when `port == 0`, the first
-/// bind selects an ephemeral port and the rest reuse it).
-async fn bind_all(
-    addresses: &[IpAddr],
+/// Keep retrying a specific non-loopback address that returned
+/// `AddrNotAvailable` at startup (e.g. a VPN interface that is not up yet),
+/// matching `WsApiServer`'s partial-bind recovery semantics.
+async fn retry_skipped_bind(
+    addr: IpAddr,
     port: u16,
-) -> std::io::Result<(Vec<TcpListener>, u16, Vec<IpAddr>)> {
-    let mut listeners = Vec::with_capacity(addresses.len());
-    let mut bound_addrs = Vec::with_capacity(addresses.len());
-    let mut actual_port = port;
-    for &addr in addresses {
-        let listener = TcpListener::bind(SocketAddr::new(addr, actual_port)).await?;
-        if actual_port == 0 {
-            actual_port = listener.local_addr()?.port();
+    acceptor: Option<TlsAcceptor>,
+    hop: HopKind,
+    shared: Arc<SharedRouterState>,
+    handles: Arc<tokio::sync::Mutex<ListenerHandles>>,
+) {
+    loop {
+        tokio::time::sleep(SKIPPED_ADDRESS_RETRY).await;
+        let Ok(listener) = bind_listener(addr, port).await else {
+            continue;
+        };
+        let mut h = handles.lock().await;
+        if h.stopping {
+            return;
         }
-        listeners.push(listener);
-        bound_addrs.push(addr);
+        tracing::info!(address = %addr, port, hop = hop.as_str(), "multi-tenant listener bound recovered address");
+        let (tx, rx) = oneshot::channel();
+        h.shutdown_txs.push(tx);
+        h.accept_tasks.push(tokio::spawn(accept_loop(
+            listener, acceptor, hop, shared, rx,
+        )));
+        return;
     }
-    Ok((listeners, actual_port, bound_addrs))
 }
 
 async fn accept_loop(
@@ -990,10 +1047,11 @@ fn resolve_tenant_and_client_ip(
             // Public connections NEVER trust X-Intent-Tenant, X-Forwarded-For,
             // or X-Intent-Router-Protocol.
             let client_ip = effective_client_ip(peer_ip, head.forwarded_for.as_deref(), false);
-            let tenant = select_public_tenant(
+            let tenant = select_public_tenant_with_bare(
                 sni,
                 head.host.as_deref(),
                 router.domain.as_deref(),
+                &router.public_hosts,
                 router.default_tenant.as_deref(),
             )
             .map_err(intent_transport::http_head::TenantSelectionError::http_status)?;
