@@ -79,6 +79,8 @@ mod egress;
 #[cfg(unix)]
 mod guarded_child;
 mod link_protocol;
+#[cfg(feature = "mtls")]
+pub mod mtls;
 #[cfg(unix)]
 pub mod nats;
 mod pause_point;

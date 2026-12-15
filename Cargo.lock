@@ -3054,7 +3054,6 @@ dependencies = [
  "intent-transport",
  "intentd-test-support",
  "nix 0.32.0",
- "rcgen",
  "rustls",
  "rustls-pki-types",
  "serde_json",
@@ -3135,8 +3134,12 @@ version = "0.0.0"
 dependencies = [
  "dunce",
  "nix 0.32.0",
+ "rcgen",
+ "rustls",
+ "sha2 0.11.0",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
 ]
 

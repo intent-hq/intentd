@@ -45,8 +45,7 @@ nix = { workspace = true }
 
 [dev-dependencies]
 intent-store = { workspace = true, features = ["test-support"] }
-intentd-test-support = { path = "../intentd-test-support" }
-rcgen = { workspace = true }
+intentd-test-support = { path = "../intentd-test-support", features = ["mtls"] }
 sqlx = { workspace = true }
 tempfile = "3"
 uuid = { workspace = true }

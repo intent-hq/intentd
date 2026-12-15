@@ -3387,13 +3387,16 @@ jobs:
       # tests/nats_fabric.rs: two processes' buses on one NATS server. The
       # NATS tests fail here, not skip, without nats-server.
       - uses: ./.github/actions/nats-server
+      # Router tests run first so the `intentd-router` binary is built before
+      # `intentd-server`'s `replica_two_process_e2e::router_takeover` suite
+      # spawns it alongside two `intentd-server` binaries.
+      - name: Router tests
+        run: cargo nextest run -p intentd-router --features postgres
       # The orchestrator binary (crates/intentd-server, never shipped)
       # builds only with its `postgres` feature: tests, two real tenants in
       # one process among them.
       - name: Server tests
         run: cargo nextest run -p intentd-server --features postgres
-      - name: Router tests
-        run: cargo nextest run -p intentd-router --features postgres
       # Stage C's request-write switch (INTENTD_SERVER_REQUEST_WRITES,
       # off by default in production) on: the suites that serve a tenant's
       # clients through the router in process turn it on from the env
