@@ -1846,11 +1846,23 @@ mod tests {
             let ren_blob = repo.blob(b"moved content\n").unwrap();
             let bin_blob = repo.blob(&[0x00, 0xFF, 0xFE, b'x']).unwrap();
             let file_to_gitlink = repo.blob(b"was file\n").unwrap();
+            let file_to_symlink = repo.blob(b"was regular\n").unwrap();
+            let symlink_to_file = repo.blob(b"old/target").unwrap();
             tb.insert("modified.txt", mod_blob, 0o100_644).unwrap();
             tb.insert("deleted.txt", del_blob, 0o100_644).unwrap();
             tb.insert("old_name.txt", ren_blob, 0o100_644).unwrap();
             tb.insert("binary.bin", bin_blob, 0o100_644).unwrap();
             tb.insert("morph", file_to_gitlink, 0o100_644).unwrap();
+            tb.insert(
+                "gitlink_to_file",
+                git2::Oid::from_str(old_pin).unwrap(),
+                0o160_000,
+            )
+            .unwrap();
+            tb.insert("file_to_symlink", file_to_symlink, 0o100_644)
+                .unwrap();
+            tb.insert("symlink_to_file", symlink_to_file, 0o120_000)
+                .unwrap();
             tb.insert("sub_bump", git2::Oid::from_str(old_pin).unwrap(), 0o160_000)
                 .unwrap();
             tb.insert("sub_del", git2::Oid::from_str(old_pin).unwrap(), 0o160_000)
@@ -1866,11 +1878,20 @@ mod tests {
             let add_blob = repo.blob(b"added\n").unwrap();
             let ren_blob = repo.blob(b"moved content\n").unwrap();
             let bin_blob = repo.blob(&[0x80, 0xC0, b'y']).unwrap();
+            let file_from_gitlink = repo.blob(b"now file\n").unwrap();
+            let symlink_target = repo.blob(b"target/path").unwrap();
+            let regular_from_symlink = repo.blob(b"now regular\n").unwrap();
             tb.insert("modified.txt", mod_blob, 0o100_644).unwrap();
             tb.insert("added.txt", add_blob, 0o100_644).unwrap();
             tb.insert("new_name.txt", ren_blob, 0o100_644).unwrap();
             tb.insert("binary.bin", bin_blob, 0o100_644).unwrap();
             tb.insert("morph", git2::Oid::from_str(add_pin).unwrap(), 0o160_000)
+                .unwrap();
+            tb.insert("gitlink_to_file", file_from_gitlink, 0o100_644)
+                .unwrap();
+            tb.insert("file_to_symlink", symlink_target, 0o120_000)
+                .unwrap();
+            tb.insert("symlink_to_file", regular_from_symlink, 0o100_644)
                 .unwrap();
             tb.insert("sub_bump", git2::Oid::from_str(new_pin).unwrap(), 0o160_000)
                 .unwrap();
@@ -1935,17 +1956,58 @@ mod tests {
         );
         assert_eq!(find_one("sub_del")["newContent"], "");
 
-        // Regular file replaced by gitlink: emitted as delete + add without
-        // crashing on NotAFile.
-        let morph_rows: Vec<&Value> = list.iter().filter(|r| r["file"] == "morph").collect();
-        assert_eq!(morph_rows.len(), 2);
-        assert_eq!(morph_rows[0]["oldContent"], "was file\n");
-        assert_eq!(morph_rows[0]["newContent"], "");
-        assert_eq!(morph_rows[1]["oldContent"], "");
+        // Typechanges (regular file <-> symlink, regular file <-> gitlink) emit
+        // a single coalesced row carrying both pinned revision contents.
+        let file_to_symlink_rows: Vec<&Value> = list
+            .iter()
+            .filter(|r| r["file"] == "file_to_symlink")
+            .collect();
+        assert_eq!(file_to_symlink_rows.len(), 1);
         assert_eq!(
-            morph_rows[1]["newContent"],
+            file_to_symlink_rows[0]["oldContent"],
+            intent_git::show::show_file(dir, &base_str, "file_to_symlink").unwrap()
+        );
+        assert_eq!(
+            file_to_symlink_rows[0]["newContent"],
+            intent_git::show::show_file(dir, "HEAD", "file_to_symlink").unwrap()
+        );
+        assert_eq!(file_to_symlink_rows[0]["oldContent"], "was regular\n");
+        assert_eq!(file_to_symlink_rows[0]["newContent"], "target/path");
+
+        let symlink_to_file_rows: Vec<&Value> = list
+            .iter()
+            .filter(|r| r["file"] == "symlink_to_file")
+            .collect();
+        assert_eq!(symlink_to_file_rows.len(), 1);
+        assert_eq!(
+            symlink_to_file_rows[0]["oldContent"],
+            intent_git::show::show_file(dir, &base_str, "symlink_to_file").unwrap()
+        );
+        assert_eq!(
+            symlink_to_file_rows[0]["newContent"],
+            intent_git::show::show_file(dir, "HEAD", "symlink_to_file").unwrap()
+        );
+        assert_eq!(symlink_to_file_rows[0]["oldContent"], "old/target");
+        assert_eq!(symlink_to_file_rows[0]["newContent"], "now regular\n");
+
+        let morph_rows: Vec<&Value> = list.iter().filter(|r| r["file"] == "morph").collect();
+        assert_eq!(morph_rows.len(), 1);
+        assert_eq!(morph_rows[0]["oldContent"], "was file\n");
+        assert_eq!(
+            morph_rows[0]["newContent"],
             format!("Subproject commit {add_pin}\n")
         );
+
+        let gitlink_to_file_rows: Vec<&Value> = list
+            .iter()
+            .filter(|r| r["file"] == "gitlink_to_file")
+            .collect();
+        assert_eq!(gitlink_to_file_rows.len(), 1);
+        assert_eq!(
+            gitlink_to_file_rows[0]["oldContent"],
+            format!("Subproject commit {old_pin}\n")
+        );
+        assert_eq!(gitlink_to_file_rows[0]["newContent"], "now file\n");
 
         // Exact `paths` filtering: only requested paths are returned.
         let subset = vec!["added.txt".to_string(), "sub_bump".to_string()];

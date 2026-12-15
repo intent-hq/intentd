@@ -41594,22 +41594,34 @@ impl Services {
 
         let wt = worktree.to_path_buf();
         let branch_owned = branch.to_string();
-        let (has_remote, is_pushed, has_diverged) = tokio::task::spawn_blocking(move || {
-            let has_remote = intent_git::remote::origin_url(&wt).is_ok_and(|u| u.is_some());
-            let is_pushed = has_remote
-                && intent_git::remote::remote_tracking_exists(&wt, "origin", &branch_owned)
+        let (has_remote, is_pushed, has_diverged) =
+            match run_git_blocking("accept-changes.merge.remoteState", move || {
+                let has_remote = intent_git::remote::origin_url(&wt).is_ok_and(|u| u.is_some());
+                let is_pushed = has_remote
+                    && intent_git::remote::remote_tracking_exists(&wt, "origin", &branch_owned)
+                        .unwrap_or(false);
+                let has_diverged = is_pushed
+                    && !intent_git::refs::is_ancestor(
+                        &wt,
+                        &format!("origin/{branch_owned}"),
+                        &branch_owned,
+                    )
                     .unwrap_or(false);
-            let has_diverged = is_pushed
-                && !intent_git::refs::is_ancestor(
-                    &wt,
-                    &format!("origin/{branch_owned}"),
-                    &branch_owned,
-                )
-                .unwrap_or(false);
-            (has_remote, is_pushed, has_diverged)
-        })
-        .await
-        .unwrap_or((false, false, false));
+                Ok((has_remote, is_pushed, has_diverged))
+            })
+            .await
+            {
+                Ok(state) => state,
+                Err(e) => {
+                    return Err(ac_step_failure(
+                        steps.clone(),
+                        "merge",
+                        "Merge to trunk",
+                        Some(&e.to_string()),
+                        e.to_string(),
+                    ));
+                }
+            };
         let token = if has_remote {
             self.ac_git_token(worktree).await
         } else {

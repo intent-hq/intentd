@@ -423,7 +423,7 @@ impl BranchDiffSession {
         let target_sha = target_oid.to_string();
 
         let deltas = {
-            let mut deltas = Vec::new();
+            let mut deltas: Vec<BranchDiffDelta> = Vec::new();
             if let (Ok(from_commit), Ok(to_commit)) =
                 (repo.find_commit(boundary_oid), repo.find_commit(target_oid))
             {
@@ -433,6 +433,11 @@ impl BranchDiffSession {
                         .map_err(map_git_err)?;
                     let len = diff.deltas().len();
                     deltas.reserve(len);
+                    // libgit2's default tree diff splits type changes (e.g. regular file <->
+                    // symlink or gitlink) into separate delete + add deltas at the same path.
+                    // Coalesce same-path deltas so each path emits one entry carrying both sides.
+                    let mut by_path: std::collections::HashMap<String, usize> =
+                        std::collections::HashMap::with_capacity(len);
                     for i in 0..len {
                         let delta = diff.get_delta(i).expect("delta index in range");
                         let path = delta
@@ -441,13 +446,31 @@ impl BranchDiffSession {
                             .or_else(|| delta.old_file().path())
                             .map(|p| p.to_string_lossy().to_string())
                             .unwrap_or_default();
-                        deltas.push(BranchDiffDelta {
-                            path,
-                            old_oid: delta.old_file().id(),
-                            new_oid: delta.new_file().id(),
-                            old_is_gitlink: delta.old_file().mode() == FileMode::Commit,
-                            new_is_gitlink: delta.new_file().mode() == FileMode::Commit,
-                        });
+                        let old_oid = delta.old_file().id();
+                        let new_oid = delta.new_file().id();
+                        let old_is_gitlink = delta.old_file().mode() == FileMode::Commit;
+                        let new_is_gitlink = delta.new_file().mode() == FileMode::Commit;
+                        if let Some(&idx) = by_path.get(&path) {
+                            let existing = &mut deltas[idx];
+                            if existing.old_oid.is_zero() && !old_oid.is_zero() {
+                                existing.old_oid = old_oid;
+                                existing.old_is_gitlink = old_is_gitlink;
+                            }
+                            if existing.new_oid.is_zero() && !new_oid.is_zero() {
+                                existing.new_oid = new_oid;
+                                existing.new_is_gitlink = new_is_gitlink;
+                            }
+                        } else {
+                            let idx = deltas.len();
+                            by_path.insert(path.clone(), idx);
+                            deltas.push(BranchDiffDelta {
+                                path,
+                                old_oid,
+                                new_oid,
+                                old_is_gitlink,
+                                new_is_gitlink,
+                            });
+                        }
                     }
                 }
             }
@@ -1433,11 +1456,17 @@ mod tests {
             let ren_blob = repo.blob(b"renamed payload\n").unwrap();
             let bin_blob = repo.blob(&[0x00, 0xFF, b'a', 0x80]).unwrap();
             let type_blob = repo.blob(b"regular before\n").unwrap();
+            let link_before_blob = repo.blob(b"old/target").unwrap();
+            let file_to_gitlink_blob = repo.blob(b"was file\n").unwrap();
             tb.insert("modified.txt", mod_blob, 0o100_644).unwrap();
             tb.insert("deleted.txt", del_blob, 0o100_644).unwrap();
             tb.insert("rename_from.txt", ren_blob, 0o100_644).unwrap();
             tb.insert("binary.bin", bin_blob, 0o100_644).unwrap();
             tb.insert("typechange", type_blob, 0o100_644).unwrap();
+            tb.insert("link_to_file", link_before_blob, 0o120_000)
+                .unwrap();
+            tb.insert("file_to_gitlink", file_to_gitlink_blob, 0o100_644)
+                .unwrap();
             tb.insert("sub_bump", Oid::from_str(old_pin).unwrap(), 0o160_000)
                 .unwrap();
             tb.insert("sub_del", Oid::from_str(old_pin).unwrap(), 0o160_000)
@@ -1454,11 +1483,20 @@ mod tests {
             let ren_blob = repo.blob(b"renamed payload\n").unwrap();
             let bin_blob = repo.blob(&[0xFF, 0xFE, b'b']).unwrap();
             let link_blob = repo.blob(b"target/path").unwrap();
+            let file_after_blob = repo.blob(b"now regular\n").unwrap();
             tb.insert("modified.txt", mod_blob, 0o100_644).unwrap();
             tb.insert("added.txt", add_blob, 0o100_644).unwrap();
             tb.insert("rename_to.txt", ren_blob, 0o100_644).unwrap();
             tb.insert("binary.bin", bin_blob, 0o100_644).unwrap();
             tb.insert("typechange", link_blob, 0o120_000).unwrap();
+            tb.insert("link_to_file", file_after_blob, 0o100_644)
+                .unwrap();
+            tb.insert(
+                "file_to_gitlink",
+                Oid::from_str(added_pin).unwrap(),
+                0o160_000,
+            )
+            .unwrap();
             tb.insert("sub_bump", Oid::from_str(new_pin).unwrap(), 0o160_000)
                 .unwrap();
             tb.insert("sub_add", Oid::from_str(added_pin).unwrap(), 0o160_000)
@@ -1476,10 +1514,12 @@ mod tests {
         assert_eq!(session.boundary(), base_str);
         assert_eq!(session.target_sha(), tip_oid.to_string());
 
-        // Delta list matches `diff_two_dot` paths and gitlink flags.
+        // Delta list matches deduplicated `diff_two_dot` paths (same-path typechange
+        // delete+add pairs are coalesced into a single entry).
         let legacy = diff_two_dot(dir.path(), &base_str, "HEAD").unwrap();
         let session_paths: Vec<&str> = session.deltas().iter().map(|d| d.path.as_str()).collect();
-        let legacy_paths: Vec<&str> = legacy.iter().map(|f| f.path.as_str()).collect();
+        let mut legacy_paths: Vec<&str> = legacy.iter().map(|f| f.path.as_str()).collect();
+        legacy_paths.dedup();
         assert_eq!(session_paths, legacy_paths);
 
         let by_path = |p: &str| {
@@ -1534,21 +1574,33 @@ mod tests {
             (format!("Subproject commit {old_pin}\n"), String::new())
         );
 
-        // Typechange (regular file -> symlink) is emitted as delete + add deltas
-        // by libgit2 without `include_typechange`, both readable via `find_blob`.
-        let tc: Vec<(String, String)> = session
-            .deltas()
-            .iter()
-            .filter(|d| d.path == "typechange")
-            .map(|d| session.read_delta_contents(d).unwrap())
-            .collect();
-        assert_eq!(
-            tc,
-            vec![
-                ("regular before\n".to_string(), String::new()),
-                (String::new(), "target/path".to_string()),
-            ]
-        );
+        // Typechanges (regular file <-> symlink, regular file -> gitlink) are
+        // coalesced into a single delta per path carrying both revisions.
+        for (path, expected) in [
+            (
+                "typechange",
+                ("regular before\n".to_string(), "target/path".to_string()),
+            ),
+            (
+                "link_to_file",
+                ("old/target".to_string(), "now regular\n".to_string()),
+            ),
+            (
+                "file_to_gitlink",
+                (
+                    "was file\n".to_string(),
+                    format!("Subproject commit {added_pin}\n"),
+                ),
+            ),
+        ] {
+            let matching: Vec<(String, String)> = session
+                .deltas()
+                .iter()
+                .filter(|d| d.path == path)
+                .map(|d| session.read_delta_contents(d).unwrap())
+                .collect();
+            assert_eq!(matching, vec![expected], "coalesced delta for {path}");
+        }
 
         // Unresolved boundary yields Ok(None).
         assert!(
