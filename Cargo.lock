@@ -3044,6 +3044,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "intentd-router"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "futures-util",
+ "intent-core",
+ "intent-store",
+ "intent-transport",
+ "intentd-test-support",
+ "nix 0.32.0",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "intentd-server"
 version = "0.0.0"
 dependencies = [

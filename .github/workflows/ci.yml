@@ -3392,6 +3392,8 @@ jobs:
       # one process among them.
       - name: Server tests
         run: cargo nextest run -p intentd-server --features postgres
+      - name: Router tests
+        run: cargo nextest run -p intentd-router --features postgres
       # Stage C's request-write switch (INTENTD_SERVER_REQUEST_WRITES,
       # off by default in production) on: the suites that serve a tenant's
       # clients through the router in process turn it on from the env
@@ -3469,6 +3471,8 @@ jobs:
       # by check-lint, in the feature set they ship with.
       - name: Clippy (server, postgres feature)
         run: ./scripts/ci-lld-retry.sh cargo clippy -p intentd-server --features postgres --all-targets --no-deps -- -D warnings
+      - name: Clippy (router, postgres feature)
+        run: ./scripts/ci-lld-retry.sh cargo clippy -p intentd-router --features postgres --all-targets --no-deps -- -D warnings
       - name: Save prebuilt Cargo dependencies
         shell: bash
         env:
