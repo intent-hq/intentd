@@ -1197,10 +1197,13 @@ async fn host_exec_and_home_events_invalidate_attached_attachment_mirror() {
             .is_some(),
         "burst home event must invalidate attached-home shortcut"
     );
-    let received = tokio::time::timeout(Duration::from_secs(5), sub.recv())
-        .await
-        .expect("burst event should be published")
-        .expect("subscription open");
+    let received = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        sub.recv(),
+    )
+    .await
+    .expect("burst event should be published")
+    .expect("subscription open");
     assert_eq!(received.len(), 1, "{received:?}");
     assert_eq!(received[0].data["burst"], json!(true));
 }
