@@ -1471,7 +1471,7 @@ map_path() {
   [[ "$path" == crates/*/* ]] || return 0
   rest=${path#crates/}
   crate=${rest%%/*}
-  [[ -f "crates/$crate/Cargo.toml" ]] || return 0
+  [[ -d "crates/$crate" ]] || return 0
   sub=${rest#*/}
   case "$sub" in
     tests/*)
