@@ -109,7 +109,7 @@ mod tests {
         let f = fixture().await;
         let existing = create_workspace(&f).await;
         let orchestrator = f.svc.clone().with_orchestrator_mode(true);
-        let elsewhere = test_tempdir("intentd-orchestrator-folder-");
+        let elsewhere = test_tempdir("intentd-orch-mode-folder-");
         let repo = std::path::PathBuf::from(existing.repository_path.clone().unwrap());
         std::fs::create_dir_all(repo.join("sub")).unwrap();
         // `<cache>/o/r/link/../x` with `link -> <elsewhere>`: the kernel
@@ -231,7 +231,7 @@ mod tests {
     async fn orchestrator_create_refusal_has_no_side_effect() {
         let f = fixture().await;
         let orchestrator = f.svc.clone().with_orchestrator_mode(true);
-        let elsewhere = test_tempdir("intentd-orchestrator-folder-");
+        let elsewhere = test_tempdir("intentd-orch-mode-folder-");
         let target = elsewhere.path().join("brand-new");
         let err = orchestrator
             .create_workspace(

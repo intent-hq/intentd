@@ -1,5 +1,5 @@
 //! Keyed jobs, job classes and wakes in the runner, on `SQLite` (one
-//! process). The Postgres runs are in `intentd-orchestrator/tests/job_runner.rs`.
+//! process). The Postgres runs are in `intentd-server/tests/job_runner.rs`.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

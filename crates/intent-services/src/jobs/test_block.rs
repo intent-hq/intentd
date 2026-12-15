@@ -1,5 +1,5 @@
 //! Test-only job kinds for the two-process job tests
-//! (`intentd-orchestrator/tests/jobs_two_process.rs`), compiled only with
+//! (`intentd-server/tests/jobs_two_process.rs`), compiled only with
 //! the `test-hooks` feature. A process runs them when started with
 //! [`TEST_BLOCK_ENV`] set ([`handlers_from_env`]):
 //!

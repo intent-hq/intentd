@@ -1,6 +1,6 @@
 //! The job runner on `SQLite` (one process): what it runs, what it records,
 //! and how it stops. The two-handle and tenant-state tests run on Postgres
-//! (`intentd-orchestrator/tests/job_runner.rs`).
+//! (`intentd-server/tests/job_runner.rs`).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;

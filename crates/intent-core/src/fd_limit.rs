@@ -1,5 +1,5 @@
 //! Process descriptor limit (`RLIMIT_NOFILE`) policy for a daemon process,
-//! `intentd serve` and `intentd-orchestrator` (intent-hq/intent#4390):
+//! `intentd serve` and `intentd-server` (intent-hq/intent#4390):
 //! raise the soft limit as far as the OS allows at startup, log the result,
 //! and keep the sampled soft limit readable for `system.status`. Unix only;
 //! every entry point is a no-op elsewhere.

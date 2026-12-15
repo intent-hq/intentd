@@ -3157,7 +3157,7 @@ host's 1-, 5-, and 15-minute load averages (average runnable tasks over those in
 collaborator connections, and when either the connected daemon or the desktop app does not
 support it (older versions may omit the row).
 
-<!-- Sources: packages/cloudlands-fe/src/lib/components/layout/DaemonStatusIndicator.svelte; packages/cloudlands-fe/src/lib/utils/daemon-status-format.ts; packages/cloudlands-fe/src/store/renderer/slices/daemon-health/daemon-health-slice.ts; packages/intentd/crates/intent-transport/src/control.rs (LoadAverage, status_json); packages/intentd/crates/intent-services/src/host_resources.rs (sample_load_average); packages/intentd/crates/intentd/src/main.rs (spawn_proc_usage_sampler); packages/intentd/crates/intentd-orchestrator/src/listen.rs (sample_usage). -->
+<!-- Sources: packages/cloudlands-fe/src/lib/components/layout/DaemonStatusIndicator.svelte; packages/cloudlands-fe/src/lib/utils/daemon-status-format.ts; packages/cloudlands-fe/src/store/renderer/slices/daemon-health/daemon-health-slice.ts; packages/intentd/crates/intent-transport/src/control.rs (LoadAverage, status_json); packages/intentd/crates/intent-services/src/host_resources.rs (sample_load_average); packages/intentd/crates/intentd/src/main.rs (spawn_proc_usage_sampler); packages/intentd/crates/intentd-server/src/listen.rs (sample_usage). -->
 
 ## Daemon lifecycle from the terminal
 

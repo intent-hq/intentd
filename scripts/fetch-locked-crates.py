@@ -10,7 +10,7 @@ release-plz.yml's planning job also runs it before `release-plz release-pr`
 (online: `cargo package` re-resolves; run 40430078531), so crate downloads
 are cached with retries; scripts/test-release-plz-network.py keeps it there.
 ci.yml's `check-lint`, `check-contracts`, `windows-cross-lint`, `macos-cross-lint`,
-`store-postgres-backend`, `store-postgres-orchestrator`, `store-postgres-clippy`
+`store-postgres-backend`, `store-postgres-server`, `store-postgres-clippy`
 and `coverage-changed` jobs run it
 before their first build (PR jobs failed on the HTTP2 framing error, e.g. job
 126375150115), and so do nightly-payload-sweep.yml's `sweep` job (run

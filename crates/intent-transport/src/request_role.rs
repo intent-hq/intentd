@@ -6,7 +6,7 @@
 //! [`REQUEST_WRITE_LABELS`] (enforced by the golden test below, like the
 //! retired-workspace gate), so a new method is owner-only until someone
 //! labels it. When the switch is on ([`enable_request_write_scope`], set
-//! once at orchestrator start from `INTENTD_ORCHESTRATOR_REQUEST_WRITES`),
+//! once at orchestrator start from `INTENTD_SERVER_REQUEST_WRITES`),
 //! the router dispatches a [`RequestLabel::RequestSafe`] method inside a
 //! request-write scope (`intent_core::request_scope`): its store writes
 //! take the request fence and owner-only store work refuses it. Off (the
@@ -619,7 +619,7 @@ static REQUEST_WRITE_SCOPE: AtomicBool = AtomicBool::new(false);
 
 /// Dispatch [`RequestLabel::RequestSafe`] methods inside a request-write
 /// scope from now on, in this process. The orchestrator calls it once at
-/// start when `INTENTD_ORCHESTRATOR_REQUEST_WRITES=1`; nothing turns it off.
+/// start when `INTENTD_SERVER_REQUEST_WRITES=1`; nothing turns it off.
 pub fn enable_request_write_scope() {
     REQUEST_WRITE_SCOPE.store(true, Ordering::Relaxed);
 }

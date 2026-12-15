@@ -9,7 +9,7 @@
 //! - `mint_for_intentd_serve` is named only by its definition and once by
 //!   each binary that runs in orchestrator mode ([`MINT_CALLERS`]: intentd's
 //!   store choice, `crates/intentd/src/store_backend.rs`, and the
-//!   orchestrator binary, `crates/intentd-orchestrator/src/main.rs`),
+//!   orchestrator binary, `crates/intentd-server/src/main.rs`),
 //!   outside their `#[cfg(test)]` items and inside a private `fn`, so no
 //!   other module can reach the mint through a public wrapper.
 //! - In any file that names `OrchestratorOnly`, the identifier `for_tests`
@@ -30,7 +30,7 @@ const MINT_DEFINITION: &str = "crates/intent-store/src/orchestrator_only.rs";
 /// The binaries that may mint the token, each exactly once.
 const MINT_CALLERS: &[&str] = &[
     "crates/intentd/src/store_backend.rs",
-    "crates/intentd-orchestrator/src/main.rs",
+    "crates/intentd-server/src/main.rs",
 ];
 const TOKEN: &str = "OrchestratorOnly";
 const FOR_TESTS: &str = "for_tests";
