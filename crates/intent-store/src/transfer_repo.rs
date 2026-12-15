@@ -1114,6 +1114,7 @@ impl crate::SqliteStore {
         tx.commit()
             .await
             .map_err(|e| Error::Internal(format!("transfer import commit failed: {e}")))?;
+        self.bump_auth_epoch();
         lifecycle.settle_after_retirement().await?;
         Ok(inserted)
     }

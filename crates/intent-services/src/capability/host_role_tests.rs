@@ -1528,3 +1528,177 @@ async fn shared_specialist_reads_fence_guest_project_paths() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn event_delivery_access_executes_single_sql_statement_and_auth_epoch_tracks_primary() {
+    use intent_core::{
+        EventDeliveryAccess, PrincipalIdentity, Script, ScriptMode, ScriptPurpose,
+        CHIEF_WORKSPACE_ID,
+    };
+
+    let tmp = TempDb::new();
+    let (svc, owner, member) = fixture(&tmp).await;
+    let ws = WorkspaceId::from("single-query-ws");
+    svc.store.insert_workspace(&workspace(&ws)).await.unwrap();
+
+    let manager_guest = PrincipalId::from("single-query-manager");
+    let now = intent_core::now_iso();
+    svc.store
+        .upsert_principal(&intent_core::Principal {
+            id: manager_guest.clone(),
+            github_user_id: Some(9012),
+            identity: Some(PrincipalIdentity {
+                provider: "github".into(),
+                host: "github.com".into(),
+                external_user_id: "9012".into(),
+            }),
+            login: Some("sq-manager".into()),
+            display_name: Some("SQ Manager".into()),
+            avatar_url: None,
+            is_primary: false,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .await
+        .unwrap();
+    svc.store
+        .add_workspace_member(&ws, &manager_guest, WorkspaceRole::Manager)
+        .await
+        .unwrap();
+
+    for (id, purpose) in [
+        ("s-saved", ScriptPurpose::Saved),
+        ("s-oneoff", ScriptPurpose::OneOff),
+    ] {
+        svc.store
+            .upsert_script_in_workspace(&Script {
+                id: id.into(),
+                workspace_id: ws.0.clone(),
+                name: id.into(),
+                command: "echo ok".into(),
+                mode: ScriptMode::Command,
+                category: None,
+                source: "user".into(),
+                cwd: None,
+                env: None,
+                auto_start: None,
+                purpose,
+                created_at: now.clone(),
+                updated_at: None,
+                archived_at: None,
+                last_run: None,
+                remote_author: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Primary exposes auth_epoch() and bumps it synchronously on writes.
+    let epoch_before = svc
+        .auth_epoch()
+        .expect("primary Services must expose auth_epoch");
+    svc.store
+        .set_script_archived_at(&ws, "s-oneoff", Some(&now))
+        .await
+        .unwrap();
+    let epoch_after = svc.auth_epoch().unwrap();
+    assert!(epoch_after > epoch_before);
+
+    // Replica returns None so MembershipGate skips caching without leaking maps.
+    let (_tx, rx) = tokio::sync::watch::channel(Some("orch-a".to_owned()));
+    let replica = crate::Services::new_isolated(svc.store.clone())
+        .with_replica(crate::replica::ReplicaState::new(rx));
+    assert_eq!(replica.auth_epoch(), None);
+
+    // Warm read pool so lazy connection initialization PRAGMAs don't enter the measured span.
+    crate::test_tracing::warm_sqlx_pool(svc.store.read_pool()).await;
+
+    let cases = [
+        (
+            "primary owner on workspace + saved script",
+            owner.clone(),
+            Some(ws.clone()),
+            Some("s-saved"),
+            EventDeliveryAccess {
+                host_role: Some(HostRole::Owner),
+                workspace_accessible: true,
+                can_manage: true,
+                my_role: Some(WorkspaceRole::Owner),
+                script_is_active_saved: true,
+            },
+        ),
+        (
+            "host member on ordinary workspace",
+            member.clone(),
+            Some(ws.clone()),
+            Some("s-saved"),
+            EventDeliveryAccess {
+                host_role: Some(HostRole::Member),
+                workspace_accessible: true,
+                can_manage: true,
+                my_role: Some(WorkspaceRole::Collaborator),
+                script_is_active_saved: true,
+            },
+        ),
+        (
+            "host member denied chief workspace",
+            member.clone(),
+            Some(WorkspaceId::from(CHIEF_WORKSPACE_ID)),
+            None,
+            EventDeliveryAccess {
+                host_role: Some(HostRole::Member),
+                workspace_accessible: false,
+                can_manage: false,
+                my_role: None,
+                script_is_active_saved: false,
+            },
+        ),
+        (
+            "manager guest with saved script",
+            manager_guest.clone(),
+            Some(ws.clone()),
+            Some("s-saved"),
+            EventDeliveryAccess {
+                host_role: Some(HostRole::Guest),
+                workspace_accessible: true,
+                can_manage: false,
+                my_role: Some(WorkspaceRole::Manager),
+                script_is_active_saved: true,
+            },
+        ),
+        (
+            "manager guest with archived oneOff script",
+            manager_guest.clone(),
+            Some(ws.clone()),
+            Some("s-oneoff"),
+            EventDeliveryAccess {
+                host_role: Some(HostRole::Guest),
+                workspace_accessible: true,
+                can_manage: false,
+                my_role: Some(WorkspaceRole::Manager),
+                script_is_active_saved: false,
+            },
+        ),
+        (
+            "unknown principal",
+            PrincipalId::from("no-such-principal"),
+            Some(ws.clone()),
+            None,
+            EventDeliveryAccess::denied(),
+        ),
+    ];
+
+    for (label, principal, workspace_id, script_id, expected) in cases {
+        let (res, count) = crate::test_tracing::count_sqlx_statements(svc.event_delivery_access(
+            principal,
+            workspace_id,
+            script_id.map(ToOwned::to_owned),
+        ))
+        .await;
+        assert_eq!(res.unwrap(), expected, "{label}");
+        assert_eq!(
+            count, 1,
+            "{label}: event_delivery_access must run exactly 1 SQL SELECT (got {count})"
+        );
+    }
+}

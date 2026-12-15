@@ -11,44 +11,59 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use intent_core::events::{AGENT_QUEUE_PROCESSING, AGENT_QUEUE_UPDATED, WORKSPACE_UPDATED};
-use intent_core::{Caller, Event, PrincipalId, WorkspaceApi, WorkspaceId};
+use intent_core::events::{
+    AGENT_QUEUE_PROCESSING, AGENT_QUEUE_UPDATED, HOST_MEMBERS_CHANGED, WORKSPACE_DELETED,
+    WORKSPACE_UPDATED,
+};
+use intent_core::{Caller, Event, EventDeliveryAccess, PrincipalId, WorkspaceApi, WorkspaceId};
 use serde_json::{Map, Value};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedWorkspaceAccess {
+    accessible: bool,
+    can_manage: bool,
+    my_role: Option<intent_core::WorkspaceRole>,
+}
+
 /// Delivery-time membership boundary for a non-administrator connection's
-/// raw `events.subscribe` stream and its per-agent `chat` channel
-/// (multiplayer w3). The bus filter only narrows event *types*; this gate
-/// decides, per event, whether the subscriber may see the event's
-/// *workspace*, by re-reading it through the API under the subscriber's
-/// caller (`workspace.get` is `NotFound` for a non-member). Verdicts are
-/// cached per workspace for [`Self::TTL`] so a busy stream costs one read
-/// per workspace per window, and an unshare
-/// (`workspace:updated { changes: { members, removedPrincipalId } }`)
-/// invalidates the entry immediately: the removed member sees that one
-/// event as its final notification and nothing after it.
+/// raw `events.subscribe` stream, per-agent `chat` channel, and workspace
+/// collection channels (multiplayer w3).
 ///
-/// A replica (`WorkspaceApi::is_replica`) caches no verdict: membership
-/// changes are owner work, so their unshare events reach the owner's bus,
-/// never the replica's, and a cached verdict would keep a removed guest's
-/// replica stream open to the workspace for the whole TTL. It re-reads the
-/// membership through the store for each event, as it does for members.
+/// Layer 1: queries [`WorkspaceApi::event_delivery_access`] (1 narrow SQL
+/// SELECT on the store, without workspace enrichment, sharing snapshots, or
+/// script runtime locks).
+///
+/// Upper bound on per-connection cached workspace and script entries inside
+/// [`MembershipGate`] so long-lived subscriptions stay bounded on hosts with
+/// many workspaces or scripts.
+pub(crate) const MEMBERSHIP_GATE_MAX_CACHE_ENTRIES: usize = 512;
+
+/// Layer 2: on a primary `SQLite` daemon (`WorkspaceApi::auth_epoch` returns `Some`),
+/// caches `(host_role, workspace_access, script_saved)` under a seqlock check
+/// against the store's synchronous `AtomicU64 auth_epoch` so steady-state
+/// streaming serves hits in 0 SQL queries while any committed host, member,
+/// workspace, or script mutation invalidates immediately without waiting for
+/// an async bus event. On replicas, Postgres stores (where replicas can commit
+/// role mutations out-of-process), and default test mocks (`auth_epoch` is
+/// `None`), nothing is cached and every check runs Layer 1's single query.
 pub(crate) struct MembershipGate {
     api: Arc<dyn WorkspaceApi>,
     principal_id: PrincipalId,
-    verdicts: HashMap<String, (bool, Instant)>,
-    /// Whether verdicts may be reused for [`Self::TTL`]: false on a replica.
-    cache_verdicts: bool,
-    last_role: Option<intent_core::HostRole>,
+    cached_epoch: Option<u64>,
+    /// Valid iff `cached_epoch.is_some()`: `None` caches an unknown/revoked principal.
+    cached_role: Option<intent_core::HostRole>,
+    workspace_access: HashMap<String, CachedWorkspaceAccess>,
+    script_saved: HashMap<(String, String), bool>,
 }
 
 impl MembershipGate {
     pub(crate) fn clear(&mut self) {
-        self.verdicts.clear();
+        self.cached_epoch = None;
+        self.cached_role = None;
+        self.workspace_access.clear();
+        self.script_saved.clear();
     }
-
-    const TTL: Duration = Duration::from_secs(30);
 
     /// A gate for the current request's caller, or `None` when the caller is
     /// an administrator (or unbound): those connections see every workspace.
@@ -60,9 +75,10 @@ impl MembershipGate {
             }) => Some(Self {
                 api: Arc::clone(api),
                 principal_id,
-                verdicts: HashMap::new(),
-                cache_verdicts: !api.is_replica(),
-                last_role: None,
+                cached_epoch: None,
+                cached_role: None,
+                workspace_access: HashMap::new(),
+                script_saved: HashMap::new(),
             }),
             _ => None,
         }
@@ -97,39 +113,141 @@ impl MembershipGate {
         Self::unshared_principal(event) == Some(self.principal_id.as_str())
     }
 
-    /// Forget the verdict for a workspace whose membership just changed. Fed
-    /// by the side subscription on `workspace:updated`, so a removal takes
-    /// effect even when the subscriber's own patterns exclude that type.
+    /// Forget cached access for a membership/host/workspace-deletion change.
+    /// Fed by the side subscription so removals take effect even when the
+    /// subscriber's own patterns exclude those types.
     pub(crate) fn observe_membership_event(&mut self, event: &Event) {
-        if event.event_type == intent_core::events::HOST_MEMBERS_CHANGED {
-            self.verdicts.clear();
-            return;
+        if event.event_type == HOST_MEMBERS_CHANGED
+            || event.event_type == WORKSPACE_DELETED
+            || Self::is_membership_change(event)
+        {
+            self.clear();
         }
-        if !Self::is_membership_change(event) {
-            return;
+    }
+
+    async fn resolve_access(
+        &mut self,
+        workspace_id: Option<&str>,
+        script_id: Option<&str>,
+    ) -> Option<EventDeliveryAccess> {
+        let epoch_before = self.api.auth_epoch();
+        if epoch_before.is_none() || self.cached_epoch != epoch_before {
+            self.clear();
         }
-        let workspace_id = event.workspace_id.as_str();
-        if self.is_own_unshare(event) {
-            self.verdicts
-                .insert(workspace_id.to_string(), (false, Instant::now()));
-        } else {
-            self.verdicts.remove(workspace_id);
+        if let Some(epoch) = epoch_before {
+            if self.cached_epoch == Some(epoch) {
+                let host_role = self.cached_role;
+                match workspace_id {
+                    None => {
+                        return Some(EventDeliveryAccess {
+                            host_role,
+                            ..EventDeliveryAccess::denied()
+                        });
+                    }
+                    Some(ws_id) => {
+                        if let Some(&ws) = self.workspace_access.get(ws_id) {
+                            match script_id {
+                                None => {
+                                    return Some(EventDeliveryAccess {
+                                        host_role,
+                                        workspace_accessible: ws.accessible,
+                                        can_manage: ws.can_manage,
+                                        my_role: ws.my_role,
+                                        script_is_active_saved: false,
+                                    });
+                                }
+                                Some(_)
+                                    if host_role.is_none()
+                                        || !ws.accessible
+                                        || ws.can_manage
+                                        || ws.my_role
+                                            != Some(intent_core::WorkspaceRole::Manager) =>
+                                {
+                                    return Some(EventDeliveryAccess {
+                                        host_role,
+                                        workspace_accessible: ws.accessible,
+                                        can_manage: ws.can_manage,
+                                        my_role: ws.my_role,
+                                        script_is_active_saved: false,
+                                    });
+                                }
+                                Some(sid) => {
+                                    if let Some(&saved) =
+                                        self.script_saved.get(&(ws_id.to_owned(), sid.to_owned()))
+                                    {
+                                        return Some(EventDeliveryAccess {
+                                            host_role,
+                                            workspace_accessible: ws.accessible,
+                                            can_manage: ws.can_manage,
+                                            my_role: ws.my_role,
+                                            script_is_active_saved: saved,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
+
+        let access = self
+            .api
+            .event_delivery_access(
+                self.principal_id.clone(),
+                workspace_id.map(WorkspaceId::from),
+                script_id.map(str::to_owned),
+            )
+            .await
+            .ok()?;
+
+        if let Some(e1) = epoch_before {
+            if self.api.auth_epoch() == Some(e1) {
+                self.cached_epoch = Some(e1);
+                self.cached_role = access.host_role;
+                if let Some(ws_id) = workspace_id {
+                    if self.workspace_access.contains_key(ws_id)
+                        || self.workspace_access.len() < MEMBERSHIP_GATE_MAX_CACHE_ENTRIES
+                    {
+                        self.workspace_access.insert(
+                            ws_id.to_owned(),
+                            CachedWorkspaceAccess {
+                                accessible: access.workspace_accessible,
+                                can_manage: access.can_manage,
+                                my_role: access.my_role,
+                            },
+                        );
+                    }
+                    if let Some(sid) = script_id {
+                        if access.host_role.is_some()
+                            && access.workspace_accessible
+                            && !access.can_manage
+                            && access.my_role == Some(intent_core::WorkspaceRole::Manager)
+                        {
+                            let key = (ws_id.to_owned(), sid.to_owned());
+                            if self.script_saved.contains_key(&key)
+                                || self.script_saved.len() < MEMBERSHIP_GATE_MAX_CACHE_ENTRIES
+                            {
+                                self.script_saved.insert(key, access.script_is_active_saved);
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.clear();
+            }
+        }
+        Some(access)
     }
 
     /// Whether the subscriber may receive `event`.
     pub(crate) async fn allows(&mut self, event: &Event) -> bool {
         let workspace_id = event.workspace_id.as_str();
-        let role = self
-            .api
-            .principal_host_role(self.principal_id.clone())
-            .await
-            .ok();
-        if self.last_role != role {
-            self.verdicts.clear();
-            self.last_role = role;
-        }
         if intent_core::events::is_client_event_type(&event.event_type) {
+            let role = self
+                .resolve_access(None, None)
+                .await
+                .and_then(|a| a.host_role);
             return workspace_id.is_empty()
                 && (matches!(
                     role,
@@ -137,8 +255,12 @@ impl MembershipGate {
                 ) || (role == Some(intent_core::HostRole::Guest)
                     && event.data["principalId"].as_str() == Some(self.principal_id.as_str())));
         }
-        if event.event_type == intent_core::events::HOST_MEMBERS_CHANGED {
-            self.verdicts.clear();
+        if event.event_type == HOST_MEMBERS_CHANGED {
+            self.clear();
+            let role = self
+                .resolve_access(None, None)
+                .await
+                .and_then(|a| a.host_role);
             return workspace_id.is_empty()
                 && (matches!(
                     role,
@@ -147,16 +269,13 @@ impl MembershipGate {
                     && event.data["action"] == "removed"));
         }
         if intent_core::events::is_permission_event_type(&event.event_type) {
-            // Permission grants match snapshot/answer authority, not the cached
-            // collaborator visibility verdict. Recheck retained guest ownership
-            // even when no membership invalidation event reached this stream.
-            return role.is_some()
-                && !workspace_id.is_empty()
-                && self
-                    .api
-                    .get_workspace(WorkspaceId::from(workspace_id))
-                    .await
-                    .is_ok_and(|ws| ws.membership.is_some_and(|m| m.can_manage));
+            if workspace_id.is_empty() {
+                return false;
+            }
+            let Some(access) = self.resolve_access(Some(workspace_id), None).await else {
+                return false;
+            };
+            return access.host_role.is_some() && access.workspace_accessible && access.can_manage;
         }
         if matches!(
             event.event_type.as_str(),
@@ -164,24 +283,24 @@ impl MembershipGate {
                 | intent_core::events::SCRIPT_OUTPUT
                 | intent_core::events::SCRIPT_STATE
         ) {
-            // Role and purpose are checked for every delivery, never cached.
-            if role.is_none() || workspace_id.is_empty() {
+            if workspace_id.is_empty() {
                 return false;
             }
-            let Ok(ws) = self
-                .api
-                .get_workspace(WorkspaceId::from(workspace_id))
-                .await
-            else {
+            let script_id = if event.event_type == intent_core::events::SCRIPT_CHANGED {
+                None
+            } else {
+                event.data["scriptId"].as_str()
+            };
+            let Some(access) = self.resolve_access(Some(workspace_id), script_id).await else {
                 return false;
             };
-            let Some(membership) = ws.membership else {
+            if access.host_role.is_none() || !access.workspace_accessible {
                 return false;
-            };
-            if membership.can_manage {
+            }
+            if access.can_manage {
                 return true;
             }
-            if membership.my_role != Some(intent_core::WorkspaceRole::Manager) {
+            if access.my_role != Some(intent_core::WorkspaceRole::Manager) {
                 return false;
             }
             if event.event_type == intent_core::events::SCRIPT_CHANGED {
@@ -191,20 +310,31 @@ impl MembershipGate {
                     || event.data["script"]["purpose"] == "saved"
                     || (event.data["action"] == "removed" && event.data["purpose"] == "saved");
             }
-            let Some(id) = event.data["scriptId"].as_str() else {
-                return false;
-            };
-            return self
-                .api
-                .script_get(WorkspaceId::from(workspace_id), id.to_owned())
-                .await
-                .is_ok_and(|script| script["purpose"] == "saved");
+            return script_id.is_some() && access.script_is_active_saved;
         }
         if intent_core::events::is_member_execution_event_type(&event.event_type) {
-            // Execution/context events never use the cached visibility verdict.
-            // Revocation takes effect before a socket is physically closed.
+            if let Some(epoch) = self.api.auth_epoch() {
+                if self.cached_epoch == Some(epoch)
+                    && !matches!(
+                        self.cached_role,
+                        Some(intent_core::HostRole::Owner | intent_core::HostRole::Member)
+                    )
+                {
+                    return false;
+                }
+            }
+            let ws_arg = if event.event_type == intent_core::events::HOST_EXECUTION_CONTEXT_CHANGED
+                || workspace_id.is_empty()
+            {
+                None
+            } else {
+                Some(workspace_id)
+            };
+            let Some(access) = self.resolve_access(ws_arg, None).await else {
+                return false;
+            };
             if !matches!(
-                role,
+                access.host_role,
                 Some(intent_core::HostRole::Owner | intent_core::HostRole::Member)
             ) {
                 return false;
@@ -217,56 +347,33 @@ impl MembershipGate {
             // it, as `cloudMachines.list` shows machines.
             if event.event_type == intent_core::events::CLOUD_MACHINE_CHANGED {
                 return workspace_id.is_empty()
-                    || self
-                        .api
-                        .get_workspace(WorkspaceId::from(workspace_id))
-                        .await
-                        .is_ok_and(|ws| ws.membership.is_some_and(|m| m.can_manage));
+                    || (access.workspace_accessible && access.can_manage);
             }
-            return !workspace_id.is_empty()
-                && self
-                    .api
-                    .get_workspace(WorkspaceId::from(workspace_id))
-                    .await
-                    .is_ok();
+            return !workspace_id.is_empty() && access.workspace_accessible;
         }
         if workspace_id.is_empty() {
             // Every collaborator-visible type is workspace-scoped; a global
             // event reaching here has nothing to authorize against.
             return false;
         }
-        if role == Some(intent_core::HostRole::Member) {
-            if event.event_type == intent_core::events::WORKSPACE_DELETED {
+        if Self::is_membership_change(event) {
+            self.workspace_access.remove(workspace_id);
+            self.script_saved.retain(|(w, _), _| w != workspace_id);
+        }
+        let Some(access) = self.resolve_access(Some(workspace_id), None).await else {
+            return false;
+        };
+        if access.host_role == Some(intent_core::HostRole::Member) {
+            if event.event_type == WORKSPACE_DELETED {
                 return !WorkspaceId::from(workspace_id).is_chief();
             }
-            return self
-                .api
-                .get_workspace(WorkspaceId::from(workspace_id))
-                .await
-                .is_ok();
+            return access.workspace_accessible;
         }
         if self.is_own_unshare(event) {
             // The removed member's own final notification.
-            self.verdicts
-                .insert(workspace_id.to_string(), (false, Instant::now()));
             return true;
         }
-        if Self::is_membership_change(event) {
-            self.verdicts.remove(workspace_id);
-        }
-        if let Some((allowed, at)) = self.verdicts.get(workspace_id) {
-            if self.cache_verdicts && at.elapsed() < Self::TTL {
-                return *allowed;
-            }
-        }
-        let allowed = self
-            .api
-            .get_workspace(WorkspaceId::from(workspace_id))
-            .await
-            .is_ok();
-        self.verdicts
-            .insert(workspace_id.to_string(), (allowed, Instant::now()));
-        allowed
+        access.workspace_accessible
     }
 }
 

@@ -38888,6 +38888,27 @@ impl WorkspaceApi for Services {
         Box::pin(async move { self.store.get_host_role(&principal_id).await })
     }
 
+    fn auth_epoch(&self) -> Option<u64> {
+        if self.is_replica() {
+            None
+        } else {
+            self.store.auth_epoch()
+        }
+    }
+
+    fn event_delivery_access(
+        &self,
+        principal_id: intent_core::PrincipalId,
+        workspace_id: Option<WorkspaceId>,
+        script_id: Option<String>,
+    ) -> BoxFuture<'_, Result<intent_core::EventDeliveryAccess>> {
+        Box::pin(async move {
+            self.store
+                .event_delivery_access(&principal_id, workspace_id.as_ref(), script_id.as_deref())
+                .await
+        })
+    }
+
     fn guest_preview_admit(
         &self,
         principal_id: intent_core::PrincipalId,

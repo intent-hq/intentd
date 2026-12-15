@@ -2159,3 +2159,767 @@ fn borrowing_frame_serializers_match_json_dom_byte_for_byte() {
         expected_with_data
     );
 }
+
+#[tokio::test]
+async fn membership_gate_role_parity_immediate_revocation_and_query_counts() {
+    use intent_core::{
+        BoxFuture, EventDeliveryAccess, HostInvite, HostRole, Principal, PrincipalIdentity, Script,
+        ScriptMode, ScriptPurpose, WorkspaceRole, CHIEF_WORKSPACE_ID,
+    };
+    use intent_store::Store;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct StoreBackedAccessApi {
+        store: Store,
+        replica: AtomicBool,
+        disable_epoch_cache: AtomicBool,
+        access_calls: AtomicUsize,
+        bump_during_read: AtomicBool,
+        synthetic_epoch_offset: AtomicU64,
+    }
+    impl StoreBackedAccessApi {
+        fn take_calls(&self) -> usize {
+            self.access_calls.swap(0, Ordering::SeqCst)
+        }
+    }
+    impl WorkspaceApi for StoreBackedAccessApi {
+        fn is_replica(&self) -> bool {
+            self.replica.load(Ordering::SeqCst)
+        }
+        fn auth_epoch(&self) -> Option<u64> {
+            if self.is_replica() || self.disable_epoch_cache.load(Ordering::SeqCst) {
+                return None;
+            }
+            self.store
+                .auth_epoch()
+                .map(|e| e + self.synthetic_epoch_offset.load(Ordering::SeqCst))
+        }
+        fn event_delivery_access(
+            &self,
+            principal_id: PrincipalId,
+            workspace_id: Option<WorkspaceId>,
+            script_id: Option<String>,
+        ) -> BoxFuture<'_, intent_core::Result<EventDeliveryAccess>> {
+            self.access_calls.fetch_add(1, Ordering::SeqCst);
+            let store = self.store.clone();
+            let race = self.bump_during_read.swap(false, Ordering::SeqCst);
+            Box::pin(async move {
+                let res = store
+                    .event_delivery_access(
+                        &principal_id,
+                        workspace_id.as_ref(),
+                        script_id.as_deref(),
+                    )
+                    .await;
+                if race {
+                    self.synthetic_epoch_offset.fetch_add(1, Ordering::SeqCst);
+                }
+                res
+            })
+        }
+        fn principal_host_role(
+            &self,
+            _: PrincipalId,
+        ) -> BoxFuture<'_, intent_core::Result<HostRole>> {
+            panic!("MembershipGate must use event_delivery_access, not principal_host_role");
+        }
+        fn get_workspace(
+            &self,
+            _: WorkspaceId,
+        ) -> BoxFuture<'_, intent_core::Result<intent_core::Workspace>> {
+            panic!("MembershipGate must use event_delivery_access, not get_workspace");
+        }
+        fn script_get(
+            &self,
+            _: WorkspaceId,
+            _: String,
+        ) -> BoxFuture<'_, intent_core::Result<Value>> {
+            panic!("MembershipGate must use event_delivery_access, not script_get");
+        }
+    }
+
+    fn mk_principal(n: i64, name: &str) -> Principal {
+        let now = intent_core::now_iso();
+        Principal {
+            id: PrincipalId::new(),
+            github_user_id: Some(n),
+            identity: Some(PrincipalIdentity {
+                provider: "github".into(),
+                host: "github.com".into(),
+                external_user_id: n.to_string(),
+            }),
+            login: Some(name.into()),
+            display_name: Some(name.into()),
+            avatar_url: None,
+            is_primary: false,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+    fn mk_event(ty: &str, ws: &str, data: Value) -> Event {
+        Event {
+            id: "ev".into(),
+            workspace_id: WorkspaceId::from(ws),
+            timestamp: intent_core::now_iso(),
+            event_type: ty.into(),
+            actor: EventActor::default(),
+            session_id: None,
+            correlation_id: None,
+            parent_event_id: None,
+            metadata: None,
+            data,
+        }
+    }
+    fn mk_script(ws: &WorkspaceId, id: &str, purpose: ScriptPurpose) -> Script {
+        Script {
+            purpose,
+            archived_at: None,
+            last_run: None,
+            id: id.into(),
+            workspace_id: ws.0.clone(),
+            name: id.into(),
+            command: "echo ok".into(),
+            cwd: None,
+            env: None,
+            mode: ScriptMode::Command,
+            category: None,
+            source: "user".into(),
+            auto_start: None,
+            created_at: intent_core::now_iso(),
+            updated_at: None,
+            remote_author: None,
+        }
+    }
+
+    let dir = tempfile::Builder::new()
+        .prefix("intent-transport-gate-parity-")
+        .tempdir()
+        .unwrap();
+    let store = Store::open(&dir.path().join("gate.db")).await.unwrap();
+    let owner = store.get_primary_principal().await.unwrap();
+    let ws = WorkspaceId::from("ws-main");
+    let mut workspace = intent_core::chief_workspace();
+    workspace.id = ws.clone();
+    workspace.title = "Main".into();
+    store.insert_workspace(&workspace).await.unwrap();
+
+    let guest_owned_ws = WorkspaceId::from("ws-guest-owned");
+    let mut g_ws = intent_core::chief_workspace();
+    g_ws.id = guest_owned_ws.clone();
+    g_ws.title = "GuestOwned".into();
+    store.insert_workspace(&g_ws).await.unwrap();
+
+    let member = mk_principal(801, "member");
+    let owner_guest = mk_principal(802, "owner-guest");
+    let manager_guest = mk_principal(803, "manager-guest");
+    let collab_guest = mk_principal(804, "collab-guest");
+
+    for p in [&owner_guest, &manager_guest, &collab_guest] {
+        store.upsert_principal(p).await.unwrap();
+    }
+    let invite = HostInvite::new(
+        "hi-gate".into(),
+        owner.id.clone(),
+        member.identity_key().unwrap(),
+        "member".into(),
+        "hi-gate-hash".into(),
+        Some("hi-gate-secret".into()),
+    )
+    .unwrap();
+    store.insert_host_invite(&invite).await.unwrap();
+    let auth_gen = store
+        .host_membership_state()
+        .await
+        .unwrap()
+        .authorization_generation;
+    store
+        .join_host_by_invite(
+            "hi-gate",
+            &member,
+            intent_store::HostJoinCredential::Proof {
+                token_hash: "member-gate-tok",
+                authorization_generation: auth_gen,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Seat guests.
+    store
+        .remove_workspace_member(&guest_owned_ws, &owner.id)
+        .await
+        .unwrap();
+    store
+        .add_workspace_member(&guest_owned_ws, &owner_guest.id, WorkspaceRole::Owner)
+        .await
+        .unwrap();
+    store
+        .add_workspace_member(&ws, &manager_guest.id, WorkspaceRole::Collaborator)
+        .await
+        .unwrap();
+    store
+        .set_workspace_guest_role(&ws, &manager_guest.id, WorkspaceRole::Manager, None)
+        .await
+        .unwrap();
+    store
+        .add_workspace_member(&ws, &collab_guest.id, WorkspaceRole::Collaborator)
+        .await
+        .unwrap();
+
+    let saved_script = mk_script(&ws, "script-saved", ScriptPurpose::Saved);
+    let oneoff_script = mk_script(&ws, "script-oneoff", ScriptPurpose::OneOff);
+    store
+        .upsert_script_in_workspace(&saved_script)
+        .await
+        .unwrap();
+    store
+        .upsert_script_in_workspace(&oneoff_script)
+        .await
+        .unwrap();
+
+    let api = Arc::new(StoreBackedAccessApi {
+        store: store.clone(),
+        replica: AtomicBool::new(false),
+        disable_epoch_cache: AtomicBool::new(false),
+        access_calls: AtomicUsize::new(0),
+        bump_during_read: AtomicBool::new(false),
+        synthetic_epoch_offset: AtomicU64::new(0),
+    });
+    let dyn_api: Arc<dyn WorkspaceApi> = api.clone();
+
+    // (a) Admin gets no MembershipGate (0 SQL always).
+    let admin_caller = Caller::Wire {
+        principal_id: owner.id.clone(),
+        host_role: HostRole::Owner,
+    };
+    crate::context::with_request_context(true, Some(admin_caller), async {
+        assert!(MembershipGate::for_current_caller(&dyn_api).is_none());
+    })
+    .await;
+
+    let make_gate = |principal_id: PrincipalId, host_role: HostRole| {
+        let dyn_api = Arc::clone(&dyn_api);
+        async move {
+            let caller = Caller::Wire {
+                principal_id,
+                host_role,
+            };
+            crate::context::with_request_context(true, Some(caller), async {
+                MembershipGate::for_current_caller(&dyn_api).unwrap()
+            })
+            .await
+        }
+    };
+
+    let mut member_gate = make_gate(member.id.clone(), HostRole::Member).await;
+    let mut owner_guest_gate = make_gate(owner_guest.id.clone(), HostRole::Guest).await;
+    let mut manager_gate = make_gate(manager_guest.id.clone(), HostRole::Guest).await;
+    let mut collab_gate = make_gate(collab_guest.id.clone(), HostRole::Guest).await;
+
+    let chat_ev = mk_event(
+        intent_core::events::CHAT_STREAM_DELTA,
+        ws.as_str(),
+        json!({}),
+    );
+    let term_ev = mk_event(intent_core::events::TERMINAL_DATA, ws.as_str(), json!({}));
+    let perm_ev = mk_event(
+        intent_core::events::AGENT_PERMISSION_REQUEST,
+        ws.as_str(),
+        json!({}),
+    );
+    let perm_guest_owned_ev = mk_event(
+        intent_core::events::AGENT_PERMISSION_REQUEST,
+        guest_owned_ws.as_str(),
+        json!({}),
+    );
+    let script_saved_ev = mk_event(
+        intent_core::events::SCRIPT_OUTPUT,
+        ws.as_str(),
+        json!({"scriptId": "script-saved"}),
+    );
+    let script_oneoff_ev = mk_event(
+        intent_core::events::SCRIPT_OUTPUT,
+        ws.as_str(),
+        json!({"scriptId": "script-oneoff"}),
+    );
+    let script_changed_saved_ev = mk_event(
+        intent_core::events::SCRIPT_CHANGED,
+        ws.as_str(),
+        json!({"scriptId": "script-saved", "script": {"purpose": "saved"}}),
+    );
+    let script_changed_oneoff_ev = mk_event(
+        intent_core::events::SCRIPT_CHANGED,
+        ws.as_str(),
+        json!({"scriptId": "script-oneoff", "script": {"purpose": "oneOff"}}),
+    );
+    let chief_chat_ev = mk_event(
+        intent_core::events::CHAT_STREAM_DELTA,
+        CHIEF_WORKSPACE_ID,
+        json!({}),
+    );
+    let ws_deleted_ev = mk_event(WORKSPACE_DELETED, ws.as_str(), json!({}));
+    let chief_deleted_ev = mk_event(WORKSPACE_DELETED, CHIEF_WORKSPACE_ID, json!({}));
+    let client_other_ev = mk_event(
+        intent_core::events::CLIENT_CONNECTED,
+        "",
+        json!({"principalId": "someone-else"}),
+    );
+    let client_self_collab_ev = mk_event(
+        intent_core::events::CLIENT_CONNECTED,
+        "",
+        json!({"principalId": collab_guest.id.as_str()}),
+    );
+
+    // Cold primary checks: <= 1 access lookup each, exact role parity.
+    api.take_calls();
+    assert!(member_gate.allows(&chat_ev).await);
+    assert_eq!(api.take_calls(), 1);
+
+    // Warm primary cache hits for Member: 0 store calls across 50 events of every type!
+    for _ in 0..50 {
+        assert!(member_gate.allows(&chat_ev).await);
+        assert!(member_gate.allows(&term_ev).await);
+        assert!(member_gate.allows(&perm_ev).await);
+        assert!(member_gate.allows(&script_saved_ev).await);
+        assert!(member_gate.allows(&script_oneoff_ev).await);
+        assert!(member_gate.allows(&client_other_ev).await);
+        assert!(member_gate.allows(&ws_deleted_ev).await);
+    }
+    assert_eq!(
+        api.take_calls(),
+        0,
+        "warm primary Member must issue 0 store calls"
+    );
+
+    // Member is denied on chief workspace (normal & WORKSPACE_DELETED).
+    assert!(!member_gate.allows(&chief_chat_ev).await);
+    assert!(!member_gate.allows(&chief_deleted_ev).await);
+    assert_eq!(api.take_calls(), 1);
+
+    // Owner Guest parity: manages owned workspace (permissions + all scripts), denied TERMINAL_DATA and other ws.
+    assert!(owner_guest_gate.allows(&perm_guest_owned_ev).await);
+    assert!(!owner_guest_gate.allows(&perm_ev).await);
+    assert!(!owner_guest_gate.allows(&term_ev).await);
+    api.take_calls();
+    for _ in 0..20 {
+        assert!(owner_guest_gate.allows(&perm_guest_owned_ev).await);
+    }
+    assert_eq!(api.take_calls(), 0);
+
+    // Collaborator Guest parity: chat allowed, scripts/permissions/terminal denied, own client:* allowed; warm = 0 store calls.
+    assert!(collab_gate.allows(&chat_ev).await);
+    assert!(!collab_gate.allows(&script_saved_ev).await);
+    assert!(!collab_gate.allows(&script_changed_saved_ev).await);
+    assert!(!collab_gate.allows(&perm_ev).await);
+    assert!(!collab_gate.allows(&term_ev).await);
+    assert!(collab_gate.allows(&client_self_collab_ev).await);
+    assert!(!collab_gate.allows(&client_other_ev).await);
+    api.take_calls();
+    for _ in 0..20 {
+        assert!(collab_gate.allows(&chat_ev).await);
+        assert!(!collab_gate.allows(&script_saved_ev).await);
+    }
+    assert_eq!(api.take_calls(), 0);
+
+    // Manager Guest parity: saved script allowed, oneOff script denied, permissions/terminal denied.
+    assert!(manager_gate.allows(&script_saved_ev).await);
+    assert!(!manager_gate.allows(&script_oneoff_ev).await);
+    assert!(manager_gate.allows(&script_changed_saved_ev).await);
+    assert!(!manager_gate.allows(&script_changed_oneoff_ev).await);
+    assert!(!manager_gate.allows(&perm_ev).await);
+    assert!(!manager_gate.allows(&term_ev).await);
+    api.take_calls();
+    for _ in 0..20 {
+        assert!(manager_gate.allows(&script_saved_ev).await);
+        assert!(!manager_gate.allows(&script_oneoff_ev).await);
+    }
+    assert_eq!(
+        api.take_calls(),
+        0,
+        "warm Manager Guest script checks must issue 0 calls"
+    );
+
+    // (b.1) Immediate revocation on script reclassification saved -> oneOff (NO async event!).
+    let mut reclassified = saved_script.clone();
+    reclassified.purpose = ScriptPurpose::OneOff;
+    store
+        .upsert_script_in_workspace(&reclassified)
+        .await
+        .unwrap();
+    assert!(
+        !manager_gate.allows(&script_saved_ev).await,
+        "reclassifying saved -> oneOff must revoke immediately via auth_epoch"
+    );
+    assert_eq!(api.take_calls(), 1);
+    // Re-cached as false -> 0 SQL on repeated chunks.
+    assert!(!manager_gate.allows(&script_saved_ev).await);
+    assert_eq!(api.take_calls(), 0);
+
+    // Restore saved script -> immediately re-admitted; then archive -> immediately revoked.
+    store
+        .upsert_script_in_workspace(&saved_script)
+        .await
+        .unwrap();
+    assert!(manager_gate.allows(&script_saved_ev).await);
+    store
+        .set_script_archived_at(&ws, "script-saved", Some(&intent_core::now_iso()))
+        .await
+        .unwrap();
+    assert!(
+        !manager_gate.allows(&script_saved_ev).await,
+        "archiving saved script must revoke immediately via auth_epoch"
+    );
+
+    // (b.2) Immediate revocation on workspace guest removal (NO async event!).
+    assert!(collab_gate.allows(&chat_ev).await);
+    store
+        .remove_workspace_guest(&ws, &collab_guest.id)
+        .await
+        .unwrap();
+    assert!(
+        !collab_gate.allows(&chat_ev).await,
+        "removing workspace guest must revoke immediately via auth_epoch"
+    );
+
+    // (b.3) Immediate revocation on workspace archive (NO async event!).
+    assert!(manager_gate.allows(&chat_ev).await);
+    store
+        .archive_workspace_detaching_guests(&ws, &intent_core::now_iso())
+        .await
+        .unwrap();
+    assert!(
+        !manager_gate.allows(&chat_ev).await,
+        "archiving workspace must revoke non-owner guest immediately via auth_epoch"
+    );
+    // Owner guest retains access on their own archived workspace.
+    store
+        .archive_workspace_detaching_guests(&guest_owned_ws, &intent_core::now_iso())
+        .await
+        .unwrap();
+    assert!(owner_guest_gate.allows(&perm_guest_owned_ev).await);
+
+    // (b.4) Immediate revocation on host member demotion (NO async event!).
+    assert!(member_gate.allows(&term_ev).await);
+    assert!(member_gate.allows(&chat_ev).await);
+    store.remove_host_member(&member.id).await.unwrap();
+    assert!(
+        !member_gate.allows(&term_ev).await,
+        "host demotion must revoke TERMINAL_DATA immediately via auth_epoch"
+    );
+    assert!(
+        !member_gate.allows(&chat_ev).await,
+        "host demotion must revoke workspace CHAT_STREAM_DELTA immediately via auth_epoch"
+    );
+
+    // (b.5) Immediate revocation on workspace delete (NO async event!).
+    assert!(owner_guest_gate.allows(&perm_guest_owned_ev).await);
+    store.delete_workspace(&guest_owned_ws).await.unwrap();
+    assert!(
+        !owner_guest_gate.allows(&perm_guest_owned_ev).await,
+        "deleting workspace must revoke owner guest immediately via auth_epoch"
+    );
+
+    // (b.6) Seqlock race: epoch bumped mid-read must NOT poison the cache.
+    let mut race_gate = make_gate(owner_guest.id.clone(), HostRole::Guest).await;
+    api.take_calls();
+    api.bump_during_read.store(true, Ordering::SeqCst);
+    assert!(!race_gate.allows(&perm_guest_owned_ev).await);
+    assert_eq!(api.take_calls(), 1);
+    assert!(
+        race_gate.cached_epoch.is_none(),
+        "concurrent epoch bump during read must not cache result"
+    );
+    // Next call must re-query rather than hit cache.
+    assert!(!race_gate.allows(&perm_guest_owned_ev).await);
+    assert_eq!(api.take_calls(), 1);
+
+    // (c) Replica mode (auth_epoch() == None): <= 1 SQL per call, never caches, no map leak.
+    api.replica.store(true, Ordering::SeqCst);
+    let mut replica_gate = make_gate(owner_guest.id.clone(), HostRole::Guest).await;
+    api.take_calls();
+    for _ in 0..5 {
+        assert!(!replica_gate.allows(&perm_guest_owned_ev).await);
+    }
+    assert_eq!(api.take_calls(), 5, "replica must query once per event");
+    assert!(
+        replica_gate.workspace_access.is_empty(),
+        "replica must not leak cache entries"
+    );
+    assert!(
+        replica_gate.script_saved.is_empty(),
+        "replica must not leak script cache entries"
+    );
+
+    // (d) Primary with auth_epoch() == None (e.g. Postgres, where a replica
+    //     can commit workspace.members.setRole out-of-process): separate store
+    //     handle demoting Manager -> Collaborator takes effect immediately.
+    api.replica.store(false, Ordering::SeqCst);
+    api.disable_epoch_cache.store(true, Ordering::SeqCst);
+    let shared_ws = WorkspaceId::new();
+    let mut shared_ws_row = intent_core::chief_workspace();
+    shared_ws_row.id = shared_ws.clone();
+    shared_ws_row.title = "Shared".into();
+    store.insert_workspace(&shared_ws_row).await.unwrap();
+    let shared_mgr = mk_principal(806, "shared-mgr");
+    store.upsert_principal(&shared_mgr).await.unwrap();
+    store
+        .add_workspace_member(&shared_ws, &shared_mgr.id, WorkspaceRole::Manager)
+        .await
+        .unwrap();
+    store
+        .upsert_script_in_workspace(&mk_script(&shared_ws, "shared-saved", ScriptPurpose::Saved))
+        .await
+        .unwrap();
+    let shared_saved_ev = mk_event(
+        intent_core::events::SCRIPT_OUTPUT,
+        shared_ws.as_str(),
+        json!({"scriptId": "shared-saved"}),
+    );
+    let mut cross_proc_gate = make_gate(shared_mgr.id.clone(), HostRole::Guest).await;
+    api.take_calls();
+    assert!(
+        cross_proc_gate.allows(&shared_saved_ev).await,
+        "Manager guest must initially see saved script events"
+    );
+    assert_eq!(api.take_calls(), 1);
+    assert!(cross_proc_gate.workspace_access.is_empty());
+    assert!(cross_proc_gate.script_saved.is_empty());
+
+    // Demote via a separate Store handle (different AtomicU64, simulating a
+    // Postgres replica committing workspace.members.setRole without touching
+    // the primary's process-local epoch or emitting an async event).
+    let other_handle = Store::open(&dir.path().join("gate.db")).await.unwrap();
+    other_handle
+        .set_workspace_guest_role(
+            &shared_ws,
+            &shared_mgr.id,
+            WorkspaceRole::Collaborator,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !cross_proc_gate.allows(&shared_saved_ev).await,
+        "demotion through separate store handle must be observed immediately when auth_epoch is None"
+    );
+    assert_eq!(api.take_calls(), 1);
+
+    // (e) Map cap: workspace_access and script_saved stay bounded at
+    //     MEMBERSHIP_GATE_MAX_CACHE_ENTRIES even on hosts with many workspaces/scripts.
+    api.disable_epoch_cache.store(false, Ordering::SeqCst);
+    store
+        .set_workspace_guest_role(&shared_ws, &shared_mgr.id, WorkspaceRole::Manager, None)
+        .await
+        .unwrap();
+    let mut capped_gate = make_gate(shared_mgr.id.clone(), HostRole::Guest).await;
+    let total = MEMBERSHIP_GATE_MAX_CACHE_ENTRIES + 16;
+    for i in 0..total {
+        let ev = mk_event(
+            intent_core::events::CHAT_STREAM_DELTA,
+            &format!("ws-cap-{i}"),
+            json!({}),
+        );
+        assert!(!capped_gate.allows(&ev).await);
+    }
+    assert_eq!(
+        capped_gate.workspace_access.len(),
+        MEMBERSHIP_GATE_MAX_CACHE_ENTRIES,
+        "workspace_access must stay capped"
+    );
+    // Re-seed with a fresh gate on shared_ws (where shared_mgr is Manager) to
+    // exercise script_saved capping.
+    let mut script_capped_gate = make_gate(shared_mgr.id.clone(), HostRole::Guest).await;
+    for i in 0..total {
+        let ev = mk_event(
+            intent_core::events::SCRIPT_OUTPUT,
+            shared_ws.as_str(),
+            json!({"scriptId": format!("script-cap-{i}")}),
+        );
+        assert!(!script_capped_gate.allows(&ev).await);
+    }
+    assert_eq!(
+        script_capped_gate.script_saved.len(),
+        MEMBERSHIP_GATE_MAX_CACHE_ENTRIES,
+        "script_saved must stay capped"
+    );
+}
+
+#[tokio::test]
+async fn membership_side_subscription_observes_host_members_changed_and_workspace_deleted() {
+    use intent_core::{BoxFuture, EventDeliveryAccess, HostRole};
+    use intent_services::EventBus;
+    use intent_store::Store;
+    use std::sync::atomic::AtomicUsize;
+
+    struct EpochApi {
+        epoch: AtomicU64,
+        role: std::sync::Mutex<HostRole>,
+        ws_exists: std::sync::atomic::AtomicBool,
+        calls: AtomicUsize,
+    }
+    impl WorkspaceApi for EpochApi {
+        fn auth_epoch(&self) -> Option<u64> {
+            Some(self.epoch.load(Ordering::SeqCst))
+        }
+        fn event_delivery_access(
+            &self,
+            _: PrincipalId,
+            ws: Option<WorkspaceId>,
+            _: Option<String>,
+        ) -> BoxFuture<'_, intent_core::Result<EventDeliveryAccess>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let role = *self.role.lock().unwrap();
+            let exists = self.ws_exists.load(Ordering::SeqCst)
+                && ws.as_ref().is_some_and(|w| w.as_str() == "ws-1");
+            Box::pin(async move {
+                Ok(EventDeliveryAccess {
+                    host_role: Some(role),
+                    workspace_accessible: exists && role == HostRole::Member,
+                    can_manage: exists && role == HostRole::Member,
+                    my_role: (exists && role == HostRole::Member)
+                        .then_some(intent_core::WorkspaceRole::Collaborator),
+                    script_is_active_saved: false,
+                })
+            })
+        }
+    }
+
+    let dir = tempfile::Builder::new()
+        .prefix("intent-transport-gate-parity-")
+        .tempdir()
+        .unwrap();
+    let store = Store::open(&dir.path().join("gate.db")).await.unwrap();
+    let bus = EventBus::new(store);
+    let api = Arc::new(EpochApi {
+        epoch: AtomicU64::new(1),
+        role: std::sync::Mutex::new(HostRole::Member),
+        ws_exists: std::sync::atomic::AtomicBool::new(true),
+        calls: AtomicUsize::new(0),
+    });
+    let dyn_api: Arc<dyn WorkspaceApi> = api.clone();
+    let caller = Caller::Wire {
+        principal_id: PrincipalId::new(),
+        host_role: HostRole::Member,
+    };
+    let (out_tx, mut rx) = crate::conn::outbound_channel();
+    let mut subs = crate::conn::ConnSubs::default();
+    let frame = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "events.subscribe",
+        "params": { "eventTypes": ["note:*"], "workspaceId": "ws-1" }
+    });
+    let fast = classify(&frame).unwrap();
+    let accepted = crate::context::with_request_context(true, Some(caller), async {
+        crate::conn::handle_fast_path(fast, &dyn_api, &bus, &out_tx, &mut subs).await
+    })
+    .await;
+    assert!(accepted);
+    let _reply = rx.priority.recv().await.unwrap();
+
+    // Prime cache with a note event on ws-1.
+    let new_ev = |ty: &str, ws: &str, data: Value| intent_store::NewEvent {
+        workspace_id: WorkspaceId::from(ws),
+        timestamp: intent_core::now_iso(),
+        event_type: ty.into(),
+        actor: EventActor {
+            actor_type: ActorType::System,
+            id: Some("system".into()),
+            ..Default::default()
+        },
+        session_id: None,
+        correlation_id: None,
+        parent_event_id: None,
+        metadata: None,
+        data,
+    };
+    bus.publish(&new_ev(
+        intent_core::events::NOTE_UPDATED,
+        "ws-1",
+        json!({}),
+    ))
+    .await
+    .unwrap();
+    let _ = tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(2)),
+        rx.bulk.recv(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(api.calls.swap(0, Ordering::SeqCst), 1);
+
+    // Without bumping epoch, publish HOST_MEMBERS_CHANGED (empty workspaceId!):
+    // the side subscription MUST receive it and clear the cached role!
+    *api.role.lock().unwrap() = HostRole::Guest;
+    bus.publish(&new_ev(
+        HOST_MEMBERS_CHANGED,
+        "",
+        json!({"action": "removed"}),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    bus.publish(&new_ev(
+        intent_core::events::NOTE_UPDATED,
+        "ws-1",
+        json!({}),
+    ))
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_millis(250)),
+            rx.bulk.recv(),
+        )
+        .await
+        .is_err(),
+        "HOST_MEMBERS_CHANGED on side subscription must clear cache and deny subsequent note event"
+    );
+    assert!(api.calls.swap(0, Ordering::SeqCst) >= 1);
+
+    // Restore Member, re-prime cache, then publish WORKSPACE_DELETED (without bumping epoch):
+    // side subscription MUST clear cache and deny subsequent note event.
+    *api.role.lock().unwrap() = HostRole::Member;
+    api.epoch.fetch_add(1, Ordering::SeqCst);
+    bus.publish(&new_ev(
+        intent_core::events::NOTE_UPDATED,
+        "ws-1",
+        json!({}),
+    ))
+    .await
+    .unwrap();
+    let _ = tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(2)),
+        rx.bulk.recv(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    api.calls.swap(0, Ordering::SeqCst);
+
+    api.ws_exists.store(false, Ordering::SeqCst);
+    bus.publish(&new_ev(WORKSPACE_DELETED, "ws-1", json!({})))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    bus.publish(&new_ev(
+        intent_core::events::NOTE_UPDATED,
+        "ws-1",
+        json!({}),
+    ))
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_millis(250)),
+            rx.bulk.recv(),
+        )
+        .await
+        .is_err(),
+        "WORKSPACE_DELETED on side subscription must clear cache and deny subsequent note event"
+    );
+    assert!(api.calls.swap(0, Ordering::SeqCst) >= 1);
+
+    drop(subs);
+}

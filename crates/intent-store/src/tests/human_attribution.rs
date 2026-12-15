@@ -236,7 +236,7 @@ async fn transfer_human_trust_migration_cleans_legacy_keys_once_and_fences_downg
     previous_migrator().run(&write_pool).await.unwrap();
     let store = Store::from_sqlite(crate::SqliteStore {
         task_event_baselines: std::sync::Arc::default(),
-        task_events_enabled: std::sync::Arc::default(),
+        process_flags: std::sync::Arc::default(),
         note_write_lanes: std::sync::Arc::default(),
         leases: crate::lease_repo::LocalLeases::default(),
         _daemon_owner: None,

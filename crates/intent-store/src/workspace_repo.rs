@@ -1189,6 +1189,7 @@ impl crate::SqliteStore {
                 .await
                 .map_err(|e| Error::Internal(format!("insert workspace failed: {e}")))?;
         }
+        self.bump_auth_epoch();
         lifecycle.settle_after_retirement().await?;
         Ok(())
     }
@@ -1619,6 +1620,7 @@ impl crate::SqliteStore {
         .await
         .map_err(|e| Error::Internal(format!("conditional unarchive failed: {e}")))?;
         if res.rows_affected() > 0 {
+            self.bump_auth_epoch();
             lifecycle.settle_after_retirement().await?;
             return Ok(true);
         }
@@ -1792,11 +1794,51 @@ impl crate::SqliteStore {
             tokio::task::yield_now().await;
         }
 
-        // These registries have no workspace FK. Retry keys must precede
-        // attachments (their FK is NO ACTION). A foreign workspace's
-        // reference must block deletion, never be swept.
+        // These registries have no workspace FK. Sweep `script` rows directly
+        // in detached batches so every committed batch bumps `auth_epoch`
+        // immediately (if workspace deletion stalls or aborts before the final
+        // workspace commit, MembershipGate must not retain stale script rows).
+        loop {
+            let store = self.clone();
+            let id = id.clone();
+            let removed = intent_core::spawn_detached(async move {
+                let res = crate::with_write_txn_retry(|| async {
+                    sqlx::query(
+                        "DELETE FROM script WHERE rowid IN \
+                         (SELECT rowid FROM script WHERE workspace_id = ?1 LIMIT ?2)",
+                    )
+                    .bind(&id.0)
+                    .bind(DELETE_CASCADE_BATCH)
+                    .execute(store.write_pool())
+                    .await
+                    .map_err(|e| Error::Internal(format!("batched script delete failed: {e}")))
+                })
+                .await;
+                match res {
+                    Ok(done) => {
+                        let rows = done.rows_affected();
+                        if rows > 0 {
+                            store.bump_auth_epoch();
+                        }
+                        Ok::<_, Error>(rows)
+                    }
+                    Err(e) => {
+                        // Bump defensively in case the statement committed before returning an error.
+                        store.bump_auth_epoch();
+                        Err(e)
+                    }
+                }
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("delete workspace script task failed: {e}")))??;
+            if removed < DELETE_CASCADE_BATCH.unsigned_abs() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        // Retry keys must precede attachments (their FK is NO ACTION). A
+        // foreign workspace's reference must block deletion, never be swept.
         for (table, predicate) in [
-            ("script", "workspace_id = ?1"),
             (
                 "attachment_idempotency_keys",
                 "workspace_id = ?1 AND EXISTS (SELECT 1 FROM attachments \
@@ -1984,9 +2026,13 @@ impl crate::SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Internal(format!("record deleted workspace id failed: {e}")))?;
-            tx.commit()
+            let commit_res = tx
+                .commit()
                 .await
-                .map_err(|e| Error::Internal(format!("delete workspace commit failed: {e}")))?;
+                .map_err(|e| Error::Internal(format!("delete workspace commit failed: {e}")));
+            // Always bump inside the detached final task, even on an ambiguous commit error.
+            self.bump_auth_epoch();
+            commit_res?;
             Ok(tab_ids)
         })
         .await?;
@@ -2341,6 +2387,7 @@ impl crate::SqliteStore {
         .await
         .map_err(|e| Error::Internal(format!("conditional retire failed: {e}")))?;
         if res.rows_affected() > 0 {
+            self.bump_auth_epoch();
             return Ok(true);
         }
         let present: i64 =
@@ -2459,6 +2506,9 @@ impl crate::SqliteStore {
         .await;
         let result =
             crate::commit_with_rollback_guard(conn, body, "revive workspace commit failed").await;
+        if !matches!(result, Ok(false)) {
+            self.bump_auth_epoch();
+        }
         let settled = lifecycle.settle_after_retirement().await;
         let flipped = result?;
         settled?;
@@ -2483,6 +2533,7 @@ impl crate::SqliteStore {
             .execute(self.write_pool())
             .await
             .map_err(|e| Error::Internal(format!("delete home record failed: {e}")))?;
+        self.bump_auth_epoch();
         Ok(())
     }
 

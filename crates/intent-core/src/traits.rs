@@ -7147,6 +7147,67 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async { Err(Error::Forbidden("host authority unavailable".into())) })
     }
 
+    /// Transport seam: monotonic primary-process authorization epoch bumped
+    /// synchronously after every store commit that mutates host role,
+    /// principal/credential state, workspace lifecycle/membership, or script
+    /// purpose/archive/deletion. Returns `None` on replicas (where mutations
+    /// commit on another process) and default test mocks so `MembershipGate`
+    /// never caches across an unobserved mutation.
+    fn auth_epoch(&self) -> Option<u64> {
+        None
+    }
+
+    /// Transport seam: narrow delivery-time authorization check for
+    /// `MembershipGate::allows`, resolving host role, workspace access, and
+    /// optional active-saved script status in one store query without
+    /// workspace enrichment, sharing snapshots, or script runtime locks.
+    /// The default implementation delegates to `principal_host_role`,
+    /// `get_workspace`, and `script_get` so existing test mocks keep working.
+    fn event_delivery_access(
+        &self,
+        principal_id: PrincipalId,
+        workspace_id: Option<WorkspaceId>,
+        script_id: Option<String>,
+    ) -> BoxFuture<'_, Result<crate::EventDeliveryAccess>> {
+        Box::pin(async move {
+            let host_role = self.principal_host_role(principal_id).await.ok();
+            let Some(ws_id) = workspace_id else {
+                return Ok(crate::EventDeliveryAccess {
+                    host_role,
+                    ..crate::EventDeliveryAccess::denied()
+                });
+            };
+            let Ok(ws) = self.get_workspace(ws_id.clone()).await else {
+                return Ok(crate::EventDeliveryAccess {
+                    host_role,
+                    ..crate::EventDeliveryAccess::denied()
+                });
+            };
+            let (can_manage, my_role) = ws
+                .membership
+                .map_or((false, None), |m| (m.can_manage, m.my_role));
+            let script_is_active_saved = match script_id {
+                Some(id)
+                    if host_role.is_some()
+                        && !can_manage
+                        && my_role == Some(crate::WorkspaceRole::Manager) =>
+                {
+                    self.script_get(ws_id, id)
+                        .await
+                        .is_ok_and(|script| script["purpose"] == "saved")
+                }
+                _ => false,
+            };
+            Ok(crate::EventDeliveryAccess {
+                host_role,
+                workspace_accessible: true,
+                can_manage,
+                my_role,
+                script_is_active_saved,
+            })
+        })
+    }
+
     /// Transport seam (`guestServicePreview: 1`): admit a workspace guest's
     /// `/tunnel?workspaceId=<id>` upgrade. `Ok` only while `principal_id` is
     /// a current member of `workspace_id`; anything else (and the default)
