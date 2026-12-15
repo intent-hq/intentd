@@ -167,7 +167,7 @@ impl RemoteAgentRuntime {
 
     /// Detach from ingestion and queue the node-side stop, which is resent
     /// until the machine acknowledges it; idempotent.
-    fn begin_stop(&self) {
+    pub(crate) fn begin_stop(&self) {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }

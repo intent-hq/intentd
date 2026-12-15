@@ -215,6 +215,10 @@ const STEPS: &[(&str, Step)] = &[
         Wired("intent_app::shutdown::checkpoint_agents"),
     ),
     (
+        "intent_app::shutdown::close_machine_links",
+        Wired("close_machine_links"),
+    ),
+    (
         "services.shutdown_store_writers",
         Wired("shutdown_store_writers"),
     ),

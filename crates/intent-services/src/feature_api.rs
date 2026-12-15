@@ -112,9 +112,9 @@ pub mod feature_ports {
         ArchiveScriptTrigger, CancelSettlement, CommandScriptActivity, HomeExec, HomeExecControl,
         HomeExecEvent, HomeExecOpen, HomeScriptOpen, HomeTerminalOpen, MachineOneShotAnswer,
         MachineOneShotRequest, MachineScriptLink, MachineSecretAnswer, MachineSecretOp,
-        MachineSkills, RemoteLaunchPort, RemoteRuntime, RemoteScriptCaller, RuntimePort,
-        ScriptFrameSender, ScriptsClosing, SelfArchiveHomeStopHold, SetupScriptRun, TransferPort,
-        UnavailableAgentWake, UnavailableRemoteLaunch, ARCHIVE_SCRIPT_TIMEOUT,
+        MachineSkills, RemoteLaunchPort, RemoteResumeReadiness, RemoteRuntime, RemoteScriptCaller,
+        RuntimePort, ScriptFrameSender, ScriptsClosing, SelfArchiveHomeStopHold, SetupScriptRun,
+        TransferPort, UnavailableAgentWake, UnavailableRemoteLaunch, ARCHIVE_SCRIPT_TIMEOUT,
         IMPORT_MAX_CHUNK_BYTES, NO_QUICK_ACTION_MACHINE,
     };
 }

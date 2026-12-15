@@ -61,6 +61,7 @@ mod machine_transfer;
 mod node_invite;
 mod node_restart;
 mod orchestrator;
+mod orchestrator_restart;
 mod orchestrator_switch;
 mod push_on_commit;
 mod runner_load;

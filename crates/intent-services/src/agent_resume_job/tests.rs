@@ -478,6 +478,182 @@ async fn lease_loss_mid_resume_leaves_row_scheduled_for_takeover_and_resumes_onc
     let _ = runner_b.await;
 }
 
+#[intent_test_macros::daemon_test]
+async fn defers_remote_agent_until_runner_reconnects() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use intent_core::placement::{AgentPlacement, PlatformAvailability};
+    use intent_core::remote_launch::{RemoteLaunchNeeds, RemoteLaunchRequest, RemotePlacementView};
+    use intent_core::{BoxFuture, Result};
+
+    use crate::feature_ports::{
+        RemoteLaunchPort, RemoteResumeReadiness, RemoteRuntime, UnavailableRemoteLaunch,
+    };
+
+    struct ReconnectRemotePort {
+        ready: Arc<AtomicBool>,
+        probes: Arc<AtomicUsize>,
+        prepares: Arc<AtomicUsize>,
+    }
+
+    impl RemoteLaunchPort for ReconnectRemotePort {
+        fn placements<'a>(
+            &'a self,
+            svc: &'a Services,
+        ) -> BoxFuture<'a, Result<PlatformAvailability>> {
+            UnavailableRemoteLaunch.placements(svc)
+        }
+
+        fn placement_help<'a>(
+            &'a self,
+            svc: &'a Services,
+            workspace_id: &'a WorkspaceId,
+            render: intent_core::machine_selection::PlacementHelpRenderer,
+        ) -> BoxFuture<'a, Option<String>> {
+            UnavailableRemoteLaunch.placement_help(svc, workspace_id, render)
+        }
+
+        fn admit<'a>(
+            &'a self,
+            svc: &'a Services,
+            workspace_id: &'a WorkspaceId,
+            placement: &'a AgentPlacement,
+            needs: &'a RemoteLaunchNeeds,
+        ) -> BoxFuture<'a, Result<RemotePlacementView>> {
+            UnavailableRemoteLaunch.admit(svc, workspace_id, placement, needs)
+        }
+
+        fn launch<'a>(
+            &'a self,
+            svc: &'a Services,
+            request: RemoteLaunchRequest,
+        ) -> BoxFuture<'a, Result<()>> {
+            UnavailableRemoteLaunch.launch(svc, request)
+        }
+
+        fn runtime<'a>(
+            &'a self,
+            svc: &'a Services,
+            agent_id: &'a AgentId,
+        ) -> BoxFuture<'a, Result<Arc<RemoteRuntime>>> {
+            UnavailableRemoteLaunch.runtime(svc, agent_id)
+        }
+
+        fn remote_resume_readiness<'a>(
+            &'a self,
+            _svc: &'a Services,
+            _agent_id: &'a AgentId,
+        ) -> BoxFuture<'a, RemoteResumeReadiness> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            let ready = self.ready.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if ready {
+                    RemoteResumeReadiness::Ready
+                } else {
+                    RemoteResumeReadiness::WaitingForReconnect
+                }
+            })
+        }
+
+        fn prepare_interrupted_resume<'a>(
+            &'a self,
+            _svc: &'a Services,
+            _agent_id: &'a AgentId,
+        ) -> BoxFuture<'a, ()> {
+            self.prepares.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        }
+    }
+
+    let (_tmp, svc, ws, _bus) = setup().await;
+    let ready = Arc::new(AtomicBool::new(false));
+    let probes = Arc::new(AtomicUsize::new(0));
+    let prepares = Arc::new(AtomicUsize::new(0));
+    let svc = svc.with_remote_launch_port(Arc::new(ReconnectRemotePort {
+        ready: ready.clone(),
+        probes: probes.clone(),
+        prepares: prepares.clone(),
+    }));
+    let agent = create_interrupted_agent(&svc, &ws, "Remote Agent").await;
+    assert_eq!(svc.seed_startup_agent_resume_jobs().await.unwrap(), 1);
+
+    let limits = JobLimits {
+        poll_min: Duration::from_millis(20),
+        poll_max: Duration::from_millis(200),
+        ..JobLimits::default()
+    };
+    let runner = svc
+        .spawn_job_runner(vec![Arc::new(AgentResumeJob)], limits)
+        .expect("runner starts");
+
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while probes.load(Ordering::SeqCst) == 0 {
+                // timing-guard: poll until agent.resume probes remote readiness
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("agent.resume probes readiness");
+
+    assert!(
+        svc.store
+            .get_interrupted_agent(&agent)
+            .await
+            .unwrap()
+            .is_some(),
+        "interrupted row stays pending while waiting for runner reconnect"
+    );
+    assert!(
+        !svc.store
+            .job_rows_exist(AGENT_RESUME_JOB, &[agent.0.as_str()])
+            .await
+            .unwrap()
+            .is_empty(),
+        "agent.resume job stays scheduled while waiting for runner reconnect"
+    );
+    assert_eq!(prepares.load(Ordering::SeqCst), 0);
+
+    ready.store(true, Ordering::SeqCst);
+    svc.store
+        .age_job(AGENT_RESUME_JOB, &agent.0, Duration::from_secs(2))
+        .await
+        .unwrap();
+    svc.notify_job_runner();
+
+    wait_job_gone(&svc.store, &agent).await;
+    assert_eq!(prepares.load(Ordering::SeqCst), 1);
+    assert!(
+        svc.store
+            .get_interrupted_agent(&agent)
+            .await
+            .unwrap()
+            .is_none(),
+        "interrupted row is resolved once runner is ready"
+    );
+    let session = svc
+        .store
+        .get_agent_session_with_transcript(&agent)
+        .await
+        .unwrap();
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .filter(|m| m
+                .metadata
+                .as_ref()
+                .is_some_and(|v| v["type"] == RESUME_CONTINUATION_METADATA_TYPE))
+            .count(),
+        1
+    );
+
+    runner.abort();
+    let _ = runner.await;
+}
+
 fn production_text(text: &str) -> &str {
     text.find("#[cfg(test)]\nmod tests")
         .map_or(text, |at| &text[..at])

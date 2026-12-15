@@ -3749,6 +3749,9 @@ async fn cmd_serve_owned(
     let phase = shutdown::Phase::start("mcp_shutdown");
     mcp_hub.shutdown().await;
     phase.complete();
+    let phase = shutdown::Phase::start("remote_links_close");
+    intent_app::shutdown::close_machine_links(&services).await;
+    phase.complete();
     let phase = shutdown::Phase::start("agent_shutdown");
     let native_shutdown = manager.shutdown_with_native_outcome().await;
     match &native_shutdown {

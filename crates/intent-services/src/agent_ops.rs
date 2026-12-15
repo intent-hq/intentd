@@ -24852,6 +24852,9 @@ impl Services {
         if let Some(park) = &self.interrupted_resume_park {
             park.pause().await;
         }
+        self.feature_remote_launch_port()
+            .prepare_interrupted_resume(self, agent_id)
+            .await;
         let send_result = match self.agent_manager() {
             Some(manager) => {
                 let interrupt_priority = interrupted.reason.as_deref()
