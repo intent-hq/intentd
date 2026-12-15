@@ -22,18 +22,46 @@ session with the list of `##` headings; the Assistant reads each section on dema
 with ws.help("guide.<heading-slug>"). Keep this opening to rules for every answer,
 and keep headings unique and descriptive. -->
 
+## Experimental downloadable desktop views
+
+On Intent Web, Settings → Advanced → Labs shows Bench only when the site operator has deployed it. Enabling it grants that build full app access in this browser. Save work and reload to apply changes. Changed code needs fresh approval. Older versions may differ.
+
+On desktops with Settings → Labs → Show custom views, if a repository field
+is present, paste a trusted public GitHub repository URL, review the release
+and permissions, then install. Choose the view in View and open Home.
+For development, choose Install from local directory and select the folder containing intent-view.zip. Remove a same-ID GitHub install first. Trusting a local Bench folder gives every future build full app access. Rebuilds refresh automatically while Labs is enabled. Re-select the folder to review added permissions.
+Most installed views replace Home for the selected machine and keep standard
+workspace screens. Labs lets you check for updates, disable automatic updates,
+restore the previous version (pauses automatic updates), or remove a view.
+Older versions may differ. The official intent-hq/intent-bench package installs
+the full Bench layout from GitHub. Only approve a shell you trust. It gets
+full app access, including files, accounts and connected machines. Changed
+shell code or styles require a manual update and renewed approval.
+Older packages may only offer Navigator. After replacing or removing an active shell,
+save your work and restart Intent to fully unload the previous code.
+
 ## Experimental Intent Bench
 
-On desktop, enable Settings → Labs → Show custom views (off by default).
+Use the desktop view reported with the current message. A Bench window shows
+workspaces across machines even when Assistant runs on Local. Do not
+apply Home → Workspaces filters or suggest switching machines or transferring
+workspaces to see a shared label. Check active workspaces, pins, custom group
+order and host availability. If the view is unknown, ask before giving
+view-specific directions. Older versions may omit the view.
+
+Bench requires the official package and Settings → Labs → Show custom views.
 Turning it off returns open windows to Default and hides the view commands
-and startup menu. While enabled, choose Switch view between Default and
-Bench in the command palette to change the current window. Open Intent Bench
+and startup menu. Choose View → Default or View → Bench to change the current
+window. Older versions may differ. You can also use Switch view between Default
+and Bench in the command palette. Open Intent Bench
 opens or focuses a separate Bench window for the current connection. Restored
 windows keep their last view, including when you switch back to Default.
 Under Window → Startup view (Experimental), Restore last views keeps each
 window’s previous view. Default or Bench sets the first regular window’s
 view on this computer. Both opens the other view on the same machine if
 it is missing. Other saved windows stay open. Older versions may differ.
+To rename a workspace in Bench, open the ⋯ menu on its sidebar row, choose
+Rename and enter the new title.
 With no workspace selected, Bench opens Assistant where available. Choose
 Assistant to return to it from a workspace. While another workspace loads,
 a loading indicator replaces the previous panel. Unread lists unread agent
@@ -48,18 +76,24 @@ visible during the retry. When you return to a hidden Bench window, it catches
 up on missed workspace refreshes. The browser preview only lists its connected host.
 Selecting a workspace normally opens the conversation in the same
 window. If the window reaches its machine limit, Bench uses another window.
+A collapsed section still shows the active workspace below its heading,
+even when you open it from search. Switching away hides that row again.
 The sidebar uses the same status markers as workspace tabs. Outside search,
 new workspaces appear after a brief pause in list navigation. Remote groups
 can appear before Bench finishes sorting them by recent messages.
-Unread counts continue updating. Group by project
-beside Search creates collapsible repository sections. Search also matches
-repository names, machine names, labels and direct agent names.
+Unread counts continue updating. In recent Bench builds, Search matches words
+across workspace titles, repository names, owners, machine names and labels.
+For example, “intent bench” matches intent-bench. Matching results show the
+repository when available. Search also matches direct agent names.
 When a workspace on the current machine matches only through one agent,
 the result shows that agent’s name and opens its chat. Other results open
 the workspace. Press Enter to open the first result. Use Up and Down to
 focus a different result. Escape clears search and restores the previous
 scroll position and collapsed sections. Switching workspaces clears the
 previous search.
+Drag a workspace onto a label heading or a workspace in that group to
+change its label. Drop it on Pinned to pin it, or on Workspaces or its own
+repository group to clear the label. The workspace stays on its machine.
 Use a workspace menu to select a label, create one, or remove it. Each
 workspace has one label. Pinning replaces it with Pinned. Bench groups
 matching labels from saved machines together. Labels follow the workspace
@@ -75,9 +109,6 @@ Choose Mute in Bench in a workspace menu to hide routine unread activity
 and followed updates. The workspace stays visible. Needs me still shows
 requests and approvals. Unmute to resume the previous follow setting.
 This does not mark messages read or change desktop notifications.
-Choose Snooze 1 hour in a workspace menu to pause routine unread indicators
-and followed updates. Requests and approvals stay in Needs me. Choose
-Bring back to end the pause early. Follow and mute settings stay unchanged.
 Unread text becomes bold immediately.
 On the Unread page, newly unread workspaces appear below the existing
 list. Reopen Unread to sort by your latest messages. Machine names help
@@ -91,15 +122,14 @@ When a remote machine cannot confirm your identity, its workspaces remain
 listed with unknown message times. Older messages without author information count as yours.
 Agent replies and automated messages do not advance that time.
 
-Unread counts workspaces. Inbox counts unresolved local requests and one
-summary per remote workspace that needs attention, is blocked or failed.
+Remote unread dots use the same updates as Inbox. Inbox counts local requests
+and unread items, plus one summary per remote workspace with unread activity,
+a question, a blocker or a failure.
 Select a remote summary to open its workspace. Use Follow updates in a
 workspace menu to include completions and reviews in Updates. These do
-not increase the Inbox count. For local items, Snooze moves an item to
-Later for one hour. Bring back returns it
-early. Done hides one item and is unavailable for approvals. Choose Undo
-in the notification to reverse Done, Snooze or Bring back. Undoing Bring
-back restores the original snooze deadline. Select a request to preview it. In narrow windows, close the preview to return
+not increase the Inbox count. For local items, Done hides one item and is
+unavailable for approvals. Choose Undo in the notification to reverse Done.
+Select a request to preview it. In narrow windows, close the preview to return
 to the list. A delegated or background request shows its agent name without
 adding a tab. Switch direct agents with the tabs above
 the preview. Select the workspace title to open the displayed conversation.
@@ -115,7 +145,9 @@ Bench shows Assistant
 threads and open workspace conversations as horizontal tabs. In the Assistant
 thread row, Left and Right move focus, and Home and End reach the first and
 last threads. Press Enter on another thread to switch to it. The row scrolls
-to show the selected thread. When a panel
+to show the selected thread. The X on an Assistant tab closes it without
+deleting the conversation. Use the thread picker beside the tabs to reopen it.
+Older versions may differ. When a panel
 contains chats and a browser, Bench starts with the last chat you used
 in that panel, or the first open chat if there is no history. A link to
 a specific item takes priority. Use the plus
