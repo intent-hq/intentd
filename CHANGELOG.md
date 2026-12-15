@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.472] - 2026-12-15
+
+### 🚀 Features
+
+- *(server)* Multi-tenant listener with SNI/Host and router mTLS selection ([#4486](https://github.com/intent-hq/intentd/pull/4486))
+
+### 🐛 Bug Fixes
+
+- Skip local provider install check on placed remote delegate and create ([#4470](https://github.com/intent-hq/intentd/pull/4470))
+- Resume in-flight remote runner agents after orchestrator update ([#4477](https://github.com/intent-hq/intentd/pull/4477))
+
+
 ## [0.11.471] - 2026-12-15
 
 ### ⚡ Performance
