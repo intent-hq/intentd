@@ -232,7 +232,7 @@ impl crate::SqliteStore {
             let sql = format!(
                 "DELETE FROM advisory_wake_delivery WHERE child_agent_id IN ({placeholders})"
             );
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
             for id in chunk {
                 query = query.bind(&id.0);
             }

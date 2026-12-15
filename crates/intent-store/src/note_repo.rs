@@ -602,7 +602,7 @@ impl crate::SqliteStore {
             "SELECT workspace_id, MAX(updated_at) AS updated_at FROM note \
              WHERE workspace_id IN ({placeholders}) GROUP BY workspace_id"
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
         for id in workspace_ids {
             query = query.bind(&id.0);
         }
@@ -911,7 +911,7 @@ impl crate::SqliteStore {
              FROM note WHERE workspace_id IN ({placeholders}) AND \
                 (id = 'spec' OR (task_json IS NOT NULL AND id != 'spec' AND parent_id = 'spec'))"
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
         for id in workspace_ids {
             query = query.bind(&id.0);
         }
@@ -1216,7 +1216,9 @@ async fn exec_update_note_with_link_guard(
         );
     }
     sql.push_str(" RETURNING rev");
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(&note.title);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .persistent(false)
+        .bind(&note.title);
     if scope == NoteUpdateScope::FullRow {
         query = query
             .bind(&note.content)

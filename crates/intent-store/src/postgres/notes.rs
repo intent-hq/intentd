@@ -751,6 +751,38 @@ impl PgStore {
             .collect()
     }
 
+    pub async fn list_note_versions_full(
+        &self,
+        workspace_id: &WorkspaceId,
+        note_id: &NoteId,
+    ) -> Result<Vec<NoteVersion>> {
+        let mut tx = self.begin().await?;
+        let rows = sqlx::query(
+            "SELECT v, date, author_id, author_name, author_type, title, content \
+             FROM note_version \
+             WHERE tenant_id = $1 AND note_id = $2 AND workspace_id = $3 ORDER BY v",
+        )
+        .bind(self.tenant())
+        .bind(note_id.as_str())
+        .bind(workspace_id.as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(internal("list full note_versions failed"))?;
+        tx.commit().await.map_err(db)?;
+        rows.iter()
+            .map(|row| {
+                Ok(NoteVersion {
+                    entry_type: "snapshot".to_string(),
+                    v: col(row, "v")?,
+                    date: col(row, "date")?,
+                    author: map_author(row)?,
+                    title: col(row, "title")?,
+                    content: col(row, "content")?,
+                })
+            })
+            .collect()
+    }
+
     pub async fn get_note_version(
         &self,
         workspace_id: &WorkspaceId,

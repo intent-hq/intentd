@@ -27,13 +27,14 @@
 //! ([`splice_replay_preview`]) emits the `intent_core::replay_preview` block
 //! contract from either a full row or a replay row, byte-identically.
 
+use std::collections::HashMap;
 use std::io::Write as _;
 
 use intent_core::replay_preview::{
     retruncate_replay_preview, safe_stringify, truncate_marked, INPUT_REPLAY_ORIGINAL_CHARS_KEY,
     OUTPUT_REPLAY_ORIGINAL_CHARS_KEY,
 };
-use intent_core::{slim_body_size, slim_heavy_body, Error, Result};
+use intent_core::{slim_body_size, slim_heavy_body, AgentMessage, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -473,6 +474,141 @@ pub(crate) fn splice_payload(content: &mut Value, block_ordinal: i64, kind: &str
                 "payload row does not match its content block; serving stored preview"
             );
         }
+    }
+}
+
+/// Offload zlib decompression + JSON decoding + payload splicing to
+/// `spawn_blocking` once total compressed bytes for a read exceed 32 KiB.
+pub(crate) const DECODE_OFFLOAD_THRESHOLD_BYTES: usize = 32 * 1024;
+
+/// Raw side-table payload row fetched inside a read snapshot transaction so the
+/// transaction can be dropped before zlib decompression and JSON splicing run.
+pub(crate) struct RawPayloadRow {
+    pub(crate) message_id: String,
+    pub(crate) block_ordinal: i64,
+    pub(crate) kind: String,
+    pub(crate) encoding: String,
+    pub(crate) body: Vec<u8>,
+}
+
+fn apply_raw_payloads(messages: &mut [AgentMessage], raw_rows: Vec<RawPayloadRow>) {
+    let index_by_id: HashMap<&str, usize> = messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.id.as_str(), i))
+        .collect();
+    let mut spliced: Vec<(usize, i64, String, Value)> = Vec::with_capacity(raw_rows.len());
+    for row in raw_rows {
+        let Some(&idx) = index_by_id.get(row.message_id.as_str()) else {
+            continue;
+        };
+        match decode_body(&row.encoding, &row.body) {
+            Ok(v) => spliced.push((idx, row.block_ordinal, row.kind, v)),
+            Err(e) => {
+                tracing::warn!(
+                    message = %row.message_id,
+                    block_ordinal = row.block_ordinal,
+                    kind = %row.kind,
+                    error = %e,
+                    "decode message payload failed; serving stored preview"
+                );
+            }
+        }
+    }
+    for (idx, block_ordinal, kind, body) in spliced {
+        splice_payload(&mut messages[idx].content, block_ordinal, &kind, body);
+    }
+}
+
+/// Decode and splice fetched side-table payload rows into `messages`, offloading
+/// CPU work to `spawn_blocking` once total compressed bytes exceed
+/// [`DECODE_OFFLOAD_THRESHOLD_BYTES`]. Call only after dropping the read
+/// transaction so WAL/Postgres snapshots are never held across zlib decode.
+pub(crate) async fn hydrate_messages_from_raw(
+    mut messages: Vec<AgentMessage>,
+    raw_rows: Vec<RawPayloadRow>,
+) -> Result<Vec<AgentMessage>> {
+    if raw_rows.is_empty() {
+        return Ok(messages);
+    }
+    let total_bytes: usize = raw_rows.iter().map(|r| r.body.len()).sum();
+    if total_bytes > DECODE_OFFLOAD_THRESHOLD_BYTES {
+        tokio::task::spawn_blocking(move || {
+            apply_raw_payloads(&mut messages, raw_rows);
+            messages
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("payload decode task failed: {e}")))
+    } else {
+        apply_raw_payloads(&mut messages, raw_rows);
+        Ok(messages)
+    }
+}
+
+fn apply_replay_payloads(
+    messages: &mut [AgentMessage],
+    raw_rows: Vec<RawPayloadRow>,
+    replay_chars: usize,
+) {
+    let index_by_id: HashMap<String, usize> = messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.id.clone(), i))
+        .collect();
+    for row in raw_rows {
+        let Some(&idx) = index_by_id.get(&row.message_id) else {
+            continue;
+        };
+        let preview = decode_body(&row.encoding, &row.body).and_then(|v| {
+            if is_replay_kind(&row.kind) {
+                ReplayPreview::from_row_body(v)
+            } else {
+                Ok(ReplayPreview::from_body(&v, replay_chars))
+            }
+        });
+        match preview {
+            Ok(preview) => splice_replay_preview(
+                &mut messages[idx].content,
+                row.block_ordinal,
+                &row.kind,
+                &preview,
+                replay_chars,
+            ),
+            Err(e) => {
+                tracing::warn!(
+                    message = %row.message_id,
+                    block_ordinal = row.block_ordinal,
+                    kind = %row.kind,
+                    error = %e,
+                    "decode replay payload failed; serving stored preview"
+                );
+            }
+        }
+    }
+}
+
+/// Decode and splice fetched replay payload rows into `messages`, offloading
+/// CPU work to `spawn_blocking` once total compressed bytes exceed
+/// [`DECODE_OFFLOAD_THRESHOLD_BYTES`].
+pub(crate) async fn hydrate_replay_from_raw(
+    mut messages: Vec<AgentMessage>,
+    raw_rows: Vec<RawPayloadRow>,
+    replay_chars: usize,
+) -> Result<Vec<AgentMessage>> {
+    if raw_rows.is_empty() {
+        return Ok(messages);
+    }
+    let total_bytes: usize = raw_rows.iter().map(|r| r.body.len()).sum();
+    if total_bytes > DECODE_OFFLOAD_THRESHOLD_BYTES {
+        tokio::task::spawn_blocking(move || {
+            apply_replay_payloads(&mut messages, raw_rows, replay_chars);
+            messages
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("replay payload decode task failed: {e}")))
+    } else {
+        apply_replay_payloads(&mut messages, raw_rows, replay_chars);
+        Ok(messages)
     }
 }
 

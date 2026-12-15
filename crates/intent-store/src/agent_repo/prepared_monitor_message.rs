@@ -156,6 +156,7 @@ impl SqlitePrepared {
         if self
             .expected
             .build()
+            .persistent(false)
             .fetch_optional(&mut *self.transaction)
             .await
             .map_err(|error| database(&error))?

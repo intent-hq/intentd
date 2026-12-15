@@ -769,7 +769,8 @@ impl crate::SqliteStore {
                          WHERE closed_at IS NULL AND navigation_only = 0 AND host_client_id IN ({placeholders}) \
                          ORDER BY created_at, tab_id"
                     );
-                    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+                    let mut query =
+                        sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
                     for host in &old_hosts {
                         query = query.bind(&host.0);
                     }

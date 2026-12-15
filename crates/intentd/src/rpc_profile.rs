@@ -2,14 +2,15 @@
 //!
 //! [`RpcProfileLayer`] watches the `rpc_dispatch` span the JSON-RPC router
 //! wraps around every dispatch (see
-//! [`intent_transport::router::RPC_DISPATCH_SPAN_TARGET`]) and counts the
-//! `sqlx::query` statement events sqlx emits — one per executed statement,
-//! propagated into the span's scope by sqlx-sqlite's worker-thread span
-//! forwarding. The one exclusion is the pool's connection-setup PRAGMA
-//! batch ([`CONNECT_PRAGMA_SUMMARY_PREFIX`] + [`CONNECT_PRAGMA_BATCH_MARKER`]):
-//! a lazy connect runs inside the acquiring dispatch's span, so under load it
-//! would otherwise be charged to whichever handler happened to trigger it.
-//! PRAGMAs a handler issues itself still count. When the span closes, the
+//! [`intent_transport::router::RPC_DISPATCH_SPAN_TARGET`]) and counts SQL
+//! statements via `intent-store`'s zero-allocation `sqlite3_trace_v2`
+//! (`SQLITE_TRACE_STMT`) hook: [`RpcProfileLayer::on_enter`] / `on_exit` bind
+//! the dispatch's atomic counter in thread-local storage (following sqlx's
+//! worker-thread span forwarding), without enabling always-on `sqlx::query`
+//! tracing in production. Trigger sub-programs (`-- ...`), transaction framing
+//! (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`/`RELEASE`), and pool
+//! connection-setup PRAGMAs are excluded; handler-issued PRAGMAs such as
+//! `PRAGMA defer_foreign_keys = ON` still count. When the span closes, the
 //! layer emits:
 //!
 //! - one WARN when the statement count exceeds the statement threshold
@@ -58,11 +59,12 @@
 //! wire-contract impact; overhead is one span per dispatch plus a counter
 //! increment per statement.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Subscriber};
+use tracing::Subscriber;
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
@@ -221,38 +223,15 @@ fn per_method_statement_budget(method: &str) -> Option<u64> {
         .map(|&(_, budget)| budget)
 }
 
-/// Target sqlx logs each executed statement under (`sqlx-core` `QueryLogger`).
-const SQLX_QUERY_TARGET: &str = "sqlx::query";
-/// Prefix of the `summary` field on the `sqlx::query` event sqlx-sqlite
-/// emits for a connection's establishment PRAGMA batch
-/// (`SqliteConnectOptions::connect` runs `pragma_string()` as one `execute`).
-/// The pool opens connections lazily inside the acquiring caller's future,
-/// so a dispatch that finds every idle connection held by concurrent work
-/// pays that batch inside its own span; it is pool setup, not handler work,
-/// and is excluded from the statement count (intent-hq/intent#5000).
-///
-/// The prefix alone is not enough — handlers run single PRAGMAs of their
-/// own (`PRAGMA defer_foreign_keys = ON`, `PRAGMA wal_checkpoint(PASSIVE)`,
-/// …) that are real work — so the exclusion also requires the event's
-/// `db.statement` (the full SQL, which sqlx only attaches when it is longer
-/// than the four-word summary) to contain [`CONNECT_PRAGMA_BATCH_MARKER`]:
-/// every intent-store pool sets `journal_mode` at connect time
-/// (`intent_store::connect_write` / `connect_read`), and no handler sets it
-/// at runtime.
-const CONNECT_PRAGMA_SUMMARY_PREFIX: &str = "PRAGMA ";
-/// Marker that identifies a PRAGMA batch as the pool's connect batch (see
-/// [`CONNECT_PRAGMA_SUMMARY_PREFIX`]).
-const CONNECT_PRAGMA_BATCH_MARKER: &str = "PRAGMA journal_mode = ";
 /// Target the layer's own WARN events are emitted under.
 const WARN_TARGET: &str = "intentd::rpc_profile";
 
-/// Per-layer filter for [`RpcProfileLayer`]: enables the router's dispatch
-/// span plus `sqlx::query` statement events (any level — sqlx raises slow
-/// statements above DEBUG), independent of the output layers' `EnvFilter`.
+/// Per-layer filter for [`RpcProfileLayer`]: enables only the router's
+/// `rpc_dispatch` span, independent of the output layers' `EnvFilter`. SQL
+/// statements are counted zero-alloc inside `intent-store`'s `sqlite3_trace_v2`
+/// hook instead of enabling `sqlx::query=TRACE` in production.
 pub fn profile_filter() -> Targets {
-    Targets::new()
-        .with_target(RPC_DISPATCH_SPAN_TARGET, LevelFilter::INFO)
-        .with_target(SQLX_QUERY_TARGET, LevelFilter::TRACE)
+    Targets::new().with_target(RPC_DISPATCH_SPAN_TARGET, LevelFilter::INFO)
 }
 
 /// Tracing layer that counts SQL statements and times each RPC dispatch,
@@ -344,7 +323,9 @@ struct DispatchProfile {
     /// attributable to a read shape (intent-hq/intent#5531). `None` when
     /// the handler recorded nothing; the field is then omitted.
     request_shape: Option<String>,
-    statements: u64,
+    /// Heap-allocated counter with a stable address for the span's lifetime so
+    /// `on_enter`/`on_exit` can point `intent-store`'s TLS hook directly at it.
+    statements: Box<AtomicU64>,
     started: Instant,
     response_bytes: u64,
     encode_elapsed_ms: u64,
@@ -398,37 +379,6 @@ impl Visit for ResponseFieldsVisitor<'_> {
     fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
 }
 
-/// Detects the pool connection-setup PRAGMA batch on a `sqlx::query` event
-/// (see [`CONNECT_PRAGMA_SUMMARY_PREFIX`]): both the summary prefix and the
-/// batch marker in `db.statement` must match.
-#[derive(Default)]
-struct ConnectPragmaVisitor {
-    pragma_summary: bool,
-    batch_marker: bool,
-}
-
-impl ConnectPragmaVisitor {
-    fn is_connect_batch(&self) -> bool {
-        self.pragma_summary && self.batch_marker
-    }
-}
-
-impl Visit for ConnectPragmaVisitor {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        match field.name() {
-            "summary" if value.starts_with(CONNECT_PRAGMA_SUMMARY_PREFIX) => {
-                self.pragma_summary = true;
-            }
-            "db.statement" if value.contains(CONNECT_PRAGMA_BATCH_MARKER) => {
-                self.batch_marker = true;
-            }
-            _ => {}
-        }
-    }
-
-    fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
-}
-
 impl<S> Layer<S> for RpcProfileLayer
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
@@ -444,7 +394,7 @@ where
             span.extensions_mut().insert(DispatchProfile {
                 method,
                 request_shape: None,
-                statements: 0,
+                statements: Box::new(AtomicU64::new(0)),
                 started: Instant::now(),
                 response_bytes: 0,
                 encode_elapsed_ms: 0,
@@ -463,26 +413,29 @@ where
         values.record(&mut ResponseFieldsVisitor(profile));
     }
 
-    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        if event.metadata().target() != SQLX_QUERY_TARGET {
-            return;
+    fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
+        if let Some(span) = ctx.span(id) {
+            for ancestor in span.scope() {
+                if let Some(profile) = ancestor.extensions().get::<DispatchProfile>() {
+                    // SAFETY: `profile.statements` is heap-allocated (`Box<AtomicU64>`)
+                    // and lives inside this span's extensions until `on_close`, which
+                    // cannot run until after every `on_exit` for this span completes.
+                    unsafe {
+                        intent_store::enter_rpc_sql_counter(&raw const *profile.statements);
+                    }
+                    return;
+                }
+            }
         }
-        // A lazy pool connect's PRAGMA batch is pool setup charged to
-        // whichever dispatch happened to trigger it, not handler work.
-        let mut connect_pragma = ConnectPragmaVisitor::default();
-        event.record(&mut connect_pragma);
-        if connect_pragma.is_connect_batch() {
-            return;
-        }
-        // Attribute the statement to the nearest enclosing dispatch span, if
-        // any (sqlx-sqlite enters the caller's span on its worker thread).
-        let Some(scope) = ctx.event_scope(event) else {
-            return;
-        };
-        for span in scope {
-            if let Some(profile) = span.extensions_mut().get_mut::<DispatchProfile>() {
-                profile.statements += 1;
-                return;
+    }
+
+    fn on_exit(&self, id: &Id, ctx: Context<'_, S>) {
+        if let Some(span) = ctx.span(id) {
+            for ancestor in span.scope() {
+                if let Some(profile) = ancestor.extensions().get::<DispatchProfile>() {
+                    intent_store::exit_rpc_sql_counter(&raw const *profile.statements);
+                    return;
+                }
             }
         }
     }
@@ -492,17 +445,18 @@ where
         let Some(profile) = span.extensions_mut().remove::<DispatchProfile>() else {
             return;
         };
+        let statements = profile.statements.load(Ordering::Acquire);
         let elapsed = profile.started.elapsed();
         let elapsed_ms =
             u64::try_from(elapsed.as_millis().min(u128::from(u64::MAX))).unwrap_or(u64::MAX);
         let statement_threshold = self.statement_threshold_for(&profile.method);
         let request_shape = profile.request_shape.as_deref();
-        if profile.statements > statement_threshold {
+        if statements > statement_threshold {
             tracing::warn!(
                 target: WARN_TARGET,
                 method = %profile.method,
                 request_shape,
-                statements = profile.statements,
+                statements,
                 threshold = statement_threshold,
                 elapsed_ms,
                 response_bytes = profile.response_bytes,
@@ -518,7 +472,7 @@ where
                 target: WARN_TARGET,
                 method = %profile.method,
                 request_shape,
-                statements = profile.statements,
+                statements,
                 threshold_ms = u64::try_from(duration_threshold.as_millis().min(u128::from(u64::MAX))).unwrap_or(u64::MAX),
                 elapsed_ms,
                 response_bytes = profile.response_bytes,
@@ -533,7 +487,7 @@ where
                 target: WARN_TARGET,
                 method = %profile.method,
                 request_shape,
-                statements = profile.statements,
+                statements,
                 threshold_bytes = RESPONSE_SIZE_WARN_THRESHOLD_BYTES,
                 elapsed_ms,
                 response_bytes = profile.response_bytes,
@@ -548,7 +502,7 @@ where
                 target: WARN_TARGET,
                 method = %profile.method,
                 request_shape,
-                statements = profile.statements,
+                statements,
                 elapsed_ms,
                 response_bytes = profile.response_bytes,
                 encode_elapsed_ms = profile.encode_elapsed_ms,
@@ -565,6 +519,7 @@ mod tests {
     use super::*;
     use std::fmt::Write as _;
     use std::sync::{Arc, Mutex};
+    use tracing::Event;
     use tracing_subscriber::layer::SubscriberExt;
 
     /// Test layer capturing every event as `(target, rendered fields)`.
@@ -608,11 +563,12 @@ mod tests {
     }
 
     /// Run `f` inside a dispatch-shaped span under a subscriber composed of
-    /// the given profile layer plus a capture layer; returns captured warns.
+    /// the given profile layer (filtered with [`profile_filter`]) plus a
+    /// capture layer; returns captured warns.
     fn run_dispatch(layer: RpcProfileLayer, method: &str, f: impl FnOnce()) -> Vec<String> {
         let capture = Capture::default();
         let subscriber = tracing_subscriber::registry()
-            .with(layer)
+            .with(layer.with_filter(profile_filter()))
             .with(capture.clone());
         tracing::subscriber::with_default(subscriber, || {
             let span = tracing::info_span!(
@@ -632,44 +588,41 @@ mod tests {
     }
 
     fn sqlx_event() {
-        tracing::event!(target: "sqlx::query", tracing::Level::DEBUG, summary = "SELECT …");
+        intent_store::record_rpc_sql_statement(b"SELECT 1");
     }
 
-    /// The `sqlx::query` event sqlx-sqlite emits for the pool's
-    /// connection-establishment PRAGMA batch (`SqliteConnectOptions::connect`
-    /// runs `pragma_string()` as one `execute`), shaped like the read pool's
-    /// real batch.
+    /// The connection-establishment PRAGMAs `sqlite3_trace_v2` observes for a
+    /// read pool connect.
     fn sqlx_connect_pragma_event() {
-        tracing::event!(
-            target: "sqlx::query",
-            tracing::Level::DEBUG,
-            summary = "PRAGMA journal_mode = WAL; …",
-            db.statement = "\n\nPRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; \n",
-        );
+        for stmt in [
+            b"PRAGMA journal_mode = WAL".as_slice(),
+            b"PRAGMA foreign_keys = ON",
+            b"PRAGMA synchronous = NORMAL",
+            b"PRAGMA cache_size = -4000",
+            b"PRAGMA temp_store = MEMORY",
+        ] {
+            intent_store::record_rpc_sql_statement(stmt);
+        }
     }
 
-    /// A connect batch led by another PRAGMA, as the write pool's was while
-    /// `intent_store::connect_write` still set `auto_vacuum` (sqlx orders it
-    /// first, so the summary differs).
+    /// A connect batch led by `auto_vacuum` (write pool file creation).
     fn sqlx_write_pool_connect_pragma_event() {
-        tracing::event!(
-            target: "sqlx::query",
-            tracing::Level::DEBUG,
-            summary = "PRAGMA auto_vacuum = INCREMENTAL; …",
-            db.statement = "\n\nPRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; \n",
-        );
+        for stmt in [
+            b"PRAGMA auto_vacuum = INCREMENTAL".as_slice(),
+            b"PRAGMA journal_mode = WAL",
+            b"PRAGMA foreign_keys = ON",
+            b"PRAGMA synchronous = NORMAL",
+            b"PRAGMA cache_size = -16000",
+            b"PRAGMA temp_store = MEMORY",
+        ] {
+            intent_store::record_rpc_sql_statement(stmt);
+        }
     }
 
     /// A handler-issued single PRAGMA (`note_repo::adopt_stray_spec_note`
-    /// runs `PRAGMA defer_foreign_keys = ON`): the summary is the whole
-    /// statement, so sqlx attaches an empty `db.statement`.
+    /// runs `PRAGMA defer_foreign_keys = ON`), which must still count.
     fn sqlx_handler_pragma_event() {
-        tracing::event!(
-            target: "sqlx::query",
-            tracing::Level::DEBUG,
-            summary = "PRAGMA defer_foreign_keys = ON",
-            db.statement = "",
-        );
+        intent_store::record_rpc_sql_statement(b"PRAGMA defer_foreign_keys = ON");
     }
 
     #[test]
@@ -1450,5 +1403,54 @@ mod tests {
             warns[0].contains(&format!("threshold={budget}")),
             "{warns:?}"
         );
+    }
+
+    #[test]
+    fn profile_filter_does_not_enable_sqlx_query_debug_tracing() {
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                RpcProfileLayer::new(
+                    25,
+                    100,
+                    Duration::from_secs(3600),
+                    Duration::from_secs(3600),
+                )
+                .with_filter(profile_filter()),
+            )
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::sink)
+                    .with_filter(tracing_subscriber::EnvFilter::new("info")),
+            );
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(
+                !tracing::enabled!(target: "sqlx::query", tracing::Level::DEBUG),
+                "profile_filter must not enable sqlx::query DEBUG tracing in production"
+            );
+            assert!(
+                !tracing::enabled!(target: "sqlx::query", tracing::Level::TRACE),
+                "profile_filter must not enable sqlx::query TRACE tracing in production"
+            );
+            assert!(
+                tracing::enabled!(target: "sqlx::query", tracing::Level::WARN),
+                "slow-query sqlx::query WARN events must remain enabled"
+            );
+        });
+    }
+
+    #[test]
+    fn triggers_and_transaction_control_are_not_charged_to_the_dispatch() {
+        let layer =
+            RpcProfileLayer::new(2, 2, Duration::from_secs(3600), Duration::from_secs(3600));
+        let warns = run_dispatch(layer, "workspace.get", || {
+            intent_store::record_rpc_sql_statement(b"BEGIN IMMEDIATE");
+            intent_store::record_rpc_sql_statement(b"SELECT 1");
+            intent_store::record_rpc_sql_statement(b"-- trigger_rebalance_bytes");
+            intent_store::record_rpc_sql_statement(b"SAVEPOINT sp1");
+            intent_store::record_rpc_sql_statement(b"UPDATE note SET title = 'a'");
+            intent_store::record_rpc_sql_statement(b"RELEASE SAVEPOINT sp1");
+            intent_store::record_rpc_sql_statement(b"COMMIT");
+        });
+        assert!(warns.is_empty(), "warns: {warns:?}");
     }
 }

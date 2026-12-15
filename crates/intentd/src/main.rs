@@ -1914,9 +1914,10 @@ fn init_tracing(serving: bool) {
     };
 
     // The env filter is applied per output layer (not globally) so the RPC
-    // profiling layer below can observe the DEBUG-level `sqlx::query`
-    // statement events that the default `info` filter would otherwise
-    // disable at the callsite.
+    // profiling layer below can always observe INFO-level `rpc_dispatch` spans
+    // independently of `RUST_LOG` (e.g. `RUST_LOG=warn`). SQL statements are
+    // counted zero-alloc via `intent-store`'s `sqlite3_trace_v2` hook, so
+    // `sqlx::query` stays disabled unless explicitly requested in `RUST_LOG`.
     let output_filter =
         || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 

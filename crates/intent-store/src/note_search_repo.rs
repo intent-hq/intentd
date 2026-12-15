@@ -161,6 +161,7 @@ fn bind_ranked<'q>(
     options: &NoteFtsOptions<'q>,
 ) -> Result<SqliteQuery<'q>> {
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .persistent(false)
         .bind(options.prefer_workspace_id.map(|id| id.0.as_str()))
         .bind(match_expr);
     if let Some(id) = options.workspace_id {

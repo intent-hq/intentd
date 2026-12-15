@@ -995,7 +995,7 @@ impl crate::SqliteStore {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql =
                 format!("SELECT {PRINCIPAL_COLUMNS} FROM principal WHERE id IN ({placeholders})");
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
             for id in chunk {
                 query = query.bind(&id.0);
             }
@@ -1020,7 +1020,7 @@ impl crate::SqliteStore {
             if viewer.is_some() {
                 sql.push_str(" AND (id = ? OR EXISTS(SELECT 1 FROM principal v WHERE v.id = ? AND (v.is_primary = 1 OR EXISTS(SELECT 1 FROM host_member h WHERE h.principal_id = v.id))))");
             }
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).persistent(false);
             for id in chunk {
                 query = query.bind(id.as_str());
             }
@@ -1231,6 +1231,7 @@ impl crate::SqliteStore {
              WHERE h.id = 1 AND w.id IN ({placeholders})"
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .persistent(false)
             .bind(viewer.map(|p| p.0.as_str()))
             .bind(intent_core::CHIEF_WORKSPACE_ID)
             .bind(intent_core::CHIEF_WORKSPACE_ID)

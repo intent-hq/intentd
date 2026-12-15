@@ -20,12 +20,188 @@
 //! call on a tracked connection would leak the tracker and leave a stale
 //! entry.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_int, c_uint, c_void, CStr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use libsqlite3_sys as ffi;
+
+thread_local! {
+    /// Active per-RPC SQL statement counter on this thread, set by
+    /// `RpcProfileLayer::on_enter`/`on_exit` so `sqlite3_trace_v2` can count
+    /// statements with zero allocations and without enabling `sqlx::query=TRACE`.
+    static ACTIVE_RPC_SQL_COUNTER: Cell<Option<*const AtomicU64>> = const { Cell::new(None) };
+    /// Nesting depth of stacked `rpc_dispatch` spans on this thread (0 in the
+    /// common case so enter/exit touch only `Cell`s without borrowing `RefCell`).
+    static NESTED_RPC_SQL_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static NESTED_RPC_SQL_STACK: RefCell<Vec<*const AtomicU64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Bind `counter` as the active RPC SQL statement counter on the current thread
+/// until the matching [`exit_rpc_sql_counter`] call completes.
+///
+/// # Safety
+/// `counter` must point to a valid `AtomicU64` that stays alive until the
+/// matching [`exit_rpc_sql_counter`] call on this thread returns.
+pub unsafe fn enter_rpc_sql_counter(counter: *const AtomicU64) {
+    if let Some(prev) = ACTIVE_RPC_SQL_COUNTER.replace(Some(counter)) {
+        NESTED_RPC_SQL_DEPTH.set(NESTED_RPC_SQL_DEPTH.get() + 1);
+        NESTED_RPC_SQL_STACK.with(|stack| stack.borrow_mut().push(prev));
+    }
+}
+
+/// Unbind `counter` from the current thread, restoring any enclosing RPC SQL
+/// statement counter (safe even for out-of-order span exits).
+pub fn exit_rpc_sql_counter(counter: *const AtomicU64) {
+    if ACTIVE_RPC_SQL_COUNTER.get() == Some(counter) {
+        let depth = NESTED_RPC_SQL_DEPTH.get();
+        if depth == 0 {
+            ACTIVE_RPC_SQL_COUNTER.set(None);
+        } else {
+            NESTED_RPC_SQL_DEPTH.set(depth - 1);
+            let prev = NESTED_RPC_SQL_STACK.with(|stack| stack.borrow_mut().pop());
+            ACTIVE_RPC_SQL_COUNTER.set(prev);
+        }
+        return;
+    }
+    let depth = NESTED_RPC_SQL_DEPTH.get();
+    if depth > 0 {
+        let removed = NESTED_RPC_SQL_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            stack
+                .iter()
+                .rposition(|&p| p == counter)
+                .map(|idx| stack.remove(idx))
+                .is_some()
+        });
+        if removed {
+            NESTED_RPC_SQL_DEPTH.set(depth - 1);
+        }
+    }
+}
+
+/// Record a statement string against the current thread's active RPC SQL
+/// counter if it passes [`should_count_rpc_sql`]. Used by the `sqlite3_trace_v2`
+/// callback and unit tests of `RpcProfileLayer`.
+pub fn record_rpc_sql_statement(sql: &[u8]) {
+    let Some(ptr) = ACTIVE_RPC_SQL_COUNTER.get() else {
+        return;
+    };
+    if !should_count_rpc_sql(sql) {
+        return;
+    }
+    // SAFETY: `enter_rpc_sql_counter` guarantees `ptr` stays alive until
+    // `exit_rpc_sql_counter` clears it on this thread.
+    unsafe {
+        (*ptr).fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn trim_ascii_start(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn starts_with_keyword_ci(bytes: &[u8], kw: &[u8]) -> bool {
+    if bytes.len() < kw.len() {
+        return false;
+    }
+    let (head, tail) = bytes.split_at(kw.len());
+    if !head.eq_ignore_ascii_case(kw) {
+        return false;
+    }
+    tail.first()
+        .is_none_or(|&b| b.is_ascii_whitespace() || b == b';')
+}
+
+/// Whether a statement observed by `sqlite3_trace_v2(SQLITE_TRACE_STMT)` counts
+/// toward the enclosing RPC's SQL statement budget.
+///
+/// Excludes:
+/// - `SQLite` trigger sub-programs (`-- ...`),
+/// - transaction control (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`),
+/// - connection-establishment PRAGMAs (`PRAGMA <setup> = ...`).
+///
+/// Handler-issued PRAGMAs such as `PRAGMA defer_foreign_keys = ON` or
+/// `PRAGMA wal_checkpoint(...)` still count.
+pub(crate) fn should_count_rpc_sql(sql: &[u8]) -> bool {
+    const CONNECT_PRAGMAS: &[&[u8]] = &[
+        b"journal_mode",
+        b"synchronous",
+        b"journal_size_limit",
+        b"cache_size",
+        b"temp_store",
+        b"foreign_keys",
+        b"query_only",
+        b"busy_timeout",
+        b"auto_vacuum",
+    ];
+    let s = trim_ascii_start(sql);
+    if s.is_empty() || s.starts_with(b"--") {
+        return false;
+    }
+    if starts_with_keyword_ci(s, b"BEGIN")
+        || starts_with_keyword_ci(s, b"COMMIT")
+        || starts_with_keyword_ci(s, b"ROLLBACK")
+        || starts_with_keyword_ci(s, b"SAVEPOINT")
+        || starts_with_keyword_ci(s, b"RELEASE")
+    {
+        return false;
+    }
+    if starts_with_keyword_ci(s, b"PRAGMA") {
+        let rest = trim_ascii_start(&s[6..]);
+        for pragma in CONNECT_PRAGMAS {
+            if rest.len() >= pragma.len() && rest[..pragma.len()].eq_ignore_ascii_case(pragma) {
+                let after = trim_ascii_start(&rest[pragma.len()..]);
+                if after.starts_with(b"=") {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Inspect at most `RPC_SQL_PREFIX_BYTES` bytes of a NUL-terminated C string
+/// and increment the current thread's active RPC SQL counter if it passes
+/// [`should_count_rpc_sql`], with zero heap allocations. Returns `true` when
+/// the statement was counted.
+///
+/// # Safety
+/// `text` must point to a NUL-terminated string.
+#[inline]
+unsafe fn record_rpc_sql_c(text: *const u8) -> bool {
+    const RPC_SQL_PREFIX_BYTES: usize = 64;
+    // Fast path: when no RPC dispatch span is active on this thread, avoid
+    // scanning the SQL text altogether.
+    let Some(ptr) = ACTIVE_RPC_SQL_COUNTER.get() else {
+        return false;
+    };
+    let mut len = 0;
+    // SAFETY: caller guarantees `text` is NUL-terminated; stop at NUL or cap.
+    while len < RPC_SQL_PREFIX_BYTES && unsafe { *text.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: first `len` bytes were just read.
+    let slice = unsafe { std::slice::from_raw_parts(text, len) };
+    if should_count_rpc_sql(slice) {
+        // SAFETY: `ptr` is valid while active on this thread.
+        unsafe {
+            (*ptr).fetch_add(1, Ordering::Relaxed);
+        }
+        return true;
+    }
+    false
+}
 
 const SQL_BYTES: usize = 200;
 
@@ -80,6 +256,13 @@ struct Tracker {
     /// A close started. Still registered afterwards means `SQLite` refused
     /// it (a statement still open), so the connection stays open.
     closing: std::sync::atomic::AtomicBool,
+    /// Raw `sqlite3_stmt*` currently counted for the active RPC dispatch (0
+    /// when idle). `SQLite` fires `SQLITE_TRACE_STMT` again with the same
+    /// statement handle and parent SQL text for every foreign-key `OP_Program`
+    /// cascade subprogram; clearing this on `SQLITE_TRACE_PROFILE` avoids
+    /// charging FK cascades as separate top-level statements while still
+    /// counting subsequent executions of the same cached statement.
+    active_rpc_stmt: AtomicUsize,
 }
 
 /// Client data whose destructor `SQLite` runs once it commits to closing.
@@ -131,6 +314,7 @@ pub(crate) async fn install(
         connected: Instant::now(),
         opener: Mutex::default(),
         closing: std::sync::atomic::AtomicBool::new(false),
+        active_rpc_stmt: AtomicUsize::new(0),
     });
     if let Ok(mut registry) = registry().lock() {
         registry.insert(db as usize, tracker.clone());
@@ -142,7 +326,7 @@ pub(crate) async fn install(
     let installed = unsafe {
         ffi::sqlite3_trace_v2(
             db,
-            ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_CLOSE,
+            ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_PROFILE | ffi::SQLITE_TRACE_CLOSE,
             Some(trace),
             ctx.cast_mut().cast::<c_void>(),
         ) == ffi::SQLITE_OK
@@ -389,6 +573,20 @@ unsafe extern "C" fn trace(
             // and `x` its SQL text, both valid for this call; `ctx` holds a
             // tracker reference until SQLITE_TRACE_CLOSE.
             unsafe {
+                // Count RPC SQL statements before the txn_state early return so
+                // statements inside an open transaction are counted too.
+                // Deduplicate foreign-key `OP_Program` cascade subprograms,
+                // which re-enter `SQLITE_TRACE_STMT` with the same statement
+                // handle `p` until `SQLITE_TRACE_PROFILE` clears it.
+                let stmt_addr = p as usize;
+                if (*tracker).active_rpc_stmt.load(Ordering::Relaxed) != stmt_addr
+                    && record_rpc_sql_c(x.cast_const().cast::<u8>())
+                {
+                    (*tracker)
+                        .active_rpc_stmt
+                        .store(stmt_addr, Ordering::Relaxed);
+                }
+
                 let db = ffi::sqlite3_db_handle(p.cast::<ffi::sqlite3_stmt>());
                 // A statement started with a read already open cannot have
                 // opened it; triggers ("-- " text) always run inside one.
@@ -409,6 +607,15 @@ unsafe extern "C" fn trace(
                 }
             }
         }
+        ffi::SQLITE_TRACE_PROFILE => {
+            // SAFETY: `ctx` stays valid until `release` runs, after this.
+            let stmt_addr = p as usize;
+            unsafe {
+                if (*tracker).active_rpc_stmt.load(Ordering::Relaxed) == stmt_addr {
+                    (*tracker).active_rpc_stmt.store(0, Ordering::Relaxed);
+                }
+            }
+        }
         ffi::SQLITE_TRACE_CLOSE => {
             // SAFETY: `ctx` stays valid until `release` runs, after this.
             // SQLite fires this before it decides whether the close can
@@ -422,4 +629,97 @@ unsafe extern "C" fn trace(
         _ => {}
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_count_rpc_sql_excludes_triggers_txn_control_and_connect_pragmas() {
+        for excluded in [
+            b"-- trigger_update_bytes".as_slice(),
+            b"  -- trigger_name",
+            b"BEGIN",
+            b"BEGIN IMMEDIATE",
+            b"begin deferred;",
+            b"COMMIT",
+            b"COMMIT TRANSACTION",
+            b"ROLLBACK",
+            b"ROLLBACK TO sp1",
+            b"SAVEPOINT sp1",
+            b"RELEASE SAVEPOINT sp1",
+            b"PRAGMA journal_mode = WAL",
+            b"PRAGMA synchronous = NORMAL",
+            b"PRAGMA journal_size_limit = 67108864",
+            b"PRAGMA cache_size = -16000",
+            b"PRAGMA temp_store = MEMORY",
+            b"PRAGMA foreign_keys = ON",
+            b"PRAGMA query_only = ON",
+            b"PRAGMA busy_timeout = 5000",
+            b"PRAGMA auto_vacuum = INCREMENTAL",
+            b"   ",
+            b"",
+        ] {
+            assert!(
+                !should_count_rpc_sql(excluded),
+                "expected excluded: {}",
+                String::from_utf8_lossy(excluded)
+            );
+        }
+
+        for included in [
+            b"SELECT 1".as_slice(),
+            b"INSERT INTO note VALUES (1)",
+            b"UPDATE agent_session SET status = 'idle'",
+            b"DELETE FROM tracked_changes WHERE id = ?",
+            b"PRAGMA defer_foreign_keys = ON",
+            b"PRAGMA wal_checkpoint(PASSIVE)",
+            b"PRAGMA optimize",
+            b"PRAGMA auto_vacuum",
+            b"PRAGMA freelist_count",
+            b"WITH cte AS (SELECT 1) SELECT * FROM cte",
+        ] {
+            assert!(
+                should_count_rpc_sql(included),
+                "expected included: {}",
+                String::from_utf8_lossy(included)
+            );
+        }
+    }
+
+    #[test]
+    fn nested_and_out_of_order_rpc_sql_counters_restore_cleanly() {
+        let outer = AtomicU64::new(0);
+        let inner = AtomicU64::new(0);
+
+        record_rpc_sql_statement(b"SELECT 1");
+        assert_eq!(outer.load(Ordering::Relaxed), 0);
+
+        // SAFETY: `outer` and `inner` outlive the enter/exit pairs below.
+        unsafe {
+            enter_rpc_sql_counter(&raw const outer);
+            record_rpc_sql_statement(b"SELECT 1");
+            record_rpc_sql_statement(b"BEGIN");
+            enter_rpc_sql_counter(&raw const inner);
+            record_rpc_sql_statement(b"SELECT 2");
+            exit_rpc_sql_counter(&raw const inner);
+            record_rpc_sql_statement(b"SELECT 3");
+            exit_rpc_sql_counter(&raw const outer);
+        }
+        assert_eq!(outer.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.load(Ordering::Relaxed), 1);
+
+        // Out-of-order exit: outer exits while inner is still active.
+        unsafe {
+            enter_rpc_sql_counter(&raw const outer);
+            enter_rpc_sql_counter(&raw const inner);
+            exit_rpc_sql_counter(&raw const outer);
+            record_rpc_sql_statement(b"SELECT 4");
+            exit_rpc_sql_counter(&raw const inner);
+            record_rpc_sql_statement(b"SELECT 5");
+        }
+        assert_eq!(outer.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.load(Ordering::Relaxed), 2);
+    }
 }
