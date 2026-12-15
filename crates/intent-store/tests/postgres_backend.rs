@@ -120,6 +120,8 @@ mod script_monitors;
 mod scripts;
 #[path = "postgres_backend/self_fence.rs"]
 mod self_fence;
+#[path = "postgres_backend/server_process.rs"]
+mod server_process;
 #[path = "postgres_backend/settings.rs"]
 mod settings;
 #[path = "postgres_backend/task_projection.rs"]

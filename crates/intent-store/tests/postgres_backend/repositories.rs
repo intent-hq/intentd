@@ -880,7 +880,16 @@ async fn the_schema_file_columns_match_the_migrated_database() {
     for (table, column) in rows {
         live.entry(table).or_default().insert(column);
     }
-    live.retain(|_, columns| columns.contains("tenant_id"));
-    assert!(live.len() > 50, "found only {} tenant tables", live.len());
+    // `intent_schema_migrations` is created by `postgres::migrate`, not by the
+    // schema files; every other table (tenant tables and cluster-scoped tables
+    // such as `server_process`) must match `postgres_schema::table_columns()`.
+    live.remove("intent_schema_migrations");
+    assert!(
+        live.values()
+            .filter(|columns| columns.contains("tenant_id"))
+            .count()
+            > 50,
+        "found too few tenant tables"
+    );
     assert_eq!(postgres_schema::table_columns(), live);
 }

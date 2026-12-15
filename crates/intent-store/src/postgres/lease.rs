@@ -747,6 +747,29 @@ impl crate::Store {
         .await
     }
 
+    /// The instance id currently holding `tenant`'s live lease (claimed, not
+    /// released, and not expired by the database clock), or `None`.
+    ///
+    /// Runs a single-shard read on `tenant`'s shard without opening a full
+    /// store or claiming anything; used as step 1 of the router's two-step
+    /// holder lookup ([`super::server_process::live_tenant_holder_process`]).
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` when no pool connection comes free;
+    /// `Error::Internal` when the statement fails.
+    pub async fn postgres_lease_holder(pool: PgPool, tenant: TenantId) -> Result<Option<String>> {
+        let key = super::tenant_registry::tenant_key(&pool, &tenant);
+        PgStore::for_key(
+            pool,
+            tenant,
+            PostgresOptions::default(),
+            key,
+            super::WriteRole::Unclaimed,
+        )
+        .live_lease_holder()
+        .await
+    }
+
     /// The orchestrator's startup open: [`Self::open_postgres`] that claims
     /// the tenant for this process as `instance` (for `ttl`) after the
     /// schema gate and before anything else writes (provisioning, then every

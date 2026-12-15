@@ -84,10 +84,17 @@ fn src() -> PathBuf {
 }
 
 /// Tables that belong to the schema rather than a tenant, with why.
-const NON_TENANT_TABLES: &[(&str, &str)] = &[(
-    "intent_schema_migrations",
-    "applied-migration ledger written by postgres::migrate, one per schema",
-)];
+const NON_TENANT_TABLES: &[(&str, &str)] = &[
+    (
+        "intent_schema_migrations",
+        "applied-migration ledger written by postgres::migrate, one per schema",
+    ),
+    (
+        "server_process",
+        "cluster-scoped registry of live intentd-server processes on Neki's default shard group, \
+         queried in a separate single-shard step after resolving the tenant lease holder",
+    ),
+];
 
 fn non_tenant_tables() -> Vec<&'static str> {
     NON_TENANT_TABLES.iter().map(|(t, _)| *t).collect()
