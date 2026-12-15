@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.467] - 2026-12-15
+
+### ⚡ Performance
+
+- *(services)* Short-circuit local attachment reads on orchestrator ([#4469](https://github.com/intent-hq/intentd/pull/4469))
+
+
 ## [0.11.466] - 2026-12-15
 
 ### 🐛 Bug Fixes
