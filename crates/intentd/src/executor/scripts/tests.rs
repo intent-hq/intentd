@@ -628,7 +628,7 @@ async fn a_stop_before_a_held_start_cancels_it() {
     let mut f = fixture().await;
     let agent = AgentId::new();
     let cmd = start(&agent, "p1", "echo ran > ran.txt");
-    f.scripts.reserve(&cmd);
+    f.scripts.reserve(&cmd, GEN);
     f.scripts.stop(&f.link, &process(&agent, "p1"));
     f.scripts.start(&f.link, GEN, Some(checkout(&f)), cmd).await;
     let seen = until_exited(&mut f.head, "p1").await;
@@ -642,7 +642,7 @@ async fn a_stop_before_a_held_start_cancels_it() {
 
     // A held start nothing stopped runs as usual.
     let cmd = start(&agent, "p2", "exit 0");
-    f.scripts.reserve(&cmd);
+    f.scripts.reserve(&cmd, GEN);
     f.scripts.start(&f.link, GEN, Some(checkout(&f)), cmd).await;
     assert_eq!(
         until_exited(&mut f.head, "p2")
@@ -652,4 +652,50 @@ async fn a_stop_before_a_held_start_cancels_it() {
             .exit_code,
         Some(0)
     );
+}
+
+/// `stop_agent` and `stop_binding` cancel reserved starts waiting for checkout
+/// lookup without blocking on them, so nothing spawns when `start` runs later.
+#[tokio::test]
+async fn stop_agent_and_stop_binding_cancel_reserved_starts() {
+    let mut f = fixture().await;
+    let agent = AgentId::new();
+    let other_gen = NodeCounter(GEN.0 + 1);
+
+    let cmd = start(&agent, "p-agent", "echo ran > agent.txt");
+    f.scripts.reserve(&cmd, GEN);
+    assert!(f.scripts.stop_agent(&agent).await);
+    f.scripts.start(&f.link, GEN, Some(checkout(&f)), cmd).await;
+    let seen = until_exited(&mut f.head, "p-agent").await;
+    assert_eq!(seen.pid, None, "{seen:?}");
+    assert!(seen
+        .exited
+        .unwrap()
+        .error
+        .is_some_and(|e| e.starts_with("node-script-not-running")));
+    assert!(!f.checkout.join("agent.txt").exists());
+
+    let cmd_old = start(&agent, "p-old-gen", "echo ran > old.txt");
+    let cmd_new = start(&agent, "p-new-gen", "exit 0");
+    f.scripts.reserve(&cmd_old, GEN);
+    f.scripts.reserve(&cmd_new, other_gen);
+    f.scripts.stop_binding(GEN).await;
+
+    f.scripts
+        .start(&f.link, GEN, Some(checkout(&f)), cmd_old)
+        .await;
+    let old_seen = until_exited(&mut f.head, "p-old-gen").await;
+    assert_eq!(old_seen.pid, None, "{old_seen:?}");
+    assert!(old_seen
+        .exited
+        .unwrap()
+        .error
+        .is_some_and(|e| e.starts_with("node-script-not-running")));
+    assert!(!f.checkout.join("old.txt").exists());
+
+    f.scripts
+        .start(&f.link, other_gen, Some(checkout(&f)), cmd_new)
+        .await;
+    let new_seen = until_exited(&mut f.head, "p-new-gen").await;
+    assert_eq!(new_seen.exited.unwrap().exit_code, Some(0));
 }

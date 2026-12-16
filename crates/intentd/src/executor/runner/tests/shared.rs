@@ -645,3 +645,129 @@ async fn a_stopped_home_sharers_script_blocks_idle_purge_and_ends_on_home_stop()
     );
     assert!(!checkout.exists(), "home checkout was removed");
 }
+
+/// A final stop arriving while a home-sharing agent's script is waiting for
+/// its leased home to reopen cancels the pending start, finishes promptly
+/// without waiting for the reopen, and prevents any late process from spawning
+/// once the home reopens.
+#[cfg(unix)]
+#[tokio::test]
+async fn final_stop_while_home_agent_script_waits_for_reopen_cancels_start() {
+    use intent_core::node_link::{
+        CheckoutOf, FinalPush, HomeOpen, HomeOpenOutcome, HomeRef, LinkFrame, LinkId,
+        PreparedCheckout, ScriptStartCommand, StopOutcome,
+    };
+    use intent_transport::node_link::LinkEvent;
+
+    let Some(h) = harness(1, &[]) else { return };
+    let ws = WorkspaceId::from("ws-1");
+    let home_id = intent_core::HomeId::from("home-reopen-final-stop");
+    let home_ref = HomeRef {
+        workspace_id: ws.clone(),
+        home_id: home_id.clone(),
+    };
+    let reply = h
+        .runner
+        .home_open(HomeOpen {
+            request_id: LinkId::new_v4(),
+            workspace_id: ws.clone(),
+            home_id: home_id.clone(),
+            base_commit: "base".into(),
+            repo_key: "repo".into(),
+            checkout: PreparedCheckout::default(),
+            restore: None,
+        })
+        .await;
+    assert_eq!(reply.outcome, HomeOpenOutcome::Ready, "{reply:?}");
+    let opened = h.runner.leased_home(&ws, &home_id).expect("home opened");
+    let mut setup_done = opened.setup_done.subscribe();
+    let _ = setup_done.wait_for(|done| *done).await;
+    let checkout = opened.worktree.clone();
+
+    let agent = AgentId::from("a-home-reopen");
+    let mut cmd = launch(&agent.0);
+    cmd.workspace_id = ws.clone();
+    cmd.checkout_of = Some(CheckoutOf::Home(home_ref.clone()));
+    h.runner.launch(cmd).await;
+    wait_for(&h.runner, "home agent started", started(&agent.0)).await;
+    h.runner.stop(&agent).wait().await.unwrap();
+
+    // Mark the home leased-but-unopened so script_start takes the async reopen
+    // path, and hold `home_opens` to pause the reopen deterministically.
+    lock(&h.runner.inner.homes).open.remove(&home_id);
+    assert!(
+        !h.runner.home_run_checkout_now(&home_ref),
+        "home must require async reopen"
+    );
+    let hold_open = h.runner.inner.home_opens.lock().await;
+
+    let link_dir = tempfile::tempdir().unwrap();
+    let (link, mut head, _served) = crate::executor::test_link::bound_link(link_dir.path()).await;
+
+    h.runner
+        .script_start(
+            &link,
+            intent_core::nodes::NodeCounter(1),
+            ScriptStartCommand {
+                owner: agent.clone().into(),
+                script_id: "s1".into(),
+                spawn_id: "spawn-reopen".into(),
+                command: "echo ran > ran.txt".into(),
+                mode: intent_core::ScriptMode::Command,
+                cwd: None,
+                env: vec![],
+            },
+        )
+        .await;
+    assert!(
+        h.runner.inner.scripts.has_agent(&agent),
+        "script start must be reserved while waiting for reopen"
+    );
+
+    // Final stop cancels the pending start without blocking on `home_opens`.
+    let final_outcome = tokio::time::timeout(wait(), h.runner.final_stop(&agent))
+        .await
+        .expect("final_stop blocked on home reopen");
+    assert_eq!(
+        final_outcome,
+        Some((StopOutcome::NotRunning, FinalPush::Skipped))
+    );
+
+    // Release the reopen lock: the continuation must refuse and spawn nothing.
+    drop(hold_open);
+    let exited = loop {
+        match tokio::time::timeout(wait(), head.events.recv())
+            .await
+            .expect("timed out waiting for cancelled scriptExited")
+            .expect("link closed")
+        {
+            LinkEvent::Frame(LinkFrame::ScriptStarted(started))
+                if started.spawn_id == "spawn-reopen" =>
+            {
+                panic!("script started after final_stop: {started:?}");
+            }
+            LinkEvent::Frame(LinkFrame::ScriptExited(exited))
+                if exited.spawn_id == "spawn-reopen" =>
+            {
+                break exited;
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(exited.exit_code, None, "{exited:?}");
+    assert!(
+        exited
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("node-script-not-running")),
+        "{exited:?}"
+    );
+    assert!(
+        !checkout.join("ran.txt").exists(),
+        "cancelled script must not execute in the home checkout"
+    );
+    assert!(
+        !h.runner.inner.scripts.has_agent(&agent),
+        "no pending or running script may remain after cancellation"
+    );
+}

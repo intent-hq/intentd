@@ -124,10 +124,35 @@ pub(super) struct ScriptProcesses {
     /// Set by [`Self::stop_all`]: the machine is shutting down, so no new
     /// process starts.
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
-    /// Starts waiting for their checkout (a home being reopened), each
-    /// `true` once a `scriptStop` for it came: the start then answers that
-    /// stop instead of spawning.
-    pending: Arc<Mutex<HashMap<Key, bool>>>,
+    /// Starts waiting for their checkout (a home being reopened): a `scriptStop`
+    /// or `stop_agent` / `stop_home` / `stop_binding` / `stop_all` cancels them
+    /// before spawn, or waits for teardown if the spawn is already in flight.
+    pending: Arc<Mutex<HashMap<Key, Pending>>>,
+}
+
+struct Pending {
+    generation: NodeCounter,
+    cancelled: bool,
+    spawning: bool,
+    settled_tx: tokio::sync::watch::Sender<bool>,
+    settled_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Removes a reserved `pending` entry and notifies any stop waiting on an
+/// in-flight spawn when `start` returns early before recording the process.
+struct PendingGuard {
+    pending: Arc<Mutex<HashMap<Key, Pending>>>,
+    key: Option<Key>,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            if let Some(entry) = lock(&self.pending).remove(&key) {
+                entry.settled_tx.send_replace(true);
+            }
+        }
+    }
 }
 
 /// Removes a kill's entry from [`ScriptProcesses::kills`] when its task
@@ -202,11 +227,19 @@ impl ScriptProcesses {
     }
 
     /// Hold `command`'s start while its checkout is looked up off the
-    /// link's frame gate: a `scriptStop` meanwhile cancels it.
-    pub(super) fn reserve(&self, command: &ScriptStartCommand) {
+    /// link's frame gate: a `scriptStop` or stop of its owner/binding
+    /// meanwhile cancels it.
+    pub(super) fn reserve(&self, command: &ScriptStartCommand, generation: NodeCounter) {
+        let (settled_tx, settled_rx) = tokio::sync::watch::channel(false);
         lock(&self.pending).insert(
             key(&command.owner, &command.script_id, &command.spawn_id),
-            false,
+            Pending {
+                generation,
+                cancelled: false,
+                spawning: false,
+                settled_tx,
+                settled_rx,
+            },
         );
     }
 
@@ -224,12 +257,32 @@ impl ScriptProcesses {
         let key = key(&command.owner, &command.script_id, &command.spawn_id);
         let refuse =
             |code: &str, detail: &str| exited(&key, None, Some(format!("{code}: {detail}")));
-        if lock(&self.pending).remove(&key) == Some(true) {
+        let (was_pending, cancelled) = {
+            let mut pending = lock(&self.pending);
+            match pending.get_mut(&key) {
+                Some(entry) if entry.cancelled => {
+                    if let Some(entry) = pending.remove(&key) {
+                        entry.settled_tx.send_replace(true);
+                    }
+                    (false, true)
+                }
+                Some(entry) => {
+                    entry.spawning = true;
+                    (true, false)
+                }
+                None => (false, false),
+            }
+        };
+        if cancelled {
             let _ = link
                 .send(&refuse(NOT_RUNNING, "stopped before it started"))
                 .await;
             return;
         }
+        let mut pending_guard = PendingGuard {
+            pending: self.pending.clone(),
+            key: was_pending.then(|| key.clone()),
+        };
         if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
             let _ = link
                 .send(&refuse(START_FAILED, "the machine is shutting down"))
@@ -291,19 +344,36 @@ impl ScriptProcesses {
             }
         };
         let (reaped_tx, reaped) = tokio::sync::watch::channel(false);
-        lock(&self.running).insert(
-            key.clone(),
-            Process {
-                pty_id,
-                generation,
-                mode: command.mode,
-                reaped,
-            },
-        );
-        // A shutdown that began after the check above may have taken its
-        // list before this process was recorded: end it here, so none
-        // outlives the shutdown. Its reaper reports the exit.
-        if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+        let (cancelled_while_spawning, pending_settled) = {
+            let mut running = lock(&self.running);
+            let entry = pending_guard
+                .key
+                .take()
+                .and_then(|key| lock(&self.pending).remove(&key));
+            running.insert(
+                key.clone(),
+                Process {
+                    pty_id,
+                    generation,
+                    mode: command.mode,
+                    reaped,
+                },
+            );
+            match entry {
+                Some(entry) if entry.cancelled => (true, Some(entry.settled_tx)),
+                Some(entry) => {
+                    entry.settled_tx.send_replace(true);
+                    (false, None)
+                }
+                None => (false, None),
+            }
+        };
+        // A stop or shutdown that began while the process was spawning may
+        // have taken its running list before this process was recorded: end
+        // it here, so none outlives the stop. Its reaper reports the exit and
+        // signals `pending_settled`.
+        if cancelled_while_spawning || self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
+        {
             drop(self.kill(&key, pty_id, generation));
         }
         let _ = link
@@ -317,7 +387,10 @@ impl ScriptProcesses {
         let this = self.clone();
         let link = link.clone();
         // caller-binding: allow — node-local script process supervision; the node has no service layer
-        tokio::spawn(async move { this.reap(link, key, pty_id, stream, reaped_tx).await });
+        tokio::spawn(async move {
+            this.reap(link, key, pty_id, stream, reaped_tx, pending_settled)
+                .await;
+        });
     }
 
     /// Wait for the process to exit, then report it.
@@ -328,6 +401,7 @@ impl ScriptProcesses {
         pty_id: PtyId,
         stream: Arc<Mutex<OutputStream>>,
         reaped: tokio::sync::watch::Sender<bool>,
+        pending_settled: Option<tokio::sync::watch::Sender<bool>>,
     ) {
         #[cfg(test)]
         if lock(&HELD_REAPS).contains(&key.0) {
@@ -355,6 +429,9 @@ impl ScriptProcesses {
         // The process is gone and recorded: a stop waiting on it goes ahead
         // without waiting for the output flush or the link.
         reaped.send_replace(true);
+        if let Some(settled) = pending_settled {
+            settled.send_replace(true);
+        }
         // Output loss is always reported, and before the exit.
         finish_output(&link, &stream).await;
         let frame = match exit {
@@ -383,8 +460,8 @@ impl ScriptProcesses {
     pub(super) fn stop(&self, link: &NodeLink, process: &ScriptProcessRef) {
         let key = key(&process.owner, &process.script_id, &process.spawn_id);
         // A start still waiting for its checkout answers this stop itself.
-        if let Some(cancelled) = lock(&self.pending).get_mut(&key) {
-            *cancelled = true;
+        if let Some(pending) = lock(&self.pending).get_mut(&key) {
+            pending.cancelled = true;
             return;
         }
         let found = lock(&self.running)
@@ -466,17 +543,31 @@ impl ScriptProcesses {
 
     /// Whether `agent_id` has any running or pending script process.
     pub(super) fn has_agent(&self, agent_id: &intent_core::AgentId) -> bool {
-        lock(&self.running)
+        let running = lock(&self.running);
+        let pending = lock(&self.pending);
+        running
             .keys()
-            .chain(lock(&self.pending).keys())
+            .chain(
+                pending
+                    .iter()
+                    .filter(|(_, p)| !p.cancelled || p.spawning)
+                    .map(|(k, _)| k),
+            )
             .any(|(owner, _, _)| matches!(owner, CheckoutOwner::Agent(id) if id == agent_id))
     }
 
     /// Whether `home_id` has any running or pending script process.
     pub(super) fn has_home(&self, home_id: &intent_core::HomeId) -> bool {
-        lock(&self.running)
+        let running = lock(&self.running);
+        let pending = lock(&self.pending);
+        running
             .keys()
-            .chain(lock(&self.pending).keys())
+            .chain(
+                pending
+                    .iter()
+                    .filter(|(_, p)| !p.cancelled || p.spawning)
+                    .map(|(k, _)| k),
+            )
             .any(|(owner, _, _)| matches!(owner, CheckoutOwner::Home(h) if &h.home_id == home_id))
     }
 
@@ -543,6 +634,17 @@ impl ScriptProcesses {
         let mut waits: Vec<tokio::sync::watch::Receiver<bool>> = Vec::new();
         let victims: Vec<(Key, PtyId, NodeCounter)> = {
             let running = lock(&self.running);
+            {
+                let mut pending = lock(&self.pending);
+                for (key, entry) in pending.iter_mut() {
+                    if matches(key, entry.generation) {
+                        entry.cancelled = true;
+                        if entry.spawning {
+                            waits.push(entry.settled_rx.clone());
+                        }
+                    }
+                }
+            }
             for (key, p) in running.iter() {
                 if matches(key, p.generation) {
                     waits.push(p.reaped.clone());

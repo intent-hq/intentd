@@ -2138,6 +2138,31 @@ impl Runner {
         })
     }
 
+    /// Resolve the checkout target for an agent's `scriptStart`: its workspace
+    /// home when it shares one, its checkout owner for a per-agent checkout,
+    /// or `(None, None)` when the agent or checkout owner has ended or is
+    /// finalizing.
+    fn agent_script_target(
+        &self,
+        agent_id: &AgentId,
+    ) -> (Option<intent_core::node_link::HomeRef>, Option<AgentId>) {
+        if lock(&self.inner.head_session).ended.contains(agent_id) {
+            return (None, None);
+        }
+        let state = lock(&self.inner.state);
+        if state.finalizing.contains_key(agent_id) {
+            return (None, None);
+        }
+        let owner = state.checkout_owner(agent_id);
+        if state.finalizing.contains_key(&owner) {
+            return (None, None);
+        }
+        match state.agent_homes.get(&owner).cloned() {
+            Some(home) => (Some(home), None),
+            None => (None, Some(owner)),
+        }
+    }
+
     /// Start one process of a machine run for the link binding
     /// `generation`, in the agent's checkout (or the workspace home checkout
     /// it shares) when it has one here, or of a home run (nodeProtocol 19),
@@ -2151,16 +2176,7 @@ impl Runner {
         let (home, agent_owner) = match &command.owner {
             intent_core::node_link::CheckoutOwner::Home(home) => (Some(home.clone()), None),
             intent_core::node_link::CheckoutOwner::Agent(agent_id) => {
-                if lock(&self.inner.head_session).ended.contains(agent_id) {
-                    (None, None)
-                } else {
-                    let state = lock(&self.inner.state);
-                    let owner = state.checkout_owner(agent_id);
-                    match state.agent_homes.get(&owner).cloned() {
-                        Some(home) => (Some(home), None),
-                        None => (None, Some(owner)),
-                    }
-                }
+                self.agent_script_target(agent_id)
             }
         };
         let checkout = if let Some(home) = home {
@@ -2168,12 +2184,17 @@ impl Runner {
                 // A home not reopened since a restart is reopened on
                 // its own task, so no other frame waits on the link's
                 // gate meanwhile.
-                self.inner.scripts.reserve(&command);
+                self.inner.scripts.reserve(&command, generation);
                 let runner = self.clone();
                 let link = link.clone();
                 // caller-binding: allow — node-local start of one script after its home is reopened
                 tokio::spawn(async move {
-                    let checkout = runner.home_run_checkout(&home).await;
+                    let mut checkout = runner.home_run_checkout(&home).await;
+                    if let intent_core::node_link::CheckoutOwner::Agent(agent_id) = &command.owner {
+                        if runner.agent_script_target(agent_id).0.as_ref() != Some(&home) {
+                            checkout = None;
+                        }
+                    }
                     runner
                         .inner
                         .scripts
@@ -4815,6 +4836,9 @@ impl Runner {
                         .final_stop
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
+                // The agent ends for good: its secrets go first, and any put or
+                // scriptStart still on its way is refused immediately.
+                self.end_secrets(agent_id);
                 let runner = self.clone();
                 let agent_id = agent_id.clone();
                 // caller-binding: allow — node-local final-stop cleanup that every repeat joins
@@ -4828,9 +4852,6 @@ impl Runner {
                         finished,
                         result: None,
                     };
-                    // The agent ends for good: its secrets go first, and a
-                    // put still on its way is refused.
-                    runner.end_secrets(&agent_id);
                     // The agent's script runs end first, so nothing still
                     // writes to its checkout while it is pushed and removed.
                     if !runner.inner.scripts.stop_agent(&agent_id).await {
