@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.486] - 2026-12-16
+
+### 🚀 Features
+
+- *(server)* Forward streams and /internal/tunnel over ServerPeerMtls (P3b) ([#4527](https://github.com/intent-hq/intentd/pull/4527))
+
+
 ## [0.11.485] - 2026-12-16
 
 ### 🚀 Features
