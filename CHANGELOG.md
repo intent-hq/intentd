@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.477] - 2026-12-16
+
+### ⚡ Performance
+
+- Reuse repo handle in build_diffs and optimize search binary/ASCII paths ([#4494](https://github.com/intent-hq/intentd/pull/4494))
+
+
 ## [0.11.476] - 2026-12-16
 
 ### ⚙️ Miscellaneous Tasks
