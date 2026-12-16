@@ -14146,7 +14146,7 @@ async fn create_rejects_when_parent_at_max_depth() {
 /// guard: setting `0` blocks depth-0 delegation across create/delegate/batch/
 /// wakeOrCreate while parentless user-created agents stay allowed, and raising
 /// to `3` lets depth-2 parents delegate while blocking depth-3 parents.
-#[tokio::test]
+#[intent_test_macros::daemon_test]
 async fn delegation_depth_guards_honor_live_setting() {
     let (_t, svc, ws) = setup().await;
     let task_note = svc
