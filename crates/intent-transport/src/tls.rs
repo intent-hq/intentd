@@ -148,8 +148,176 @@ pub fn build_server_tls_config(tls: &TlsCertificate) -> Result<Arc<rustls::Serve
     Ok(Arc::new(config))
 }
 
+/// URI SAN required on `intentd-router` client certificates authenticating on
+/// `intentd-server`'s internal mTLS port.
+pub const PEER_ROLE_ROUTER_URI: &str = "urn:intent:peer:router";
+
+/// URI SAN required on `intentd-server` peer certificates authenticating on
+/// another `intentd-server`'s internal mTLS port (`/internal/forward`).
+pub const PEER_ROLE_SERVER_URI: &str = "urn:intent:peer:server";
+
+/// Peer class identified by a verified client certificate's positive role SAN
+/// on `intentd-server`'s internal mTLS port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InternalPeerRole {
+    /// Edge router (`urn:intent:peer:router`): allowed on `/ws`, `/tunnel`, `/invite`;
+    /// refused (`403`) on `/internal/*`.
+    Router,
+    /// Server peer (`urn:intent:peer:server`): allowed on `/internal/forward`;
+    /// refused (`403`) on client endpoints.
+    Server,
+}
+
+/// Inspect a DER-encoded X.509 leaf certificate and return its positive peer
+/// role from the Subject Alternative Name URI extension.
+///
+/// Returns `None` if the certificate cannot be parsed, carries neither
+/// [`PEER_ROLE_ROUTER_URI`] nor [`PEER_ROLE_SERVER_URI`], or carries both.
+#[must_use]
+pub fn classify_internal_peer_cert(leaf_der: &[u8]) -> Option<InternalPeerRole> {
+    use x509_parser::extensions::GeneralName;
+
+    let (_, cert) = X509Certificate::from_der(leaf_der).ok()?;
+    let san = cert.subject_alternative_name().ok()??;
+    let mut has_router = false;
+    let mut has_server = false;
+    for name in &san.value.general_names {
+        if let GeneralName::URI(uri) = name {
+            if *uri == PEER_ROLE_ROUTER_URI {
+                has_router = true;
+            } else if *uri == PEER_ROLE_SERVER_URI {
+                has_server = true;
+            }
+        }
+    }
+    match (has_router, has_server) {
+        (true, false) => Some(InternalPeerRole::Router),
+        (false, true) => Some(InternalPeerRole::Server),
+        _ => None,
+    }
+}
+
+/// Inspect the first leaf certificate in a PEM string and return its positive
+/// [`InternalPeerRole`], or `None` if parsing fails or no unique role SAN is present.
+#[must_use]
+pub fn classify_internal_peer_cert_pem(cert_pem: &str) -> Option<InternalPeerRole> {
+    let certs = parse_certs_pem(cert_pem).ok()?;
+    classify_internal_peer_cert(certs.first()?.as_ref())
+}
+
+#[derive(Debug)]
+struct MissingPeerRoleSanError;
+
+impl std::fmt::Display for MissingPeerRoleSanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "internal mTLS client certificate must carry exactly one positive role URI SAN \
+             ({PEER_ROLE_ROUTER_URI} or {PEER_ROLE_SERVER_URI})"
+        )
+    }
+}
+
+impl std::error::Error for MissingPeerRoleSanError {}
+
+#[derive(Debug)]
+struct RoleCheckingClientVerifier {
+    router_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    server_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    subjects: Vec<rustls::DistinguishedName>,
+}
+
+impl RoleCheckingClientVerifier {
+    fn new(
+        router_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+        server_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    ) -> Self {
+        let mut subjects = router_verifier.root_hint_subjects().to_vec();
+        for subject in server_verifier.root_hint_subjects() {
+            if !subjects.iter().any(|s| s.as_ref() == subject.as_ref()) {
+                subjects.push(subject.clone());
+            }
+        }
+        Self {
+            router_verifier,
+            server_verifier,
+            subjects,
+        }
+    }
+}
+
+impl rustls::server::danger::ClientCertVerifier for RoleCheckingClientVerifier {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &self.subjects
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: rustls_pki_types::UnixTime,
+    ) -> std::result::Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        match classify_internal_peer_cert(end_entity.as_ref()) {
+            Some(InternalPeerRole::Router) => {
+                self.router_verifier
+                    .verify_client_cert(end_entity, intermediates, now)
+            }
+            Some(InternalPeerRole::Server) => {
+                self.server_verifier
+                    .verify_client_cert(end_entity, intermediates, now)
+            }
+            None => Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Other(rustls::OtherError(Arc::new(
+                    MissingPeerRoleSanError,
+                ))),
+            )),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.router_verifier
+            .verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.router_verifier
+            .verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.router_verifier.supported_verify_schemes()
+    }
+}
+
+fn build_webpki_client_verifier(
+    ca_pem: &str,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>> {
+    let ca_certs = parse_certs_pem(ca_pem)?;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in ca_certs {
+        roots
+            .add(cert)
+            .map_err(|e| Error::Internal(format!("client CA certificate: {e}")))?;
+    }
+    rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+        .build()
+        .map_err(|e| Error::Internal(format!("mTLS client verifier: {e}")))
+}
+
 /// Build a rustls [`rustls::ServerConfig`] that requires a valid client
-/// certificate signed by `client_ca_pem` (mTLS for the router → server hop).
+/// certificate signed by `client_ca_pem` carrying a positive peer role SAN
+/// ([`PEER_ROLE_ROUTER_URI`] or [`PEER_ROLE_SERVER_URI`]).
 ///
 /// # Errors
 ///
@@ -159,22 +327,37 @@ pub fn build_mtls_server_tls_config(
     server_key_pem: &str,
     client_ca_pem: &str,
 ) -> Result<Arc<rustls::ServerConfig>> {
+    build_mtls_server_tls_config_with_peer_ca(server_cert_pem, server_key_pem, client_ca_pem, None)
+}
+
+/// Build a rustls [`rustls::ServerConfig`] for `intentd-server`'s internal mTLS
+/// port with positive peer role enforcement:
+/// - Router peers (`urn:intent:peer:router`) verify against `router_ca_pem`.
+/// - Server peers (`urn:intent:peer:server`) verify against `peer_ca_pem` when
+///   configured, otherwise against `router_ca_pem`.
+/// - Any CA-signed certificate without a unique positive role SAN is refused.
+///
+/// # Errors
+///
+/// Returns an error if any PEM is invalid or rejected by rustls.
+pub fn build_mtls_server_tls_config_with_peer_ca(
+    server_cert_pem: &str,
+    server_key_pem: &str,
+    router_ca_pem: &str,
+    peer_ca_pem: Option<&str>,
+) -> Result<Arc<rustls::ServerConfig>> {
     let certs = parse_certs_pem(server_cert_pem)?;
     let key = parse_key_pem(server_key_pem)?;
-    let ca_certs = parse_certs_pem(client_ca_pem)?;
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in ca_certs {
-        roots
-            .add(cert)
-            .map_err(|e| Error::Internal(format!("client CA certificate: {e}")))?;
-    }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-        Arc::new(roots),
-        provider.clone(),
-    )
-    .build()
-    .map_err(|e| Error::Internal(format!("mTLS client verifier: {e}")))?;
+    let router_verifier = build_webpki_client_verifier(router_ca_pem, provider.clone())?;
+    let server_verifier = match peer_ca_pem {
+        Some(ca) => build_webpki_client_verifier(ca, provider.clone())?,
+        None => router_verifier.clone(),
+    };
+    let verifier = Arc::new(RoleCheckingClientVerifier::new(
+        router_verifier,
+        server_verifier,
+    ));
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::Internal(format!("tls protocol versions: {e}")))?

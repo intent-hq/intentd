@@ -965,7 +965,7 @@ mod multi_tenant;
 pub use multi_tenant::{
     InternalMtlsConfig, MultiTenantListenConfig, MultiTenantListener, PublicRouterConfig,
     TenantMount, DEFAULT_TENANT_ENV, INTERNAL_BIND_ENV, INTERNAL_CA_ENV, INTERNAL_CERT_ENV,
-    INTERNAL_KEY_ENV, INTERNAL_PORT_ENV, PUBLIC_DOMAIN_ENV, PUBLIC_PORT_ENV,
+    INTERNAL_KEY_ENV, INTERNAL_PEER_CA_ENV, INTERNAL_PORT_ENV, PUBLIC_DOMAIN_ENV, PUBLIC_PORT_ENV,
 };
 
 #[cfg(test)]

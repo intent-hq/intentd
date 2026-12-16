@@ -30,8 +30,13 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use crate::forward::{
+    forwarding_from_env, handle_internal_forward_ws, ForwardTargetLookup, MountedForwardTarget,
+    FORWARDING_ENV, INTERNAL_FORWARD_PATH,
+};
 use intent_app::tenant::ClientConnections;
-use intent_core::WorkspaceApi;
+use intent_core::tenant_fence::TenantFence;
+use intent_core::{BoxFuture, WorkspaceApi};
 use intent_services::{EventBus, Services};
 use intent_transport::accept_backoff::{sleep_unless_shutdown, AcceptBackoff, AcceptFailure};
 use intent_transport::http_head::{
@@ -40,10 +45,11 @@ use intent_transport::http_head::{
 };
 use intent_transport::lifecycle::{bind_all, bind_listener, SKIPPED_ADDRESS_RETRY};
 use intent_transport::{
-    build_mtls_server_tls_config, build_server_tls_config, load_or_generate_cert, parse_bind,
-    AsyncTokenStore, ConnectionHook, HostEnvironment, OriginPolicy, PairingSnapshot,
+    build_mtls_server_tls_config_with_peer_ca, build_server_tls_config,
+    classify_internal_peer_cert, load_or_generate_cert, parse_bind, AsyncTokenStore,
+    ConnectionHook, HostEnvironment, InternalPeerRole, OriginPolicy, PairingSnapshot,
     PrimaryReverseRegistry, RpcLimiter, SecretTokenStore, ServerPairingInfo, SystemControl,
-    TlsCertificate, WsApiServer, WsOptions, ROUTER_PROTOCOL_VERSION,
+    TlsCertificate, WsApiServer, WsOptions, PEER_PROTOCOL_VERSION, ROUTER_PROTOCOL_VERSION,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -84,10 +90,16 @@ pub const INTERNAL_CERT_ENV: &str = "INTENTD_SERVER_INTERNAL_CERT";
 pub const INTERNAL_KEY_ENV: &str = "INTENTD_SERVER_INTERNAL_KEY";
 
 /// Path to the PEM cluster CA certificate used to verify `intentd-router`
-/// client certificates on the internal mTLS listener.
+/// client certificates (and `intentd-server` peer certificates when
+/// [`INTERNAL_PEER_CA_ENV`] is unset) on the internal mTLS listener.
 pub const INTERNAL_CA_ENV: &str = "INTENTD_SERVER_INTERNAL_CA";
 
-/// Configuration for the internal router-to-server mTLS listener.
+/// Optional path to a dedicated PEM CA certificate used to verify
+/// `intentd-server` peer certificates (`urn:intent:peer:server`) on the
+/// internal mTLS listener, cryptographically separating them from routers.
+pub const INTERNAL_PEER_CA_ENV: &str = "INTENTD_SERVER_PEER_CA";
+
+/// Configuration for the internal router-to-server and peer-to-peer mTLS listener.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InternalMtlsConfig {
     pub bind_addresses: Vec<IpAddr>,
@@ -95,6 +107,8 @@ pub struct InternalMtlsConfig {
     pub server_cert_pem: String,
     pub server_key_pem: String,
     pub client_ca_pem: String,
+    /// Optional dedicated CA for `urn:intent:peer:server` peers (`INTENTD_SERVER_PEER_CA`).
+    pub peer_ca_pem: Option<String>,
 }
 
 /// Public router addressing and tenant-selection configuration.
@@ -149,6 +163,9 @@ pub struct MultiTenantListenConfig {
     pub listen: ListenConfig,
     pub router: PublicRouterConfig,
     pub internal: Option<InternalMtlsConfig>,
+    /// Whether `/internal/forward` is mounted (`INTENTD_SERVER_FORWARDING=1`).
+    /// Off by default (`false`): when off, every hop kind gets `404` on `/internal/*`.
+    pub forwarding_enabled: bool,
 }
 
 impl MultiTenantListenConfig {
@@ -204,6 +221,7 @@ impl MultiTenantListenConfig {
             set(INTERNAL_CERT_ENV),
             set(INTERNAL_KEY_ENV),
             set(INTERNAL_CA_ENV),
+            set(INTERNAL_PEER_CA_ENV),
         ];
         let internal = if internal_vars.iter().any(Option::is_some) {
             let port_raw = internal_vars[0].as_deref().ok_or_else(|| {
@@ -232,16 +250,25 @@ impl MultiTenantListenConfig {
                 .map_err(|e| format!("{INTERNAL_KEY_ENV} ({key_path}): {e}"))?;
             let client_ca_pem = std::fs::read_to_string(ca_path.trim())
                 .map_err(|e| format!("{INTERNAL_CA_ENV} ({ca_path}): {e}"))?;
+            let peer_ca_pem = match set(INTERNAL_PEER_CA_ENV) {
+                Some(path) => Some(
+                    std::fs::read_to_string(path.trim())
+                        .map_err(|e| format!("{INTERNAL_PEER_CA_ENV} ({path}): {e}"))?,
+                ),
+                None => None,
+            };
             Some(InternalMtlsConfig {
                 bind_addresses,
                 port: internal_port,
                 server_cert_pem,
                 server_key_pem,
                 client_ca_pem,
+                peer_ca_pem,
             })
         } else {
             None
         };
+        let forwarding_enabled = forwarding_from_env(var(FORWARDING_ENV).as_deref())?;
 
         Ok(Self {
             listen,
@@ -252,6 +279,7 @@ impl MultiTenantListenConfig {
                 default_tenant,
             },
             internal,
+            forwarding_enabled,
         })
     }
 }
@@ -269,14 +297,22 @@ pub struct TenantMount<'a> {
     pub router_fingerprint: Option<String>,
 }
 
-/// Which listener accepted a connection.
+/// Which listener / peer class accepted a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HopKind {
-    /// Direct public client connection: never trusts forwarded headers.
+    /// Direct public client connection: never trusts forwarded headers;
+    /// refuses `/internal/*` with `404 Not Found`.
     Public,
-    /// Authenticated router-to-server mTLS hop: trusts `X-Intent-Tenant`,
-    /// `X-Forwarded-For`, and checks `X-Intent-Router-Protocol`.
+    /// Authenticated router-to-server mTLS hop (`urn:intent:peer:router`):
+    /// trusts `X-Intent-Tenant`, `X-Forwarded-For`, checks
+    /// `X-Intent-Router-Protocol`, and refuses `/internal/*` (`404` when
+    /// forwarding is off, `403` when on).
     RouterMtls,
+    /// Authenticated server-to-server mTLS hop (`urn:intent:peer:server`):
+    /// serves `/internal/forward` when `INTENTD_SERVER_FORWARDING=1` (checks
+    /// `X-Intent-Peer-Protocol` and `X-Intent-Peer-Instance`); returns `404`
+    /// on `/internal/*` when off, and `403` on non-`/internal/*` paths.
+    ServerPeerMtls,
 }
 
 impl HopKind {
@@ -284,9 +320,14 @@ impl HopKind {
         match self {
             Self::Public => "public",
             Self::RouterMtls => "router-mtls",
+            Self::ServerPeerMtls => "server-peer-mtls",
         }
     }
 }
+
+/// Async predicate validating that `X-Intent-Peer-Instance` names a live
+/// `server_process` row (injected by `intentd-server` when Postgres is active).
+pub type PeerInstanceValidator = Arc<dyn Fn(String) -> BoxFuture<'static, bool> + Send + Sync>;
 
 /// Per-tenant pairing provider wired to public router addressing.
 struct TenantPairing {
@@ -349,6 +390,7 @@ impl ServerPairingInfo for TenantPairing {
 /// State held for one mounted tenant inside [`MultiTenantListener`].
 struct MountedTenant {
     ws: Arc<WsApiServer>,
+    fence: Option<TenantFence>,
     reverse: Arc<PrimaryReverseRegistry>,
     guest_seats: Option<Arc<StoreGuestSeats>>,
     _guest_limits_follower: Option<AbortOnDrop>,
@@ -385,11 +427,26 @@ impl LocalSocket {
 /// Shared state read by accept loops on every inbound connection.
 struct SharedRouterState {
     router: PublicRouterConfig,
+    forwarding_enabled: bool,
     /// Currently bound public listener addresses (never includes internal mTLS
     /// addresses); updated when a skipped public address recovers.
     public_bound_addresses: Mutex<Vec<IpAddr>>,
     tenants: RwLock<HashMap<String, MountedTenant>>,
     last_client_ip: Mutex<Option<IpAddr>>,
+    peer_instance_validator: RwLock<Option<PeerInstanceValidator>>,
+}
+
+impl ForwardTargetLookup for SharedRouterState {
+    fn lookup_forward_target(&self, tenant_id: &str) -> Option<MountedForwardTarget> {
+        let map = self
+            .tenants
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(tenant_id).map(|slot| MountedForwardTarget {
+            ws: slot.ws.clone(),
+            fence: slot.fence.clone(),
+        })
+    }
 }
 
 impl SharedRouterState {
@@ -519,10 +576,11 @@ impl MultiTenantListener {
 
         let internal_bound = match &config.internal {
             Some(mtls) => {
-                let mtls_cfg = build_mtls_server_tls_config(
+                let mtls_cfg = build_mtls_server_tls_config_with_peer_ca(
                     &mtls.server_cert_pem,
                     &mtls.server_key_pem,
                     &mtls.client_ca_pem,
+                    mtls.peer_ca_pem.as_deref(),
                 )
                 .map_err(|e| format!("internal mTLS config: {e}"))?;
                 let ((listeners, skipped), port) = bind_all(&mtls.bind_addresses, mtls.port)
@@ -535,9 +593,11 @@ impl MultiTenantListener {
 
         let shared = Arc::new(SharedRouterState {
             router: config.router.clone(),
+            forwarding_enabled: config.forwarding_enabled,
             public_bound_addresses: Mutex::new(bound_addresses),
             tenants: RwLock::new(HashMap::new()),
             last_client_ip: Mutex::new(None),
+            peer_instance_validator: RwLock::new(None),
         });
 
         let handles = Arc::new(tokio::sync::Mutex::new(ListenerHandles::default()));
@@ -614,12 +674,37 @@ impl MultiTenantListener {
         })
     }
 
+    /// Install a validator for `X-Intent-Peer-Instance` headers on
+    /// `HopKind::ServerPeerMtls` connections (verifying the peer against live
+    /// `server_process` rows in Postgres).
+    pub fn set_peer_instance_validator(&self, validator: PeerInstanceValidator) {
+        *self
+            .shared
+            .peer_instance_validator
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(validator);
+    }
+
     /// Mount (or replace) `mount.tenant` on this listener.
     ///
     /// # Errors
     /// When the tenant's owner token, headless WS server, or local socket
     /// cannot be initialized.
     pub async fn mount_tenant(&self, mount: TenantMount<'_>) -> Result<(), String> {
+        self.mount_tenant_with_fence(mount, None).await
+    }
+
+    /// Mount (or replace) `mount.tenant` with an optional owned [`TenantFence`]
+    /// (for pre-dispatch `NotHolder` fencing on `/internal/forward`).
+    ///
+    /// # Errors
+    /// When the tenant's owner token, headless WS server, or local socket
+    /// cannot be initialized.
+    pub async fn mount_tenant_with_fence(
+        &self,
+        mount: TenantMount<'_>,
+        fence: Option<TenantFence>,
+    ) -> Result<(), String> {
         let tenant = mount.tenant.to_owned();
         let hook = ConnectionHook::new(Arc::new(TenantConnections(mount.connections.clone())));
         let limiter = RpcLimiter::new(mount.services.settings_registry().map_or(
@@ -744,6 +829,7 @@ impl MultiTenantListener {
 
         let slot = MountedTenant {
             ws,
+            fence,
             reverse: mount.reverse.clone(),
             guest_seats,
             _guest_limits_follower: guest_limits_follower,
@@ -968,12 +1054,34 @@ async fn accept_loop(
                         let res = match acceptor {
                             Some(acceptor) => match acceptor.accept(tcp).await {
                                 Ok(tls) => {
+                                    let effective_hop = if hop == HopKind::Public {
+                                        HopKind::Public
+                                    } else {
+                                        let peer_role = tls
+                                            .get_ref()
+                                            .1
+                                            .peer_certificates()
+                                            .and_then(|certs| certs.first())
+                                            .and_then(|leaf| {
+                                                classify_internal_peer_cert(leaf.as_ref())
+                                            });
+                                        match peer_role {
+                                            Some(InternalPeerRole::Router) => HopKind::RouterMtls,
+                                            Some(InternalPeerRole::Server) => {
+                                                HopKind::ServerPeerMtls
+                                            }
+                                            None => {
+                                                return;
+                                            }
+                                        }
+                                    };
                                     let sni = tls
                                         .get_ref()
                                         .1
                                         .server_name()
                                         .map(str::to_owned);
-                                    handle_connection(tls, peer_ip, sni, hop, shared).await
+                                    handle_connection(tls, peer_ip, sni, effective_hop, shared)
+                                        .await
                                 }
                                 Err(e) => Err(e),
                             },
@@ -1033,6 +1141,57 @@ where
     }
     if head.method.eq_ignore_ascii_case("GET") && head.path == "/ready" {
         return write_ready(&mut stream, &shared).await;
+    }
+
+    // When `INTENTD_SERVER_FORWARDING` is off (the default), `/internal/*` is
+    // not mounted: every hop kind gets `404 Not Found` so no new surface opens.
+    if !shared.forwarding_enabled && head.path.starts_with("/internal/") {
+        return reject(&mut stream, 404, "Not Found").await;
+    }
+
+    // Peer-class access matrix (P0 §2.1, §13.1):
+    // - Public: refuses `/internal/*` with `404 Not Found`.
+    // - RouterMtls: refuses `/internal/*` with `403 Forbidden`.
+    // - ServerPeerMtls: serves `/internal/forward` only; refuses everything else with `403`.
+    match hop {
+        HopKind::Public if head.path.starts_with("/internal/") => {
+            return reject(&mut stream, 404, "Not Found").await;
+        }
+        HopKind::RouterMtls if head.path.starts_with("/internal/") => {
+            return reject(&mut stream, 403, "Forbidden").await;
+        }
+        HopKind::ServerPeerMtls => {
+            if head.path != INTERNAL_FORWARD_PATH {
+                return reject(&mut stream, 403, "Forbidden").await;
+            }
+            let proto_ok = head
+                .peer_protocol
+                .as_deref()
+                .and_then(|v| v.parse::<u32>().ok())
+                == Some(PEER_PROTOCOL_VERSION);
+            if !proto_ok {
+                return reject(&mut stream, 426, "Upgrade Required").await;
+            }
+            let Some(peer_instance) = head.peer_instance.clone().filter(|s| !s.is_empty()) else {
+                return reject(&mut stream, 400, "Bad Request").await;
+            };
+            let validator = shared
+                .peer_instance_validator
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(validate) = validator {
+                if !validate(peer_instance.clone()).await {
+                    tracing::warn!(
+                        peer_instance = %peer_instance,
+                        "rejecting /internal/forward from unknown or expired server_process"
+                    );
+                    return reject(&mut stream, 403, "Forbidden").await;
+                }
+            }
+            return handle_internal_forward_ws(stream, head, peer_instance, shared).await;
+        }
+        HopKind::Public | HopKind::RouterMtls => {}
     }
 
     let (tenant, client_ip) =
@@ -1121,6 +1280,7 @@ fn resolve_tenant_and_client_ip(
             .map_err(intent_transport::http_head::TenantSelectionError::http_status)?;
             Ok((tenant, client_ip))
         }
+        HopKind::ServerPeerMtls => Err((403, "Forbidden")),
     }
 }
 
@@ -1181,9 +1341,11 @@ mod tests {
         let initial = vec![IpAddr::from([127, 0, 0, 1])];
         let shared = SharedRouterState {
             router: PublicRouterConfig::default(),
+            forwarding_enabled: false,
             public_bound_addresses: Mutex::new(initial.clone()),
             tenants: RwLock::new(HashMap::new()),
             last_client_ip: Mutex::new(None),
+            peer_instance_validator: RwLock::new(None),
         };
 
         // Mount snapshots `initial` (loopback only) and builds its headless server.
@@ -1211,6 +1373,7 @@ mod tests {
             "mid-race".to_owned(),
             MountedTenant {
                 ws: ws.clone(),
+                fence: None,
                 reverse,
                 guest_seats: None,
                 _guest_limits_follower: None,

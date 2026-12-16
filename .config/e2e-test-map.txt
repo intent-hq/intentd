@@ -274,3 +274,4 @@ crates/intent-services/src/pi_mcp_extension.ts        intentd::suite_e2e        
 crates/intent-transport/src/router.rs                 intent-app::payload_budget
 crates/intent-transport/src/events/fixtures/*         intentd::suite_wss_a_f         e2e_wss_egress_conflation
 crates/intent-services/src/codex_diagnostics/catalog_fixture.cjs intentd::suite_e2e e2e_doctor_codex
+crates/intentd/Cargo.toml                             intentd-server::server_forwarding_mux

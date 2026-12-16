@@ -121,17 +121,34 @@ impl MtlsFixture {
             let issuer = Issuer::new(params, key);
             (cert, issuer)
         };
-        let sign_leaf = |issuer: &Issuer<'_, KeyPair>, san: &str| {
-            let params = CertificateParams::new(vec![san.to_owned()]).unwrap();
+        let sign_leaf = |issuer: &Issuer<'_, KeyPair>, san: &str, role_uri: Option<&str>| {
+            let mut params = CertificateParams::new(vec![san.to_owned()]).unwrap();
+            if let Some(uri) = role_uri {
+                params
+                    .subject_alt_names
+                    .push(rcgen::SanType::URI(uri.try_into().unwrap()));
+            }
             let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
             let cert = params.signed_by(&key, issuer).unwrap();
             (cert.pem(), key.serialize_pem())
         };
         let (ca_cert, ca_issuer) = make_ca("Cluster CA");
         let (_rogue_ca, rogue_issuer) = make_ca("Rogue CA");
-        let (server_cert, server_key) = sign_leaf(&ca_issuer, "localhost");
-        let (router_cert, router_key) = sign_leaf(&ca_issuer, "router");
-        let (rogue_cert, rogue_key) = sign_leaf(&rogue_issuer, "rogue");
+        let (server_cert, server_key) = sign_leaf(
+            &ca_issuer,
+            "localhost",
+            Some(intent_transport::PEER_ROLE_SERVER_URI),
+        );
+        let (router_cert, router_key) = sign_leaf(
+            &ca_issuer,
+            "router",
+            Some(intent_transport::PEER_ROLE_ROUTER_URI),
+        );
+        let (rogue_cert, rogue_key) = sign_leaf(
+            &rogue_issuer,
+            "rogue",
+            Some(intent_transport::PEER_ROLE_ROUTER_URI),
+        );
         Self {
             ca_cert: ca_cert.pem(),
             server_cert,
@@ -150,6 +167,7 @@ impl MtlsFixture {
             server_cert_pem: self.server_cert.clone(),
             server_key_pem: self.server_key.clone(),
             client_ca_pem: self.ca_cert.clone(),
+            peer_ca_pem: None,
         }
     }
 
@@ -317,6 +335,7 @@ fn multi_config(
             default_tenant: default_tenant.map(str::to_owned),
         },
         internal,
+        forwarding_enabled: false,
     }
 }
 

@@ -206,6 +206,12 @@ pub type CredentialLease = Box<dyn Send + Sync>;
 /// drops. Per-principal credentials are checked with durable role in the store.
 pub trait LegacyCredentialAuthority: Send + Sync {
     fn authorize(&self) -> crate::BoxFuture<'_, crate::Result<CredentialLease>>;
+
+    /// SHA-256 hex digest of the admitted legacy bearer token, for server-to-server
+    /// forwarding re-verification on the holder. Never exposes the raw token.
+    fn token_hash(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Exact wire admission provenance, independent of the caller's role snapshot.

@@ -40,6 +40,7 @@ use std::time::Duration;
 use intent_core::tenant_fence::SelfFenceReport;
 
 mod agent_counts;
+pub mod forward;
 #[cfg(unix)]
 pub mod listen;
 #[cfg(feature = "postgres")]
@@ -53,6 +54,8 @@ pub mod serve;
 pub mod settings;
 #[cfg(feature = "postgres")]
 mod tenant_watch;
+
+pub use forward::{forwarding_from_env, FORWARDING_ENV};
 
 /// The Postgres URL the orchestrator connects to (may carry a password).
 pub const POSTGRES_URL_ENV: &str = "INTENTD_POSTGRES_URL";
