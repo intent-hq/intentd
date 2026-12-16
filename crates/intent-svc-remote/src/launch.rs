@@ -1815,8 +1815,8 @@ impl RemoteLaunchPort for RemoteLaunch {
             let profile_env = plan
                 .env
                 .map(|profile| LaunchProfileEnv(profile.to_node_wire()));
-            let agent_features = serde_json::to_value(svc.session_agent_features(&session))
-                .map_err(|e| Error::Internal(format!("encode the agent's features: {e}")))?;
+            let agent_features =
+                remote_launch_agent_features(&svc.session_agent_features(&session))?;
             let is_sub_agent = session.parent_agent_id.is_some() || session.is_background;
             // A prepared agent (its pins captured, possibly none) gets
             // `checkout` on every protocol 10 launch, and never starts below
@@ -2286,4 +2286,21 @@ pub(crate) async fn final_stop_placed(
     // there get final stops too, then the sandbox goes, unless it holds a
     // workspace's home (nodes.md "Cloud homes" 1).
     crate::cloud::home::release(svc, node_id, Some(agent_id)).await;
+}
+
+/// Encode `AgentFeaturesSettings` for `LaunchCommand.agent_features`.
+///
+/// Remote nodes deserialize `agent_features` into `AgentFeaturesSettings`,
+/// which carries `#[serde(deny_unknown_fields)]`. Omit `crossWorkspaceSearch`
+/// (whose access enforcement and prompt hint run on head) so launches against
+/// older remote nodes continue to succeed without a protocol bump.
+pub(crate) fn remote_launch_agent_features(
+    features: &intent_core::settings_file::AgentFeaturesSettings,
+) -> Result<serde_json::Value> {
+    let mut value = serde_json::to_value(features)
+        .map_err(|e| Error::Internal(format!("encode the agent's features: {e}")))?;
+    if let Some(map) = value.as_object_mut() {
+        map.remove("crossWorkspaceSearch");
+    }
+    Ok(value)
 }

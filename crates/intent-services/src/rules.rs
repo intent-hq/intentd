@@ -843,12 +843,17 @@ async fn assemble_system_prompt_layers(
             parts.push((LayerTag::intent("rtk", "RTK command hint"), rtk_instruction));
         }
         if agent_features.cross_workspace_search {
+            let hint = if plain_folder {
+                PLAIN_FOLDER_CROSS_WORKSPACE_SEARCH_HINT
+            } else {
+                CROSS_WORKSPACE_SEARCH_HINT
+            };
             parts.push((
                 LayerTag::intent("cross-workspace-search", "Cross-workspace search").hint(
                     ControlHintKind::AgentFeatures,
                     "Turn off Cross-workspace search in Agent features",
                 ),
-                CROSS_WORKSPACE_SEARCH_HINT.to_string(),
+                hint.to_string(),
             ));
         }
     }
@@ -1013,6 +1018,13 @@ pub(crate) const CROSS_WORKSPACE_SEARCH_HINT: &str = "\
 ## Cross-workspace search
 
 You can search across all workspaces (read-only) for relevant prior decisions, specs, notes, and agent conversations using `ws.crossWorkspace.search({ query?, pr?, includeRetired?, limit? })`. Inspect matching workspaces with `ws.crossWorkspace.listNotes`, `ws.crossWorkspace.readNote`, `ws.crossWorkspace.listAgents`, and `ws.crossWorkspace.readConversation`.";
+
+/// Plain-folder variant of [`CROSS_WORKSPACE_SEARCH_HINT`] that omits forge
+/// terms (`pr?`) to satisfy the plain-folder prompt contract.
+pub(crate) const PLAIN_FOLDER_CROSS_WORKSPACE_SEARCH_HINT: &str = "\
+## Cross-workspace search
+
+You can search across all workspaces (read-only) for relevant prior decisions, specs, notes, and agent conversations using `ws.crossWorkspace.search({ query?, includeRetired?, limit? })`. Inspect matching workspaces with `ws.crossWorkspace.listNotes`, `ws.crossWorkspace.readNote`, `ws.crossWorkspace.listAgents`, and `ws.crossWorkspace.readConversation`.";
 
 fn next_steps_tag() -> LayerTag {
     LayerTag::intent("suggested-next-steps", "Suggested next steps")
@@ -2436,6 +2448,46 @@ This is a test skill.
                 .sections
                 .iter()
                 .any(|s| s.id == "cross-workspace-search"));
+
+            // Plain-folder workspaces get the cross-workspace search hint
+            // without banned forge words (`pr?`).
+            let plain_ws = plain_folder_workspace(dir.path());
+            let plain_docs = intent_acp::WorkspaceMcpServer::new(
+                std::sync::Arc::new(NoApi),
+                plain_ws.id.clone(),
+            )
+            .with_agent_features(on.clone())
+            .with_plain_folder(true)
+            .condensed_workspace_api_description();
+            let assembled_plain = assemble_system_prompt(
+                &store,
+                Some(dir.path()),
+                "workspace",
+                None,
+                false,
+                false,
+                false,
+                &on,
+                Some(&plain_ws),
+                None,
+                Some(&plain_docs),
+            )
+            .await
+            .unwrap();
+            assert!(assembled_plain.contains(PLAIN_FOLDER_CROSS_WORKSPACE_SEARCH_HINT));
+            assert!(!assembled_plain.contains(CROSS_WORKSPACE_SEARCH_HINT));
+            let note = crate::harness::latest_entry()
+                .doctrine
+                .instructions
+                .plain_folder
+                .expect("latest set gates plain folders")
+                .note;
+            let stripped = assembled_plain.replace(note, "");
+            assert!(
+                plain_folder_word_leaks(&stripped).is_empty(),
+                "plain-folder prompt leaked forge words with crossWorkspaceSearch enabled: {:?}",
+                plain_folder_word_leaks(&stripped)
+            );
         }
     }
 }
