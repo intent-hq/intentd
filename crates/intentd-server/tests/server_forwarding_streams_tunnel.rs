@@ -1192,3 +1192,201 @@ async fn slow_stream_client_does_not_block_shared_peer_link() {
     drop(slow_ws);
     h.stop().await;
 }
+
+/// Regression test for NATS-before-StreamOpened deduplication:
+/// When a replica's local `EventBus` (NATS fabric) delivers a stream's stdout/exit
+/// event BEFORE `open_stream` returns `StreamOpened`, the subsequent buffered
+/// `StreamNotify` frames with the same `event.id` must be deduplicated so the
+/// client receives each event exactly once.
+#[tokio::test]
+async fn nats_event_before_stream_opened_is_deduplicated_across_both_paths() {
+    struct DelayedStreamForwarder {
+        replica_bus: EventBus,
+        pre_open_event_id: String,
+    }
+
+    impl intent_transport::ReplicaForwarder for DelayedStreamForwarder {
+        fn forward_unary(
+            &self,
+            _req: intent_transport::ForwardUnaryRequest,
+        ) -> intent_core::BoxFuture<'_, intent_transport::ForwardUnaryOutcome> {
+            Box::pin(async { intent_transport::ForwardUnaryOutcome::Response(None) })
+        }
+
+        fn open_stream(
+            &self,
+            req: intent_transport::ForwardUnaryRequest,
+        ) -> intent_core::BoxFuture<'_, intent_transport::ForwardStreamOutcome> {
+            let replica_bus = self.replica_bus.clone();
+            let pre_open_event_id = self.pre_open_event_id.clone();
+            let rpc_id = req.rpc_id.unwrap_or(json!(1));
+            Box::pin(async move {
+                // 1. Simulate NATS delivering a `host:exec:stdout` event to the
+                //    replica's EventBus BEFORE `open_stream` returns `Opened`.
+                let published = replica_bus.publish_transient(&intent_store::NewEvent {
+                    workspace_id: intent_core::WorkspaceId::from_string(String::new()),
+                    timestamp: intent_core::now_iso(),
+                    event_type: intent_core::events::HOST_EXEC_STDOUT.to_owned(),
+                    actor: intent_core::EventActor {
+                        actor_type: intent_core::ActorType::System,
+                        id: Some("system".to_owned()),
+                        name: None,
+                        email: None,
+                        model: None,
+                        metadata: None,
+                    },
+                    session_id: None,
+                    correlation_id: None,
+                    parent_event_id: None,
+                    metadata: None,
+                    data: json!({
+                        "requestId": "req-nats-race",
+                        "chunk": base64::engine::general_purpose::STANDARD.encode("early-chunk"),
+                        "marker": pre_open_event_id,
+                    }),
+                });
+                // Yield so `recovery::forward_with_stream_hooks` delivers `published` first.
+                tokio::task::yield_now().await;
+
+                // 2. Now return `Opened` with the EXACT same event (same `published.id`)
+                //    buffered in `frames`, followed by a second unique exit event.
+                let (frames_tx, frames_rx) = tokio::sync::mpsc::channel(16);
+                let (closed_tx, closed_rx) = tokio::sync::watch::channel(None);
+                let _ = frames_tx
+                    .send(serde_json::to_string(&published).unwrap())
+                    .await;
+                let exit_ev = intent_core::Event {
+                    id: "ev-exit-unique".to_owned(),
+                    workspace_id: intent_core::WorkspaceId::from_string(String::new()),
+                    timestamp: intent_core::now_iso(),
+                    event_type: intent_core::events::HOST_EXEC_EXIT.to_owned(),
+                    actor: published.actor.clone(),
+                    session_id: None,
+                    correlation_id: None,
+                    parent_event_id: None,
+                    metadata: None,
+                    data: json!({ "requestId": "req-nats-race", "ok": true, "exitCode": 0 }),
+                };
+                let _ = frames_tx
+                    .send(serde_json::to_string(&exit_ev).unwrap())
+                    .await;
+                let _ = closed_tx.send(Some(intent_transport::ForwardChannelClose::Ended));
+                drop(frames_tx);
+
+                let ack = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": { "requestId": "req-nats-race" }
+                })
+                .to_string();
+                intent_transport::ForwardStreamOutcome::Opened(
+                    intent_transport::ForwardStreamHandle {
+                        ack,
+                        kind: intent_transport::ForwardStreamKind::HostExecStream,
+                        resource_id: "req-nats-race".to_owned(),
+                        workspace_id: String::new(),
+                        frames: frames_rx,
+                        closed: closed_rx,
+                        drop_guard: intent_transport::ForwardChannelDropGuard::new(|| {}),
+                    },
+                )
+            })
+        }
+
+        fn notify_conn_dropped(&self, _parent_conn_id: u64) -> intent_core::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let (base_svc, _, _) = sqlite_tenant(tmp.path(), "base").await;
+    let token = owner_token(&base_svc);
+    let replica_bus = EventBus::new(base_svc.store().clone());
+    let replica_rev = Arc::new(PrimaryReverseRegistry::new());
+    let (_holder_tx, holder_rx) = tokio::sync::watch::channel(Some("holder-1".to_owned()));
+    let replica_svc = base_svc
+        .with_event_bus(replica_bus.clone())
+        .with_reverse_dispatch(replica_rev.clone())
+        .with_replica(intent_services::replica::ReplicaState::new(holder_rx));
+    let replica_listener =
+        MultiTenantListener::start(listen_config(&tmp.path().join("r"), &mtls, true))
+            .await
+            .unwrap();
+    let forwarder = Arc::new(DelayedStreamForwarder {
+        replica_bus: replica_bus.clone(),
+        pre_open_event_id: "nats-before-open".to_owned(),
+    });
+    let replica_conns = ClientConnections::default();
+    replica_listener
+        .mount_tenant_with(
+            TenantMount {
+                tenant: "acme",
+                services: &replica_svc,
+                bus: &replica_bus,
+                reverse: replica_rev,
+                connections: &replica_conns,
+                router_fingerprint: None,
+            },
+            None,
+            Some(forwarder),
+        )
+        .await
+        .unwrap();
+
+    let mut ws = connect_client_wss(replica_listener.ws_port(), "acme.intent.test", &token).await;
+    let mut notifs = Vec::new();
+    let sub = rpc_call_collecting_notifications(
+        &mut ws,
+        1,
+        "events.subscribe",
+        json!({ "eventTypes": ["host:exec:*"] }),
+        &mut notifs,
+    )
+    .await;
+    assert!(sub["result"]["subscriptionId"].is_string());
+
+    let open = rpc_call_collecting_notifications(
+        &mut ws,
+        2,
+        "host.execStream",
+        json!({ "command": "true" }),
+        &mut notifs,
+    )
+    .await;
+    assert_eq!(open["result"]["requestId"], json!("req-nats-race"));
+
+    // Wait for the exit event (sent after the duplicate stdout in `frames`).
+    let _exit = recv_matching_event(&mut ws, &mut notifs, |f| {
+        f["method"] == "events.event"
+            && f["params"]["event"]["type"] == "host:exec:exit"
+            && f["params"]["event"]["data"]["requestId"] == json!("req-nats-race")
+    })
+    .await;
+
+    // Barrier RPC to ensure all queued frames have flushed.
+    let caps = rpc_call_collecting_notifications(
+        &mut ws,
+        3,
+        "system.capabilities",
+        json!({}),
+        &mut notifs,
+    )
+    .await;
+    assert!(caps["result"].is_object());
+
+    let stdout_count = notifs
+        .iter()
+        .filter(|f| {
+            f["method"] == "events.event"
+                && f["params"]["event"]["type"] == "host:exec:stdout"
+                && f["params"]["event"]["data"]["requestId"] == json!("req-nats-race")
+        })
+        .count();
+    assert_eq!(
+        stdout_count, 1,
+        "NATS-before-StreamOpened stdout event must be delivered exactly once, got {stdout_count}: {notifs:?}"
+    );
+
+    replica_listener.stop().await;
+}

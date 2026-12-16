@@ -561,18 +561,21 @@ fn spawn_forwarded_pump(
     })
 }
 
-/// Tracks active and recently-closed forwarded streams on a single replica
-/// connection (P3b) so `recovery::forward` suppresses NATS-replicated copies
-/// of events already delivered by `spawn_forwarded_stream_pump`.
+/// Tracks active/recently-closed forwarded streams and delivered stream event IDs
+/// on a single replica connection (P3b) so `recovery::forward_with_stream_hooks`
+/// and `spawn_forwarded_stream_pump` deduplicate NATS-replicated copies in either
+/// arrival order (including when NATS delivers before `StreamOpened`).
 #[derive(Default)]
 pub(super) struct StreamForwardLedger {
     next_token: u64,
     active: Vec<(u64, crate::forward::ForwardStreamKind, String)>,
     recent: std::collections::VecDeque<(crate::forward::ForwardStreamKind, String)>,
+    seen_event_ids: std::collections::VecDeque<String>,
 }
 
 impl StreamForwardLedger {
     const RECENT_CAP: usize = 64;
+    const SEEN_EVENT_IDS_CAP: usize = 512;
 
     fn register(&mut self, kind: crate::forward::ForwardStreamKind, resource_id: String) -> u64 {
         self.next_token = self.next_token.wrapping_add(1);
@@ -591,6 +594,12 @@ impl StreamForwardLedger {
                 self.recent.push_back((kind, resource_id));
             }
         }
+    }
+
+    fn is_stream_event_type(event_type: &str) -> bool {
+        event_type.starts_with("host:exec:")
+            || event_type.starts_with("terminal:")
+            || event_type == intent_core::events::REMOTE_LINK_TRAFFIC_RECORDS
     }
 
     fn entry_matches(
@@ -613,14 +622,42 @@ impl StreamForwardLedger {
         }
     }
 
-    pub(super) fn suppresses(&self, event: &intent_core::Event) -> bool {
-        self.active
+    /// Claim delivery of a stream event by `event.id` across both the local
+    /// `EventBus` (NATS) path and the forwarded `StreamNotify` path. Returns
+    /// `true` if this caller is the first to deliver `event`, or `false` if the
+    /// other path already delivered it.
+    pub(super) fn claim_stream_event(&mut self, event: &intent_core::Event) -> bool {
+        if !Self::is_stream_event_type(&event.event_type) || event.id.is_empty() {
+            return true;
+        }
+        if self.seen_event_ids.iter().any(|seen| seen == &event.id) {
+            return false;
+        }
+        if self.seen_event_ids.len() >= Self::SEEN_EVENT_IDS_CAP {
+            self.seen_event_ids.pop_front();
+        }
+        self.seen_event_ids.push_back(event.id.clone());
+        true
+    }
+
+    /// Decide whether `recovery::forward_with_stream_hooks` should suppress
+    /// `event` on a replica: suppresses if an active/recent forwarded stream
+    /// owns it OR if the forwarded stream already claimed its `event.id`;
+    /// otherwise records its `event.id` so a later buffered `StreamNotify` will
+    /// not duplicate it.
+    pub(super) fn suppress_bus_delivery(&mut self, event: &intent_core::Event) -> bool {
+        let owned = self
+            .active
             .iter()
             .any(|(_, k, id)| Self::entry_matches(*k, id, event))
             || self
                 .recent
                 .iter()
-                .any(|(k, id)| Self::entry_matches(*k, id, event))
+                .any(|(k, id)| Self::entry_matches(*k, id, event));
+        if owned {
+            return true;
+        }
+        !self.claim_stream_event(event)
     }
 }
 
@@ -738,6 +775,7 @@ fn spawn_forwarded_stream_pump(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .register(kind, resource_id.clone());
     let ledger_on_drop = Arc::clone(stream_ledger);
+    let ledger_for_pump = Arc::clone(stream_ledger);
     let ledger_guard_outer = crate::forward::ForwardChannelDropGuard::new(move || {
         ledger_on_drop
             .lock()
@@ -751,6 +789,13 @@ fn spawn_forwarded_stream_pump(
         let mut final_reason: Option<crate::forward::ForwardChannelClose> = None;
 
         let deliver_event = |event: &intent_core::Event| -> Vec<String> {
+            let claimed = ledger_for_pump
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .claim_stream_event(event);
+            if !claimed {
+                return Vec::new();
+            }
             let subs = local_event_subs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
