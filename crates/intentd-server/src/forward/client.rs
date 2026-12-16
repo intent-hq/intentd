@@ -671,7 +671,25 @@ pub struct ServerForwarder {
     default_timeout: Duration,
     holder_gap_grace: Duration,
     holder_gap_poll: Duration,
-    stream_bindings: Arc<Mutex<HashMap<StreamBindingKey, PeerTarget>>>,
+    stream_bindings: Arc<Mutex<HashMap<StreamBindingKey, (u64, PeerTarget)>>>,
+}
+
+impl ServerForwarder {
+    fn clear_stale_stream_pin(&self, pin: Option<&StreamBindingKey>, instance_id: &str) {
+        let Some(pin) = pin else {
+            return;
+        };
+        let mut guard = self
+            .stream_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .get(pin)
+            .is_some_and(|(_, t)| t.instance_id == instance_id)
+        {
+            guard.remove(pin);
+        }
+    }
 }
 
 impl ServerForwarder {
@@ -902,7 +920,7 @@ impl ReplicaForwarder for ServerForwarder {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(k)
-                    .cloned()
+                    .map(|(_, t)| t.clone())
             });
             let desktop = req.desktop.map(|d| ForwardedDesktopConnection {
                 client_id: d.client_id.0,
@@ -1000,9 +1018,11 @@ impl ReplicaForwarder for ServerForwarder {
                             error = %err,
                             "failed to connect to holder before send"
                         );
+                        self.clear_stale_stream_pin(stream_pin_key.as_ref(), &target.instance_id);
                         self.invalidate_for(&resource_key);
                         self.pool.evict(&target);
                         if attempt == 0 && tokio::time::Instant::now() < grace_deadline {
+                            rejected_instance = Some(target.instance_id.clone());
                             continue;
                         }
                         return ForwardUnaryOutcome::Response(
@@ -1064,9 +1084,11 @@ impl ReplicaForwarder for ServerForwarder {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remove(&stream_id);
+                        self.clear_stale_stream_pin(stream_pin_key.as_ref(), &target.instance_id);
                         self.invalidate_for(&resource_key);
                         self.pool.evict_if_same(&target, &link);
                         if attempt == 0 && tokio::time::Instant::now() < grace_deadline {
+                            rejected_instance = Some(target.instance_id.clone());
                             continue;
                         }
                         return ForwardUnaryOutcome::Response(
@@ -1105,12 +1127,7 @@ impl ReplicaForwarder for ServerForwarder {
                         return ForwardUnaryOutcome::AuthRevoked;
                     }
                     Ok(Ok(PendingOutcome::Reply(ForwardReply::NotHolder))) => {
-                        if let Some(pin) = stream_pin_key.as_ref() {
-                            self.stream_bindings
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .remove(pin);
-                        }
+                        self.clear_stale_stream_pin(stream_pin_key.as_ref(), &target.instance_id);
                         self.invalidate_for(&resource_key);
                         if attempt == 0 {
                             rejected_instance = Some(target.instance_id.clone());
@@ -1124,6 +1141,7 @@ impl ReplicaForwarder for ServerForwarder {
                         // Holder changed after dispatch: NEVER auto-retry; outcome
                         // is unknown (§13.4). Peer is still alive for other tenants,
                         // so only invalidate this tenant's holder cache.
+                        self.clear_stale_stream_pin(stream_pin_key.as_ref(), &target.instance_id);
                         self.invalidate_for(&resource_key);
                         return ForwardUnaryOutcome::Response(
                             req.rpc_id.as_ref().map(holder_changed_frame),
@@ -1132,6 +1150,7 @@ impl ReplicaForwarder for ServerForwarder {
                     Ok(Ok(PendingOutcome::Reply(_))) => {
                         // Unexpected non-unary reply on a unary stream; treat as
                         // protocol mismatch / unknown outcome without retry.
+                        self.clear_stale_stream_pin(stream_pin_key.as_ref(), &target.instance_id);
                         self.invalidate_for(&resource_key);
                         self.pool.evict_if_same(&target, &link);
                         return ForwardUnaryOutcome::Response(
@@ -1141,6 +1160,7 @@ impl ReplicaForwarder for ServerForwarder {
                     Ok(Err(_)) => {
                         // Peer link dropped after send: NEVER auto-retry; outcome
                         // is unknown (§13.4).
+                        self.clear_stale_stream_pin(stream_pin_key.as_ref(), &target.instance_id);
                         self.invalidate_for(&resource_key);
                         self.pool.evict_if_same(&target, &link);
                         return ForwardUnaryOutcome::Response(
@@ -1334,6 +1354,7 @@ impl ReplicaForwarder for ServerForwarder {
                             ack,
                             resource_id,
                         } if tenant_id == key.tenant_id && parent_conn_id == key.parent_conn_id => {
+                            let stream_id_pin = key.stream_id;
                             let pin_key = StreamBindingKey {
                                 parent_conn_id,
                                 kind,
@@ -1342,7 +1363,7 @@ impl ReplicaForwarder for ServerForwarder {
                             self.stream_bindings
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .insert(pin_key.clone(), target);
+                                .insert(pin_key.clone(), (stream_id_pin, target));
                             let bindings = Arc::clone(&self.stream_bindings);
                             let inner_guard = link.channels.drop_guard(
                                 key,
@@ -1351,10 +1372,17 @@ impl ReplicaForwarder for ServerForwarder {
                             );
                             let inner_cell = Mutex::new(Some(inner_guard));
                             let drop_guard = ForwardChannelDropGuard::new(move || {
-                                bindings
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .remove(&pin_key);
+                                {
+                                    let mut guard = bindings
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if guard
+                                        .get(&pin_key)
+                                        .is_some_and(|(sid, _)| *sid == stream_id_pin)
+                                    {
+                                        guard.remove(&pin_key);
+                                    }
+                                }
                                 drop(
                                     inner_cell
                                         .lock()
@@ -1570,6 +1598,7 @@ impl ServerForwarder {
                         self.invalidate_for(&resource_key);
                         self.pool.evict(&target);
                         if attempt == 0 && tokio::time::Instant::now() < grace_deadline {
+                            rejected_instance = Some(target.instance_id.clone());
                             continue;
                         }
                         return OpenStreamResult::Response(

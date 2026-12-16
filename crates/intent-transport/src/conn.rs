@@ -561,6 +561,69 @@ fn spawn_forwarded_pump(
     })
 }
 
+/// Tracks active and recently-closed forwarded streams on a single replica
+/// connection (P3b) so `recovery::forward` suppresses NATS-replicated copies
+/// of events already delivered by `spawn_forwarded_stream_pump`.
+#[derive(Default)]
+pub(super) struct StreamForwardLedger {
+    next_token: u64,
+    active: Vec<(u64, crate::forward::ForwardStreamKind, String)>,
+    recent: std::collections::VecDeque<(crate::forward::ForwardStreamKind, String)>,
+}
+
+impl StreamForwardLedger {
+    const RECENT_CAP: usize = 64;
+
+    fn register(&mut self, kind: crate::forward::ForwardStreamKind, resource_id: String) -> u64 {
+        self.next_token = self.next_token.wrapping_add(1);
+        let token = self.next_token;
+        self.active.push((token, kind, resource_id));
+        token
+    }
+
+    fn finish(&mut self, token: u64) {
+        if let Some(pos) = self.active.iter().position(|(t, _, _)| *t == token) {
+            let (_, kind, resource_id) = self.active.remove(pos);
+            if kind != crate::forward::ForwardStreamKind::RemoteLinkTraffic {
+                if self.recent.len() >= Self::RECENT_CAP {
+                    self.recent.pop_front();
+                }
+                self.recent.push_back((kind, resource_id));
+            }
+        }
+    }
+
+    fn entry_matches(
+        kind: crate::forward::ForwardStreamKind,
+        resource_id: &str,
+        event: &intent_core::Event,
+    ) -> bool {
+        match kind {
+            crate::forward::ForwardStreamKind::HostExecStream => {
+                event.event_type.starts_with("host:exec:")
+                    && event.data.get("requestId").and_then(Value::as_str) == Some(resource_id)
+            }
+            crate::forward::ForwardStreamKind::Terminal => {
+                event.event_type.starts_with("terminal:")
+                    && event.data.get("terminalId").and_then(Value::as_str) == Some(resource_id)
+            }
+            crate::forward::ForwardStreamKind::RemoteLinkTraffic => {
+                event.event_type == intent_core::events::REMOTE_LINK_TRAFFIC_RECORDS
+            }
+        }
+    }
+
+    pub(super) fn suppresses(&self, event: &intent_core::Event) -> bool {
+        self.active
+            .iter()
+            .any(|(_, k, id)| Self::entry_matches(*k, id, event))
+            || self
+                .recent
+                .iter()
+                .any(|(k, id)| Self::entry_matches(*k, id, event))
+    }
+}
+
 /// One active `events.subscribe` entry on this connection, used by forwarded
 /// stream pumps (P3b) to deliver stream events exclusively to this connection's
 /// matching subscriptions without publishing onto the shared tenant bus.
@@ -656,8 +719,10 @@ fn is_terminal_stream_event(
 fn spawn_forwarded_stream_pump(
     handle: crate::forward::ForwardStreamHandle,
     local_event_subs: Arc<std::sync::Mutex<Vec<LocalEventSubEntry>>>,
+    stream_ledger: &Arc<std::sync::Mutex<StreamForwardLedger>>,
     out_tx: OutboundSender,
     revoke_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    holder_lost_tx: Arc<tokio::sync::watch::Sender<Option<&'static str>>>,
 ) -> JoinHandle<()> {
     let crate::forward::ForwardStreamHandle {
         ack: _,
@@ -668,8 +733,20 @@ fn spawn_forwarded_stream_pump(
         mut closed,
         drop_guard,
     } = handle;
+    let ledger_token = stream_ledger
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .register(kind, resource_id.clone());
+    let ledger_on_drop = Arc::clone(stream_ledger);
+    let ledger_guard_outer = crate::forward::ForwardChannelDropGuard::new(move || {
+        ledger_on_drop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish(ledger_token);
+    });
     tokio::spawn(async move {
         let _guard = drop_guard;
+        let _ledger_guard = ledger_guard_outer;
         let mut saw_terminal_exit = false;
         let mut final_reason: Option<crate::forward::ForwardChannelClose> = None;
 
@@ -810,6 +887,9 @@ fn spawn_forwarded_stream_pump(
             Some(crate::forward::ForwardChannelClose::AuthRevoked) => {
                 revoke_tx.send_replace(true);
             }
+            Some(crate::forward::ForwardChannelClose::SlowClient) => {
+                holder_lost_tx.send_replace(Some("slow client"));
+            }
             Some(crate::forward::ForwardChannelClose::HolderChanged) if !saw_terminal_exit => {
                 if let Some(synthetic) =
                     synthetic_stream_exit_event(kind, &resource_id, &workspace_id)
@@ -822,7 +902,6 @@ fn spawn_forwarded_stream_pump(
             Some(
                 crate::forward::ForwardChannelClose::Ended
                 | crate::forward::ForwardChannelClose::AppSessionEnded
-                | crate::forward::ForwardChannelClose::SlowClient
                 | crate::forward::ForwardChannelClose::HolderChanged,
             )
             | None => {}
@@ -839,8 +918,13 @@ pub(crate) struct ConnSubs {
     subs: HashMap<String, ConnSub>,
     /// Connection-local `events.subscribe` entries for replica stream delivery (P3b).
     local_event_subs: Arc<std::sync::Mutex<Vec<LocalEventSubEntry>>>,
+    /// Active + recently closed forwarded streams for NATS duplicate suppression (P3b).
+    stream_ledger: Arc<std::sync::Mutex<StreamForwardLedger>>,
     /// Active forwarded stream pump tasks on this connection (P3b); aborted on drop.
     stream_pumps: Vec<JoinHandle<()>>,
+    /// Active forwarded `remoteLinkTraffic.start` pump on this connection (P3b),
+    /// retired on `remoteLinkTraffic.stop` or replaced on a subsequent `start`.
+    traffic_stream_pump: Option<JoinHandle<()>>,
     fences: Vec<JoinHandle<()>>,
     /// The last successful hello's identity, paired with the reservation
     /// that keeps its `clientId` reported active
@@ -877,6 +961,9 @@ pub(crate) struct ConnSubs {
 
 impl Drop for ConnSubs {
     fn drop(&mut self) {
+        if let Some(task) = self.traffic_stream_pump.take() {
+            task.abort();
+        }
         for task in &self.stream_pumps {
             task.abort();
         }
@@ -1468,7 +1555,9 @@ pub(crate) async fn process_captured_frame(
                             }
                         }
                     }
-                    if crate::forward::ForwardStreamKind::from_open_method(&method).is_some() {
+                    if let Some(stream_kind) =
+                        crate::forward::ForwardStreamKind::from_open_method(&method)
+                    {
                         let req = build_forward_req(
                             &conn_fwd,
                             raw,
@@ -1483,14 +1572,29 @@ pub(crate) async fn process_captured_frame(
                                 if rpc_id.is_some() && out_tx.send_priority(ack).await.is_err() {
                                     return false;
                                 }
+                                if stream_kind
+                                    == crate::forward::ForwardStreamKind::RemoteLinkTraffic
+                                {
+                                    if let Some(prev) = subs.traffic_stream_pump.take() {
+                                        prev.abort();
+                                    }
+                                }
                                 let pump = spawn_forwarded_stream_pump(
                                     handle,
                                     Arc::clone(&subs.local_event_subs),
+                                    &subs.stream_ledger,
                                     out_tx.clone(),
                                     conn_fwd.revoke_tx.clone(),
+                                    conn_fwd.holder_lost_tx.clone(),
                                 );
-                                subs.stream_pumps.retain(|h| !h.is_finished());
-                                subs.stream_pumps.push(pump);
+                                if stream_kind
+                                    == crate::forward::ForwardStreamKind::RemoteLinkTraffic
+                                {
+                                    subs.traffic_stream_pump = Some(pump);
+                                } else {
+                                    subs.stream_pumps.retain(|h| !h.is_finished());
+                                    subs.stream_pumps.push(pump);
+                                }
                                 return true;
                             }
                             crate::forward::ForwardStreamOutcome::Response(Some(frame)) => {
@@ -1503,6 +1607,11 @@ pub(crate) async fn process_captured_frame(
                                 conn_fwd.revoke_tx.send_replace(true);
                                 return false;
                             }
+                        }
+                    }
+                    if method == "remoteLinkTraffic.stop" {
+                        if let Some(prev) = subs.traffic_stream_pump.take() {
+                            prev.abort();
                         }
                     }
                     let Ok(slot) = out_tx.reserve_priority().await else {
@@ -2810,7 +2919,15 @@ pub(crate) async fn handle_fast_path(
                 if let Some(membership) = &membership_events {
                     fences.push(membership.fence_handle());
                 }
-                let handle = spawn_forwarder(recovery::forward(
+                let local_subs_ref = Arc::clone(&subs.local_event_subs);
+                let sub_id_on_exit = subscription_id.clone();
+                let on_exit = crate::forward::ForwardChannelDropGuard::new(move || {
+                    local_subs_ref
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .retain(|entry| entry.subscription_id != sub_id_on_exit);
+                });
+                let handle = spawn_forwarder(recovery::forward_with_stream_hooks(
                     Arc::clone(api),
                     subscription,
                     gate.map(|gate| (gate, membership_events.expect("paired with gate"))),
@@ -2820,6 +2937,8 @@ pub(crate) async fn handle_fast_path(
                     host_removal_control,
                     loss_recovery,
                     lifetime.clone(),
+                    Some(on_exit),
+                    Some(Arc::clone(&subs.stream_ledger)),
                 ));
                 subs.insert(subscription_id.clone(), handle, replace_group, None);
                 subs.local_event_subs

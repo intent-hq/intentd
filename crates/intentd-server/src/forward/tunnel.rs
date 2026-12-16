@@ -197,12 +197,13 @@ where
     let fence = verified.target.fence.clone();
     let ws_api = verified.target.ws.clone();
     let caller = verified.caller.clone();
-    let tunnel_fut = ws_api.run_forwarded_tunnel(ws, caller, guest_workspace);
+    let (policy_close_tx, policy_close_rx) = tokio::sync::oneshot::channel();
+    let tunnel_fut = ws_api.run_forwarded_tunnel(ws, caller, guest_workspace, policy_close_rx);
     tokio::pin!(tunnel_fut);
 
-    tokio::select! {
+    let revoked = tokio::select! {
         biased;
-        () = &mut tunnel_fut => {}
+        () = &mut tunnel_fut => false,
         () = async {
             match &fence {
                 Some(f) => f.fenced().await,
@@ -214,6 +215,7 @@ where
                 peer = %peer_instance,
                 "closing /internal/tunnel after holder fence"
             );
+            false
         }
         () = access_watch.wait_revoked(fence.as_ref()) => {
             tracing::debug!(
@@ -221,7 +223,15 @@ where
                 peer = %peer_instance,
                 "closing /internal/tunnel after live credential revocation"
             );
+            !fence
+                .as_ref()
+                .is_some_and(intent_core::tenant_fence::TenantFence::is_fenced)
         }
+    };
+
+    if revoked {
+        let _ = policy_close_tx.send("credential revoked");
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut tunnel_fut).await;
     }
 
     Ok(())

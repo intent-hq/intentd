@@ -426,15 +426,33 @@ pub(crate) struct GuestBinding {
 /// All remaining stream tasks are aborted when the connection ends.
 pub(crate) async fn run_tunnel_connection<S>(
     ws: WebSocketStream<S>,
+    cmd_rx: mpsc::Receiver<ConnCmd>,
+    last_pong: Arc<AtomicI64>,
+    limits: TunnelLimits,
+    authority: Option<MemberAuthority>,
+    rotation: Option<crate::auth::LegacyRotation>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    run_tunnel_connection_with_policy_close(
+        ws, cmd_rx, last_pong, limits, authority, rotation, None,
+    )
+    .await;
+}
+
+pub(crate) async fn run_tunnel_connection_with_policy_close<S>(
+    ws: WebSocketStream<S>,
     mut cmd_rx: mpsc::Receiver<ConnCmd>,
     last_pong: Arc<AtomicI64>,
     limits: TunnelLimits,
     mut authority: Option<MemberAuthority>,
     mut rotation: Option<crate::auth::LegacyRotation>,
+    mut policy_close: Option<tokio::sync::oneshot::Receiver<&'static str>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     enum Input {
+        PolicyClose(&'static str),
         Revoked(Result<intent_core::PrincipalRevocation, ()>),
         Incoming(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
         Outbound(OutboundFrame),
@@ -465,6 +483,17 @@ pub(crate) async fn run_tunnel_connection<S>(
         // a stream's queue before its relay gets to drain it.
         let input = tokio::select! {
             biased;
+            reason = async {
+                match policy_close.as_mut() {
+                    Some(rx) => rx.await.ok(),
+                    None => std::future::pending().await,
+                }
+            }, if policy_close.is_some() => if let Some(r) = reason {
+                Input::PolicyClose(r)
+            } else {
+                policy_close = None;
+                continue;
+            },
             () = crate::auth::await_rotation(&mut rotation) => Input::Revoked(Err(())),
             revoked = async { crate::ws::recv_revocation(&mut authority.as_mut().expect("guarded").revocations).await }, if authority.is_some() => Input::Revoked(revoked),
             input = async {
@@ -503,6 +532,16 @@ pub(crate) async fn run_tunnel_connection<S>(
                 if !recheck_guest_streams(authority, workspace_id, &mut sink, &mut streams).await {
                     break;
                 }
+            }
+            Input::PolicyClose(reason) => {
+                let _ = sink
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Policy,
+                        reason: reason.into(),
+                    })))
+                    .await;
+                let _ = sink.flush().await;
+                break;
             }
             Input::Revoked(revoked) => {
                 if revoked.is_ok_and(|r| {

@@ -1457,11 +1457,14 @@ impl WsApiServer {
 
     /// Drive one forwarded `/internal/tunnel` WebSocket on this (holder) server
     /// using the exact same TCP loopback mux and authority checks as direct `/tunnel`.
+    /// Sending a reason on `policy_close` flushes a `1008 Policy Violation` close
+    /// frame before tearing down the socket.
     pub async fn run_forwarded_tunnel<S>(
         &self,
         ws: WebSocketStream<S>,
         caller: Caller,
         guest_workspace: Option<intent_core::WorkspaceId>,
+        policy_close: tokio::sync::oneshot::Receiver<&'static str>,
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -1497,13 +1500,14 @@ impl WsApiServer {
                     guest: binding,
                 })
         };
-        crate::tunnel::run_tunnel_connection(
+        crate::tunnel::run_tunnel_connection_with_policy_close(
             ws,
             cmd_rx,
             last_pong,
             self.inner.tunnel_limits,
             authority,
             None,
+            Some(policy_close),
         )
         .await;
     }
@@ -2379,9 +2383,18 @@ impl WsInner {
                             from_c = stream.next() => match from_c {
                                 Some(Ok(Message::Binary(bytes))) => {
                                     if to_holder.send(bytes.to_vec()).await.is_err() {
-                                        break Some(CloseFrame {
-                                            code: CloseCode::Away,
-                                            reason: "holder changed".into(),
+                                        let reason = *closed.borrow();
+                                        break Some(match reason {
+                                            Some(
+                                                crate::forward::ForwardChannelClose::AuthRevoked,
+                                            ) => CloseFrame {
+                                                code: CloseCode::Policy,
+                                                reason: "credential revoked".into(),
+                                            },
+                                            _ => CloseFrame {
+                                                code: CloseCode::Away,
+                                                reason: "holder changed".into(),
+                                            },
                                         });
                                     }
                                 }

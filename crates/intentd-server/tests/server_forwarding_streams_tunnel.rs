@@ -30,6 +30,7 @@ use base64::Engine as _;
 use futures_util::{SinkExt as _, StreamExt as _};
 use intent_app::tenant::ClientConnections;
 use intent_core::tenant_fence::TenantFence;
+use intent_core::WorkspaceApi as _;
 use intent_services::{EventBus, Services};
 use intent_transport::{
     build_internal_client_tls_config, PrimaryReverseRegistry, SecretTokenStore, TokenStore as _,
@@ -232,8 +233,8 @@ struct TwoProcessHarness {
     mtls: MtlsBundle,
     holder_listener: MultiTenantListener,
     replica_listener: MultiTenantListener,
-    _holder_svc: Services,
-    _holder_bus: EventBus,
+    holder_svc: Services,
+    holder_bus: EventBus,
     holder_fence: TenantFence,
     holder_target: Arc<Mutex<Option<PeerTarget>>>,
     _replica_holder_tx: tokio::sync::watch::Sender<Option<String>>,
@@ -334,8 +335,8 @@ impl TwoProcessHarness {
             mtls,
             holder_listener,
             replica_listener,
-            _holder_svc: holder_svc,
-            _holder_bus: holder_bus,
+            holder_svc,
+            holder_bus,
             holder_fence,
             holder_target,
             _replica_holder_tx: holder_tx,
@@ -737,7 +738,8 @@ async fn forwarded_remote_link_traffic_start_snapshot_stop_and_holder_crash_keep
         "remoteLinkTraffic.stop ok: {stopped}"
     );
 
-    // Restart capture, then fence holder: main WS must stay open.
+    // Restart capture, emit a records batch on the holder bus, and verify the
+    // client receives it ONCE (the previous stream was retired on stop).
     let started2 = rpc_call_collecting_notifications(
         &mut ws,
         5,
@@ -748,10 +750,38 @@ async fn forwarded_remote_link_traffic_start_snapshot_stop_and_holder_crash_keep
     .await;
     assert_eq!(started2["result"]["capture"]["active"], json!(true));
 
-    *h.holder_target.lock().unwrap() = None;
-    h.holder_fence.fire("simulated takeover");
+    let _ = h.holder_bus.publish_transient(&intent_store::NewEvent {
+        workspace_id: intent_core::WorkspaceId::from_string(String::new()),
+        timestamp: intent_core::now_iso(),
+        event_type: intent_core::events::REMOTE_LINK_TRAFFIC_RECORDS.to_owned(),
+        actor: intent_core::EventActor {
+            actor_type: intent_core::ActorType::System,
+            id: Some("system".to_owned()),
+            name: None,
+            email: None,
+            model: None,
+            metadata: None,
+        },
+        session_id: None,
+        correlation_id: None,
+        parent_event_id: None,
+        metadata: None,
+        data: json!({ "marker": "after-restart-once", "records": [] }),
+    });
 
-    let caps = rpc_call_collecting_notifications(
+    let rec = recv_matching_event(&mut ws, &mut notifs, |f| {
+        f["method"] == "events.event"
+            && f["params"]["event"]["type"] == "remoteLinkTraffic:records"
+            && f["params"]["event"]["data"]["marker"] == json!("after-restart-once")
+    })
+    .await;
+    assert_eq!(
+        rec["params"]["event"]["data"]["marker"],
+        json!("after-restart-once")
+    );
+
+    // Barrier RPC to flush any duplicate frame that a leaked stream would have sent.
+    let caps_pre = rpc_call_collecting_notifications(
         &mut ws,
         6,
         "system.capabilities",
@@ -759,7 +789,130 @@ async fn forwarded_remote_link_traffic_start_snapshot_stop_and_holder_crash_keep
         &mut notifs,
     )
     .await;
+    assert!(caps_pre["result"].is_object());
+    let dup_count = notifs
+        .iter()
+        .filter(|f| f["params"]["event"]["data"]["marker"] == json!("after-restart-once"))
+        .count();
+    assert_eq!(
+        dup_count, 0,
+        "stopped traffic stream must not leak duplicate records after restart: {notifs:?}"
+    );
+
+    *h.holder_target.lock().unwrap() = None;
+    h.holder_fence.fire("simulated takeover");
+
+    let caps = rpc_call_collecting_notifications(
+        &mut ws,
+        7,
+        "system.capabilities",
+        json!({}),
+        &mut notifs,
+    )
+    .await;
     assert!(caps["result"].is_object(), "main WS stayed open: {caps}");
+
+    h.stop().await;
+}
+
+async fn add_member_with_token(
+    store: &intent_store::Store,
+    primary_id: &intent_core::PrincipalId,
+    name: &str,
+    raw_token: &str,
+) -> intent_core::PrincipalId {
+    let ext_id = uuid::Uuid::new_v4().simple().to_string();
+    let pin_identity = intent_core::PrincipalIdentity {
+        provider: intent_core::PrincipalIdentity::GITHUB_PROVIDER.to_owned(),
+        host: intent_core::PrincipalIdentity::GITHUB_HOST.to_owned(),
+        external_user_id: ext_id.clone(),
+    };
+    let invite_id = format!("inv-{ext_id}");
+    let invite = intent_core::HostInvite::new(
+        invite_id.clone(),
+        primary_id.clone(),
+        pin_identity.clone(),
+        format!("user-{ext_id}"),
+        intent_transport::hash_token(&format!("secret-{ext_id}")),
+        None,
+    )
+    .unwrap();
+    store.insert_host_invite(&invite).await.unwrap();
+    let principal_id = intent_core::PrincipalId::from(format!("p-{ext_id}"));
+    let principal = intent_core::Principal {
+        id: principal_id.clone(),
+        display_name: Some(name.to_owned()),
+        avatar_url: None,
+        identity: Some(pin_identity),
+        github_user_id: None,
+        login: Some(format!("user-{ext_id}")),
+        is_primary: false,
+        created_at: "2026-01-01T00:00:00Z".to_owned(),
+        updated_at: "2026-01-01T00:00:00Z".to_owned(),
+    };
+    let hash = intent_transport::hash_token(raw_token);
+    let state = store.host_membership_state().await.unwrap();
+    let outcome = store
+        .join_host_by_invite(
+            &invite_id,
+            &principal,
+            intent_store::HostJoinCredential::Proof {
+                token_hash: &hash,
+                authorization_generation: state.authorization_generation,
+            },
+        )
+        .await
+        .unwrap();
+    match outcome {
+        intent_store::HostInviteJoinOutcome::Joined { principal, .. } => principal.id,
+        other => panic!("expected HostInviteJoinOutcome::Joined, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn forwarded_tunnel_holder_side_revocation_closes_client_with_1008() {
+    let h = TwoProcessHarness::start().await;
+    let primary_id = h.holder_svc.primary_principal_id().await.unwrap();
+
+    // Add a host member with a bearer token and open a forwarded /tunnel through the replica.
+    let member_tok = format!("tunnel-member-{}", uuid::Uuid::new_v4().simple());
+    let member_id = add_member_with_token(
+        h.holder_svc.store(),
+        &primary_id,
+        "Tunnel Member",
+        &member_tok,
+    )
+    .await;
+
+    let mut tunnel =
+        connect_client_wss_path(h.replica_port, &h.tenant_host, "/tunnel", &member_tok, None).await;
+
+    // Revoke the member's credential ONLY on the holder (the replica has a
+    // distinct Services instance and does not receive the holder's local feed).
+    intent_core::caller::with_caller(
+        intent_core::Caller::Wire {
+            principal_id: member_id,
+            host_role: intent_core::HostRole::Member,
+        },
+        h.holder_svc.principal_revoke_self(),
+    )
+    .await
+    .unwrap();
+
+    let close_code = tokio::time::timeout(hang_guard(), async {
+        loop {
+            match tunnel.next().await {
+                Some(Ok(Message::Close(Some(cf)))) => return cf.code,
+                Some(Ok(Message::Ping(p))) => {
+                    let _ = tunnel.send(Message::Pong(p)).await;
+                }
+                other => panic!("expected Close(1008) on holder-side revocation, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for tunnel Close(1008)");
+    assert_eq!(close_code, CloseCode::Policy);
 
     h.stop().await;
 }
