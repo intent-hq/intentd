@@ -31,8 +31,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::forward::{
-    forwarding_from_env, handle_internal_forward_ws, ForwardTargetLookup, MountedForwardTarget,
-    FORWARDING_ENV, INTERNAL_FORWARD_PATH,
+    forwarding_from_env, handle_internal_forward_ws, tunnel::handle_internal_tunnel_ws,
+    ForwardTargetLookup, MountedForwardTarget, FORWARDING_ENV, INTERNAL_FORWARD_PATH,
+    INTERNAL_TUNNEL_PATH,
 };
 use intent_app::tenant::ClientConnections;
 use intent_core::tenant_fence::TenantFence;
@@ -1182,7 +1183,7 @@ where
             return reject(&mut stream, 403, "Forbidden").await;
         }
         HopKind::ServerPeerMtls => {
-            if head.path != INTERNAL_FORWARD_PATH {
+            if head.path != INTERNAL_FORWARD_PATH && head.path != INTERNAL_TUNNEL_PATH {
                 return reject(&mut stream, 403, "Forbidden").await;
             }
             let proto_ok = head
@@ -1205,10 +1206,14 @@ where
                 if !validate(peer_instance.clone()).await {
                     tracing::warn!(
                         peer_instance = %peer_instance,
-                        "rejecting /internal/forward from unknown or expired server_process"
+                        path = %head.path,
+                        "rejecting internal peer upgrade from unknown or expired server_process"
                     );
                     return reject(&mut stream, 403, "Forbidden").await;
                 }
+            }
+            if head.path == INTERNAL_TUNNEL_PATH {
+                return handle_internal_tunnel_ws(stream, head, peer_instance, shared).await;
             }
             return handle_internal_forward_ws(stream, head, peer_instance, shared).await;
         }

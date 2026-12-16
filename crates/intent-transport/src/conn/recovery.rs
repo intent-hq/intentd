@@ -526,7 +526,39 @@ impl Forwarder {
     clippy::too_many_arguments,
     reason = "connection admission passes the independent subscription policy and lifetime"
 )]
+#[cfg_attr(not(test), expect(dead_code))]
 pub(super) async fn forward(
+    api: Arc<dyn WorkspaceApi>,
+    subscription: Subscription,
+    membership: Option<(events::MembershipGate, Subscription)>,
+    scope: Option<String>,
+    id: String,
+    out: OutboundSender,
+    host_removal_control: bool,
+    recovery: bool,
+    lifetime: Lifetime,
+) {
+    forward_with_stream_hooks(
+        api,
+        subscription,
+        membership,
+        scope,
+        id,
+        out,
+        host_removal_control,
+        recovery,
+        lifetime,
+        None,
+        None,
+    )
+    .await;
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "connection admission passes the independent subscription policy, lifetime, and stream dedup hooks"
+)]
+pub(super) async fn forward_with_stream_hooks(
     api: Arc<dyn WorkspaceApi>,
     mut subscription: Subscription,
     membership: Option<(events::MembershipGate, Subscription)>,
@@ -536,6 +568,8 @@ pub(super) async fn forward(
     host_removal_control: bool,
     recovery: bool,
     lifetime: Lifetime,
+    on_exit: Option<crate::forward::ForwardChannelDropGuard>,
+    stream_ledger: Option<Arc<std::sync::Mutex<super::StreamForwardLedger>>>,
 ) {
     struct Retire(Lifetime);
     impl Drop for Retire {
@@ -544,6 +578,7 @@ pub(super) async fn forward(
         }
     }
     let _retire = Retire(lifetime.clone());
+    let _on_exit = on_exit;
     let (gate, membership) = membership.map_or((None, None), |(g, s)| (Some(g), Some(s)));
     let output = out.recovery.clone();
     let mut f = Forwarder {
@@ -615,6 +650,17 @@ pub(super) async fn forward(
                 }
                 Input::Delivery(Some(Delivery::Batch(batch))) => {
                     for mut event in batch {
+                        if f.api.is_replica() {
+                            if let Some(ledger) = &stream_ledger {
+                                let suppressed = ledger
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .suppress_bus_delivery(&f.id, &event);
+                                if suppressed {
+                                    continue;
+                                }
+                            }
+                        }
                         if host_removal_control
                             && event.event_type == intent_core::events::HOST_MEMBERS_CHANGED
                             && event.data["action"] == "removed"

@@ -58,13 +58,10 @@ impl ReplicaDecision {
     }
 }
 
-/// Non-unary stream methods that remain refused on a replica in P3a even when
-/// `INTENTD_SERVER_FORWARDING=1` (stream forwarding is P3b).
-pub const REPLICA_NON_UNARY_REFUSED: &[&str] = &[
-    "host.execStream",
-    "remoteLinkTraffic.start",
-    "terminal.create",
-];
+/// Non-unary methods that remain refused on a replica even when
+/// `INTENTD_SERVER_FORWARDING=1`. Empty since P3b (all channels, streams, and
+/// `/tunnel` are forwarded when forwarding is enabled).
+pub const REPLICA_NON_UNARY_REFUSED: &[&str] = &[];
 
 /// Request-safe router methods a replica still refuses, and why.
 pub const REPLICA_REFUSED_REQUEST_SAFE: &[(&str, &str)] = &[

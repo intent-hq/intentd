@@ -25,8 +25,10 @@ pub use control::{
 pub use drafts::handle_frame as drafts_fast_path;
 pub use forward::{
     ForwardAppAttachOutcome, ForwardAppFrameSender, ForwardAppSessionHandle, ForwardChannelClose,
-    ForwardChannelDropGuard, ForwardChannelHandle, ForwardChannelOutcome, ForwardUnaryOutcome,
-    ForwardUnaryRequest, ReplicaForwarder, FORWARD_CHANNEL_QUEUE_CAPACITY,
+    ForwardChannelDropGuard, ForwardChannelHandle, ForwardChannelOutcome, ForwardStreamHandle,
+    ForwardStreamKind, ForwardStreamOutcome, ForwardTunnelHandle, ForwardTunnelOutcome,
+    ForwardTunnelRequest, ForwardUnaryOutcome, ForwardUnaryRequest, ReplicaForwarder,
+    FORWARD_CHANNEL_QUEUE_CAPACITY,
 };
 pub use host_env::{
     detect_has_display, detect_host_environment, local_hostname, pretty_hostname, HostEnvironment,
@@ -61,9 +63,10 @@ pub use tls::{
     TlsCertificate, PEER_ROLE_ROUTER_URI, PEER_ROLE_SERVER_URI,
 };
 pub use ws::{
-    ForwardedAppOutbound, ForwardedAppStart, ForwardedChannelStart, GuestConnectionLimits,
-    OpenedForwardedAppSession, OpenedForwardedChannel, SharedGuestLimits, SharedGuestSeats,
-    SharedSeat, WsApiServer, WsOptions, GUEST_CAP_RETRY_AFTER_SECS,
+    ForwardedAppOutbound, ForwardedAppStart, ForwardedChannelStart, ForwardedStreamStart,
+    GuestConnectionLimits, OpenedForwardedAppSession, OpenedForwardedChannel,
+    OpenedForwardedStream, SharedGuestLimits, SharedGuestSeats, SharedSeat, WsApiServer, WsOptions,
+    GUEST_CAP_RETRY_AFTER_SECS,
 };
 
 /// This crate's version, which ships in `intentd`'s release-plz version

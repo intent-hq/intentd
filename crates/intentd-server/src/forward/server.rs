@@ -209,6 +209,44 @@ pub async fn drive_forward_peer<S>(
                                 prev.abort.abort();
                             }
                         }
+                        ForwardKind::StreamOpen => {
+                            let stream_id = envelope.stream_id;
+                            let parent_conn_id = envelope.parent_conn_id;
+                            let tenant_id = envelope.tenant_id.clone();
+                            let targets = targets.clone();
+                            let out_tx = out_tx.clone();
+                            let inflight_ref = inflight.clone();
+                            let channels_ref = channels.clone();
+                            let key = ForwardChannelKey {
+                                tenant_id: tenant_id.clone(),
+                                parent_conn_id,
+                                stream_id,
+                            };
+                            channels.begin_pending(key.clone());
+                            let mut guard = inflight
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let handle = tokio::spawn(async move {
+                                Arc::clone(&channels_ref)
+                                    .handle_stream_open(envelope, targets, out_tx)
+                                    .await;
+                                channels_ref.finish_pending(&key);
+                                inflight_ref
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(&stream_id);
+                            });
+                            if let Some(prev) = guard.insert(
+                                stream_id,
+                                InflightEntry {
+                                    tenant_id,
+                                    parent_conn_id,
+                                    abort: handle.abort_handle(),
+                                },
+                            ) {
+                                prev.abort.abort();
+                            }
+                        }
                         ForwardKind::ChannelOpen => {
                             let stream_id = envelope.stream_id;
                             let parent_conn_id = envelope.parent_conn_id;
