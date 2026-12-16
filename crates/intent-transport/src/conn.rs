@@ -500,27 +500,45 @@ fn spawn_forwarded_pump(
                         }
                     };
                     // Race outbound send against URGENT out-of-band close signals
-                    // (`SlowClient`, `HolderChanged`, `AuthRevoked`) so a full
-                    // client outbound lane never delays urgent closure, while
-                    // normal endings (`Ended`, `AppSessionEnded`) let the in-hand
-                    // frame finish and then drain remaining queued frames cleanly.
+                    // (`SlowClient`, `HolderChanged`, `AuthRevoked`) or an abnormal
+                    // sender drop (`None`) so a full client outbound lane never
+                    // delays urgent closure. When the sender sends a graceful
+                    // `Ended` / `AppSessionEnded` and drops, stay pending here so
+                    // the in-hand frame finishes and the outer loop drains any
+                    // remaining queued frames cleanly.
                     tokio::select! {
                         biased;
                         reason = async {
-                            closed
-                                .wait_for(|r| {
-                                    matches!(
-                                        r,
-                                        Some(
-                                            crate::forward::ForwardChannelClose::SlowClient
-                                                | crate::forward::ForwardChannelClose::HolderChanged
-                                                | crate::forward::ForwardChannelClose::AuthRevoked
-                                        )
+                            let is_urgent = |r: Option<crate::forward::ForwardChannelClose>| {
+                                matches!(
+                                    r,
+                                    Some(
+                                        crate::forward::ForwardChannelClose::SlowClient
+                                            | crate::forward::ForwardChannelClose::HolderChanged
+                                            | crate::forward::ForwardChannelClose::AuthRevoked
                                     )
-                                })
+                                )
+                            };
+                            let waited = closed
+                                .wait_for(|r| is_urgent(*r))
                                 .await
                                 .ok()
-                                .and_then(|v| *v)
+                                .map(|guard| *guard);
+                            if let Some(reason) = waited {
+                                return reason;
+                            }
+                            let last = *closed.borrow();
+                            if matches!(
+                                last,
+                                Some(
+                                    crate::forward::ForwardChannelClose::Ended
+                                        | crate::forward::ForwardChannelClose::AppSessionEnded
+                                )
+                            ) {
+                                std::future::pending().await
+                            } else {
+                                last
+                            }
                         } => {
                             apply_close(reason);
                             break;
