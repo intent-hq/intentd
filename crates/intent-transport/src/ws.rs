@@ -544,10 +544,12 @@ struct ForwardConnDropGuard {
 }
 
 impl ForwardConnDropGuard {
-    async fn finish(&mut self) {
-        let Some(forwarder) = self.forwarder.take() else {
-            return;
-        };
+    /// Transfer the abort-join-notify sequence into an independently owned task
+    /// so listener-shutdown cancellation of `finish()` can never drop cleanup
+    /// before `notify_conn_dropped` runs.
+    fn spawn_cleanup(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let forwarder = self.forwarder.take()?;
+        let conn_id = self.conn_id;
         let tasks = std::mem::take(
             &mut *self
                 .tasks
@@ -557,33 +559,24 @@ impl ForwardConnDropGuard {
         for handle in &tasks {
             handle.abort();
         }
-        for handle in tasks {
-            let _ = handle.await;
+        Some(tokio::spawn(async move {
+            for handle in tasks {
+                let _ = handle.await;
+            }
+            forwarder.notify_conn_dropped(conn_id).await;
+        }))
+    }
+
+    async fn finish(&mut self) {
+        if let Some(cleanup) = self.spawn_cleanup() {
+            let _ = cleanup.await;
         }
-        forwarder.notify_conn_dropped(self.conn_id).await;
     }
 }
 
 impl Drop for ForwardConnDropGuard {
     fn drop(&mut self) {
-        if let Some(forwarder) = self.forwarder.take() {
-            let conn_id = self.conn_id;
-            let tasks = std::mem::take(
-                &mut *self
-                    .tasks
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            for handle in &tasks {
-                handle.abort();
-            }
-            tokio::spawn(async move {
-                for handle in tasks {
-                    let _ = handle.await;
-                }
-                forwarder.notify_conn_dropped(conn_id).await;
-            });
-        }
+        let _ = self.spawn_cleanup();
     }
 }
 
