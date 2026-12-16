@@ -299,7 +299,8 @@ async fn next_refusal(refusals: &mut tokio::sync::watch::Receiver<Option<String>
         if refusals.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
-        if let Some(refusal) = refusals.borrow_and_update().clone() {
+        let refusal = refusals.borrow_and_update().clone();
+        if let Some(refusal) = refusal {
             return refusal;
         }
     }

@@ -713,7 +713,8 @@ struct Loops {
 impl Loops {
     async fn stop(&self) {
         self.job_runner.abort().await;
-        for abort in std::mem::take(&mut *lock(&self.aborts)) {
+        let aborts = std::mem::take(&mut *lock(&self.aborts));
+        for abort in aborts {
             abort.abort();
         }
         let _joining = self.joining.lock().await;
@@ -844,7 +845,8 @@ impl JobRunnerSlot {
     /// anyway) and join it unless a graceful stop holds the join; a no-op
     /// once it stopped.
     pub async fn abort(&self) {
-        if let Some(abort) = lock(&self.abort).take() {
+        let abort = lock(&self.abort).take();
+        if let Some(abort) = abort {
             abort.abort();
         }
         let handle = lock(&self.handle).take();

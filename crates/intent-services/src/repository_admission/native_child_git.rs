@@ -291,7 +291,8 @@ impl RepositoryReadRequestScope for Request {
         if self.bound.swap(true, Ordering::AcqRel) {
             return Err(unavailable());
         }
-        match self.state.lock().map_err(denied)?.clone() {
+        let state = self.state.lock().map_err(denied)?.clone();
+        match state {
             State::PublicError => Ok(None),
             State::Empty => Err(unavailable()),
             state => {

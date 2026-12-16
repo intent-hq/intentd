@@ -3630,8 +3630,11 @@ impl Services {
     #[cfg_attr(not(test), expect(clippy::unused_self))]
     pub(crate) fn pr_monitor_flush_lease_timeout(&self) -> Duration {
         #[cfg(test)]
-        if let Some(timeout) = *self.test_pr_monitor_flush_lease_timeout.lock().unwrap() {
-            return timeout;
+        {
+            let timeout = *self.test_pr_monitor_flush_lease_timeout.lock().unwrap();
+            if let Some(timeout) = timeout {
+                return timeout;
+            }
         }
         PR_MONITOR_FLUSH_LEASE_WAIT
     }

@@ -176,13 +176,13 @@ impl PendingWrite {
         };
         if result {
             if let Some(frame) = self.frame {
-                if let Some(receipt) = self
+                let receipt = self
                     .output
                     .receipts
                     .lock()
                     .expect("receipts")
-                    .remove(&frame)
-                {
+                    .remove(&frame);
+                if let Some(receipt) = receipt {
                     let _ = receipt.ack.send(());
                 }
             }

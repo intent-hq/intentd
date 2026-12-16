@@ -5719,7 +5719,7 @@ impl AgentManager {
         let forced = self.force_recreate.lock().unwrap().contains(agent_id);
 
         // 1) Try to resume the persisted session (gated on stored id + capability).
-        match if forced {
+        let resumed = if forced {
             Ok(None)
         } else if let Some((creation, attempt)) = stored_id.as_ref().and_then(|session_id| {
             repository_origin.begin_session(RepositoryCreationIntent::Loaded {
@@ -5752,7 +5752,8 @@ impl AgentManager {
             })
             .await
             .map(|opened| opened.map(|response| (response, None)))
-        } {
+        };
+        match resumed {
             Ok(Some((opened, delivery))) => {
                 // `session/load` replays the prior conversation as a buffered
                 // `session/update` burst (`session/resume` sends none, so the
@@ -14783,14 +14784,14 @@ impl AgentManager {
             std::future::poll_fn(move |cx| {
                 let result = std::future::Future::poll(finish.as_mut(), cx);
                 if result.is_pending() {
-                    if let Some(tx) = self
+                    let pending = self
                         .services
                         .secrets
                         .writer_drain_pending
                         .lock()
                         .unwrap()
-                        .take()
-                    {
+                        .take();
+                    if let Some(tx) = pending {
                         let _ = tx.send("process-registry");
                     }
                 }

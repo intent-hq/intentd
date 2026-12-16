@@ -309,7 +309,8 @@ fn data(bytes: Vec<u8>) -> StreamMsg {
 /// on kernel TCP buffer sizes or timing a slow consumer.
 #[tokio::test]
 async fn full_stream_queue_closes_only_that_stream() {
-    for message in [data(vec![2]), StreamMsg::Eof] {
+    let messages = [data(vec![2]), StreamMsg::Eof];
+    for message in messages {
         let (server_io, client_io) = tokio::io::duplex(1024);
         let server = WebSocketStream::from_raw_socket(
             server_io,

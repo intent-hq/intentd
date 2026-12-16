@@ -113,10 +113,13 @@ async fn github_request(mut stream: TcpStream, state: Arc<GithubState>) -> std::
             }
             (201, json!({"id":"abcdef"}))
         }
-        ("GET", "/gists/abcdef") => match state.gist.lock().unwrap().clone() {
-            Some(v) => (200, v),
-            None => (404, json!({"message":"Not Found"})),
-        },
+        ("GET", "/gists/abcdef") => {
+            let gist = state.gist.lock().unwrap().clone();
+            match gist {
+                Some(v) => (200, v),
+                None => (404, json!({"message":"Not Found"})),
+            }
+        }
         ("DELETE", "/gists/abcdef") => {
             *state.gist.lock().unwrap() = None;
             (204, Value::Null)

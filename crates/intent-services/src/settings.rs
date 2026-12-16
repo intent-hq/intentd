@@ -523,7 +523,8 @@ impl AsyncSecretStore {
                 use std::future::Future;
                 let result = acquire.as_mut().poll(cx);
                 if result.is_pending() {
-                    if let Some(signal) = self.github_lock_pending.lock().unwrap().take() {
+                    let signal = self.github_lock_pending.lock().unwrap().take();
+                    if let Some(signal) = signal {
                         let _ = signal.send(());
                     }
                 }
@@ -855,7 +856,8 @@ impl AsyncSecretStore {
                 use std::future::Future;
                 let polled = std::pin::Pin::new(&mut *handle).poll(cx);
                 if polled.is_pending() {
-                    if let Some(notify) = self.pending_polled.lock().unwrap().take() {
+                    let notify = self.pending_polled.lock().unwrap().take();
+                    if let Some(notify) = notify {
                         let _ = notify.send(());
                     }
                 }

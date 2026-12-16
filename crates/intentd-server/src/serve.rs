@@ -176,7 +176,7 @@ pub async fn serve_tenant_with(
     keyring: Arc<SecretKeyring>,
     orchestrator: OrchestratorOnly,
 ) -> Result<ServedTenant> {
-    match try_serve_tenant_with(
+    let claimed = try_serve_tenant_with(
         pool,
         tenant,
         data_dir,
@@ -187,8 +187,8 @@ pub async fn serve_tenant_with(
         orchestrator,
         ClaimMode::Start,
     )
-    .await?
-    {
+    .await?;
+    match claimed {
         Claimed::Served(served) => Ok(*served),
         Claimed::Held(held) => Err(held.into_error()),
         Claimed::NotOpen(state) => Err(not_open(tenant, state)),
@@ -314,33 +314,37 @@ async fn try_serve_tenant_with(
     install_receive_hooks(data_dir)
         .map_err(|e| Error::Internal(format!("tenant {tenant}: node git receive hooks: {e}")))?;
     let (store, lease) = match mode {
-        ClaimMode::Start => match Store::try_open_postgres_owned(
-            pool,
-            id,
-            PostgresOptions::default(),
-            instance,
-            timing.ttl,
-            orchestrator,
-        )
-        .await?
-        {
-            Ok(opened) => opened,
-            Err(held) => return Ok(Claimed::Held(held)),
-        },
-        ClaimMode::Reclaim => match Store::try_reclaim_postgres_owned(
-            pool,
-            id,
-            PostgresOptions::default(),
-            instance,
-            timing.ttl,
-            orchestrator,
-        )
-        .await?
-        {
-            OpenClaim::Owned(store, lease) => (*store, lease),
-            OpenClaim::Held(held) => return Ok(Claimed::Held(held)),
-            OpenClaim::NotOpen(state) => return Ok(Claimed::NotOpen(state)),
-        },
+        ClaimMode::Start => {
+            let opened = Store::try_open_postgres_owned(
+                pool,
+                id,
+                PostgresOptions::default(),
+                instance,
+                timing.ttl,
+                orchestrator,
+            )
+            .await?;
+            match opened {
+                Ok(opened) => opened,
+                Err(held) => return Ok(Claimed::Held(held)),
+            }
+        }
+        ClaimMode::Reclaim => {
+            let claimed = Store::try_reclaim_postgres_owned(
+                pool,
+                id,
+                PostgresOptions::default(),
+                instance,
+                timing.ttl,
+                orchestrator,
+            )
+            .await?;
+            match claimed {
+                OpenClaim::Owned(store, lease) => (*store, lease),
+                OpenClaim::Held(held) => return Ok(Claimed::Held(held)),
+                OpenClaim::NotOpen(state) => return Ok(Claimed::NotOpen(state)),
+            }
+        }
     };
     let epoch = lease.epoch;
     let lease = TenantLeaseKeeper::spawn_with_margin(store.clone(), lease, timing.margin);

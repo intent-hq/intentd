@@ -1001,7 +1001,8 @@ impl Services {
                 std::future::poll_fn(move |cx| {
                     let result = std::future::Future::poll(acquire.as_mut(), cx);
                     if result.is_pending() {
-                        if let Some(tx) = self.secrets.writer_drain_pending.lock().unwrap().take() {
+                        let pending = self.secrets.writer_drain_pending.lock().unwrap().take();
+                        if let Some(tx) = pending {
                             let _ = tx.send("collaboration-state");
                         }
                     }
@@ -1035,7 +1036,8 @@ impl Services {
                     std::future::poll_fn(move |cx| {
                         let result = std::future::Future::poll(sleep.as_mut(), cx);
                         if result.is_pending() {
-                            if let Some(pending) = entry.sleep_pending.lock().unwrap().take() {
+                            let pending = entry.sleep_pending.lock().unwrap().take();
+                            if let Some(pending) = pending {
                                 let _ = pending.send(());
                             }
                         }
@@ -3117,7 +3119,8 @@ mod tests {
         fn delete(&self, key: &str) -> Result<()> {
             self.store.delete(key)?;
             if key == ACCOUNT {
-                if let Some(arm) = self.arm_worker_failure.lock().unwrap().take() {
+                let arm = self.arm_worker_failure.lock().unwrap().take();
+                if let Some(arm) = arm {
                     arm();
                 }
             }

@@ -581,7 +581,8 @@ impl intent_core::AgentReverseDispatch for LiveSet {
     }
     fn live_clients(&self) -> Vec<intent_core::ReverseLiveClient> {
         let snapshot = self.0.lock().unwrap().clone();
-        if let Some(late) = self.1.lock().unwrap().take() {
+        let late = self.1.lock().unwrap().take();
+        if let Some(late) = late {
             self.0.lock().unwrap().push(late);
         }
         snapshot

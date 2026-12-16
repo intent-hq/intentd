@@ -321,7 +321,8 @@ fn spawn_mock(
                 }
                 (None, Some(id)) => {
                     if let Some(key) = id.as_i64() {
-                        if let Some(tx) = pending.lock().unwrap().remove(&key) {
+                        let tx = pending.lock().unwrap().remove(&key);
+                        if let Some(tx) = tx {
                             let _ = tx.send(value.clone());
                         }
                     }

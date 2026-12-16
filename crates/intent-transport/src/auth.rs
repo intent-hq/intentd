@@ -374,7 +374,8 @@ impl AsyncTokenStore {
         rx: &mut watch::Receiver<Option<Option<String>>>,
         remaining: Duration,
     ) -> Option<String> {
-        if let Some(v) = rx.borrow().clone() {
+        let current = rx.borrow().clone();
+        if let Some(v) = current {
             return v;
         }
         if remaining.is_zero() {
@@ -390,7 +391,8 @@ impl AsyncTokenStore {
             }
             match timeout(left, rx.changed()).await {
                 Ok(Ok(())) => {
-                    if let Some(v) = rx.borrow().clone() {
+                    let current = rx.borrow().clone();
+                    if let Some(v) = current {
                         return v;
                     }
                 }

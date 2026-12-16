@@ -245,12 +245,12 @@ impl AgentSteer {
             activity,
             handoffs: VecDeque::new(),
         };
-        if let Some(previous) = self
+        let previous = self
             .prompt_turns
             .lock()
             .unwrap()
-            .insert(agent_id.clone(), state)
-        {
+            .insert(agent_id.clone(), state);
+        if let Some(previous) = previous {
             previous.cancel_fence.store(true, Ordering::SeqCst);
         }
         PromptTurnGuard {

@@ -248,7 +248,8 @@ async fn ready(
                 *crate::lock(&runner.child) = Some(RunnerProcess::watch(spawned));
                 // A stop that ran meanwhile did not see this child.
                 if runner.stopping() {
-                    if let Some(child) = crate::lock(&runner.child).take() {
+                    let child = crate::lock(&runner.child).take();
+                    if let Some(child) = child {
                         child.kill_after(Duration::ZERO);
                     }
                     return Err(Error::Internal("this backend is shutting down".into()));

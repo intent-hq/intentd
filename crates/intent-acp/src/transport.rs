@@ -489,7 +489,8 @@ impl WriteFences {
             .disarm(id)
             .is_some_and(|fence| fence.load(Ordering::SeqCst));
         if revoked {
-            if let Some(request) = pending.lock().unwrap().remove(&id) {
+            let request = pending.lock().unwrap().remove(&id);
+            if let Some(request) = request {
                 let _ = request.sender.send(Err(JsonRpcError {
                     code: FENCED_WRITE_CODE,
                     message: FENCED_WRITE_AT_WRITE_MSG.into(),

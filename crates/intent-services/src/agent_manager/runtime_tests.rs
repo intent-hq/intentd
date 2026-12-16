@@ -141,7 +141,8 @@ impl AgentRuntime for FakeRuntime {
                 .lock()
                 .unwrap()
                 .push((session_id.to_owned(), prompt));
-            if let Some(error) = self.exited.lock().unwrap().clone() {
+            let exited = self.exited.lock().unwrap().clone();
+            if let Some(error) = exited {
                 self.entered.notify_one();
                 return Err(AcpError::Transport(format!(
                     "node-agent-not-running: {error}"

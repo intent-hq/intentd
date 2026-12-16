@@ -553,7 +553,8 @@ impl SweepingProbe {
 impl TreeMemoryProbe for SweepingProbe {
     fn sample(&self) -> Option<TreeSample> {
         let mut last = self.1.lock().unwrap();
-        if let Some(next) = self.0.lock().unwrap().next() {
+        let next = self.0.lock().unwrap().next();
+        if let Some(next) = next {
             *last = Some(next);
         }
         *last

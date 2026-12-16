@@ -2432,61 +2432,58 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
         auth_failures: Mutex::new(HashMap::new()),
         refreshing: RefreshCoalescer::default(),
     });
-    let service = match ExecutorService::start(
-        ExecutorDeps {
-            data_dir: parts.data_dir.to_owned(),
-            work_base: {
-                let settings = parts.settings.clone();
-                Arc::new(move || {
-                    let snapshot = settings.snapshot();
-                    intent_services::resolve_runner_work_dir(&snapshot, machine_home().as_deref())
-                        .map_err(|e| anyhow::anyhow!("{e}"))
-                })
-            },
-            node_id,
-            admission: Arc::new(RegistryAdmission(parts.manager.clone())),
-            launch: Arc::new(SettingsLaunch(
-                parts.settings.clone(),
-                parts.services.may_spawn_provider_locally(),
-            )),
-            one_shot: Some(Arc::new(ServicesOneShot(parts.services.clone()))),
-            node_invite: Some(Arc::new(ServicesNodeInvite(parts.services.clone()))),
-            home_records: Some(home_records),
-            report: report.clone(),
-            executable,
-            link_traffic: Some(parts.services.link_traffic().clone()),
-            resources: Arc::new(intent_services::host_resources::sample_host),
-            purge_idle_after_days: {
-                let settings = parts.settings.clone();
-                Arc::new(move || {
-                    intent_services::remote_agents_purge_idle_after_days(
-                        &settings.snapshot().effective,
-                    )
-                })
-            },
-            active_credentials: {
-                let store = parts.services.store().clone();
-                Arc::new(move || {
-                    let store = store.clone();
-                    Box::pin(async move {
-                        Ok(store
-                            .list_active_executor_credentials()
-                            .await?
-                            .into_iter()
-                            .map(|credential| credential.id)
-                            .collect())
-                    })
-                })
-            },
+    let deps = ExecutorDeps {
+        data_dir: parts.data_dir.to_owned(),
+        work_base: {
+            let settings = parts.settings.clone();
+            Arc::new(move || {
+                let snapshot = settings.snapshot();
+                intent_services::resolve_runner_work_dir(&snapshot, machine_home().as_deref())
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            })
         },
-        parts.services.subscribe_executor_revocations(),
-    ) {
-        Ok(service) => service,
-        Err(error) => {
-            tracing::warn!(%error, "executor: remote agents are unavailable on this machine");
-            return None;
-        }
+        node_id,
+        admission: Arc::new(RegistryAdmission(parts.manager.clone())),
+        launch: Arc::new(SettingsLaunch(
+            parts.settings.clone(),
+            parts.services.may_spawn_provider_locally(),
+        )),
+        one_shot: Some(Arc::new(ServicesOneShot(parts.services.clone()))),
+        node_invite: Some(Arc::new(ServicesNodeInvite(parts.services.clone()))),
+        home_records: Some(home_records),
+        report: report.clone(),
+        executable,
+        link_traffic: Some(parts.services.link_traffic().clone()),
+        resources: Arc::new(intent_services::host_resources::sample_host),
+        purge_idle_after_days: {
+            let settings = parts.settings.clone();
+            Arc::new(move || {
+                intent_services::remote_agents_purge_idle_after_days(&settings.snapshot().effective)
+            })
+        },
+        active_credentials: {
+            let store = parts.services.store().clone();
+            Arc::new(move || {
+                let store = store.clone();
+                Box::pin(async move {
+                    Ok(store
+                        .list_active_executor_credentials()
+                        .await?
+                        .into_iter()
+                        .map(|credential| credential.id)
+                        .collect())
+                })
+            })
+        },
     };
+    let service =
+        match ExecutorService::start(deps, parts.services.subscribe_executor_revocations()) {
+            Ok(service) => service,
+            Err(error) => {
+                tracing::warn!(%error, "executor: remote agents are unavailable on this machine");
+                return None;
+            }
+        };
     // Keep the provider report warm while any executor credential is
     // active; model discovery may run provider CLIs, so it never runs on a
     // bind, and never on a machine no backend was given access to. A change

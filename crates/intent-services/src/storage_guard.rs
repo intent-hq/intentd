@@ -160,12 +160,12 @@ impl StorageGuard {
     }
 
     fn resolve_temp_roots(&self) -> Vec<PathBuf> {
-        if let Some(custom) = self
+        let custom = self
             .temp_roots_override
             .read()
             .expect("storage temp_roots_override lock poisoned")
-            .clone()
-        {
+            .clone();
+        if let Some(custom) = custom {
             return custom;
         }
         default_temp_roots()

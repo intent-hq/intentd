@@ -106,7 +106,8 @@ impl McpPrivatePolicy for Policy {
                 "fixture admission panic"
             );
             if self.replay.load(Ordering::SeqCst) {
-                if let Some(receipt) = self.stolen.lock().unwrap().take() {
+                let stolen = self.stolen.lock().unwrap().take();
+                if let Some(receipt) = stolen {
                     return McpPrivateAdmission::Transferred(receipt);
                 }
                 if let McpPrivateAdmission::Transferred(receipt) = packet.transfer(boundary) {
@@ -1309,7 +1310,8 @@ pub(crate) mod optional {
                     );
                 }
                 if mode == 4 {
-                    if let Some(receipt) = self.0.stolen.lock().unwrap().take() {
+                    let stolen = self.0.stolen.lock().unwrap().take();
+                    if let Some(receipt) = stolen {
                         return McpPrivateAdmission::Transferred(receipt);
                     }
                 }

@@ -10815,7 +10815,8 @@ mod wsapi6_bindings_tests {
                 agent_id.map(|a| a.as_str().to_string()),
             ));
             let fe_envelope = self.browser_exec_fe_envelope.lock().unwrap().clone();
-            if let Some(error) = self.browser_exec_error.lock().unwrap().clone() {
+            let exec_error = self.browser_exec_error.lock().unwrap().clone();
+            if let Some(error) = exec_error {
                 return Box::pin(async move { Err(intent_core::Error::Internal(error)) });
             }
             // Reference parity: a single-action batch yields the sole action's

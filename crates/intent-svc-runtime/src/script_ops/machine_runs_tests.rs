@@ -733,10 +733,11 @@ async fn machine_run_output_replies_are_bounded() {
             })
         };
         let start = loop {
-            if let Some(start) = rec.frames.lock().unwrap().iter().find_map(|f| match f {
+            let start = rec.frames.lock().unwrap().iter().find_map(|f| match f {
                 LinkFrame::ScriptStart(s) => Some(s.clone()),
                 _ => None,
-            }) {
+            });
+            if let Some(start) = start {
                 break start;
             }
             tokio::task::yield_now().await;

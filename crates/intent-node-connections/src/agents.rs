@@ -270,7 +270,8 @@ impl Agents {
     /// Mark `agent_id`'s sink as launched on `generation` if it has not been
     /// stamped yet.
     pub(crate) fn mark_launched_if_unset(&self, agent_id: &AgentId, generation: u64) {
-        if let Some(sink) = lock(&self.sinks).get(agent_id).cloned() {
+        let sink = lock(&self.sinks).get(agent_id).cloned();
+        if let Some(sink) = sink {
             sink.mark_launched_if_unset(generation);
         }
     }
@@ -302,7 +303,8 @@ impl Agents {
 
     /// End `agent_id`'s sink: waiting prompts fail and it is no longer live.
     pub fn close(&self, agent_id: &AgentId) {
-        if let Some(sink) = lock(&self.sinks).remove(agent_id) {
+        let sink = lock(&self.sinks).remove(agent_id);
+        if let Some(sink) = sink {
             sink.close();
         }
     }

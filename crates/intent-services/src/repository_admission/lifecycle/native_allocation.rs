@@ -142,7 +142,8 @@ impl NativeAllocation {
         self.retire();
         let mut state = self.state.subscribe();
         loop {
-            match state.borrow_and_update().joined {
+            let joined = state.borrow_and_update().joined;
+            match joined {
                 Some(true) => return Ok(()),
                 Some(false) => return Err(AdmissionError::Unavailable),
                 None => {}

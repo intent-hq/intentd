@@ -968,8 +968,11 @@ async fn resolve_claude_binary(
     state: &ProviderAuthFlowState,
 ) -> std::result::Result<PathBuf, String> {
     #[cfg(test)]
-    if let Some(path) = state.inner.cli_override.lock().unwrap().clone() {
-        return Ok(path);
+    {
+        let cli_override = state.inner.cli_override.lock().unwrap().clone();
+        if let Some(path) = cli_override {
+            return Ok(path);
+        }
     }
     let _ = state;
 

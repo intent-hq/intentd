@@ -8518,13 +8518,13 @@ impl Services {
             std::future::poll_fn(move |cx| {
                 let result = std::future::Future::poll(drain.as_mut(), cx);
                 if result.is_pending() {
-                    if let Some(tx) = self
+                    let pending = self
                         .secrets
                         .writer_drain_pending
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take()
-                    {
+                        .take();
+                    if let Some(tx) = pending {
                         let _ = tx.send("settings-tasks");
                     }
                 }
@@ -8554,13 +8554,13 @@ impl Services {
                 std::future::poll_fn(move |cx| {
                     let result = std::future::Future::poll(acquire.as_mut(), cx);
                     if result.is_pending() {
-                        if let Some(tx) = self
+                        let pending = self
                             .secrets
                             .writer_drain_pending
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .take()
-                        {
+                            .take();
+                        if let Some(tx) = pending {
                             let _ = tx.send("gitlab-state");
                         }
                     }
@@ -8579,13 +8579,13 @@ impl Services {
             std::future::poll_fn(move |cx| {
                 let result = std::future::Future::poll(drain.as_mut(), cx);
                 if result.is_pending() {
-                    if let Some(tx) = self
+                    let pending = self
                         .secrets
                         .writer_drain_pending
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take()
-                    {
+                        .take();
+                    if let Some(tx) = pending {
                         let _ = tx.send("store-tasks");
                     }
                 }
@@ -32375,7 +32375,8 @@ impl WorkspaceApi for Services {
             let worktree = git_ops::worktree_path(&ws).ok_or_else(|| {
                 Error::Internal("Failed to push: workspace has no worktree".to_string())
             })?;
-            if let Some(plan) = native_operation.prepare(&ws, &worktree).await? {
+            let plan = native_operation.prepare(&ws, &worktree).await?;
+            if let Some(plan) = plan {
                 let outcome = plan
                     .execute(Some(force))
                     .await?
@@ -32464,7 +32465,8 @@ impl WorkspaceApi for Services {
             let worktree = git_ops::worktree_path(&ws).ok_or_else(|| {
                 Error::Internal("Failed to fetch: workspace has no worktree".to_string())
             })?;
-            if let Some(plan) = native_operation.prepare(&ws, &worktree).await? {
+            let plan = native_operation.prepare(&ws, &worktree).await?;
+            if let Some(plan) = plan {
                 plan.execute(None).await?;
                 return Ok(());
             }

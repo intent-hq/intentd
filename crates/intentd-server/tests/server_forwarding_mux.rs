@@ -817,7 +817,8 @@ async fn cancel_and_parent_conn_dropped_abort_in_flight_handler() {
                 }
                 let dropped_tx = self.dropped.lock().await.take();
                 let _guard = DropSignal(dropped_tx);
-                if let Some(tx) = self.entered.lock().await.take() {
+                let entered = self.entered.lock().await.take();
+                if let Some(tx) = entered {
                     let _ = tx.send(());
                 }
                 std::future::pending::<()>().await;

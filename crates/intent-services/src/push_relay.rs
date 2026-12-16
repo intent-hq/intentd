@@ -123,8 +123,11 @@ impl Services {
     #[cfg_attr(not(any(test, feature = "test-hooks")), expect(clippy::unused_self))]
     fn push_relay_url(&self) -> String {
         #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(url) = self.push_relay.url.lock().unwrap().clone() {
-            return url;
+        {
+            let url = self.push_relay.url.lock().unwrap().clone();
+            if let Some(url) = url {
+                return url;
+            }
         }
         client::relay_url()
     }
@@ -132,8 +135,11 @@ impl Services {
     #[cfg_attr(not(any(test, feature = "test-hooks")), expect(clippy::unused_self))]
     fn push_publisher_lease_ttl(&self) -> Duration {
         #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(ttl) = *self.push_relay.lease_ttl.lock().unwrap() {
-            return ttl;
+        {
+            let ttl = *self.push_relay.lease_ttl.lock().unwrap();
+            if let Some(ttl) = ttl {
+                return ttl;
+            }
         }
         PUSH_PUBLISHER_LEASE_TTL
     }
@@ -141,8 +147,11 @@ impl Services {
     #[cfg_attr(not(any(test, feature = "test-hooks")), expect(clippy::unused_self))]
     fn push_publisher_lease_retry(&self) -> Duration {
         #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(retry) = *self.push_relay.lease_retry.lock().unwrap() {
-            return retry;
+        {
+            let retry = *self.push_relay.lease_retry.lock().unwrap();
+            if let Some(retry) = retry {
+                return retry;
+            }
         }
         PUSH_PUBLISHER_LEASE_RETRY
     }
