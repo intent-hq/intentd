@@ -1,6 +1,6 @@
 [package]
 name = "intent-sourcecontrol"
-version = "0.11.477"
+version = "0.11.478"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
