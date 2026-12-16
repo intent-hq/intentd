@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.479] - 2026-12-16
+
+### 🚀 Features
+
+- *(server)* Wire replica-to-holder unary forwarding over /internal/forward (P1b) ([#4505](https://github.com/intent-hq/intentd/pull/4505))
+
+
 ## [0.11.478] - 2026-12-16
 
 ### 🚀 Features
