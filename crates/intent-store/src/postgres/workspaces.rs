@@ -2267,7 +2267,34 @@ impl PgStore {
         let sql = format!("SELECT {HOME_COLUMNS} FROM workspace_home WHERE tenant_id = $1");
         Ok(self.home_rows(&sql, None).await?.into_iter().collect())
     }
+}
 
+/// Single-shard indexed lookup of a workspace's home `node_id` (machine id) on
+/// `workspace_home` primary key `(tenant_id, workspace_id)`.
+///
+/// Returns `Ok(None)` when the workspace has no remote home row or its `node_id`
+/// is `NULL` (tenant-local or detached workspace).
+///
+/// # Errors
+/// `Error::StoreBusy` when no pool connection comes free; `Error::Internal` on
+/// database error.
+pub async fn workspace_home_node_id(
+    pool: &sqlx::PgPool,
+    tenant: super::TenantId,
+    workspace_id: &str,
+) -> Result<Option<String>> {
+    let row: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT node_id FROM workspace_home WHERE tenant_id = $1 AND workspace_id = $2",
+    )
+    .bind(tenant.as_str())
+    .bind(workspace_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(db)?;
+    Ok(row.flatten().filter(|id| !id.trim().is_empty()))
+}
+
+impl PgStore {
     pub async fn homes_on_machine(
         &self,
         node_id: &str,
