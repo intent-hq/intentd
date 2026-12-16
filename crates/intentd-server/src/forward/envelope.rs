@@ -1,0 +1,199 @@
+//! Wire envelope and JSON-RPC error contract for `/internal/forward` (P0 §2.2, §4, §9, §13).
+
+use std::net::IpAddr;
+
+use intent_core::{HostRole, PrincipalId};
+use intent_transport::MAX_OUTBOUND_MESSAGE_BYTES;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// Maximum WebSocket frame/message size on `/internal/forward`:
+/// `MAX_OUTBOUND_MESSAGE_BYTES` (40 MiB) + 64 KiB envelope overhead so any valid
+/// 40 MiB JSON-RPC payload never fails peer framing (P0 §9).
+pub const MAX_PEER_FRAME_BYTES: usize = MAX_OUTBOUND_MESSAGE_BYTES + 64 * 1024;
+
+/// Multiplexed frame sent from a replica (caller) to a holder over `/internal/forward`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForwardEnvelope {
+    pub tenant_id: String,
+    pub source_instance_id: String,
+    pub stream_id: u64,
+    pub parent_conn_id: u64,
+    pub kind: ForwardKind,
+    pub caller: ForwardedCaller,
+    pub client_id: Option<String>,
+    pub device_name: Option<String>,
+    pub is_tcp: bool,
+    pub desktop: Option<ForwardedDesktopConnection>,
+    pub client_ip: IpAddr,
+    pub rpc_id: Option<Value>,
+    pub method: String,
+    pub params: Value,
+    pub deadline_ms: u64,
+}
+
+/// Frame kind on `/internal/forward` (P1 subset; P3/P4 add channels, streams, reverse calls).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForwardKind {
+    /// One unary JSON-RPC request (or notification when `rpc_id` is `None`).
+    Unary,
+    /// Cancel an in-flight unary `stream_id` (e.g. after replica timeout).
+    Cancel,
+    /// The client WebSocket `parent_conn_id` dropped on the replica; cancel all
+    /// in-flight work bound to it.
+    ParentConnDropped,
+}
+
+/// Authenticated caller metadata carried across `/internal/forward` (P0 §2.2).
+/// Every credential is re-verified at the holder against the store before dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForwardedCaller {
+    LegacyOwner {
+        principal_id: PrincipalId,
+        token_hash: String,
+    },
+    Principal {
+        principal_id: PrincipalId,
+        host_role: HostRole,
+        token_hash: String,
+    },
+    App {
+        app_id: String,
+        session_id: String,
+        level: String,
+    },
+    UnauthenticatedInvite,
+}
+
+impl ForwardedCaller {
+    /// Principal bound to this forwarded caller, if it is a wire principal.
+    #[must_use]
+    pub fn principal_id(&self) -> Option<&PrincipalId> {
+        match self {
+            Self::LegacyOwner { principal_id, .. } | Self::Principal { principal_id, .. } => {
+                Some(principal_id)
+            }
+            Self::App { .. } | Self::UnauthenticatedInvite => None,
+        }
+    }
+}
+
+/// Desktop connection identity established by `client.hello` on the replica.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardedDesktopConnection {
+    pub client_id: String,
+    pub principal_id: PrincipalId,
+    pub connection_epoch: String,
+}
+
+/// Multiplexed reply frame sent from holder back to replica over `/internal/forward`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForwardReplyFrame {
+    pub stream_id: u64,
+    pub outcome: ForwardReply,
+}
+
+/// Outcome of one forwarded unary call on the holder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForwardReply {
+    /// Complete JSON-RPC response frame text, or `None` for notifications.
+    RpcResponse(Option<String>),
+    /// Pre-dispatch check failed: this process is not the unfenced holder of
+    /// `tenant_id`. Guaranteed zero side effects; replica may retry once (§13.3).
+    NotHolder,
+    /// Holdership was lost after dispatch started. Outcome is unknown; replica
+    /// must NOT retry (§13.3, §13.4).
+    HolderChanged,
+    /// Credential was revoked, host role changed, or desktop principal mismatched;
+    /// replica closes the client WS with `1008 Policy Violation`.
+    AuthRevoked { reason: String },
+}
+
+/// JSON-RPC error frame when no live holder is available after the 2 s grace
+/// window (pre-send, zero side effects: `retryable: true`).
+#[must_use]
+pub fn holder_unavailable_frame(rpc_id: &Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "error": {
+            "code": -32603,
+            "message": "Resource holder temporarily unavailable",
+            "data": {
+                "code": "holder-unavailable",
+                "retryable": true,
+            }
+        }
+    })
+    .to_string()
+}
+
+/// JSON-RPC error frame when holdership is lost after the request was sent
+/// (§13.4: `retryable: false`, `outcome: "unknown"` because a write may have committed).
+#[must_use]
+pub fn holder_changed_frame(rpc_id: &Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "error": {
+            "code": -32603,
+            "message": "Resource holder changed while request was in flight",
+            "data": {
+                "code": "holder-changed",
+                "retryable": false,
+                "outcome": "unknown",
+            }
+        }
+    })
+    .to_string()
+}
+
+/// JSON-RPC error frame when a forwarded unary call times out.
+///
+/// Per §13.4:
+/// - Before send (`after_send == false`): `retryable: true` (nothing ran).
+/// - After send (`after_send == true`): `retryable: false`, `outcome: "unknown"`
+///   (a write may have committed on the holder).
+#[must_use]
+pub fn forward_timeout_frame(rpc_id: &Value, after_send: bool) -> String {
+    let data = if after_send {
+        json!({
+            "code": "forward-timeout",
+            "retryable": false,
+            "outcome": "unknown",
+        })
+    } else {
+        json!({
+            "code": "forward-timeout",
+            "retryable": true,
+        })
+    };
+    json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "error": {
+            "code": -32603,
+            "message": "Forwarded request timed out",
+            "data": data,
+        }
+    })
+    .to_string()
+}
+
+/// JSON-RPC error frame when the replica's forward-concurrency cap is full (P0 §9).
+#[must_use]
+pub fn server_overloaded_frame(rpc_id: &Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "error": {
+            "code": -32011,
+            "message": "Server overloaded",
+            "data": {
+                "code": "server-overloaded",
+                "retryable": true,
+            }
+        }
+    })
+    .to_string()
+}

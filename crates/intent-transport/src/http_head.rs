@@ -17,6 +17,12 @@ pub const HEADER_FORWARDED_FOR: &str = "x-forwarded-for";
 /// Internal router → server header carrying [`crate::ROUTER_PROTOCOL_VERSION`].
 pub const HEADER_ROUTER_PROTOCOL: &str = "x-intent-router-protocol";
 
+/// Internal server-peer → server-peer header carrying [`crate::PEER_PROTOCOL_VERSION`].
+pub const HEADER_PEER_PROTOCOL: &str = "x-intent-peer-protocol";
+
+/// Internal server-peer → server-peer header carrying the caller's `instance_id`.
+pub const HEADER_PEER_INSTANCE: &str = "x-intent-peer-instance";
+
 /// Parsed HTTP upgrade request head.
 #[derive(Debug, Clone)]
 pub struct ParsedUpgradeHead {
@@ -33,6 +39,8 @@ pub struct ParsedUpgradeHead {
     pub intent_tenant: Option<String>,
     pub forwarded_for: Option<String>,
     pub router_protocol: Option<String>,
+    pub peer_protocol: Option<String>,
+    pub peer_instance: Option<String>,
 }
 
 /// Read an HTTP request head up to and including the terminating `\r\n\r\n`,
@@ -93,6 +101,8 @@ pub fn parse_upgrade_head(head: &[u8]) -> Option<ParsedUpgradeHead> {
     let mut intent_tenant = None;
     let mut forwarded_for = None;
     let mut router_protocol = None;
+    let mut peer_protocol = None;
+    let mut peer_instance = None;
 
     for h in req.headers.iter() {
         if h.name
@@ -122,6 +132,10 @@ pub fn parse_upgrade_head(head: &[u8]) -> Option<ParsedUpgradeHead> {
             forwarded_for = header_str(h.value);
         } else if h.name.eq_ignore_ascii_case(HEADER_ROUTER_PROTOCOL) {
             router_protocol = header_str(h.value);
+        } else if h.name.eq_ignore_ascii_case(HEADER_PEER_PROTOCOL) {
+            peer_protocol = header_str(h.value);
+        } else if h.name.eq_ignore_ascii_case(HEADER_PEER_INSTANCE) {
+            peer_instance = header_str(h.value);
         }
     }
 
@@ -139,6 +153,8 @@ pub fn parse_upgrade_head(head: &[u8]) -> Option<ParsedUpgradeHead> {
         intent_tenant,
         forwarded_for,
         router_protocol,
+        peer_protocol,
+        peer_instance,
     })
 }
 

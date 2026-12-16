@@ -44,11 +44,11 @@ use intentd_server::serve::{
     serve_replica, try_serve_tenant, LeaseTiming, Reclaim, ServedReplica, ServedTenant, Serving,
 };
 use intentd_server::{
-    claim_wait_from_env, handoff_from_env, install_nats, instance_id, internal_addr_from_env,
-    is_fatal, nats_from_env, replica_from_env, request_writes_from_env, tenants_from_env,
-    wait_for_lease, StopMode, CLAIM_POLL, CLAIM_WAIT_ENV, DEFAULT_TENANT, FENCE_OVERRAN_EXIT,
-    HANDOFF_ENV, INSTANCE_ENV, INTERNAL_ADDR_ENV, NATS_CREDS_ENV, NATS_URL_ENV, POSTGRES_URL_ENV,
-    REPLICA_ENV, REQUEST_WRITES_ENV, TENANTS_ENV,
+    claim_wait_from_env, forwarding_from_env, handoff_from_env, install_nats, instance_id,
+    internal_addr_from_env, is_fatal, nats_from_env, replica_from_env, request_writes_from_env,
+    tenants_from_env, wait_for_lease, StopMode, CLAIM_POLL, CLAIM_WAIT_ENV, DEFAULT_TENANT,
+    FENCE_OVERRAN_EXIT, FORWARDING_ENV, HANDOFF_ENV, INSTANCE_ENV, INTERNAL_ADDR_ENV,
+    NATS_CREDS_ENV, NATS_URL_ENV, POSTGRES_URL_ENV, REPLICA_ENV, REQUEST_WRITES_ENV, TENANTS_ENV,
 };
 
 /// Connections the shared pool keeps; each tenant writes through it.
@@ -231,6 +231,10 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
         tracing::info!(
             "{REPLICA_ENV} is on: a tenant whose lease another instance holds is served as a replica"
         );
+    }
+    let forwarding = forwarding_from_env(std::env::var(FORWARDING_ENV).ok().as_deref())?;
+    if forwarding {
+        tracing::info!("{FORWARDING_ENV} is on: /internal/forward peer mux is mounted");
     }
     // Read once, before anything connects: a bad value claims nothing.
     let nats = nats_from_env(
@@ -724,6 +728,17 @@ async fn start_multi_tenant_listener(
     let config =
         intentd_server::listen::MultiTenantListenConfig::from_env(var, data_dir, default_tenant)?;
     let listener = intentd_server::listen::MultiTenantListener::start(config).await?;
+    let validator_pool = pool.clone();
+    listener.set_peer_instance_validator(Arc::new(move |peer_instance| {
+        let pool = validator_pool.clone();
+        Box::pin(async move {
+            intent_store::postgres::live_server_process(&pool, &peer_instance)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        })
+    }));
     for owner in served {
         if let Err(error) = mount_owner(pool, keyring, &listener, owner).await {
             listener.stop().await;
@@ -771,14 +786,17 @@ async fn mount_owner(
     let router_fingerprint =
         resolve_router_fingerprint(pool, keyring, listener, owner.tenant()).await?;
     listener
-        .mount_tenant(intentd_server::listen::TenantMount {
-            tenant: owner.tenant(),
-            services: owner.services(),
-            bus: owner.bus(),
-            reverse: owner.reverse().clone(),
-            connections: owner.connections(),
-            router_fingerprint,
-        })
+        .mount_tenant_with_fence(
+            intentd_server::listen::TenantMount {
+                tenant: owner.tenant(),
+                services: owner.services(),
+                bus: owner.bus(),
+                reverse: owner.reverse().clone(),
+                connections: owner.connections(),
+                router_fingerprint,
+            },
+            Some(owner.fence().clone()),
+        )
         .await
         .map_err(|e| format!("tenant {}: client listener: {e}", owner.tenant()))
 }

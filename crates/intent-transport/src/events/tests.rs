@@ -1190,6 +1190,9 @@ mod emit_path_taxonomy {
         "antigravity-agy-v1:missing",
         // remote_artifacts.rs — Markdown fenced rich-block language tag, never an event type.
         "ws-block:video",
+        // tls.rs — X.509 URI SANs for internal mTLS peer-class authentication.
+        "urn:intent:peer:router",
+        "urn:intent:peer:server",
     ];
 
     /// `ns:name`, `ns:name:sub`, … — segments of `[A-Za-z0-9._-]`, each

@@ -1,0 +1,405 @@
+//! `/internal/forward` server-side WebSocket mux handler (holder side, P1).
+//!
+//! Runs exclusively on `HopKind::ServerPeerMtls` connections authenticated with
+//! a client certificate carrying `urn:intent:peer:server` and a live
+//! `X-Intent-Peer-Instance` row.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt as _, StreamExt as _};
+use intent_core::caller::WireCredential;
+use intent_core::desktop::DesktopConnection;
+use intent_core::tenant_fence::TenantFence;
+use intent_core::{Caller, ClientId, HostRole};
+use intent_transport::http_head::{reject, ParsedUpgradeHead};
+use intent_transport::{constant_time_str_eq, hash_token, WsApiServer};
+use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::{Message, Role, WebSocketConfig};
+use tokio_tungstenite::WebSocketStream;
+
+use super::envelope::{
+    ForwardEnvelope, ForwardKind, ForwardReply, ForwardReplyFrame, ForwardedCaller,
+    MAX_PEER_FRAME_BYTES,
+};
+use super::{
+    DEFAULT_PEER_HEARTBEAT_INTERVAL, DEFAULT_PEER_HEARTBEAT_TIMEOUT, PEER_OUTBOUND_QUEUE_CAPACITY,
+};
+
+/// Mounted tenant handle looked up by `tenant_id` on `/internal/forward`.
+#[derive(Clone)]
+pub struct MountedForwardTarget {
+    pub ws: Arc<WsApiServer>,
+    /// Owned tenant's fence (`None` for replicas or SQLite-backed unit tests).
+    pub fence: Option<TenantFence>,
+}
+
+/// Lookup abstraction from `tenant_id` to a mounted tenant in this process.
+pub trait ForwardTargetLookup: Send + Sync + 'static {
+    fn lookup_forward_target(&self, tenant_id: &str) -> Option<MountedForwardTarget>;
+}
+
+struct InflightEntry {
+    parent_conn_id: u64,
+    abort: AbortHandle,
+}
+
+/// Complete the HTTP/1.1 WebSocket upgrade on `/internal/forward` and drive the
+/// multiplexed unary forwarding loop for one authenticated server peer.
+///
+/// # Errors
+/// Propagates underlying I/O errors during the upgrade handshake.
+pub async fn handle_internal_forward_ws<S>(
+    mut stream: S,
+    head: ParsedUpgradeHead,
+    peer_instance: String,
+    targets: Arc<dyn ForwardTargetLookup>,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(ws_key) = head.ws_key.as_deref() else {
+        return reject(&mut stream, 400, "Bad Request").await;
+    };
+    let accept = derive_accept_key(ws_key.as_bytes());
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut cfg = WebSocketConfig::default();
+    cfg.max_message_size = Some(MAX_PEER_FRAME_BYTES);
+    cfg.max_frame_size = Some(MAX_PEER_FRAME_BYTES);
+    let ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(cfg)).await;
+    drive_forward_peer(ws, peer_instance, targets).await;
+    Ok(())
+}
+
+async fn drive_forward_peer<S>(
+    ws: WebSocketStream<S>,
+    peer_instance: String,
+    targets: Arc<dyn ForwardTargetLookup>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sink, mut stream) = ws.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<ForwardReplyFrame>(PEER_OUTBOUND_QUEUE_CAPACITY);
+    let inflight: Arc<Mutex<HashMap<u64, InflightEntry>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    let mut ping_interval = tokio::time::interval(DEFAULT_PEER_HEARTBEAT_INTERVAL);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_activity = Instant::now();
+
+    tracing::info!(peer_instance = %peer_instance, "accepted /internal/forward peer link");
+
+    loop {
+        tokio::select! {
+            _ = ping_interval.tick() => {
+                if last_activity.elapsed() > DEFAULT_PEER_HEARTBEAT_TIMEOUT {
+                    tracing::warn!(
+                        peer_instance = %peer_instance,
+                        "closing /internal/forward peer link after heartbeat timeout"
+                    );
+                    break;
+                }
+                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            Some(reply) = out_rx.recv() => {
+                let Ok(text) = serde_json::to_string(&reply) else {
+                    continue;
+                };
+                if text.len() > MAX_PEER_FRAME_BYTES {
+                    tracing::error!(
+                        peer_instance = %peer_instance,
+                        stream_id = reply.stream_id,
+                        bytes = text.len(),
+                        "dropping oversized /internal/forward reply frame"
+                    );
+                    continue;
+                }
+                if sink.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+            incoming = stream.next() => match incoming {
+                Some(Ok(Message::Text(text))) => {
+                    last_activity = Instant::now();
+                    let Ok(envelope) = serde_json::from_str::<ForwardEnvelope>(&text) else {
+                        tracing::warn!(
+                            peer_instance = %peer_instance,
+                            "malformed ForwardEnvelope on /internal/forward; closing peer link"
+                        );
+                        break;
+                    };
+                    match envelope.kind {
+                        ForwardKind::Unary => {
+                            let stream_id = envelope.stream_id;
+                            let parent_conn_id = envelope.parent_conn_id;
+                            let targets = targets.clone();
+                            let out_tx = out_tx.clone();
+                            let inflight_ref = inflight.clone();
+                            let handle = tokio::spawn(async move {
+                                let outcome = handle_unary_envelope(envelope, targets.as_ref()).await;
+                                inflight_ref
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(&stream_id);
+                                let _ = out_tx
+                                    .send(ForwardReplyFrame { stream_id, outcome })
+                                    .await;
+                            });
+                            inflight
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(
+                                    stream_id,
+                                    InflightEntry {
+                                        parent_conn_id,
+                                        abort: handle.abort_handle(),
+                                    },
+                                );
+                        }
+                        ForwardKind::Cancel => {
+                            if let Some(entry) = inflight
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&envelope.stream_id)
+                            {
+                                entry.abort.abort();
+                            }
+                        }
+                        ForwardKind::ParentConnDropped => {
+                            let target_conn = envelope.parent_conn_id;
+                            let mut guard = inflight
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let to_drop: Vec<u64> = guard
+                                .iter()
+                                .filter_map(|(sid, entry)| {
+                                    (entry.parent_conn_id == target_conn).then_some(*sid)
+                                })
+                                .collect();
+                            for sid in to_drop {
+                                if let Some(entry) = guard.remove(&sid) {
+                                    entry.abort.abort();
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(Ok(Message::Ping(payload))) => {
+                    last_activity = Instant::now();
+                    if sink.send(Message::Pong(payload)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_))) => {
+                    last_activity = Instant::now();
+                }
+                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+            }
+        }
+    }
+
+    // Abort every remaining in-flight forwarded task when the peer drops.
+    let mut guard = inflight
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (_, entry) in guard.drain() {
+        entry.abort.abort();
+    }
+    tracing::info!(peer_instance = %peer_instance, "closed /internal/forward peer link");
+}
+
+async fn handle_unary_envelope(
+    envelope: ForwardEnvelope,
+    targets: &dyn ForwardTargetLookup,
+) -> ForwardReply {
+    // 1. Pre-dispatch holdership & one-hop check (§13.2, §13.3):
+    //    Only this pre-dispatch check may return `NotHolder`.
+    let Some(target) = targets.lookup_forward_target(&envelope.tenant_id) else {
+        return ForwardReply::NotHolder;
+    };
+    let Some(api) = target.ws.api().cloned() else {
+        return ForwardReply::NotHolder;
+    };
+    // One-hop rule (§13.2): a replica / stale holder NEVER forwards a received
+    // envelope; it immediately returns `NotHolder`.
+    if api.is_replica() {
+        return ForwardReply::NotHolder;
+    }
+    if target.fence.as_ref().is_some_and(TenantFence::is_fenced) {
+        return ForwardReply::NotHolder;
+    }
+
+    // 2. Re-verify caller credential & membership against the holder's store on
+    //    every call (P0 §2.3).
+    let (caller, credential, verified_principal) = match envelope.caller {
+        ForwardedCaller::Principal {
+            principal_id,
+            host_role,
+            token_hash,
+        } => {
+            let current = api
+                .replica_credential_current(principal_id.clone(), token_hash.clone(), host_role)
+                .await;
+            if !matches!(current, Ok(true)) {
+                return ForwardReply::AuthRevoked {
+                    reason: "principal credential revoked or host role changed".to_owned(),
+                };
+            }
+            let caller = Caller::Wire {
+                principal_id: principal_id.clone(),
+                host_role,
+            };
+            let cred = WireCredential::Principal {
+                principal_id: principal_id.clone(),
+                token_hash,
+            };
+            (caller, cred, principal_id)
+        }
+        ForwardedCaller::LegacyOwner {
+            principal_id,
+            token_hash,
+        } => {
+            let Some(token_store) = target.ws.token_store() else {
+                return ForwardReply::AuthRevoked {
+                    reason: "holder has no token store for legacy credential".to_owned(),
+                };
+            };
+            let Some(stored) = token_store.load_token().await else {
+                return ForwardReply::AuthRevoked {
+                    reason: "holder legacy token unavailable".to_owned(),
+                };
+            };
+            if !constant_time_str_eq(&hash_token(&stored), &token_hash) {
+                return ForwardReply::AuthRevoked {
+                    reason: "legacy owner token rotated or invalid".to_owned(),
+                };
+            }
+            if !api
+                .primary_principal_id()
+                .await
+                .is_ok_and(|primary| primary == principal_id)
+            {
+                return ForwardReply::AuthRevoked {
+                    reason: "legacy owner principal mismatch".to_owned(),
+                };
+            }
+            let caller = Caller::Wire {
+                principal_id: principal_id.clone(),
+                host_role: HostRole::Owner,
+            };
+            let cred = WireCredential::Legacy {
+                principal_id: principal_id.clone(),
+                authority: token_store.legacy_authority(stored),
+            };
+            (caller, cred, principal_id)
+        }
+        ForwardedCaller::App { .. } | ForwardedCaller::UnauthenticatedInvite => {
+            return ForwardReply::AuthRevoked {
+                reason: "caller kind is not permitted on unary /internal/forward".to_owned(),
+            };
+        }
+    };
+
+    // Verify DesktopConnection principal matches the authenticated caller (P0 §2.3).
+    let desktop = match envelope.desktop {
+        Some(d) => {
+            if d.principal_id != verified_principal {
+                return ForwardReply::AuthRevoked {
+                    reason: "desktop connection principal does not match caller".to_owned(),
+                };
+            }
+            Some(DesktopConnection {
+                client_id: ClientId(d.client_id),
+                principal_id: d.principal_id,
+                connection_epoch: d.connection_epoch,
+            })
+        }
+        None => None,
+    };
+
+    // 3. Final pre-dispatch fence check (in case the fence fired while
+    //    re-verifying the credential in Postgres). Still zero side effects.
+    if target.fence.as_ref().is_some_and(TenantFence::is_fenced) {
+        return ForwardReply::NotHolder;
+    }
+
+    // 4. Reconstruct the JSON-RPC frame cleanly from `method`, `params`, `rpc_id`.
+    let raw_request =
+        build_jsonrpc_frame(&envelope.method, &envelope.params, envelope.rpc_id.as_ref());
+    let client_id = envelope.client_id.map(ClientId);
+
+    // 5. Dispatch (side effects may occur from this point on!).
+    //    `is_tcp` is unconditionally clamped to `true` on `/internal/forward`
+    //    so a remote peer can never pass `!is_tcp_connection()` local-only guards.
+    let deadline = Duration::from_millis(envelope.deadline_ms.max(1));
+    let dispatched = tokio::time::timeout(
+        deadline,
+        target.ws.dispatch_forwarded_unary(
+            &raw_request,
+            caller,
+            Some(credential),
+            desktop,
+            client_id,
+            true,
+        ),
+    )
+    .await;
+
+    let fenced_after = target.fence.as_ref().is_some_and(TenantFence::is_fenced);
+    match dispatched {
+        Ok(frame) => {
+            if fenced_after
+                && frame
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .is_some_and(|v| v.get("error").is_some())
+            {
+                // Loss of holdership after dispatch maps to `HolderChanged`,
+                // NEVER `NotHolder` (§13.3).
+                return ForwardReply::HolderChanged;
+            }
+            ForwardReply::RpcResponse(frame)
+        }
+        Err(_) => {
+            if fenced_after {
+                ForwardReply::HolderChanged
+            } else {
+                // Let the replica's own post-send timeout handle deadline expiry
+                // or report a holder-side timeout as unknown outcome.
+                ForwardReply::RpcResponse(
+                    envelope
+                        .rpc_id
+                        .as_ref()
+                        .map(|id| super::envelope::forward_timeout_frame(id, true)),
+                )
+            }
+        }
+    }
+}
+
+fn build_jsonrpc_frame(method: &str, params: &Value, rpc_id: Option<&Value>) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert("jsonrpc".to_owned(), json!("2.0"));
+    if let Some(id) = rpc_id {
+        obj.insert("id".to_owned(), id.clone());
+    }
+    obj.insert("method".to_owned(), json!(method));
+    if !params.is_null() {
+        obj.insert("params".to_owned(), params.clone());
+    }
+    Value::Object(obj).to_string()
+}

@@ -13,8 +13,9 @@ use sha2::{Digest as _, Sha256};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-/// Self-signed cluster CA + leaf certs for router (client) and server (server)
-/// to test real mTLS on the internal hop.
+/// Self-signed cluster CA + leaf certs for router (`urn:intent:peer:router`),
+/// server (`urn:intent:peer:server`), and an unlabelled CA-signed leaf cert
+/// (no role SAN, for negative tests) to test real mTLS on the internal hop.
 #[derive(Debug, Clone)]
 pub struct MtlsBundle {
     pub ca: String,
@@ -22,6 +23,8 @@ pub struct MtlsBundle {
     pub server_key: String,
     pub client_cert: String,
     pub client_key: String,
+    pub unlabelled_cert: String,
+    pub unlabelled_key: String,
 }
 
 /// On-disk PEM paths produced by [`MtlsBundle::write_to`] for real binaries.
@@ -80,6 +83,9 @@ pub fn generate_mtls_bundle() -> MtlsBundle {
 
     let mut srv_params =
         CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
+    srv_params.subject_alt_names.push(rcgen::SanType::URI(
+        "urn:intent:peer:server".try_into().unwrap(),
+    ));
     srv_params
         .distinguished_name
         .push(DnType::CommonName, "intentd-server");
@@ -87,11 +93,23 @@ pub fn generate_mtls_bundle() -> MtlsBundle {
     let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
 
     let mut cli_params = CertificateParams::new(vec!["intentd-router".to_owned()]).unwrap();
+    cli_params.subject_alt_names.push(rcgen::SanType::URI(
+        "urn:intent:peer:router".try_into().unwrap(),
+    ));
     cli_params
         .distinguished_name
         .push(DnType::CommonName, "intentd-router");
     let cli_key = KeyPair::generate().unwrap();
     let cli_cert = cli_params.signed_by(&cli_key, &issuer).unwrap();
+
+    let mut unlabelled_params = CertificateParams::new(vec!["unlabelled".to_owned()]).unwrap();
+    unlabelled_params
+        .distinguished_name
+        .push(DnType::CommonName, "unlabelled-peer");
+    let unlabelled_key = KeyPair::generate().unwrap();
+    let unlabelled_cert = unlabelled_params
+        .signed_by(&unlabelled_key, &issuer)
+        .unwrap();
 
     MtlsBundle {
         ca: ca_cert.pem(),
@@ -99,6 +117,8 @@ pub fn generate_mtls_bundle() -> MtlsBundle {
         server_key: srv_key.serialize_pem(),
         client_cert: cli_cert.pem(),
         client_key: cli_key.serialize_pem(),
+        unlabelled_cert: unlabelled_cert.pem(),
+        unlabelled_key: unlabelled_key.serialize_pem(),
     }
 }
 

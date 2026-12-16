@@ -11,8 +11,8 @@ pub use intent_services::Services;
 pub use accept_backoff::{sleep_unless_shutdown, AcceptBackoff, AcceptFailure};
 pub use agent_rpc::LoopbackAgentRpc;
 pub use auth::{
-    generate_token, get_or_create_token, hash_token, is_allowed_origin, AsyncTokenStore,
-    FileTokenStore, OriginPolicy, SecretTokenStore, TokenStore,
+    constant_time_str_eq, generate_token, get_or_create_token, hash_token, is_allowed_origin,
+    AsyncTokenStore, FileTokenStore, OriginPolicy, SecretTokenStore, TokenStore,
 };
 pub use connection_set::{ConnectionGuard, ConnectionHook, ConnectionSet};
 pub use context::{
@@ -33,7 +33,7 @@ pub use listener::pipe_name_for_socket_path;
 pub use listener::{bind_uds, serve_bound_uds_with_connections, serve_uds_with_connections};
 pub use listener::{serve_uds, serve_uds_with_reverse};
 pub use protocol::{
-    MAX_INBOUND_MESSAGE_BYTES, MAX_OUTBOUND_MESSAGE_BYTES, PROTOCOL_VERSION,
+    MAX_INBOUND_MESSAGE_BYTES, MAX_OUTBOUND_MESSAGE_BYTES, PEER_PROTOCOL_VERSION, PROTOCOL_VERSION,
     ROUTER_PROTOCOL_VERSION,
 };
 pub use reverse::{
@@ -47,10 +47,12 @@ pub use server::{
     MachineRoutesResolver, PairingSnapshot, ServerPairingInfo,
 };
 pub use tls::{
-    build_internal_client_tls_config, build_mtls_server_tls_config, build_server_tls_config,
-    ensure_tls_certificate, fingerprint_from_der, generate_certificate, inspect_cert,
-    load_or_generate_cert, parse_certs_pem, parse_key_pem, parse_tls_certificate, CertStatus,
-    TlsCertificate,
+    build_internal_client_tls_config, build_mtls_server_tls_config,
+    build_mtls_server_tls_config_with_peer_ca, build_server_tls_config,
+    classify_internal_peer_cert, classify_internal_peer_cert_pem, ensure_tls_certificate,
+    fingerprint_from_der, generate_certificate, inspect_cert, load_or_generate_cert,
+    parse_certs_pem, parse_key_pem, parse_tls_certificate, CertStatus, InternalPeerRole,
+    TlsCertificate, PEER_ROLE_ROUTER_URI, PEER_ROLE_SERVER_URI,
 };
 pub use ws::{
     GuestConnectionLimits, SharedGuestLimits, SharedGuestSeats, SharedSeat, WsApiServer, WsOptions,

@@ -588,6 +588,39 @@ impl intent_core::caller::LegacyCredentialAuthority for LegacyAdmission {
                 })?
         })
     }
+
+    fn token_hash(&self) -> Option<String> {
+        Some(hash_token(&self.token))
+    }
+}
+
+/// SHA-256 lowercase hex digest of a bearer token (for credential verification
+/// across internal server forwarding hops without sending raw tokens).
+#[must_use]
+pub fn hash_bearer_token(token: &str) -> String {
+    hash_token(token)
+}
+
+/// Constant-time string equality for verifying token hashes across internal hops.
+#[must_use]
+pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    token_matches(a, b)
+}
+
+impl AsyncTokenStore {
+    /// Construct a [`intent_core::caller::LegacyCredentialAuthority`] bound to
+    /// `token` against this token store (used by a forwarding holder after
+    /// verifying a forwarded `LegacyOwner` token hash).
+    #[must_use]
+    pub fn legacy_authority(
+        &self,
+        token: String,
+    ) -> Arc<dyn intent_core::caller::LegacyCredentialAuthority> {
+        Arc::new(LegacyAdmission {
+            store: self.clone(),
+            token,
+        })
+    }
 }
 
 /// Internal choice returned by the entry probe in [`AsyncTokenStore::load_token`].

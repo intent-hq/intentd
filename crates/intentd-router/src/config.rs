@@ -40,6 +40,7 @@ pub const INSECURE_ENV: &str = "INTENTD_ROUTER_INSECURE";
 pub const INSECURE_INTERNAL_ENV: &str = "INTENTD_ROUTER_INSECURE_INTERNAL";
 
 /// Path to the PEM client certificate for the internal router → server mTLS hop.
+/// Must carry the positive role URI SAN `urn:intent:peer:router`.
 pub const INTERNAL_CERT_ENV: &str = "INTENTD_ROUTER_INTERNAL_CERT";
 
 /// Path to the PEM client private key for the internal router → server mTLS hop.
@@ -173,6 +174,19 @@ impl RouterConfig {
                     "--insecure-internal / {INSECURE_INTERNAL_ENV}=1 is only allowed on \
                      loopback bind addresses; refusing non-loopback bind: {}",
                     non_loopback.join(", ")
+                ));
+            }
+        }
+        if let InternalHopTls::Mtls {
+            client_cert_pem, ..
+        } = &self.internal_tls
+        {
+            if intent_transport::classify_internal_peer_cert_pem(client_cert_pem)
+                != Some(intent_transport::InternalPeerRole::Router)
+            {
+                return Err(format!(
+                    "{INTERNAL_CERT_ENV} must carry the positive router role URI SAN ({})",
+                    intent_transport::PEER_ROLE_ROUTER_URI
                 ));
             }
         }
