@@ -1,0 +1,787 @@
+//! Holder-side forwarded channel and app-session lifecycle (`/internal/forward`, P3a).
+//!
+//! Every open forwarded channel (`agent.subscribe`, `agent.workers.subscribe`,
+//! `chat.subscribe`, `workspace.subscribe`) and forwarded `app.session.attach`
+//! session is keyed by `(tenant_id, parent_conn_id, stream_id)` so a shared
+//! peer link can never leak notifications across tenants or connections.
+//!
+//! Each open channel / app session also watches:
+//! - the tenant's [`TenantFence`] (loss -> `ChannelCloseReason::HolderChanged`),
+//! - live credential revocations (`api.subscribe_principal_revocations()`),
+//! - host-member changes (`HOST_MEMBERS_CHANGED` -> re-check `replica_credential_current`),
+//! - legacy owner token rotation (`token_store.subscribe_token_hash_changes()`),
+//!
+//! closing promptly with `ChannelCloseReason::AuthRevoked` if access is lost
+//! while the channel is open.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use intent_core::tenant_fence::TenantFence;
+use intent_core::{Caller, HostRole, PrincipalId, WorkspaceApi};
+use intent_services::SubscriptionFilter;
+use intent_transport::{
+    AsyncTokenStore, ForwardedAppStart, ForwardedChannelStart, OpenedForwardedAppSession,
+    OpenedForwardedChannel,
+};
+use serde_json::Value;
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::AbortHandle;
+
+use super::envelope::{
+    ChannelCloseReason, ForwardChannelKey, ForwardEnvelope, ForwardReply, ForwardReplyFrame,
+    ForwardedCaller,
+};
+use super::server::{
+    build_jsonrpc_frame, verify_forwarded_caller, ForwardTargetLookup, VerifiedCaller,
+};
+
+/// Bounded per-app-session inbound frame queue on the holder.
+const HOLDER_APP_FRAME_QUEUE: usize = 256;
+
+struct ChannelSlot {
+    abort: AbortHandle,
+    app_frames: Option<mpsc::Sender<String>>,
+}
+
+type OpenedAppSessionsMap = HashMap<(String, u64), Vec<(Arc<dyn WorkspaceApi>, String)>>;
+
+/// Holder-side registry of open forwarded channels, attached app sessions, and
+/// `app.session.open` sessions owned by one `/internal/forward` peer link.
+#[derive(Default)]
+pub(crate) struct HolderChannelRegistry {
+    channels: Mutex<HashMap<ForwardChannelKey, ChannelSlot>>,
+    opened_app_sessions: Mutex<OpenedAppSessionsMap>,
+}
+
+impl HolderChannelRegistry {
+    /// Record `app.session.open` session IDs created by a forwarded unary call
+    /// for `(tenant_id, parent_conn_id)` so they are ended when that client
+    /// disconnects (`ParentConnDropped`) or the peer link drops.
+    pub(crate) fn record_opened_app_sessions(
+        &self,
+        tenant_id: String,
+        parent_conn_id: u64,
+        api: &Arc<dyn WorkspaceApi>,
+        session_ids: Vec<String>,
+    ) {
+        if session_ids.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .opened_app_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry((tenant_id, parent_conn_id)).or_default();
+        for sid in session_ids {
+            entry.push((Arc::clone(api), sid));
+        }
+    }
+
+    /// Close one forwarded channel or app session by exact `(tenant_id, parent_conn_id, stream_id)`.
+    pub(crate) fn close_channel(&self, key: &ForwardChannelKey) {
+        let slot = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
+        if let Some(slot) = slot {
+            slot.abort.abort();
+        }
+    }
+
+    /// Forward one raw JSON-RPC frame from an attached app WS on the replica to
+    /// its holder-side `OpenedForwardedAppSession`.
+    pub(crate) fn forward_app_frame(&self, key: &ForwardChannelKey, raw: String) {
+        let tx = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .and_then(|slot| slot.app_frames.clone());
+        if let Some(tx) = tx {
+            if tx.try_send(raw).is_err() {
+                // Slow/overwhelmed app session or already closed: tear down.
+                self.close_channel(key);
+            }
+        }
+    }
+
+    /// Tear down all forwarded channels, attached app sessions, and opened app
+    /// sessions belonging to `(tenant_id, parent_conn_id)`.
+    pub(crate) fn drop_parent_conn(&self, tenant_id: &str, parent_conn_id: u64) {
+        {
+            let mut guard = self
+                .channels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let to_drop: Vec<ForwardChannelKey> = guard
+                .keys()
+                .filter(|k| k.tenant_id == tenant_id && k.parent_conn_id == parent_conn_id)
+                .cloned()
+                .collect();
+            for key in to_drop {
+                if let Some(slot) = guard.remove(&key) {
+                    slot.abort.abort();
+                }
+            }
+        }
+        let sessions = self
+            .opened_app_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(tenant_id.to_owned(), parent_conn_id));
+        if let Some(sessions) = sessions {
+            end_opened_sessions(sessions);
+        }
+    }
+
+    /// Tear down every forwarded channel, attached app session, and opened app
+    /// session on this peer link (called when the peer link disconnects).
+    pub(crate) fn drop_all(&self) {
+        {
+            let mut guard = self
+                .channels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (_, slot) in guard.drain() {
+                slot.abort.abort();
+            }
+        }
+        let all_sessions: Vec<(Arc<dyn WorkspaceApi>, String)> = {
+            let mut guard = self
+                .opened_app_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.drain().flat_map(|(_, v)| v).collect()
+        };
+        if !all_sessions.is_empty() {
+            end_opened_sessions(all_sessions);
+        }
+    }
+
+    /// Open a forwarded subscription channel (`ChannelOpen`).
+    pub(crate) async fn handle_channel_open(
+        self: Arc<Self>,
+        envelope: ForwardEnvelope,
+        targets: Arc<dyn ForwardTargetLookup>,
+        out_tx: mpsc::Sender<ForwardReplyFrame>,
+    ) {
+        let key = ForwardChannelKey {
+            tenant_id: envelope.tenant_id.clone(),
+            parent_conn_id: envelope.parent_conn_id,
+            stream_id: envelope.stream_id,
+        };
+        let verified = match verify_forwarded_caller(&envelope, targets.as_ref()).await {
+            Ok(v) => v,
+            Err(reply) => {
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome: reply,
+                    })
+                    .await;
+                return;
+            }
+        };
+
+        let raw_request =
+            build_jsonrpc_frame(&envelope.method, &envelope.params, envelope.rpc_id.as_ref());
+        let client_id = envelope.client_id.map(intent_core::ClientId);
+        let auth_watch = AccessWatch::new(
+            &verified,
+            &envelope.caller,
+            verified.target.ws.token_store(),
+            verified.target.ws.bus(),
+        );
+
+        let started = verified
+            .target
+            .ws
+            .open_forwarded_channel(
+                &raw_request,
+                verified.caller.clone(),
+                Some(verified.credential.clone()),
+                verified.desktop.clone(),
+                client_id,
+                true,
+            )
+            .await;
+
+        let fenced_after = verified
+            .target
+            .fence
+            .as_ref()
+            .is_some_and(TenantFence::is_fenced);
+
+        match started {
+            ForwardedChannelStart::NotOpened(frame) => {
+                let parsed = frame
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                let outcome =
+                    if fenced_after && parsed.as_ref().is_none_or(|v| v.get("error").is_some()) {
+                        ForwardReply::HolderChanged
+                    } else {
+                        ForwardReply::RpcResponse(parsed)
+                    };
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome,
+                    })
+                    .await;
+            }
+            ForwardedChannelStart::Opened(opened) => {
+                let Ok(ack_val) = serde_json::from_str::<Value>(&opened.ack) else {
+                    let _ = out_tx
+                        .send(ForwardReplyFrame {
+                            stream_id: key.stream_id,
+                            outcome: ForwardReply::HolderChanged,
+                        })
+                        .await;
+                    return;
+                };
+                let subscription_id = opened.subscription_id.clone();
+                let reg = Arc::clone(&self);
+                let key_for_task = key.clone();
+                let out_for_task = out_tx.clone();
+                let fence = verified.target.fence.clone();
+
+                // Register slot BEFORE sending `ChannelOpened` so an immediate
+                // `ChannelClose` or `ParentConnDropped` always finds and aborts it.
+                {
+                    let mut guard = self
+                        .channels
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let handle = tokio::spawn(async move {
+                        drive_holder_channel(
+                            *opened,
+                            key_for_task.clone(),
+                            fence,
+                            auth_watch,
+                            out_for_task,
+                        )
+                        .await;
+                        reg.channels
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&key_for_task);
+                    });
+                    if let Some(prev) = guard.insert(
+                        key.clone(),
+                        ChannelSlot {
+                            abort: handle.abort_handle(),
+                            app_frames: None,
+                        },
+                    ) {
+                        prev.abort.abort();
+                    }
+                }
+
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome: ForwardReply::ChannelOpened {
+                            tenant_id: key.tenant_id,
+                            parent_conn_id: key.parent_conn_id,
+                            ack: ack_val,
+                            subscription_id,
+                        },
+                    })
+                    .await;
+            }
+        }
+    }
+
+    /// Open a forwarded `app.session.attach` whole-socket session (`AppSessionAttach`).
+    pub(crate) async fn handle_app_session_attach(
+        self: Arc<Self>,
+        envelope: ForwardEnvelope,
+        targets: Arc<dyn ForwardTargetLookup>,
+        out_tx: mpsc::Sender<ForwardReplyFrame>,
+    ) {
+        let key = ForwardChannelKey {
+            tenant_id: envelope.tenant_id.clone(),
+            parent_conn_id: envelope.parent_conn_id,
+            stream_id: envelope.stream_id,
+        };
+        let verified = match verify_forwarded_caller(&envelope, targets.as_ref()).await {
+            Ok(v) => v,
+            Err(reply) => {
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome: reply,
+                    })
+                    .await;
+                return;
+            }
+        };
+
+        let raw_request =
+            build_jsonrpc_frame(&envelope.method, &envelope.params, envelope.rpc_id.as_ref());
+        let client_id = envelope.client_id.map(intent_core::ClientId);
+        let auth_watch = AccessWatch::new(
+            &verified,
+            &envelope.caller,
+            verified.target.ws.token_store(),
+            verified.target.ws.bus(),
+        );
+
+        let started = verified
+            .target
+            .ws
+            .open_forwarded_app_session(
+                &raw_request,
+                verified.caller.clone(),
+                Some(verified.credential.clone()),
+                verified.desktop.clone(),
+                client_id,
+                true,
+            )
+            .await;
+
+        let fenced_after = verified
+            .target
+            .fence
+            .as_ref()
+            .is_some_and(TenantFence::is_fenced);
+
+        match started {
+            ForwardedAppStart::Rejected(frame) => {
+                let parsed = frame
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                let outcome =
+                    if fenced_after && parsed.as_ref().is_none_or(|v| v.get("error").is_some()) {
+                        ForwardReply::HolderChanged
+                    } else {
+                        ForwardReply::RpcResponse(parsed)
+                    };
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome,
+                    })
+                    .await;
+            }
+            ForwardedAppStart::Attached(session) => {
+                let Ok(ack_val) = serde_json::from_str::<Value>(&session.ack) else {
+                    let _ = out_tx
+                        .send(ForwardReplyFrame {
+                            stream_id: key.stream_id,
+                            outcome: ForwardReply::HolderChanged,
+                        })
+                        .await;
+                    return;
+                };
+                let (frame_tx, frame_rx) = mpsc::channel::<String>(HOLDER_APP_FRAME_QUEUE);
+                let reg = Arc::clone(&self);
+                let key_for_task = key.clone();
+                let out_for_task = out_tx.clone();
+                let fence = verified.target.fence.clone();
+
+                {
+                    let mut guard = self
+                        .channels
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let handle = tokio::spawn(async move {
+                        drive_holder_app_session(
+                            *session,
+                            frame_rx,
+                            key_for_task.clone(),
+                            fence,
+                            auth_watch,
+                            out_for_task,
+                        )
+                        .await;
+                        reg.channels
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&key_for_task);
+                    });
+                    if let Some(prev) = guard.insert(
+                        key.clone(),
+                        ChannelSlot {
+                            abort: handle.abort_handle(),
+                            app_frames: Some(frame_tx),
+                        },
+                    ) {
+                        prev.abort.abort();
+                    }
+                }
+
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome: ForwardReply::AppSessionAttached {
+                            tenant_id: key.tenant_id,
+                            parent_conn_id: key.parent_conn_id,
+                            ack: ack_val,
+                        },
+                    })
+                    .await;
+            }
+        }
+    }
+}
+
+async fn drive_holder_channel(
+    mut opened: OpenedForwardedChannel,
+    key: ForwardChannelKey,
+    fence: Option<TenantFence>,
+    mut auth_watch: AccessWatch,
+    out_tx: mpsc::Sender<ForwardReplyFrame>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_fence(fence.as_ref()) => {
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome: ForwardReply::ChannelClosed {
+                            tenant_id: key.tenant_id,
+                            parent_conn_id: key.parent_conn_id,
+                            reason: ChannelCloseReason::HolderChanged,
+                        },
+                    })
+                    .await;
+                break;
+            }
+            () = auth_watch.wait_revoked(fence.as_ref()) => {
+                let reason = if fence.as_ref().is_some_and(TenantFence::is_fenced) {
+                    ChannelCloseReason::HolderChanged
+                } else {
+                    ChannelCloseReason::AuthRevoked
+                };
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome: ForwardReply::ChannelClosed {
+                            tenant_id: key.tenant_id,
+                            parent_conn_id: key.parent_conn_id,
+                            reason,
+                        },
+                    })
+                    .await;
+                break;
+            }
+            frame = opened.next_frame() => if let Some(text) = frame {
+                let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome: ForwardReply::ChannelNotify {
+                            tenant_id: key.tenant_id.clone(),
+                            parent_conn_id: key.parent_conn_id,
+                            frame: val,
+                        },
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            } else {
+                let reason = if fence.as_ref().is_some_and(TenantFence::is_fenced) {
+                    ChannelCloseReason::HolderChanged
+                } else {
+                    ChannelCloseReason::Ended
+                };
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome: ForwardReply::ChannelClosed {
+                            tenant_id: key.tenant_id,
+                            parent_conn_id: key.parent_conn_id,
+                            reason,
+                        },
+                    })
+                    .await;
+                break;
+            }
+        }
+    }
+}
+
+async fn drive_holder_app_session(
+    mut session: OpenedForwardedAppSession,
+    mut frame_rx: mpsc::Receiver<String>,
+    key: ForwardChannelKey,
+    fence: Option<TenantFence>,
+    mut auth_watch: AccessWatch,
+    out_tx: mpsc::Sender<ForwardReplyFrame>,
+) {
+    let mut app_end = session.end_signal();
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_fence(fence.as_ref()) => {
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome: ForwardReply::AppSessionClosed {
+                            tenant_id: key.tenant_id,
+                            parent_conn_id: key.parent_conn_id,
+                            reason: ChannelCloseReason::HolderChanged,
+                        },
+                    })
+                    .await;
+                break;
+            }
+            () = auth_watch.wait_revoked(fence.as_ref()) => {
+                let reason = if fence.as_ref().is_some_and(TenantFence::is_fenced) {
+                    ChannelCloseReason::HolderChanged
+                } else {
+                    ChannelCloseReason::AuthRevoked
+                };
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome: ForwardReply::AppSessionClosed {
+                            tenant_id: key.tenant_id,
+                            parent_conn_id: key.parent_conn_id,
+                            reason,
+                        },
+                    })
+                    .await;
+                break;
+            }
+            () = wait_app_ended(&mut app_end) => {
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome: ForwardReply::AppSessionClosed {
+                            tenant_id: key.tenant_id,
+                            parent_conn_id: key.parent_conn_id,
+                            reason: ChannelCloseReason::AppSessionEnded,
+                        },
+                    })
+                    .await;
+                break;
+            }
+            inbound = frame_rx.recv() => match inbound {
+                Some(raw) => {
+                    if !session.dispatch_frame(&raw).await {
+                        break;
+                    }
+                }
+                None => break,
+            },
+            outbound = session.next_frame() => match outbound {
+                Some(text) => {
+                    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    if out_tx
+                        .send(ForwardReplyFrame {
+                            stream_id: key.stream_id,
+                            outcome: ForwardReply::AppSessionNotify {
+                                tenant_id: key.tenant_id.clone(),
+                                parent_conn_id: key.parent_conn_id,
+                                frame: val,
+                            },
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+async fn wait_fence(fence: Option<&TenantFence>) {
+    match fence {
+        Some(f) => f.fenced().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_app_ended(rx: &mut Option<watch::Receiver<bool>>) {
+    let Some(rx) = rx else {
+        return std::future::pending().await;
+    };
+    loop {
+        let ended = *rx.borrow_and_update();
+        if ended {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Watches live credential revocation, host membership removal, and legacy
+/// token rotation on the holder while a forwarded channel or app session is open.
+struct AccessWatch {
+    api: Arc<dyn WorkspaceApi>,
+    principal_id: PrincipalId,
+    host_role: HostRole,
+    token_hash: String,
+    is_legacy: bool,
+    revocations: Option<broadcast::Receiver<intent_core::PrincipalRevocation>>,
+    role_changes: Option<intent_services::Subscription>,
+    token_changes: Option<watch::Receiver<Option<String>>>,
+}
+
+impl AccessWatch {
+    fn new(
+        verified: &VerifiedCaller,
+        raw_caller: &ForwardedCaller,
+        token_store: Option<&AsyncTokenStore>,
+        bus: Option<&intent_services::EventBus>,
+    ) -> Self {
+        let (host_role, token_hash, is_legacy) = match raw_caller {
+            ForwardedCaller::Principal {
+                host_role,
+                token_hash,
+                ..
+            } => (*host_role, token_hash.clone(), false),
+            ForwardedCaller::LegacyOwner { token_hash, .. } => {
+                (HostRole::Owner, token_hash.clone(), true)
+            }
+            _ => (HostRole::Guest, String::new(), false),
+        };
+        let revocations = verified.api.subscribe_principal_revocations();
+        let role_changes = if is_legacy {
+            None
+        } else {
+            bus.map(|b| {
+                b.subscribe(SubscriptionFilter {
+                    event_types: vec![intent_core::events::HOST_MEMBERS_CHANGED.to_string()],
+                    batch_window: None,
+                    ..Default::default()
+                })
+            })
+        };
+        let token_changes = if is_legacy {
+            token_store.map(AsyncTokenStore::subscribe_token_hash_changes)
+        } else {
+            None
+        };
+        Self {
+            api: Arc::clone(&verified.api),
+            principal_id: verified.principal_id.clone(),
+            host_role,
+            token_hash,
+            is_legacy,
+            revocations,
+            role_changes,
+            token_changes,
+        }
+    }
+
+    async fn wait_revoked(&mut self, fence: Option<&TenantFence>) {
+        loop {
+            tokio::select! {
+                rev = recv_revocation(&mut self.revocations) => match rev {
+                    Ok(r) if r.principal_id == self.principal_id => return,
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !self.recheck_current(fence).await {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        self.revocations = None;
+                    }
+                },
+                changed = recv_role_change(&mut self.role_changes) => {
+                    if !changed {
+                        self.role_changes = None;
+                        continue;
+                    }
+                    if !self.recheck_current(fence).await {
+                        return;
+                    }
+                }
+                () = wait_token_change(&mut self.token_changes, &self.token_hash) => {
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn recheck_current(&self, fence: Option<&TenantFence>) -> bool {
+        if fence.is_some_and(TenantFence::is_fenced) {
+            return false;
+        }
+        if self.is_legacy {
+            return true;
+        }
+        matches!(
+            self.api
+                .replica_credential_current(
+                    self.principal_id.clone(),
+                    self.token_hash.clone(),
+                    self.host_role,
+                )
+                .await,
+            Ok(true)
+        )
+    }
+}
+
+async fn recv_revocation(
+    rx: &mut Option<broadcast::Receiver<intent_core::PrincipalRevocation>>,
+) -> Result<intent_core::PrincipalRevocation, broadcast::error::RecvError> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_role_change(sub: &mut Option<intent_services::Subscription>) -> bool {
+    match sub {
+        Some(s) => s.recv().await.is_some(),
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_token_change(rx: &mut Option<watch::Receiver<Option<String>>>, expected_hash: &str) {
+    let Some(rx) = rx else {
+        return std::future::pending().await;
+    };
+    loop {
+        let changed = rx
+            .borrow_and_update()
+            .as_deref()
+            .is_some_and(|h| h != expected_hash);
+        if changed {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
+fn end_opened_sessions(sessions: Vec<(Arc<dyn WorkspaceApi>, String)>) {
+    let mut by_api: Vec<(Arc<dyn WorkspaceApi>, Vec<String>)> = Vec::new();
+    for (api, sid) in sessions {
+        if let Some((_, ids)) = by_api.iter_mut().find(|(a, _)| Arc::ptr_eq(a, &api)) {
+            ids.push(sid);
+        } else {
+            by_api.push((api, vec![sid]));
+        }
+    }
+    for (api, ids) in by_api {
+        tokio::spawn(intent_core::caller::with_caller(
+            Caller::Daemon,
+            async move {
+                api.app_sessions_end(ids).await;
+            },
+        ));
+    }
+}

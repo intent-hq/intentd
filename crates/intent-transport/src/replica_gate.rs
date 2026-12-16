@@ -58,18 +58,12 @@ impl ReplicaDecision {
     }
 }
 
-/// Non-unary methods (channels and streams) that remain refused on a replica in
-/// P1 even when `INTENTD_SERVER_FORWARDING=1` (channel/stream forwarding is P3).
-/// The channel form of `agent.subscribe` is tracked in [`AGENT_CHANNEL`].
+/// Non-unary stream methods that remain refused on a replica in P3a even when
+/// `INTENTD_SERVER_FORWARDING=1` (stream forwarding is P3b).
 pub const REPLICA_NON_UNARY_REFUSED: &[&str] = &[
-    "agent.workers.subscribe",
-    "app.session.attach",
-    "app.session.open",
-    "chat.subscribe",
     "host.execStream",
     "remoteLinkTraffic.start",
     "terminal.create",
-    "workspace.subscribe",
 ];
 
 /// Request-safe router methods a replica still refuses, and why.
@@ -320,9 +314,9 @@ pub fn call_decision(method: &str, params: &Map<String, Value>, channel: bool) -
 /// The decision of a call of `method` (canonicalised) with `params`, accounting
 /// for whether `INTENTD_SERVER_FORWARDING` is enabled.
 ///
-/// When `forwarding` is `true`, every refused unary method returns
-/// [`ReplicaDecision::Forward`]; the 5 channels and 3 streams remain
-/// [`ReplicaDecision::Refuse`] until P3.
+/// When `forwarding` is `true`, every refused unary method and the 5 channels
+/// return [`ReplicaDecision::Forward`]; the 3 streams remain
+/// [`ReplicaDecision::Refuse`] until P3b.
 #[must_use]
 pub fn call_decision_with_forwarding(
     method: &str,
@@ -333,6 +327,9 @@ pub fn call_decision_with_forwarding(
     let method = crate::catalog::canonical_method(method);
     if channel {
         if let Some((_, decision)) = AGENT_CHANNEL.iter().find(|(m, _)| *m == method) {
+            if forwarding && *decision == ReplicaDecision::Refuse {
+                return ReplicaDecision::Forward;
+            }
             return *decision;
         }
     }

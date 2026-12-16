@@ -652,6 +652,102 @@ pub(crate) struct WsInner {
     pub forwarder: Option<Arc<dyn crate::forward::ReplicaForwarder>>,
 }
 
+/// Outcome of opening a forwarded subscription channel on a holder [`WsApiServer`].
+pub enum ForwardedChannelStart {
+    /// Channel opened and its subscription forwarder is running.
+    Opened(Box<OpenedForwardedChannel>),
+    /// Channel did not open (validation/auth/not-found error); carries the
+    /// JSON-RPC response frame if one was produced.
+    NotOpened(Option<String>),
+}
+
+/// Live holder-side handle for one forwarded subscription channel.
+/// Dropping this handle drops its `ConnSubs` and aborts the subscription forwarder.
+pub struct OpenedForwardedChannel {
+    pub ack: String,
+    pub subscription_id: String,
+    out_rx: conn::OutboundReceiver,
+    _subs: ConnSubs,
+}
+
+impl OpenedForwardedChannel {
+    /// Receive the next serialized JSON-RPC notification frame from the channel,
+    /// or `None` once the channel's forwarder exits.
+    pub async fn next_frame(&mut self) -> Option<String> {
+        self.out_rx.recv().await.map(|f| (*f).to_owned())
+    }
+}
+
+/// Outcome of opening a forwarded `app.session.attach` session on a holder [`WsApiServer`].
+pub enum ForwardedAppStart {
+    /// Attach succeeded and the app session is bound.
+    Attached(Box<OpenedForwardedAppSession>),
+    /// Attach failed; carries the JSON-RPC error frame if one was produced.
+    Rejected(Option<String>),
+}
+
+/// Live holder-side handle for one forwarded `app.session.attach` connection.
+pub struct OpenedForwardedAppSession {
+    pub ack: String,
+    api: Arc<dyn WorkspaceApi>,
+    bus: EventBus,
+    limiter: RpcLimiter,
+    out_tx: conn::OutboundSender,
+    out_rx: conn::OutboundReceiver,
+    subs: ConnSubs,
+    reverse: ReverseChannel,
+    reverse_guard: crate::PrimaryReverseGuard,
+    client_id: Option<intent_core::ClientId>,
+    end_rx: Option<watch::Receiver<bool>>,
+}
+
+impl OpenedForwardedAppSession {
+    /// Dispatch one raw JSON-RPC frame from the attached app client through the
+    /// bound `AppConn` allowlist (`Caller::App`, no wire credential).
+    pub async fn dispatch_frame(&mut self, raw: &str) -> bool {
+        let mut client_id = self.client_id.clone();
+        let ok = crate::context::with_request_context(true, None, async {
+            crate::context::with_repository_frame(raw, || {
+                conn::process_frame(
+                    raw,
+                    &self.api,
+                    &self.bus,
+                    &self.out_tx,
+                    &mut self.subs,
+                    &self.reverse,
+                    &self.reverse_guard,
+                    None,
+                    None,
+                    &mut client_id,
+                    false,
+                    &self.limiter,
+                )
+            })
+            .await
+        })
+        .await;
+        self.client_id = client_id;
+        ok
+    }
+
+    /// Receive the next outbound JSON-RPC response/notification frame.
+    pub async fn next_frame(&mut self) -> Option<String> {
+        self.out_rx.recv().await.map(|f| (*f).to_owned())
+    }
+
+    /// Clone the watch receiver that resolves when the bound app session ends on
+    /// the holder, so callers can select on it alongside `&mut self` methods.
+    #[must_use]
+    pub fn end_signal(&self) -> Option<watch::Receiver<bool>> {
+        self.end_rx.clone()
+    }
+
+    /// Wait until the bound app session ends on the holder.
+    pub async fn wait_ended(&self) {
+        crate::app_conn::wait_end(self.end_rx.clone()).await;
+    }
+}
+
 /// The HTTPS+WSS listener. Cheap to clone (`Arc` inside); `start()`/`stop()` are
 /// single-flight and idempotent.
 #[derive(Clone)]
@@ -955,6 +1051,12 @@ impl WsApiServer {
             .map(|ready| ready.reverse_registry.clone())
     }
 
+    /// The mounted tenant's [`EventBus`], once startup is ready.
+    #[must_use]
+    pub fn bus(&self) -> Option<&EventBus> {
+        self.inner.dispatch.ready().map(|ready| &ready.bus)
+    }
+
     /// Execute one forwarded unary JSON-RPC request frame on this (holder)
     /// server under the re-verified caller and credential context.
     ///
@@ -966,10 +1068,37 @@ impl WsApiServer {
         caller: Caller,
         credential: Option<intent_core::caller::WireCredential>,
         desktop: Option<intent_core::desktop::DesktopConnection>,
-        mut client_id: Option<intent_core::ClientId>,
+        client_id: Option<intent_core::ClientId>,
         is_tcp: bool,
     ) -> Option<String> {
-        let ready = self.inner.dispatch.ready()?;
+        self.dispatch_forwarded_unary_with_sessions(
+            raw_request,
+            caller,
+            credential,
+            desktop,
+            client_id,
+            is_tcp,
+        )
+        .await
+        .0
+    }
+
+    /// Same as [`Self::dispatch_forwarded_unary`], also returning any
+    /// `app.session.open` session IDs created by this call so the caller
+    /// (holder `/internal/forward` peer link) can own their lifetime until
+    /// `ParentConnDropped` instead of ending them immediately on return.
+    pub async fn dispatch_forwarded_unary_with_sessions(
+        &self,
+        raw_request: &str,
+        caller: Caller,
+        credential: Option<intent_core::caller::WireCredential>,
+        desktop: Option<intent_core::desktop::DesktopConnection>,
+        mut client_id: Option<intent_core::ClientId>,
+        is_tcp: bool,
+    ) -> (Option<String>, Vec<String>) {
+        let Some(ready) = self.inner.dispatch.ready() else {
+            return (None, Vec::new());
+        };
         let (out_tx, mut out_rx) = conn::outbound_channel();
         let mut subs = ConnSubs::with_owned_rpc_tasks();
         // Use a closed dummy sender for ReverseChannel so daemon->client reverse
@@ -1013,28 +1142,193 @@ impl WsApiServer {
             ),
         )
         .await;
+        let opened_sessions = subs.app.take_opened_session_ids();
         // Drop local senders so `recv_priority` completes as soon as any
         // detached slow-path RPC finishes (or immediately if answered inline
         // or dropped as a notification).
         drop(reverse_guard);
         drop(reverse);
         drop(out_tx);
-        let frame = out_rx.recv_priority().await?;
+        let Some(frame) = out_rx.recv_priority().await else {
+            return (None, opened_sessions);
+        };
         let text = (*frame).to_owned();
         if text.len() > crate::MAX_OUTBOUND_MESSAGE_BYTES {
             let rpc_id = serde_json::from_str::<serde_json::Value>(raw_request)
                 .ok()
                 .and_then(|v| v.get("id").cloned());
             if let Some(id) = rpc_id {
-                return Some(crate::events::error_frame(
-                    &id,
-                    -32010,
-                    "Oversized response",
-                ));
+                return (
+                    Some(crate::events::error_frame(
+                        &id,
+                        -32010,
+                        "Oversized response",
+                    )),
+                    opened_sessions,
+                );
             }
-            return None;
+            return (None, opened_sessions);
         }
-        Some(text)
+        (Some(text), opened_sessions)
+    }
+
+    /// Open a forwarded subscription channel (`agent.subscribe`,
+    /// `agent.workers.subscribe`, `chat.subscribe`, `workspace.subscribe`) on
+    /// this (holder) server.
+    pub async fn open_forwarded_channel(
+        &self,
+        raw_request: &str,
+        caller: Caller,
+        credential: Option<intent_core::caller::WireCredential>,
+        desktop: Option<intent_core::desktop::DesktopConnection>,
+        mut client_id: Option<intent_core::ClientId>,
+        is_tcp: bool,
+    ) -> ForwardedChannelStart {
+        let Some(ready) = self.inner.dispatch.ready() else {
+            return ForwardedChannelStart::NotOpened(None);
+        };
+        let (out_tx, mut out_rx) = conn::outbound_channel();
+        let mut subs = ConnSubs::default();
+        let (rev_tx, rev_rx) = mpsc::channel(1);
+        drop(rev_rx);
+        let reverse = ReverseChannel::new(rev_tx)
+            .with_administrator(caller.is_administrator())
+            .with_member_authority(ready.api.clone(), Some(&caller));
+        let reverse_guard =
+            PrimaryReverseRegistry::new().register(reverse.clone(), ReverseTransport::Wss);
+        let control = ready.control.clone();
+        let pairing = ready.server_pairing_info.clone();
+        let limiter = ready.rpc_limiter.clone();
+        let api = ready.api.clone();
+        let bus = ready.bus.clone();
+        let _ = intent_core::desktop::with_connection(
+            desktop,
+            intent_core::caller::with_wire_credential(
+                credential,
+                crate::context::with_request_context(is_tcp, Some(caller), async {
+                    crate::context::with_repository_frame(raw_request, || {
+                        conn::process_frame(
+                            raw_request,
+                            &api,
+                            &bus,
+                            &out_tx,
+                            &mut subs,
+                            &reverse,
+                            &reverse_guard,
+                            control.as_ref(),
+                            pairing.as_ref(),
+                            &mut client_id,
+                            false,
+                            &limiter,
+                        )
+                    })
+                    .await
+                }),
+            ),
+        )
+        .await;
+        drop(reverse_guard);
+        drop(reverse);
+        // Drop our local `out_tx`: only the spawned subscription forwarder task
+        // inside `subs` still holds a clone, so `out_rx.recv()` returns `None`
+        // the moment that forwarder task exits.
+        drop(out_tx);
+        let ack_frame = out_rx.recv_priority().await.map(|f| (*f).to_owned());
+        if !subs.has_active_subs() {
+            return ForwardedChannelStart::NotOpened(ack_frame);
+        }
+        let Some(ack) = ack_frame else {
+            return ForwardedChannelStart::NotOpened(None);
+        };
+        let subscription_id = serde_json::from_str::<serde_json::Value>(&ack)
+            .ok()
+            .and_then(|v| v["result"]["subscriptionId"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        if subscription_id.is_empty() {
+            return ForwardedChannelStart::NotOpened(Some(ack));
+        }
+        ForwardedChannelStart::Opened(Box::new(OpenedForwardedChannel {
+            ack,
+            subscription_id,
+            out_rx,
+            _subs: subs,
+        }))
+    }
+
+    /// Open a forwarded `app.session.attach` session on this (holder) server.
+    pub async fn open_forwarded_app_session(
+        &self,
+        raw_request: &str,
+        caller: Caller,
+        credential: Option<intent_core::caller::WireCredential>,
+        desktop: Option<intent_core::desktop::DesktopConnection>,
+        mut client_id: Option<intent_core::ClientId>,
+        is_tcp: bool,
+    ) -> ForwardedAppStart {
+        let Some(ready) = self.inner.dispatch.ready() else {
+            return ForwardedAppStart::Rejected(None);
+        };
+        let (out_tx, mut out_rx) = conn::outbound_channel();
+        let mut subs = ConnSubs::default();
+        let (rev_tx, rev_rx) = mpsc::channel(1);
+        drop(rev_rx);
+        let reverse = ReverseChannel::new(rev_tx)
+            .with_administrator(caller.is_administrator())
+            .with_member_authority(ready.api.clone(), Some(&caller));
+        let reverse_guard =
+            PrimaryReverseRegistry::new().register(reverse.clone(), ReverseTransport::Wss);
+        let control = ready.control.clone();
+        let pairing = ready.server_pairing_info.clone();
+        let limiter = ready.rpc_limiter.clone();
+        let api = ready.api.clone();
+        let bus = ready.bus.clone();
+        let _ = intent_core::desktop::with_connection(
+            desktop,
+            intent_core::caller::with_wire_credential(
+                credential,
+                crate::context::with_request_context(is_tcp, Some(caller), async {
+                    crate::context::with_repository_frame(raw_request, || {
+                        conn::process_frame(
+                            raw_request,
+                            &api,
+                            &bus,
+                            &out_tx,
+                            &mut subs,
+                            &reverse,
+                            &reverse_guard,
+                            control.as_ref(),
+                            pairing.as_ref(),
+                            &mut client_id,
+                            false,
+                            &limiter,
+                        )
+                    })
+                    .await
+                }),
+            ),
+        )
+        .await;
+        let ack_frame = out_rx.recv_priority().await.map(|f| (*f).to_owned());
+        if subs.app.bound().is_none() {
+            return ForwardedAppStart::Rejected(ack_frame);
+        }
+        let Some(ack) = ack_frame else {
+            return ForwardedAppStart::Rejected(None);
+        };
+        let end_rx = subs.app.end_signal();
+        ForwardedAppStart::Attached(Box::new(OpenedForwardedAppSession {
+            ack,
+            api,
+            bus,
+            limiter,
+            out_tx,
+            out_rx,
+            subs,
+            reverse,
+            reverse_guard,
+            client_id,
+            end_rx,
+        }))
     }
 
     /// Start the listener, returning the bound port (single-flight).
@@ -2002,6 +2296,7 @@ impl WsInner {
     {
         enum Input {
             Revoked(std::result::Result<intent_core::PrincipalRevocation, ()>),
+            HolderLost(&'static str),
             AppEnded,
             RoleChanged(bool),
             Incoming(Option<std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>),
@@ -2027,12 +2322,15 @@ impl WsInner {
         };
         let mut subs = ConnSubs::default();
         let (forward_revoke_tx, mut forward_revoke_rx) = watch::channel(false);
+        let (forward_holder_lost_tx, mut forward_holder_lost_rx) =
+            watch::channel::<Option<&'static str>>(None);
         if let Some(forwarder) = self.forwarder.clone() {
             subs.forward = Some(conn::ConnForwarder {
                 forwarder,
                 conn_id: id,
                 client_ip: peer_ip,
                 revoke_tx: Arc::new(forward_revoke_tx),
+                holder_lost_tx: Arc::new(forward_holder_lost_tx),
                 tasks: forward_tasks,
             });
         }
@@ -2143,6 +2441,21 @@ impl WsInner {
                                 std::future::pending::<()>().await;
                             }
                         } => Input::Revoked(Err(())),
+                        reason = async {
+                            let current = *forward_holder_lost_rx.borrow();
+                            if let Some(reason) = current {
+                                return reason;
+                            }
+                            let got = forward_holder_lost_rx
+                                .wait_for(Option::is_some)
+                                .await
+                                .ok()
+                                .map(|guard| guard.unwrap_or("holder changed"));
+                            match got {
+                                Some(reason) => reason,
+                                None => std::future::pending().await,
+                            }
+                        } => Input::HolderLost(reason),
                         () = crate::app_conn::wait_end(app_end) => Input::AppEnded,
                         input = async {
                             tokio::select! {
@@ -2155,6 +2468,18 @@ impl WsInner {
                     }
                 };
                 match input {
+                    Input::HolderLost(reason) => {
+                        read_connection.retire();
+                        subs = ConnSubs::default();
+                        reverse.close();
+                        let _ = sink
+                            .send(Message::Close(Some(CloseFrame {
+                                code: CloseCode::Away,
+                                reason: reason.into(),
+                            })))
+                            .await;
+                        break;
+                    }
                     Input::AppEnded => {
                         // Intent apps (§5.60): the app session ended or an
                         // attach failed. Flush the replies already answered,
