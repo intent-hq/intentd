@@ -76,6 +76,10 @@ visible during the retry. When you return to a hidden Bench window, it catches
 up on missed workspace refreshes. The browser preview only lists its connected host.
 Selecting a workspace normally opens the conversation in the same
 window. If the window reaches its machine limit, Bench uses another window.
+In Bench, visiting a workspace in the foreground marks its conversations read.
+Bench tracks unread replies during work. Once the workspace is idle, a blue dot
+and bold title indicate an unread reply, even with a pending hook. A hook alone
+does not mark it unread. Older versions may differ.
 A collapsed section still shows the active workspace below its heading,
 even when you open it from search. Switching away hides that row again.
 The sidebar uses the same status markers as workspace tabs. Outside search,
