@@ -127,6 +127,11 @@ impl ReplicaChannelTable {
                 tenant_id,
                 parent_conn_id,
                 frame,
+            }
+            | ForwardReply::StreamNotify {
+                tenant_id,
+                parent_conn_id,
+                frame,
             } => {
                 let key = ForwardChannelKey {
                     tenant_id: tenant_id.clone(),
@@ -173,6 +178,11 @@ impl ReplicaChannelTable {
                 reason,
             }
             | ForwardReply::AppSessionClosed {
+                tenant_id,
+                parent_conn_id,
+                reason,
+            }
+            | ForwardReply::StreamClosed {
                 tenant_id,
                 parent_conn_id,
                 reason,

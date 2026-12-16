@@ -261,7 +261,7 @@ host.createDirectory forward
 host.directoryStatus forward
 host.env forward
 host.exec forward
-host.execStream refuse
+host.execStream forward
 host.execStream.cancel forward
 host.execStream.write forward
 host.executionContext forward
@@ -381,7 +381,7 @@ push.createLink forward
 push.revokeLink forward
 push.status forward
 remoteLinkTraffic.snapshot forward
-remoteLinkTraffic.start refuse
+remoteLinkTraffic.start forward
 remoteLinkTraffic.stop forward
 remoteMachines.add forward
 remoteMachines.backendInfo forward
@@ -514,7 +514,7 @@ task.unsubscribe local-unscoped
 task.update local
 task.updateNoteStatus local
 task.updateStatus local
-terminal.create refuse
+terminal.create forward
 terminal.getBuffer forward
 terminal.kill forward
 terminal.list forward

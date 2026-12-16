@@ -22,8 +22,8 @@ use intent_core::tenant_fence::TenantFence;
 use intent_core::{Caller, HostRole, PrincipalId, WorkspaceApi};
 use intent_services::SubscriptionFilter;
 use intent_transport::{
-    AsyncTokenStore, ForwardedAppStart, ForwardedChannelStart, OpenedForwardedAppSession,
-    OpenedForwardedChannel,
+    AsyncTokenStore, ForwardStreamKind, ForwardedAppStart, ForwardedChannelStart,
+    ForwardedStreamStart, OpenedForwardedAppSession, OpenedForwardedChannel, OpenedForwardedStream,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -239,6 +239,168 @@ impl HolderChannelRegistry {
         if !all_sessions.is_empty() {
             end_opened_sessions(all_sessions);
         }
+    }
+
+    /// Open a forwarded stream (`host.execStream`, `terminal.create`,
+    /// `remoteLinkTraffic.start`) on the holder (`StreamOpen`, P3b).
+    pub(crate) async fn handle_stream_open(
+        self: Arc<Self>,
+        envelope: ForwardEnvelope,
+        targets: Arc<dyn ForwardTargetLookup>,
+        out_tx: mpsc::Sender<ForwardReplyFrame>,
+    ) {
+        let key = ForwardChannelKey {
+            tenant_id: envelope.tenant_id.clone(),
+            parent_conn_id: envelope.parent_conn_id,
+            stream_id: envelope.stream_id,
+        };
+        let verified = match verify_forwarded_caller(&envelope, targets.as_ref()).await {
+            Ok(v) => v,
+            Err(reply) => {
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome: reply,
+                    })
+                    .await;
+                return;
+            }
+        };
+
+        let raw_request =
+            build_jsonrpc_frame(&envelope.method, &envelope.params, envelope.rpc_id.as_ref());
+        let client_id = envelope.client_id.map(intent_core::ClientId);
+        let auth_watch = AccessWatch::new(
+            &verified,
+            &envelope.caller,
+            verified.target.ws.token_store(),
+            verified.target.ws.bus(),
+        );
+        if !auth_watch
+            .recheck_current(verified.target.fence.as_ref())
+            .await
+        {
+            let outcome = if verified
+                .target
+                .fence
+                .as_ref()
+                .is_some_and(TenantFence::is_fenced)
+            {
+                ForwardReply::NotHolder
+            } else {
+                ForwardReply::AuthRevoked {
+                    reason: "credential revoked before stream open".to_owned(),
+                }
+            };
+            self.finish_pending(&key);
+            let _ = out_tx
+                .send(ForwardReplyFrame {
+                    stream_id: key.stream_id,
+                    outcome,
+                })
+                .await;
+            return;
+        }
+
+        let deadline = Duration::from_millis(envelope.deadline_ms.max(1));
+        let Ok(started) = tokio::time::timeout(
+            deadline,
+            verified.target.ws.open_forwarded_stream(
+                &envelope.method,
+                &raw_request,
+                verified.caller.clone(),
+                Some(verified.credential.clone()),
+                verified.desktop.clone(),
+                client_id,
+                true,
+            ),
+        )
+        .await
+        else {
+            self.finish_pending(&key);
+            return;
+        };
+
+        let opened = match started {
+            ForwardedStreamStart::Opened(s) => s,
+            ForwardedStreamStart::Response(frame) => {
+                self.finish_pending(&key);
+                let parsed = frame.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome: ForwardReply::RpcResponse(parsed),
+                    })
+                    .await;
+                return;
+            }
+        };
+
+        let Ok(ack_val) = serde_json::from_str::<Value>(&opened.ack) else {
+            self.finish_pending(&key);
+            let _ = out_tx
+                .send(ForwardReplyFrame {
+                    stream_id: key.stream_id,
+                    outcome: ForwardReply::RpcResponse(None),
+                })
+                .await;
+            return;
+        };
+        let resource_id = opened.resource_id.clone();
+
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+        let task_key = key.clone();
+        let fence = verified.target.fence.clone();
+        let out_tx_task = out_tx.clone();
+        let self_ref = Arc::clone(&self);
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.pending_opens.remove(&key) {
+                return;
+            }
+            let handle = tokio::spawn(async move {
+                if start_rx.await.is_err() {
+                    return;
+                }
+                drive_holder_stream(opened, task_key.clone(), fence, auth_watch, out_tx_task).await;
+                self_ref
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .channels
+                    .remove(&task_key);
+            });
+            if let Some(prev) = state.channels.insert(
+                key.clone(),
+                ChannelSlot {
+                    abort: handle.abort_handle(),
+                    app_frames: None,
+                },
+            ) {
+                prev.abort.abort();
+            }
+        }
+
+        if out_tx
+            .send(ForwardReplyFrame {
+                stream_id: key.stream_id,
+                outcome: ForwardReply::StreamOpened {
+                    tenant_id: key.tenant_id.clone(),
+                    parent_conn_id: key.parent_conn_id,
+                    ack: ack_val,
+                    resource_id,
+                },
+            })
+            .await
+            .is_err()
+        {
+            self.close_channel(&key);
+            return;
+        }
+        let _ = start_tx.send(());
     }
 
     /// Open a forwarded subscription channel (`ChannelOpen`).
@@ -861,9 +1023,145 @@ async fn wait_app_ended(rx: &mut Option<watch::Receiver<bool>>) {
     }
 }
 
+fn stream_event_matches(
+    kind: ForwardStreamKind,
+    resource_id: &str,
+    event: &intent_core::Event,
+) -> bool {
+    match kind {
+        ForwardStreamKind::HostExecStream => {
+            event.data.get("requestId").and_then(Value::as_str) == Some(resource_id)
+        }
+        ForwardStreamKind::Terminal => {
+            event.data.get("terminalId").and_then(Value::as_str) == Some(resource_id)
+        }
+        ForwardStreamKind::RemoteLinkTraffic => {
+            event.event_type == intent_core::events::REMOTE_LINK_TRAFFIC_RECORDS
+        }
+    }
+}
+
+fn stream_event_is_terminal(kind: ForwardStreamKind, event: &intent_core::Event) -> bool {
+    match kind {
+        ForwardStreamKind::HostExecStream => {
+            event.event_type == intent_core::events::HOST_EXEC_EXIT
+        }
+        ForwardStreamKind::Terminal => event.event_type == intent_core::events::TERMINAL_EXIT,
+        ForwardStreamKind::RemoteLinkTraffic => false,
+    }
+}
+
+async fn drive_holder_stream(
+    mut opened: OpenedForwardedStream,
+    key: ForwardChannelKey,
+    fence: Option<TenantFence>,
+    mut auth_watch: AccessWatch,
+    out_tx: mpsc::Sender<ForwardReplyFrame>,
+) {
+    let kind = opened.kind;
+    let resource_id = opened.resource_id.clone();
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_fence(fence.as_ref()) => {
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome: ForwardReply::StreamClosed {
+                            tenant_id: key.tenant_id,
+                            parent_conn_id: key.parent_conn_id,
+                            reason: ChannelCloseReason::HolderChanged,
+                        },
+                    })
+                    .await;
+                break;
+            }
+            () = auth_watch.wait_revoked(fence.as_ref()) => {
+                let reason = if fence.as_ref().is_some_and(TenantFence::is_fenced) {
+                    ChannelCloseReason::HolderChanged
+                } else {
+                    ChannelCloseReason::AuthRevoked
+                };
+                let _ = out_tx
+                    .send(ForwardReplyFrame {
+                        stream_id: key.stream_id,
+                        outcome: ForwardReply::StreamClosed {
+                            tenant_id: key.tenant_id,
+                            parent_conn_id: key.parent_conn_id,
+                            reason,
+                        },
+                    })
+                    .await;
+                break;
+            }
+            batch = opened.subscription.recv() => {
+                let Some(events) = batch else {
+                    let reason = if fence.as_ref().is_some_and(TenantFence::is_fenced) {
+                        ChannelCloseReason::HolderChanged
+                    } else {
+                        ChannelCloseReason::Ended
+                    };
+                    let _ = out_tx
+                        .send(ForwardReplyFrame {
+                            stream_id: key.stream_id,
+                            outcome: ForwardReply::StreamClosed {
+                                tenant_id: key.tenant_id,
+                                parent_conn_id: key.parent_conn_id,
+                                reason,
+                            },
+                        })
+                        .await;
+                    break;
+                };
+                let mut terminated = false;
+                for event in events {
+                    if !stream_event_matches(kind, &resource_id, &event) {
+                        continue;
+                    }
+                    let is_term = stream_event_is_terminal(kind, &event);
+                    let Ok(val) = serde_json::to_value(&event) else {
+                        continue;
+                    };
+                    if out_tx
+                        .send(ForwardReplyFrame {
+                            stream_id: key.stream_id,
+                            outcome: ForwardReply::StreamNotify {
+                                tenant_id: key.tenant_id.clone(),
+                                parent_conn_id: key.parent_conn_id,
+                                frame: val,
+                            },
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if is_term {
+                        terminated = true;
+                        break;
+                    }
+                }
+                if terminated {
+                    let _ = out_tx
+                        .send(ForwardReplyFrame {
+                            stream_id: key.stream_id,
+                            outcome: ForwardReply::StreamClosed {
+                                tenant_id: key.tenant_id,
+                                parent_conn_id: key.parent_conn_id,
+                                reason: ChannelCloseReason::Ended,
+                            },
+                        })
+                        .await;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Watches live credential revocation, host membership removal, and legacy
-/// token rotation on the holder while a forwarded channel or app session is open.
-struct AccessWatch {
+/// token rotation on the holder while a forwarded channel, stream, or tunnel is open.
+pub(crate) struct AccessWatch {
     api: Arc<dyn WorkspaceApi>,
     principal_id: PrincipalId,
     host_role: HostRole,
@@ -875,7 +1173,7 @@ struct AccessWatch {
 }
 
 impl AccessWatch {
-    fn new(
+    pub(crate) fn new(
         verified: &VerifiedCaller,
         raw_caller: &ForwardedCaller,
         token_store: Option<&AsyncTokenStore>,
@@ -921,7 +1219,7 @@ impl AccessWatch {
         }
     }
 
-    async fn wait_revoked(&mut self, fence: Option<&TenantFence>) {
+    pub(crate) async fn wait_revoked(&mut self, fence: Option<&TenantFence>) {
         loop {
             tokio::select! {
                 rev = recv_revocation(&mut self.revocations) => match rev {
@@ -952,7 +1250,7 @@ impl AccessWatch {
         }
     }
 
-    async fn recheck_current(&self, fence: Option<&TenantFence>) -> bool {
+    pub(crate) async fn recheck_current(&self, fence: Option<&TenantFence>) -> bool {
         if fence.is_some_and(TenantFence::is_fenced) {
             return false;
         }

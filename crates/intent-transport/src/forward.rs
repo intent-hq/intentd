@@ -155,10 +155,104 @@ pub enum ForwardAppAttachOutcome {
     AuthRevoked,
 }
 
-/// Server-installed forwarder for refused RPCs and channels on a replica.
+/// Which streaming RPC family a forwarded stream belongs to (P3b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ForwardStreamKind {
+    /// `host.execStream` (`requestId`, `host:exec:*`).
+    HostExecStream,
+    /// `terminal.create` (`terminalId`, `terminal:*`).
+    Terminal,
+    /// `remoteLinkTraffic.start` (`remoteLinkTraffic:records`).
+    RemoteLinkTraffic,
+}
+
+impl ForwardStreamKind {
+    /// Classify a stream-opening RPC method name.
+    #[must_use]
+    pub fn from_open_method(method: &str) -> Option<Self> {
+        match method {
+            "host.execStream" => Some(Self::HostExecStream),
+            "terminal.create" => Some(Self::Terminal),
+            "remoteLinkTraffic.start" => Some(Self::RemoteLinkTraffic),
+            _ => None,
+        }
+    }
+}
+
+/// Active forwarded stream (`host.execStream`, `terminal.create`,
+/// `remoteLinkTraffic.start`) on a replica.
+pub struct ForwardStreamHandle {
+    /// JSON-RPC open acknowledgement frame to send to the client first.
+    pub ack: String,
+    /// Stream kind (determines synthetic holder-loss terminal event).
+    pub kind: ForwardStreamKind,
+    /// Holder-assigned resource identifier (`requestId` or `terminalId`, or
+    /// empty for `remoteLinkTraffic.start`).
+    pub resource_id: String,
+    /// Workspace identifier for synthetic terminal events, if scoped.
+    pub workspace_id: String,
+    /// Bounded stream of raw serialized `intent_core::Event` JSON strings from
+    /// the holder (capped at [`FORWARD_CHANNEL_QUEUE_CAPACITY`]).
+    pub frames: mpsc::Receiver<String>,
+    /// Out-of-band terminal close signal.
+    pub closed: watch::Receiver<Option<ForwardChannelClose>>,
+    /// Drop guard that sends `ChannelClose` to the holder when the stream ends.
+    pub drop_guard: ForwardChannelDropGuard,
+}
+
+/// Outcome of opening a forwarded stream on the resource holder.
+pub enum ForwardStreamOutcome {
+    /// Stream opened on the holder; replica should send `ack` and pump events.
+    Opened(ForwardStreamHandle),
+    /// Stream did not open (validation error, holder-unavailable, etc.); send
+    /// the JSON-RPC frame if present.
+    Response(Option<String>),
+    /// Holder rejected the caller's credential or membership -> WS `1008`.
+    AuthRevoked,
+}
+
+/// Request metadata for forwarding a `/tunnel` WebSocket upgrade to the holder.
+#[derive(Clone)]
+pub struct ForwardTunnelRequest {
+    /// Authenticated caller established at the replica `/tunnel` upgrade.
+    pub caller: Option<Caller>,
+    /// Wire credential metadata for holder-side re-verification against the store.
+    pub credential: Option<WireCredential>,
+    /// Guest preview workspace binding (`?workspaceId=`), if caller is a guest.
+    pub guest_workspace: Option<intent_core::WorkspaceId>,
+    /// Client IP address for audit/logging.
+    pub client_ip: Option<IpAddr>,
+}
+
+/// Active forwarded `/tunnel` binary WebSocket bridge to the tenant holder.
+pub struct ForwardTunnelHandle {
+    /// Bounded client -> holder binary mux frame channel.
+    pub to_holder: mpsc::Sender<Vec<u8>>,
+    /// Bounded holder -> client binary mux frame channel.
+    pub from_holder: mpsc::Receiver<Vec<u8>>,
+    /// Out-of-band terminal close signal (e.g. `HolderChanged` -> client `1001`,
+    /// `AuthRevoked` -> client `1008`).
+    pub closed: watch::Receiver<Option<ForwardChannelClose>>,
+    /// Drop guard that tears down the upstream `/internal/tunnel` task.
+    pub drop_guard: ForwardChannelDropGuard,
+}
+
+/// Outcome of dialing `/internal/tunnel` on the holder before sending `101`.
+pub enum ForwardTunnelOutcome {
+    /// Upstream `/internal/tunnel` authenticated and accepted; replica may send
+    /// `101 Switching Protocols` and proxy binary mux frames verbatim.
+    Opened(ForwardTunnelHandle),
+    /// Upgrade rejected before `101` (e.g. `403`, `401`, or `503` when no live
+    /// holder is available).
+    Rejected { status: u16, reason: &'static str },
+}
+
+/// Server-installed forwarder for refused RPCs, channels, streams, and `/tunnel`
+/// on a replica.
 ///
 /// Desktop `intentd` installs none; `intentd-server` installs its pooled
-/// `/internal/forward` mTLS forwarder when `INTENTD_SERVER_FORWARDING=1`.
+/// `/internal/forward` + `/internal/tunnel` mTLS forwarder when
+/// `INTENTD_SERVER_FORWARDING=1`.
 pub trait ReplicaForwarder: Send + Sync + 'static {
     /// Forward one refused unary call to the resource holder and return its
     /// JSON-RPC response frame (or an [`ForwardUnaryOutcome::AuthRevoked`] signal).
@@ -206,7 +300,37 @@ pub trait ReplicaForwarder: Send + Sync + 'static {
         })
     }
 
+    /// Open a forwarded stream (`host.execStream`, `terminal.create`,
+    /// `remoteLinkTraffic.start`) on the resource holder.
+    fn open_stream(&self, req: ForwardUnaryRequest) -> BoxFuture<'_, ForwardStreamOutcome> {
+        let rpc_id = req.rpc_id.unwrap_or(Value::Null);
+        Box::pin(async move {
+            ForwardStreamOutcome::Response(Some(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {
+                        "code": -32603,
+                        "message": "Stream forwarding not supported by this forwarder",
+                    }
+                })
+                .to_string(),
+            ))
+        })
+    }
+
+    /// Dial `/internal/tunnel` on the tenant holder over `HopKind::ServerPeerMtls`
+    /// and return a binary mux frame bridge.
+    fn open_tunnel(&self, _req: ForwardTunnelRequest) -> BoxFuture<'_, ForwardTunnelOutcome> {
+        Box::pin(async {
+            ForwardTunnelOutcome::Rejected {
+                status: 403,
+                reason: "Forbidden",
+            }
+        })
+    }
+
     /// Notify the forwarder that client connection `parent_conn_id` dropped on
-    /// this replica so in-flight forwarded calls and open channels can be torn down.
+    /// this replica so in-flight forwarded calls, channels, and streams can be torn down.
     fn notify_conn_dropped(&self, parent_conn_id: u64) -> BoxFuture<'_, ()>;
 }

@@ -776,6 +776,30 @@ pub struct WsApiServer {
     inner: Arc<WsInner>,
 }
 
+/// Outcome of opening a forwarded stream (`host.execStream`, `terminal.create`,
+/// `remoteLinkTraffic.start`) on the holder server (P3b).
+pub enum ForwardedStreamStart {
+    /// Stream opened on the holder; `subscription` was created BEFORE dispatch
+    /// so no initial output chunks can be missed.
+    Opened(OpenedForwardedStream),
+    /// Stream did not open (validation error, permission error, etc.).
+    Response(Option<String>),
+}
+
+/// Active holder-side forwarded stream (P3b).
+pub struct OpenedForwardedStream {
+    /// JSON-RPC open acknowledgement frame (`{ requestId }`, `{ terminalId }`,
+    /// or `{ capture }`).
+    pub ack: String,
+    /// Stream family (`HostExecStream`, `Terminal`, `RemoteLinkTraffic`).
+    pub kind: crate::forward::ForwardStreamKind,
+    /// Holder-assigned resource ID (`requestId` or `terminalId`, empty for
+    /// `remoteLinkTraffic.start`).
+    pub resource_id: String,
+    /// Pre-subscribed `EventBus` subscription for this stream's event types.
+    pub subscription: intent_services::Subscription,
+}
+
 impl WsApiServer {
     /// Build a listener from the shared API + event bus, the M5.1 self-signed
     /// certificate, and the M5.2 token store. Fails only if the cert/key PEM
@@ -1354,6 +1378,136 @@ impl WsApiServer {
         }))
     }
 
+    /// Open a forwarded stream (`host.execStream`, `terminal.create`,
+    /// `remoteLinkTraffic.start`) on this (holder) server (P3b).
+    ///
+    /// Subscribes to the holder's [`EventBus`] BEFORE executing the RPC so
+    /// fast initial output chunks are never missed.
+    #[expect(clippy::too_many_arguments)]
+    pub async fn open_forwarded_stream(
+        &self,
+        method: &str,
+        raw_request: &str,
+        caller: Caller,
+        credential: Option<intent_core::caller::WireCredential>,
+        desktop: Option<intent_core::desktop::DesktopConnection>,
+        client_id: Option<intent_core::ClientId>,
+        is_tcp: bool,
+    ) -> ForwardedStreamStart {
+        let Some(kind) = crate::forward::ForwardStreamKind::from_open_method(method) else {
+            return ForwardedStreamStart::Response(None);
+        };
+        let Some(ready) = self.inner.dispatch.ready() else {
+            return ForwardedStreamStart::Response(None);
+        };
+        let event_types = match kind {
+            crate::forward::ForwardStreamKind::HostExecStream => {
+                vec!["host:exec:*".to_owned()]
+            }
+            crate::forward::ForwardStreamKind::Terminal => {
+                vec!["terminal:*".to_owned()]
+            }
+            crate::forward::ForwardStreamKind::RemoteLinkTraffic => {
+                vec![intent_core::events::REMOTE_LINK_TRAFFIC_RECORDS.to_owned()]
+            }
+        };
+        let subscription = ready.bus.subscribe(intent_services::SubscriptionFilter {
+            event_types,
+            workspace_id: None,
+            batch_window: None,
+            member_execution_events: true,
+            ..Default::default()
+        });
+
+        let reply = self
+            .dispatch_forwarded_unary(raw_request, caller, credential, desktop, client_id, is_tcp)
+            .await;
+        let Some(ack) = reply else {
+            return ForwardedStreamStart::Response(None);
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&ack) else {
+            return ForwardedStreamStart::Response(Some(ack));
+        };
+        let Some(result) = parsed.get("result") else {
+            return ForwardedStreamStart::Response(Some(ack));
+        };
+        let resource_id = match kind {
+            crate::forward::ForwardStreamKind::HostExecStream => {
+                let Some(id) = result.get("requestId").and_then(serde_json::Value::as_str) else {
+                    return ForwardedStreamStart::Response(Some(ack));
+                };
+                id.to_owned()
+            }
+            crate::forward::ForwardStreamKind::Terminal => {
+                let Some(id) = result.get("terminalId").and_then(serde_json::Value::as_str) else {
+                    return ForwardedStreamStart::Response(Some(ack));
+                };
+                id.to_owned()
+            }
+            crate::forward::ForwardStreamKind::RemoteLinkTraffic => String::new(),
+        };
+
+        ForwardedStreamStart::Opened(OpenedForwardedStream {
+            ack,
+            kind,
+            resource_id,
+            subscription,
+        })
+    }
+
+    /// Drive one forwarded `/internal/tunnel` WebSocket on this (holder) server
+    /// using the exact same TCP loopback mux and authority checks as direct `/tunnel`.
+    pub async fn run_forwarded_tunnel<S>(
+        &self,
+        ws: WebSocketStream<S>,
+        caller: Caller,
+        guest_workspace: Option<intent_core::WorkspaceId>,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let Some(ready) = self.inner.dispatch.ready() else {
+            return;
+        };
+        let (_cmd_tx, cmd_rx) = mpsc::channel::<ConnCmd>(8);
+        let last_pong = Arc::new(AtomicI64::new(mono_ms()));
+        let binding = guest_workspace.map(|workspace_id| crate::tunnel::GuestBinding {
+            changes: Some(ready.bus.subscribe(intent_services::SubscriptionFilter {
+                event_types: vec![
+                    intent_core::events::SCRIPT_STATE.to_string(),
+                    intent_core::events::SCRIPT_CHANGED.to_string(),
+                    intent_core::events::WORKSPACE_UPDATED.to_string(),
+                    intent_core::events::WORKSPACE_DELETED.to_string(),
+                ],
+                workspace_id: Some(workspace_id.to_string()),
+                batch_window: None,
+                ..Default::default()
+            })),
+            workspace_id,
+        });
+        let authority = if caller.is_administrator() {
+            None
+        } else {
+            caller
+                .principal_id()
+                .cloned()
+                .map(|principal_id| crate::tunnel::MemberAuthority {
+                    api: ready.api.clone(),
+                    principal_id,
+                    revocations: ready.api.subscribe_principal_revocations(),
+                    guest: binding,
+                })
+        };
+        crate::tunnel::run_tunnel_connection(
+            ws,
+            cmd_rx,
+            last_pong,
+            self.inner.tunnel_limits,
+            authority,
+            None,
+        )
+        .await;
+    }
+
     /// Start the listener, returning the bound port (single-flight).
     ///
     /// # Errors
@@ -1790,10 +1944,10 @@ impl WsInner {
         if principal_credential && caller.is_none() {
             return reject(&mut stream, 401, "Unauthorized").await;
         }
-        // A replica (stage D) opens no tunnel: it reaches loopback ports of
-        // the host this process runs on, which is the lease holder's reach,
-        // and a tunnel is not a frame loop the replica gate sees.
-        if path == "/tunnel" && self.api.is_replica() {
+        // A replica without forwarding opens no tunnel: it reaches loopback ports
+        // of the lease holder's host. When `INTENTD_SERVER_FORWARDING=1`, the
+        // replica authenticates here and dials `/internal/tunnel` on the holder.
+        if path == "/tunnel" && self.api.is_replica() && self.forwarder.is_none() {
             return reject(&mut stream, 403, "Forbidden").await;
         }
         // Members have the owner's loopback preview reach and ignore
@@ -1849,6 +2003,31 @@ impl WsInner {
         let Some(key) = ws_key else {
             return reject(&mut stream, 400, "Bad Request").await;
         };
+        // On a replica with forwarding enabled, dial `/internal/tunnel` on the
+        // holder BEFORE sending `101 Switching Protocols` so pre-upgrade auth
+        // rejections or holder unavailability surface as clean HTTP errors.
+        let forwarded_tunnel = if path == "/tunnel" && self.api.is_replica() {
+            let Some(forwarder) = self.forwarder.as_ref() else {
+                return reject(&mut stream, 403, "Forbidden").await;
+            };
+            let credential_binding = admitted
+                .as_ref()
+                .and_then(|a| a.binding(self.token_store.as_ref()?, caller.as_ref()?));
+            let req = crate::forward::ForwardTunnelRequest {
+                caller: caller.clone(),
+                credential: credential_binding,
+                guest_workspace: guest_workspace.clone(),
+                client_ip,
+            };
+            match forwarder.open_tunnel(req).await {
+                crate::forward::ForwardTunnelOutcome::Opened(handle) => Some(handle),
+                crate::forward::ForwardTunnelOutcome::Rejected { status, reason } => {
+                    return reject(&mut stream, status, reason).await;
+                }
+            }
+        } else {
+            None
+        };
         let accept = derive_accept_key(key.as_bytes());
         // RFC 7692 permessage-deflate: negotiate the client's
         // `Sec-WebSocket-Extensions` offer(s). When an offer is accepted the
@@ -1897,14 +2076,29 @@ impl WsInner {
             tracing::debug!(client_ip = %ip, path, "ws upgrade admitted");
         }
         if path == "/tunnel" {
-            self.spawn_tunnel_connection(
-                ws,
-                caller,
-                guest,
-                revocations,
-                admitted.and_then(|c| c.rotation),
-                guest_workspace,
-            );
+            if let Some(tunnel_handle) = forwarded_tunnel {
+                let principal_id = caller
+                    .as_ref()
+                    .filter(|c| !c.is_administrator())
+                    .and_then(|c| c.principal_id().cloned());
+                self.spawn_forwarded_tunnel_connection(
+                    ws,
+                    tunnel_handle,
+                    guest,
+                    principal_id,
+                    revocations,
+                    admitted.and_then(|c| c.rotation),
+                );
+            } else {
+                self.spawn_tunnel_connection(
+                    ws,
+                    caller,
+                    guest,
+                    revocations,
+                    admitted.and_then(|c| c.rotation),
+                    guest_workspace,
+                );
+            }
         } else {
             let effective_ip = client_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
             self.spawn_connection(ws, caller, guest, revocations, admitted, effective_ip);
@@ -2049,6 +2243,172 @@ impl WsInner {
             }
         });
         self.insert_client(id, cmd_tx, last_pong, handle.abort_handle());
+    }
+
+    /// Register a forwarded `/tunnel` client on a replica (P3b) and proxy
+    /// binary mux frames verbatim to/from the holder's `/internal/tunnel`.
+    /// Holder loss closes the client WebSocket with `1001 Going Away`; auth
+    /// revocation or legacy token rotation closes it with `1008 Policy Violation`.
+    fn spawn_forwarded_tunnel_connection<S>(
+        self: &Arc<Self>,
+        ws: WebSocketStream<S>,
+        handle: crate::forward::ForwardTunnelHandle,
+        guest: Option<GuestAdmission>,
+        principal_id: Option<intent_core::PrincipalId>,
+        revocations: Option<tokio::sync::broadcast::Receiver<intent_core::PrincipalRevocation>>,
+        rotation: Option<crate::auth::LegacyRotation>,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        if self.set_closed() {
+            return;
+        }
+        let id = GLOBAL_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<ConnCmd>(8);
+        let last_pong = Arc::new(AtomicI64::new(mono_ms()));
+        let this = self.clone();
+        let task = tokio::spawn({
+            let last_pong = last_pong.clone();
+            async move {
+                let mut guest = guest;
+                let mut revocations = revocations;
+                let mut rotation = rotation;
+                let crate::forward::ForwardTunnelHandle {
+                    to_holder,
+                    mut from_holder,
+                    mut closed,
+                    drop_guard,
+                } = handle;
+                let _guard = drop_guard;
+                let (mut sink, mut stream) = ws.split();
+
+                let proxy = async {
+                    let close_frame: Option<CloseFrame> = loop {
+                        let already_closed = *closed.borrow();
+                        if let Some(reason) = already_closed {
+                            break Some(match reason {
+                                crate::forward::ForwardChannelClose::AuthRevoked => CloseFrame {
+                                    code: CloseCode::Policy,
+                                    reason: "credential revoked".into(),
+                                },
+                                _ => CloseFrame {
+                                    code: CloseCode::Away,
+                                    reason: "holder changed".into(),
+                                },
+                            });
+                        }
+                        tokio::select! {
+                            biased;
+                            changed = closed.changed() => {
+                                let reason = if changed.is_ok() {
+                                    *closed.borrow_and_update()
+                                } else {
+                                    *closed.borrow()
+                                };
+                                break Some(match reason {
+                                    Some(crate::forward::ForwardChannelClose::AuthRevoked) => CloseFrame {
+                                        code: CloseCode::Policy,
+                                        reason: "credential revoked".into(),
+                                    },
+                                    _ => CloseFrame {
+                                        code: CloseCode::Away,
+                                        reason: "holder changed".into(),
+                                    },
+                                });
+                            }
+                            cmd = cmd_rx.recv() => match cmd {
+                                Some(ConnCmd::Ping) => {
+                                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                        break None;
+                                    }
+                                }
+                                Some(ConnCmd::Close) | None => {
+                                    break Some(CloseFrame {
+                                        code: CloseCode::Away,
+                                        reason: "server shutting down".into(),
+                                    });
+                                }
+                            },
+                            rev = async {
+                                match (&principal_id, revocations.as_mut()) {
+                                    (Some(_), Some(rx)) => Some(rx.recv().await),
+                                    _ => std::future::pending().await,
+                                }
+                            } => {
+                                let matches_self = match (&principal_id, rev) {
+                                    (Some(pid), Some(Ok(r))) => r.principal_id == *pid,
+                                    // Lagged or closed feed: fail closed.
+                                    (Some(_), Some(Err(_))) => true,
+                                    _ => false,
+                                };
+                                if matches_self {
+                                    break Some(CloseFrame {
+                                        code: CloseCode::Policy,
+                                        reason: "credential revoked".into(),
+                                    });
+                                }
+                            }
+                            () = async {
+                                match rotation.as_mut() {
+                                    Some(rot) => rot.revoked().await,
+                                    None => std::future::pending::<()>().await,
+                                }
+                            } => {
+                                break Some(CloseFrame {
+                                    code: CloseCode::Policy,
+                                    reason: "token rotated".into(),
+                                });
+                            }
+                            from_h = from_holder.recv() => if let Some(bytes) = from_h {
+                                if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                                    break None;
+                                }
+                            } else {
+                                let reason = *closed.borrow();
+                                break Some(match reason {
+                                    Some(crate::forward::ForwardChannelClose::AuthRevoked) => CloseFrame {
+                                        code: CloseCode::Policy,
+                                        reason: "credential revoked".into(),
+                                    },
+                                    _ => CloseFrame {
+                                        code: CloseCode::Away,
+                                        reason: "holder changed".into(),
+                                    },
+                                });
+                            },
+                            from_c = stream.next() => match from_c {
+                                Some(Ok(Message::Binary(bytes))) => {
+                                    if to_holder.send(bytes.to_vec()).await.is_err() {
+                                        break Some(CloseFrame {
+                                            code: CloseCode::Away,
+                                            reason: "holder changed".into(),
+                                        });
+                                    }
+                                }
+                                Some(Ok(Message::Ping(p))) => {
+                                    if sink.send(Message::Pong(p)).await.is_err() {
+                                        break None;
+                                    }
+                                }
+                                Some(Ok(Message::Pong(_))) => {
+                                    last_pong.store(mono_ms(), Ordering::Relaxed);
+                                }
+                                Some(Ok(Message::Close(_)) | Err(_)) | None => break None,
+                                Some(Ok(Message::Text(_) | Message::Frame(_))) => {}
+                            }
+                        }
+                    };
+                    if let Some(cf) = close_frame {
+                        let _ = sink.send(Message::Close(Some(cf))).await;
+                    }
+                    let _ = sink.close().await;
+                };
+
+                until_seat_lost(&mut guest, proxy).await;
+                this.deregister(id);
+            }
+        });
+        self.insert_client(id, cmd_tx, last_pong, task.abort_handle());
     }
 
     /// Register a new `/invite` client and spawn its redemption loop. Invite

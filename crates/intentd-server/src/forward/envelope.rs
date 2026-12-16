@@ -81,6 +81,9 @@ pub enum ForwardKind {
     /// Forward one raw JSON-RPC frame from an attached app WS on the replica
     /// to its holder-side `OpenedForwardedAppSession`.
     AppSessionFrame,
+    /// Open a forwarded stream (`host.execStream`, `terminal.create`,
+    /// `remoteLinkTraffic.start`) on the holder (P3b).
+    StreamOpen,
 }
 
 /// Authenticated caller metadata carried across `/internal/forward` (P0 §2.2).
@@ -198,6 +201,49 @@ pub enum ForwardReply {
         parent_conn_id: u64,
         reason: ChannelCloseReason,
     },
+    /// Forwarded stream (`host.execStream`, `terminal.create`,
+    /// `remoteLinkTraffic.start`) opened on the holder (P3b).
+    StreamOpened {
+        tenant_id: String,
+        parent_conn_id: u64,
+        ack: Value,
+        resource_id: String,
+    },
+    /// One event emitted by an open forwarded stream on the holder (P3b).
+    StreamNotify {
+        tenant_id: String,
+        parent_conn_id: u64,
+        frame: Value,
+    },
+    /// Open forwarded stream terminated on the holder (P3b).
+    StreamClosed {
+        tenant_id: String,
+        parent_conn_id: u64,
+        reason: ChannelCloseReason,
+    },
+}
+
+/// First JSON text frame sent by a replica over `/internal/tunnel` (P3b)
+/// before binary tunnel mux frames begin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunnelOpenRequest {
+    pub tenant_id: String,
+    pub source_instance_id: String,
+    pub caller: ForwardedCaller,
+    #[serde(default)]
+    pub guest_workspace_id: Option<String>,
+}
+
+/// Holder's JSON text response to [`TunnelOpenRequest`] on `/internal/tunnel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TunnelOpenResponse {
+    /// Accepted; binary tunnel mux frames follow immediately on this WebSocket.
+    Ok,
+    /// Pre-dispatch check failed: this process is not the unfenced holder of
+    /// `tenant_id`. Replica may retry once against a newly resolved holder.
+    NotHolder,
+    /// Caller credential or guest preview admission was rejected at the holder.
+    AuthRevoked { reason: String },
 }
 
 /// JSON-RPC error frame when no live holder is available after the 2 s grace

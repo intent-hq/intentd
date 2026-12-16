@@ -14,6 +14,7 @@ pub mod envelope;
 pub mod resolver;
 pub mod reverse;
 pub mod server;
+pub mod tunnel;
 
 use std::time::Duration;
 
@@ -27,7 +28,8 @@ pub use resolver::{ResourceHolderResolver, ResourceSlot, MACHINE_LINK_LEASE_SCOP
 pub use envelope::{
     forward_timeout_frame, holder_changed_frame, holder_unavailable_frame, server_overloaded_frame,
     ChannelCloseReason, ForwardChannelKey, ForwardEnvelope, ForwardKind, ForwardReply,
-    ForwardReplyFrame, ForwardedCaller, ForwardedDesktopConnection, MAX_PEER_FRAME_BYTES,
+    ForwardReplyFrame, ForwardedCaller, ForwardedDesktopConnection, TunnelOpenRequest,
+    TunnelOpenResponse, MAX_PEER_FRAME_BYTES,
 };
 pub use reverse::handle_reverse_call_envelope;
 #[cfg(feature = "postgres")]
@@ -37,6 +39,10 @@ pub use server::{handle_internal_forward_ws, ForwardTargetLookup, MountedForward
 /// Internal server-peer forwarding path served only on `HopKind::ServerPeerMtls`
 /// when [`FORWARDING_ENV`] is enabled.
 pub const INTERNAL_FORWARD_PATH: &str = "/internal/forward";
+
+/// Internal server-peer `/tunnel` forwarding path served only on
+/// `HopKind::ServerPeerMtls` when [`FORWARDING_ENV`] is enabled (P3b).
+pub const INTERNAL_TUNNEL_PATH: &str = "/internal/tunnel";
 
 /// Environment variable enabling `/internal/forward` and replica-to-holder
 /// unary RPC forwarding. Off by default (`0`).

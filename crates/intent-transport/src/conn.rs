@@ -561,6 +561,275 @@ fn spawn_forwarded_pump(
     })
 }
 
+/// One active `events.subscribe` entry on this connection, used by forwarded
+/// stream pumps (P3b) to deliver stream events exclusively to this connection's
+/// matching subscriptions without publishing onto the shared tenant bus.
+#[derive(Clone)]
+struct LocalEventSubEntry {
+    subscription_id: String,
+    event_types: Vec<String>,
+    workspace_id: Option<String>,
+}
+
+impl LocalEventSubEntry {
+    fn matches(&self, event: &intent_core::Event) -> bool {
+        if let Some(ws) = self.workspace_id.as_deref().filter(|s| !s.is_empty()) {
+            if event.workspace_id.as_str() != ws {
+                return false;
+            }
+        }
+        self.event_types
+            .iter()
+            .any(|pattern| intent_services::events::event_type_matches(&event.event_type, pattern))
+    }
+}
+
+fn synthetic_stream_exit_event(
+    kind: crate::forward::ForwardStreamKind,
+    resource_id: &str,
+    workspace_id: &str,
+) -> Option<intent_core::Event> {
+    let (event_type, data) = match kind {
+        crate::forward::ForwardStreamKind::HostExecStream => (
+            intent_core::events::HOST_EXEC_EXIT,
+            json!({
+                "requestId": resource_id,
+                "ok": false,
+                "exitReason": "holder-changed",
+            }),
+        ),
+        crate::forward::ForwardStreamKind::Terminal => (
+            intent_core::events::TERMINAL_EXIT,
+            json!({
+                "terminalId": resource_id,
+                "exitCode": Value::Null,
+                "signal": Value::Null,
+                "exitReason": "holder-changed",
+            }),
+        ),
+        crate::forward::ForwardStreamKind::RemoteLinkTraffic => return None,
+    };
+    Some(intent_core::Event {
+        id: format!("synthetic-{}", uuid::Uuid::new_v4().simple()),
+        workspace_id: intent_core::WorkspaceId::from_string(workspace_id.to_owned()),
+        timestamp: intent_core::now_iso(),
+        event_type: event_type.to_owned(),
+        actor: intent_core::EventActor {
+            actor_type: intent_core::ActorType::System,
+            id: Some("system".to_owned()),
+            name: None,
+            email: None,
+            model: None,
+            metadata: None,
+        },
+        session_id: None,
+        correlation_id: None,
+        parent_event_id: None,
+        metadata: None,
+        data,
+    })
+}
+
+fn is_terminal_stream_event(
+    kind: crate::forward::ForwardStreamKind,
+    event: &intent_core::Event,
+) -> bool {
+    match kind {
+        crate::forward::ForwardStreamKind::HostExecStream => {
+            event.event_type == intent_core::events::HOST_EXEC_EXIT
+        }
+        crate::forward::ForwardStreamKind::Terminal => {
+            event.event_type == intent_core::events::TERMINAL_EXIT
+        }
+        crate::forward::ForwardStreamKind::RemoteLinkTraffic => false,
+    }
+}
+
+/// Spawn the replica-side pump for one forwarded stream (`host.execStream`,
+/// `terminal.create`, `remoteLinkTraffic.start`).
+///
+/// Delivers each received [`intent_core::Event`] ONLY to this connection's
+/// matching `events.subscribe` entries (preserving strict tenant/connection
+/// isolation). On holder loss (`HolderChanged` or abnormal peer drop), emits a
+/// synthetic terminal exit event without dropping the client's main WebSocket.
+/// On `AuthRevoked`, closes the client WebSocket with `1008`.
+fn spawn_forwarded_stream_pump(
+    handle: crate::forward::ForwardStreamHandle,
+    local_event_subs: Arc<std::sync::Mutex<Vec<LocalEventSubEntry>>>,
+    out_tx: OutboundSender,
+    revoke_tx: Arc<tokio::sync::watch::Sender<bool>>,
+) -> JoinHandle<()> {
+    let crate::forward::ForwardStreamHandle {
+        ack: _,
+        kind,
+        resource_id,
+        workspace_id,
+        mut frames,
+        mut closed,
+        drop_guard,
+    } = handle;
+    tokio::spawn(async move {
+        let _guard = drop_guard;
+        let mut saw_terminal_exit = false;
+        let mut final_reason: Option<crate::forward::ForwardChannelClose> = None;
+
+        let deliver_event = |event: &intent_core::Event| -> Vec<String> {
+            let subs = local_event_subs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            subs.iter()
+                .filter(|s| s.matches(event))
+                .map(|s| events::build_event_notification(&s.subscription_id, event))
+                .collect()
+        };
+
+        loop {
+            let urgent_now = {
+                let current = *closed.borrow();
+                current.filter(|r| {
+                    matches!(
+                        r,
+                        crate::forward::ForwardChannelClose::HolderChanged
+                            | crate::forward::ForwardChannelClose::SlowClient
+                            | crate::forward::ForwardChannelClose::AuthRevoked
+                    )
+                })
+            };
+            if let Some(reason) = urgent_now {
+                final_reason = Some(reason);
+                break;
+            }
+
+            let next_raw = tokio::select! {
+                biased;
+                changed = closed.changed() => {
+                    if changed.is_ok() {
+                        let reason = *closed.borrow_and_update();
+                        match reason {
+                            Some(
+                                r @ (crate::forward::ForwardChannelClose::HolderChanged
+                                | crate::forward::ForwardChannelClose::SlowClient
+                                | crate::forward::ForwardChannelClose::AuthRevoked),
+                            ) => {
+                                final_reason = Some(r);
+                                break;
+                            }
+                            Some(
+                                crate::forward::ForwardChannelClose::Ended
+                                | crate::forward::ForwardChannelClose::AppSessionEnded,
+                            )
+                            | None => {
+                                continue;
+                            }
+                        }
+                    }
+                    let stored = *closed.borrow();
+                    if matches!(stored, Some(crate::forward::ForwardChannelClose::Ended)) {
+                        // Graceful close: drain remaining buffered frames.
+                        while let Ok(raw) = frames.try_recv() {
+                            if let Ok(ev) = serde_json::from_str::<intent_core::Event>(&raw) {
+                                if is_terminal_stream_event(kind, &ev) {
+                                    saw_terminal_exit = true;
+                                }
+                                for frame in deliver_event(&ev) {
+                                    if out_tx.send_bulk(frame).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        final_reason = Some(crate::forward::ForwardChannelClose::Ended);
+                        break;
+                    }
+                    final_reason = Some(
+                        stored.unwrap_or(crate::forward::ForwardChannelClose::HolderChanged),
+                    );
+                    break;
+                }
+                maybe = frames.recv() => maybe,
+            };
+
+            let Some(raw) = next_raw else {
+                let reason = *closed.borrow();
+                final_reason =
+                    Some(reason.unwrap_or(crate::forward::ForwardChannelClose::HolderChanged));
+                break;
+            };
+
+            let Ok(event) = serde_json::from_str::<intent_core::Event>(&raw) else {
+                continue;
+            };
+            if is_terminal_stream_event(kind, &event) {
+                saw_terminal_exit = true;
+            }
+            for frame in deliver_event(&event) {
+                let send_fut = out_tx.send_bulk(frame);
+                tokio::pin!(send_fut);
+                let send_res = loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut send_fut => break Some(res),
+                        changed = closed.changed() => {
+                            if changed.is_ok() {
+                                let reason = *closed.borrow_and_update();
+                                if let Some(
+                                    r @ (crate::forward::ForwardChannelClose::HolderChanged
+                                    | crate::forward::ForwardChannelClose::SlowClient
+                                    | crate::forward::ForwardChannelClose::AuthRevoked),
+                                ) = reason
+                                {
+                                    final_reason = Some(r);
+                                    break None;
+                                }
+                            } else {
+                                let stored = *closed.borrow();
+                                if matches!(stored, Some(crate::forward::ForwardChannelClose::Ended)) {
+                                    break Some(send_fut.await);
+                                }
+                                final_reason = Some(
+                                    stored.unwrap_or(crate::forward::ForwardChannelClose::HolderChanged),
+                                );
+                                break None;
+                            }
+                        }
+                    }
+                };
+                match send_res {
+                    Some(Ok(())) => {}
+                    Some(Err(())) => return,
+                    None => break,
+                }
+            }
+            if final_reason.is_some() {
+                break;
+            }
+        }
+
+        match final_reason {
+            Some(crate::forward::ForwardChannelClose::AuthRevoked) => {
+                revoke_tx.send_replace(true);
+            }
+            Some(crate::forward::ForwardChannelClose::HolderChanged) if !saw_terminal_exit => {
+                if let Some(synthetic) =
+                    synthetic_stream_exit_event(kind, &resource_id, &workspace_id)
+                {
+                    for frame in deliver_event(&synthetic) {
+                        let _ = out_tx.send_bulk(frame).await;
+                    }
+                }
+            }
+            Some(
+                crate::forward::ForwardChannelClose::Ended
+                | crate::forward::ForwardChannelClose::AppSessionEnded
+                | crate::forward::ForwardChannelClose::SlowClient
+                | crate::forward::ForwardChannelClose::HolderChanged,
+            )
+            | None => {}
+        }
+    })
+}
+
 /// Runtime subscription registry for a single connection. Dropping it (on
 /// connection close) aborts every forwarder → disconnect cleanup (§6.1).
 #[derive(Default)]
@@ -568,6 +837,10 @@ pub(crate) struct ConnSubs {
     pub(crate) pairing: crate::pairing::ConnectionPairing,
     pub(crate) forward: Option<ConnForwarder>,
     subs: HashMap<String, ConnSub>,
+    /// Connection-local `events.subscribe` entries for replica stream delivery (P3b).
+    local_event_subs: Arc<std::sync::Mutex<Vec<LocalEventSubEntry>>>,
+    /// Active forwarded stream pump tasks on this connection (P3b); aborted on drop.
+    stream_pumps: Vec<JoinHandle<()>>,
     fences: Vec<JoinHandle<()>>,
     /// The last successful hello's identity, paired with the reservation
     /// that keeps its `clientId` reported active
@@ -604,6 +877,9 @@ pub(crate) struct ConnSubs {
 
 impl Drop for ConnSubs {
     fn drop(&mut self) {
+        for task in &self.stream_pumps {
+            task.abort();
+        }
         for task in &self.fences {
             task.abort();
         }
@@ -718,6 +994,10 @@ impl ConnSubs {
     /// [`presence::NoteLease`] drop only schedules the same idempotent leave
     /// and would otherwise race the unsubscribe acknowledgement.
     async fn remove(&mut self, api: &Arc<dyn WorkspaceApi>, id: &str) -> bool {
+        self.local_event_subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|entry| entry.subscription_id != id);
         let Some(sub) = self.subs.remove(id) else {
             return false;
         };
@@ -1183,6 +1463,43 @@ pub(crate) async fn process_captured_frame(
                                 return true;
                             }
                             crate::forward::ForwardChannelOutcome::AuthRevoked => {
+                                conn_fwd.revoke_tx.send_replace(true);
+                                return false;
+                            }
+                        }
+                    }
+                    if crate::forward::ForwardStreamKind::from_open_method(&method).is_some() {
+                        let req = build_forward_req(
+                            &conn_fwd,
+                            raw,
+                            &method,
+                            value.get("params").cloned().unwrap_or(Value::Null),
+                            rpc_id.clone(),
+                            client_id.clone(),
+                        );
+                        match conn_fwd.forwarder.open_stream(req).await {
+                            crate::forward::ForwardStreamOutcome::Opened(handle) => {
+                                let ack = handle.ack.clone();
+                                if rpc_id.is_some() && out_tx.send_priority(ack).await.is_err() {
+                                    return false;
+                                }
+                                let pump = spawn_forwarded_stream_pump(
+                                    handle,
+                                    Arc::clone(&subs.local_event_subs),
+                                    out_tx.clone(),
+                                    conn_fwd.revoke_tx.clone(),
+                                );
+                                subs.stream_pumps.retain(|h| !h.is_finished());
+                                subs.stream_pumps.push(pump);
+                                return true;
+                            }
+                            crate::forward::ForwardStreamOutcome::Response(Some(frame)) => {
+                                return out_tx.send_priority(frame).await.is_ok();
+                            }
+                            crate::forward::ForwardStreamOutcome::Response(None) => {
+                                return true;
+                            }
+                            crate::forward::ForwardStreamOutcome::AuthRevoked => {
                                 conn_fwd.revoke_tx.send_replace(true);
                                 return false;
                             }
@@ -2452,6 +2769,11 @@ pub(crate) async fn handle_fast_path(
                         )
                     });
                 let subscription_id = events::next_subscription_id();
+                let local_entry = LocalEventSubEntry {
+                    subscription_id: subscription_id.clone(),
+                    event_types: event_types.clone(),
+                    workspace_id: workspace_id.clone(),
+                };
                 let filter = SubscriptionFilter {
                     event_types,
                     workspace_id,
@@ -2500,6 +2822,10 @@ pub(crate) async fn handle_fast_path(
                     lifetime.clone(),
                 ));
                 subs.insert(subscription_id.clone(), handle, replace_group, None);
+                subs.local_event_subs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(local_entry);
                 subs.subs
                     .get_mut(&subscription_id)
                     .expect("just inserted")
