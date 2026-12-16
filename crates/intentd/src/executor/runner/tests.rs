@@ -6311,3 +6311,307 @@ async fn antigravity_runner_steer_error_ends_turn_and_recovers() {
         .await
         .unwrap();
 }
+
+/// Poll `runner.work()` until `want` holds; panics after [`wait`].
+async fn wait_for_work(
+    runner: &Runner,
+    what: &str,
+    want: impl Fn(crate::executor::RemoteWork) -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        let work = runner.work();
+        if want(work) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}; work stuck at {work:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Starting a remote agent counts in `work().starting` until its provider
+/// session is ready (or until it exits if stopped during startup).
+#[tokio::test]
+async fn work_counts_starting_agent_and_clears_once_ready_or_stopped() {
+    let Some(h) = harness(2, &[]) else { return };
+    let gate_dir = tempfile::tempdir().unwrap();
+    let started_file = gate_dir.path().join("started-1");
+    let release_file = gate_dir.path().join("release-1");
+    let mut cmd = launch("a-starting");
+    cmd.checkout = Some(intent_core::node_link::PreparedCheckout {
+        submodules: Vec::new(),
+        setup: Some(intent_core::node_link::SetupCommand {
+            script: format!(
+                "touch '{}' && while [ ! -f '{}' ]; do sleep 0.05; done",
+                started_file.display(),
+                release_file.display()
+            ),
+            timeout_secs: Some(30),
+            branch_name: "main".into(),
+            source_branch: "main".into(),
+        }),
+    });
+    h.runner.launch(cmd).await;
+    let deadline = tokio::time::Instant::now() + wait();
+    while !started_file.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "setup script never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let starting = h.runner.work();
+    assert_eq!(
+        starting.starting, 1,
+        "starting agent must count: {starting:?}"
+    );
+    assert!(starting.is_busy());
+
+    std::fs::write(&release_file, b"ok").unwrap();
+    wait_for(&h.runner, "a-starting started", started("a-starting")).await;
+    wait_for_work(&h.runner, "starting agent ready", |work| {
+        work == crate::executor::RemoteWork::default()
+    })
+    .await;
+
+    // Stopping a still-starting agent must also release the starting count.
+    let started2 = gate_dir.path().join("started-2");
+    let release2 = gate_dir.path().join("release-2");
+    let mut cmd2 = launch("a-starting-stop");
+    cmd2.checkout = Some(intent_core::node_link::PreparedCheckout {
+        submodules: Vec::new(),
+        setup: Some(intent_core::node_link::SetupCommand {
+            script: format!(
+                "touch '{}' && while [ ! -f '{}' ]; do sleep 0.05; done",
+                started2.display(),
+                release2.display()
+            ),
+            timeout_secs: Some(30),
+            branch_name: "main".into(),
+            source_branch: "main".into(),
+        }),
+    });
+    h.runner.launch(cmd2).await;
+    let deadline2 = tokio::time::Instant::now() + wait();
+    while !started2.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "second setup script never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(h.runner.work().starting, 1);
+    tokio::time::timeout(
+        wait(),
+        h.runner.stop(&AgentId::from("a-starting-stop")).wait(),
+    )
+    .await
+    .unwrap();
+    wait_for_work(&h.runner, "stopped starting agent cleared", |work| {
+        work == crate::executor::RemoteWork::default()
+    })
+    .await;
+
+    tokio::time::timeout(wait(), h.runner.stop(&AgentId::from("a-starting")).wait())
+        .await
+        .unwrap();
+}
+
+/// A turn-end WIP push still counts in `work().turns` after `agent.busy`
+/// clears until its `TurnPushGuard` drops.
+#[tokio::test]
+async fn work_counts_turn_end_wip_push_after_busy_clears() {
+    let Some(h) = harness(1, &[]) else { return };
+    let agent_id = AgentId::from("a-wip-push");
+    h.runner.launch(launch(&agent_id.0)).await;
+    wait_for(&h.runner, "started", started(&agent_id.0)).await;
+    wait_for_work(&h.runner, "agent ready", |work| {
+        work == crate::executor::RemoteWork::default()
+    })
+    .await;
+
+    let agent = lock(&h.runner.inner.state)
+        .agents
+        .get(&agent_id)
+        .expect("agent live")
+        .clone();
+    assert!(!*agent.busy.borrow());
+
+    let guard = super::TurnPushGuard::enter(&agent, 1);
+    let during = h.runner.work();
+    assert_eq!(
+        during.turns, 1,
+        "turn-end WIP push must count as turn work: {during:?}"
+    );
+    assert!(during.is_busy());
+
+    drop(guard);
+    assert_eq!(h.runner.work(), crate::executor::RemoteWork::default());
+
+    tokio::time::timeout(wait(), h.runner.stop(&agent_id).wait())
+        .await
+        .unwrap();
+}
+
+/// Workspace home opens, post-open setup scripts, in-flight home calls,
+/// home pushes, and home stops all count in `work().homes` until they finish.
+#[tokio::test]
+async fn work_counts_home_open_setup_calls_pushes_and_stops() {
+    use intent_core::node_link::{
+        HomeOpen, HomeOpenOutcome, HomePush, HomeStop, HomeStopOutcome, HomeStopReason, LinkId,
+        PreparedCheckout, SetupCommand,
+    };
+    let Some(h) = harness(2, &[]) else { return };
+    let ws = WorkspaceId::from("ws-home-work");
+    let home_id = intent_core::HomeId::from("home-work-test");
+    let gate_dir = tempfile::tempdir().unwrap();
+    let setup_started = gate_dir.path().join("home-setup-started");
+    let setup_release = gate_dir.path().join("home-setup-release");
+
+    // 1. Holding `home_opens` keeps `home_open` in flight before `insert_home`.
+    let hold_open = h.runner.inner.home_opens.clone().lock_owned().await;
+    let runner_for_open = h.runner.clone();
+    let open_frame = HomeOpen {
+        request_id: LinkId::new_v4(),
+        workspace_id: ws.clone(),
+        home_id: home_id.clone(),
+        base_commit: "0".repeat(40),
+        repo_key: "repo".into(),
+        checkout: PreparedCheckout {
+            submodules: Vec::new(),
+            setup: Some(SetupCommand {
+                script: format!(
+                    "touch '{}' && while [ ! -f '{}' ]; do sleep 0.05; done",
+                    setup_started.display(),
+                    setup_release.display()
+                ),
+                timeout_secs: Some(30),
+                branch_name: "main".into(),
+                source_branch: "main".into(),
+            }),
+        },
+        restore: None,
+    };
+    let open_task = tokio::spawn(async move { runner_for_open.home_open(open_frame).await });
+    wait_for_work(&h.runner, "home_open in flight", |work| work.homes == 1).await;
+
+    // 2. Release open -> `home_open` replies Ready while setup keeps `homes >= 1`.
+    drop(hold_open);
+    let reply = tokio::time::timeout(wait(), open_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.outcome, HomeOpenOutcome::Ready, "{reply:?}");
+
+    let deadline = tokio::time::Instant::now() + wait();
+    while !setup_started.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "home setup never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        h.runner.work().homes >= 1,
+        "running home setup must count in work().homes: {:?}",
+        h.runner.work()
+    );
+
+    std::fs::write(&setup_release, b"ok").unwrap();
+    wait_for_home_setup_done(&h.runner, &ws, &home_id).await;
+    wait_for_work(&h.runner, "home setup settled", |work| {
+        work == crate::executor::RemoteWork::default()
+    })
+    .await;
+
+    // 3. In-flight home call counts in `work().homes`.
+    let call_id = LinkId::new_v4();
+    let _rx = h
+        .runner
+        .begin_home_call(call_id, home_id.clone(), NodeCounter(1))
+        .expect("register home call");
+    assert_eq!(h.runner.work().homes, 1);
+    lock(&h.runner.inner.home_calls).remove(&call_id);
+    assert_eq!(h.runner.work(), crate::executor::RemoteWork::default());
+
+    // 4. In-flight `home_push` counts in `work().homes`.
+    let opened = h
+        .runner
+        .leased_home(&ws, &home_id)
+        .expect("home open for push");
+    let hold_push = opened.pushed.lock().await;
+    let runner_for_push = h.runner.clone();
+    let push_frame = HomePush {
+        request_id: LinkId::new_v4(),
+        workspace_id: ws.clone(),
+        home_id: home_id.clone(),
+    };
+    let push_task = tokio::spawn(async move { runner_for_push.home_push(push_frame).await });
+    wait_for_work(&h.runner, "home_push in flight", |work| work.homes == 1).await;
+    drop(hold_push);
+    let _push_reply = tokio::time::timeout(wait(), push_task)
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for_work(&h.runner, "home_push settled", |work| {
+        work == crate::executor::RemoteWork::default()
+    })
+    .await;
+
+    // 5. In-flight `home_stop` counts in `work().homes`.
+    let hold_stop = h.runner.inner.home_stops.lock().await;
+    let runner_for_stop = h.runner.clone();
+    let stop_frame = HomeStop {
+        stop_id: "stop-1".into(),
+        workspace_id: ws.clone(),
+        home_id: home_id.clone(),
+        reason: HomeStopReason::Retired,
+        orphaned_at: None,
+    };
+    let stop_task = tokio::spawn(async move { runner_for_stop.home_stop(stop_frame).await });
+    wait_for_work(&h.runner, "home_stop in flight", |work| work.homes == 1).await;
+    drop(hold_stop);
+    let ack = tokio::time::timeout(wait(), stop_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("home stop ack");
+    assert_eq!(ack.outcome, HomeStopOutcome::Removed, "{ack:?}");
+    assert_eq!(h.runner.work(), crate::executor::RemoteWork::default());
+}
+
+/// Remote quick actions (`oneShot`) count in `work().one_shots` while in
+/// flight and drop to zero once cancelled or finished.
+#[tokio::test]
+async fn work_counts_one_shots_until_cancelled() {
+    use intent_core::node_link::OneShotOutcome;
+    let dir = tempfile::tempdir().unwrap();
+    let runner = quick_action_runner(dir.path());
+    assert_eq!(runner.work(), crate::executor::RemoteWork::default());
+
+    let first = tokio::spawn({
+        let runner = runner.clone();
+        let cancelled = runner.begin_one_shot(uuid::Uuid::from_u128(11), NodeCounter(1));
+        async move { runner.one_shot(quick_action(11), cancelled).await }
+    });
+    let second = tokio::spawn({
+        let runner = runner.clone();
+        let cancelled = runner.begin_one_shot(uuid::Uuid::from_u128(12), NodeCounter(1));
+        async move { runner.one_shot(quick_action(12), cancelled).await }
+    });
+    wait_for_work(&runner, "both one-shots in flight", |work| {
+        work.one_shots == 2 && work.is_busy()
+    })
+    .await;
+
+    runner.cancel_one_shot(uuid::Uuid::from_u128(11));
+    assert_eq!(first.await.unwrap().outcome, OneShotOutcome::Cancelled);
+    assert_eq!(runner.work().one_shots, 1);
+
+    runner.cancel_binding_one_shots(NodeCounter(1));
+    assert_eq!(second.await.unwrap().outcome, OneShotOutcome::Cancelled);
+    assert_eq!(runner.work(), crate::executor::RemoteWork::default());
+}

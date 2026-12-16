@@ -23,7 +23,7 @@ use intent_core::node_link::{
 use intent_core::HomeId;
 use intent_nodes::journal::JournalEntry;
 
-use super::{codes, lock, Runner};
+use super::{codes, lock, InFlightGuard, Runner};
 use crate::executor::checkout::HomePush as Pushed;
 use crate::executor::setup::{self, SetupOutput, SetupStatus};
 
@@ -218,6 +218,7 @@ impl Runner {
             OpenState::OtherWorkspace => return other_workspace(),
             OpenState::Closed => {}
         }
+        let in_flight = InFlightGuard::enter(&self.inner.home_ops_in_flight);
         let Ok(opening) =
             tokio::time::timeout_at(deadline, self.inner.home_opens.clone().lock_owned()).await
         else {
@@ -284,6 +285,7 @@ impl Runner {
                             tracing::warn!(home = %home_id, %error, "node: could not remove a partial home checkout");
                         }
                         drop(opening);
+                        drop(in_flight);
                     });
                 }
                 return failed;
@@ -329,6 +331,7 @@ impl Runner {
 
     /// Push the home checkout now and answer with what was pushed.
     pub(in crate::executor) async fn home_push(&self, frame: HomePush) -> HomePushReply {
+        let in_flight = InFlightGuard::enter(&self.inner.home_ops_in_flight);
         let reply = |outcome, pushed: Option<&Pushed>, error: Option<String>| HomePushReply {
             request_id: frame.request_id,
             workspace_id: frame.workspace_id.clone(),
@@ -389,7 +392,10 @@ impl Runner {
             let runner = self.clone();
             let home = home.clone();
             // caller-binding: allow — node-local push of one home checkout
-            tokio::spawn(async move { runner.push_home_now(&home, deadline).await })
+            tokio::spawn(async move {
+                let _in_flight = in_flight;
+                runner.push_home_now(&home, deadline).await
+            })
         };
         let pushed = match tokio::time::timeout_at(deadline, push).await {
             Ok(Ok(pushed)) => pushed,
@@ -429,6 +435,7 @@ impl Runner {
         }
         // One home stop at a time (a resend joins the queue and then finds
         // the checkout gone); opens of other homes are not held up.
+        let _in_flight = InFlightGuard::enter(&self.inner.home_ops_in_flight);
         let _stopping = self.inner.home_stops.lock().await;
         let recorded = self
             .inner

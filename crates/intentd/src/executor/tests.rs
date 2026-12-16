@@ -2081,7 +2081,14 @@ async fn a_remote_turn_in_flight_counts_as_work() {
         .send(&launch_of(&agent.0, "mock"))
         .await
         .unwrap();
-    assert_eq!(node.service.work(), crate::executor::RemoteWork::default());
+    assert!(matches!(
+        next_record(&mut dialed).await.body,
+        JournalBody::Started { .. }
+    ));
+    work_reaches(&node.service, |work| {
+        work == crate::executor::RemoteWork::default()
+    })
+    .await;
     dialed
         .link
         .send(&LinkFrame::Prompt {
@@ -2161,9 +2168,8 @@ async fn assert_remote_script_work(mode: intent_core::ScriptMode, counted: usize
     assert_eq!(
         node.service.work(),
         crate::executor::RemoteWork {
-            turns: 0,
             scripts: counted,
-            workers: 0,
+            ..Default::default()
         }
     );
     dialed

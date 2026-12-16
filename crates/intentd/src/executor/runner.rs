@@ -551,6 +551,9 @@ struct Inner {
     homes: Mutex<homes::Homes>,
     /// Home opens run one at a time.
     home_opens: Arc<tokio::sync::Mutex<()>>,
+    /// In-flight home lifecycle operations (`home_open` including partial
+    /// cleanup, `home_push`, `home_stop`).
+    home_ops_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// Set once the relay of the homes' file and git events runs.
     home_relay: std::sync::atomic::AtomicBool,
     /// Held for the whole of a home stop (node-link.md "Home final stop"):
@@ -1610,6 +1613,7 @@ impl Runner {
                 start_timeouts: Mutex::new(StartTimeouts::default()),
                 homes: Mutex::new(homes::Homes::default()),
                 home_opens: Arc::new(tokio::sync::Mutex::new(())),
+                home_ops_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 home_relay: std::sync::atomic::AtomicBool::new(false),
                 home_stops: tokio::sync::Mutex::new(()),
                 warm_builds: Mutex::new(std::collections::HashSet::new()),
@@ -2196,23 +2200,43 @@ impl Runner {
         ids
     }
 
-    /// This backend's work here now: turns running and machine command
-    /// runs (its agents' and its homes').
+    /// This backend's work here now: turns (including turn-end WIP pushes),
+    /// machine command runs, provider background workers, starting agents (and
+    /// setup retries), home operations/setups/calls, and remote quick actions.
     pub(super) fn work(&self) -> super::RemoteWork {
-        let turns = lock(&self.inner.state)
-            .agents
+        let agents: Vec<Arc<Agent>> = lock(&self.inner.state).agents.values().cloned().collect();
+        let mut turns = 0;
+        let mut workers = 0;
+        let mut starting = 0;
+        for agent in &agents {
+            if *agent.busy.borrow() || !lock(&agent.turn_push).in_flight.is_empty() {
+                turns += 1;
+            }
+            if agent.has_running_workers() {
+                workers += 1;
+            }
+            if agent.ready.borrow().is_none() || agent.setup_view.running_retry().is_some() {
+                starting += 1;
+            }
+        }
+        let home_ops = self
+            .inner
+            .home_ops_in_flight
+            .load(std::sync::atomic::Ordering::Acquire);
+        let home_setups = lock(&self.inner.homes)
+            .open
             .values()
-            .filter(|agent| *agent.busy.borrow())
+            .filter(|home| !*home.setup_done.borrow())
             .count();
-        let workers = lock(&self.inner.state)
-            .agents
-            .values()
-            .filter(|agent| agent.has_running_workers())
-            .count();
+        let home_calls = lock(&self.inner.home_calls).len();
+        let one_shots = lock(&self.inner.one_shots).len();
         super::RemoteWork {
             turns,
             scripts: self.inner.scripts.commands_running(),
             workers,
+            starting,
+            homes: home_ops + home_setups + home_calls,
+            one_shots,
         }
     }
 
@@ -5566,6 +5590,21 @@ impl Drop for TurnPushGuard {
         }
         drop(state);
         self.done.send_replace(true);
+    }
+}
+
+struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl InFlightGuard {
+    fn enter(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Acquire);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
 }
 

@@ -2132,7 +2132,7 @@ show again** saves that dismissal on the daemon for the repository or folder so
 it is not asked again across reloads or other workspaces for the same path;
 guests, unsupported daemons, and older apps fall back to session-only dismissal.
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/terminal/QuakeTerminalOverlay.svelte; src/lib/components/terminal/TerminalSidebar.svelte; src/features/layout/tab-types/TerminalTabType.svelte; src/lib/components/workspace/WorkspaceShellList.svelte (Start automatically toggle, ordering); src/features/scripts/confirm-script-deletion.ts; src/store/renderer/slices/scripts/scripts-selectors.ts; src/lib/components/chat/EventSubscriptionsCard.svelte; messages/en.json. Backend sources: packages/intentd/crates/intent-svc-runtime/src/script_monitor.rs; packages/intentd/crates/intent-svc-runtime/src/script_ops.rs (boot restore of running services); packages/intentd/crates/intent-svc-runtime/src/script_ops/home_runs.rs (autoStart); packages/intentd/crates/intent-svc-runtime/src/script_ops/machine_runs.rs (remote agents' runs, stopped on archive); packages/intentd/crates/intentd/src/main.rs (staged update restart watcher); packages/intentd/crates/intentd/src/executor.rs (other backends' work counted before an update). -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/terminal/QuakeTerminalOverlay.svelte; src/lib/components/terminal/TerminalSidebar.svelte; src/features/layout/tab-types/TerminalTabType.svelte; src/lib/components/workspace/WorkspaceShellList.svelte (Start automatically toggle, ordering); src/features/scripts/confirm-script-deletion.ts; src/store/renderer/slices/scripts/scripts-selectors.ts; src/lib/components/chat/EventSubscriptionsCard.svelte; messages/en.json. Backend sources: packages/intentd/crates/intent-svc-runtime/src/script_monitor.rs; packages/intentd/crates/intent-svc-runtime/src/script_ops.rs (boot restore of running services); packages/intentd/crates/intent-svc-runtime/src/script_ops/home_runs.rs (autoStart); packages/intentd/crates/intent-svc-runtime/src/script_ops/machine_runs.rs (remote agents' runs, stopped on archive); packages/intentd/crates/intentd/src/main.rs (staged update restart watcher); packages/intentd/crates/intentd/src/executor.rs (other backends' work counted before an update); packages/intentd/crates/intentd/src/executor/runner.rs; packages/intentd/crates/intentd/src/executor/runner/homes.rs. -->
 
 Script lists show unarchived scripts; use **Load more** when offered to see the
 next page. Open a script to view available output; use **Edit command** to inspect
@@ -2147,10 +2147,11 @@ the workspace, which also stops its scripts. Output of a script that is still ru
 is never cleared by age. Very long runs keep only their most recent output. Script watches show
 only active monitors and disappear when they finish, trigger, expire, or are
 cancelled; completion notices remain in the agent conversation. An automatic
-background update waits for agent turns in progress and for running one-off
-(command) scripts to finish (scripts for up to 90 minutes) before restarting,
-including those other backends' agents run on this machine; long-running service
-scripts do not delay it. Older versions may differ.
+background update waits for agent turns in progress (including remote turn-end
+pushes) and, for up to 90 minutes, for running one-off (command) scripts,
+starting remote agents, workspace home operations, and remote quick actions
+(including work other backends run on this machine) to finish before restarting;
+long-running service scripts do not delay it. Older versions may differ.
 A service script that was running when Intent stopped starts again when Intent
 restarts. To have a service start whenever Intent starts, open its **…** menu in the
 sidebar **Scripts** list and turn on **Start automatically**; it does not stop a
