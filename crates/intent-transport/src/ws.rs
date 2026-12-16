@@ -946,6 +946,15 @@ impl WsApiServer {
         self.inner.dispatch.ready().map(|ready| &ready.api)
     }
 
+    /// The mounted tenant's [`PrimaryReverseRegistry`], once startup is ready.
+    #[must_use]
+    pub fn reverse_registry(&self) -> Option<Arc<PrimaryReverseRegistry>> {
+        self.inner
+            .dispatch
+            .ready()
+            .map(|ready| ready.reverse_registry.clone())
+    }
+
     /// Execute one forwarded unary JSON-RPC request frame on this (holder)
     /// server under the re-verified caller and credential context.
     ///

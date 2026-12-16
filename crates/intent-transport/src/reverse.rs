@@ -345,7 +345,11 @@ impl ReverseChannel {
     }
 }
 
+pub mod cluster;
 pub mod primary;
+pub use cluster::{
+    ClusterReverseBridge, LocalDesktopEntry, RemoteDesktopEntry, RemoteReverseError,
+};
 pub use primary::{
     BindingReservation, ClaimedHello, ClientPresence, ClientTransition, HelloBinding, HelloClaim,
     LiveClient, PrimaryReverseGuard, PrimaryReverseRegistry, ResolvedClient, ReverseClientIdentity,

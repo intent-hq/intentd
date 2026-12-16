@@ -833,6 +833,34 @@ CREATE TABLE IF NOT EXISTS guest_connection (
 CREATE INDEX IF NOT EXISTS guest_connection_holder ON guest_connection (tenant_id, holder);
 CREATE INDEX IF NOT EXISTS guest_connection_principal ON guest_connection (tenant_id, principal_id);
 
+-- Postgres only (orchestrator mode, router phase 2 / P4): one row per live
+-- hello'd desktop connection on any intentd-server process (holder or replica)
+-- when INTENTD_SERVER_FORWARDING=1. The holder queries this table to route
+-- daemon->desktop reverse RPCs (`browser.exec`, `desktop.control`,
+-- `host.openExternal`, `backends.relayCall`) over `/internal/forward` to the
+-- process holding that desktop's WebSocket, and merges remote connections into
+-- presence and candidate views. Each owning process upserts with a 30 s TTL on
+-- `client.hello`, renews every 10 s on the database clock, and deletes on WS
+-- close or shutdown. Times are the database clock (`clock_timestamp()`).
+CREATE TABLE IF NOT EXISTS desktop_connection (
+    tenant_id text NOT NULL,
+    connection_epoch text NOT NULL,
+    client_id text NOT NULL,
+    principal_id text NOT NULL,
+    host_role text NOT NULL,
+    instance_id text NOT NULL,
+    device_name text,
+    capabilities_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+    hello_seq bigint NOT NULL,
+    connected_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    expires_at timestamptz NOT NULL,
+    PRIMARY KEY (tenant_id, connection_epoch)
+);
+CREATE INDEX IF NOT EXISTS idx_desktop_connection_client
+    ON desktop_connection (tenant_id, client_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_desktop_connection_instance
+    ON desktop_connection (tenant_id, instance_id);
+
 -- Postgres only (orchestrator mode): the agent counts of the process that
 -- holds the tenant lease, for its replicas' `system.status` (their own
 -- agent manager is not the tenant's). The owner rewrites the row when a

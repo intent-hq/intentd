@@ -1,4 +1,7 @@
 //! Desktop routing pins one authenticated connection incarnation, not a hello ID.
+use super::super::cluster::{
+    desktop_candidates_remote, desktop_resolve_remote, RemoteReverseError,
+};
 use super::{resolve_entry, PrimaryReverseRegistry};
 use intent_core::desktop::{DesktopConnection, DesktopError, DesktopResult};
 use intent_core::{PrincipalId, ReverseTarget};
@@ -9,28 +12,35 @@ pub(super) fn candidates(
     registry: &PrimaryReverseRegistry,
     principal: &PrincipalId,
 ) -> Vec<DesktopConnection> {
-    let state = registry.inner.lock();
     let mut seen = std::collections::HashSet::new();
-    state
-        .entries
-        .iter()
-        .rev()
-        .filter_map(|entry| {
-            let device = entry.device.as_ref()?;
-            if !entry.is_eligible()
-                || &device.principal_id != principal
-                || entry.identity.as_ref()?.capabilities["desktopControl"].as_u64() != Some(1)
-                || !seen.insert(device.identity.client_id.clone())
-            {
-                return None;
-            }
-            Some(DesktopConnection {
-                client_id: device.identity.client_id.clone(),
-                principal_id: principal.clone(),
-                connection_epoch: entry.desktop_epoch.clone(),
+    let mut out: Vec<DesktopConnection> = {
+        let state = registry.inner.lock();
+        state
+            .entries
+            .iter()
+            .rev()
+            .filter_map(|entry| {
+                let device = entry.device.as_ref()?;
+                if !entry.is_eligible()
+                    || &device.principal_id != principal
+                    || entry.identity.as_ref()?.capabilities["desktopControl"].as_u64() != Some(1)
+                    || !seen.insert(device.identity.client_id.clone())
+                {
+                    return None;
+                }
+                Some(DesktopConnection {
+                    client_id: device.identity.client_id.clone(),
+                    principal_id: principal.clone(),
+                    connection_epoch: entry.desktop_epoch.clone(),
+                })
             })
-        })
-        .collect()
+            .collect()
+    };
+    if let Some(bridge) = registry.inner.cluster_bridge() {
+        let remote = bridge.cached_remote_entries();
+        out.extend(desktop_candidates_remote(&remote, principal, &mut seen));
+    }
+    out
 }
 
 pub(super) fn resolve(
@@ -38,50 +48,101 @@ pub(super) fn resolve(
     target: &ReverseTarget,
     principal: &PrincipalId,
 ) -> DesktopResult<DesktopConnection> {
-    let state = registry.inner.lock();
-    let entry = resolve_entry(&state.entries, target).map_err(|_| {
-        // A named client that is connected, and allowed to host browser
-        // work, but cannot execute (a web tab) is incapable, not offline.
-        // A connection without that authority keeps the old answer:
-        // capability is not permission (desktop.md).
-        let connected = match target {
-            ReverseTarget::Client(id) | ReverseTarget::Pinned(id) => state
-                .entries
-                .iter()
-                .any(|entry| entry.has_client(id) && entry.channel.may_host_browser()),
-            ReverseTarget::Default | ReverseTarget::Preferred(_) => false,
-        };
-        if connected {
-            DesktopError::new(
-                "desktop-unsupported",
-                "Workspace primary does not support desktop control",
-            )
-        } else {
-            DesktopError::new("desktop-offline", "Workspace primary desktop is offline")
+    if let ReverseTarget::Preferred(clients) = target {
+        if let Some(bridge) = registry.inner.cluster_bridge() {
+            let remote = bridge.cached_remote_entries();
+            for client_id in clients {
+                let single = ReverseTarget::Client(client_id.clone());
+                match resolve(registry, &single, principal) {
+                    Ok(conn) => return Ok(conn),
+                    Err(err) if err.code == "desktop-offline" => {}
+                    Err(err) => return Err(err),
+                }
+                match desktop_resolve_remote(&remote, &single, principal) {
+                    Ok(conn) => return Ok(conn),
+                    Err(err) if err.code == "desktop-offline" => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            return resolve(registry, &ReverseTarget::Default, principal);
         }
-    })?;
-    if entry
-        .identity
-        .as_ref()
-        .is_none_or(|id| id.capabilities["desktopControl"].as_u64() != Some(1))
-    {
-        return Err(DesktopError::new(
-            "desktop-unsupported",
-            "Workspace primary does not support desktop control",
-        ));
     }
-    let device = entry
-        .device
-        .as_ref()
-        .filter(|d| &d.principal_id == principal)
-        .ok_or_else(|| {
-            DesktopError::new("forbidden", "Primary desktop belongs to another principal")
-        })?;
-    Ok(DesktopConnection {
-        client_id: device.identity.client_id.clone(),
-        principal_id: principal.clone(),
-        connection_epoch: entry.desktop_epoch.clone(),
-    })
+    let local_result = {
+        let state = registry.inner.lock();
+        let entry = resolve_entry(&state.entries, target).map_err(|_| {
+            // A named client that is connected, and allowed to host browser
+            // work, but cannot execute (a web tab) is incapable, not offline.
+            // A connection without that authority keeps the old answer:
+            // capability is not permission (desktop.md).
+            let connected = match target {
+                ReverseTarget::Client(id) | ReverseTarget::Pinned(id) => state
+                    .entries
+                    .iter()
+                    .any(|entry| entry.has_client(id) && entry.channel.may_host_browser()),
+                ReverseTarget::Default | ReverseTarget::Preferred(_) => false,
+            };
+            if connected {
+                DesktopError::new(
+                    "desktop-unsupported",
+                    "Workspace primary does not support desktop control",
+                )
+            } else {
+                DesktopError::new("desktop-offline", "Workspace primary desktop is offline")
+            }
+        });
+        entry.and_then(|entry| {
+            if entry
+                .identity
+                .as_ref()
+                .is_none_or(|id| id.capabilities["desktopControl"].as_u64() != Some(1))
+            {
+                return Err(DesktopError::new(
+                    "desktop-unsupported",
+                    "Workspace primary does not support desktop control",
+                ));
+            }
+            let device = entry
+                .device
+                .as_ref()
+                .filter(|d| &d.principal_id == principal)
+                .ok_or_else(|| {
+                    DesktopError::new("forbidden", "Primary desktop belongs to another principal")
+                })?;
+            Ok(DesktopConnection {
+                client_id: device.identity.client_id.clone(),
+                principal_id: principal.clone(),
+                connection_epoch: entry.desktop_epoch.clone(),
+            })
+        })
+    };
+    match local_result {
+        Ok(conn) => Ok(conn),
+        Err(err) if err.code == "desktop-offline" => {
+            if let Some(bridge) = registry.inner.cluster_bridge() {
+                let remote = bridge.cached_remote_entries();
+                return desktop_resolve_remote(&remote, target, principal);
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn map_desktop_reverse_error(error: crate::reverse::ReverseError, executing: bool) -> DesktopError {
+    let mut failure: DesktopError = error
+        .data
+        .and_then(|data| serde_json::from_value(data).ok())
+        .map_or_else(
+            || DesktopError::new("desktop-outcome-unknown", error.message),
+            DesktopError::sanitized,
+        );
+    // A lost reply cannot establish whether submitted input ran. Keep
+    // explicit native classifications, but never default an uncertain
+    // execute outcome to the agent boundary's pre-execution status.
+    if failure.execution.is_none() {
+        failure.execution = Some(if executing { "unknown" } else { "not_started" }.into());
+    }
+    failure
 }
 
 pub(super) async fn dispatch(
@@ -89,7 +150,7 @@ pub(super) async fn dispatch(
     connection: DesktopConnection,
     params: Value,
 ) -> DesktopResult<Value> {
-    let channel = {
+    let local_channel = {
         let state = registry.inner.lock();
         state
             .entries
@@ -107,38 +168,60 @@ pub(super) async fn dispatch(
                     })
             })
             .map(|entry| entry.channel.clone())
-            .ok_or_else(|| {
-                DesktopError::new("desktop-offline", "Bound desktop connection has ended")
-            })?
     };
-    if params["connectionEpoch"].as_str() != Some(connection.connection_epoch.as_str())
-        || params["principalId"].as_str() != Some(connection.principal_id.as_str())
-    {
-        return Err(DesktopError::new(
-            "forbidden",
-            "Desktop dispatch binding mismatch",
-        ));
+    if let Some(channel) = local_channel {
+        if params["connectionEpoch"].as_str() != Some(connection.connection_epoch.as_str())
+            || params["principalId"].as_str() != Some(connection.principal_id.as_str())
+        {
+            return Err(DesktopError::new(
+                "forbidden",
+                "Desktop dispatch binding mismatch",
+            ));
+        }
+        let executing = params["operation"] == "execute";
+        return channel
+            .request("desktop.control", params, Duration::from_secs(10))
+            .await
+            .map_err(|error| map_desktop_reverse_error(error, executing));
     }
-    let executing = params["operation"] == "execute";
-    channel
-        .request("desktop.control", params, Duration::from_secs(10))
-        .await
-        .map_err(|error| {
-            let mut failure: DesktopError = error
-                .data
-                .and_then(|data| serde_json::from_value(data).ok())
-                .map_or_else(
-                    || DesktopError::new("desktop-outcome-unknown", error.message),
-                    DesktopError::sanitized,
-                );
-            // A lost reply cannot establish whether submitted input ran. Keep
-            // explicit native classifications, but never default an uncertain
-            // execute outcome to the agent boundary's pre-execution status.
-            if failure.execution.is_none() {
-                failure.execution = Some(if executing { "unknown" } else { "not_started" }.into());
+
+    if let Some(bridge) = registry.inner.cluster_bridge() {
+        let remote = bridge.fetch_remote_entries().await;
+        if let Some(target) = remote.into_iter().find(|entry| {
+            entry.connection_epoch == connection.connection_epoch
+                && entry.client_id == connection.client_id
+                && entry.principal_id == connection.principal_id
+                && entry.is_administrator()
+                && entry.is_eligible()
+                && entry.desktop_control()
+        }) {
+            if params["connectionEpoch"].as_str() != Some(connection.connection_epoch.as_str())
+                || params["principalId"].as_str() != Some(connection.principal_id.as_str())
+            {
+                return Err(DesktopError::new(
+                    "forbidden",
+                    "Desktop dispatch binding mismatch",
+                ));
             }
-            failure
-        })
+            let executing = params["operation"] == "execute";
+            return bridge
+                .dispatch_remote(&target, "desktop.control", params, Duration::from_secs(10))
+                .await
+                .map_err(|err| match err {
+                    RemoteReverseError::TargetGone => {
+                        DesktopError::new("desktop-offline", "Bound desktop connection has ended")
+                    }
+                    RemoteReverseError::Reverse(error) => {
+                        map_desktop_reverse_error(error, executing)
+                    }
+                });
+        }
+    }
+
+    Err(DesktopError::new(
+        "desktop-offline",
+        "Bound desktop connection has ended",
+    ))
 }
 
 #[cfg(test)]

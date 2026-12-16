@@ -205,6 +205,9 @@ pub async fn drive_forward_peer<S>(
                         }
                         ForwardKind::ParentConnDropped => {
                             let target_conn = envelope.parent_conn_id;
+                            if target_conn == 0 {
+                                continue;
+                            }
                             let target_tenant = envelope.tenant_id.as_str();
                             let mut guard = inflight
                                 .lock()
@@ -221,6 +224,40 @@ pub async fn drive_forward_peer<S>(
                                 if let Some(entry) = guard.remove(&sid) {
                                     entry.abort.abort();
                                 }
+                            }
+                        }
+                        ForwardKind::ReverseCall => {
+                            let stream_id = envelope.stream_id;
+                            let tenant_id = envelope.tenant_id.clone();
+                            let targets = targets.clone();
+                            let out_tx = out_tx.clone();
+                            let inflight_ref = inflight.clone();
+                            let mut guard = inflight
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let handle = tokio::spawn(async move {
+                                let outcome = super::reverse::handle_reverse_call_envelope(
+                                    envelope,
+                                    targets.as_ref(),
+                                )
+                                .await;
+                                inflight_ref
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(&stream_id);
+                                let _ = out_tx
+                                    .send(ForwardReplyFrame { stream_id, outcome })
+                                    .await;
+                            });
+                            if let Some(prev) = guard.insert(
+                                stream_id,
+                                InflightEntry {
+                                    tenant_id,
+                                    parent_conn_id: 0,
+                                    abort: handle.abort_handle(),
+                                },
+                            ) {
+                                prev.abort.abort();
                             }
                         }
                     }

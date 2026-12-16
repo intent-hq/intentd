@@ -62,7 +62,11 @@ use intent_core::{
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use super::{request_timeout, ReverseChannel};
+use super::cluster::{
+    remote_offline_error, select_remote_candidates, select_remote_navigation_candidates,
+    ClusterReverseBridge, LocalDesktopEntry, RemoteReverseError,
+};
+use super::{request_timeout, ReverseChannel, ReverseError};
 
 /// Global events (empty `workspaceId`, like `settings:changed`) published
 /// when a logical client gains its first / loses its last live hello'd
@@ -355,6 +359,9 @@ struct Inner {
     transition_rx: Mutex<Option<mpsc::UnboundedReceiver<ClientTransition>>>,
     publisher_stop: tokio::sync::watch::Sender<bool>,
     publisher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Optional server-only cluster bridge (`INTENTD_SERVER_FORWARDING=1`).
+    /// Always `None` on desktop `intentd` and when forwarding is off.
+    cluster_bridge: Mutex<Option<Arc<dyn ClusterReverseBridge>>>,
 }
 
 impl Default for Inner {
@@ -369,6 +376,7 @@ impl Default for Inner {
             transition_rx: Mutex::new(Some(transition_rx)),
             publisher_stop: tokio::sync::watch::channel(false).0,
             publisher: Mutex::new(None),
+            cluster_bridge: Mutex::new(None),
         }
     }
 }
@@ -415,11 +423,61 @@ impl Entry {
             .as_ref()
             .is_some_and(|i| &i.client_id == client_id)
     }
+
+    pub(super) fn to_local_desktop_entry(&self) -> Option<LocalDesktopEntry> {
+        // Guests never host browser/reverse work, so never publish them to
+        // `desktop_connection`.
+        if !self.channel.may_host_browser() {
+            return None;
+        }
+        let (identity, principal_id, hello_seq) = match (&self.device, &self.identity) {
+            (Some(device), Some(identity)) => (
+                identity,
+                device.principal_id.clone(),
+                self.hello_seq.max(device.hello_seq),
+            ),
+            (Some(device), None) => (
+                &device.identity,
+                device.principal_id.clone(),
+                device.hello_seq,
+            ),
+            (None, Some(identity)) => (
+                identity,
+                intent_core::PrincipalId::from("owner"),
+                self.hello_seq,
+            ),
+            (None, None) => return None,
+        };
+        let host_role = if self.channel.is_administrator() {
+            intent_core::HostRole::Owner
+        } else if self.channel.may_host_browser() {
+            intent_core::HostRole::Member
+        } else {
+            intent_core::HostRole::Guest
+        };
+        Some(LocalDesktopEntry {
+            connection_epoch: self.desktop_epoch.clone(),
+            client_id: identity.client_id.clone(),
+            principal_id,
+            host_role,
+            device_name: identity.name.clone(),
+            capabilities: identity.capabilities.clone(),
+            hello_seq,
+            connected_at: self.connected_at.clone(),
+        })
+    }
 }
 
 impl Inner {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("primary reverse entries poisoned")
+    }
+
+    pub(super) fn cluster_bridge(&self) -> Option<Arc<dyn ClusterReverseBridge>> {
+        self.cluster_bridge
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Remove entry `id` and return its channel. When the entry was the last
@@ -429,6 +487,8 @@ impl Inner {
         let mut state = self.lock();
         let pos = state.entries.iter().position(|e| e.id == id)?;
         let entry = state.entries.remove(pos)?;
+        let removed_epoch = entry.desktop_epoch.clone();
+        let had_identity = entry.identity.is_some() || entry.device.is_some();
         self.desktop_changes.notify_waiters();
         if entry.device_managed {
             state.refresh_devices(&self.transitions);
@@ -443,6 +503,11 @@ impl Inner {
             }
         }
         drop(state);
+        if had_identity {
+            if let Some(bridge) = self.cluster_bridge() {
+                bridge.on_local_removed(removed_epoch);
+            }
+        }
         entry.monitor_hello.retire();
         Some(entry.channel)
     }
@@ -653,6 +718,203 @@ impl PrimaryReverseRegistry {
         Self::default()
     }
 
+    /// Install (or clear) the server-only cluster reverse bridge
+    /// (`INTENTD_SERVER_FORWARDING=1`). When installed, already-bound local
+    /// connections are immediately reported to the bridge.
+    pub fn set_cluster_bridge(&self, bridge: Option<Arc<dyn ClusterReverseBridge>>) {
+        let existing: Vec<LocalDesktopEntry> = if bridge.is_some() {
+            let state = self.inner.lock();
+            state
+                .entries
+                .iter()
+                .filter_map(Entry::to_local_desktop_entry)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.inner
+            .cluster_bridge
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone_from(&bridge);
+        if let Some(bridge) = bridge {
+            for entry in existing {
+                bridge.on_local_bound(entry);
+            }
+        }
+    }
+
+    /// Dispatch a forwarded reverse call directly to a specific local
+    /// `(connection_epoch, client_id)` on the receiving process (P4).
+    ///
+    /// Re-checks connection liveness, `connection_epoch`, and reverse-call
+    /// authority BEFORE sending anything to the desktop's WebSocket:
+    /// - Stale/missing `(connection_epoch, client_id)` returns
+    ///   [`RemoteReverseError::TargetGone`].
+    /// - Non-admin members may receive ONLY workspace-scoped `browser.exec`
+    ///   (never `desktop.control`, `host.openExternal`, `backends.relayCall`,
+    ///   or unscoped/Chief calls), and [`ReverseChannel::request`] additionally
+    ///   re-verifies current durable membership and workspace access in the
+    ///   store before emitting `rev-<n>`.
+    ///
+    /// # Errors
+    /// Returns [`RemoteReverseError::TargetGone`] when the target connection
+    /// is gone, or [`RemoteReverseError::Reverse`] on authorization rejection,
+    /// timeout, or client error.
+    pub async fn dispatch_local_to_epoch(
+        &self,
+        connection_epoch: &str,
+        client_id: &ClientId,
+        target_principal_id: &intent_core::PrincipalId,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, RemoteReverseError> {
+        let navigation = method == "browser.exec"
+            && params["actions"]
+                .as_array()
+                .is_some_and(|a| intent_core::browser_navigation_actions(a));
+
+        let target_info = {
+            let state = self.inner.lock();
+            state
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.desktop_epoch == connection_epoch
+                        && (entry.has_client(client_id)
+                            || entry
+                                .device
+                                .as_ref()
+                                .is_some_and(|d| &d.identity.client_id == client_id))
+                })
+                .map(|entry| {
+                    let desktop_cap = entry
+                        .identity
+                        .as_ref()
+                        .or_else(|| entry.device.as_ref().map(|d| &d.identity))
+                        .is_some_and(|id| id.capabilities["desktopControl"].as_u64() == Some(1));
+                    let relay_cap = entry
+                        .identity
+                        .as_ref()
+                        .is_some_and(ReverseClientIdentity::backend_relay);
+                    let entry_principal = entry.device.as_ref().map(|d| d.principal_id.clone());
+                    (
+                        entry.channel.clone(),
+                        entry.channel.is_administrator(),
+                        entry.is_eligible(),
+                        entry.navigation_eligible(),
+                        desktop_cap,
+                        relay_cap,
+                        entry_principal,
+                    )
+                })
+        };
+
+        let Some((
+            channel,
+            is_admin,
+            is_eligible,
+            nav_eligible,
+            desktop_cap,
+            relay_cap,
+            entry_principal,
+        )) = target_info
+        else {
+            return Err(RemoteReverseError::TargetGone);
+        };
+
+        let forbidden = |detail: &str| {
+            RemoteReverseError::Reverse(ReverseError {
+                code: i64::from(crate::catalog::FORBIDDEN_ERROR_CODE),
+                message: format!("{}: {detail}", crate::catalog::FORBIDDEN_ERROR_MESSAGE),
+                data: None,
+                timed_out: false,
+            })
+        };
+
+        if let Some(ref entry_principal) = entry_principal {
+            if entry_principal != target_principal_id {
+                return Err(forbidden("reverse RPC principal mismatch"));
+            }
+        }
+
+        if is_admin {
+            match method {
+                "browser.exec" => {
+                    let cap_ok = if navigation {
+                        nav_eligible
+                    } else {
+                        is_eligible
+                    };
+                    if !cap_ok {
+                        return Err(forbidden("connection is not eligible for browser.exec"));
+                    }
+                }
+                "desktop.control" => {
+                    if !is_eligible || !desktop_cap {
+                        return Err(RemoteReverseError::TargetGone);
+                    }
+                    if entry_principal.is_none()
+                        || params["connectionEpoch"].as_str() != Some(connection_epoch)
+                        || params["principalId"].as_str() != Some(target_principal_id.as_str())
+                    {
+                        return Err(forbidden("desktop.control binding mismatch"));
+                    }
+                }
+                "backends.relayCall" => {
+                    if !relay_cap {
+                        return Err(RemoteReverseError::TargetGone);
+                    }
+                }
+                "host.openExternal" | "assistant.relay" => {
+                    if !is_eligible {
+                        return Err(forbidden(&format!(
+                            "connection is not eligible for {method}"
+                        )));
+                    }
+                }
+                other => {
+                    return Err(forbidden(&format!("unsupported reverse RPC {other}")));
+                }
+            }
+        } else {
+            // Non-admin members must NEVER receive desktop.control,
+            // host.openExternal, backends.relayCall, or an unscoped/Chief
+            // reverse call (P0 §6, P4 coordinator condition).
+            if method != "browser.exec" {
+                return Err(forbidden(&format!(
+                    "reverse RPC {method} requires an administrator connection"
+                )));
+            }
+            if !params["workspaceId"].as_str().is_some_and(member_scoped) {
+                return Err(forbidden(
+                    "non-admin reverse RPC browser.exec requires a non-Chief workspaceId",
+                ));
+            }
+            let cap_ok = if navigation {
+                nav_eligible
+            } else {
+                is_eligible
+            };
+            if !cap_ok {
+                return Err(forbidden(
+                    "connection is not eligible for workspace-scoped browser.exec",
+                ));
+            }
+        }
+
+        // Once `channel.request` is invoked, the frame may already have been
+        // written to the desktop WebSocket. Any error from `channel.request`
+        // (including a mid-flight connection close) is an unknown outcome and
+        // MUST NEVER map to `TargetGone` (which would cause the holder to
+        // fall back and re-execute on another desktop).
+        channel
+            .request(method, params, timeout)
+            .await
+            .map_err(RemoteReverseError::Reverse)
+    }
+
     /// Register `channel` (accepted by `transport`) as a live connection and
     /// return a guard whose drop removes the entry (RAII: the caller holds it
     /// for the connection's lifetime). The connection is not an eligible
@@ -720,16 +982,77 @@ impl PrimaryReverseRegistry {
     ///
     /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
     pub fn resolve(&self, target: &ReverseTarget) -> Result<ResolvedClient, ReverseDispatchError> {
-        let state = self.inner.lock();
-        let entry = resolve_entry(&state.entries, target)?;
-        let identity = entry
-            .identity
-            .as_ref()
-            .expect("an eligible entry always carries an identity");
-        Ok(ResolvedClient {
-            client_id: identity.client_id.clone(),
-            name: identity.name.clone(),
-        })
+        if let ReverseTarget::Preferred(clients) = target {
+            if let Some(bridge) = self.inner.cluster_bridge() {
+                let remote = bridge.cached_remote_entries();
+                let state = self.inner.lock();
+                for client_id in clients {
+                    if let Some(entry) = state
+                        .entries
+                        .iter()
+                        .rev()
+                        .find(|e| e.has_client(client_id) && e.is_eligible())
+                    {
+                        let identity = entry
+                            .identity
+                            .as_ref()
+                            .expect("an eligible entry always carries an identity");
+                        return Ok(ResolvedClient {
+                            client_id: identity.client_id.clone(),
+                            name: identity.name.clone(),
+                        });
+                    }
+                    if let Some(entry) = select_remote_candidates(
+                        &remote,
+                        &ReverseTarget::Client(client_id.clone()),
+                        super::cluster::RemoteDesktopEntry::is_eligible,
+                    )
+                    .into_iter()
+                    .next()
+                    {
+                        return Ok(ResolvedClient {
+                            client_id: entry.client_id,
+                            name: entry.device_name,
+                        });
+                    }
+                }
+                drop(state);
+                return self.resolve(&ReverseTarget::Default);
+            }
+        }
+        let local = {
+            let state = self.inner.lock();
+            resolve_entry(&state.entries, target).map(|entry| {
+                let identity = entry
+                    .identity
+                    .as_ref()
+                    .expect("an eligible entry always carries an identity");
+                ResolvedClient {
+                    client_id: identity.client_id.clone(),
+                    name: identity.name.clone(),
+                }
+            })
+        };
+        if local.is_ok() {
+            return local;
+        }
+        if let Some(bridge) = self.inner.cluster_bridge() {
+            let remote = bridge.cached_remote_entries();
+            if let Some(entry) = select_remote_candidates(
+                &remote,
+                target,
+                super::cluster::RemoteDesktopEntry::is_eligible,
+            )
+            .into_iter()
+            .next()
+            {
+                return Ok(ResolvedClient {
+                    client_id: entry.client_id,
+                    name: entry.device_name,
+                });
+            }
+        }
+        local
     }
 
     /// The newest live connection of `client_id` that may relay the
@@ -900,8 +1223,19 @@ impl PrimaryReverseRegistry {
     /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
     #[must_use]
     pub fn client_active(&self, client_id: &ClientId) -> bool {
-        let state = self.inner.lock();
-        state.presence.contains_key(client_id) || state.binding.contains_key(client_id)
+        let local_active = {
+            let state = self.inner.lock();
+            state.presence.contains_key(client_id) || state.binding.contains_key(client_id)
+        };
+        if local_active {
+            return true;
+        }
+        self.inner.cluster_bridge().is_some_and(|bridge| {
+            bridge
+                .cached_remote_entries()
+                .iter()
+                .any(|e| &e.client_id == client_id && e.may_host_browser())
+        })
     }
 
     /// Presence of the given logical clients: one O(1) index lookup per
@@ -917,16 +1251,44 @@ impl PrimaryReverseRegistry {
     /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
     #[must_use]
     pub fn host_presence(&self, hosts: &HashSet<&ClientId>) -> HashMap<ClientId, ClientPresence> {
-        let state = self.inner.lock();
-        hosts
-            .iter()
-            .filter_map(|id| {
-                state
-                    .presence
-                    .get(*id)
-                    .map(|presence| ((*id).clone(), presence.clone()))
-            })
-            .collect()
+        let mut out: HashMap<ClientId, ClientPresence> = {
+            let state = self.inner.lock();
+            hosts
+                .iter()
+                .filter_map(|id| {
+                    state
+                        .presence
+                        .get(*id)
+                        .map(|presence| ((*id).clone(), presence.clone()))
+                })
+                .collect()
+        };
+        if let Some(bridge) = self.inner.cluster_bridge() {
+            let remote = bridge.cached_remote_entries();
+            let mut best_seq: HashMap<ClientId, u64> = HashMap::new();
+            for entry in remote {
+                if !entry.may_host_browser() || !hosts.contains(&entry.client_id) {
+                    continue;
+                }
+                let presence =
+                    out.entry(entry.client_id.clone())
+                        .or_insert_with(|| ClientPresence {
+                            name: None,
+                            connections: 0,
+                        });
+                presence.connections += 1;
+                let seq = best_seq.entry(entry.client_id.clone()).or_insert(0);
+                if entry.hello_seq >= *seq
+                    && (presence.name.is_none() || entry.device_name.is_some())
+                {
+                    *seq = entry.hello_seq;
+                    if entry.device_name.is_some() {
+                        presence.name = entry.device_name;
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Number of live registrations, hello'd or not (test / diagnostic aid
@@ -1062,7 +1424,15 @@ impl AgentReverseDispatch for PrimaryReverseRegistry {
     }
 
     fn is_connected(&self) -> bool {
-        self.primary().is_some()
+        if self.primary().is_some() {
+            return true;
+        }
+        self.inner.cluster_bridge().is_some_and(|bridge| {
+            bridge
+                .cached_remote_entries()
+                .iter()
+                .any(super::cluster::RemoteDesktopEntry::is_eligible)
+        })
     }
 
     fn resolve(&self, target: &ReverseTarget) -> Result<ResolvedClient, ReverseDispatchError> {
@@ -1074,13 +1444,67 @@ impl AgentReverseDispatch for PrimaryReverseRegistry {
         target: &ReverseTarget,
         workspace_id: &WorkspaceId,
     ) -> Result<ResolvedClient, ReverseDispatchError> {
-        let state = self.inner.lock();
-        let entry = resolve_navigation_entry(&state.entries, target, workspace_id)?;
-        let identity = entry.identity.as_ref().expect("eligible identity");
-        Ok(ResolvedClient {
-            client_id: identity.client_id.clone(),
-            name: identity.name.clone(),
-        })
+        if let ReverseTarget::Preferred(clients) = target {
+            if let Some(bridge) = self.inner.cluster_bridge() {
+                let remote = bridge.cached_remote_entries();
+                let member_scope = member_scoped(workspace_id.as_str());
+                let state = self.inner.lock();
+                for client_id in clients {
+                    if let Some(entry) = state.entries.iter().rev().find(|e| {
+                        e.has_client(client_id)
+                            && e.navigation_eligible()
+                            && (member_scope || e.channel.is_administrator())
+                    }) {
+                        let identity = entry.identity.as_ref().expect("eligible identity");
+                        return Ok(ResolvedClient {
+                            client_id: identity.client_id.clone(),
+                            name: identity.name.clone(),
+                        });
+                    }
+                    if let Some(entry) = select_remote_navigation_candidates(
+                        &remote,
+                        &ReverseTarget::Client(client_id.clone()),
+                        workspace_id,
+                    )
+                    .into_iter()
+                    .next()
+                    {
+                        return Ok(ResolvedClient {
+                            client_id: entry.client_id,
+                            name: entry.device_name,
+                        });
+                    }
+                }
+                drop(state);
+                return self.resolve_navigation(&ReverseTarget::Default, workspace_id);
+            }
+        }
+        let local = {
+            let state = self.inner.lock();
+            resolve_navigation_entry(&state.entries, target, workspace_id).map(|entry| {
+                let identity = entry.identity.as_ref().expect("eligible identity");
+                ResolvedClient {
+                    client_id: identity.client_id.clone(),
+                    name: identity.name.clone(),
+                }
+            })
+        };
+        if local.is_ok() {
+            return local;
+        }
+        if let Some(bridge) = self.inner.cluster_bridge() {
+            let remote = bridge.cached_remote_entries();
+            if let Some(entry) = select_remote_navigation_candidates(&remote, target, workspace_id)
+                .into_iter()
+                .next()
+            {
+                return Ok(ResolvedClient {
+                    client_id: entry.client_id,
+                    name: entry.device_name,
+                });
+            }
+        }
+        local
     }
 
     fn client_active(&self, client_id: &ClientId) -> bool {
@@ -1088,10 +1512,64 @@ impl AgentReverseDispatch for PrimaryReverseRegistry {
     }
 
     fn live_clients(&self) -> Vec<ReverseLiveClient> {
-        PrimaryReverseRegistry::live_clients(self)
+        let mut clients: Vec<ReverseLiveClient> = PrimaryReverseRegistry::live_clients(self)
             .iter()
             .map(LiveClient::to_wire)
-            .collect()
+            .collect();
+        if let Some(bridge) = self.inner.cluster_bridge() {
+            let remote = bridge.cached_remote_entries();
+            let local_ids: HashSet<ClientId> =
+                clients.iter().map(|c| c.client_id.clone()).collect();
+            let mut remote_groups: Vec<(ReverseLiveClient, u64)> = Vec::new();
+            let mut group_idx: HashMap<ClientId, usize> = HashMap::new();
+            for entry in remote {
+                if !entry.may_host_browser() || local_ids.contains(&entry.client_id) {
+                    continue;
+                }
+                let browser_exec = entry.browser_exec();
+                let browser_nav = entry.browser_navigation();
+                let idx = *group_idx.entry(entry.client_id.clone()).or_insert_with(|| {
+                    remote_groups.push((
+                        ReverseLiveClient {
+                            principal_id: Some(entry.principal_id.clone()),
+                            host_role: None,
+                            login: None,
+                            display_name: None,
+                            avatar_url: None,
+                            identity: None,
+                            client_id: entry.client_id.clone(),
+                            name: entry.device_name.clone(),
+                            capabilities: entry.capabilities.clone(),
+                            host: ClientHostInfo::default(),
+                            connections: 0,
+                            transports: Vec::new(),
+                            connected_at: entry.connected_at.clone(),
+                        },
+                        0,
+                    ));
+                    remote_groups.len() - 1
+                });
+                let (row, best_seq) = &mut remote_groups[idx];
+                row.connections += 1;
+                row.transports.push("wss".to_owned());
+                let prev_exec = row.capabilities["browserExec"] == true;
+                let prev_nav = row.capabilities["browserNavigation"] == true;
+                if entry.hello_seq >= *best_seq {
+                    *best_seq = entry.hello_seq;
+                    row.name.clone_from(&entry.device_name);
+                    row.capabilities = match entry.capabilities {
+                        Value::Object(map) => Value::Object(map),
+                        _ => serde_json::json!({}),
+                    };
+                }
+                row.capabilities["browserExec"] = Value::Bool(prev_exec || browser_exec);
+                if prev_nav || browser_nav {
+                    row.capabilities["browserNavigation"] = Value::Bool(true);
+                }
+            }
+            clients.extend(remote_groups.into_iter().map(|(row, _)| row));
+        }
+        clients
     }
 
     fn connection_snapshot(
@@ -1147,39 +1625,190 @@ impl AgentReverseDispatch for PrimaryReverseRegistry {
             && params["actions"]
                 .as_array()
                 .is_some_and(|a| intent_core::browser_navigation_actions(a));
-        let resolved = {
+        let workspace_id = WorkspaceId::from(params["workspaceId"].as_str().unwrap_or(""));
+        let bridge = self.inner.cluster_bridge();
+        let resolve_local = |t: &ReverseTarget| {
             let state = self.inner.lock();
             let entry = if navigation {
-                resolve_navigation_entry(
-                    &state.entries,
-                    &target,
-                    &WorkspaceId::from(params["workspaceId"].as_str().unwrap_or("")),
-                )
+                resolve_navigation_entry(&state.entries, t, &workspace_id)
             } else {
-                resolve_entry_matching(&state.entries, &target, |entry| {
+                resolve_entry_matching(&state.entries, t, |entry| {
                     member_scope || entry.channel.is_administrator()
                 })
             };
             entry.map(|e| (e.channel.clone(), ConnectionLabel::of(e)))
         };
+        // When `bridge` is set and `target` is `Preferred(clients)`, do not
+        // let a local Default fallback preempt a preferred remote desktop.
+        let initial_local = if bridge.is_some() && matches!(target, ReverseTarget::Preferred(_)) {
+            None
+        } else {
+            Some(resolve_local(&target))
+        };
         Box::pin(async move {
-            let (channel, connection) = resolved?;
             let timeout = request_timeout(method, &params);
-            channel.request(method, params, timeout).await.map_err(|e| {
-                let message = if e.timed_out {
-                    format!(
-                        "{}: {connection} did not accept or answer the request within {}s",
-                        e.message,
-                        timeout.as_secs()
-                    )
-                } else {
-                    e.message
+            let dispatch_local =
+                |channel: ReverseChannel, connection: ConnectionLabel, params: Value| async move {
+                    channel.request(method, params, timeout).await.map_err(|e| {
+                        let message = if e.timed_out {
+                            format!(
+                                "{}: {connection} did not accept or answer the request within {}s",
+                                e.message,
+                                timeout.as_secs()
+                            )
+                        } else {
+                            e.message
+                        };
+                        ReverseDispatchError::Transport {
+                            code: e.code,
+                            message,
+                        }
+                    })
                 };
-                ReverseDispatchError::Transport {
-                    code: e.code,
-                    message,
+
+            if let Some(Ok((channel, connection))) = initial_local {
+                return dispatch_local(channel, connection, params).await;
+            }
+            let Some(bridge) = bridge else {
+                return Err(initial_local
+                    .expect("non-bridge path always resolves locally")
+                    .err()
+                    .expect("Ok returned above"));
+            };
+
+            let remote_entries = bridge.fetch_remote_entries().await;
+
+            // For `Preferred(clients)`, check each preferred client in order
+            // across local + remote before falling back to Default.
+            if let ReverseTarget::Preferred(ref clients) = target {
+                for client_id in clients {
+                    let single = ReverseTarget::Client(client_id.clone());
+                    if let Ok((channel, connection)) = {
+                        let state = self.inner.lock();
+                        let entry = if navigation {
+                            resolve_navigation_entry(&state.entries, &single, &workspace_id)
+                        } else {
+                            resolve_entry_matching(&state.entries, &single, |entry| {
+                                member_scope || entry.channel.is_administrator()
+                            })
+                        };
+                        entry.map(|e| (e.channel.clone(), ConnectionLabel::of(e)))
+                    } {
+                        return dispatch_local(channel, connection, params).await;
+                    }
+                    let remote_cands = if navigation {
+                        select_remote_navigation_candidates(&remote_entries, &single, &workspace_id)
+                    } else {
+                        select_remote_candidates(&remote_entries, &single, |entry| {
+                            entry.is_eligible() && (member_scope || entry.is_administrator())
+                        })
+                    };
+                    for candidate in &remote_cands {
+                        match bridge
+                            .dispatch_remote(candidate, method, params.clone(), timeout)
+                            .await
+                        {
+                            Ok(val) => return Ok(val),
+                            Err(RemoteReverseError::TargetGone) => {}
+                            Err(RemoteReverseError::Reverse(e)) => {
+                                let message = if e.timed_out {
+                                    format!(
+                                        "{}: remote browser client {} on {} did not accept or answer the request within {}s",
+                                        e.message,
+                                        candidate.client_id.as_str(),
+                                        candidate.instance_id,
+                                        timeout.as_secs()
+                                    )
+                                } else {
+                                    e.message
+                                };
+                                return Err(ReverseDispatchError::Transport {
+                                    code: e.code,
+                                    message,
+                                });
+                            }
+                        }
+                    }
                 }
-            })
+                // No preferred client was live locally or remotely; fall back
+                // to Default (local first, then remote).
+                if let Ok((channel, connection)) = {
+                    let state = self.inner.lock();
+                    let entry = if navigation {
+                        resolve_navigation_entry(
+                            &state.entries,
+                            &ReverseTarget::Default,
+                            &workspace_id,
+                        )
+                    } else {
+                        resolve_entry_matching(&state.entries, &ReverseTarget::Default, |entry| {
+                            member_scope || entry.channel.is_administrator()
+                        })
+                    };
+                    entry.map(|e| (e.channel.clone(), ConnectionLabel::of(e)))
+                } {
+                    return dispatch_local(channel, connection, params).await;
+                }
+            }
+
+            let effective_target = if matches!(target, ReverseTarget::Preferred(_)) {
+                &ReverseTarget::Default
+            } else {
+                &target
+            };
+            let candidates = if navigation {
+                select_remote_navigation_candidates(
+                    &remote_entries,
+                    effective_target,
+                    &workspace_id,
+                )
+            } else {
+                select_remote_candidates(&remote_entries, effective_target, |entry| {
+                    entry.is_eligible() && (member_scope || entry.is_administrator())
+                })
+            };
+            for candidate in &candidates {
+                match bridge
+                    .dispatch_remote(candidate, method, params.clone(), timeout)
+                    .await
+                {
+                    Ok(val) => return Ok(val),
+                    Err(RemoteReverseError::TargetGone) => {
+                        // Stale registry row: skip this candidate and
+                        // fall back to the next live candidate (P0 §6).
+                    }
+                    Err(RemoteReverseError::Reverse(e)) => {
+                        let message = if e.timed_out {
+                            format!(
+                                "{}: remote browser client {} on {} did not accept or answer the request within {}s",
+                                e.message,
+                                candidate.client_id.as_str(),
+                                candidate.instance_id,
+                                timeout.as_secs()
+                            )
+                        } else {
+                            e.message
+                        };
+                        return Err(ReverseDispatchError::Transport {
+                            code: e.code,
+                            message,
+                        });
+                    }
+                }
+            }
+            let remote_err = remote_offline_error(&remote_entries, &target);
+            if let Some(Err(
+                local_err @ ReverseDispatchError::ClientOffline { name: Some(_), .. },
+            )) = initial_local
+            {
+                if matches!(
+                    remote_err,
+                    ReverseDispatchError::ClientOffline { name: None, .. }
+                ) {
+                    return Err(local_err);
+                }
+            }
+            Err(remote_err)
         })
     }
 }
@@ -1470,39 +2099,48 @@ impl PrimaryReverseGuard {
         }
         inner.desktop_changes.notify_waiters();
         let identity = hello.identity.clone();
-        let mut state = inner.lock();
-        let Some(pos) = state.entries.iter().position(|e| e.id == self.id) else {
-            return;
-        };
-        if !state.entries[pos].channel.may_host_browser() {
-            return;
-        }
-        let device_managed = state.entries[pos].device_managed;
-        state.entries[pos].hello_seq = inner.next_hello_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let previous = state.entries[pos].identity.replace(identity.clone());
-        state.bound.insert(self.id, identity.client_id.clone());
-        let same_client = previous
-            .as_ref()
-            .is_some_and(|p| p.client_id == identity.client_id);
-        if same_client {
-            // Re-hello under the same id: only the display fields move.
-            state.presence_refresh_name(&identity.client_id);
-            return;
-        }
-        if let Some(previous) = previous {
-            state.presence_remove(&previous.client_id);
-            if !device_managed && !state.presence.contains_key(&previous.client_id) {
-                let _ = inner
-                    .transitions
-                    .send(ClientTransition::Disconnected(previous));
+        let snapshot = {
+            let mut state = inner.lock();
+            let Some(pos) = state.entries.iter().position(|e| e.id == self.id) else {
+                return;
+            };
+            if !state.entries[pos].channel.may_host_browser() {
+                return;
             }
-        }
-        let first_connection = !state.presence.contains_key(&identity.client_id);
-        state.presence_add(&identity);
-        if first_connection && !device_managed {
-            let _ = inner
-                .transitions
-                .send(ClientTransition::Connected(identity));
+            let device_managed = state.entries[pos].device_managed;
+            state.entries[pos].hello_seq = inner.next_hello_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let previous = state.entries[pos].identity.replace(identity.clone());
+            let snapshot = state.entries[pos].to_local_desktop_entry();
+            state.bound.insert(self.id, identity.client_id.clone());
+            let same_client = previous
+                .as_ref()
+                .is_some_and(|p| p.client_id == identity.client_id);
+            if same_client {
+                // Re-hello under the same id: only the display fields move.
+                state.presence_refresh_name(&identity.client_id);
+            } else {
+                if let Some(previous) = previous {
+                    state.presence_remove(&previous.client_id);
+                    if !device_managed && !state.presence.contains_key(&previous.client_id) {
+                        let _ = inner
+                            .transitions
+                            .send(ClientTransition::Disconnected(previous));
+                    }
+                }
+                let first_connection = !state.presence.contains_key(&identity.client_id);
+                state.presence_add(&identity);
+                if first_connection && !device_managed {
+                    let _ = inner
+                        .transitions
+                        .send(ClientTransition::Connected(identity));
+                }
+            }
+            snapshot
+        };
+        if let Some(snapshot) = snapshot {
+            if let Some(bridge) = inner.cluster_bridge() {
+                bridge.on_local_bound(snapshot);
+            }
         }
     }
 }
@@ -1531,22 +2169,29 @@ impl PrimaryReverseGuard {
     /// registration so a later legitimate role upgrade can bind it again.
     pub(crate) fn unbind(&self) {
         let Some(inner) = &self.registry else { return };
-        let mut state = inner.lock();
-        let Some(entry) = state.entries.iter_mut().find(|e| e.id == self.id) else {
-            return;
+        let removed_epoch = {
+            let mut state = inner.lock();
+            let Some(entry) = state.entries.iter_mut().find(|e| e.id == self.id) else {
+                return;
+            };
+            let Some(identity) = entry.identity.take() else {
+                return;
+            };
+            let removed_epoch = entry.desktop_epoch.clone();
+            let device_managed = entry.device_managed;
+            state.bound.remove(&self.id);
+            state.presence_remove(&identity.client_id);
+            if !device_managed && !state.presence.contains_key(&identity.client_id) {
+                let _ = inner
+                    .transitions
+                    .send(ClientTransition::Disconnected(identity));
+            }
+            state.refresh_devices(&inner.transitions);
+            removed_epoch
         };
-        let Some(identity) = entry.identity.take() else {
-            return;
-        };
-        let device_managed = entry.device_managed;
-        state.bound.remove(&self.id);
-        state.presence_remove(&identity.client_id);
-        if !device_managed && !state.presence.contains_key(&identity.client_id) {
-            let _ = inner
-                .transitions
-                .send(ClientTransition::Disconnected(identity));
+        if let Some(bridge) = inner.cluster_bridge() {
+            bridge.on_local_removed(removed_epoch);
         }
-        state.refresh_devices(&inner.transitions);
     }
 }
 
