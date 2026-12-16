@@ -5,18 +5,20 @@
 #   e.g. scripts/test-without-provider-clis.sh cargo nextest run -p intent-services
 #
 # CI runners install Node but none of the provider CLIs (codex, claude,
-# opencode, auggie, ...) and have no global Git config (~/.gitconfig) or
-# GIT_AUTHOR_*/GIT_COMMITTER_* environment variables. A test that reaches
-# provider discovery or relies on host Git identity passes on a developer
-# machine and fails on CI (intentd#2462, intentd#4125). This script reproduces
-# CI's view locally: inside a private mount namespace (bubblewrap) every
-# provider CLI the daemon could discover is masked with /dev/null, the
-# provider home folders (~/.codex, ~/.claude, ...) and XDG Git config folders
-# (~/.config/git, $XDG_CONFIG_HOME/git) are replaced by empty tmpfs mounts,
-# host ~/.gitconfig and system gitconfig files are masked with an empty file, and
-# inherited Git config/identity env vars are unset. Nothing outside the
-# namespace changes. Daemons spawned by e2e tests get an empty user
-# specialists folder, as on CI (unit tests never read the real one). Node
+# opencode, auggie, ...) and have no global Git config (~/.gitconfig),
+# GIT_AUTHOR_*/GIT_COMMITTER_* environment variables, or forge auth tokens
+# (GH_TOKEN, GITHUB_TOKEN, GITLAB_TOKEN, GL_TOKEN). A test that reaches
+# provider discovery, relies on host Git identity, or asserts the absence of
+# inherited forge tokens passes or fails differently locally vs CI
+# (intentd#2462, intentd#4125). This script reproduces CI's view locally:
+# inside a private mount namespace (bubblewrap) every provider CLI the daemon
+# could discover is masked with /dev/null, the provider home folders
+# (~/.codex, ~/.claude, ...) and XDG Git config folders (~/.config/git,
+# $XDG_CONFIG_HOME/git) are replaced by empty tmpfs mounts, host ~/.gitconfig
+# and system gitconfig files are masked with an empty file, and inherited Git
+# config/identity and GitHub/GitLab forge token env vars are unset. Nothing
+# outside the namespace changes. Daemons spawned by e2e tests get an empty
+# user specialists folder, as on CI (unit tests never read the real one). Node
 # stays visible, as on CI: a version-manager shim shared with node/npx (Volta,
 # mise) is left alone and reported instead.
 #
@@ -271,6 +273,15 @@ git_env_vars=(
 for var in "${git_env_vars[@]}" "${!GIT_CONFIG_KEY_@}" "${!GIT_CONFIG_VALUE_@}"; do
   args+=(--unsetenv "$var")
 done
+forge_token_env_vars=(
+  GH_TOKEN
+  GITHUB_TOKEN
+  GITLAB_TOKEN
+  GL_TOKEN
+)
+for var in "${forge_token_env_vars[@]}"; do
+  args+=(--unsetenv "$var")
+done
 
 mkdir -p "$scratch/user-specialists"
 args+=(--setenv INTENTD_USER_SPECIALISTS_DIR "$scratch/user-specialists")
@@ -290,7 +301,7 @@ args+=(--setenv INTENTD_PROVIDER_CLIS_HIDDEN "$self_check" --unshare-pid --proc 
 if command -v python3 >/dev/null 2>&1 && [[ -f "$repo_root/scripts/setup-sccache.py" ]]; then
   python3 -S -B "$repo_root/scripts/setup-sccache.py" --ensure-local-server --cwd "$repo_root" || true
 fi
-echo "test-without-provider-clis: hiding ${#masked[@]} CLI file(s), provider home folders, and host git config" >&2
+echo "test-without-provider-clis: hiding ${#masked[@]} CLI file(s), provider home folders, host git config, and forge tokens" >&2
 if [[ "${SKIP_SELF_CHECK:-0}" != 1 ]]; then
   (cd "$repo_root" && bwrap "${args[@]}" cargo test --quiet -p intent-providers --lib \
     -- --ignored --exact provider_cli_guard::no_provider_cli_visible) ||
@@ -301,6 +312,16 @@ if [[ "${SKIP_SELF_CHECK:-0}" != 1 ]]; then
     fi
     [[ -z "$leaked_git" ]] || die "self-check failed: host git config is still visible: $leaked_git"
   fi
+  if ! leaked_tokens=$(bwrap "${args[@]}" bash -c '
+    for var in "$@"; do
+      if [[ -v "$var" ]]; then
+        printf "%s\n" "$var"
+      fi
+    done
+  ' _ "${forge_token_env_vars[@]}" 2>&1); then
+    die "self-check failed: could not inspect forge token env inside sandbox: $leaked_tokens"
+  fi
+  [[ -z "$leaked_tokens" ]] || die "self-check failed: forge token env var(s) still visible: ${leaked_tokens//$'\n'/, }"
 fi
 # Foreground, so a terminal Ctrl-C reaches the whole sandboxed run. A
 # supervisor that signals only this script kills it, and --die-with-parent
