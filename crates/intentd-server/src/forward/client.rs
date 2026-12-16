@@ -9,6 +9,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use intent_core::caller::WireCredential;
 use intent_core::{BoxFuture, Caller};
 use intent_transport::http_head::{strip_host_port, HEADER_PEER_INSTANCE, HEADER_PEER_PROTOCOL};
+use intent_transport::replica_resource::{extract_resource_key, ResourceKey};
 use intent_transport::{
     build_internal_client_tls_config, ForwardUnaryOutcome, ForwardUnaryRequest, ReplicaForwarder,
     PEER_PROTOCOL_VERSION,
@@ -28,6 +29,7 @@ use super::envelope::{
     ForwardEnvelope, ForwardKind, ForwardReply, ForwardReplyFrame, ForwardedCaller,
     ForwardedDesktopConnection, MAX_PEER_FRAME_BYTES,
 };
+use super::resolver::ResourceHolderResolver;
 use super::{
     DEFAULT_FORWARD_MAX_INFLIGHT, DEFAULT_FORWARD_TIMEOUT, DEFAULT_HOLDER_GAP_GRACE,
     DEFAULT_HOLDER_GAP_POLL, DEFAULT_PEER_HEARTBEAT_INTERVAL, DEFAULT_PEER_HEARTBEAT_TIMEOUT,
@@ -403,6 +405,7 @@ pub struct ServerForwarder {
     source_instance_id: String,
     pool: Arc<PeerLinkPool>,
     holder_lookup: HolderLookupFn,
+    resource_resolver: Option<Arc<dyn ResourceHolderResolver>>,
     holder_cache: RwLock<Option<(PeerTarget, Instant)>>,
     cache_ttl: Duration,
     inflight_permits: Arc<Semaphore>,
@@ -450,12 +453,29 @@ impl ServerForwarder {
             source_instance_id,
             pool,
             holder_lookup,
+            resource_resolver: None,
             holder_cache: RwLock::new(None),
             cache_ttl: Duration::from_secs(2),
             inflight_permits: Arc::new(Semaphore::new(max_inflight.max(1))),
             default_timeout,
             holder_gap_grace,
             holder_gap_poll,
+        }
+    }
+
+    /// Install a per-resource [`ResourceHolderResolver`] (P2). When installed,
+    /// each forwarded call resolves its target peer by `(method, params)`
+    /// resource class rather than always routing to the tenant holder.
+    #[must_use]
+    pub fn with_resource_resolver(mut self, resolver: Arc<dyn ResourceHolderResolver>) -> Self {
+        self.resource_resolver = Some(resolver);
+        self
+    }
+
+    fn invalidate_for(&self, key: &ResourceKey) {
+        self.invalidate_cache();
+        if let Some(resolver) = &self.resource_resolver {
+            resolver.invalidate(&self.tenant_id, key);
         }
     }
 
@@ -466,7 +486,29 @@ impl ServerForwarder {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
-    async fn resolve_holder(&self, bypass_cache: bool) -> Option<PeerTarget> {
+    async fn resolve_holder(
+        &self,
+        key: &ResourceKey,
+        bypass_cache: bool,
+        exclude_instance: Option<&str>,
+    ) -> Option<PeerTarget> {
+        if let Some(resolver) = &self.resource_resolver {
+            return match resolver
+                .resolve(&self.tenant_id, key, bypass_cache, exclude_instance)
+                .await
+            {
+                Ok(Some(target)) if target.instance_id != self.source_instance_id => Some(target),
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::debug!(
+                        tenant = %self.tenant_id,
+                        error = %err,
+                        "resource holder resolution failed"
+                    );
+                    None
+                }
+            };
+        }
         if !bypass_cache {
             let cached = self
                 .holder_cache
@@ -499,9 +541,11 @@ impl ServerForwarder {
 
     async fn resolve_with_grace(
         &self,
+        key: &ResourceKey,
         grace_deadline: tokio::time::Instant,
         call_deadline: tokio::time::Instant,
         bypass_cache_first: bool,
+        exclude_instance: Option<&str>,
     ) -> Result<Option<PeerTarget>, ()> {
         let mut bypass = bypass_cache_first;
         loop {
@@ -510,8 +554,11 @@ impl ServerForwarder {
                 return Err(());
             }
             let lookup_deadline = call_deadline.min(grace_deadline);
-            let Ok(resolved) =
-                tokio::time::timeout_at(lookup_deadline, self.resolve_holder(bypass)).await
+            let Ok(resolved) = tokio::time::timeout_at(
+                lookup_deadline,
+                self.resolve_holder(key, bypass, exclude_instance),
+            )
+            .await
             else {
                 return if tokio::time::Instant::now() >= call_deadline {
                     Err(())
@@ -587,6 +634,7 @@ impl ReplicaForwarder for ServerForwarder {
 
             let started = tokio::time::Instant::now();
             let call_deadline = started + self.default_timeout;
+            let resource_key = extract_resource_key(&req.method, &req.params);
             let desktop = req.desktop.map(|d| ForwardedDesktopConnection {
                 client_id: d.client_id.0,
                 principal_id: d.principal_id,
@@ -597,11 +645,18 @@ impl ReplicaForwarder for ServerForwarder {
             // Each attempt gets a fresh bounded holder-gap grace window, always clamped
             // by the overall `call_deadline` so a slow first attempt never starves the
             // single fresh-lookup retry on `NotHolder`.
+            let mut rejected_instance: Option<String> = None;
             for attempt in 0..2 {
                 let grace_deadline =
                     (tokio::time::Instant::now() + self.holder_gap_grace).min(call_deadline);
                 let target = match self
-                    .resolve_with_grace(grace_deadline, call_deadline, attempt > 0)
+                    .resolve_with_grace(
+                        &resource_key,
+                        grace_deadline,
+                        call_deadline,
+                        attempt > 0,
+                        rejected_instance.as_deref(),
+                    )
                     .await
                 {
                     Ok(Some(target)) => target,
@@ -644,7 +699,7 @@ impl ReplicaForwarder for ServerForwarder {
                             error = %err,
                             "failed to connect to holder before send"
                         );
-                        self.invalidate_cache();
+                        self.invalidate_for(&resource_key);
                         self.pool.evict(&target);
                         if attempt == 0 && tokio::time::Instant::now() < grace_deadline {
                             continue;
@@ -708,7 +763,7 @@ impl ReplicaForwarder for ServerForwarder {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remove(&stream_id);
-                        self.invalidate_cache();
+                        self.invalidate_for(&resource_key);
                         self.pool.evict_if_same(&target, &link);
                         if attempt == 0 && tokio::time::Instant::now() < grace_deadline {
                             continue;
@@ -749,8 +804,9 @@ impl ReplicaForwarder for ServerForwarder {
                         return ForwardUnaryOutcome::AuthRevoked;
                     }
                     Ok(Ok(PendingOutcome::Reply(ForwardReply::NotHolder))) => {
-                        self.invalidate_cache();
+                        self.invalidate_for(&resource_key);
                         if attempt == 0 {
+                            rejected_instance = Some(target.instance_id.clone());
                             continue;
                         }
                         return ForwardUnaryOutcome::Response(
@@ -761,7 +817,7 @@ impl ReplicaForwarder for ServerForwarder {
                         // Holder changed after dispatch: NEVER auto-retry; outcome
                         // is unknown (§13.4). Peer is still alive for other tenants,
                         // so only invalidate this tenant's holder cache.
-                        self.invalidate_cache();
+                        self.invalidate_for(&resource_key);
                         return ForwardUnaryOutcome::Response(
                             req.rpc_id.as_ref().map(holder_changed_frame),
                         );
@@ -769,7 +825,7 @@ impl ReplicaForwarder for ServerForwarder {
                     Ok(Err(_)) => {
                         // Peer link dropped after send: NEVER auto-retry; outcome
                         // is unknown (§13.4).
-                        self.invalidate_cache();
+                        self.invalidate_for(&resource_key);
                         self.pool.evict_if_same(&target, &link);
                         return ForwardUnaryOutcome::Response(
                             req.rpc_id.as_ref().map(holder_changed_frame),

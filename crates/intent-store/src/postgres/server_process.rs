@@ -310,6 +310,33 @@ pub async fn live_tenant_holder_process(
     live_server_process(pool, &holder).await
 }
 
+/// Two-step lookup from `(tenant, scope, lease_key)` to its live lease holder's
+/// process entry:
+/// 1. Tenant shard: read the live lease holder (`Store::postgres_lease_holder_for`).
+/// 2. Default shard group: read that holder's live `server_process` row
+///    (`live_server_process`).
+///
+/// Never joins across shards. Returns `Ok(None)` when no live lease exists for
+/// `(scope, lease_key)` or when that holder's `server_process` row has expired
+/// or was not registered.
+///
+/// # Errors
+/// `Error::StoreBusy` when no pool connection comes free; `Error::Internal` on
+/// database error.
+pub async fn live_lease_holder_process(
+    pool: &PgPool,
+    tenant: TenantId,
+    scope: &str,
+    lease_key: &str,
+) -> Result<Option<ServerProcessInfo>> {
+    let Some(holder) =
+        Store::postgres_lease_holder_for(pool.clone(), tenant, scope, lease_key).await?
+    else {
+        return Ok(None);
+    };
+    live_server_process(pool, &holder).await
+}
+
 /// Return any live `server_process` rows whose `router_protocol_version` does
 /// not match `expected_version`.
 ///

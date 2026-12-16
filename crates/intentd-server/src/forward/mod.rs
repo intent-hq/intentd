@@ -9,11 +9,15 @@
 
 pub mod client;
 pub mod envelope;
+pub mod resolver;
 pub mod server;
 
 use std::time::Duration;
 
 pub use client::{HolderLookupFn, PeerLinkPool, PeerPoolConfig, PeerTarget, ServerForwarder};
+#[cfg(feature = "postgres")]
+pub use resolver::PostgresResourceResolver;
+pub use resolver::{ResourceHolderResolver, ResourceSlot, MACHINE_LINK_LEASE_SCOPE};
 
 pub use envelope::{
     forward_timeout_frame, holder_changed_frame, holder_unavailable_frame, server_overloaded_frame,

@@ -193,6 +193,11 @@ impl ClaimSlot {
         self.get().map(|c| c.fence)
     }
 
+    /// The instance id that claimed this tenant, if any.
+    pub(crate) fn instance(&self) -> Option<Arc<str>> {
+        self.get().map(|c| c.instance)
+    }
+
     /// Refuse a write before it starts once the claim's fence fired.
     pub(crate) fn refuse_if_fenced(&self, tenant: &str) -> Result<()> {
         match self.get() {
@@ -304,6 +309,12 @@ const TENANT_HOLDER_SQL: &str = "SELECT holder, (extract(epoch FROM expires_at) 
 /// and not expired by the database clock.
 const TENANT_LIVE_HOLDER_SQL: &str = "SELECT holder FROM lease \
      WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = '' \
+     AND lease_id IS NOT NULL AND expires_at > clock_timestamp()";
+
+/// The holder of lease ($1 tenant, $2 scope, $3 key) while it is live:
+/// claimed, not released, and not expired by the database clock.
+const SCOPED_LIVE_HOLDER_SQL: &str = "SELECT holder FROM lease \
+     WHERE tenant_id = $1 AND scope = $2 AND lease_key = $3 \
      AND lease_id IS NOT NULL AND expires_at > clock_timestamp()";
 
 /// How long the tenant's ($1) lease has left by the database clock, in ms;
@@ -503,6 +514,25 @@ impl PgStore {
         let mut tx = self.begin().await?;
         let holder: Option<Option<String>> = sqlx::query_scalar(TENANT_LIVE_HOLDER_SQL)
             .bind(self.tenant())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(holder.flatten())
+    }
+
+    /// See [`Store::postgres_lease_holder_for`](crate::Store::postgres_lease_holder_for).
+    /// One read of the lease row for `(scope, key)`, outside the writer lock.
+    pub(crate) async fn live_lease_holder_for(
+        &self,
+        scope: &str,
+        key: &str,
+    ) -> Result<Option<String>> {
+        let mut tx = self.begin().await?;
+        let holder: Option<Option<String>> = sqlx::query_scalar(SCOPED_LIVE_HOLDER_SQL)
+            .bind(self.tenant())
+            .bind(scope)
+            .bind(key)
             .fetch_optional(&mut *tx)
             .await
             .map_err(db)?;
@@ -767,6 +797,34 @@ impl crate::Store {
             super::WriteRole::Unclaimed,
         )
         .live_lease_holder()
+        .await
+    }
+
+    /// The holder currently holding `tenant`'s live lease for `(scope, lease_key)`
+    /// (claimed, not released, and not expired by the database clock), or `None`.
+    ///
+    /// Runs a single-shard read on `tenant`'s shard without opening a full store
+    /// or claiming anything; used by the server resource resolver for per-resource
+    /// leases such as `"machine-link"`.
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` when no pool connection comes free;
+    /// `Error::Internal` when the statement fails.
+    pub async fn postgres_lease_holder_for(
+        pool: PgPool,
+        tenant: TenantId,
+        scope: &str,
+        lease_key: &str,
+    ) -> Result<Option<String>> {
+        let key = super::tenant_registry::tenant_key(&pool, &tenant);
+        PgStore::for_key(
+            pool,
+            tenant,
+            PostgresOptions::default(),
+            key,
+            super::WriteRole::Unclaimed,
+        )
+        .live_lease_holder_for(scope, lease_key)
         .await
     }
 

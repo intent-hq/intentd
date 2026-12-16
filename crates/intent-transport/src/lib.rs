@@ -129,6 +129,7 @@ mod retired_gate;
 pub use private_output::OutboundFrame;
 mod protocol;
 pub mod replica_gate;
+pub mod replica_resource;
 pub mod reverse;
 pub mod router;
 pub(crate) mod rpc_limit;

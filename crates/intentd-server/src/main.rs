@@ -809,16 +809,23 @@ async fn start_multi_tenant_listener(
                     }))
                 })
             });
-            Arc::new(intentd_server::forward::ServerForwarder::with_limits(
-                replica.tenant().to_owned(),
+            let resolver = Arc::new(intentd_server::forward::PostgresResourceResolver::new(
+                pool.clone(),
                 instance.to_owned(),
-                peer_pool.clone(),
-                lookup,
-                forward_max_inflight,
-                intentd_server::forward::DEFAULT_FORWARD_TIMEOUT,
-                intentd_server::forward::DEFAULT_HOLDER_GAP_GRACE,
-                intentd_server::forward::DEFAULT_HOLDER_GAP_POLL,
-            )) as Arc<dyn intent_transport::ReplicaForwarder>
+            ));
+            Arc::new(
+                intentd_server::forward::ServerForwarder::with_limits(
+                    replica.tenant().to_owned(),
+                    instance.to_owned(),
+                    peer_pool.clone(),
+                    lookup,
+                    forward_max_inflight,
+                    intentd_server::forward::DEFAULT_FORWARD_TIMEOUT,
+                    intentd_server::forward::DEFAULT_HOLDER_GAP_GRACE,
+                    intentd_server::forward::DEFAULT_HOLDER_GAP_POLL,
+                )
+                .with_resource_resolver(resolver),
+            ) as Arc<dyn intent_transport::ReplicaForwarder>
         });
         if let Err(error) = mount_replica(pool, keyring, &listener, replica, forwarder).await {
             listener.stop().await;

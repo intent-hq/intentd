@@ -106,13 +106,24 @@ const GUARD_SQL: &str = "SELECT 1 FROM lease \
 impl PgStore {
     pub async fn lease_acquire(&self, lease: &Lease) -> Result<Option<u64>> {
         let ttl = ttl_millis(lease.ttl())?;
+        // For `machine-link` leases, record this server process's `instance_id`
+        // (matching `server_process.instance_id`) when known so replicas can
+        // resolve the live link holder directly to its peer address.
+        let claimed_instance = if lease.scope() == "machine-link" {
+            self.claim.instance()
+        } else {
+            None
+        };
+        let holder = claimed_instance
+            .as_deref()
+            .unwrap_or_else(|| self.process_token());
         let mut tx: WriteTx = self.begin_write_as(Fence::LeaseOnly).await?;
         let token = sqlx::query_scalar::<_, i64>(ACQUIRE_SQL)
             .bind(self.tenant())
             .bind(lease.scope())
             .bind(lease.key())
             .bind(lease.lease_id())
-            .bind(self.process_token())
+            .bind(holder)
             .bind(ttl)
             .fetch_optional(&mut *tx)
             .await
