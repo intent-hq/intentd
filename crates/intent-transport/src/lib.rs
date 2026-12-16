@@ -61,9 +61,9 @@ pub use tls::{
     TlsCertificate, PEER_ROLE_ROUTER_URI, PEER_ROLE_SERVER_URI,
 };
 pub use ws::{
-    ForwardedAppStart, ForwardedChannelStart, GuestConnectionLimits, OpenedForwardedAppSession,
-    OpenedForwardedChannel, SharedGuestLimits, SharedGuestSeats, SharedSeat, WsApiServer,
-    WsOptions, GUEST_CAP_RETRY_AFTER_SECS,
+    ForwardedAppOutbound, ForwardedAppStart, ForwardedChannelStart, GuestConnectionLimits,
+    OpenedForwardedAppSession, OpenedForwardedChannel, SharedGuestLimits, SharedGuestSeats,
+    SharedSeat, WsApiServer, WsOptions, GUEST_CAP_RETRY_AFTER_SECS,
 };
 
 /// This crate's version, which ships in `intentd`'s release-plz version

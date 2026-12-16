@@ -296,6 +296,22 @@ impl OutboundReceiver {
             }
         }
     }
+
+    /// Non-blocking pop from the priority lane (used by holder-side inline
+    /// forwarded channel/app-session open where a notification produces no ack).
+    pub(crate) fn try_recv_priority(&mut self) -> Option<crate::OutboundFrame> {
+        if !self.priority_open {
+            return None;
+        }
+        match self.priority.try_recv() {
+            Ok(frame) => Some(frame),
+            Err(mpsc::error::TryRecvError::Empty) => None,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                self.priority_open = false;
+                None
+            }
+        }
+    }
 }
 
 /// Build one connection's two-lane outbound queue ([`PRIORITY_CAPACITY`] /
@@ -454,17 +470,51 @@ fn spawn_forwarded_pump(
                 reason = async {
                     closed.wait_for(Option::is_some).await.ok().and_then(|v| *v)
                 } => {
+                    if matches!(
+                        reason,
+                        Some(
+                            crate::forward::ForwardChannelClose::Ended
+                            | crate::forward::ForwardChannelClose::AppSessionEnded
+                        )
+                    ) {
+                        while let Ok(text) = frames.try_recv() {
+                            let sent = if is_app {
+                                pump_out.send_priority(text).await
+                            } else {
+                                pump_out.send_bulk(text).await
+                            };
+                            if sent.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     apply_close(reason);
                     break;
                 }
                 frame = frames.recv() => if let Some(text) = frame {
-                    let sent = if is_app {
-                        pump_out.send_priority(text).await
-                    } else {
-                        pump_out.send_bulk(text).await
+                    let send_fut = async {
+                        if is_app {
+                            pump_out.send_priority(text).await
+                        } else {
+                            pump_out.send_bulk(text).await
+                        }
                     };
-                    if sent.is_err() {
-                        break;
+                    // Race outbound send against out-of-band terminal close signals
+                    // so a full client outbound lane never delays `SlowClient`,
+                    // `AuthRevoked`, or `HolderChanged` closure.
+                    tokio::select! {
+                        biased;
+                        reason = async {
+                            closed.wait_for(Option::is_some).await.ok().and_then(|v| *v)
+                        } => {
+                            apply_close(reason);
+                            break;
+                        }
+                        sent = send_fut => {
+                            if sent.is_err() {
+                                break;
+                            }
+                        }
                     }
                 } else {
                     let reason = *closed.borrow();
@@ -796,13 +846,18 @@ pub(crate) async fn process_captured_frame(
     // path, reverse responses and `system.startupStatus` included. Every
     // frame counts toward `app.session.attach`'s first-request rule.
     let earlier_frames = subs.app.note_frame();
-    if let Some(send_frame) = subs.app.forwarded_send().cloned() {
-        let raw_owned = raw.to_owned();
-        tokio::spawn(async move {
-            let _request_guard = request_guard;
-            let _ = send_frame(raw_owned).await;
-        });
-        return true;
+    if let Some(app_in_tx) = subs.app.forwarded_in_tx() {
+        let _request_guard = request_guard;
+        match app_in_tx.try_send(raw.to_owned()) {
+            Ok(()) => return true,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                if let Some(conn_fwd) = &subs.forward {
+                    conn_fwd.holder_lost_tx.send_replace(Some("slow client"));
+                }
+                return false;
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
+        }
     }
     if let Some(app) = subs.app.bound().cloned() {
         return dispatch_app_frame(
@@ -871,6 +926,16 @@ pub(crate) async fn process_captured_frame(
                             return false;
                         }
                         let (end_tx, end_rx) = tokio::sync::watch::channel(false);
+                        let (app_in_tx, mut app_in_rx) = tokio::sync::mpsc::channel::<String>(
+                            crate::forward::FORWARD_CHANNEL_QUEUE_CAPACITY,
+                        );
+                        let sender_task = tokio::spawn(async move {
+                            while let Some(raw_frame) = app_in_rx.recv().await {
+                                if send_frame(raw_frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
                         let pump = spawn_forwarded_pump(
                             frames,
                             closed,
@@ -880,7 +945,8 @@ pub(crate) async fn process_captured_frame(
                             conn_fwd.holder_lost_tx.clone(),
                             Some(end_tx),
                         );
-                        subs.app.bind_forwarded(send_frame, end_rx, pump);
+                        subs.app
+                            .bind_forwarded(app_in_tx, end_rx, pump, sender_task);
                         return true;
                     }
                     crate::forward::ForwardAppAttachOutcome::Rejected(frame) => {

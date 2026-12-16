@@ -686,6 +686,19 @@ pub enum ForwardedAppStart {
     Rejected(Option<String>),
 }
 
+/// Dedicated outbound frame receiver split from [`OpenedForwardedAppSession`]
+/// so the holder can drain app responses concurrently with inbound dispatch.
+pub struct ForwardedAppOutbound {
+    out_rx: conn::OutboundReceiver,
+}
+
+impl ForwardedAppOutbound {
+    /// Receive the next outbound JSON-RPC response/notification frame.
+    pub async fn next_frame(&mut self) -> Option<String> {
+        self.out_rx.recv().await.map(|f| (*f).to_owned())
+    }
+}
+
 /// Live holder-side handle for one forwarded `app.session.attach` connection.
 pub struct OpenedForwardedAppSession {
     pub ack: String,
@@ -693,7 +706,7 @@ pub struct OpenedForwardedAppSession {
     bus: EventBus,
     limiter: RpcLimiter,
     out_tx: conn::OutboundSender,
-    out_rx: conn::OutboundReceiver,
+    out_rx: Option<conn::OutboundReceiver>,
     subs: ConnSubs,
     reverse: ReverseChannel,
     reverse_guard: crate::PrimaryReverseGuard,
@@ -702,6 +715,14 @@ pub struct OpenedForwardedAppSession {
 }
 
 impl OpenedForwardedAppSession {
+    /// Split out the outbound receiver so responses can be drained concurrently
+    /// with [`Self::dispatch_frame`] without self-deadlocking on a full priority lane.
+    pub fn take_outbound(&mut self) -> Option<ForwardedAppOutbound> {
+        self.out_rx
+            .take()
+            .map(|out_rx| ForwardedAppOutbound { out_rx })
+    }
+
     /// Dispatch one raw JSON-RPC frame from the attached app client through the
     /// bound `AppConn` allowlist (`Caller::App`, no wire credential).
     pub async fn dispatch_frame(&mut self, raw: &str) -> bool {
@@ -732,7 +753,7 @@ impl OpenedForwardedAppSession {
 
     /// Receive the next outbound JSON-RPC response/notification frame.
     pub async fn next_frame(&mut self) -> Option<String> {
-        self.out_rx.recv().await.map(|f| (*f).to_owned())
+        self.out_rx.as_mut()?.recv().await.map(|f| (*f).to_owned())
     }
 
     /// Clone the watch receiver that resolves when the bound app session ends on
@@ -1231,9 +1252,11 @@ impl WsApiServer {
         drop(reverse);
         // Drop our local `out_tx`: only the spawned subscription forwarder task
         // inside `subs` still holds a clone, so `out_rx.recv()` returns `None`
-        // the moment that forwarder task exits.
+        // the moment that forwarder task exits. Use non-blocking `try_recv_priority`
+        // because channel fast-paths enqueue their ack inline and notifications
+        // (`rpc_id == None`) enqueue no priority frame at all.
         drop(out_tx);
-        let ack_frame = out_rx.recv_priority().await.map(|f| (*f).to_owned());
+        let ack_frame = out_rx.try_recv_priority().map(|f| (*f).to_owned());
         if !subs.has_active_subs() {
             return ForwardedChannelStart::NotOpened(ack_frame);
         }
@@ -1308,13 +1331,13 @@ impl WsApiServer {
             ),
         )
         .await;
-        let ack_frame = out_rx.recv_priority().await.map(|f| (*f).to_owned());
+        // Non-blocking priority drain: `app_conn::handle_attach` answers inline
+        // and emits no frame for a notification (`rpc_id == None`).
+        let ack_frame = out_rx.try_recv_priority().map(|f| (*f).to_owned());
         if subs.app.bound().is_none() {
             return ForwardedAppStart::Rejected(ack_frame);
         }
-        let Some(ack) = ack_frame else {
-            return ForwardedAppStart::Rejected(None);
-        };
+        let ack = ack_frame.unwrap_or_default();
         let end_rx = subs.app.end_signal();
         ForwardedAppStart::Attached(Box::new(OpenedForwardedAppSession {
             ack,
@@ -1322,7 +1345,7 @@ impl WsApiServer {
             bus,
             limiter,
             out_tx,
-            out_rx,
+            out_rx: Some(out_rx),
             subs,
             reverse,
             reverse_guard,

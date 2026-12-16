@@ -35,12 +35,14 @@ pub(crate) fn is_attach(method: &str) -> bool {
 }
 
 struct ForwardedAppState {
-    send_frame: crate::forward::ForwardAppFrameSender,
+    in_tx: tokio::sync::mpsc::Sender<String>,
     pump: tokio::task::JoinHandle<()>,
+    sender: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for ForwardedAppState {
     fn drop(&mut self) {
+        self.sender.abort();
         self.pump.abort();
     }
 }
@@ -72,20 +74,25 @@ impl AppConn {
         self.bound.as_ref()
     }
 
-    /// Sender for a forwarded app session on a replica (`None` unless
-    /// `app.session.attach` succeeded in forwarded mode).
-    pub(crate) fn forwarded_send(&self) -> Option<&crate::forward::ForwardAppFrameSender> {
-        self.forwarded.as_ref().map(|f| &f.send_frame)
+    /// Bounded FIFO inbound sender for a forwarded app session on a replica
+    /// (`None` unless `app.session.attach` succeeded in forwarded mode).
+    pub(crate) fn forwarded_in_tx(&self) -> Option<&tokio::sync::mpsc::Sender<String>> {
+        self.forwarded.as_ref().map(|f| &f.in_tx)
     }
 
     /// Bind this connection in forwarded-app mode (replica side).
     pub(crate) fn bind_forwarded(
         &mut self,
-        send_frame: crate::forward::ForwardAppFrameSender,
+        in_tx: tokio::sync::mpsc::Sender<String>,
         end: watch::Receiver<bool>,
         pump: tokio::task::JoinHandle<()>,
+        sender: tokio::task::JoinHandle<()>,
     ) {
-        self.forwarded = Some(ForwardedAppState { send_frame, pump });
+        self.forwarded = Some(ForwardedAppState {
+            in_tx,
+            pump,
+            sender,
+        });
         self.end = Some(end);
     }
 

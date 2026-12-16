@@ -14,8 +14,9 @@
 //! closing promptly with `ChannelCloseReason::AuthRevoked` if access is lost
 //! while the channel is open.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use intent_core::tenant_fence::TenantFence;
 use intent_core::{Caller, HostRole, PrincipalId, WorkspaceApi};
@@ -50,29 +51,58 @@ type OpenedAppSessionsMap = HashMap<(String, u64), Vec<(Arc<dyn WorkspaceApi>, S
 /// `app.session.open` sessions owned by one `/internal/forward` peer link.
 #[derive(Default)]
 pub(crate) struct HolderChannelRegistry {
+    pending_opens: Mutex<HashSet<ForwardChannelKey>>,
     channels: Mutex<HashMap<ForwardChannelKey, ChannelSlot>>,
     opened_app_sessions: Mutex<OpenedAppSessionsMap>,
 }
 
 impl HolderChannelRegistry {
+    /// Mark `key` as in-flight synchronously on the peer-link read loop.
+    pub(crate) fn begin_pending(&self, key: ForwardChannelKey) {
+        self.pending_opens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key);
+    }
+
+    /// Remove `key` from `pending_opens`, returning `true` if it was still live
+    /// (not cancelled by `ChannelClose`, `ParentConnDropped`, or `drop_all`).
+    pub(crate) fn finish_pending(&self, key: &ForwardChannelKey) -> bool {
+        self.pending_opens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key)
+    }
+
     /// Record `app.session.open` session IDs created by a forwarded unary call
-    /// for `(tenant_id, parent_conn_id)` so they are ended when that client
-    /// disconnects (`ParentConnDropped`) or the peer link drops.
+    /// for `key` so they are ended when that client disconnects
+    /// (`ParentConnDropped`) or the peer link drops. If `key` was already
+    /// cancelled concurrently, end the sessions immediately instead of leaking.
     pub(crate) fn record_opened_app_sessions(
         &self,
-        tenant_id: String,
-        parent_conn_id: u64,
+        key: &ForwardChannelKey,
         api: &Arc<dyn WorkspaceApi>,
         session_ids: Vec<String>,
     ) {
         if session_ids.is_empty() {
             return;
         }
+        let still_live = self.finish_pending(key);
+        if !still_live {
+            let pairs = session_ids
+                .into_iter()
+                .map(|sid| (Arc::clone(api), sid))
+                .collect();
+            end_opened_sessions(pairs);
+            return;
+        }
         let mut guard = self
             .opened_app_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = guard.entry((tenant_id, parent_conn_id)).or_default();
+        let entry = guard
+            .entry((key.tenant_id.clone(), key.parent_conn_id))
+            .or_default();
         for sid in session_ids {
             entry.push((Arc::clone(api), sid));
         }
@@ -80,6 +110,10 @@ impl HolderChannelRegistry {
 
     /// Close one forwarded channel or app session by exact `(tenant_id, parent_conn_id, stream_id)`.
     pub(crate) fn close_channel(&self, key: &ForwardChannelKey) {
+        self.pending_opens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
         let slot = self
             .channels
             .lock()
@@ -92,7 +126,12 @@ impl HolderChannelRegistry {
 
     /// Forward one raw JSON-RPC frame from an attached app WS on the replica to
     /// its holder-side `OpenedForwardedAppSession`.
-    pub(crate) fn forward_app_frame(&self, key: &ForwardChannelKey, raw: String) {
+    pub(crate) fn forward_app_frame(
+        &self,
+        key: &ForwardChannelKey,
+        raw: String,
+        out_tx: &mpsc::Sender<ForwardReplyFrame>,
+    ) {
         let tx = self
             .channels
             .lock()
@@ -101,8 +140,23 @@ impl HolderChannelRegistry {
             .and_then(|slot| slot.app_frames.clone());
         if let Some(tx) = tx {
             if tx.try_send(raw).is_err() {
-                // Slow/overwhelmed app session or already closed: tear down.
+                // Slow/overwhelmed app session or already closed: tear down and
+                // notify the replica so it does not keep a zombie app WS open.
                 self.close_channel(key);
+                let frame = ForwardReplyFrame {
+                    stream_id: key.stream_id,
+                    outcome: ForwardReply::AppSessionClosed {
+                        tenant_id: key.tenant_id.clone(),
+                        parent_conn_id: key.parent_conn_id,
+                        reason: ChannelCloseReason::Ended,
+                    },
+                };
+                if let Err(mpsc::error::TrySendError::Full(frame)) = out_tx.try_send(frame) {
+                    let tx = out_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx.send(frame).await;
+                    });
+                }
             }
         }
     }
@@ -110,6 +164,13 @@ impl HolderChannelRegistry {
     /// Tear down all forwarded channels, attached app sessions, and opened app
     /// sessions belonging to `(tenant_id, parent_conn_id)`.
     pub(crate) fn drop_parent_conn(&self, tenant_id: &str, parent_conn_id: u64) {
+        {
+            let mut pending = self
+                .pending_opens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.retain(|k| !(k.tenant_id == tenant_id && k.parent_conn_id == parent_conn_id));
+        }
         {
             let mut guard = self
                 .channels
@@ -139,6 +200,10 @@ impl HolderChannelRegistry {
     /// Tear down every forwarded channel, attached app session, and opened app
     /// session on this peer link (called when the peer link disconnects).
     pub(crate) fn drop_all(&self) {
+        self.pending_opens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         {
             let mut guard = self
                 .channels
@@ -194,19 +259,67 @@ impl HolderChannelRegistry {
             verified.target.ws.token_store(),
             verified.target.ws.bus(),
         );
+        if !auth_watch
+            .recheck_current(verified.target.fence.as_ref())
+            .await
+        {
+            let outcome = if verified
+                .target
+                .fence
+                .as_ref()
+                .is_some_and(TenantFence::is_fenced)
+            {
+                ForwardReply::NotHolder
+            } else {
+                ForwardReply::AuthRevoked {
+                    reason: "credential revoked before channel open".to_owned(),
+                }
+            };
+            self.finish_pending(&key);
+            let _ = out_tx
+                .send(ForwardReplyFrame {
+                    stream_id: key.stream_id,
+                    outcome,
+                })
+                .await;
+            return;
+        }
 
-        let started = verified
-            .target
-            .ws
-            .open_forwarded_channel(
+        let deadline = Duration::from_millis(envelope.deadline_ms.max(1));
+        let Ok(started) = tokio::time::timeout(
+            deadline,
+            verified.target.ws.open_forwarded_channel(
                 &raw_request,
                 verified.caller.clone(),
                 Some(verified.credential.clone()),
                 verified.desktop.clone(),
                 client_id,
                 true,
-            )
-            .await;
+            ),
+        )
+        .await
+        else {
+            self.finish_pending(&key);
+            let fenced_after = verified
+                .target
+                .fence
+                .as_ref()
+                .is_some_and(TenantFence::is_fenced);
+            let outcome = if fenced_after {
+                ForwardReply::HolderChanged
+            } else {
+                ForwardReply::RpcResponse(envelope.rpc_id.as_ref().and_then(|id| {
+                    serde_json::from_str(&super::envelope::forward_timeout_frame(id, true)).ok()
+                }))
+            };
+            let _ = out_tx
+                .send(ForwardReplyFrame {
+                    stream_id: key.stream_id,
+                    outcome,
+                })
+                .await;
+            return;
+        };
 
         let fenced_after = verified
             .target
@@ -216,6 +329,7 @@ impl HolderChannelRegistry {
 
         match started {
             ForwardedChannelStart::NotOpened(frame) => {
+                self.finish_pending(&key);
                 let parsed = frame
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<Value>(s).ok());
@@ -234,6 +348,7 @@ impl HolderChannelRegistry {
             }
             ForwardedChannelStart::Opened(opened) => {
                 let Ok(ack_val) = serde_json::from_str::<Value>(&opened.ack) else {
+                    self.finish_pending(&key);
                     let _ = out_tx
                         .send(ForwardReplyFrame {
                             stream_id: key.stream_id,
@@ -242,6 +357,9 @@ impl HolderChannelRegistry {
                         .await;
                     return;
                 };
+                if !self.finish_pending(&key) {
+                    return;
+                }
                 let subscription_id = opened.subscription_id.clone();
                 let reg = Arc::clone(&self);
                 let key_for_task = key.clone();
@@ -329,19 +447,67 @@ impl HolderChannelRegistry {
             verified.target.ws.token_store(),
             verified.target.ws.bus(),
         );
+        if !auth_watch
+            .recheck_current(verified.target.fence.as_ref())
+            .await
+        {
+            let outcome = if verified
+                .target
+                .fence
+                .as_ref()
+                .is_some_and(TenantFence::is_fenced)
+            {
+                ForwardReply::NotHolder
+            } else {
+                ForwardReply::AuthRevoked {
+                    reason: "credential revoked before app session attach".to_owned(),
+                }
+            };
+            self.finish_pending(&key);
+            let _ = out_tx
+                .send(ForwardReplyFrame {
+                    stream_id: key.stream_id,
+                    outcome,
+                })
+                .await;
+            return;
+        }
 
-        let started = verified
-            .target
-            .ws
-            .open_forwarded_app_session(
+        let deadline = Duration::from_millis(envelope.deadline_ms.max(1));
+        let Ok(started) = tokio::time::timeout(
+            deadline,
+            verified.target.ws.open_forwarded_app_session(
                 &raw_request,
                 verified.caller.clone(),
                 Some(verified.credential.clone()),
                 verified.desktop.clone(),
                 client_id,
                 true,
-            )
-            .await;
+            ),
+        )
+        .await
+        else {
+            self.finish_pending(&key);
+            let fenced_after = verified
+                .target
+                .fence
+                .as_ref()
+                .is_some_and(TenantFence::is_fenced);
+            let outcome = if fenced_after {
+                ForwardReply::HolderChanged
+            } else {
+                ForwardReply::RpcResponse(envelope.rpc_id.as_ref().and_then(|id| {
+                    serde_json::from_str(&super::envelope::forward_timeout_frame(id, true)).ok()
+                }))
+            };
+            let _ = out_tx
+                .send(ForwardReplyFrame {
+                    stream_id: key.stream_id,
+                    outcome,
+                })
+                .await;
+            return;
+        };
 
         let fenced_after = verified
             .target
@@ -351,6 +517,7 @@ impl HolderChannelRegistry {
 
         match started {
             ForwardedAppStart::Rejected(frame) => {
+                self.finish_pending(&key);
                 let parsed = frame
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<Value>(s).ok());
@@ -368,15 +535,24 @@ impl HolderChannelRegistry {
                     .await;
             }
             ForwardedAppStart::Attached(session) => {
-                let Ok(ack_val) = serde_json::from_str::<Value>(&session.ack) else {
-                    let _ = out_tx
-                        .send(ForwardReplyFrame {
-                            stream_id: key.stream_id,
-                            outcome: ForwardReply::HolderChanged,
-                        })
-                        .await;
-                    return;
+                let ack_val = if session.ack.is_empty() {
+                    Value::Null
+                } else {
+                    let Ok(v) = serde_json::from_str::<Value>(&session.ack) else {
+                        self.finish_pending(&key);
+                        let _ = out_tx
+                            .send(ForwardReplyFrame {
+                                stream_id: key.stream_id,
+                                outcome: ForwardReply::HolderChanged,
+                            })
+                            .await;
+                        return;
+                    };
+                    v
                 };
+                if !self.finish_pending(&key) {
+                    return;
+                }
                 let (frame_tx, frame_rx) = mpsc::channel::<String>(HOLDER_APP_FRAME_QUEUE);
                 let reg = Arc::clone(&self);
                 let key_for_task = key.clone();
@@ -518,22 +694,51 @@ async fn drive_holder_app_session(
     mut auth_watch: AccessWatch,
     out_tx: mpsc::Sender<ForwardReplyFrame>,
 ) {
+    struct AbortTaskOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortTaskOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
     let mut app_end = session.end_signal();
-    loop {
+    // Drain app responses in a dedicated task independent of inbound dispatch
+    // so `dispatch_app_frame` reserving a priority outbound slot can never
+    // self-deadlock on a full outbound queue when inbound frames are ready.
+    let (drain_done_tx, mut drain_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let _drain_guard = session.take_outbound().map(|mut outbound| {
+        let key_out = key.clone();
+        let tx_out = out_tx.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(text) = outbound.next_frame().await {
+                let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if tx_out
+                    .send(ForwardReplyFrame {
+                        stream_id: key_out.stream_id,
+                        outcome: ForwardReply::AppSessionNotify {
+                            tenant_id: key_out.tenant_id.clone(),
+                            parent_conn_id: key_out.parent_conn_id,
+                            frame: val,
+                        },
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = drain_done_tx.send(());
+        });
+        AbortTaskOnDrop(handle.abort_handle())
+    });
+
+    let close_reason: Option<ChannelCloseReason> = loop {
         tokio::select! {
             biased;
             () = wait_fence(fence.as_ref()) => {
-                let _ = out_tx
-                    .send(ForwardReplyFrame {
-                        stream_id: key.stream_id,
-                        outcome: ForwardReply::AppSessionClosed {
-                            tenant_id: key.tenant_id,
-                            parent_conn_id: key.parent_conn_id,
-                            reason: ChannelCloseReason::HolderChanged,
-                        },
-                    })
-                    .await;
-                break;
+                break Some(ChannelCloseReason::HolderChanged);
             }
             () = auth_watch.wait_revoked(fence.as_ref()) => {
                 let reason = if fence.as_ref().is_some_and(TenantFence::is_fenced) {
@@ -541,62 +746,76 @@ async fn drive_holder_app_session(
                 } else {
                     ChannelCloseReason::AuthRevoked
                 };
-                let _ = out_tx
-                    .send(ForwardReplyFrame {
-                        stream_id: key.stream_id,
-                        outcome: ForwardReply::AppSessionClosed {
-                            tenant_id: key.tenant_id,
-                            parent_conn_id: key.parent_conn_id,
-                            reason,
-                        },
-                    })
-                    .await;
-                break;
+                break Some(reason);
             }
             () = wait_app_ended(&mut app_end) => {
-                let _ = out_tx
-                    .send(ForwardReplyFrame {
-                        stream_id: key.stream_id,
-                        outcome: ForwardReply::AppSessionClosed {
-                            tenant_id: key.tenant_id,
-                            parent_conn_id: key.parent_conn_id,
-                            reason: ChannelCloseReason::AppSessionEnded,
-                        },
-                    })
-                    .await;
-                break;
+                let reason = if fence.as_ref().is_some_and(TenantFence::is_fenced) {
+                    ChannelCloseReason::HolderChanged
+                } else {
+                    ChannelCloseReason::AppSessionEnded
+                };
+                break Some(reason);
+            }
+            _ = &mut drain_done_rx => {
+                let reason = if fence.as_ref().is_some_and(TenantFence::is_fenced) {
+                    ChannelCloseReason::HolderChanged
+                } else {
+                    ChannelCloseReason::AppSessionEnded
+                };
+                break Some(reason);
             }
             inbound = frame_rx.recv() => match inbound {
                 Some(raw) => {
-                    if !session.dispatch_frame(&raw).await {
-                        break;
-                    }
-                }
-                None => break,
-            },
-            outbound = session.next_frame() => match outbound {
-                Some(text) => {
-                    let Ok(val) = serde_json::from_str::<Value>(&text) else {
-                        continue;
+                    // Race dispatch against fence/revocation/app_end so a slow
+                    // handler never delays session teardown.
+                    let dispatched = tokio::select! {
+                        biased;
+                        () = wait_fence(fence.as_ref()) => {
+                            break Some(ChannelCloseReason::HolderChanged);
+                        }
+                        () = auth_watch.wait_revoked(fence.as_ref()) => {
+                            let reason = if fence.as_ref().is_some_and(TenantFence::is_fenced) {
+                                ChannelCloseReason::HolderChanged
+                            } else {
+                                ChannelCloseReason::AuthRevoked
+                            };
+                            break Some(reason);
+                        }
+                        () = wait_app_ended(&mut app_end) => {
+                            let reason = if fence.as_ref().is_some_and(TenantFence::is_fenced) {
+                                ChannelCloseReason::HolderChanged
+                            } else {
+                                ChannelCloseReason::AppSessionEnded
+                            };
+                            break Some(reason);
+                        }
+                        ok = session.dispatch_frame(&raw) => ok,
                     };
-                    if out_tx
-                        .send(ForwardReplyFrame {
-                            stream_id: key.stream_id,
-                            outcome: ForwardReply::AppSessionNotify {
-                                tenant_id: key.tenant_id.clone(),
-                                parent_conn_id: key.parent_conn_id,
-                                frame: val,
-                            },
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
+                    if !dispatched {
+                        let reason = if fence.as_ref().is_some_and(TenantFence::is_fenced) {
+                            ChannelCloseReason::HolderChanged
+                        } else {
+                            ChannelCloseReason::AppSessionEnded
+                        };
+                        break Some(reason);
                     }
                 }
-                None => break,
-            }
+                None => break None,
+            },
         }
+    };
+
+    if let Some(reason) = close_reason {
+        let _ = out_tx
+            .send(ForwardReplyFrame {
+                stream_id: key.stream_id,
+                outcome: ForwardReply::AppSessionClosed {
+                    tenant_id: key.tenant_id,
+                    parent_conn_id: key.parent_conn_id,
+                    reason,
+                },
+            })
+            .await;
     }
 }
 
@@ -694,7 +913,7 @@ impl AccessWatch {
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => {
-                        self.revocations = None;
+                        return;
                     }
                 },
                 changed = recv_role_change(&mut self.role_changes) => {

@@ -170,6 +170,12 @@ pub async fn drive_forward_peer<S>(
                             let out_tx = out_tx.clone();
                             let inflight_ref = inflight.clone();
                             let channels_ref = channels.clone();
+                            let key = ForwardChannelKey {
+                                tenant_id: tenant_id.clone(),
+                                parent_conn_id,
+                                stream_id,
+                            };
+                            channels.begin_pending(key.clone());
                             // Hold the lock across spawn + insert so a fast-completing
                             // task cannot remove before insert and leak the entry;
                             // abort any superseded task on duplicate stream_id.
@@ -183,6 +189,7 @@ pub async fn drive_forward_peer<S>(
                                     &channels_ref,
                                 )
                                 .await;
+                                channels_ref.finish_pending(&key);
                                 inflight_ref
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -210,13 +217,20 @@ pub async fn drive_forward_peer<S>(
                             let out_tx = out_tx.clone();
                             let inflight_ref = inflight.clone();
                             let channels_ref = channels.clone();
+                            let key = ForwardChannelKey {
+                                tenant_id: tenant_id.clone(),
+                                parent_conn_id,
+                                stream_id,
+                            };
+                            channels.begin_pending(key.clone());
                             let mut guard = inflight
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             let handle = tokio::spawn(async move {
-                                channels_ref
+                                Arc::clone(&channels_ref)
                                     .handle_channel_open(envelope, targets, out_tx)
                                     .await;
+                                channels_ref.finish_pending(&key);
                                 inflight_ref
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -241,13 +255,20 @@ pub async fn drive_forward_peer<S>(
                             let out_tx = out_tx.clone();
                             let inflight_ref = inflight.clone();
                             let channels_ref = channels.clone();
+                            let key = ForwardChannelKey {
+                                tenant_id: tenant_id.clone(),
+                                parent_conn_id,
+                                stream_id,
+                            };
+                            channels.begin_pending(key.clone());
                             let mut guard = inflight
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             let handle = tokio::spawn(async move {
-                                channels_ref
+                                Arc::clone(&channels_ref)
                                     .handle_app_session_attach(envelope, targets, out_tx)
                                     .await;
+                                channels_ref.finish_pending(&key);
                                 inflight_ref
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -271,7 +292,7 @@ pub async fn drive_forward_peer<S>(
                                 stream_id: envelope.stream_id,
                             };
                             if let Some(raw) = envelope.params.as_str() {
-                                channels.forward_app_frame(&key, raw.to_owned());
+                                channels.forward_app_frame(&key, raw.to_owned(), &out_tx);
                             }
                         }
                         ForwardKind::ChannelClose => {
@@ -280,6 +301,20 @@ pub async fn drive_forward_peer<S>(
                                 parent_conn_id: envelope.parent_conn_id,
                                 stream_id: envelope.stream_id,
                             };
+                            {
+                                let mut guard = inflight
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let matches = guard.get(&key.stream_id).is_some_and(|e| {
+                                    e.tenant_id == key.tenant_id
+                                        && e.parent_conn_id == key.parent_conn_id
+                                });
+                                if matches {
+                                    if let Some(entry) = guard.remove(&key.stream_id) {
+                                        entry.abort.abort();
+                                    }
+                                }
+                            }
                             channels.close_channel(&key);
                         }
                         ForwardKind::Cancel => {
@@ -569,12 +604,12 @@ async fn handle_unary_envelope(
     match dispatched {
         Ok((frame, opened_sessions)) => {
             if !opened_sessions.is_empty() {
-                channels.record_opened_app_sessions(
-                    envelope.tenant_id,
-                    envelope.parent_conn_id,
-                    &verified.api,
-                    opened_sessions,
-                );
+                let key = ForwardChannelKey {
+                    tenant_id: envelope.tenant_id,
+                    parent_conn_id: envelope.parent_conn_id,
+                    stream_id: envelope.stream_id,
+                };
+                channels.record_opened_app_sessions(&key, &verified.api, opened_sessions);
             }
             let parsed = frame
                 .as_deref()

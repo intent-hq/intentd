@@ -588,7 +588,14 @@ impl PeerLinkPool {
                     params: serde_json::Value::Null,
                     deadline_ms: 0,
                 };
-                let _ = link.tx.try_send(env);
+                if let Err(mpsc::error::TrySendError::Full(env)) = link.tx.try_send(env) {
+                    let tx = link.tx.clone();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = tx.send(env).await;
+                        });
+                    }
+                }
             }
         }
     }
@@ -1074,6 +1081,7 @@ impl ReplicaForwarder for ServerForwarder {
     }
 
     fn open_channel(&self, req: ForwardUnaryRequest) -> BoxFuture<'_, ForwardChannelOutcome> {
+        let rpc_id = req.rpc_id.clone();
         Box::pin(async move {
             match self
                 .open_streaming_channel(req, ForwardKind::ChannelOpen)
@@ -1106,7 +1114,12 @@ impl ReplicaForwarder for ServerForwarder {
                 }
                 OpenStreamResult::Reply { link, key, .. } => {
                     link.channels.remove(&key);
-                    ForwardChannelOutcome::Response(None)
+                    super::channel_client::send_channel_close_nonblocking(
+                        &link.tx,
+                        &key,
+                        &self.source_instance_id,
+                    );
+                    ForwardChannelOutcome::Response(rpc_id.as_ref().map(holder_changed_frame))
                 }
                 OpenStreamResult::Response(frame) => ForwardChannelOutcome::Response(frame),
                 OpenStreamResult::AuthRevoked => ForwardChannelOutcome::AuthRevoked,
@@ -1118,6 +1131,7 @@ impl ReplicaForwarder for ServerForwarder {
         &self,
         req: ForwardUnaryRequest,
     ) -> BoxFuture<'_, ForwardAppAttachOutcome> {
+        let rpc_id = req.rpc_id.clone();
         Box::pin(async move {
             match self
                 .open_streaming_channel(req, ForwardKind::AppSessionAttach)
@@ -1157,7 +1171,12 @@ impl ReplicaForwarder for ServerForwarder {
                 }
                 OpenStreamResult::Reply { link, key, .. } => {
                     link.channels.remove(&key);
-                    ForwardAppAttachOutcome::Rejected(None)
+                    super::channel_client::send_channel_close_nonblocking(
+                        &link.tx,
+                        &key,
+                        &self.source_instance_id,
+                    );
+                    ForwardAppAttachOutcome::Rejected(rpc_id.as_ref().map(holder_changed_frame))
                 }
                 OpenStreamResult::Response(frame) => ForwardAppAttachOutcome::Rejected(frame),
                 OpenStreamResult::AuthRevoked => ForwardAppAttachOutcome::AuthRevoked,
@@ -1371,6 +1390,8 @@ impl ServerForwarder {
                     );
                 }
                 Ok(Ok(PendingOutcome::Reply(ForwardReply::HolderChanged))) => {
+                    // Single-tenant `HolderChanged`: do NOT evict the healthy
+                    // shared PeerLink used by other tenants.
                     link.channels.remove(&key);
                     self.invalidate_for(&resource_key);
                     return OpenStreamResult::Response(
@@ -1378,6 +1399,7 @@ impl ServerForwarder {
                     );
                 }
                 Ok(Ok(PendingOutcome::Reply(_)) | Err(_)) => {
+                    // Unexpected reply or peer link dropped after send: evict this link.
                     link.channels.remove(&key);
                     self.invalidate_for(&resource_key);
                     self.pool.evict_if_same(&target, &link);
