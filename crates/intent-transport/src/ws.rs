@@ -896,7 +896,7 @@ impl WsApiServer {
     ) -> Option<String> {
         let ready = self.inner.dispatch.ready()?;
         let (out_tx, mut out_rx) = conn::outbound_channel();
-        let mut subs = ConnSubs::default();
+        let mut subs = ConnSubs::with_owned_rpc_tasks();
         // Use a closed dummy sender for ReverseChannel so daemon->client reverse
         // RPCs fail fast instead of writing reverse request frames into `out_tx`
         // and corrupting the unary reply (reverse forwarding is P4).
@@ -2809,5 +2809,114 @@ mod tests {
         let offers = vec!["permessage-deflate; =".to_string()];
         let (_extensions, header) = negotiate_extensions(&offers);
         assert_eq!(header, None);
+    }
+
+    /// Aborting `dispatch_forwarded_unary` while a slow-path RPC handler is
+    /// in-flight must abort the spawned handler task and release its
+    /// `RpcLimiter` permit promptly.
+    #[tokio::test]
+    async fn dispatch_forwarded_unary_abort_cancels_in_flight_rpc_and_releases_permit() {
+        use super::{Caller, EventBus, WorkspaceApi, WsApiServer, WsOptions};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::sync::{oneshot, Mutex as AsyncMutex};
+
+        struct DropSignal(Option<oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        struct BlockingApi {
+            block: AtomicBool,
+            entered: AsyncMutex<Option<oneshot::Sender<()>>>,
+            dropped: AsyncMutex<Option<oneshot::Sender<()>>>,
+        }
+        impl WorkspaceApi for BlockingApi {
+            fn list_workspaces(
+                &self,
+                _: intent_core::WorkspaceListFilter,
+            ) -> intent_core::BoxFuture<'_, intent_core::Result<Vec<intent_core::Workspace>>>
+            {
+                Box::pin(async move {
+                    if !self.block.load(Ordering::SeqCst) {
+                        return Ok(Vec::new());
+                    }
+                    let dropped_tx = self.dropped.lock().await.take();
+                    let _guard = DropSignal(dropped_tx);
+                    if let Some(tx) = self.entered.lock().await.take() {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending::<()>().await;
+                    Ok(Vec::new())
+                })
+            }
+        }
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        let blocking = Arc::new(BlockingApi {
+            block: AtomicBool::new(true),
+            entered: AsyncMutex::new(Some(entered_tx)),
+            dropped: AsyncMutex::new(Some(dropped_tx)),
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("store.db"))
+            .await
+            .unwrap();
+        let bus = EventBus::new(store);
+        let options = WsOptions {
+            rpc_limiter: crate::rpc_limit::RpcLimiter::new(1),
+            ..WsOptions::default()
+        };
+        let server = WsApiServer::new_insecure(blocking.clone(), bus, options, None);
+        let raw = r#"{"jsonrpc":"2.0","id":1,"method":"workspace.list","params":{}}"#;
+
+        let caller = || Caller::Wire {
+            principal_id: intent_core::PrincipalId::from("p-test"),
+            host_role: intent_core::HostRole::Owner,
+        };
+
+        let handle = tokio::spawn({
+            let server = server.clone();
+            let c = caller();
+            async move {
+                server
+                    .dispatch_forwarded_unary(raw, c, None, None, None, true)
+                    .await
+            }
+        });
+
+        // Wait until the spawned slow-path handler is actively executing.
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("handler should enter")
+            .expect("entered channel open");
+
+        // Abort the forwarding dispatch task -> must abort the inner RPC task.
+        handle.abort();
+        let _ = handle.await;
+
+        tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+            .await
+            .expect("aborted forwarded RPC handler must drop promptly")
+            .expect("drop signal sent");
+
+        // The single RpcLimiter permit must now be free: a follow-up call
+        // succeeds instead of returning -32011 Server overloaded.
+        blocking.block.store(false, Ordering::SeqCst);
+        let reply = server
+            .dispatch_forwarded_unary(raw, caller(), None, None, None, true)
+            .await
+            .expect("follow-up RPC should produce a response");
+        let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert!(
+            parsed.get("result").is_some(),
+            "permit must be released after abort (expected result, got {parsed})"
+        );
     }
 }

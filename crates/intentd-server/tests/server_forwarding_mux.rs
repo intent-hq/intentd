@@ -770,6 +770,263 @@ async fn holder_rechecks_credential_and_rejects_mismatched_desktop_principal() {
     listener.stop().await;
 }
 
+/// `ForwardKind::Cancel`, `ForwardKind::ParentConnDropped`, and peer disconnect
+/// must abort the spawned RPC handler task itself (not just the outer wait) and
+/// release its `RpcLimiter` permit promptly.
+#[tokio::test]
+async fn cancel_and_parent_conn_dropped_abort_in_flight_handler() {
+    use intent_core::{HostRole, WorkspaceApi};
+    use intent_transport::{RpcLimiter, WsApiServer, WsOptions};
+    use intentd_server::forward::server::drive_forward_peer;
+    use intentd_server::forward::{ForwardTargetLookup, MountedForwardTarget};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::{oneshot, Mutex as AsyncMutex};
+
+    struct DropSignal(Option<oneshot::Sender<()>>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    struct BlockingApi {
+        block: AtomicBool,
+        entered: AsyncMutex<Option<oneshot::Sender<()>>>,
+        dropped: AsyncMutex<Option<oneshot::Sender<()>>>,
+    }
+    impl WorkspaceApi for BlockingApi {
+        fn replica_credential_current(
+            &self,
+            _: intent_core::PrincipalId,
+            _: String,
+            _: HostRole,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn list_workspaces(
+            &self,
+            _: intent_core::WorkspaceListFilter,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<Vec<intent_core::Workspace>>> {
+            Box::pin(async move {
+                if !self.block.load(Ordering::SeqCst) {
+                    return Ok(Vec::new());
+                }
+                let dropped_tx = self.dropped.lock().await.take();
+                let _guard = DropSignal(dropped_tx);
+                if let Some(tx) = self.entered.lock().await.take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<()>().await;
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    struct SingleTarget {
+        ws: Arc<WsApiServer>,
+    }
+    impl ForwardTargetLookup for SingleTarget {
+        fn lookup_forward_target(&self, tenant_id: &str) -> Option<MountedForwardTarget> {
+            (tenant_id == "alpha").then(|| MountedForwardTarget {
+                ws: self.ws.clone(),
+                fence: None,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = intent_store::Store::open(&dir.path().join("store.db"))
+        .await
+        .unwrap();
+    let bus = EventBus::new(store);
+    let api = Arc::new(BlockingApi {
+        block: AtomicBool::new(true),
+        entered: AsyncMutex::new(None),
+        dropped: AsyncMutex::new(None),
+    });
+    let ws_server = WsApiServer::new_insecure(
+        api.clone(),
+        bus,
+        WsOptions {
+            rpc_limiter: RpcLimiter::new(1),
+            ..WsOptions::default()
+        },
+        None,
+    );
+    let targets: Arc<dyn ForwardTargetLookup> = Arc::new(SingleTarget {
+        ws: Arc::new(ws_server),
+    });
+
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    let server_task = tokio::spawn({
+        let targets = targets.clone();
+        async move {
+            while let Ok((stream, _)) = tcp.accept().await {
+                let targets = targets.clone();
+                tokio::spawn(async move {
+                    if let Ok(ws) = tokio_tungstenite::accept_async(stream).await {
+                        drive_forward_peer(ws, "peer-test".to_owned(), targets).await;
+                    }
+                });
+            }
+        }
+    });
+
+    let caller = || ForwardedCaller::Principal {
+        principal_id: intent_core::PrincipalId::from("p-test"),
+        token_hash: hash_token("tok"),
+        host_role: HostRole::Owner,
+    };
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    // 1. ForwardKind::Cancel aborts the in-flight RPC handler and releases its permit.
+    let (e1_tx, e1_rx) = oneshot::channel();
+    let (d1_tx, d1_rx) = oneshot::channel();
+    *api.entered.lock().await = Some(e1_tx);
+    *api.dropped.lock().await = Some(d1_tx);
+    api.block.store(true, Ordering::SeqCst);
+
+    let env1 = unary_envelope("alpha", 1, 10, caller(), "workspace.list", json!({}));
+    ws.send(Message::Text(serde_json::to_string(&env1).unwrap().into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), e1_rx)
+        .await
+        .expect("handler 1 entered")
+        .unwrap();
+
+    let cancel = ForwardEnvelope {
+        kind: ForwardKind::Cancel,
+        stream_id: 1,
+        parent_conn_id: 10,
+        tenant_id: "alpha".to_owned(),
+        source_instance_id: "peer-test".to_owned(),
+        caller: ForwardedCaller::UnauthenticatedInvite,
+        client_id: None,
+        device_name: None,
+        is_tcp: true,
+        desktop: None,
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        rpc_id: None,
+        method: String::new(),
+        params: Value::Null,
+        deadline_ms: 0,
+    };
+    ws.send(Message::Text(
+        serde_json::to_string(&cancel).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), d1_rx)
+        .await
+        .expect("Cancel must abort the spawned RPC handler promptly")
+        .unwrap();
+
+    // 2. ForwardKind::ParentConnDropped aborts all in-flight handlers for that parent_conn_id.
+    let (e2_tx, e2_rx) = oneshot::channel();
+    let (d2_tx, d2_rx) = oneshot::channel();
+    *api.entered.lock().await = Some(e2_tx);
+    *api.dropped.lock().await = Some(d2_tx);
+
+    let env2 = unary_envelope("alpha", 2, 20, caller(), "workspace.list", json!({}));
+    ws.send(Message::Text(serde_json::to_string(&env2).unwrap().into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), e2_rx)
+        .await
+        .expect("handler 2 entered")
+        .unwrap();
+
+    let drop_parent = ForwardEnvelope {
+        kind: ForwardKind::ParentConnDropped,
+        stream_id: 0,
+        parent_conn_id: 20,
+        tenant_id: "alpha".to_owned(),
+        source_instance_id: "peer-test".to_owned(),
+        caller: ForwardedCaller::UnauthenticatedInvite,
+        client_id: None,
+        device_name: None,
+        is_tcp: true,
+        desktop: None,
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        rpc_id: None,
+        method: String::new(),
+        params: Value::Null,
+        deadline_ms: 0,
+    };
+    ws.send(Message::Text(
+        serde_json::to_string(&drop_parent).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), d2_rx)
+        .await
+        .expect("ParentConnDropped must abort the spawned RPC handler promptly")
+        .unwrap();
+
+    // 3. Peer disconnect aborts any remaining in-flight handler and frees the permit.
+    let (e3_tx, e3_rx) = oneshot::channel();
+    let (d3_tx, d3_rx) = oneshot::channel();
+    *api.entered.lock().await = Some(e3_tx);
+    *api.dropped.lock().await = Some(d3_tx);
+
+    let env3 = unary_envelope("alpha", 3, 30, caller(), "workspace.list", json!({}));
+    ws.send(Message::Text(serde_json::to_string(&env3).unwrap().into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), e3_rx)
+        .await
+        .expect("handler 3 entered")
+        .unwrap();
+
+    drop(ws);
+    tokio::time::timeout(Duration::from_secs(5), d3_rx)
+        .await
+        .expect("peer disconnect must abort the spawned RPC handler promptly")
+        .unwrap();
+
+    // 4. Verify the single RpcLimiter permit was released: a follow-up call
+    //    succeeds instead of returning -32011 Server overloaded.
+    api.block.store(false, Ordering::SeqCst);
+    let (mut ws2, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    let env4 = unary_envelope("alpha", 4, 40, caller(), "workspace.list", json!({}));
+    ws2.send(Message::Text(serde_json::to_string(&env4).unwrap().into()))
+        .await
+        .unwrap();
+    let reply_text = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(msg) = ws2.next().await {
+            if let Ok(Message::Text(t)) = msg {
+                return t;
+            }
+        }
+        panic!("closed before reply");
+    })
+    .await
+    .unwrap();
+    let reply: ForwardReplyFrame = serde_json::from_str(&reply_text).unwrap();
+    match reply.outcome {
+        ForwardReply::RpcResponse(Some(v)) => {
+            assert!(
+                v.get("result").is_some(),
+                "permit must be released after cancellation (got {v})"
+            );
+        }
+        other => panic!("expected successful RpcResponse, got {other:?}"),
+    }
+
+    server_task.abort();
+}
+
 /// Prove desktop `intentd` never links `intentd-server` or `intentd-router`.
 #[test]
 fn desktop_intentd_never_links_server_forwarding() {

@@ -400,6 +400,14 @@ pub(crate) struct ConnSubs {
     /// app binding, its close signal, and the sessions this connection
     /// opened (ended when it drops).
     pub(crate) app: crate::app_conn::AppConn,
+    /// When `Some`, every slow-path RPC task spawned by [`process_frame`] is
+    /// owned by this `ConnSubs` and aborted on drop. Used by
+    /// [`crate::WsApiServer::dispatch_forwarded_unary`] so cancelling a
+    /// forwarded call (`Cancel`, `ParentConnDropped`, peer disconnect, or
+    /// holder timeout) aborts the in-flight RPC handler and releases its
+    /// [`RpcLimiter`] permit instead of leaving a detached task running.
+    /// Ordinary WS/UDS connections leave this `None`.
+    owned_rpc_tasks: Option<Vec<JoinHandle<()>>>,
 }
 
 impl Drop for ConnSubs {
@@ -407,10 +415,28 @@ impl Drop for ConnSubs {
         for task in &self.fences {
             task.abort();
         }
+        if let Some(tasks) = &self.owned_rpc_tasks {
+            for task in tasks {
+                task.abort();
+            }
+        }
     }
 }
 
 impl ConnSubs {
+    /// Create a `ConnSubs` that owns and aborts any slow-path RPC tasks
+    /// spawned while dispatching a single forwarded unary frame.
+    pub(crate) fn with_owned_rpc_tasks() -> Self {
+        let mut subs = Self::default();
+        subs.owned_rpc_tasks = Some(Vec::new());
+        subs
+    }
+
+    fn track_rpc_task(&mut self, handle: JoinHandle<()>) {
+        if let Some(tasks) = &mut self.owned_rpc_tasks {
+            tasks.push(handle);
+        }
+    }
     /// Reconcile browser hosting after a live role change (`ws.rs`
     /// `RoleChanged`): record the channel's member authority, then an allowed
     /// connection rebinds the reserved identity of its last successful hello
@@ -984,7 +1010,7 @@ pub(crate) async fn process_captured_frame(
             let reverse = reverse.clone();
             let context = context.clone();
             let (rpc_id, method) = (rpc_id.clone(), method.clone());
-            tokio::spawn(async move {
+            subs.track_rpc_task(tokio::spawn(async move {
                 let _request_guard = request_guard;
                 context
                     .run(async {
@@ -1008,7 +1034,7 @@ pub(crate) async fn process_captured_frame(
                         .await;
                     })
                     .await;
-            });
+            }));
             return true;
         }
         if let Some(req) = browser::classify(value) {
@@ -1048,7 +1074,7 @@ pub(crate) async fn process_captured_frame(
             let registry = reverse_guard.registry();
             let context = context.clone();
             let (rpc_id, method) = (rpc_id.clone(), method.clone());
-            tokio::spawn(async move {
+            subs.track_rpc_task(tokio::spawn(async move {
                 let _request_guard = request_guard;
                 context
                     .run(async {
@@ -1070,7 +1096,7 @@ pub(crate) async fn process_captured_frame(
                         .await;
                     })
                     .await;
-            });
+            }));
             return true;
         }
         if let Some(req) = client::classify(value) {
@@ -1273,7 +1299,7 @@ pub(crate) async fn process_captured_frame(
                 let mut client_id = client_id.clone();
                 let context = context.clone();
                 let (rpc_id, method) = (rpc_id.clone(), method.clone());
-                tokio::spawn(async move {
+                subs.track_rpc_task(tokio::spawn(async move {
                     let _request_guard = request_guard;
                     context
                         .run(async {
@@ -1295,7 +1321,7 @@ pub(crate) async fn process_captured_frame(
                             .await;
                         })
                         .await;
-                });
+                }));
                 return true;
             }
             // `drafts.set` / `drafts.clear` stay inline so lazy `client_id`
@@ -1418,7 +1444,7 @@ pub(crate) async fn process_captured_frame(
     let api = api.clone();
     let raw = raw.to_string();
     let context = context.clone();
-    tokio::spawn(async move {
+    subs.track_rpc_task(tokio::spawn(async move {
         let _request_guard = request_guard;
         context
             .run(async {
@@ -1440,7 +1466,7 @@ pub(crate) async fn process_captured_frame(
                 .await;
             })
             .await;
-    });
+    }));
     true
 }
 

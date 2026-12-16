@@ -84,7 +84,7 @@ where
     Ok(())
 }
 
-async fn drive_forward_peer<S>(
+pub async fn drive_forward_peer<S>(
     ws: WebSocketStream<S>,
     peer_instance: String,
     targets: Arc<dyn ForwardTargetLookup>,
