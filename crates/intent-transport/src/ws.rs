@@ -532,6 +532,61 @@ pub(crate) struct ClientHandle {
 /// before its task is aborted.
 const SET_CLOSE_GRACE: Duration = Duration::from_secs(1);
 
+/// Tears down per-connection replica-to-holder forwarding tasks on WS exit:
+/// aborts and awaits every spawned forwarding task to completion *before*
+/// notifying the peer pool (`notify_conn_dropped`), so no task running on
+/// another worker can insert into `PeerLink.pending` or enqueue a `Unary`
+/// envelope after the disconnect sweep finishes.
+struct ForwardConnDropGuard {
+    forwarder: Option<Arc<dyn crate::forward::ReplicaForwarder>>,
+    conn_id: u64,
+    tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+impl ForwardConnDropGuard {
+    async fn finish(&mut self) {
+        let Some(forwarder) = self.forwarder.take() else {
+            return;
+        };
+        let tasks = std::mem::take(
+            &mut *self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for handle in &tasks {
+            handle.abort();
+        }
+        for handle in tasks {
+            let _ = handle.await;
+        }
+        forwarder.notify_conn_dropped(self.conn_id).await;
+    }
+}
+
+impl Drop for ForwardConnDropGuard {
+    fn drop(&mut self) {
+        if let Some(forwarder) = self.forwarder.take() {
+            let conn_id = self.conn_id;
+            let tasks = std::mem::take(
+                &mut *self
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for handle in &tasks {
+                handle.abort();
+            }
+            tokio::spawn(async move {
+                for handle in tasks {
+                    let _ = handle.await;
+                }
+                forwarder.notify_conn_dropped(conn_id).await;
+            });
+        }
+    }
+}
+
 /// Process-wide monotonically increasing WebSocket connection identifier so
 /// `parent_conn_id` never collides across tenants sharing a `PeerLinkPool`.
 pub(crate) static GLOBAL_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
@@ -1595,24 +1650,6 @@ impl WsInner {
             let this = self.clone();
             let last_pong = last_pong.clone();
             async move {
-                struct ForwardConnDropGuard {
-                    forwarder: Option<Arc<dyn crate::forward::ReplicaForwarder>>,
-                    conn_id: u64,
-                }
-                impl Drop for ForwardConnDropGuard {
-                    fn drop(&mut self) {
-                        if let Some(forwarder) = self.forwarder.take() {
-                            let conn_id = self.conn_id;
-                            tokio::spawn(async move {
-                                forwarder.notify_conn_dropped(conn_id).await;
-                            });
-                        }
-                    }
-                }
-                let _forward_drop = ForwardConnDropGuard {
-                    forwarder: this.forwarder.clone(),
-                    conn_id: id,
-                };
                 let mut guest = guest;
                 let connection = this.clone().connection_loop(
                     id,
@@ -1980,6 +2017,12 @@ impl WsInner {
         } else {
             conn::outbound_channel()
         };
+        let forward_tasks = Arc::new(Mutex::new(Vec::new()));
+        let mut forward_drop = ForwardConnDropGuard {
+            forwarder: self.forwarder.clone(),
+            conn_id: id,
+            tasks: forward_tasks.clone(),
+        };
         let mut subs = ConnSubs::default();
         let (forward_revoke_tx, mut forward_revoke_rx) = watch::channel(false);
         if let Some(forwarder) = self.forwarder.clone() {
@@ -1988,6 +2031,7 @@ impl WsInner {
                 conn_id: id,
                 client_ip: peer_ip,
                 revoke_tx: Arc::new(forward_revoke_tx),
+                tasks: forward_tasks,
             });
         }
         let credential_binding = admitted
@@ -2350,6 +2394,7 @@ impl WsInner {
         }
         read_connection.retire();
         drop(subs);
+        forward_drop.finish().await;
         reverse.close();
         drop(reverse_guard);
         drop(app_rx);

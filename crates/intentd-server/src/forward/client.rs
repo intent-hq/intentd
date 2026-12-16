@@ -587,7 +587,6 @@ impl ReplicaForwarder for ServerForwarder {
 
             let started = tokio::time::Instant::now();
             let call_deadline = started + self.default_timeout;
-            let grace_deadline = started + self.holder_gap_grace;
             let desktop = req.desktop.map(|d| ForwardedDesktopConnection {
                 client_id: d.client_id.0,
                 principal_id: d.principal_id,
@@ -595,7 +594,12 @@ impl ReplicaForwarder for ServerForwarder {
             });
 
             // At most 2 attempts: initial + 1 retry ONLY on pre-dispatch `NotHolder` (§13.3).
+            // Each attempt gets a fresh bounded holder-gap grace window, always clamped
+            // by the overall `call_deadline` so a slow first attempt never starves the
+            // single fresh-lookup retry on `NotHolder`.
             for attempt in 0..2 {
+                let grace_deadline =
+                    (tokio::time::Instant::now() + self.holder_gap_grace).min(call_deadline);
                 let target = match self
                     .resolve_with_grace(grace_deadline, call_deadline, attempt > 0)
                     .await

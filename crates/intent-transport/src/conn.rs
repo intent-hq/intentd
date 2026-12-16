@@ -380,6 +380,11 @@ pub(crate) struct ConnForwarder {
     /// Signalled with `true` when the holder rejects the caller's credential
     /// (`AuthRevoked`), causing the WebSocket loop to close with `1008`.
     pub(crate) revoke_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    /// In-flight forwarding tasks spawned for this connection. Shared with
+    /// `ws.rs` teardown so every task is aborted and awaited to completion
+    /// BEFORE `notify_conn_dropped` sweeps `PeerLink.pending` and emits
+    /// `ForwardKind::ParentConnDropped`.
+    pub(crate) tasks: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
 }
 
 /// Runtime subscription registry for a single connection. Dropping it (on
@@ -413,10 +418,6 @@ pub(crate) struct ConnSubs {
     /// app binding, its close signal, and the sessions this connection
     /// opened (ended when it drops).
     pub(crate) app: crate::app_conn::AppConn,
-    /// In-flight replica-to-holder forwarding tasks spawned by this connection.
-    /// Aborted on connection drop so pre-send work (holder lookup, peer dial,
-    /// outbound queue wait) is cancelled before `ParentConnDropped` cleanup runs.
-    forward_tasks: Vec<JoinHandle<()>>,
     /// When `Some`, every slow-path RPC task spawned by [`process_frame`] is
     /// owned by this `ConnSubs` and aborted on drop. Used by
     /// [`crate::WsApiServer::dispatch_forwarded_unary`] so cancelling a
@@ -430,9 +431,6 @@ pub(crate) struct ConnSubs {
 impl Drop for ConnSubs {
     fn drop(&mut self) {
         for task in &self.fences {
-            task.abort();
-        }
-        for task in &self.forward_tasks {
             task.abort();
         }
         if let Some(tasks) = &self.owned_rpc_tasks {
@@ -866,8 +864,8 @@ pub(crate) async fn process_captured_frame(
                         is_tcp: crate::context::is_tcp_connection(),
                         client_ip: conn_fwd.client_ip,
                     };
-                    subs.forward_tasks.retain(|h| !h.is_finished());
-                    subs.forward_tasks.push(tokio::spawn(async move {
+                    let tasks = conn_fwd.tasks.clone();
+                    let handle = tokio::spawn(async move {
                         let _request_guard = request_guard;
                         match conn_fwd.forwarder.forward_unary(req).await {
                             crate::forward::ForwardUnaryOutcome::Response(Some(frame)) => {
@@ -881,7 +879,12 @@ pub(crate) async fn process_captured_frame(
                                 conn_fwd.revoke_tx.send_replace(true);
                             }
                         }
-                    }));
+                    });
+                    let mut guard = tasks
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.retain(|h| !h.is_finished());
+                    guard.push(handle);
                     return true;
                 }
             }
