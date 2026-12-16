@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.484] - 2026-12-16
+
+### 🚀 Features
+
+- *(notes)* Add note.move RPC and ws.note.move workspace tool ([#4516](https://github.com/intent-hq/intentd/pull/4516))
+
+
 ## [0.11.483] - 2026-12-16
 
 ### 🚀 Features
