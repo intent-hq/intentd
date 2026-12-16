@@ -24,7 +24,7 @@ and keep headings unique and descriptive. -->
 
 ## Experimental downloadable desktop views
 
-On Intent Web, Settings → Advanced → Labs shows Bench only when the site operator has deployed it. Enabling it grants that build full app access in this browser. Save work and reload to apply changes. Changed code needs fresh approval. Older versions may differ.
+On Intent Web, open Settings → Advanced → Labs. If the Bench installer appears, paste https://github.com/intent-hq/intent-bench or choose a trusted intent-view.zip. ZIP contents stay in this browser. Verify the source before approving full app access. GitHub installs check for updates when Labs opens. Changed code needs approval. Save work and reload after changes. Removing a browser install reveals any site-provided build. Older versions may differ.
 
 On desktops with Settings → Labs → Show custom views, if a repository field
 is present, paste a trusted public GitHub repository URL, review the release
