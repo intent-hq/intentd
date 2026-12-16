@@ -280,7 +280,8 @@ impl PermissionRegistry {
     ///
     /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
     pub fn resolve(&self, request_id: &str, outcome: PermissionOutcome) -> bool {
-        match self.inner.lock().unwrap().remove(request_id) {
+        let pending = self.inner.lock().unwrap().remove(request_id);
+        match pending {
             Some(pending) => pending.sender.send(outcome).is_ok(),
             None => false,
         }

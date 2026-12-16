@@ -1000,7 +1000,8 @@ impl MultiTenantListener {
         for task in accept_tasks {
             let _ = task.await;
         }
-        if let Some(sock) = self.local_socket.lock().await.take() {
+        let sock = self.local_socket.lock().await.take();
+        if let Some(sock) = sock {
             sock.stop().await;
         }
         let drained: Vec<MountedTenant> = {

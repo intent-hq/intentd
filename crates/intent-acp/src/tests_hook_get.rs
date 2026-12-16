@@ -34,7 +34,8 @@ impl WorkspaceApi for HookApi {
 
     fn hook_get(&self, _ws: WorkspaceId, hook_id: HookId) -> BoxFuture<'_, Result<Value>> {
         let n = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Some((after, next)) = self.swap.lock().unwrap().clone() {
+        let swap = self.swap.lock().unwrap().clone();
+        if let Some((after, next)) = swap {
             if n > after {
                 *self.code.lock().unwrap() = next;
             }

@@ -563,13 +563,13 @@ async fn monitor_output_fresh_window_regex_priority_rearm_and_eof() {
     let mgr = h.services.script_manager();
     let pty = tokio::time::timeout(LIVENESS, async {
         loop {
-            if let Some(p) = mgr
+            let pty = mgr
                 .scripts
                 .lock()
                 .unwrap()
                 .get(&(h.ws.clone(), id.clone()))
-                .and_then(|m| m.pty_id)
-            {
+                .and_then(|m| m.pty_id);
+            if let Some(p) = pty {
                 break p;
             }
             tokio::task::yield_now().await;
@@ -1183,13 +1183,13 @@ async fn monitor_storage_failure_retries_reserved_trigger_without_duplicate_or_t
     mgr.parks.monitor_clock = Some(clock.clone());
     let pty = tokio::time::timeout(LIVENESS, async {
         loop {
-            if let Some(p) = mgr
+            let pty = mgr
                 .scripts
                 .lock()
                 .unwrap()
                 .get(&(h.ws.clone(), id.clone()))
-                .and_then(|m| m.pty_id)
-            {
+                .and_then(|m| m.pty_id);
+            if let Some(p) = pty {
                 break p;
             }
             tokio::task::yield_now().await;

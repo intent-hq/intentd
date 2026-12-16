@@ -57,7 +57,8 @@ static CACHE: Mutex<Option<TlsCertificate>> = Mutex::new(None);
 ///
 /// Panics if the in-memory certificate cache mutex is poisoned (a prior panic while holding the lock).
 pub fn ensure_tls_certificate(data_dir: &Path) -> Result<TlsCertificate> {
-    if let Some(cert) = CACHE.lock().expect("tls cache poisoned").clone() {
+    let cached = CACHE.lock().expect("tls cache poisoned").clone();
+    if let Some(cert) = cached {
         return Ok(cert);
     }
     let cert = load_or_generate_cert(data_dir)?;

@@ -174,8 +174,11 @@ impl FlightGuard {
     pub(crate) fn finish(self, result: SharedStatusResult) {
         self.flight.result.send_replace(Some(result));
         #[cfg(test)]
-        if let Some(probe) = self.flights.after_publish_probe.lock().unwrap().clone() {
-            probe();
+        {
+            let probe = self.flights.after_publish_probe.lock().unwrap().clone();
+            if let Some(probe) = probe {
+                probe();
+            }
         }
     }
 }

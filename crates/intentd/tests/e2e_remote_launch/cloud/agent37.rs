@@ -187,7 +187,8 @@ impl Host for LocalHost {
                     machines.groups.push(fresh);
                 }
                 Event::Deleted(id) => {
-                    if let Some(machine) = self.machines().by_id.remove(&id) {
+                    let machine = self.machines().by_id.remove(&id);
+                    if let Some(machine) = machine {
                         machine.group.terminate(stop_grace());
                     }
                 }

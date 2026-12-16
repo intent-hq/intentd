@@ -1861,7 +1861,8 @@ impl HookServicesExt for Services {
     /// Stop `hook_id`'s run in flight in this process, if any; it records
     /// nothing more (its hook was cancelled or deleted).
     fn abort_hook_run(&self, hook_id: &HookId) {
-        if let Some(stop) = self.runtime().hook_tasks.lock().unwrap().remove(hook_id) {
+        let stop = self.runtime().hook_tasks.lock().unwrap().remove(hook_id);
+        if let Some(stop) = stop {
             stop.notify_one();
         }
     }

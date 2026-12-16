@@ -419,7 +419,8 @@ fn observe_exit(session: &PtySession) -> Option<PtyExit> {
     if let Some(exit) = cached.as_ref() {
         return Some(exit.clone());
     }
-    let exit = match session.child.lock().unwrap().try_wait() {
+    let status = session.child.lock().unwrap().try_wait();
+    let exit = match status {
         Ok(Some(status)) => PtyExit {
             exit_code: status.exit_code(),
             success: status.success(),
@@ -1040,7 +1041,8 @@ impl PtyHost {
     ///
     /// Panics if a per-session mutex is poisoned (a prior panic while holding the lock).
     pub fn is_alive(&self, id: PtyId) -> bool {
-        match self.sessions.lock().unwrap().get(&id).cloned() {
+        let session = self.sessions.lock().unwrap().get(&id).cloned();
+        match session {
             Some(session) => matches!(session.child.lock().unwrap().try_wait(), Ok(None)),
             None => false,
         }
@@ -1719,12 +1721,14 @@ fn finish_io(session: &PtySession) {
         session.slave.lock().unwrap().take();
         session.master.lock().unwrap().take();
     }
-    if let Some(handle) = session.reader.lock().unwrap().take() {
+    let reader = session.reader.lock().unwrap().take();
+    if let Some(handle) = reader {
         let _ = handle.join();
     }
     session.slave.lock().unwrap().take();
     session.master.lock().unwrap().take();
-    if let Some(handle) = session.watcher.lock().unwrap().take() {
+    let watcher = session.watcher.lock().unwrap().take();
+    if let Some(handle) = watcher {
         let _ = handle.join();
     }
     let _ = observe_exit(session);

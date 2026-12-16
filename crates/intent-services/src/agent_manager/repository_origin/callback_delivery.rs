@@ -581,7 +581,8 @@ pub(in crate::agent_manager) enum SessionDelivery {
 pub(in crate::agent_manager) async fn deliver_captured(
     delivery: Option<SessionDelivery>,
 ) -> Option<RepositoryPromptInput> {
-    let mut delivery = match delivery? {
+    let delivery = delivery?;
+    let mut delivery = match delivery {
         SessionDelivery::Callback(delivery) => delivery,
         SessionDelivery::Prompt(captured) => return Some(captured),
     };

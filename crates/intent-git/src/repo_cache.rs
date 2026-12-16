@@ -2893,7 +2893,8 @@ mod tests {
         let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
         let finished_tx = std::sync::Mutex::new(Some(finished_tx));
         let callback: ProgressChunkFn = Arc::new(move |_| {
-            if let Some(tx) = entered_tx.lock().unwrap().take() {
+            let entered = entered_tx.lock().unwrap().take();
+            if let Some(tx) = entered {
                 tx.send(()).unwrap();
                 release_rx.lock().unwrap().recv().unwrap();
                 finished_tx

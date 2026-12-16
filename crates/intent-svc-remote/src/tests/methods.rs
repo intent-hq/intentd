@@ -1368,9 +1368,11 @@ async fn during_a_restart_bind(action: DuringBind) {
     hooked.before_claim = crate::connector::BeforePublish(Some(Arc::new(
         move |_: &Arc<crate::connector::Shared>| {
             // Hold only the first bind, between its route and its claim.
-            if let Some(entered) = entered_tx.lock().unwrap().take() {
+            let entered = entered_tx.lock().unwrap().take();
+            if let Some(entered) = entered {
                 let _ = entered.send(());
-                if let Some(release) = release_rx.lock().unwrap().take() {
+                let release = release_rx.lock().unwrap().take();
+                if let Some(release) = release {
                     // Hand this worker's other tasks off before blocking.
                     tokio::task::block_in_place(|| {
                         let _ = release.recv();

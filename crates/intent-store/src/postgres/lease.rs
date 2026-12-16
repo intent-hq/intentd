@@ -1092,7 +1092,8 @@ impl TenantLeaseKeeper {
     /// As [`Store::release_tenant_lease`](crate::Store::release_tenant_lease).
     pub async fn release(&self) -> Result<bool> {
         if self.fence.is_fenced() {
-            if let Some(keeper) = self.keeper.lock().await.take() {
+            let keeper = self.keeper.lock().await.take();
+            if let Some(keeper) = keeper {
                 drop(keeper.stop().await);
             }
         }

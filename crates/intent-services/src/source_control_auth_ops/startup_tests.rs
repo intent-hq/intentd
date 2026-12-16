@@ -600,7 +600,8 @@ impl intent_core::SecretStore for ParkedForgeDeleteStore {
         if account == self.park_delete_for {
             self.pause.pause_blocking();
             let result = self.inner.delete(account);
-            if let Some(tx) = self.done.lock().unwrap().take() {
+            let done = self.done.lock().unwrap().take();
+            if let Some(tx) = done {
                 let _ = tx.send(());
             }
             return result;

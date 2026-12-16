@@ -29,6 +29,10 @@ license = "Apache-2.0"
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 allow_attributes = "warn"
+# Rust 2021 keeps temporaries in match / if-let / while-let scrutinees alive for the
+# entire block, so taking a value out of a locked collection inline holds the mutex
+# across the body (deadlock hazard, intentd#4477). Bind the extracted value first.
+significant_drop_in_scrutinee = "warn"
 # PERMANENT: splitting hundreds of long functions is a risky mass refactor, not a warnings pass.
 too_many_lines = "allow"
 # PERMANENT: fixing means boxing futures broadly; a perf/architecture decision, out of scope.

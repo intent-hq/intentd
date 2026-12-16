@@ -900,7 +900,8 @@ async fn route(frame: LinkFrame, events: &mpsc::Sender<LinkEvent>, inner: &Arc<I
             request_id,
             outcome,
         } => {
-            if let Some(tx) = lock(&inner.pending).remove(&request_id) {
+            let tx = lock(&inner.pending).remove(&request_id);
+            if let Some(tx) = tx {
                 let _ = tx.send(outcome);
             }
             true
@@ -934,7 +935,8 @@ async fn route(frame: LinkFrame, events: &mpsc::Sender<LinkEvent>, inner: &Arc<I
             true
         }
         LinkFrame::CancelRequest { request_id } => {
-            if let Some(cancel) = lock(&inner.inbound).remove(&request_id) {
+            let cancel = lock(&inner.inbound).remove(&request_id);
+            if let Some(cancel) = cancel {
                 cancel.send_replace(true);
             }
             true

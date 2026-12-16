@@ -29,7 +29,8 @@ pub struct HomeLink {
 
 impl Drop for HomeLink {
     fn drop(&mut self) {
-        if let Some(grace) = lock(&self.grace).take() {
+        let grace = lock(&self.grace).take();
+        if let Some(grace) = grace {
             grace.abort();
         }
         for (_, warning) in lock(&self.warnings).drain() {
@@ -70,14 +71,16 @@ impl HomeLink {
 
     /// A link bound: no home of the machine is detached for the loss.
     pub fn bound(&self) {
-        if let Some(grace) = lock(&self.grace).take() {
+        let grace = lock(&self.grace).take();
+        if let Some(grace) = grace {
             grace.abort();
         }
     }
 
     /// A backup of `home_id` arrived: its streak is over.
     pub fn backed_up(&self, home_id: &HomeId) {
-        if let Some(warning) = lock(&self.warnings).remove(home_id) {
+        let warning = lock(&self.warnings).remove(home_id);
+        if let Some(warning) = warning {
             warning.abort();
         }
     }

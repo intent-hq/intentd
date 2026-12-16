@@ -275,7 +275,8 @@ impl FakeE2b {
         // The release mirror: public, no key.
         if let Some(asset) = path.strip_prefix("/manifests/") {
             let expected = format!("v{}/e2b-templates.json", env!("CARGO_PKG_VERSION"));
-            return match self.state().manifest.clone() {
+            let manifest = self.state().manifest.clone();
+            return match manifest {
                 Some(manifest) if asset == expected => json_reply(200, manifest),
                 _ => (404, "text/plain", b"Not Found".to_vec()),
             };
@@ -314,7 +315,8 @@ impl FakeE2b {
                     .trim_start_matches("/v2/sandboxes/")
                     .trim_end_matches("/connect")
                     .to_owned();
-                if let Some((status, body)) = self.state().connect_refusal.clone() {
+                let connect_refusal = self.state().connect_refusal.clone();
+                if let Some((status, body)) = connect_refusal {
                     return json_reply(status, body);
                 }
                 let (resumed, reply) = {
@@ -346,7 +348,8 @@ impl FakeE2b {
                     .trim_start_matches("/sandboxes/")
                     .trim_end_matches("/pause")
                     .to_owned();
-                if let Some((status, body)) = self.state().pause_refusal.clone() {
+                let pause_refusal = self.state().pause_refusal.clone();
+                if let Some((status, body)) = pause_refusal {
                     return json_reply(status, body);
                 }
                 {

@@ -575,7 +575,8 @@ impl CapturedReview {
 
     /// As [`Self::read`], also naming the stage that refused.
     pub(crate) async fn read_staged(self, services: &Services) -> Result<ReadOutcome, ReadRefusal> {
-        match self.resolve_staged(services).await? {
+        let resolved = self.resolve_staged(services).await?;
+        match resolved {
             ResolvedReview::Unsupported => Ok(ReadOutcome::Unsupported),
             ResolvedReview::Github(repo) => Ok(ReadOutcome::Github(repo)),
             ResolvedReview::Managed(prepared) => {

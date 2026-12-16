@@ -500,7 +500,7 @@ impl RuntimePort for RuntimeFeature {
     ) -> BoxFuture<'a, Result<serde_json::Value>> {
         Box::pin(async move {
             svc.require_member(&workspace_id).await?;
-            if let Some(row) = svc
+            let row = svc
                 .script_manager()
                 .machine_runs()
                 .and_then(|runs| runs.monitor_in(&workspace_id, &monitor_id))
@@ -508,8 +508,8 @@ impl RuntimePort for RuntimeFeature {
                     owner
                         .as_ref()
                         .is_none_or(|id| row["agentId"] == id.as_str())
-                })
-            {
+                });
+            if let Some(row) = row {
                 return Ok(row);
             }
             let row = svc

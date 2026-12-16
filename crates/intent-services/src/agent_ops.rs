@@ -9319,14 +9319,14 @@ impl Services {
     ) -> Result<Vec<crate::delete_grace::PendingDeleteClaim>> {
         let mut claims = Vec::new();
         for session in sessions {
-            if let Some(claim) = self
+            let claim = self
                 .pending_agent_deletes
                 .take_for_cascade(&crate::delete_grace::PendingDeleteSubject::Agent {
                     workspace_id: session.workspace_id.clone(),
                     agent_id: session.id.clone(),
                 })
-                .await?
-            {
+                .await?;
+            if let Some(claim) = claim {
                 claims.push(claim);
             }
         }
@@ -11701,15 +11701,18 @@ impl Services {
                 .lock()
                 .expect("agent queue registry poisoned");
             match guard.get_mut(&agent_id) {
-                Some(queue) => match queue.iter().position(|m| m.matches_submission(&message_id)) {
-                    Some(position) => {
-                        if let Some(gate) = gate.as_ref() {
-                            gate.check(&queue[position])?;
+                Some(queue) => {
+                    let position = queue.iter().position(|m| m.matches_submission(&message_id));
+                    match position {
+                        Some(position) => {
+                            if let Some(gate) = gate.as_ref() {
+                                gate.check(&queue[position])?;
+                            }
+                            Some(queue.remove(position).id)
                         }
-                        Some(queue.remove(position).id)
+                        None => None,
                     }
-                    None => None,
-                },
+                }
                 None => None,
             }
         };
@@ -18730,10 +18733,8 @@ impl Services {
             message_metadata,
             ..crate::agent_manager::TurnOptions::default()
         };
-        let result = match (
-            self.agent_manager(),
-            is_interrupt_priority(priority.as_deref()),
-        ) {
+        let manager = self.agent_manager();
+        let result = match (manager, is_interrupt_priority(priority.as_deref())) {
             (Some(manager), true) => {
                 manager
                     .interrupt_send_message(agent.clone(), workspace_id, message, None, options)
@@ -20473,11 +20474,11 @@ impl Services {
             .into_iter()
             .flatten()
         {
-            if let Some((position, entry)) = entries
+            let found = entries
                 .iter()
                 .enumerate()
-                .find(|(_, e)| e.matches_submission(id))
-            {
+                .find(|(_, e)| e.matches_submission(id));
+            if let Some((position, entry)) = found {
                 entry.validate_replay_author(id, metadata)?;
                 return Ok(Some((entry.clone(), position)));
             }
@@ -20555,11 +20556,11 @@ impl Services {
             .lock()
             .expect("agent queue registry poisoned");
         let queue = guard.entry(agent_id.clone()).or_default();
-        if let Some((position, existing)) = queue
+        let existing = queue
             .iter()
             .enumerate()
-            .find(|(_, queued)| queued.matches_submission(&id))
-        {
+            .find(|(_, queued)| queued.matches_submission(&id));
+        if let Some((position, existing)) = existing {
             return (existing.clone(), position);
         }
         // An acknowledged submission may be retried while its row is
@@ -21684,11 +21685,14 @@ impl Services {
                 .lock()
                 .expect("agent queue registry poisoned");
             match queues.get_mut(agent_id) {
-                Some(queue) => match queue.iter().position(|m| m.matches_submission(&message_id)) {
-                    Some(idx) if queue[idx].ready_to_send() => (Some(queue.remove(idx)), true),
-                    Some(_) => (None, true),
-                    None => (None, false),
-                },
+                Some(queue) => {
+                    let position = queue.iter().position(|m| m.matches_submission(&message_id));
+                    match position {
+                        Some(idx) if queue[idx].ready_to_send() => (Some(queue.remove(idx)), true),
+                        Some(_) => (None, true),
+                        None => (None, false),
+                    }
+                }
                 None => (None, false),
             }
         };

@@ -1734,7 +1734,8 @@ impl Runner {
     /// End a running quick action (`oneShotCancel`); an unknown or finished
     /// id is ignored.
     pub(super) fn cancel_one_shot(&self, id: intent_core::node_link::LinkId) {
-        if let Some((_, cancel)) = lock(&self.inner.one_shots).remove(&id) {
+        let one_shot = lock(&self.inner.one_shots).remove(&id);
+        if let Some((_, cancel)) = one_shot {
             let _ = cancel.send(());
         }
     }
@@ -5356,7 +5357,8 @@ impl Runner {
         let state = lock(&self.inner.state);
         if let Some(agent) = state.agents.get(agent_id).cloned() {
             drop(state);
-            if let Some(stop) = lock(&agent.stop).take() {
+            let stop = lock(&agent.stop).take();
+            if let Some(stop) = stop {
                 let _ = stop.send(());
             }
             return StopWait::Pending {
@@ -5378,7 +5380,8 @@ impl Runner {
     fn stop_for_shutdown(&self, agent_id: &AgentId) {
         let agent = lock(&self.inner.state).agents.get(agent_id).cloned();
         if let Some(agent) = agent {
-            if let Some(stop) = lock(&agent.stop).take() {
+            let stop = lock(&agent.stop).take();
+            if let Some(stop) = stop {
                 agent
                     .shutdown_stop
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5793,7 +5796,8 @@ async fn run_turn(
         return ("cancelled".to_owned(), None);
     }
     // Set before the agent is ready, so the first turn takes it.
-    if let Some(catalog) = lock(&agent.skills_catalog).take() {
+    let catalog = lock(&agent.skills_catalog).take();
+    if let Some(catalog) = catalog {
         match serde_json::from_value(serde_json::json!({ "type": "text", "text": catalog })) {
             Ok(block) => blocks.insert(0, block),
             Err(error) => {

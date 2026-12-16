@@ -431,12 +431,14 @@ impl AppsState {
     )]
     fn prompt_timeout(&self) -> Duration {
         #[cfg(test)]
-        if let Some(d) = *self
-            .prompt_timeout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
-            return d;
+            let override_timeout = *self
+                .prompt_timeout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(d) = override_timeout {
+                return d;
+            }
         }
         privileged::PROMPT_TIMEOUT
     }

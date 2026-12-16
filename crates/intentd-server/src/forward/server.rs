@@ -195,11 +195,11 @@ pub async fn drive_forward_peer<S>(
                             }
                         }
                         ForwardKind::Cancel => {
-                            if let Some(entry) = inflight
+                            let entry = inflight
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .remove(&envelope.stream_id)
-                            {
+                                .remove(&envelope.stream_id);
+                            if let Some(entry) = entry {
                                 entry.abort.abort();
                             }
                         }

@@ -198,7 +198,8 @@ impl ExecutorLinks {
         code: u16,
         reason: &'static str,
     ) {
-        if let Some(mut entry) = self.current.lock().await.remove(credential_id) {
+        let entry = self.current.lock().await.remove(credential_id);
+        if let Some(mut entry) = entry {
             entry.close_with(code, reason);
         }
     }

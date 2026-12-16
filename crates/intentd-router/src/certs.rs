@@ -126,13 +126,13 @@ impl TenantCertManager {
     /// # Errors
     /// Propagates Postgres, keyring, or certificate generation errors.
     pub async fn ensure_tenant_cert(&self, tenant: &str) -> Result<CachedTenantCert> {
-        if let Some(cached) = self
+        let cached = self
             .cache
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(tenant)
-            .cloned()
-        {
+            .cloned();
+        if let Some(cached) = cached {
             return Ok(cached);
         }
 
@@ -170,13 +170,13 @@ impl TenantCertManager {
         &self,
         tenant: &str,
     ) -> Result<Arc<rustls::ServerConfig>> {
-        if let Some(cached) = self
+        let cached = self
             .cache
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(tenant)
-            .cloned()
-        {
+            .cloned();
+        if let Some(cached) = cached {
             return Ok(cached.server_config);
         }
 
@@ -190,12 +190,12 @@ impl TenantCertManager {
     }
 
     fn resolve_single_tenant_file(&self, dir: &Path) -> Result<CachedTenantCert> {
-        if let Some(cached) = self
+        let cached = self
             .single_tenant_file_cert
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
+            .clone();
+        if let Some(cached) = cached {
             return Ok(cached);
         }
         let tls = load_or_generate_cert(dir)?;

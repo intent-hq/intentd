@@ -17,7 +17,8 @@ impl GitlabWriteObserver for Observer {
         if self.deny {
             return Err(Error::AdmissionRetired);
         }
-        if let Some((store, expected)) = self.before.lock().unwrap().take() {
+        let before = self.before.lock().unwrap().take();
+        if let Some((store, expected)) = before {
             assert_eq!(store.load(SECRET_ACCOUNT).unwrap(), Some(expected));
         }
         if let Some(pause) = &self.pause {

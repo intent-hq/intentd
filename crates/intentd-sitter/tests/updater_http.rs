@@ -675,7 +675,8 @@ fn serve_release_with_archive_hook(
             } else if path == exact_checksum_path {
                 ("200 OK", checksum.clone())
             } else if path == archive_path || path == exact_archive_path {
-                if let Some(hook) = hook.lock().unwrap().take() {
+                let hook = hook.lock().unwrap().take();
+                if let Some(hook) = hook {
                     hook();
                 }
                 ("200 OK", archive.clone())

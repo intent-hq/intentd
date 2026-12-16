@@ -708,15 +708,15 @@ pub(crate) fn capture(
                     "checkout provider must be gitlab".into(),
                 ));
             }
-            let (lease, original) = match admit_lease(
+            let admitted = admit_lease(
                 &r,
                 original.ok_or_else(unavailable)?,
                 q.instance_base_url.as_deref(),
                 None,
                 &[],
             )
-            .await?
-            {
+            .await?;
+            let (lease, original) = match admitted {
                 Ok(value) => value,
                 Err(reason) => {
                     r.public()?;
@@ -1181,7 +1181,8 @@ async fn load_project(
 ) -> Result<std::result::Result<Project, intent_sourcecontrol::Error>> {
     let (owner, name) = split_project(path)?;
     connection.with_project_current(path, &mut || Ok(()))?;
-    if let Some(project) = lease.projects.lock().map_err(denied)?.get(path).cloned() {
+    let cached = lease.projects.lock().map_err(denied)?.get(path).cloned();
+    if let Some(project) = cached {
         return Ok(Ok(project));
     }
     let provider = match connection.provider() {

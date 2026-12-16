@@ -124,13 +124,13 @@ impl ProjectState {
     }
 
     fn deny_resource(&self, target: &ReviewTarget) {
-        if let Some(resource) = self
+        let resource = self
             .resources
             .lock()
             .unwrap()
             .get(target)
-            .and_then(Weak::upgrade)
-        {
+            .and_then(Weak::upgrade);
+        if let Some(resource) = resource {
             resource.deny();
         }
         // A pending list may not have created the item's slot yet.
@@ -233,37 +233,37 @@ impl ConnectionObservations {
     /// Apply only already-attributed evidence to existing live metadata. There
     /// is no tombstone for projects with no pending or retained observations.
     pub(crate) fn deny_project(&self, repository: &RepositoryTarget) {
-        if let Some(project) = self
+        let project = self
             .projects
             .lock()
             .unwrap()
             .get(repository)
-            .and_then(Weak::upgrade)
-        {
+            .and_then(Weak::upgrade);
+        if let Some(project) = project {
             project.scope.deny();
         }
     }
 
     pub(crate) fn deny_resource(&self, target: &ReviewTarget) {
-        if let Some(project) = self
+        let project = self
             .projects
             .lock()
             .unwrap()
             .get(&target.repository)
-            .and_then(Weak::upgrade)
-        {
+            .and_then(Weak::upgrade);
+        if let Some(project) = project {
             project.deny_resource(target);
         }
     }
 
     pub(crate) fn deny_list(&self, repository: &RepositoryTarget, kind: RepositoryResourceKind) {
-        if let Some(project) = self
+        let project = self
             .projects
             .lock()
             .unwrap()
             .get(repository)
-            .and_then(Weak::upgrade)
-        {
+            .and_then(Weak::upgrade);
+        if let Some(project) = project {
             project.list(kind).deny();
         }
     }

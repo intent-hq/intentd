@@ -529,7 +529,8 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
             Some(tenant) = replica_closed.recv() => {
                 // Also sent once a replica's watcher stopped (it claimed the
                 // tenant, or stopped): only a replica still listed stops.
-                if let Some(at) = replicas.iter().position(|replica| replica.tenant() == tenant) {
+                let at = replicas.iter().position(|replica| replica.tenant() == tenant);
+                if let Some(at) = at {
                     tracing::warn!(tenant, "the tenant is closed: this replica stops serving it");
                     #[cfg(unix)]
                     if let Some(listeners) = &listeners {

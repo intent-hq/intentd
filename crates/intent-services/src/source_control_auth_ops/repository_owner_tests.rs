@@ -141,7 +141,8 @@ impl Server {
                         )
                     } else if path == "/oauth/token" {
                         if request.contains("grant_type=refresh_token") {
-                            if let Some(directory) = control.directory.lock().unwrap().clone() {
+                            let directory = control.directory.lock().unwrap().clone();
+                            if let Some(directory) = directory {
                                 assert!(
                                     matches!(
                                         directory.binding(),

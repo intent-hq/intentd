@@ -310,8 +310,8 @@ async fn run_poll_algorithm(
             std::future::poll_fn(move |cx| {
                 let result = std::future::Future::poll(sleep.as_mut(), cx);
                 if result.is_pending() {
-                    if let Some(pending) = secrets.github_poll_sleep_pending.lock().unwrap().take()
-                    {
+                    let pending = secrets.github_poll_sleep_pending.lock().unwrap().take();
+                    if let Some(pending) = pending {
                         let _ = pending.send(());
                     }
                 }

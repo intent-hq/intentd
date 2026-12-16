@@ -225,7 +225,8 @@ impl Attempt {
     async fn prepared(&self) -> Option<String> {
         let mut receiver = self.ready.subscribe();
         loop {
-            match receiver.borrow_and_update().clone() {
+            let status = receiver.borrow_and_update().clone();
+            match status {
                 PreparationStatus::Preparing => {}
                 PreparationStatus::Armed(deadline) => return Some(deadline),
                 PreparationStatus::Abandoned => return None,
@@ -685,7 +686,8 @@ impl OwnedPendingDeletes {
         &self,
         subject: PendingDeleteSubject,
     ) -> Result<PendingDeleteClaim> {
-        if let Some(claim) = self.take_for_cascade(&subject).await? {
+        let claim = self.take_for_cascade(&subject).await?;
+        if let Some(claim) = claim {
             return Ok(claim);
         }
         let guard = self

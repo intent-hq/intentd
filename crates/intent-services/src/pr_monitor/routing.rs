@@ -145,11 +145,11 @@ impl Services {
         let refuse = |stage: Stage, reason: RefusalReason| {
             source::refused_with(OPERATION, workspace, number, stage, reason)
         };
-        let prepared = match captured
+        let resolved = captured
             .resolve_staged(self)
             .await
-            .map_err(|refusal| source::refused_at(OPERATION, workspace, number, refusal))?
-        {
+            .map_err(|refusal| source::refused_at(OPERATION, workspace, number, refusal))?;
+        let prepared = match resolved {
             ResolvedReview::Unsupported => return Err(source::unsupported()),
             ResolvedReview::Github(repo) => {
                 return self
@@ -469,11 +469,11 @@ impl Services {
         number: u64,
         captured: CapturedReview,
     ) -> Result<Value> {
-        let prepared = match captured
+        let resolved = captured
             .resolve(self)
             .await
-            .map_err(|_| source::refused())?
-        {
+            .map_err(|_| source::refused())?;
+        let prepared = match resolved {
             ResolvedReview::Unsupported => return Err(source::unsupported()),
             ResolvedReview::Github(repo) => {
                 return self

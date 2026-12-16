@@ -642,7 +642,8 @@ async fn serve_conn(
         if id == "broken" {
             (502, json!({ "message": "Bad Gateway" }))
         } else {
-            match gists.lock().expect("gists").get(id).cloned() {
+            let gist = gists.lock().expect("gists").get(id).cloned();
+            match gist {
                 Some(g) => (200, g),
                 None => (404, json!({ "message": "Not Found" })),
             }

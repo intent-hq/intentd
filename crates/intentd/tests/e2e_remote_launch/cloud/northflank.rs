@@ -372,7 +372,8 @@ impl FakeNorthflank {
                 state.groups.push(group);
             }
             ("DELETE", ["projects", _, "services", id]) => {
-                if let Some(service) = self.state().services.remove(*id) {
+                let service = self.state().services.remove(*id);
+                if let Some(service) = service {
                     service.group.terminate(stop_grace());
                 }
             }

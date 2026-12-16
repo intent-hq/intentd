@@ -4037,19 +4037,20 @@ async fn serve(
                         shared.setup_output(output).await;
                     }
                     LinkEvent::Frame(LinkFrame::SkillsReply(reply)) => {
-                        if let Some(waiter) = lock(&shared.skills_waiters).remove(&reply.query_id) {
+                        let waiter = lock(&shared.skills_waiters).remove(&reply.query_id);
+                        if let Some(waiter) = waiter {
                             let _ = waiter.send(reply.skills);
                         }
                     }
                     LinkEvent::Frame(LinkFrame::OneShotReply(reply)) => {
-                        if let Some(waiter) =
-                            lock(&shared.one_shot_waiters).remove(&reply.request_id)
-                        {
+                        let waiter = lock(&shared.one_shot_waiters).remove(&reply.request_id);
+                        if let Some(waiter) = waiter {
                             let _ = waiter.send(reply);
                         }
                     }
                     LinkEvent::Frame(LinkFrame::HomeOpenReply(reply)) => {
-                        if let Some(waiter) = lock(&shared.home_waiters).remove(&reply.request_id) {
+                        let waiter = lock(&shared.home_waiters).remove(&reply.request_id);
+                        if let Some(waiter) = waiter {
                             let _ = waiter.send(crate::link::homes::HomeReply::Open(reply));
                         }
                     }
@@ -4060,9 +4061,8 @@ async fn serve(
                         shared.terminals.exited(&exited);
                     }
                     LinkEvent::Frame(LinkFrame::HomeCallReply(reply)) => {
-                        if let Some(waiter) =
-                            lock(&shared.home_call_waiters).remove(&reply.request_id)
-                        {
+                        let waiter = lock(&shared.home_call_waiters).remove(&reply.request_id);
+                        if let Some(waiter) = waiter {
                             let _ = waiter.send(reply);
                         }
                     }
@@ -4083,52 +4083,50 @@ async fn serve(
                         });
                     }
                     LinkEvent::Frame(LinkFrame::HomePushReply(reply)) => {
-                        if let Some(waiter) = lock(&shared.home_waiters).remove(&reply.request_id) {
+                        let waiter = lock(&shared.home_waiters).remove(&reply.request_id);
+                        if let Some(waiter) = waiter {
                             let _ = waiter.send(crate::link::homes::HomeReply::Push(reply));
                         }
                     }
                     LinkEvent::Frame(LinkFrame::CheckoutReadReply(reply)) => {
-                        if let Some(waiter) =
-                            lock(&shared.checkout_waiters).remove(&reply.request_id)
-                        {
+                        let waiter = lock(&shared.checkout_waiters).remove(&reply.request_id);
+                        if let Some(waiter) = waiter {
                             let _ = waiter.send(reply);
                         }
                     }
                     LinkEvent::Frame(LinkFrame::PushWipReply(reply)) => {
-                        if let Some(waiter) = lock(&shared.push_waiters).remove(&reply.request_id) {
+                        let waiter = lock(&shared.push_waiters).remove(&reply.request_id);
+                        if let Some(waiter) = waiter {
                             let _ = waiter.send(reply);
                         }
                     }
                     LinkEvent::Frame(LinkFrame::SetupRetryReply(reply)) => {
-                        if let Some(waiter) =
-                            lock(&shared.setup_retry_waiters).remove(&reply.request_id)
-                        {
+                        let waiter = lock(&shared.setup_retry_waiters).remove(&reply.request_id);
+                        if let Some(waiter) = waiter {
                             let _ = waiter.send(reply);
                         }
                     }
                     LinkEvent::Frame(LinkFrame::NodeInviteReply(reply)) => {
-                        if let Some(waiter) =
-                            lock(&shared.node_invite_waiters).remove(&reply.request_id)
-                        {
+                        let waiter = lock(&shared.node_invite_waiters).remove(&reply.request_id);
+                        if let Some(waiter) = waiter {
                             let _ = waiter.send(reply);
                         }
                     }
                     LinkEvent::Frame(LinkFrame::WorkerStopReply(reply)) => {
-                        if let Some(waiter) =
-                            lock(&shared.worker_stop_waiters).remove(&reply.request_id)
-                        {
+                        let waiter = lock(&shared.worker_stop_waiters).remove(&reply.request_id);
+                        if let Some(waiter) = waiter {
                             let _ = waiter.send(reply);
                         }
                     }
                     LinkEvent::Frame(LinkFrame::SteerReply(reply)) => {
-                        if let Some(waiter) = lock(&shared.steer_waiters).remove(&reply.request_id)
-                        {
+                        let waiter = lock(&shared.steer_waiters).remove(&reply.request_id);
+                        if let Some(waiter) = waiter {
                             let _ = waiter.send(reply);
                         }
                     }
                     LinkEvent::Frame(LinkFrame::SecretReply(reply)) => {
-                        if let Some(waiter) = lock(&shared.secret_waiters).remove(&reply.request_id)
-                        {
+                        let waiter = lock(&shared.secret_waiters).remove(&reply.request_id);
+                        if let Some(waiter) = waiter {
                             let _ = waiter.send(reply);
                         }
                     }

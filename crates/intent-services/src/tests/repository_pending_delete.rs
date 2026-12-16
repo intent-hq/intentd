@@ -193,7 +193,8 @@ impl DeletionGates {
         }
     }
     pub(crate) fn worker_finished(&self, key: &str) {
-        if let Some(done) = self.0.lock().unwrap().worker_finished.remove(key) {
+        let done = self.0.lock().unwrap().worker_finished.remove(key);
+        if let Some(done) = done {
             done.notify_one();
         }
     }
@@ -207,7 +208,8 @@ impl DeletionGates {
         done
     }
     pub(crate) fn finished(&self, key: &str) {
-        if let Some(done) = self.0.lock().unwrap().finished.remove(key) {
+        let done = self.0.lock().unwrap().finished.remove(key);
+        if let Some(done) = done {
             done.notify_one();
         }
     }
