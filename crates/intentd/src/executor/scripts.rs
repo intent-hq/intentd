@@ -97,6 +97,35 @@ pub(super) fn panic_reaps_for_test(agent_id: &AgentId) {
     lock(&PANIC_REAPS).insert(agent_id.clone().into());
 }
 
+#[cfg(test)]
+static SPAWN_PAUSES: std::sync::LazyLock<
+    Mutex<HashMap<CheckoutOwner, Arc<intentd_test_support::PausePoint>>>,
+> = std::sync::LazyLock::new(Mutex::default);
+#[cfg(test)]
+static KILL_PAUSES: std::sync::LazyLock<
+    Mutex<HashMap<CheckoutOwner, Arc<intentd_test_support::PausePoint>>>,
+> = std::sync::LazyLock::new(Mutex::default);
+
+/// Pause `agent_id`'s next script spawn after `pty.spawn` and before recording
+/// it in `running` (test seam).
+#[cfg(test)]
+pub(super) fn pause_next_spawn_for_test(
+    agent_id: &AgentId,
+    pause: Arc<intentd_test_support::PausePoint>,
+) {
+    lock(&SPAWN_PAUSES).insert(agent_id.clone().into(), pause);
+}
+
+/// Pause `agent_id`'s next script kill after `pty.kill` and before signalling
+/// completion (test seam).
+#[cfg(test)]
+pub(super) fn pause_next_kill_for_test(
+    agent_id: &AgentId,
+    pause: Arc<intentd_test_support::PausePoint>,
+) {
+    lock(&KILL_PAUSES).insert(agent_id.clone().into(), pause);
+}
+
 /// A process is named by its owner (an agent or a home), script and spawn.
 type Key = (CheckoutOwner, String, String);
 
@@ -343,6 +372,13 @@ impl ScriptProcesses {
                 return;
             }
         };
+        #[cfg(test)]
+        {
+            let pause = lock(&SPAWN_PAUSES).remove(&key.0);
+            if let Some(pause) = pause {
+                pause.pause().await;
+            }
+        }
         let (reaped_tx, reaped) = tokio::sync::watch::channel(false);
         let (cancelled_while_spawning, pending_settled) = {
             let mut running = lock(&self.running);
@@ -356,7 +392,7 @@ impl ScriptProcesses {
                     pty_id,
                     generation,
                     mode: command.mode,
-                    reaped,
+                    reaped: reaped.clone(),
                 },
             );
             match entry {
@@ -370,11 +406,26 @@ impl ScriptProcesses {
         };
         // A stop or shutdown that began while the process was spawning may
         // have taken its running list before this process was recorded: end
-        // it here, so none outlives the stop. Its reaper reports the exit and
-        // signals `pending_settled`.
-        if cancelled_while_spawning || self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
+        // it here, so none outlives the stop. Any stop waiting on the pending
+        // entry settles only once BOTH this late kill and the reaper succeed.
+        let late_kill = if cancelled_while_spawning
+            || self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
         {
-            drop(self.kill(&key, pty_id, generation));
+            Some(self.kill(&key, pty_id, generation))
+        } else {
+            None
+        };
+        if let Some(settled_tx) = pending_settled {
+            let mut kill_done = late_kill.expect("cancelled spawn starts a kill");
+            let mut reaped_rx = reaped;
+            // caller-binding: allow — node-local settlement of a spawn cancelled in flight
+            tokio::spawn(async move {
+                let kill_ok = kill_done.wait_for(|done| *done).await.is_ok();
+                let reap_ok = kill_ok && reaped_rx.wait_for(|done| *done).await.is_ok();
+                if reap_ok {
+                    settled_tx.send_replace(true);
+                }
+            });
         }
         let _ = link
             .send(&LinkFrame::ScriptStarted(ScriptStarted {
@@ -388,8 +439,7 @@ impl ScriptProcesses {
         let link = link.clone();
         // caller-binding: allow — node-local script process supervision; the node has no service layer
         tokio::spawn(async move {
-            this.reap(link, key, pty_id, stream, reaped_tx, pending_settled)
-                .await;
+            this.reap(link, key, pty_id, stream, reaped_tx).await;
         });
     }
 
@@ -401,7 +451,6 @@ impl ScriptProcesses {
         pty_id: PtyId,
         stream: Arc<Mutex<OutputStream>>,
         reaped: tokio::sync::watch::Sender<bool>,
-        pending_settled: Option<tokio::sync::watch::Sender<bool>>,
     ) {
         #[cfg(test)]
         if lock(&HELD_REAPS).contains(&key.0) {
@@ -429,9 +478,6 @@ impl ScriptProcesses {
         // The process is gone and recorded: a stop waiting on it goes ahead
         // without waiting for the output flush or the link.
         reaped.send_replace(true);
-        if let Some(settled) = pending_settled {
-            settled.send_replace(true);
-        }
         // Output loss is always reported, and before the exit.
         finish_output(&link, &stream).await;
         let frame = match exit {
@@ -523,6 +569,13 @@ impl ScriptProcesses {
                 "test: the kill panicked"
             );
             pty.kill(pty_id).await;
+            #[cfg(test)]
+            {
+                let pause = lock(&KILL_PAUSES).remove(&guard.key.0);
+                if let Some(pause) = pause {
+                    pause.pause().await;
+                }
+            }
             guard.finished.send_replace(true);
         });
         done
@@ -590,6 +643,15 @@ impl ScriptProcesses {
             &process.script_id,
             &process.spawn_id,
         ))
+    }
+
+    /// Whether a reserved start for `agent_id` / `spawn_id` has been marked
+    /// cancelled while pending.
+    #[cfg(test)]
+    pub(super) fn is_pending_cancelled_for_test(&self, agent_id: &AgentId, spawn_id: &str) -> bool {
+        lock(&self.pending)
+            .get(&key(&agent_id.clone().into(), "s1", spawn_id))
+            .is_some_and(|entry| entry.cancelled)
     }
 
     /// Kill every process of `agent_id`. Returns whether each was reaped

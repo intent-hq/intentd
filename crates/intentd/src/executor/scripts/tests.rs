@@ -699,3 +699,125 @@ async fn stop_agent_and_stop_binding_cancel_reserved_starts() {
     let new_seen = until_exited(&mut f.head, "p-new-gen").await;
     assert_eq!(new_seen.exited.unwrap().exit_code, Some(0));
 }
+
+/// A stop that cancels a reserved start while its spawn is already in flight
+/// must wait until the late kill's teardown finishes — even after the reaper
+/// has already removed the process from `running` — and must propagate a
+/// panicked late kill as an unsuccessful stop.
+#[tokio::test]
+async fn stop_agent_waits_for_late_kill_on_inflight_spawn_and_propagates_failure() {
+    let mut f = fixture().await;
+    let agent = AgentId::from("a-inflight-kill-held");
+    let spawn_pause = intentd_test_support::PausePoint::new("inflight script spawn");
+    let kill_pause = intentd_test_support::PausePoint::new("late kill teardown held");
+    pause_next_spawn_for_test(&agent, spawn_pause.clone());
+    pause_next_kill_for_test(&agent, kill_pause.clone());
+
+    let cmd = start(&agent, "p1", "sleep 60");
+    f.scripts.reserve(&cmd, GEN);
+
+    let scripts_start = f.scripts.clone();
+    let link_start = f.link.clone();
+    let co = checkout(&f).to_path_buf();
+    let start_task = tokio::spawn(async move {
+        scripts_start.start(&link_start, GEN, Some(&co), cmd).await;
+    });
+    spawn_pause.wait_reached().await;
+
+    // `start_kills` runs while `spawning` is true and before `running` or
+    // `kills` has an entry, so it waits only on the pending settlement watch.
+    let scripts_stop = f.scripts.clone();
+    let agent_stop = agent.clone();
+    let stop_task = tokio::spawn(async move { scripts_stop.stop_agent(&agent_stop).await });
+    let deadline = tokio::time::Instant::now() + wait();
+    while !f.scripts.is_pending_cancelled_for_test(&agent, "p1") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stop_agent did not cancel the in-flight pending start"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // Release the spawn: `start` records the process, starts the late kill
+    // (which removes the PTY session and pauses before finishing teardown),
+    // and spawns the reaper.
+    spawn_pause.release();
+    start_task.await.unwrap();
+    kill_pause.wait_reached().await;
+
+    // Wait for the reaper to finish removing the process from `running`,
+    // proving the reaper completed ahead of the held late kill.
+    let proc_ref = process(&agent, "p1");
+    let deadline = tokio::time::Instant::now() + wait();
+    while f.scripts.is_running(&proc_ref) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "reaper did not remove the process while kill teardown was held"
+        );
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !stop_task.is_finished(),
+        "stop_agent settled before the late kill's teardown finished"
+    );
+
+    kill_pause.release();
+    let reaped = tokio::time::timeout(wait(), stop_task)
+        .await
+        .expect("stop_agent hung after late kill released")
+        .unwrap();
+    assert!(reaped, "stop_agent must succeed once late kill finishes");
+    let seen = until_exited(&mut f.head, "p1").await;
+    assert!(seen.exited.is_some());
+
+    // Now verify that a panicked late kill during an in-flight spawn reports
+    // an unsuccessful stop (`false`) rather than claiming success.
+    let fail_agent = AgentId::from("a-inflight-kill-panics");
+    let spawn_pause = intentd_test_support::PausePoint::new("inflight script spawn panic");
+    pause_next_spawn_for_test(&fail_agent, spawn_pause.clone());
+    panic_next_kill_for_test(&fail_agent);
+
+    let cmd = start(&fail_agent, "p2", "sleep 60");
+    f.scripts.reserve(&cmd, GEN);
+
+    let scripts_start = f.scripts.clone();
+    let link_start = f.link.clone();
+    let co = checkout(&f).to_path_buf();
+    let start_task = tokio::spawn(async move {
+        scripts_start.start(&link_start, GEN, Some(&co), cmd).await;
+    });
+    spawn_pause.wait_reached().await;
+
+    let scripts_stop = f.scripts.clone();
+    let agent_stop = fail_agent.clone();
+    let stop_task = tokio::spawn(async move { scripts_stop.stop_agent(&agent_stop).await });
+    let deadline = tokio::time::Instant::now() + wait();
+    while !f.scripts.is_pending_cancelled_for_test(&fail_agent, "p2") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stop_agent did not cancel the in-flight pending start"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    spawn_pause.release();
+    start_task.await.unwrap();
+    let reaped = tokio::time::timeout(wait(), stop_task)
+        .await
+        .expect("stop_agent hung after panicked late kill")
+        .unwrap();
+    assert!(
+        !reaped,
+        "a panicked late kill during an in-flight spawn must report failure"
+    );
+
+    // Clean up the still-running process with a retry stop.
+    assert!(
+        tokio::time::timeout(wait(), f.scripts.stop_agent(&fail_agent))
+            .await
+            .expect("retry stop_agent hung")
+    );
+}
