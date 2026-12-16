@@ -19,6 +19,7 @@ struct Executor {
     hold_end: std::sync::atomic::AtomicBool,
     end_pause: Arc<intentd_test_support::PausePoint>,
     result: Mutex<Option<Value>>,
+    prepare_capabilities: Mutex<Option<Value>>,
 }
 impl AgentReverseDispatch for Executor {
     fn desktop_candidates(&self, principal: &PrincipalId) -> Vec<DesktopConnection> {
@@ -91,7 +92,11 @@ impl AgentReverseDispatch for Executor {
             }
             Ok(match params["operation"].as_str().unwrap() {
                 "prepare" => {
-                    json!({"computerId":if connection.client_id.as_str()=="primary" {"physical"} else {"second-physical"},"computerName":connection.client_id,"platform":"macos"})
+                    let mut reply = json!({"computerId":if connection.client_id.as_str()=="primary" {"physical"} else {"second-physical"},"computerName":connection.client_id,"platform":"macos"});
+                    if let Some(caps) = self.prepare_capabilities.lock().unwrap().clone() {
+                        reply["capabilities"] = caps;
+                    }
+                    reply
                 }
                 "startControl" => {
                     json!({"ready":true,"sessionId":params["sessionId"],"computerId":params["computerId"]})
@@ -101,7 +106,7 @@ impl AgentReverseDispatch for Executor {
                 "prepareCommand" => {
                     json!({"commandId":params["commandId"],"sequence":params["sequence"],"deadlineId":"ticket","expiresInMs":10000})
                 }
-                "execute" => {
+                "execute" | "executeCommand" => {
                     json!({"commandId":params["commandId"],"sequence":params["sequence"],"result":self.result.lock().unwrap().clone().unwrap_or(json!({"ok":true}))})
                 }
                 other => panic!("unexpected operation {other}"),
@@ -201,6 +206,7 @@ impl Harness {
             hold_end: std::sync::atomic::AtomicBool::default(),
             end_pause: intentd_test_support::PausePoint::new("desktop endControl"),
             result: Mutex::new(None),
+            prepare_capabilities: Mutex::new(None),
         });
         let settings =
             Arc::new(crate::SettingsRegistry::load(tmp.path.with_extension("toml")).unwrap());
@@ -2157,4 +2163,127 @@ async fn target_mismatch_reaches_the_agent_and_keeps_control_active() {
         .await
         .is_err());
     assert_eq!(h.services.desktop.state(&h.agent), DesktopState::Inactive);
+}
+
+#[tokio::test]
+async fn fast_executor_uses_single_rtt_execute_command_inline_jpeg_batch_and_ax_actions() {
+    let h = Harness::new().await;
+    *h.executor.prepare_capabilities.lock().unwrap() = Some(json!({
+        "executeCommand": true,
+        "batch": true,
+        "inlineScreenshot": true,
+        "uiTree": true,
+        "semanticActions": true,
+        "warmCapture": true
+    }));
+    h.remember().await;
+    h.agent("startControl", json!({})).await.unwrap();
+
+    // Screenshot applies fast inline JPEG defaults and uses 1-RTT executeCommand.
+    let inline_shot = json!({
+        "capturedAt": "2026-12-16T00:00:00Z",
+        "layoutId": "l1",
+        "displays": [{
+            "displayId": "screen",
+            "width": 3456,
+            "height": 2234,
+            "originX": 0,
+            "originY": 0,
+            "scaleFactor": 2.0,
+            "imageWidth": 1280,
+            "imageHeight": 827,
+            "mimeType": "image/jpeg",
+            "data": "ZmFrZWpwZWc="
+        }],
+        "windows": [],
+        "telemetry": { "totalMs": 18, "captureMs": 6, "encodeMs": 10 }
+    });
+    *h.executor.result.lock().unwrap() = Some(inline_shot.clone());
+    let shot = h.agent("screenshot", json!({})).await.unwrap();
+    assert_eq!(shot["displays"][0]["mimeType"], "image/jpeg");
+    assert_eq!(shot["displays"][0]["data"], "ZmFrZWpwZWc=");
+    assert!(shot["telemetry"]["validateMs"].is_number());
+    assert!(shot["telemetry"]["rpcMs"].is_number());
+
+    // Batch dispatches with 30s TTL and validates trailing inline screenshot.
+    *h.executor.result.lock().unwrap() = Some(json!({
+        "ok": true,
+        "completedSteps": 2,
+        "screenshot": inline_shot
+    }));
+    let batch = h
+        .agent(
+            "batch",
+            json!({
+                "layoutId": "l1",
+                "captureAfter": true,
+                "steps": [
+                    {"kind": "click", "x": 100, "y": 200, "imageWidth": 1280, "imageHeight": 827},
+                    {"kind": "type", "text": "hello"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch["ok"], true);
+    assert_eq!(batch["completedSteps"], 2);
+
+    // uiTree and semantic AX actions validate cleanly.
+    *h.executor.result.lock().unwrap() = Some(json!({
+        "windowId": "win-1",
+        "appName": "Safari",
+        "title": "Docs",
+        "capturedAt": "2026-12-16T00:00:00Z",
+        "nodes": [{
+            "elementId": "el-1",
+            "role": "AXButton",
+            "title": "Save",
+            "enabled": true,
+            "depth": 1,
+            "actions": ["AXPress"]
+        }],
+        "truncated": false
+    }));
+    let tree = h.agent("uiTree", json!({"maxDepth": 5})).await.unwrap();
+    assert_eq!(tree["nodes"][0]["elementId"], "el-1");
+
+    *h.executor.result.lock().unwrap() = Some(json!({"ok": true, "method": "ax"}));
+    assert_eq!(
+        h.agent("clickElement", json!({"elementId": "el-1"}))
+            .await
+            .unwrap(),
+        json!({"ok": true, "method": "ax"})
+    );
+
+    *h.executor.result.lock().unwrap() = Some(json!({"ok": true}));
+    assert_eq!(
+        h.agent("setValue", json!({"elementId": "el-1", "value": "hi"}))
+            .await
+            .unwrap(),
+        json!({"ok": true})
+    );
+    assert_eq!(
+        h.agent("pressMenu", json!({"path": ["File", "Save"]}))
+            .await
+            .unwrap(),
+        json!({"ok": true})
+    );
+
+    let calls = h.executor.calls.lock().unwrap().clone();
+    assert!(
+        !calls.iter().any(|c| c["operation"] == "prepareCommand"),
+        "fast executor must use 1-RTT executeCommand without prepareCommand"
+    );
+    let exec_cmds: Vec<_> = calls
+        .iter()
+        .filter(|c| c["operation"] == "executeCommand")
+        .collect();
+    assert_eq!(exec_cmds.len(), 6);
+    assert_eq!(exec_cmds[0]["ttlMs"], 10000);
+    assert_eq!(exec_cmds[0]["action"]["format"], "jpeg");
+    assert_eq!(exec_cmds[0]["action"]["maxEdge"], 1280);
+    assert_eq!(exec_cmds[0]["action"]["inline"], true);
+    assert_eq!(exec_cmds[0]["action"]["saveAsset"], false);
+    assert_eq!(exec_cmds[1]["ttlMs"], 30000);
+    assert_eq!(exec_cmds[1]["action"]["captureOptions"]["format"], "jpeg");
 }

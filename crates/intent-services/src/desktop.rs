@@ -3,8 +3,8 @@
 use super::Services;
 use base64::Engine;
 use intent_core::desktop::{
-    DesktopConnection, DesktopError, DesktopResult, DesktopState, PENDING_HINT, RELEASE_HINT,
-    STOP_HINT,
+    DesktopConnection, DesktopError, DesktopExecutorCapabilities, DesktopResult, DesktopState,
+    PENDING_HINT, RELEASE_HINT, STOP_HINT,
 };
 use intent_core::events::{
     DESKTOP_PERMISSION_CHANGED, DESKTOP_PERMISSION_REQUESTED, DESKTOP_PERMISSION_RESOLVED,
@@ -44,6 +44,11 @@ struct Binding {
     connection: DesktopConnection,
     computer_id: String,
     computer_name: String,
+    #[serde(default, skip_serializing_if = "is_default_capabilities")]
+    capabilities: DesktopExecutorCapabilities,
+}
+fn is_default_capabilities(caps: &DesktopExecutorCapabilities) -> bool {
+    *caps == DesktopExecutorCapabilities::default()
 }
 #[derive(Clone)]
 struct Live {
@@ -303,6 +308,7 @@ impl Runtime {
                 },
                 computer_id: "routing-fixture".into(),
                 computer_name: "Routing fixture".into(),
+                capabilities: DesktopExecutorCapabilities::default(),
             },
             phase: Phase::Active {
                 session_id: id(),
@@ -531,10 +537,37 @@ impl Services {
             .await
     }
     async fn desktop_validate(&self, binding: &Binding) -> DesktopResult<()> {
-        let (principal, _) = self
-            .desktop_owner(&binding.workspace_id, &binding.agent_id)
-            .await?;
-        let target = self.driving_client_target(&binding.workspace_id).await?;
+        self.require_member(&binding.workspace_id).await?;
+        let (session, workspace, owner, target) = tokio::try_join!(
+            async {
+                self.store
+                    .get_agent_session_summary(&binding.agent_id)
+                    .await
+                    .map_err(DesktopError::from)
+            },
+            async {
+                self.store
+                    .get_workspace(&binding.workspace_id)
+                    .await
+                    .map_err(DesktopError::from)
+            },
+            async {
+                self.store
+                    .get_workspace_owner_principal_id(&binding.workspace_id)
+                    .await
+                    .map_err(DesktopError::from)
+            },
+            async {
+                self.driving_client_target(&binding.workspace_id)
+                    .await
+                    .map_err(DesktopError::from)
+            },
+        )?;
+        if session.workspace_id != binding.workspace_id {
+            return Err(error("not-found", "Desktop agent not found"));
+        }
+        let principal =
+            owner.ok_or_else(|| error("forbidden", "Workspace has no owning principal"))?;
         let target = if matches!(target, intent_core::ReverseTarget::Default) {
             intent_core::ReverseTarget::Client(binding.connection.client_id.clone())
         } else {
@@ -551,10 +584,6 @@ impl Services {
                 "Workspace primary desktop changed",
             ));
         }
-        let session = self
-            .store
-            .get_agent_session_summary(&binding.agent_id)
-            .await?;
         if matches!(
             session.status,
             intent_core::AgentStatus::Completed
@@ -564,7 +593,7 @@ impl Services {
         {
             return Err(error("desktop-not-active", "Agent has terminated"));
         }
-        if self.desktop_workspace_closed(&binding.workspace_id).await {
+        if workspace.archived || workspace.is_retired() {
             return Err(error("desktop-not-active", "Workspace is archived"));
         }
         Ok(())
@@ -600,6 +629,7 @@ impl Services {
             connection,
             computer_id: String::new(),
             computer_name: String::new(),
+            capabilities: DesktopExecutorCapabilities::default(),
         };
         let mut params = binding.params("prepare");
         params.as_object_mut().unwrap().remove("computerId");
@@ -612,6 +642,12 @@ impl Services {
         }
         binding.computer_id = string(&prepared, "computerId")?.into();
         binding.computer_name = string(&prepared, "computerName")?.into();
+        if let Some(caps) = prepared.get("capabilities").filter(|v| v.is_object()) {
+            if let Ok(parsed) = serde_json::from_value::<DesktopExecutorCapabilities>(caps.clone())
+            {
+                binding.capabilities = parsed;
+            }
+        }
         self.desktop_validate(&binding).await?;
         Ok(binding)
     }
@@ -895,13 +931,15 @@ impl Services {
         &self,
         _workspace: &WorkspaceId,
         agent: &AgentId,
-        action: Value,
+        mut action: Value,
     ) -> DesktopResult<Value> {
+        let validate_started = Instant::now();
         let live = self
             .desktop
             .get(agent)
             .ok_or_else(|| error("desktop-not-active", "Desktop control is not active"))?;
         self.desktop_validate(&live.binding).await?;
+        let validate_ms = validate_started.elapsed().as_secs_f64() * 1000.0;
         #[cfg(test)]
         {
             let barrier = self.desktop.action_barrier.lock().unwrap().take();
@@ -909,53 +947,70 @@ impl Services {
                 pause.pause().await;
             }
         }
+        let caps = &live.binding.capabilities;
+        if caps.inline_screenshot {
+            apply_fast_screenshot_defaults(&mut action);
+        }
+        let is_batch = action["kind"] == "batch";
+        let ttl_ms: u64 = if is_batch { 30_000 } else { 10_000 };
         let (session_id, sequence) = self.desktop.reserve_command(&live)?;
         let start = tokio::time::Instant::now();
-        let deadline = start + Duration::from_secs(10);
+        let deadline = start + Duration::from_millis(ttl_ms);
         let command_id = id();
-        let mut prepare = live.binding.params("prepareCommand");
-        prepare["sessionId"] = session_id.clone().into();
-        prepare["commandId"] = command_id.clone().into();
-        prepare["sequence"] = sequence.into();
         let result_action = action.clone();
-        prepare["action"] = action;
-        let ticket =
-            tokio::time::timeout_at(deadline, self.desktop_reverse(&live.binding, prepare))
-                .await
-                .map_err(|_| {
-                    let mut e = error(
-                        "desktop-command-expired",
-                        "Desktop command preparation timed out",
-                    );
-                    e.execution = Some("not_started".into());
-                    e
-                })??;
-        if ticket["commandId"] != command_id
-            || ticket["sequence"] != sequence
-            || ticket["expiresInMs"] != 10000
-        {
-            return Err(error("desktop-execution-failed", "Invalid command ticket"));
-        }
-        self.desktop_validate(&live.binding).await?;
-        if !matches!(self.desktop.state(agent), DesktopState::Active { session_id: ref current,.. } if current == &session_id)
-        {
-            return Err(error("desktop-not-active", "Desktop session ended"));
-        }
-        let mut execute = live.binding.params("execute");
-        execute["sessionId"] = session_id.clone().into();
-        execute["commandId"] = command_id.clone().into();
-        execute["sequence"] = sequence.into();
-        execute["deadlineId"] = string(&ticket, "deadlineId")?.into();
-        if tokio::time::Instant::now() >= deadline {
-            return Err(error(
-                "desktop-command-expired",
-                "Desktop action budget expired before execution",
-            ));
-        }
-        let response =
-            tokio::time::timeout_at(deadline, self.desktop_reverse(&live.binding, execute)).await;
+        let rpc_started = Instant::now();
+        let response = if caps.execute_command {
+            let mut exec_cmd = live.binding.params("executeCommand");
+            exec_cmd["sessionId"] = session_id.clone().into();
+            exec_cmd["commandId"] = command_id.clone().into();
+            exec_cmd["sequence"] = sequence.into();
+            exec_cmd["ttlMs"] = ttl_ms.into();
+            exec_cmd["action"] = action;
+            tokio::time::timeout_at(deadline, self.desktop_reverse(&live.binding, exec_cmd)).await
+        } else {
+            let mut prepare = live.binding.params("prepareCommand");
+            prepare["sessionId"] = session_id.clone().into();
+            prepare["commandId"] = command_id.clone().into();
+            prepare["sequence"] = sequence.into();
+            prepare["action"] = action;
+            let ticket =
+                tokio::time::timeout_at(deadline, self.desktop_reverse(&live.binding, prepare))
+                    .await
+                    .map_err(|_| {
+                        let mut e = error(
+                            "desktop-command-expired",
+                            "Desktop command preparation timed out",
+                        );
+                        e.execution = Some("not_started".into());
+                        e
+                    })??;
+            if ticket["commandId"] != command_id
+                || ticket["sequence"] != sequence
+                || ticket["expiresInMs"] != 10000
+            {
+                return Err(error("desktop-execution-failed", "Invalid command ticket"));
+            }
+            self.desktop_validate(&live.binding).await?;
+            if !matches!(self.desktop.state(agent), DesktopState::Active { session_id: ref current,.. } if current == &session_id)
+            {
+                return Err(error("desktop-not-active", "Desktop session ended"));
+            }
+            let mut execute = live.binding.params("execute");
+            execute["sessionId"] = session_id.clone().into();
+            execute["commandId"] = command_id.clone().into();
+            execute["sequence"] = sequence.into();
+            execute["deadlineId"] = string(&ticket, "deadlineId")?.into();
+            if tokio::time::Instant::now() >= deadline {
+                return Err(error(
+                    "desktop-command-expired",
+                    "Desktop action budget expired before execution",
+                ));
+            }
+            tokio::time::timeout_at(deadline, self.desktop_reverse(&live.binding, execute)).await
+        };
+        let rpc_ms = rpc_started.elapsed().as_secs_f64() * 1000.0;
         let result = match response {
-            Ok(Ok(response))
+            Ok(Ok(mut response))
                 if response["commandId"] == command_id && response["sequence"] == sequence =>
             {
                 validate_result(
@@ -963,7 +1018,28 @@ impl Services {
                     &result_action,
                     &live.binding.workspace_id,
                 )
-                .map(|()| response["result"].clone())
+                .map(|()| {
+                    let top_telemetry = response
+                        .get_mut("telemetry")
+                        .and_then(Value::as_object_mut)
+                        .map(|t| {
+                            t.insert("validateMs".into(), json!(validate_ms.round()));
+                            t.insert("rpcMs".into(), json!(rpc_ms.round()));
+                            Value::Object(t.clone())
+                        });
+                    if let Some(telemetry) = top_telemetry {
+                        if let Some(obj) = response["result"].as_object_mut() {
+                            obj.insert("telemetry".to_string(), telemetry);
+                        }
+                    } else if let Some(telemetry) = response["result"]
+                        .get_mut("telemetry")
+                        .and_then(Value::as_object_mut)
+                    {
+                        telemetry.insert("validateMs".into(), json!(validate_ms.round()));
+                        telemetry.insert("rpcMs".into(), json!(rpc_ms.round()));
+                    }
+                    response["result"].clone()
+                })
             }
             Ok(Err(e)) => Err(e),
             _ => {
@@ -1938,83 +2014,342 @@ impl Services {
     }
 }
 
+fn apply_fast_screenshot_defaults_obj(obj: &mut serde_json::Map<String, Value>) {
+    let inline = obj.get("inline").and_then(Value::as_bool).unwrap_or(true);
+    obj.entry("inline".to_string())
+        .or_insert(Value::Bool(inline));
+    if inline {
+        let format = obj
+            .get("format")
+            .and_then(Value::as_str)
+            .unwrap_or("jpeg")
+            .to_string();
+        obj.entry("format".to_string())
+            .or_insert_with(|| Value::String(format.clone()));
+        if format == "jpeg" {
+            obj.entry("quality".to_string()).or_insert(json!(78));
+        }
+        obj.entry("maxEdge".to_string()).or_insert(json!(1280));
+        obj.entry("saveAsset".to_string())
+            .or_insert(Value::Bool(false));
+    }
+}
+
+fn apply_fast_screenshot_defaults(action: &mut Value) {
+    let Some(obj) = action.as_object_mut() else {
+        return;
+    };
+    match obj.get("kind").and_then(Value::as_str) {
+        Some("screenshot") => apply_fast_screenshot_defaults_obj(obj),
+        Some("batch") => {
+            if let Some(steps) = obj.get_mut("steps").and_then(Value::as_array_mut) {
+                for step in steps {
+                    if step["kind"] == "screenshot" {
+                        if let Some(step_obj) = step.as_object_mut() {
+                            apply_fast_screenshot_defaults_obj(step_obj);
+                        }
+                    }
+                }
+            }
+            if obj.get("captureAfter").and_then(Value::as_bool) == Some(true) {
+                let entry = obj
+                    .entry("captureOptions".to_string())
+                    .or_insert_with(|| json!({}));
+                if let Some(opts) = entry.as_object_mut() {
+                    apply_fast_screenshot_defaults_obj(opts);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn validate_telemetry(v: &Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    let allowed = [
+        "totalMs",
+        "validateMs",
+        "rpcMs",
+        "captureMs",
+        "encodeMs",
+        "inputMs",
+        "assetMs",
+    ];
+    obj.keys().all(|k| allowed.contains(&k.as_str()))
+        && obj
+            .values()
+            .all(|val| val.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0))
+}
+
+fn validate_screenshot_result(
+    result: &Value,
+    action: &Value,
+    workspace: &WorkspaceId,
+) -> Result<(), ()> {
+    let Some(obj) = result.as_object() else {
+        return Err(());
+    };
+    let allowed_top = [
+        "capturedAt",
+        "layoutId",
+        "displays",
+        "frontmost",
+        "windows",
+        "telemetry",
+    ];
+    if obj.keys().any(|k| !allowed_top.contains(&k.as_str()))
+        || (result.get("frontmost").is_some() && result.get("windows").is_none())
+        || string(result, "layoutId").is_err()
+        || !result["capturedAt"].as_str().is_some_and(|s| {
+            chrono::DateTime::parse_from_rfc3339(s).is_ok_and(|t| t.offset().local_minus_utc() == 0)
+        })
+        || result
+            .get("telemetry")
+            .is_some_and(|t| !validate_telemetry(t))
+    {
+        return Err(());
+    }
+    let displays = result["displays"].as_array().ok_or(())?;
+    if displays.len() != 1
+        || action
+            .get("layoutId")
+            .is_some_and(|layout| layout != &result["layoutId"])
+        || action
+            .get("displayId")
+            .is_some_and(|id| id != &displays[0]["displayId"])
+    {
+        return Err(());
+    }
+    let display = &displays[0];
+    let Some(dobj) = display.as_object() else {
+        return Err(());
+    };
+    let allowed_display = [
+        "displayId",
+        "width",
+        "height",
+        "originX",
+        "originY",
+        "scaleFactor",
+        "mimeType",
+        "assetId",
+        "url",
+        "data",
+        "imageWidth",
+        "imageHeight",
+        "cropOffset",
+    ];
+    if dobj.keys().any(|k| !allowed_display.contains(&k.as_str()))
+        || string(display, "displayId").is_err()
+        || !["width", "height"]
+            .iter()
+            .all(|key| display[key].as_u64().is_some_and(|n| n > 0))
+        || !["originX", "originY"]
+            .iter()
+            .all(|key| display[key].as_i64().is_some())
+        || !display["scaleFactor"]
+            .as_f64()
+            .is_some_and(|n| n.is_finite() && n > 0.0)
+        || !matches!(
+            display["mimeType"].as_str(),
+            Some("image/png" | "image/jpeg")
+        )
+    {
+        return Err(());
+    }
+    let has_asset = dobj.contains_key("assetId") || dobj.contains_key("url");
+    let has_data = dobj.contains_key("data");
+    if !has_asset && !has_data {
+        return Err(());
+    }
+    if has_asset {
+        let asset = string(display, "assetId").map_err(|_| ())?;
+        if display["url"] != format!("workspace-asset://{workspace}/{asset}") {
+            return Err(());
+        }
+    }
+    if has_data && display["data"].as_str().is_none_or(str::is_empty) {
+        return Err(());
+    }
+    if dobj.contains_key("imageWidth") != dobj.contains_key("imageHeight") {
+        return Err(());
+    }
+    if dobj.contains_key("imageWidth")
+        && (display["imageWidth"].as_u64().is_none_or(|n| n == 0)
+            || display["imageHeight"].as_u64().is_none_or(|n| n == 0))
+    {
+        return Err(());
+    }
+    if let Some(offset) = dobj.get("cropOffset") {
+        let Some(omap) = offset.as_object() else {
+            return Err(());
+        };
+        if omap.len() != 2
+            || omap.get("x").and_then(Value::as_i64).is_none_or(|n| n < 0)
+            || omap.get("y").and_then(Value::as_i64).is_none_or(|n| n < 0)
+        {
+            return Err(());
+        }
+    }
+    if result.get("windows").is_some() {
+        validate_windows(result, display)?;
+    }
+    Ok(())
+}
+
+fn validate_ui_tree_result(result: &Value) -> Result<(), ()> {
+    let Some(obj) = result.as_object() else {
+        return Err(());
+    };
+    let allowed = [
+        "windowId",
+        "appName",
+        "title",
+        "capturedAt",
+        "nodes",
+        "truncated",
+        "telemetry",
+    ];
+    if obj.keys().any(|k| !allowed.contains(&k.as_str()))
+        || string(result, "windowId").is_err()
+        || string(result, "appName").is_err()
+        || result
+            .get("title")
+            .is_some_and(|v| v.as_str().is_none_or(str::is_empty))
+        || result["capturedAt"].as_str().is_none_or(str::is_empty)
+        || !result["truncated"].is_boolean()
+        || result
+            .get("telemetry")
+            .is_some_and(|t| !validate_telemetry(t))
+    {
+        return Err(());
+    }
+    let nodes = result["nodes"].as_array().ok_or(())?;
+    let node_allowed = [
+        "elementId",
+        "role",
+        "title",
+        "label",
+        "value",
+        "enabled",
+        "focused",
+        "bounds",
+        "actions",
+        "depth",
+    ];
+    for node in nodes {
+        let Some(nobj) = node.as_object() else {
+            return Err(());
+        };
+        if nobj.keys().any(|k| !node_allowed.contains(&k.as_str()))
+            || string(node, "elementId").is_err()
+            || string(node, "role").is_err()
+            || !node["enabled"].is_boolean()
+            || node["depth"].as_u64().is_none()
+        {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
 fn validate_result(result: &Value, action: &Value, workspace: &WorkspaceId) -> DesktopResult<()> {
     let invalid = || {
         let mut e = error("desktop-execution-failed", "Invalid native desktop result");
         e.execution = Some("unknown".into());
         e
     };
-    let screenshot = action["kind"] == "screenshot";
-    let enumerate = action["kind"] == "listDisplay";
-    if !screenshot && !enumerate {
-        return if result == &json!({"ok":true}) {
-            Ok(())
-        } else {
-            Err(invalid())
-        };
-    }
-    // Screenshots carry window metadata (`windows`, optional `frontmost`);
-    // results from executors that predate it omit both.
-    let expected = if screenshot {
-        3 + usize::from(result.get("windows").is_some())
-            + usize::from(result.get("frontmost").is_some())
-    } else {
-        2
-    };
-    if result.as_object().is_none_or(|o| o.len() != expected)
-        || (result.get("frontmost").is_some() && result.get("windows").is_none())
-        || string(result, "layoutId").is_err()
-        || (screenshot
-            && !result["capturedAt"].as_str().is_some_and(|s| {
-                chrono::DateTime::parse_from_rfc3339(s)
-                    .is_ok_and(|t| t.offset().local_minus_utc() == 0)
-            }))
-    {
-        return Err(invalid());
-    }
-    let displays = result["displays"].as_array().ok_or_else(invalid)?;
-    if screenshot
-        && (displays.len() != 1
-            || action
-                .get("layoutId")
-                .is_some_and(|layout| layout != &result["layoutId"])
-            || action
-                .get("displayId")
-                .is_some_and(|id| id != &displays[0]["displayId"]))
-    {
-        return Err(invalid());
-    }
-    let mut ids = std::collections::HashSet::new();
-    for display in displays {
-        if display
-            .as_object()
-            .is_none_or(|o| o.len() != if screenshot { 9 } else { 6 })
-            || string(display, "displayId").is_err()
-            || !ids.insert(display["displayId"].as_str())
-            || !["width", "height"]
-                .iter()
-                .all(|key| display[key].as_u64().is_some_and(|n| n > 0))
-            || !["originX", "originY"]
-                .iter()
-                .all(|key| display[key].as_i64().is_some())
-            || !display["scaleFactor"]
-                .as_f64()
-                .is_some_and(|n| n.is_finite() && n > 0.0)
-            || (screenshot && display["mimeType"] != "image/png")
-        {
-            return Err(invalid());
+    match action["kind"].as_str() {
+        Some("screenshot") => {
+            validate_screenshot_result(result, action, workspace).map_err(|()| invalid())
         }
-        if screenshot {
-            let asset = string(display, "assetId").map_err(|_| invalid())?;
-            if display["url"] != format!("workspace-asset://{workspace}/{asset}") {
+        Some("listDisplay") => {
+            let expected = 2 + usize::from(result.get("telemetry").is_some());
+            if result.as_object().is_none_or(|o| o.len() != expected)
+                || string(result, "layoutId").is_err()
+                || result
+                    .get("telemetry")
+                    .is_some_and(|t| !validate_telemetry(t))
+            {
                 return Err(invalid());
             }
+            let displays = result["displays"].as_array().ok_or_else(invalid)?;
+            let mut ids = std::collections::HashSet::new();
+            for display in displays {
+                if display.as_object().is_none_or(|o| o.len() != 6)
+                    || string(display, "displayId").is_err()
+                    || !ids.insert(display["displayId"].as_str())
+                    || !["width", "height"]
+                        .iter()
+                        .all(|key| display[key].as_u64().is_some_and(|n| n > 0))
+                    || !["originX", "originY"]
+                        .iter()
+                        .all(|key| display[key].as_i64().is_some())
+                    || !display["scaleFactor"]
+                        .as_f64()
+                        .is_some_and(|n| n.is_finite() && n > 0.0)
+                {
+                    return Err(invalid());
+                }
+            }
+            Ok(())
+        }
+        Some("batch") => {
+            let Some(obj) = result.as_object() else {
+                return Err(invalid());
+            };
+            let allowed = ["ok", "completedSteps", "screenshot", "telemetry"];
+            if obj.keys().any(|k| !allowed.contains(&k.as_str()))
+                || result["ok"] != Value::Bool(true)
+                || result["completedSteps"].as_u64().is_none()
+                || result
+                    .get("telemetry")
+                    .is_some_and(|t| !validate_telemetry(t))
+            {
+                return Err(invalid());
+            }
+            if let Some(shot) = result.get("screenshot") {
+                let empty_action = json!({"kind": "screenshot"});
+                validate_screenshot_result(shot, &empty_action, workspace)
+                    .map_err(|()| invalid())?;
+            }
+            Ok(())
+        }
+        Some("uiTree") => validate_ui_tree_result(result).map_err(|()| invalid()),
+        Some("clickElement") => {
+            let Some(obj) = result.as_object() else {
+                return Err(invalid());
+            };
+            let allowed = ["ok", "method", "telemetry"];
+            if obj.keys().any(|k| !allowed.contains(&k.as_str()))
+                || result["ok"] != Value::Bool(true)
+                || !matches!(result["method"].as_str(), Some("ax" | "coordinate"))
+                || result
+                    .get("telemetry")
+                    .is_some_and(|t| !validate_telemetry(t))
+            {
+                return Err(invalid());
+            }
+            Ok(())
+        }
+        _ => {
+            let Some(obj) = result.as_object() else {
+                return Err(invalid());
+            };
+            let allowed = ["ok", "telemetry"];
+            if obj.keys().any(|k| !allowed.contains(&k.as_str()))
+                || result["ok"] != Value::Bool(true)
+                || result
+                    .get("telemetry")
+                    .is_some_and(|t| !validate_telemetry(t))
+            {
+                return Err(invalid());
+            }
+            Ok(())
         }
     }
-    if screenshot && result.get("windows").is_some() {
-        validate_windows(result, &displays[0]).map_err(|()| invalid())?;
-    }
-    Ok(())
 }
 
 /// Check screenshot window metadata against the documented shape: frames in

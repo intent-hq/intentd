@@ -110,6 +110,23 @@ pub fn new_connection_epoch() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// Additive fast-execution capabilities advertised by an executor during `prepare`.
+/// Older v1 executors omit this object and all fields default to `false`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "wire capability flags mirror protocol prepare.capabilities"
+)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DesktopExecutorCapabilities {
+    pub execute_command: bool,
+    pub batch: bool,
+    pub inline_screenshot: bool,
+    pub ui_tree: bool,
+    pub semantic_actions: bool,
+    pub warm_capture: bool,
+}
+
 /// An opaque incarnation, bound to admission and the latest hello. Never inferred
 /// from a logical hello ID. Transport verifies it again before each dispatch.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -140,17 +157,71 @@ pub enum DesktopState {
     },
 }
 
+/// Validate optional coordinate-scaling fields (`imageWidth`, `imageHeight`, `cropOffset`)
+/// on pointer actions. When either image dimension is provided, both must be finite > 0.
+fn validate_coord_scaling(object: &serde_json::Map<String, Value>) -> DesktopResult<()> {
+    let invalid = || DesktopError::new("invalid-params", "Invalid desktop action arguments");
+    let pos_finite = |v: &Value| v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0);
+    let nonneg_finite = |v: &Value| v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0);
+    let has_w = object.contains_key("imageWidth");
+    let has_h = object.contains_key("imageHeight");
+    if has_w != has_h {
+        return Err(invalid());
+    }
+    if has_w && (!pos_finite(&object["imageWidth"]) || !pos_finite(&object["imageHeight"])) {
+        return Err(invalid());
+    }
+    if let Some(offset) = object.get("cropOffset") {
+        let map = offset.as_object().ok_or_else(invalid)?;
+        if map.len() != 2
+            || !nonneg_finite(map.get("x").ok_or_else(invalid)?)
+            || !nonneg_finite(map.get("y").ok_or_else(invalid)?)
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 /// Validate the complete model action before any reverse request is sent.
 ///
 /// # Errors
 /// Returns invalid-params for unknown fields, identity overrides or invalid input.
 pub fn validate_action(kind: &str, args: &Value) -> DesktopResult<Value> {
+    validate_action_inner(kind, args, false, None)
+}
+
+fn validate_action_inner(
+    kind: &str,
+    args: &Value,
+    in_batch: bool,
+    inherited_layout_id: Option<&str>,
+) -> DesktopResult<Value> {
     let invalid = || DesktopError::new("invalid-params", "Invalid desktop action arguments");
     let object = args.as_object().ok_or_else(invalid)?;
     let allowed: &[&str] = match kind {
-        "startControl" | "endControl" | "listDisplay" => &[],
-        "screenshot" => &["displayId", "layoutId"],
-        "move" => &["displayId", "layoutId", "x", "y", "windowId"],
+        "startControl" | "endControl" | "listDisplay" if !in_batch => &[],
+        "screenshot" => &[
+            "displayId",
+            "layoutId",
+            "maxEdge",
+            "format",
+            "quality",
+            "inline",
+            "saveAsset",
+            "cropWindowId",
+            "region",
+        ],
+        "move" => &[
+            "displayId",
+            "layoutId",
+            "x",
+            "y",
+            "windowId",
+            "imageWidth",
+            "imageHeight",
+            "cropOffset",
+        ],
         "click" => &[
             "displayId",
             "layoutId",
@@ -159,6 +230,9 @@ pub fn validate_action(kind: &str, args: &Value) -> DesktopResult<Value> {
             "button",
             "clickCount",
             "windowId",
+            "imageWidth",
+            "imageHeight",
+            "cropOffset",
         ],
         "type" => &["text", "windowId"],
         "keypress" => &["key", "modifiers", "windowId"],
@@ -170,9 +244,44 @@ pub fn validate_action(kind: &str, args: &Value) -> DesktopResult<Value> {
             "deltaX",
             "deltaY",
             "windowId",
+            "imageWidth",
+            "imageHeight",
+            "cropOffset",
         ],
-        "drag" => &["displayId", "layoutId", "from", "to", "windowId"],
+        "drag" => &[
+            "displayId",
+            "layoutId",
+            "from",
+            "to",
+            "windowId",
+            "imageWidth",
+            "imageHeight",
+            "cropOffset",
+        ],
         "focusWindow" => &["windowId"],
+        "batch" if !in_batch => &[
+            "steps",
+            "layoutId",
+            "displayId",
+            "windowId",
+            "captureAfter",
+            "settleMs",
+            "captureOptions",
+        ],
+        "wait" if in_batch => &["ms"],
+        "waitForChange" if in_batch => {
+            &["timeoutMs", "settleMs", "displayId", "layoutId", "windowId"]
+        }
+        "uiTree" if !in_batch => &[
+            "windowId",
+            "maxDepth",
+            "maxNodes",
+            "interactiveOnly",
+            "query",
+        ],
+        "clickElement" => &["elementId", "windowId"],
+        "setValue" => &["elementId", "value", "windowId"],
+        "pressMenu" => &["path", "windowId"],
         _ => return Err(invalid()),
     };
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
@@ -191,8 +300,17 @@ pub fn validate_action(kind: &str, args: &Value) -> DesktopResult<Value> {
     if (object.contains_key("windowId") || kind == "focusWindow") && !nonempty("windowId") {
         return Err(invalid());
     }
-    if matches!(kind, "move" | "click" | "scroll" | "drag") && !nonempty("layoutId") {
+    if object.contains_key("cropWindowId") && !nonempty("cropWindowId") {
         return Err(invalid());
+    }
+    let effective_layout = args["layoutId"].as_str().or(inherited_layout_id);
+    if matches!(kind, "move" | "click" | "scroll" | "drag")
+        && effective_layout.is_none_or(str::is_empty)
+    {
+        return Err(invalid());
+    }
+    if matches!(kind, "move" | "click" | "scroll" | "drag") {
+        validate_coord_scaling(object)?;
     }
     if matches!(kind, "move" | "click" | "scroll")
         && (!coordinate(&args["x"]) || !coordinate(&args["y"]))
@@ -200,6 +318,42 @@ pub fn validate_action(kind: &str, args: &Value) -> DesktopResult<Value> {
         return Err(invalid());
     }
     match kind {
+        "screenshot" => {
+            if let Some(v) = object.get("maxEdge") {
+                if v.as_u64().is_none_or(|n| n > 8192) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(v) = object.get("format") {
+                if !matches!(v.as_str(), Some("jpeg" | "png")) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(v) = object.get("quality") {
+                if !v.as_u64().is_some_and(|n| (1..=100).contains(&n)) {
+                    return Err(invalid());
+                }
+            }
+            for flag in ["inline", "saveAsset"] {
+                if let Some(v) = object.get(flag) {
+                    if !v.is_boolean() {
+                        return Err(invalid());
+                    }
+                }
+            }
+            if let Some(region) = object.get("region") {
+                let map = region.as_object().ok_or_else(invalid)?;
+                let pos = |v: &Value| v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0);
+                if map.len() != 4
+                    || !coordinate(map.get("x").ok_or_else(invalid)?)
+                    || !coordinate(map.get("y").ok_or_else(invalid)?)
+                    || !pos(map.get("width").ok_or_else(invalid)?)
+                    || !pos(map.get("height").ok_or_else(invalid)?)
+                {
+                    return Err(invalid());
+                }
+            }
+        }
         "click" => {
             if object
                 .get("button")
@@ -270,6 +424,115 @@ pub fn validate_action(kind: &str, args: &Value) -> DesktopResult<Value> {
                 {
                     return Err(invalid());
                 }
+            }
+        }
+        "wait" => {
+            if !args["ms"]
+                .as_u64()
+                .is_some_and(|n| (10..=5_000).contains(&n))
+            {
+                return Err(invalid());
+            }
+        }
+        "waitForChange" => {
+            if let Some(v) = object.get("timeoutMs") {
+                if !v.as_u64().is_some_and(|n| (50..=5_000).contains(&n)) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(v) = object.get("settleMs") {
+                if v.as_u64().is_none_or(|n| n > 2_000) {
+                    return Err(invalid());
+                }
+            }
+        }
+        "batch" => {
+            let steps = object
+                .get("steps")
+                .and_then(Value::as_array)
+                .ok_or_else(invalid)?;
+            if steps.is_empty() || steps.len() > 32 {
+                return Err(invalid());
+            }
+            if let Some(v) = object.get("captureAfter") {
+                if !v.is_boolean() {
+                    return Err(invalid());
+                }
+            }
+            if let Some(v) = object.get("settleMs") {
+                if v.as_u64().is_none_or(|n| n > 2_000) {
+                    return Err(invalid());
+                }
+            }
+            let top_layout = args["layoutId"].as_str();
+            let mut validated_steps = Vec::with_capacity(steps.len());
+            for step in steps {
+                let mut map = step.as_object().ok_or_else(invalid)?.clone();
+                let step_kind = map
+                    .remove("kind")
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .ok_or_else(invalid)?;
+                let validated =
+                    validate_action_inner(&step_kind, &Value::Object(map), true, top_layout)?;
+                validated_steps.push(validated);
+            }
+            let mut action = object.clone();
+            if let Some(opts) = object.get("captureOptions") {
+                let mut validated_opts =
+                    validate_action_inner("screenshot", opts, false, top_layout)?;
+                if let Some(o) = validated_opts.as_object_mut() {
+                    o.remove("kind");
+                }
+                action.insert("captureOptions".into(), validated_opts);
+            }
+            action.insert("steps".into(), Value::Array(validated_steps));
+            action.insert("kind".into(), "batch".into());
+            return Ok(Value::Object(action));
+        }
+        "uiTree" => {
+            if let Some(v) = object.get("maxDepth") {
+                if !v.as_u64().is_some_and(|n| (1..=20).contains(&n)) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(v) = object.get("maxNodes") {
+                if !v.as_u64().is_some_and(|n| (1..=500).contains(&n)) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(v) = object.get("interactiveOnly") {
+                if !v.is_boolean() {
+                    return Err(invalid());
+                }
+            }
+            if let Some(v) = object.get("query") {
+                if v.as_str().is_none_or(|s| s.len() > 256) {
+                    return Err(invalid());
+                }
+            }
+        }
+        "clickElement" => {
+            if !nonempty("elementId") {
+                return Err(invalid());
+            }
+        }
+        "setValue" => {
+            if !nonempty("elementId") || args["value"].as_str().is_none_or(|s| s.len() > 16_384) {
+                return Err(invalid());
+            }
+        }
+        "pressMenu" => {
+            let path = object
+                .get("path")
+                .and_then(Value::as_array)
+                .ok_or_else(invalid)?;
+            if path.is_empty()
+                || path.len() > 8
+                || !path
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256))
+            {
+                return Err(invalid());
             }
         }
         _ => {}
@@ -510,6 +773,63 @@ mod tests {
             &json!({"displayId":"d","layoutId":"l","from":{"x":0,"y":1,"z":2},"to":{"x":1,"y":2}})
         )
         .is_err());
+    }
+    #[test]
+    fn validates_fast_screenshot_batch_and_semantic_actions() {
+        assert!(validate_action(
+            "screenshot",
+            &json!({"maxEdge":1280,"format":"jpeg","quality":78,"inline":true,"saveAsset":false,"cropWindowId":"w-1","region":{"x":10,"y":20,"width":300,"height":200}})
+        )
+        .is_ok());
+        assert!(validate_action("screenshot", &json!({"format":"bmp"})).is_err());
+        assert!(validate_action("screenshot", &json!({"quality":0})).is_err());
+        assert!(validate_action("screenshot", &json!({"maxEdge":9000})).is_err());
+        assert!(validate_action(
+            "click",
+            &json!({"layoutId":"l","x":100,"y":200,"imageWidth":1280,"imageHeight":800,"cropOffset":{"x":10,"y":20}})
+        )
+        .is_ok());
+        assert!(validate_action(
+            "click",
+            &json!({"layoutId":"l","x":100,"y":200,"imageWidth":1280})
+        )
+        .is_err());
+        assert!(validate_action(
+            "batch",
+            &json!({
+                "layoutId": "l",
+                "windowId": "win-1",
+                "captureAfter": true,
+                "settleMs": 120,
+                "steps": [
+                    {"kind": "click", "x": 10, "y": 20},
+                    {"kind": "type", "text": "hello"},
+                    {"kind": "keypress", "key": "Enter"},
+                    {"kind": "wait", "ms": 50},
+                    {"kind": "waitForChange", "timeoutMs": 1500, "settleMs": 100},
+                    {"kind": "clickElement", "elementId": "el-1"},
+                    {"kind": "setValue", "elementId": "el-2", "value": "abc"},
+                    {"kind": "pressMenu", "path": ["File", "Save"]}
+                ]
+            })
+        )
+        .is_ok());
+        assert!(validate_action("batch", &json!({"steps": []})).is_err());
+        assert!(validate_action(
+            "batch",
+            &json!({"steps": [{"kind": "batch", "steps": [{"kind": "type", "text": "x"}]}]})
+        )
+        .is_err());
+        assert!(validate_action(
+            "uiTree",
+            &json!({"windowId":"win-1","maxDepth":6,"maxNodes":120,"interactiveOnly":true,"query":"save"})
+        )
+        .is_ok());
+        assert!(validate_action("clickElement", &json!({"elementId":"el-1"})).is_ok());
+        assert!(validate_action("clickElement", &json!({"elementId":""})).is_err());
+        assert!(validate_action("setValue", &json!({"elementId":"el-1","value":"hi"})).is_ok());
+        assert!(validate_action("pressMenu", &json!({"path":["File","Export"]})).is_ok());
+        assert!(validate_action("pressMenu", &json!({"path":[]})).is_err());
     }
 }
 
