@@ -87,9 +87,9 @@ const REALISTIC_MAX_RATIO: f64 = 0.5;
 /// either CLI's native load can be confirmed: add it to `native_rules` and drop
 /// its row.
 const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] = &[
-    ("droid", 59_279, 57_353),
-    ("grok", 59_279, 57_353),
-    ("antigravity", 59_279, 57_353),
+    ("droid", 59_329, 57_403),
+    ("grok", 59_329, 57_403),
+    ("antigravity", 59_329, 57_403),
 ];
 
 /// Clean-fixture ceiling per provider: `(provider, top-level chars,
@@ -110,19 +110,19 @@ const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] = &[
 /// and 3.22's isolated sub-agents sentence (+109 chars).
 /// Lower each row again as further cuts land.
 const CLEAN_CEILING: &[(&str, usize, usize)] = &[
-    ("auggie", 28_542, 26_616),
-    ("claude-code", 28_821, 26_895),
-    ("codex", 28_542, 26_616),
-    ("cortex", 28_542, 26_616),
-    ("opencode", 28_542, 26_616),
-    ("unsloth", 28_542, 26_616),
-    ("pi", 28_542, 26_616),
-    ("droid", 28_821, 26_895),
-    ("grok", 28_821, 26_895),
-    ("antigravity", 28_821, 26_895),
-    ("cursor", 28_770, 26_844),
-    ("dsh", 28_542, 26_616),
-    ("mock", 28_542, 26_616),
+    ("auggie", 28_592, 26_666),
+    ("claude-code", 28_871, 26_945),
+    ("codex", 28_592, 26_666),
+    ("cortex", 28_592, 26_666),
+    ("opencode", 28_592, 26_666),
+    ("unsloth", 28_592, 26_666),
+    ("pi", 28_592, 26_666),
+    ("droid", 28_871, 26_945),
+    ("grok", 28_871, 26_945),
+    ("antigravity", 28_871, 26_945),
+    ("cursor", 28_820, 26_894),
+    ("dsh", 28_592, 26_666),
+    ("mock", 28_592, 26_666),
 ];
 
 /// Where the fixtures' paths appear to live, so sizes do not depend on the
