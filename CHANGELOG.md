@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.483] - 2026-12-16
+
+### 🚀 Features
+
+- *(server)* Forward reverse RPCs to desktops on other processes (P4) ([#4517](https://github.com/intent-hq/intentd/pull/4517))
+- *(settings)* Add agents.maxDelegationDepth config setting ([#4512](https://github.com/intent-hq/intentd/pull/4512))
+- *(settings)* Add agentFeatures.crossWorkspaceSearch for read-only all-workspace search ([#4514](https://github.com/intent-hq/intentd/pull/4514))
+
+
 ## [0.11.482] - 2026-12-16
 
 ### 🚀 Features
