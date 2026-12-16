@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.488] - 2026-12-16
+
+### 📚 Documentation
+
+- Explain when Bench marks workspace replies read ([#4530](https://github.com/intent-hq/intentd/pull/4530))
+
+
 ## [0.11.487] - 2026-12-16
 
 ### 📚 Documentation
