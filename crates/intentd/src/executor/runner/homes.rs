@@ -555,25 +555,24 @@ impl Runner {
             .await
     }
 
-    /// Stop every agent working in `home`'s checkout, with its script runs.
+    /// Stop every agent working in `home`'s checkout, their script runs first
+    /// (a plain-stopped sharer's too), and wait until each live one exits.
     /// Whether all of them stopped.
     async fn stop_home_sharers(&self, home: &HomeRef) -> bool {
-        let sharers: Vec<intent_core::AgentId> = lock(&self.inner.state)
-            .agents
-            .iter()
-            .filter(|(_, agent)| {
-                agent
-                    .home
-                    .as_ref()
-                    .is_some_and(|of| of.home_id == home.home_id)
-            })
-            .map(|(agent_id, _)| agent_id.clone())
-            .collect();
+        let (sharers, live) = {
+            let state = lock(&self.inner.state);
+            (
+                state.home_sharers(&home.home_id),
+                state.live_home_sharers(&home.home_id),
+            )
+        };
         let mut stopped = true;
-        for sharer in sharers {
-            if !self.inner.scripts.stop_agent(&sharer).await {
+        for sharer in &sharers {
+            if !self.inner.scripts.stop_agent(sharer).await {
                 stopped = false;
             }
+        }
+        for sharer in live {
             stopped &= self.stop(&sharer).wait().await.is_some();
         }
         stopped
@@ -640,7 +639,7 @@ impl Runner {
         {
             return true;
         }
-        {
+        let sharers = {
             let state = lock(&self.inner.state);
             let active_agent = state
                 .agents
@@ -650,11 +649,18 @@ impl Runner {
                 state
                     .agent_homes
                     .get(agent_id)
-                    .is_some_and(|of| of == home_id)
+                    .is_some_and(|of| &of.home_id == home_id)
             });
             if active_agent || exiting_agent {
                 return true;
             }
+            state.home_sharers(home_id)
+        };
+        if sharers
+            .iter()
+            .any(|agent_id| self.inner.scripts.has_agent(agent_id))
+        {
+            return true;
         }
         lock(&self.inner.homes)
             .open

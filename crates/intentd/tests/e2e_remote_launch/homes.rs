@@ -1154,3 +1154,199 @@ async fn remote_checkout_defaults_to_worktrees_location_w_when_work_dir_unset() 
     );
     drop(machine);
 }
+
+/// A remote agent working in a shared workspace home checkout runs saved and
+/// one-off command scripts via `ws.script.start` in that home checkout,
+/// streams their output, wakes on monitor completion, and reports exit codes
+/// cleanly without failing `node-script-agent-unknown`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_agent_in_home_checkout_runs_saved_and_one_off_scripts() {
+    if intent_providers::resolve_on_path("node").is_none()
+        || intent_providers::resolve_on_path("git").is_none()
+    {
+        eprintln!("skipping home-agent script e2e: node or git not on PATH");
+        return;
+    }
+    let scratch = common::test_tempdir_in("/tmp", "itd-home-agent-scripts-");
+    let repo = scratch.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "--quiet"]);
+    std::fs::write(repo.join("README.md"), "base\n").unwrap();
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "--quiet", "-m", "base"]);
+    let branch = git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let head_dir = scratch.path().join("head");
+    let (head, _, _, _) = start_backend(&head_dir, &repo).await;
+    drop(head);
+    super::orchestrator::orchestrator_config(&head_dir);
+    let (_head, port, cfg) = serve_backend(&head_dir, &[]).await;
+    let mut rpc_ws = connect(port, cfg.clone()).await;
+
+    let backend = ok(&mut rpc_ws, 1, "remoteMachines.backendInfo", json!({})).await;
+    let backend_id = backend["backendId"].as_str().unwrap().to_owned();
+    let node_dir = scratch.path().join("node-0");
+    std::fs::create_dir_all(&node_dir).unwrap();
+    let machine = start_machine_with(&node_dir, &backend_id, &[]).await;
+    ok(
+        &mut rpc_ws,
+        2,
+        "remoteMachines.add",
+        add_params(&machine, "Machine A"),
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + wait();
+    let mut id = 10;
+    let created = loop {
+        id += 1;
+        let response = rpc(
+            &mut rpc_ws,
+            id,
+            "workspace.create",
+            json!({ "repositoryPath": repo.to_string_lossy(), "baseRef": branch }),
+        )
+        .await;
+        if response.get("error").is_none() {
+            break response["result"]["workspace"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the machine never became a home: {response}"
+        );
+        // timing-guard: retry while the new machine finishes its first bind
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let ws_id = created["id"].as_str().unwrap().to_owned();
+    let home_id = created["home"]["homeId"].as_str().unwrap().to_owned();
+    let work = opened_home(&mut rpc_ws, &mut id, &ws_id, &node_dir, &home_id).await;
+    let sub = work.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let canonical_work = intent_core::canonicalize(&work).unwrap();
+    let canonical_sub = intent_core::canonicalize(&sub).unwrap();
+
+    let mut events = connect(port, cfg.clone()).await;
+    ok(
+        &mut events,
+        3,
+        "events.subscribe",
+        json!({ "eventTypes": ["agent:*"], "workspaceId": ws_id }),
+    )
+    .await;
+    let agent_id = super::secrets::create_agent(&mut rpc_ws, &ws_id, "Home Agent", 50).await;
+
+    // 1. Saved command script with relative `cwd` inside the home checkout.
+    let saved_gate = scratch.path().join("saved.go");
+    let saved_cmd = format!(
+        // timing-guard: the saved script waits for the test's gate file before exiting
+        "while [ ! -f {} ]; do sleep 0.05; done; echo saved:$(pwd -P)",
+        saved_gate.display()
+    );
+    let saved_wsapi = format!(
+        r#"wsapi const c = await ws.script.create("home-saved", {saved_cmd:?}, "command", {{ cwd: "sub", purpose: "saved" }}); const id = c.id ?? c.script.id; const st = await ws.script.start(id); const m = await ws.script.monitor(id, {{ ttlMs: 600000 }}); return JSON.stringify({{ marker: "turn-saved", id, st, m }});"#
+    );
+    let saved_reply = super::secrets::agent_turn(
+        &mut rpc_ws,
+        &mut events,
+        (&ws_id, &agent_id),
+        &saved_wsapi,
+        "turn-saved",
+        100,
+    )
+    .await;
+    let saved_body = wsapi_value(&saved_reply);
+    let saved_id = saved_body["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{saved_body}"))
+        .to_owned();
+    assert!(
+        matches!(
+            saved_body["st"]["status"].as_str(),
+            Some("starting" | "running")
+        ),
+        "{saved_body}"
+    );
+    machine_run_until(&mut rpc_ws, (&ws_id, &saved_id, &agent_id), 150, |run| {
+        run["runtime"]["status"] == "running"
+    })
+    .await;
+    std::fs::write(&saved_gate, "go").unwrap();
+
+    stream_end(&mut events, &agent_id).await;
+    let saved_run = machine_run_until(&mut rpc_ws, (&ws_id, &saved_id, &agent_id), 200, |run| {
+        run["runtime"]["status"] == "exited"
+    })
+    .await;
+    assert_eq!(saved_run["runtime"]["exitCode"], 0, "{saved_run}");
+    assert!(
+        saved_run["runtime"]["error"].is_null(),
+        "saved script must not fail: {saved_run}"
+    );
+    let saved_out = ok(
+        &mut rpc_ws,
+        250,
+        "script.output",
+        json!({ "workspaceId": ws_id, "scriptId": saved_id, "remoteAgentId": agent_id }),
+    )
+    .await;
+    let saved_text = saved_out.to_string();
+    assert!(
+        saved_text.contains(&format!("saved:{}", canonical_sub.display())),
+        "expected output from home checkout sub dir ({}): {saved_out}",
+        canonical_sub.display()
+    );
+
+    // 2. One-off command script at the home checkout root with non-zero exit status.
+    let oneoff_gate = scratch.path().join("oneoff.go");
+    let oneoff_cmd = format!(
+        // timing-guard: the one-off script waits for the test's gate file before exiting
+        "while [ ! -f {} ]; do sleep 0.05; done; echo oneoff:$(pwd -P); exit 4",
+        oneoff_gate.display()
+    );
+    let oneoff_wsapi = format!(
+        r#"wsapi const c = await ws.script.create("home-oneoff", {oneoff_cmd:?}, "command", {{ purpose: "oneOff" }}); const id = c.id ?? c.script.id; const st = await ws.script.start(id); return JSON.stringify({{ marker: "turn-oneoff", id, st }});"#
+    );
+    let oneoff_reply = super::secrets::agent_turn(
+        &mut rpc_ws,
+        &mut events,
+        (&ws_id, &agent_id),
+        &oneoff_wsapi,
+        "turn-oneoff",
+        300,
+    )
+    .await;
+    let oneoff_body = wsapi_value(&oneoff_reply);
+    let oneoff_id = oneoff_body["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{oneoff_body}"))
+        .to_owned();
+    machine_run_until(&mut rpc_ws, (&ws_id, &oneoff_id, &agent_id), 330, |run| {
+        run["runtime"]["status"] == "running"
+    })
+    .await;
+    std::fs::write(&oneoff_gate, "go").unwrap();
+    let oneoff_run = machine_run_until(&mut rpc_ws, (&ws_id, &oneoff_id, &agent_id), 350, |run| {
+        run["runtime"]["status"] == "exited"
+    })
+    .await;
+    assert_eq!(oneoff_run["runtime"]["exitCode"], 4, "{oneoff_run}");
+    assert!(
+        oneoff_run["runtime"]["error"].is_null(),
+        "one-off script must not report an internal error: {oneoff_run}"
+    );
+    let oneoff_out = ok(
+        &mut rpc_ws,
+        390,
+        "script.output",
+        json!({ "workspaceId": ws_id, "scriptId": oneoff_id, "remoteAgentId": agent_id }),
+    )
+    .await;
+    let oneoff_text = oneoff_out.to_string();
+    assert!(
+        oneoff_text.contains(&format!("oneoff:{}", canonical_work.display())),
+        "expected output from home checkout root ({}): {oneoff_out}",
+        canonical_work.display()
+    );
+
+    drop(machine);
+}
