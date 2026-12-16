@@ -64,7 +64,7 @@ pub async fn handle_reverse_call_envelope(
 
 #[cfg(feature = "postgres")]
 mod pg_bridge {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::{Arc, Mutex, PoisonError, RwLock};
     use std::time::Duration;
@@ -82,12 +82,42 @@ mod pg_bridge {
     use serde_json::Value;
     use tokio::sync::mpsc;
 
-    use super::super::client::{PeerLinkPool, PeerTarget};
+    use super::super::client::{PeerLinkPool, PeerTarget, ReverseCallSendError};
     use super::super::envelope::{
         ForwardEnvelope, ForwardKind, ForwardReply, ForwardedCaller, ForwardedDesktopConnection,
     };
 
     const DEFAULT_REMOTE_CACHE_REFRESH: Duration = Duration::from_secs(2);
+    const MAX_REMOVED_EPOCH_TOMBSTONES: usize = 1024;
+
+    #[derive(Default)]
+    struct LocalEpochState {
+        live: HashMap<String, LocalDesktopEntry>,
+        removed_set: HashSet<String>,
+        removed_order: VecDeque<String>,
+    }
+
+    impl LocalEpochState {
+        fn record_removed(&mut self, epoch: String) {
+            self.live.remove(&epoch);
+            if self.removed_set.insert(epoch.clone()) {
+                self.removed_order.push_back(epoch);
+                if self.removed_order.len() > MAX_REMOVED_EPOCH_TOMBSTONES {
+                    if let Some(oldest) = self.removed_order.pop_front() {
+                        self.removed_set.remove(&oldest);
+                    }
+                }
+            }
+        }
+
+        fn insert_if_not_removed(&mut self, entry: LocalDesktopEntry) -> bool {
+            if self.removed_set.contains(&entry.connection_epoch) {
+                return false;
+            }
+            self.live.insert(entry.connection_epoch.clone(), entry);
+            true
+        }
+    }
 
     enum LocalWriteOp {
         Upsert(LocalDesktopEntry),
@@ -133,7 +163,7 @@ mod pg_bridge {
         pool: PgPool,
         peer_pool: Arc<PeerLinkPool>,
         ttl: Duration,
-        local_epochs: Mutex<HashMap<String, LocalDesktopEntry>>,
+        local_epochs: Mutex<LocalEpochState>,
         remote_cache: RwLock<Vec<RemoteDesktopEntry>>,
         write_tx: mpsc::UnboundedSender<LocalWriteOp>,
         tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -183,7 +213,7 @@ mod pg_bridge {
                 pool,
                 peer_pool,
                 ttl,
-                local_epochs: Mutex::new(HashMap::new()),
+                local_epochs: Mutex::new(LocalEpochState::default()),
                 remote_cache: RwLock::new(Vec::new()),
                 write_tx,
                 tasks: Mutex::new(Vec::new()),
@@ -218,10 +248,10 @@ mod pg_bridge {
                         .filter(|row| row.instance_id != self.instance_id)
                         .map(row_to_remote)
                         .collect();
-                    *self
-                        .remote_cache
+                    self.remote_cache
                         .write()
-                        .unwrap_or_else(PoisonError::into_inner) = remote.clone();
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone_from(&remote);
                     remote
                 }
                 Err(error) => {
@@ -253,10 +283,16 @@ mod pg_bridge {
             {
                 handle.abort();
             }
-            self.local_epochs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
+            {
+                let mut state = self
+                    .local_epochs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let live_epochs: Vec<String> = state.live.keys().cloned().collect();
+                for epoch in live_epochs {
+                    state.record_removed(epoch);
+                }
+            }
             if let Err(error) = self
                 .store
                 .delete_desktop_connections_for_instance(&self.instance_id)
@@ -346,23 +382,43 @@ mod pg_bridge {
                 .local_epochs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .live
                 .keys()
                 .cloned()
                 .collect();
             if epochs.is_empty() {
                 continue;
             }
-            if let Err(error) = reg
+            match reg
                 .store
                 .renew_desktop_connections(&reg.instance_id, &epochs, reg.ttl)
                 .await
             {
-                tracing::debug!(
-                    tenant = %reg.tenant_id,
-                    instance = %reg.instance_id,
-                    %error,
-                    "desktop_connection batch renewal failed"
-                );
+                Ok(renewed) if renewed < epochs.len() as u64 => {
+                    // One or more live rows missed their initial upsert or
+                    // expired during a transient DB blip: re-enqueue upserts
+                    // so they self-heal without waiting for a client reconnect.
+                    let entries: Vec<LocalDesktopEntry> = reg
+                        .local_epochs
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .live
+                        .values()
+                        .cloned()
+                        .collect();
+                    for entry in entries {
+                        let _ = reg.write_tx.send(LocalWriteOp::Upsert(entry));
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::debug!(
+                        tenant = %reg.tenant_id,
+                        instance = %reg.instance_id,
+                        %error,
+                        "desktop_connection batch renewal failed"
+                    );
+                }
             }
         }
     }
@@ -383,18 +439,21 @@ mod pg_bridge {
 
     impl ClusterReverseBridge for ClusterReverseRegistry {
         fn on_local_bound(&self, entry: LocalDesktopEntry) {
-            self.local_epochs
+            let inserted = self
+                .local_epochs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(entry.connection_epoch.clone(), entry.clone());
-            let _ = self.write_tx.send(LocalWriteOp::Upsert(entry));
+                .insert_if_not_removed(entry.clone());
+            if inserted {
+                let _ = self.write_tx.send(LocalWriteOp::Upsert(entry));
+            }
         }
 
         fn on_local_removed(&self, connection_epoch: String) {
             self.local_epochs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remove(&connection_epoch);
+                .record_removed(connection_epoch.clone());
             let _ = self.write_tx.send(LocalWriteOp::Delete(connection_epoch));
         }
 
@@ -470,7 +529,10 @@ mod pg_bridge {
                     .await
                 {
                     Ok(ForwardReply::ReverseOk(value)) => Ok(value),
-                    Ok(ForwardReply::ReverseTargetGone) => {
+                    Ok(ForwardReply::ReverseTargetGone) | Err(ReverseCallSendError::NotSent(_)) => {
+                        // Guaranteed non-execution: evict the stale epoch so
+                        // `PrimaryReverseRegistry::dispatch` may fall back to
+                        // the next live candidate.
                         self.evict_remote_epoch(&target.connection_epoch);
                         Err(RemoteReverseError::TargetGone)
                     }
@@ -485,9 +547,28 @@ mod pg_bridge {
                         data,
                         timed_out,
                     })),
-                    Ok(_) | Err(_) => {
+                    Err(ReverseCallSendError::PostSendDrop(reason)) => {
+                        // Peer link dropped after the request was sent: the
+                        // desktop may already have executed it. Preserve an
+                        // unknown outcome and NEVER fall back to another
+                        // desktop (§13.4).
                         self.evict_remote_epoch(&target.connection_epoch);
-                        Err(RemoteReverseError::TargetGone)
+                        Err(RemoteReverseError::Reverse(ReverseError {
+                            code: 0,
+                            message: reason,
+                            data: None,
+                            timed_out: false,
+                        }))
+                    }
+                    Ok(_) => {
+                        self.evict_remote_epoch(&target.connection_epoch);
+                        Err(RemoteReverseError::Reverse(ReverseError {
+                            code: 0,
+                            message: "unexpected reply on /internal/forward reverse call"
+                                .to_owned(),
+                            data: None,
+                            timed_out: false,
+                        }))
                     }
                 }
             })

@@ -48,6 +48,25 @@ pub(super) fn resolve(
     target: &ReverseTarget,
     principal: &PrincipalId,
 ) -> DesktopResult<DesktopConnection> {
+    if let ReverseTarget::Preferred(clients) = target {
+        if let Some(bridge) = registry.inner.cluster_bridge() {
+            let remote = bridge.cached_remote_entries();
+            for client_id in clients {
+                let single = ReverseTarget::Client(client_id.clone());
+                match resolve(registry, &single, principal) {
+                    Ok(conn) => return Ok(conn),
+                    Err(err) if err.code == "desktop-offline" => {}
+                    Err(err) => return Err(err),
+                }
+                match desktop_resolve_remote(&remote, &single, principal) {
+                    Ok(conn) => return Ok(conn),
+                    Err(err) if err.code == "desktop-offline" => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            return resolve(registry, &ReverseTarget::Default, principal);
+        }
+    }
     let local_result = {
         let state = registry.inner.lock();
         let entry = resolve_entry(&state.entries, target).map_err(|_| {

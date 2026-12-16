@@ -264,7 +264,7 @@ async fn assert_no_reverse_request_inner(ws: &mut ClientWs, allow_close: bool) {
                     "non-admin desktop unexpectedly received reverse request: {val}"
                 );
             }
-            Ok(Some(Ok(Message::Close(_)))) => {
+            Ok(Some(Ok(Message::Close(_))) | None) => {
                 if allow_close {
                     return;
                 }
@@ -276,12 +276,6 @@ async fn assert_no_reverse_request_inner(ws: &mut ClientWs, allow_close: bool) {
                     return;
                 }
                 panic!("unexpected WS error: {e}");
-            }
-            Ok(None) => {
-                if allow_close {
-                    return;
-                }
-                panic!("desktop WS closed unexpectedly");
             }
             Err(_) => return,
         }
@@ -599,12 +593,12 @@ async fn agent_on_holder_runs_browser_exec_and_desktop_control_on_desktop_connec
     )
     .await;
     assert_eq!(desktop_req["params"]["operation"], "screenshot");
-    let desktop_res = desktop_task
+    let desktop_reply = desktop_task
         .await
         .unwrap()
         .expect("desktop.control succeeded");
-    assert_eq!(desktop_res["ok"], true);
-    assert_eq!(desktop_res["width"], 1280);
+    assert_eq!(desktop_reply["ok"], true);
+    assert_eq!(desktop_reply["width"], 1280);
 
     // 3. Holder dispatches `host.openExternal` to the desktop on the replica.
     let holder_reverse = rig.served.reverse().clone();
@@ -620,6 +614,46 @@ async fn agent_on_holder_runs_browser_exec_and_desktop_control_on_desktop_connec
     expect_reverse_request_and_reply(&mut desktop_ws, "host.openExternal", json!({ "ok": true }))
         .await;
     assert_eq!(ext_task.await.unwrap().unwrap()["ok"], true);
+
+    // 3b. ReverseTarget::Preferred([remote]) selects the preferred remote desktop
+    //     even when a local desktop is also connected on the holder.
+    let mut local_ws =
+        connect_client_wss(rig.holder_listener.ws_port(), &tenant_host, &token).await;
+    let local_hello = send_rpc(
+        &mut local_ws,
+        "lh-local",
+        "client.hello",
+        json!({
+            "clientId": "desktop-on-holder",
+            "name": "Holder Desktop",
+            "capabilities": { "browserExec": true, "desktopControl": 1 }
+        }),
+    )
+    .await;
+    assert!(local_hello.get("result").is_some());
+    let holder_reverse = rig.served.reverse().clone();
+    let pref_task = tokio::spawn(async move {
+        holder_reverse
+            .dispatch(
+                "browser.exec",
+                json!({ "actions": [{ "action": "listTabs" }] }),
+                ReverseTarget::Preferred(vec![ClientId::from("desktop-on-replica")]),
+            )
+            .await
+    });
+    expect_reverse_request_and_reply(
+        &mut desktop_ws,
+        "browser.exec",
+        json!({ "tabs": [{ "id": "preferred-remote-tab" }] }),
+    )
+    .await;
+    let pref_res = pref_task
+        .await
+        .unwrap()
+        .expect("preferred remote desktop must win over local default");
+    assert_eq!(pref_res["tabs"][0]["id"], "preferred-remote-tab");
+    let _ = local_ws.close(None).await;
+    drop(local_ws);
 
     // 4. Closing the desktop WS removes its `desktop_connection` row and future
     //    dispatches fail cleanly.
@@ -997,17 +1031,20 @@ async fn stale_desktop_connection_row_fails_cleanly_and_falls_back_to_next_candi
     .await;
     assert!(rehello.get("result").is_some());
     // Wait until the new epoch lands in Postgres.
+    let mut rotated = false;
     for _ in 0..100 {
         let entries = rig.holder_cluster.refresh_remote_cache().await;
         if entries.iter().any(|e| {
             e.client_id.as_str() == "live-desktop"
                 && e.connection_epoch != old_conn.connection_epoch
         }) {
+            rotated = true;
             break;
         }
         // timing-guard: poll interval waiting for rotated connection_epoch write in Postgres
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(rotated, "timed out waiting for rotated connection_epoch");
     let rotated_err = rig
         .served
         .reverse()

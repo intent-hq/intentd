@@ -425,6 +425,11 @@ impl Entry {
     }
 
     pub(super) fn to_local_desktop_entry(&self) -> Option<LocalDesktopEntry> {
+        // Guests never host browser/reverse work, so never publish them to
+        // `desktop_connection`.
+        if !self.channel.may_host_browser() {
+            return None;
+        }
         let (identity, principal_id, hello_seq) = match (&self.device, &self.identity) {
             (Some(device), Some(identity)) => (
                 identity,
@@ -828,6 +833,12 @@ impl PrimaryReverseRegistry {
             })
         };
 
+        if let Some(ref entry_principal) = entry_principal {
+            if entry_principal != target_principal_id {
+                return Err(forbidden("reverse RPC principal mismatch"));
+            }
+        }
+
         if is_admin {
             match method {
                 "browser.exec" => {
@@ -844,10 +855,7 @@ impl PrimaryReverseRegistry {
                     if !is_eligible || !desktop_cap {
                         return Err(RemoteReverseError::TargetGone);
                     }
-                    let principal_matches = entry_principal
-                        .as_ref()
-                        .is_some_and(|p| p == target_principal_id);
-                    if !principal_matches
+                    if entry_principal.is_none()
                         || params["connectionEpoch"].as_str() != Some(connection_epoch)
                         || params["principalId"].as_str() != Some(target_principal_id.as_str())
                     {
@@ -859,7 +867,13 @@ impl PrimaryReverseRegistry {
                         return Err(RemoteReverseError::TargetGone);
                     }
                 }
-                "host.openExternal" | "assistant.relay" => {}
+                "host.openExternal" | "assistant.relay" => {
+                    if !is_eligible {
+                        return Err(forbidden(&format!(
+                            "connection is not eligible for {method}"
+                        )));
+                    }
+                }
                 other => {
                     return Err(forbidden(&format!("unsupported reverse RPC {other}")));
                 }
@@ -966,6 +980,44 @@ impl PrimaryReverseRegistry {
     ///
     /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
     pub fn resolve(&self, target: &ReverseTarget) -> Result<ResolvedClient, ReverseDispatchError> {
+        if let ReverseTarget::Preferred(clients) = target {
+            if let Some(bridge) = self.inner.cluster_bridge() {
+                let remote = bridge.cached_remote_entries();
+                let state = self.inner.lock();
+                for client_id in clients {
+                    if let Some(entry) = state
+                        .entries
+                        .iter()
+                        .rev()
+                        .find(|e| e.has_client(client_id) && e.is_eligible())
+                    {
+                        let identity = entry
+                            .identity
+                            .as_ref()
+                            .expect("an eligible entry always carries an identity");
+                        return Ok(ResolvedClient {
+                            client_id: identity.client_id.clone(),
+                            name: identity.name.clone(),
+                        });
+                    }
+                    if let Some(entry) = select_remote_candidates(
+                        &remote,
+                        &ReverseTarget::Client(client_id.clone()),
+                        super::cluster::RemoteDesktopEntry::is_eligible,
+                    )
+                    .into_iter()
+                    .next()
+                    {
+                        return Ok(ResolvedClient {
+                            client_id: entry.client_id,
+                            name: entry.device_name,
+                        });
+                    }
+                }
+                drop(state);
+                return self.resolve(&ReverseTarget::Default);
+            }
+        }
         let local = {
             let state = self.inner.lock();
             resolve_entry(&state.entries, target).map(|entry| {
@@ -1390,6 +1442,41 @@ impl AgentReverseDispatch for PrimaryReverseRegistry {
         target: &ReverseTarget,
         workspace_id: &WorkspaceId,
     ) -> Result<ResolvedClient, ReverseDispatchError> {
+        if let ReverseTarget::Preferred(clients) = target {
+            if let Some(bridge) = self.inner.cluster_bridge() {
+                let remote = bridge.cached_remote_entries();
+                let member_scope = member_scoped(workspace_id.as_str());
+                let state = self.inner.lock();
+                for client_id in clients {
+                    if let Some(entry) = state.entries.iter().rev().find(|e| {
+                        e.has_client(client_id)
+                            && e.navigation_eligible()
+                            && (member_scope || e.channel.is_administrator())
+                    }) {
+                        let identity = entry.identity.as_ref().expect("eligible identity");
+                        return Ok(ResolvedClient {
+                            client_id: identity.client_id.clone(),
+                            name: identity.name.clone(),
+                        });
+                    }
+                    if let Some(entry) = select_remote_navigation_candidates(
+                        &remote,
+                        &ReverseTarget::Client(client_id.clone()),
+                        workspace_id,
+                    )
+                    .into_iter()
+                    .next()
+                    {
+                        return Ok(ResolvedClient {
+                            client_id: entry.client_id,
+                            name: entry.device_name,
+                        });
+                    }
+                }
+                drop(state);
+                return self.resolve_navigation(&ReverseTarget::Default, workspace_id);
+            }
+        }
         let local = {
             let state = self.inner.lock();
             resolve_navigation_entry(&state.entries, target, workspace_id).map(|entry| {
@@ -1429,27 +1516,56 @@ impl AgentReverseDispatch for PrimaryReverseRegistry {
             .collect();
         if let Some(bridge) = self.inner.cluster_bridge() {
             let remote = bridge.cached_remote_entries();
-            let mut seen: HashSet<ClientId> = clients.iter().map(|c| c.client_id.clone()).collect();
+            let local_ids: HashSet<ClientId> =
+                clients.iter().map(|c| c.client_id.clone()).collect();
+            let mut remote_groups: Vec<(ReverseLiveClient, u64)> = Vec::new();
+            let mut group_idx: HashMap<ClientId, usize> = HashMap::new();
             for entry in remote {
-                if !entry.may_host_browser() || !seen.insert(entry.client_id.clone()) {
+                if !entry.may_host_browser() || local_ids.contains(&entry.client_id) {
                     continue;
                 }
-                clients.push(ReverseLiveClient {
-                    principal_id: Some(entry.principal_id),
-                    host_role: None,
-                    login: None,
-                    display_name: None,
-                    avatar_url: None,
-                    identity: None,
-                    client_id: entry.client_id,
-                    name: entry.device_name,
-                    capabilities: entry.capabilities,
-                    host: ClientHostInfo::default(),
-                    connections: 1,
-                    transports: vec!["wss".to_owned()],
-                    connected_at: entry.connected_at,
+                let browser_exec = entry.browser_exec();
+                let browser_nav = entry.browser_navigation();
+                let idx = *group_idx.entry(entry.client_id.clone()).or_insert_with(|| {
+                    remote_groups.push((
+                        ReverseLiveClient {
+                            principal_id: Some(entry.principal_id.clone()),
+                            host_role: None,
+                            login: None,
+                            display_name: None,
+                            avatar_url: None,
+                            identity: None,
+                            client_id: entry.client_id.clone(),
+                            name: entry.device_name.clone(),
+                            capabilities: entry.capabilities.clone(),
+                            host: ClientHostInfo::default(),
+                            connections: 0,
+                            transports: Vec::new(),
+                            connected_at: entry.connected_at.clone(),
+                        },
+                        0,
+                    ));
+                    remote_groups.len() - 1
                 });
+                let (row, best_seq) = &mut remote_groups[idx];
+                row.connections += 1;
+                row.transports.push("wss".to_owned());
+                let prev_exec = row.capabilities["browserExec"] == true;
+                let prev_nav = row.capabilities["browserNavigation"] == true;
+                if entry.hello_seq >= *best_seq {
+                    *best_seq = entry.hello_seq;
+                    row.name.clone_from(&entry.device_name);
+                    row.capabilities = match entry.capabilities {
+                        Value::Object(map) => Value::Object(map),
+                        _ => serde_json::json!({}),
+                    };
+                }
+                row.capabilities["browserExec"] = Value::Bool(prev_exec || browser_exec);
+                if prev_nav || browser_nav {
+                    row.capabilities["browserNavigation"] = Value::Bool(true);
+                }
             }
+            clients.extend(remote_groups.into_iter().map(|(row, _)| row));
         }
         clients
     }
@@ -1508,22 +1624,29 @@ impl AgentReverseDispatch for PrimaryReverseRegistry {
                 .as_array()
                 .is_some_and(|a| intent_core::browser_navigation_actions(a));
         let workspace_id = WorkspaceId::from(params["workspaceId"].as_str().unwrap_or(""));
-        let resolved = {
+        let bridge = self.inner.cluster_bridge();
+        let resolve_local = |t: &ReverseTarget| {
             let state = self.inner.lock();
             let entry = if navigation {
-                resolve_navigation_entry(&state.entries, &target, &workspace_id)
+                resolve_navigation_entry(&state.entries, t, &workspace_id)
             } else {
-                resolve_entry_matching(&state.entries, &target, |entry| {
+                resolve_entry_matching(&state.entries, t, |entry| {
                     member_scope || entry.channel.is_administrator()
                 })
             };
             entry.map(|e| (e.channel.clone(), ConnectionLabel::of(e)))
         };
-        let bridge = self.inner.cluster_bridge();
+        // When `bridge` is set and `target` is `Preferred(clients)`, do not
+        // let a local Default fallback preempt a preferred remote desktop.
+        let initial_local = if bridge.is_some() && matches!(target, ReverseTarget::Preferred(_)) {
+            None
+        } else {
+            Some(resolve_local(&target))
+        };
         Box::pin(async move {
             let timeout = request_timeout(method, &params);
-            match resolved {
-                Ok((channel, connection)) => {
+            let dispatch_local =
+                |channel: ReverseChannel, connection: ConnectionLabel, params: Value| async move {
                     channel.request(method, params, timeout).await.map_err(|e| {
                         let message = if e.timed_out {
                             format!(
@@ -1539,29 +1662,52 @@ impl AgentReverseDispatch for PrimaryReverseRegistry {
                             message,
                         }
                     })
-                }
-                Err(local_err) => {
-                    let Some(bridge) = bridge else {
-                        return Err(local_err);
-                    };
-                    let remote_entries = bridge.fetch_remote_entries().await;
-                    let candidates = if navigation {
-                        select_remote_navigation_candidates(&remote_entries, &target, &workspace_id)
+                };
+
+            if let Some(Ok((channel, connection))) = initial_local {
+                return dispatch_local(channel, connection, params).await;
+            }
+            let Some(bridge) = bridge else {
+                return Err(initial_local
+                    .expect("non-bridge path always resolves locally")
+                    .err()
+                    .expect("Ok returned above"));
+            };
+
+            let remote_entries = bridge.fetch_remote_entries().await;
+
+            // For `Preferred(clients)`, check each preferred client in order
+            // across local + remote before falling back to Default.
+            if let ReverseTarget::Preferred(ref clients) = target {
+                for client_id in clients {
+                    let single = ReverseTarget::Client(client_id.clone());
+                    if let Ok((channel, connection)) = {
+                        let state = self.inner.lock();
+                        let entry = if navigation {
+                            resolve_navigation_entry(&state.entries, &single, &workspace_id)
+                        } else {
+                            resolve_entry_matching(&state.entries, &single, |entry| {
+                                member_scope || entry.channel.is_administrator()
+                            })
+                        };
+                        entry.map(|e| (e.channel.clone(), ConnectionLabel::of(e)))
+                    } {
+                        return dispatch_local(channel, connection, params).await;
+                    }
+                    let remote_cands = if navigation {
+                        select_remote_navigation_candidates(&remote_entries, &single, &workspace_id)
                     } else {
-                        select_remote_candidates(&remote_entries, &target, |entry| {
+                        select_remote_candidates(&remote_entries, &single, |entry| {
                             entry.is_eligible() && (member_scope || entry.is_administrator())
                         })
                     };
-                    for candidate in &candidates {
+                    for candidate in &remote_cands {
                         match bridge
                             .dispatch_remote(candidate, method, params.clone(), timeout)
                             .await
                         {
                             Ok(val) => return Ok(val),
-                            Err(RemoteReverseError::TargetGone) => {
-                                // Stale registry row: skip this candidate and
-                                // fall back to the next live candidate (P0 §6).
-                            }
+                            Err(RemoteReverseError::TargetGone) => {}
                             Err(RemoteReverseError::Reverse(e)) => {
                                 let message = if e.timed_out {
                                     format!(
@@ -1581,9 +1727,86 @@ impl AgentReverseDispatch for PrimaryReverseRegistry {
                             }
                         }
                     }
-                    Err(remote_offline_error(&remote_entries, &target))
+                }
+                // No preferred client was live locally or remotely; fall back
+                // to Default (local first, then remote).
+                if let Ok((channel, connection)) = {
+                    let state = self.inner.lock();
+                    let entry = if navigation {
+                        resolve_navigation_entry(
+                            &state.entries,
+                            &ReverseTarget::Default,
+                            &workspace_id,
+                        )
+                    } else {
+                        resolve_entry_matching(&state.entries, &ReverseTarget::Default, |entry| {
+                            member_scope || entry.channel.is_administrator()
+                        })
+                    };
+                    entry.map(|e| (e.channel.clone(), ConnectionLabel::of(e)))
+                } {
+                    return dispatch_local(channel, connection, params).await;
                 }
             }
+
+            let effective_target = if matches!(target, ReverseTarget::Preferred(_)) {
+                &ReverseTarget::Default
+            } else {
+                &target
+            };
+            let candidates = if navigation {
+                select_remote_navigation_candidates(
+                    &remote_entries,
+                    effective_target,
+                    &workspace_id,
+                )
+            } else {
+                select_remote_candidates(&remote_entries, effective_target, |entry| {
+                    entry.is_eligible() && (member_scope || entry.is_administrator())
+                })
+            };
+            for candidate in &candidates {
+                match bridge
+                    .dispatch_remote(candidate, method, params.clone(), timeout)
+                    .await
+                {
+                    Ok(val) => return Ok(val),
+                    Err(RemoteReverseError::TargetGone) => {
+                        // Stale registry row: skip this candidate and
+                        // fall back to the next live candidate (P0 §6).
+                    }
+                    Err(RemoteReverseError::Reverse(e)) => {
+                        let message = if e.timed_out {
+                            format!(
+                                "{}: remote browser client {} on {} did not accept or answer the request within {}s",
+                                e.message,
+                                candidate.client_id.as_str(),
+                                candidate.instance_id,
+                                timeout.as_secs()
+                            )
+                        } else {
+                            e.message
+                        };
+                        return Err(ReverseDispatchError::Transport {
+                            code: e.code,
+                            message,
+                        });
+                    }
+                }
+            }
+            let remote_err = remote_offline_error(&remote_entries, &target);
+            if let Some(Err(
+                local_err @ ReverseDispatchError::ClientOffline { name: Some(_), .. },
+            )) = initial_local
+            {
+                if matches!(
+                    remote_err,
+                    ReverseDispatchError::ClientOffline { name: None, .. }
+                ) {
+                    return Err(local_err);
+                }
+            }
+            Err(remote_err)
         })
     }
 }

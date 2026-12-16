@@ -15,7 +15,9 @@ pub mod server;
 
 use std::time::Duration;
 
-pub use client::{HolderLookupFn, PeerLinkPool, PeerPoolConfig, PeerTarget, ServerForwarder};
+pub use client::{
+    HolderLookupFn, PeerLinkPool, PeerPoolConfig, PeerTarget, ReverseCallSendError, ServerForwarder,
+};
 #[cfg(feature = "postgres")]
 pub use resolver::PostgresResourceResolver;
 pub use resolver::{ResourceHolderResolver, ResourceSlot, MACHINE_LINK_LEASE_SCOPE};

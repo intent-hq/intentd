@@ -432,7 +432,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
     // One shared client listener for every tenant served by this process
     // (owners and replicas alike), selecting tenant per connection.
     #[cfg(unix)]
-    let listeners = {
+    let (listeners, mut cluster_reverse) = {
         let default_tenant = raw.is_none().then(|| DEFAULT_TENANT.to_owned());
         match start_multi_tenant_listener(
             &pool,
@@ -448,7 +448,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
         )
         .await
         {
-            Ok(listeners) => Some(listeners),
+            Ok((listeners, cluster_reverse)) => (Some(listeners), cluster_reverse),
             Err(error) => {
                 stop_everything(&mut served, &mut replicas, &mut stopped, mode).await;
                 return Err(error);
@@ -478,8 +478,11 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                     deregister_process(&mut keeper).await;
                 }
                 #[cfg(unix)]
-                if let Some(listeners) = listeners {
-                    listeners.stop().await;
+                {
+                    cluster_reverse.stop_all().await;
+                    if let Some(listeners) = listeners {
+                        listeners.stop().await;
+                    }
                 }
                 return Ok(stop_everything(&mut served, &mut replicas, &mut stopped, mode).await);
             }
@@ -496,8 +499,11 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
             }
             Some(Err(error)) => {
                 #[cfg(unix)]
-                if let Some(listeners) = listeners {
-                    listeners.stop().await;
+                {
+                    cluster_reverse.stop_all().await;
+                    if let Some(listeners) = listeners {
+                        listeners.stop().await;
+                    }
                 }
                 stop_everything(&mut served, &mut replicas, &mut stopped, mode).await;
                 return Err(format!("register server_process: {error}"));
@@ -512,8 +518,11 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
         if served.is_empty() && replicas.is_empty() {
             deregister_process(&mut process_keeper).await;
             #[cfg(unix)]
-            if let Some(listeners) = listeners {
-                listeners.stop().await;
+            {
+                cluster_reverse.stop_all().await;
+                if let Some(listeners) = listeners {
+                    listeners.stop().await;
+                }
             }
             tracing::error!("every tenant stopped");
             return Ok(ExitCode::FAILURE);
@@ -521,8 +530,11 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
         tokio::select! {
             Some(tenant) = stopped.recv() => {
                 #[cfg(unix)]
-                if let Some(listeners) = &listeners {
-                    listeners.unmount_tenant(&tenant).await;
+                {
+                    cluster_reverse.detach(&tenant).await;
+                    if let Some(listeners) = &listeners {
+                        listeners.unmount_tenant(&tenant).await;
+                    }
                 }
                 served.retain(|served| served.tenant() != tenant);
             }
@@ -533,8 +545,11 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                 if let Some(at) = at {
                     tracing::warn!(tenant, "the tenant is closed: this replica stops serving it");
                     #[cfg(unix)]
-                    if let Some(listeners) = &listeners {
-                        listeners.unmount_tenant(&tenant).await;
+                    {
+                        cluster_reverse.detach(&tenant).await;
+                        if let Some(listeners) = &listeners {
+                            listeners.unmount_tenant(&tenant).await;
+                        }
                     }
                     stop_replica(replicas.swap_remove(at)).await;
                 }
@@ -576,17 +591,28 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                         // the newly promoted owner on the shared listener
                         // without disturbing any other tenant.
                         #[cfg(unix)]
-                        if let Some(listeners) = &listeners {
-                            listeners.unmount_tenant(&tenant).await;
+                        {
+                            cluster_reverse.detach(&tenant).await;
+                            if let Some(listeners) = &listeners {
+                                listeners.unmount_tenant(&tenant).await;
+                            }
                         }
                         stop_replica(replica).await;
                         let mut owner = *owner;
                         #[cfg(unix)]
                         if !stopping {
+                            cluster_reverse
+                                .attach(
+                                    owner.tenant(),
+                                    owner.services().store().clone(),
+                                    owner.reverse(),
+                                )
+                                .await;
                             if let Some(listeners) = &listeners {
                                 if let Err(error) =
                                     mount_owner(&pool, &keyring, listeners, &owner).await
                                 {
+                                    cluster_reverse.detach(owner.tenant()).await;
                                     // Stopped as a crash is, not closed: a
                                     // close would stop every instance's
                                     // replica of the tenant, and none of them
@@ -618,8 +644,11 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                     Some(Reclaim::Failed(_) | Reclaim::NotOpen(_)) => {
                         claim_failures.remove(&tenant);
                         #[cfg(unix)]
-                        if let Some(listeners) = &listeners {
-                            listeners.unmount_tenant(&tenant).await;
+                        {
+                            cluster_reverse.detach(&tenant).await;
+                            if let Some(listeners) = &listeners {
+                                listeners.unmount_tenant(&tenant).await;
+                            }
                         }
                         stop_replica(replica).await;
                     }
@@ -640,8 +669,11 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                 if stopping {
                     deregister_process(&mut process_keeper).await;
                     #[cfg(unix)]
-                    if let Some(listeners) = listeners {
-                        listeners.stop().await;
+                    {
+                        cluster_reverse.stop_all().await;
+                        if let Some(listeners) = listeners {
+                            listeners.stop().await;
+                        }
                     }
                     return Ok(stop_everything(&mut served, &mut replicas, &mut stopped, mode).await);
                 }
@@ -650,8 +682,11 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                 deregister_process(&mut process_keeper).await;
                 tracing::info!("stopping every tenant");
                 #[cfg(unix)]
-                if let Some(listeners) = listeners {
-                    listeners.stop().await;
+                {
+                    cluster_reverse.stop_all().await;
+                    if let Some(listeners) = listeners {
+                        listeners.stop().await;
+                    }
                 }
                 return Ok(stop_everything(&mut served, &mut replicas, &mut stopped, mode).await);
             }
@@ -728,6 +763,52 @@ fn watch(tenant: &mut ServedTenant, stopped: &tokio::sync::mpsc::UnboundedSender
     tenant.watch_report(move |report| on_stopped(&name, &report, &tx));
 }
 
+#[cfg(unix)]
+struct ClusterReverseHandles {
+    pool: intent_store::postgres::PgPool,
+    instance: String,
+    peer_pool: Option<Arc<intentd_server::forward::PeerLinkPool>>,
+    active: std::collections::HashMap<String, Arc<intentd_server::forward::ClusterReverseRegistry>>,
+}
+
+#[cfg(unix)]
+impl ClusterReverseHandles {
+    async fn attach(
+        &mut self,
+        tenant: &str,
+        store: intent_store::Store,
+        reverse: &intent_transport::PrimaryReverseRegistry,
+    ) {
+        if let Some(prev) = self.active.remove(tenant) {
+            prev.stop().await;
+        }
+        let Some(peer_pool) = self.peer_pool.as_ref() else {
+            return;
+        };
+        let handle = intentd_server::forward::ClusterReverseRegistry::start(
+            tenant.to_owned(),
+            self.instance.clone(),
+            store,
+            self.pool.clone(),
+            peer_pool.clone(),
+        );
+        reverse.set_cluster_bridge(Some(handle.clone()));
+        self.active.insert(tenant.to_owned(), handle);
+    }
+
+    async fn detach(&mut self, tenant: &str) {
+        if let Some(handle) = self.active.remove(tenant) {
+            handle.stop().await;
+        }
+    }
+
+    async fn stop_all(&mut self) {
+        for (_, handle) in self.active.drain() {
+            handle.stop().await;
+        }
+    }
+}
+
 /// Start the shared multi-tenant client listener and mount every opened
 /// tenant (owners and replicas).
 #[cfg(unix)]
@@ -743,7 +824,13 @@ async fn start_multi_tenant_listener(
     forwarding: bool,
     forward_max_inflight: usize,
     peer_server_name: Option<String>,
-) -> Result<intentd_server::listen::MultiTenantListener, String> {
+) -> Result<
+    (
+        intentd_server::listen::MultiTenantListener,
+        ClusterReverseHandles,
+    ),
+    String,
+> {
     let var = |name: &str| std::env::var(name).ok();
     let config =
         intentd_server::listen::MultiTenantListenConfig::from_env(var, data_dir, default_tenant)?;
@@ -786,33 +873,34 @@ async fn start_multi_tenant_listener(
                 .is_some()
         })
     }));
+    let mut cluster_reverse = ClusterReverseHandles {
+        pool: pool.clone(),
+        instance: instance.to_owned(),
+        peer_pool: peer_pool.clone(),
+        active: std::collections::HashMap::new(),
+    };
     for owner in served {
-        if let Some(peer_pool) = peer_pool.as_ref() {
-            let cluster_reverse = intentd_server::forward::ClusterReverseRegistry::start(
-                owner.tenant().to_owned(),
-                instance.to_owned(),
+        cluster_reverse
+            .attach(
+                owner.tenant(),
                 owner.services().store().clone(),
-                pool.clone(),
-                peer_pool.clone(),
-            );
-            owner.reverse().set_cluster_bridge(Some(cluster_reverse));
-        }
+                owner.reverse(),
+            )
+            .await;
         if let Err(error) = mount_owner(pool, keyring, &listener, owner).await {
+            cluster_reverse.stop_all().await;
             listener.stop().await;
             return Err(error);
         }
     }
     for replica in replicas {
-        if let Some(peer_pool) = peer_pool.as_ref() {
-            let cluster_reverse = intentd_server::forward::ClusterReverseRegistry::start(
-                replica.tenant().to_owned(),
-                instance.to_owned(),
+        cluster_reverse
+            .attach(
+                replica.tenant(),
                 replica.services().store().clone(),
-                pool.clone(),
-                peer_pool.clone(),
-            );
-            replica.reverse().set_cluster_bridge(Some(cluster_reverse));
-        }
+                replica.reverse(),
+            )
+            .await;
         let forwarder = peer_pool.as_ref().map(|peer_pool| {
             let lookup_pool = pool.clone();
             let lookup: intentd_server::forward::HolderLookupFn = Arc::new(move |tenant_id| {
@@ -848,11 +936,12 @@ async fn start_multi_tenant_listener(
             ) as Arc<dyn intent_transport::ReplicaForwarder>
         });
         if let Err(error) = mount_replica(pool, keyring, &listener, replica, forwarder).await {
+            cluster_reverse.stop_all().await;
             listener.stop().await;
             return Err(error);
         }
     }
-    Ok(listener)
+    Ok((listener, cluster_reverse))
 }
 
 #[cfg(unix)]

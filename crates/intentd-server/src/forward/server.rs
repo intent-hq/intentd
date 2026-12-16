@@ -205,6 +205,9 @@ pub async fn drive_forward_peer<S>(
                         }
                         ForwardKind::ParentConnDropped => {
                             let target_conn = envelope.parent_conn_id;
+                            if target_conn == 0 {
+                                continue;
+                            }
                             let target_tenant = envelope.tenant_id.as_str();
                             let mut guard = inflight
                                 .lock()
