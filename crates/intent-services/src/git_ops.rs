@@ -997,6 +997,14 @@ pub(crate) fn build_diffs(
     let names: Vec<&str> = files.iter().map(|fd| fd.path.as_str()).collect();
     let (page, cont) = page_files("git.diffs", budget, &names, after, |i| reserve(names[i]));
     let mut packer = DiffPacker::new(budget, page.iter().map(|&i| reserve(names[i])), cont);
+    let reader = if page
+        .iter()
+        .any(|&i| !files[i].is_gitlink() && !files[i].is_binary)
+    {
+        Some(intent_git::diff::RepoDiffReader::open(worktree)?)
+    } else {
+        None
+    };
     for fd in page.into_iter().map(|i| files[i]) {
         let path = fd.path.as_str();
         packer.push(
@@ -1010,6 +1018,8 @@ pub(crate) fn build_diffs(
                     intent_git::diff::gitlink_hunks(fd.gitlink_old_sha(), fd.gitlink_new_sha())
                 } else if fd.is_binary {
                     Vec::new()
+                } else if let Some(reader) = reader.as_ref() {
+                    reader.hunks_between(fd.old_blob.as_deref(), fd.new_blob.as_deref())?
                 } else {
                     intent_git::diff::hunks_between(
                         worktree,
