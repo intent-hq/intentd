@@ -38,19 +38,20 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     ACP_NODE_MAX_OLD_SPACE_MB_MAX, ACP_NODE_MAX_OLD_SPACE_MB_MIN,
     DEFAULT_HISTORY_REPLAY_TOOL_CONTENT_CHARS, DEFAULT_HOOKS_MAX_PER_AGENT,
-    DEFAULT_IDLE_REAP_MINUTES, DEFAULT_MAX_CONCURRENT_ADAPTERS, DEFAULT_MAX_TOP_LEVEL_AGENTS,
-    DEFAULT_PR_CACHE_MAX_AGE_SECONDS, DEFAULT_PR_MONITORS_MAX_PER_AGENT,
-    DEFAULT_PR_MONITOR_DEBOUNCE_SECONDS, DEFAULT_PR_MONITOR_HOURLY_REQUEST_BUDGET,
-    DEFAULT_PR_MONITOR_POLL_SECONDS, DEFAULT_PR_MONITOR_QUOTA_SHARE_PERCENT,
-    DEFAULT_REPORT_TO_PARENT_DEBOUNCE_SECONDS, DEFAULT_SERVER_MAX_OUTSTANDING_RPCS,
-    DEFAULT_SHARING_MAX_CONNECTIONS_PER_GUEST, DEFAULT_SHARING_MAX_GUESTS_PER_WORKSPACE,
-    DEFAULT_SHARING_MAX_GUEST_CONNECTIONS, DEFAULT_STREAM_RETENTION_HOURS,
-    DEFAULT_TOOL_PAYLOAD_RETENTION_DAYS, DEFAULT_UPDATES_CHECK_ON_IDLE,
-    DEFAULT_UPDATES_IDLE_CHECK_INTERVAL_MINUTES, DEFAULT_UPDATES_IDLE_GRACE_SECONDS,
-    DEFAULT_WAKE_RESUME_ENABLED, DEFAULT_WAKE_RESUME_THRESHOLD_SECONDS,
-    DEFAULT_WORKSPACE_API_MAX_OUTPUT_CHARS, DEFAULT_WORKSPACE_API_TOON_OUTPUT,
-    HISTORY_REPLAY_TOOL_CONTENT_CHARS_MAX, HISTORY_REPLAY_TOOL_CONTENT_CHARS_MIN,
-    MAX_CONCURRENT_ADAPTERS_LIMIT, MAX_SHARING_MAX_GUESTS_PER_WORKSPACE,
+    DEFAULT_IDLE_REAP_MINUTES, DEFAULT_MAX_CONCURRENT_ADAPTERS, DEFAULT_MAX_DELEGATION_DEPTH,
+    DEFAULT_MAX_TOP_LEVEL_AGENTS, DEFAULT_PR_CACHE_MAX_AGE_SECONDS,
+    DEFAULT_PR_MONITORS_MAX_PER_AGENT, DEFAULT_PR_MONITOR_DEBOUNCE_SECONDS,
+    DEFAULT_PR_MONITOR_HOURLY_REQUEST_BUDGET, DEFAULT_PR_MONITOR_POLL_SECONDS,
+    DEFAULT_PR_MONITOR_QUOTA_SHARE_PERCENT, DEFAULT_REPORT_TO_PARENT_DEBOUNCE_SECONDS,
+    DEFAULT_SERVER_MAX_OUTSTANDING_RPCS, DEFAULT_SHARING_MAX_CONNECTIONS_PER_GUEST,
+    DEFAULT_SHARING_MAX_GUESTS_PER_WORKSPACE, DEFAULT_SHARING_MAX_GUEST_CONNECTIONS,
+    DEFAULT_STREAM_RETENTION_HOURS, DEFAULT_TOOL_PAYLOAD_RETENTION_DAYS,
+    DEFAULT_UPDATES_CHECK_ON_IDLE, DEFAULT_UPDATES_IDLE_CHECK_INTERVAL_MINUTES,
+    DEFAULT_UPDATES_IDLE_GRACE_SECONDS, DEFAULT_WAKE_RESUME_ENABLED,
+    DEFAULT_WAKE_RESUME_THRESHOLD_SECONDS, DEFAULT_WORKSPACE_API_MAX_OUTPUT_CHARS,
+    DEFAULT_WORKSPACE_API_TOON_OUTPUT, HISTORY_REPLAY_TOOL_CONTENT_CHARS_MAX,
+    HISTORY_REPLAY_TOOL_CONTENT_CHARS_MIN, MAX_CONCURRENT_ADAPTERS_LIMIT,
+    MAX_DELEGATION_DEPTH_LIMIT, MAX_SHARING_MAX_GUESTS_PER_WORKSPACE,
     MIN_UPDATES_IDLE_CHECK_INTERVAL_MINUTES, MIN_UPDATES_IDLE_GRACE_SECONDS,
     TOOL_PAYLOAD_RETENTION_DAYS_MAX,
 };
@@ -1072,6 +1073,11 @@ pub struct AgentsSettings {
     /// user/FE-created agents are never blocked by it (minimum 1; no
     /// unlimited value).
     pub max_top_level_agents: u32,
+    /// `agents.maxDelegationDepth` — maximum sub-agent delegation depth
+    /// (depth 0 = top-level, depth 1 = child, depth 2 = grandchild; `0`
+    /// disables sub-agent delegation; range `0`–[`MAX_DELEGATION_DEPTH_LIMIT`];
+    /// read live per call, no restart required).
+    pub max_delegation_depth: u32,
     /// `agents.idleReapMinutes` — minutes before an idle agent is reaped
     /// (0 disables idle reaping).
     pub idle_reap_minutes: u32,
@@ -1157,6 +1163,7 @@ impl Default for AgentsSettings {
             acp_node_max_old_space_mb: None,
             max_concurrent_adapters: DEFAULT_MAX_CONCURRENT_ADAPTERS,
             max_top_level_agents: DEFAULT_MAX_TOP_LEVEL_AGENTS,
+            max_delegation_depth: DEFAULT_MAX_DELEGATION_DEPTH,
             idle_reap_minutes: DEFAULT_IDLE_REAP_MINUTES,
             report_to_parent_debounce_seconds: DEFAULT_REPORT_TO_PARENT_DEBOUNCE_SECONDS,
             history_replay_tool_content_chars: DEFAULT_HISTORY_REPLAY_TOOL_CONTENT_CHARS,
@@ -2174,6 +2181,13 @@ impl SettingsFile {
                 &format!("must be at least 1, got {top_level}"),
             ));
         }
+        let max_depth = self.agents.max_delegation_depth;
+        if max_depth > MAX_DELEGATION_DEPTH_LIMIT {
+            return Err(bad(
+                "agents.maxDelegationDepth",
+                &format!("must be between 0 and {MAX_DELEGATION_DEPTH_LIMIT}, got {max_depth}"),
+            ));
+        }
         let replay_chars = self.agents.history_replay_tool_content_chars;
         if !(HISTORY_REPLAY_TOOL_CONTENT_CHARS_MIN..=HISTORY_REPLAY_TOOL_CONTENT_CHARS_MAX)
             .contains(&replay_chars)
@@ -2788,6 +2802,10 @@ maxConcurrentAdapters = 6
 # workspace, enforced on the peer-spawn path as the runaway-spawn guard;
 # user-created agents are never blocked by it (minimum 1; no unlimited value).
 maxTopLevelAgents = 20
+# Max delegation depth -- maximum sub-agent delegation depth (0 = disable
+# sub-agent delegation, 1 = children only, 2 = grandchildren; range 0-10;
+# read live per call, no restart required).
+maxDelegationDepth = 2
 # Idle reap minutes -- minutes before an idle agent is reaped (0 disables idle
 # reaping). The main lever on resident memory: every agent touched inside the
 # window keeps its whole subtree alive (~0.66 GB each when idle), so a seat
@@ -3074,6 +3092,7 @@ mod tests {
         assert_eq!(d.logging.level, LogLevel::Info);
         assert_eq!(d.agents.max_concurrent, 0);
         assert_eq!(d.agents.max_top_level_agents, DEFAULT_MAX_TOP_LEVEL_AGENTS);
+        assert_eq!(d.agents.max_delegation_depth, DEFAULT_MAX_DELEGATION_DEPTH);
         assert_eq!(d.agents.idle_reap_minutes, DEFAULT_IDLE_REAP_MINUTES);
         assert_eq!(
             d.agents.history_replay_tool_content_chars,
@@ -3325,6 +3344,10 @@ mod tests {
             (
                 "[agents]\nmaxTopLevelAgents = 0\n",
                 "agents.maxTopLevelAgents",
+            ),
+            (
+                "[agents]\nmaxDelegationDepth = 11\n",
+                "agents.maxDelegationDepth",
             ),
             (
                 "[workspaceApi]\nmaxOutputChars = 500\n",
@@ -4995,5 +5018,37 @@ mod tests {
         let host_to_orch = Regular.check_transition_to(Orchestrator).unwrap_err();
         assert!(host_to_orch.contains("in-flight or local agents"));
         assert!(host_to_orch.contains("intentd uninstall"));
+    }
+
+    #[test]
+    fn max_delegation_depth_defaults_bounds_and_template_round_trip() {
+        let parsed = SettingsFile::parse_str("").expect("empty file parses");
+        assert_eq!(parsed.agents.max_delegation_depth, 2);
+        assert_eq!(DEFAULT_MAX_DELEGATION_DEPTH, 2);
+        assert_eq!(MAX_DELEGATION_DEPTH_LIMIT, 10);
+
+        assert!(DEFAULT_CONFIG_TEMPLATE.contains("maxDelegationDepth = 2"));
+        let templated = SettingsFile::parse_str(DEFAULT_CONFIG_TEMPLATE).expect("template parses");
+        assert_eq!(
+            templated.agents.max_delegation_depth,
+            DEFAULT_MAX_DELEGATION_DEPTH
+        );
+
+        for legal in [0, 1, 2, 5, MAX_DELEGATION_DEPTH_LIMIT] {
+            let file =
+                SettingsFile::parse_str(&format!("[agents]\nmaxDelegationDepth = {legal}\n"))
+                    .expect("legal value parses");
+            assert_eq!(file.agents.max_delegation_depth, legal);
+        }
+
+        for bad in [MAX_DELEGATION_DEPTH_LIMIT + 1, 100] {
+            let err = SettingsFile::parse_str(&format!("[agents]\nmaxDelegationDepth = {bad}\n"))
+                .expect_err("over-limit value must fail");
+            assert!(
+                err.to_string().contains("agents.maxDelegationDepth"),
+                "error should name key: {err}"
+            );
+        }
+        assert!(SettingsFile::parse_str("[agents]\nmaxDelegationDepth = -1\n").is_err());
     }
 }

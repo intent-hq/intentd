@@ -40,6 +40,16 @@ pub const MAX_CONCURRENT_ADAPTERS_LIMIT: u32 = 64;
 /// unlimited value.
 pub const DEFAULT_MAX_TOP_LEVEL_AGENTS: u32 = 20;
 
+/// Default maximum sub-agent delegation depth (`agents.maxDelegationDepth`).
+/// Depth 0 = top-level (user-created or peer) agent, depth 1 = child, depth 2 =
+/// grandchild. Setting `0` disables sub-agent delegation completely. Read live
+/// per delegation call — no daemon restart required.
+pub const DEFAULT_MAX_DELEGATION_DEPTH: u32 = 2;
+
+/// Upper bound accepted for `agents.maxDelegationDepth` so a hand-edited
+/// config or settings update cannot remove the runaway-recursion guard.
+pub const MAX_DELEGATION_DEPTH_LIMIT: u32 = 10;
+
 /// Default V8 `--max-old-space-size` cap in MB (`agents.acpNodeMaxOldSpaceMb`)
 /// injected via `NODE_OPTIONS` into Node/Electron ACP provider processes.
 /// V8's own default (~1.7 GB) is too small for long-lived coordinator

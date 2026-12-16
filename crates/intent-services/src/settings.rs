@@ -3045,6 +3045,15 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             f64::from(intent_core::config::DEFAULT_MAX_TOP_LEVEL_AGENTS),
         ),
         number(
+            "agents.maxDelegationDepth",
+            "Max delegation depth",
+            "Maximum sub-agent delegation depth (0 disables sub-agent delegation, 1 allows children only, 2 allows grandchildren; range 0-10; applies live, no restart required)",
+            "agents",
+            Some(0.0),
+            Some(f64::from(intent_core::config::MAX_DELEGATION_DEPTH_LIMIT)),
+            f64::from(intent_core::config::DEFAULT_MAX_DELEGATION_DEPTH),
+        ),
+        number(
             "agents.idleReapMinutes",
             "Idle reap minutes",
             "Minutes before an idle agent is reaped (0 disables idle reaping)",
@@ -3538,6 +3547,14 @@ pub fn max_concurrent_adapters(settings: &SettingsFile) -> u32 {
     } else {
         n
     }
+}
+
+/// The effective `agents.maxDelegationDepth` setting: maximum sub-agent
+/// delegation depth (`0` disables sub-agent delegation; bounded to `0..=10`;
+/// read live from the settings snapshot at each call, no restart required).
+#[must_use]
+pub fn max_delegation_depth(settings: &SettingsFile) -> i64 {
+    i64::from(settings.agents.max_delegation_depth)
 }
 
 /// The effective `agents.reportToParentDebounceSeconds` setting: the grace
@@ -5552,6 +5569,7 @@ mod tests {
             "agents.acpNodeMaxOldSpaceMb",
             "agents.maxConcurrentAdapters",
             "agents.maxTopLevelAgents",
+            "agents.maxDelegationDepth",
             "agents.idleReapMinutes",
             "agents.reportToParentDebounceSeconds",
             "agents.historyReplayToolContentChars",
@@ -8187,6 +8205,42 @@ mod tests {
             .expect("the minimum itself is legal");
         def.validate(&json!(0))
             .expect_err("0 must be rejected — there is no unlimited value");
+    }
+
+    #[test]
+    fn max_delegation_depth_catalog_entry_is_toml_backed() {
+        let def = find_definition("agents.maxDelegationDepth")
+            .expect("agents.maxDelegationDepth missing from catalog");
+        assert!(!def.sensitive);
+        assert!(!def.read_only);
+        assert_eq!(def.category, "agents");
+        assert!(matches!(
+            def.ty,
+            SettingType::Number {
+                min: Some(0.0),
+                max: Some(10.0)
+            }
+        ));
+        assert_eq!(def.default_value, Some(json!(2.0)));
+        assert_eq!(intent_core::config::DEFAULT_MAX_DELEGATION_DEPTH, 2);
+        assert_eq!(
+            SettingsFile::default().agents.max_delegation_depth,
+            intent_core::config::DEFAULT_MAX_DELEGATION_DEPTH,
+        );
+        assert!(KNOWN_PATHS.contains(&"agents.maxDelegationDepth"));
+        def.validate(&json!(0)).expect("0 disables delegation");
+        def.validate(&json!(10)).expect("max bound is legal");
+        def.validate(&json!(-1))
+            .expect_err("negative depth must be rejected");
+        def.validate(&json!(11))
+            .expect_err("depth above limit must be rejected");
+
+        let mut settings = SettingsFile::default();
+        assert_eq!(max_delegation_depth(&settings), 2);
+        settings.agents.max_delegation_depth = 0;
+        assert_eq!(max_delegation_depth(&settings), 0);
+        settings.agents.max_delegation_depth = 5;
+        assert_eq!(max_delegation_depth(&settings), 5);
     }
 
     /// `agents.reportToParentDebounceSeconds` is a TOML-backed number

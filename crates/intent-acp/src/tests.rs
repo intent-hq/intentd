@@ -11649,6 +11649,12 @@ mod wsapi4_bindings_tests {
         /// value (topLevel cap tests; the real settings layer normalizes
         /// numbers to the float wire shape).
         max_top_level_agents_setting: Mutex<Option<Value>>,
+        /// When set, `settings_get("agents.maxDelegationDepth")` serves this
+        /// value (delegation-depth cap tests; normalized float wire shape).
+        max_delegation_depth_setting: Mutex<Option<Value>>,
+        /// Optional `(agent_id, depth)` overrides served by `agent_get` on
+        /// `metadata.delegation_depth` (delegation-depth tests).
+        agent_depths: Mutex<Vec<(String, i64)>>,
         /// Agent ids `agent_get` serves with `isBackground: true` metadata
         /// (background-caller denial tests for `create({ topLevel: true })`).
         background_agent_ids: Mutex<Vec<String>>,
@@ -11851,6 +11857,12 @@ mod wsapi4_bindings_tests {
                         .unwrap()
                         .clone()
                         .unwrap_or(Value::Null),
+                    "agents.maxDelegationDepth" => self
+                        .max_delegation_depth_setting
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or(Value::Null),
                     _ => Value::Null,
                 };
                 Ok(json!({ "path": path, "value": value }))
@@ -11930,6 +11942,13 @@ mod wsapi4_bindings_tests {
             let ws = workspace_id.unwrap_or_else(|| WorkspaceId::from_string("amber-forest"));
             let error = self.agent_get_error.lock().unwrap().clone();
             let is_background = self.background_agent_ids.lock().unwrap().contains(&id);
+            let depth = self
+                .agent_depths
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(agent, _)| *agent == id)
+                .map(|(_, d)| *d);
             let muted = self.muted_agent_ids.lock().unwrap().contains(&id);
             let e2b = self.e2b_agent_ids.lock().unwrap().contains(&id);
             let unbound = self
@@ -11945,6 +11964,7 @@ mod wsapi4_bindings_tests {
                 }
                 let mut agent = stub_agent(&id, &ws);
                 agent.metadata.is_background = is_background;
+                agent.metadata.delegation_depth = depth;
                 agent.notifications_muted = muted;
                 if e2b {
                     agent.node_id = Some("node-e2b".into());
@@ -14827,6 +14847,79 @@ mod wsapi4_bindings_tests {
             .await;
             assert_eq!(resp["result"]["isError"], json!(false));
             assert_eq!(api.agent_create_calls.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_create_and_wake_enforce_live_max_delegation_depth_setting() {
+        let (srv, api) = top_level_create_server("caller-1");
+
+        // Setting 0 blocks depth-0 sub-agent create and wakeOrCreate, while
+        // topLevel: true peer creation stays unaffected.
+        *api.max_delegation_depth_setting.lock().unwrap() = Some(json!(0.0));
+        let resp = call(&srv, "return await ws.agent.create('sub', 'work');").await;
+        assert_eq!(resp["result"]["isError"], json!(true));
+        let t = text(&resp);
+        assert!(
+            t.contains("maximum delegation depth (0)"),
+            "expected depth-0 denial, got: {t}"
+        );
+        let resp = call(&srv, "return await ws.agent.wakeOrCreate('task-1', 'go');").await;
+        assert_eq!(resp["result"]["isError"], json!(true));
+        assert!(text(&resp).contains("maximum delegation depth (0)"));
+        assert!(api.agent_create_calls.lock().unwrap().is_empty());
+
+        let peer = call(
+            &srv,
+            "return await ws.agent.create('peer', 'go', { topLevel: true });",
+        )
+        .await;
+        assert_eq!(peer["result"]["isError"], json!(false));
+        assert_eq!(api.agent_create_calls.lock().unwrap().len(), 1);
+
+        // Raising the setting to 3 lets a depth-2 caller create a sub-agent,
+        // while a depth-3 caller is refused.
+        *api.max_delegation_depth_setting.lock().unwrap() = Some(json!(3.0));
+        api.agent_depths
+            .lock()
+            .unwrap()
+            .push(("caller-1".to_string(), 2));
+        let ok = call(&srv, "return await ws.agent.create('sub3', 'work');").await;
+        assert_eq!(ok["result"]["isError"], json!(false));
+        assert_eq!(api.agent_create_calls.lock().unwrap().len(), 2);
+
+        api.agent_depths.lock().unwrap().clear();
+        api.agent_depths
+            .lock()
+            .unwrap()
+            .push(("caller-1".to_string(), 3));
+        let denied = call(&srv, "return await ws.agent.create('sub4', 'work');").await;
+        assert_eq!(denied["result"]["isError"], json!(true));
+        assert!(text(&denied).contains("maximum delegation depth (3)"));
+    }
+
+    #[tokio::test]
+    async fn agent_create_delegation_depth_ignores_invalid_setting_values() {
+        for bad in [
+            json!(-1.0),
+            json!(11.0),
+            json!(1.5),
+            json!("deep"),
+            Value::Null,
+        ] {
+            let (srv, api) = top_level_create_server("caller-1");
+            *api.max_delegation_depth_setting.lock().unwrap() = Some(bad);
+            api.agent_depths
+                .lock()
+                .unwrap()
+                .push(("caller-1".to_string(), 2));
+            let resp = call(&srv, "return await ws.agent.create('sub', 'work');").await;
+            assert_eq!(resp["result"]["isError"], json!(true));
+            assert!(
+                text(&resp).contains("maximum delegation depth (2)"),
+                "expected fallback to default 2, got: {}",
+                text(&resp)
+            );
         }
     }
 
