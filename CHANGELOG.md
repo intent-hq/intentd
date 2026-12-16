@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.478] - 2026-12-16
+
+### 🚀 Features
+
+- *(server)* Add ServerPeerMtls peer role SANs and /internal/forward mux (P1a) ([#4503](https://github.com/intent-hq/intentd/pull/4503))
+
+
 ## [0.11.477] - 2026-12-16
 
 ### ⚡ Performance
