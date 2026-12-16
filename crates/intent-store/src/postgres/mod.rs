@@ -57,6 +57,10 @@ use sqlx::Transaction;
 pub use sqlx::postgres::PgPool;
 
 pub(crate) use agents::PreparedPgMonitorMessage;
+pub use desktop_connections::{
+    DesktopConnectionRow, DesktopConnectionUpsert, DESKTOP_CONNECTION_RENEW_INTERVAL,
+    DESKTOP_CONNECTION_TTL,
+};
 pub use lease::{
     LeaseHeld, OpenClaim, OwnedOpen, TenantClaim, TenantLease, TenantLeaseKeeper,
     LEASE_FENCE_MARGIN, LEASE_TTL,
@@ -90,6 +94,7 @@ mod completion_watches;
 mod context_usage;
 mod delete_grace;
 mod desktop;
+mod desktop_connections;
 mod discussions;
 mod dismissal_notice;
 mod events;

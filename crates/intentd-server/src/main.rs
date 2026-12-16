@@ -787,12 +787,32 @@ async fn start_multi_tenant_listener(
         })
     }));
     for owner in served {
+        if let Some(peer_pool) = peer_pool.as_ref() {
+            let cluster_reverse = intentd_server::forward::ClusterReverseRegistry::start(
+                owner.tenant().to_owned(),
+                instance.to_owned(),
+                owner.services().store().clone(),
+                pool.clone(),
+                peer_pool.clone(),
+            );
+            owner.reverse().set_cluster_bridge(Some(cluster_reverse));
+        }
         if let Err(error) = mount_owner(pool, keyring, &listener, owner).await {
             listener.stop().await;
             return Err(error);
         }
     }
     for replica in replicas {
+        if let Some(peer_pool) = peer_pool.as_ref() {
+            let cluster_reverse = intentd_server::forward::ClusterReverseRegistry::start(
+                replica.tenant().to_owned(),
+                instance.to_owned(),
+                replica.services().store().clone(),
+                pool.clone(),
+                peer_pool.clone(),
+            );
+            replica.reverse().set_cluster_bridge(Some(cluster_reverse));
+        }
         let forwarder = peer_pool.as_ref().map(|peer_pool| {
             let lookup_pool = pool.clone();
             let lookup: intentd_server::forward::HolderLookupFn = Arc::new(move |tenant_id| {

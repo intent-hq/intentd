@@ -42,6 +42,10 @@ pub enum ForwardKind {
     /// The client WebSocket `parent_conn_id` dropped on the replica; cancel all
     /// in-flight work bound to it.
     ParentConnDropped,
+    /// Holder-to-replica reverse RPC targeting a specific desktop connection
+    /// (`desktop.client_id`, `desktop.connection_epoch`, `desktop.principal_id`)
+    /// hosted by the receiving process (P4).
+    ReverseCall,
 }
 
 /// Authenticated caller metadata carried across `/internal/forward` (P0 §2.2).
@@ -109,6 +113,19 @@ pub enum ForwardReply {
     /// Credential was revoked, host role changed, or desktop principal mismatched;
     /// replica closes the client WS with `1008 Policy Violation`.
     AuthRevoked { reason: String },
+    /// Successful reverse RPC result returned by the target desktop (P4).
+    ReverseOk(Value),
+    /// Reverse RPC failed on the receiving process (forbidden, timeout, or
+    /// desktop-returned JSON-RPC error) (P4).
+    ReverseErr {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+        timed_out: bool,
+    },
+    /// Target `(connection_epoch, client_id)` is not live on the receiving
+    /// process (stale `desktop_connection` row) (P4).
+    ReverseTargetGone,
 }
 
 /// JSON-RPC error frame when no live holder is available after the 2 s grace

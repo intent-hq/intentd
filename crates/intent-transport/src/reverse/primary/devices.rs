@@ -15,7 +15,7 @@ use super::{ClientTransition, PrimaryReverseGuard, ReverseClientIdentity, State}
 pub(super) struct DeviceBinding {
     pub(super) identity: ReverseClientIdentity,
     pub(super) principal_id: PrincipalId,
-    hello_seq: u64,
+    pub(super) hello_seq: u64,
 }
 
 impl State {
@@ -118,18 +118,35 @@ impl PrimaryReverseGuard {
     /// are never consumed. The caller has already reconciled browser authority.
     pub(crate) fn bind_device(&self, identity: ReverseClientIdentity, principal_id: PrincipalId) {
         let Some(inner) = &self.registry else { return };
-        let mut state = inner.lock();
-        let Some(entry) = state.entries.iter_mut().find(|e| e.id == self.id) else {
-            return;
+        let (old_epoch, snapshot) = {
+            let mut state = inner.lock();
+            let Some(entry) = state.entries.iter_mut().find(|e| e.id == self.id) else {
+                return;
+            };
+            let old_epoch = if entry.device.is_some() {
+                Some(entry.desktop_epoch.clone())
+            } else {
+                None
+            };
+            entry.desktop_epoch = intent_core::desktop::new_connection_epoch();
+            entry.device_managed = true;
+            entry.device = Some(DeviceBinding {
+                identity,
+                principal_id,
+                hello_seq: inner.next_hello_seq.fetch_add(1, Ordering::Relaxed) + 1,
+            });
+            let snapshot = entry.to_local_desktop_entry();
+            state.refresh_devices(&inner.transitions);
+            (old_epoch, snapshot)
         };
-        entry.desktop_epoch = intent_core::desktop::new_connection_epoch();
-        entry.device_managed = true;
-        entry.device = Some(DeviceBinding {
-            identity,
-            principal_id,
-            hello_seq: inner.next_hello_seq.fetch_add(1, Ordering::Relaxed) + 1,
-        });
-        state.refresh_devices(&inner.transitions);
+        if let Some(bridge) = inner.cluster_bridge() {
+            if let Some(old_epoch) = old_epoch {
+                bridge.on_local_removed(old_epoch);
+            }
+            if let Some(snapshot) = snapshot {
+                bridge.on_local_bound(snapshot);
+            }
+        }
     }
 }
 

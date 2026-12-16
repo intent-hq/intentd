@@ -127,8 +127,116 @@ impl PeerLinkPool {
         }
     }
 
+    /// The local `instance_id` advertised by this pool in `X-Intent-Peer-Instance`.
+    #[must_use]
+    pub fn source_instance_id(&self) -> &str {
+        &self.config.source_instance_id
+    }
+
     fn next_stream_id(&self) -> u64 {
         self.next_stream_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Send one `ForwardKind::ReverseCall` envelope to `target` over the pooled
+    /// `/internal/forward` mTLS link and await its [`ForwardReply`].
+    ///
+    /// # Errors
+    /// Returns an error string if the peer could not be reached, the link
+    /// dropped while the call was in flight, or the outer timeout elapsed.
+    pub async fn send_reverse_call(
+        &self,
+        target: &PeerTarget,
+        mut envelope: ForwardEnvelope,
+        timeout: Duration,
+    ) -> Result<ForwardReply, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let remaining_before_connect = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .ok_or_else(|| "reverse call timed out before connect".to_owned())?;
+        let link = tokio::time::timeout(remaining_before_connect, self.get_or_connect(target))
+            .await
+            .map_err(|_| "reverse call timed out connecting to peer".to_owned())?
+            .inspect_err(|_| {
+                self.evict(target);
+            })?;
+
+        let stream_id = self.next_stream_id();
+        envelope.stream_id = stream_id;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        link.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                stream_id,
+                PendingCall {
+                    tenant_id: envelope.tenant_id.clone(),
+                    parent_conn_id: 0,
+                    reply_tx,
+                },
+            );
+
+        let tenant_id = envelope.tenant_id.clone();
+        match tokio::time::timeout_at(deadline, link.tx.send(envelope)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                link.pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&stream_id);
+                self.evict_if_same(target, &link);
+                return Err("peer link closed before send".to_owned());
+            }
+            Err(_) => {
+                link.pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&stream_id);
+                return Err("reverse call timed out queuing on peer link".to_owned());
+            }
+        }
+
+        // Allow a small grace past the inner reverse timeout so a clean
+        // `ReverseErr { timed_out: true }` reply from the replica wins over
+        // an abrupt outer cancellation.
+        let outer_deadline = deadline + Duration::from_secs(2);
+        match tokio::time::timeout_at(outer_deadline, reply_rx).await {
+            Ok(Ok(PendingOutcome::Reply(reply))) => Ok(reply),
+            Ok(Ok(PendingOutcome::ClientDropped)) => Err("reverse call cancelled".to_owned()),
+            Ok(Err(_)) => {
+                self.evict_if_same(target, &link);
+                Err("peer link dropped during reverse call".to_owned())
+            }
+            Err(_) => {
+                link.pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&stream_id);
+                let cancel = ForwardEnvelope {
+                    tenant_id,
+                    source_instance_id: self.config.source_instance_id.clone(),
+                    stream_id,
+                    parent_conn_id: 0,
+                    kind: ForwardKind::Cancel,
+                    caller: ForwardedCaller::UnauthenticatedInvite,
+                    client_id: None,
+                    device_name: None,
+                    is_tcp: true,
+                    desktop: None,
+                    client_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    rpc_id: None,
+                    method: String::new(),
+                    params: serde_json::Value::Null,
+                    deadline_ms: 0,
+                };
+                let _ = link.tx.try_send(cancel);
+                Ok(ForwardReply::ReverseErr {
+                    code: 0,
+                    message: "reverse call timed out waiting for peer".to_owned(),
+                    data: None,
+                    timed_out: true,
+                })
+            }
+        }
     }
 
     fn target_connect_lock(&self, target: &PeerTarget) -> Arc<tokio::sync::Mutex<()>> {
@@ -818,6 +926,19 @@ impl ReplicaForwarder for ServerForwarder {
                         // is unknown (§13.4). Peer is still alive for other tenants,
                         // so only invalidate this tenant's holder cache.
                         self.invalidate_for(&resource_key);
+                        return ForwardUnaryOutcome::Response(
+                            req.rpc_id.as_ref().map(holder_changed_frame),
+                        );
+                    }
+                    Ok(Ok(PendingOutcome::Reply(
+                        ForwardReply::ReverseOk(_)
+                        | ForwardReply::ReverseErr { .. }
+                        | ForwardReply::ReverseTargetGone,
+                    ))) => {
+                        // Unexpected reverse reply on a unary stream; treat as
+                        // protocol mismatch / unknown outcome without retry.
+                        self.invalidate_cache();
+                        self.pool.evict_if_same(&target, &link);
                         return ForwardUnaryOutcome::Response(
                             req.rpc_id.as_ref().map(holder_changed_frame),
                         );

@@ -10,6 +10,7 @@
 pub mod client;
 pub mod envelope;
 pub mod resolver;
+pub mod reverse;
 pub mod server;
 
 use std::time::Duration;
@@ -24,6 +25,9 @@ pub use envelope::{
     ForwardEnvelope, ForwardKind, ForwardReply, ForwardReplyFrame, ForwardedCaller,
     ForwardedDesktopConnection, MAX_PEER_FRAME_BYTES,
 };
+pub use reverse::handle_reverse_call_envelope;
+#[cfg(feature = "postgres")]
+pub use reverse::ClusterReverseRegistry;
 pub use server::{handle_internal_forward_ws, ForwardTargetLookup, MountedForwardTarget};
 
 /// Internal server-peer forwarding path served only on `HopKind::ServerPeerMtls`

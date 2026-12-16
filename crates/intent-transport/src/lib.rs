@@ -38,8 +38,9 @@ pub use protocol::{
     ROUTER_PROTOCOL_VERSION,
 };
 pub use reverse::{
-    ClientPresence, ClientTransition, LiveClient, PrimaryReverseGuard, PrimaryReverseRegistry,
-    ResolvedClient, ReverseChannel, ReverseClientIdentity, ReverseTransport,
+    ClientPresence, ClientTransition, ClusterReverseBridge, LiveClient, LocalDesktopEntry,
+    PrimaryReverseGuard, PrimaryReverseRegistry, RemoteDesktopEntry, RemoteReverseError,
+    ResolvedClient, ReverseChannel, ReverseClientIdentity, ReverseError, ReverseTransport,
 };
 pub use router::handle_message;
 pub use rpc_limit::RpcLimiter;

@@ -50,6 +50,8 @@ mod concurrency_support;
 mod delete_grace;
 #[path = "postgres_backend/desktop.rs"]
 mod desktop;
+#[path = "postgres_backend/desktop_connections.rs"]
+mod desktop_connections;
 #[path = "postgres_backend/discussions.rs"]
 mod discussions;
 #[path = "postgres_backend/dismissal_notices.rs"]
