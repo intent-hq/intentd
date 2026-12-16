@@ -32,15 +32,17 @@
 //!    (about hourly; item 11). A successful automatic check (startup,
 //!    scheduled, failed-start, or idle) also records `last_check_at`;
 //!    failed and manual checks do not
-//! 4. update found mid-run by the alpha/beta periodic check (`k=daily`): download/verify/install first, then stop the
-//!    child gracefully (SIGTERM on Unix, local shutdown RPC on Windows,
-//!    followed by a bounded kill fallback) and respawn the new version with the same args. A version
-//!    that is already installed and named by `state.json` but is not the
-//!    one running — staged by a SIGUSR2 check (item 10) the daemon has not
-//!    yet restarted into, or by a concurrent updater — counts as an update
-//!    found: the periodic check forces the same graceful stop + respawn.
-//!    Stable takes a found version through the idle handshake instead
-//!    (item 11)
+//! 4. update found mid-run by any automatic check (`k=daily`, daily on stable
+//!    or 12–24 h periodic on alpha/beta): download/verify/install first, then
+//!    on unix hand it to the child via SIGUSR2 ("staged; exit when idle",
+//!    item 10) and force a graceful stop + respawn only if the child has not
+//!    taken it within [`SupervisorConfig::staged_restart_after`] (24 h). A
+//!    version that is already installed and named by `state.json` but is not
+//!    the one running — staged by a concurrent updater or an earlier check —
+//!    is handed over the same way without resetting the fallback clock. Off
+//!    unix (no idle-restart handshake), a found version stops the child
+//!    gracefully (local shutdown RPC on Windows, followed by a bounded kill
+//!    fallback) and respawns it at once
 //! 5. any child exit the sitter did not request (non-zero, signal, or on
 //!    unix a clean exit 0, e.g. a stray SIGTERM sent to the daemon alone;
 //!    `system.shutdown` under a sitter stops the sitter instead) → respawn
@@ -112,9 +114,9 @@
 //!     once no agent turn and no command-mode script run has been in flight
 //!     for `updates.idleGraceSeconds` (default 120 s), at most every `updates.idleCheckIntervalMinutes`
 //!     (default 60), so an idle daemon picks up a publish within about that
-//!     interval instead of waiting for item 3's 12–24 h schedule — which
-//!     stays the forced fallback: a daemon that never gets idle is caught by
-//!     item 4 at the next periodic check, busy or not. Setting
+//!     interval instead of waiting for item 3's 12–24 h schedule; a daemon
+//!     that never gets idle is caught by [`SupervisorConfig::staged_restart_after`]
+//!     (24 h) once a version is staged. Setting
 //!     `updates.checkOnIdle=false` on the daemon stops the requests (live,
 //!     no restart) and leaves only the periodic path. A SIGUSR1 arriving
 //!     while the idle-mode check is in flight escalates it to item 9's
@@ -125,11 +127,8 @@
 //!     hourly, jittered) makes a network check (`k=daily`) only when one is
 //!     due, so rollover checks spread across the first hour of the UTC day;
 //!     a failed check is not recorded, so the next tick retries. A found
-//!     version is staged and the child is sent SIGUSR2 (item 10's
-//!     hand-off, restart when idle); if it is still not running
-//!     [`SupervisorConfig::staged_restart_after`] (24 h) later, a tick
-//!     forces item 4's graceful stop + respawn. Off unix (no handshake) a
-//!     found version restarts the child at once, as in item 4. A SIGUSR2
+//!     version is handed to the child via item 4/10 (idle restart on unix,
+//!     forced after [`SupervisorConfig::staged_restart_after`]). A SIGUSR2
 //!     when no check is due makes no request but still hands an
 //!     already-staged version to the child. Manual checks (item 9,
 //!     `intentd update`) always run and never count as the day's check.
@@ -226,8 +225,8 @@ pub struct SupervisorConfig {
     pub tick_min: Duration,
     /// Upper bound (exclusive) of the stable channel's local tick.
     pub tick_max: Duration,
-    /// On stable, how long a version staged for an idle restart may wait
-    /// before the tick forces the restart.
+    /// How long a version staged for an idle restart may wait before the
+    /// sitter forces the restart.
     pub staged_restart_after: Duration,
     /// First respawn delay after an unexpected child exit.
     pub backoff_initial: Duration,
@@ -344,8 +343,9 @@ pub enum Cadence {
     /// Stable: at most one successful automatic check per UTC day, polled
     /// by a cheap local tick; a found version restarts the daemon when idle.
     Daily,
-    /// Alpha/beta: a check every 12–24 h that force-restarts onto a found
-    /// version, plus a check on every idle request.
+    /// Alpha/beta: a check every 12–24 h plus a check on every idle request;
+    /// a found version restarts the daemon when idle (forced after
+    /// `staged_restart_after`).
     Periodic,
 }
 
@@ -367,9 +367,9 @@ pub fn daily_check_due(last_success: Option<OffsetDateTime>, now: OffsetDateTime
     })
 }
 
-/// How a stable daily check takes a found version, for log lines: the
+/// How an automatic check takes a found version, for log lines: the
 /// idle-restart handshake on unix, an immediate restart elsewhere.
-fn daily_restart_note() -> &'static str {
+fn staged_restart_note() -> &'static str {
     if cfg!(unix) {
         "asking daemon to restart when idle"
     } else {
@@ -768,9 +768,9 @@ impl Supervisor {
         // `agents.resumeInterruptedOnStart=off`, agents interrupted by the
         // update then stay unresumed (a crash respawn is a plain restart).
         let mut last_ran_version: Option<String> = None;
-        // Stable only: when a version was first handed to the running child
-        // for an idle restart, so the tick can force it once
-        // `staged_restart_after` passes. Set to `None` on every spawn.
+        // When a version was first handed to the running child for an idle
+        // restart, so the fallback timer forces it once `staged_restart_after`
+        // passes. Set to `None` on every spawn.
         let mut staged_at: Option<Instant>;
 
         loop {
@@ -928,6 +928,8 @@ impl Supervisor {
 
             // Supervise this child until it exits or the sitter stops it.
             loop {
+                let staged_deadline =
+                    staged_at.and_then(|at| at.checked_add(self.config.staged_restart_after));
                 tokio::select! {
                     status = child.wait() => {
                         // The failure phrasings built here ("exited
@@ -1047,117 +1049,86 @@ impl Supervisor {
                         }
                         break; // respawn (possibly a new version after SIGHUP)
                     }
+                    () = async {
+                        if let Some(deadline) = staged_deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }, if supervised && staged_deadline.is_some() => {
+                        if let Some(version) = self.staged_version(&current_version) {
+                            eprintln!(
+                                "intentd-sitter: staged intentd {version} was not taken within {:?}; restarting daemon",
+                                self.config.staged_restart_after
+                            );
+                            self.graceful_stop(&mut child).await;
+                            current_version = version;
+                            backoff = self.config.backoff_initial;
+                            failures = 0;
+                            break; // respawn the staged version
+                        }
+                        staged_at = None;
+                    }
                     () = tokio::time::sleep_until(next_check_at), if supervised => {
                         let channel = self.effective_channel();
-                        if cadence_for(channel) == Cadence::Daily {
-                            // Stable: a cheap local tick. Check only when no
-                            // successful check is recorded today; a found
-                            // version restarts the daemon when idle.
-                            let mut found = None;
-                            let mut succeeded = false;
-                            if self.daily_check_is_due() {
-                                match self.check(channel, CheckTrigger::Daily).await {
-                                    Ok(UpdateOutcome::Installed { version, previous }) => {
-                                        succeeded = true;
-                                        eprintln!(
-                                            "intentd-sitter: installed intentd {version} (was {}); {}",
-                                            previous.as_deref().unwrap_or("none"),
-                                            daily_restart_note()
-                                        );
-                                        found = Some(version);
-                                    }
-                                    Ok(UpdateOutcome::AlreadyCurrent { version })
-                                        if version != current_version
-                                            && self.paths.daemon_binary(&version).exists() =>
-                                    {
-                                        succeeded = true;
-                                        eprintln!(
-                                            "intentd-sitter: found staged intentd {version} (was {current_version}); {}",
-                                            daily_restart_note()
-                                        );
-                                        found = Some(version);
-                                    }
-                                    Ok(UpdateOutcome::AlreadyCurrent { .. }) => succeeded = true,
-                                    Err(e) => eprintln!(
-                                        "intentd-sitter: update check failed: {e}; will retry at the next tick"
-                                    ),
-                                }
-                            }
-                            next_check_at = self.finish_check(channel, succeeded);
-                            if let Some(version) = found {
-                                // The idle-restart handshake is unix-only;
-                                // elsewhere restart at once, as before.
-                                #[cfg(unix)]
-                                {
-                                    let _ = version;
-                                    forward_signal(&child, nix::sys::signal::Signal::SIGUSR2 as i32);
-                                    staged_at.get_or_insert_with(Instant::now);
-                                }
-                                #[cfg(not(unix))]
-                                {
-                                    self.graceful_stop(&mut child).await;
-                                    current_version = version;
-                                    backoff = self.config.backoff_initial;
-                                    failures = 0;
-                                    break; // respawn the new version
-                                }
-                            }
-                            // Fallback: a staged version the daemon has not
-                            // restarted into within the window is forced.
-                            if staged_at.is_some_and(|at| at.elapsed() >= self.config.staged_restart_after) {
-                                if let Some(version) = self.staged_version(&current_version) {
+                        let cadence = cadence_for(channel);
+                        let should_check = match cadence {
+                            Cadence::Daily => self.daily_check_is_due(),
+                            Cadence::Periodic => true,
+                        };
+                        let mut found = None;
+                        let mut succeeded = false;
+                        if should_check {
+                            match self.check(channel, CheckTrigger::Daily).await {
+                                Ok(UpdateOutcome::Installed { version, previous }) => {
+                                    succeeded = true;
                                     eprintln!(
-                                        "intentd-sitter: staged intentd {version} was not taken within {:?}; restarting daemon",
-                                        self.config.staged_restart_after
+                                        "intentd-sitter: installed intentd {version} (was {}); {}",
+                                        previous.as_deref().unwrap_or("none"),
+                                        staged_restart_note()
                                     );
-                                    self.graceful_stop(&mut child).await;
-                                    current_version = version;
-                                    backoff = self.config.backoff_initial;
-                                    failures = 0;
-                                    break; // respawn the staged version
+                                    found = Some(version);
                                 }
-                                staged_at = None;
+                                // "Already current" relative to the manifest,
+                                // but not the version running: a staged install
+                                // (from an earlier check or a concurrent updater).
+                                Ok(UpdateOutcome::AlreadyCurrent { version })
+                                    if version != current_version
+                                        && self.paths.daemon_binary(&version).exists() =>
+                                {
+                                    succeeded = true;
+                                    eprintln!(
+                                        "intentd-sitter: found staged intentd {version} (was {current_version}); {}",
+                                        staged_restart_note()
+                                    );
+                                    found = Some(version);
+                                }
+                                Ok(UpdateOutcome::AlreadyCurrent { .. }) => succeeded = true,
+                                Err(e) => eprintln!(
+                                    "intentd-sitter: update check failed: {e}; {}",
+                                    match cadence {
+                                        Cadence::Daily => "will retry at the next tick",
+                                        Cadence::Periodic => "will retry at the next scheduled check",
+                                    }
+                                ),
                             }
-                            continue;
                         }
-                        // Alpha/beta: the 12–24 h periodic check, which
-                        // force-restarts onto whatever it finds.
-                        let outcome = self.check(channel, CheckTrigger::Daily).await;
-                        next_check_at = self.finish_check(channel, outcome.is_ok());
-                        match outcome {
-                            Ok(UpdateOutcome::Installed { version, previous }) => {
-                                eprintln!(
-                                    "intentd-sitter: installed intentd {version} (was {}); restarting daemon",
-                                    previous.as_deref().unwrap_or("none")
-                                );
+                        next_check_at = self.finish_check(channel, succeeded);
+                        if let Some(version) = found {
+                            // The idle-restart handshake is unix-only;
+                            // elsewhere restart at once, as before.
+                            #[cfg(unix)]
+                            {
+                                let _ = version;
+                                forward_signal(&child, nix::sys::signal::Signal::SIGUSR2 as i32);
+                                staged_at.get_or_insert_with(Instant::now);
+                            }
+                            #[cfg(not(unix))]
+                            {
                                 self.graceful_stop(&mut child).await;
                                 current_version = version;
                                 backoff = self.config.backoff_initial;
                                 failures = 0;
                                 break; // respawn the new version
                             }
-                            // "Already current" relative to the manifest,
-                            // but not the version running: a staged install
-                            // (SIGUSR2 the daemon never answered, or a
-                            // concurrent updater). Force the restart the
-                            // idle handshake did not deliver.
-                            Ok(UpdateOutcome::AlreadyCurrent { version })
-                                if version != current_version
-                                    && self.paths.daemon_binary(&version).exists() =>
-                            {
-                                eprintln!(
-                                    "intentd-sitter: found staged intentd {version} (was {current_version}); restarting daemon"
-                                );
-                                self.graceful_stop(&mut child).await;
-                                current_version = version;
-                                backoff = self.config.backoff_initial;
-                                failures = 0;
-                                break; // respawn the staged version
-                            }
-                            Ok(UpdateOutcome::AlreadyCurrent { .. }) => {}
-                            Err(e) => eprintln!(
-                                "intentd-sitter: update check failed: {e}; will retry at the next scheduled check"
-                            ),
                         }
                     }
                     event = signals.recv() => {

@@ -332,12 +332,13 @@ trap stop_sleep EXIT
 "#;
 
 /// Fake daemon: log a start line, then run until SIGTERM/SIGINT (both exit
-/// 0 — a graceful daemon shutdown).
+/// 0 — a graceful daemon shutdown) or SIGUSR2 (idle restart exit code).
 fn long_running_script(version: &str) -> String {
     format!(
         "#!/bin/sh\n{PARKED_CHILD_CLEANUP}\
          printf 'start {version} :: %s\\n' \"$*\" >> \"${FAKE_DAEMON_LOG}\"\n\
          trap 'exit 0' TERM INT\n\
+         trap 'exit {RESTART_FOR_UPDATE_EXIT_CODE}' USR2\n\
          sleep 60 &\n\
          sleep_pid=$!\n\
          wait \"$sleep_pid\"\n\
@@ -359,6 +360,7 @@ fn long_running_env_script(version: &str) -> String {
          printf 'start {version} update_restart=%s\\n' \
          \"${{{UPDATE_RESTART_ENV}:-unset}}\" >> \"${FAKE_DAEMON_LOG}\"\n\
          trap 'exit 0' TERM INT\n\
+         trap 'exit {RESTART_FOR_UPDATE_EXIT_CODE}' USR2\n\
          sleep 60 &\n\
          sleep_pid=$!\n\
          wait \"$sleep_pid\"\n\
@@ -850,6 +852,7 @@ fn send_signal(child: &Child, signal: &str) {
 
 const MANIFEST_PATH: &str = "/channel-stable/stable.json";
 const BETA_MANIFEST_PATH: &str = "/channel-beta/beta.json";
+const ALPHA_MANIFEST_PATH: &str = "/channel-alpha/alpha.json";
 
 #[test]
 fn forwards_args_verbatim_and_sitter_stop_exits_cleanly() {
@@ -2660,10 +2663,9 @@ fn sigusr1_during_an_idle_mode_check_escalates_it_to_restart_now() {
 }
 
 /// A staged version the daemon never restarted into (`state.json` names an
-/// installed version other than the running one) is caught by the periodic
-/// check: "already current" relative to the manifest, but not the running
-/// version, so the sitter forces the restart — graceful SIGTERM + respawn of
-/// the staged version, marked as an update restart.
+/// installed version other than the running one) is handed over via SIGUSR2
+/// by the periodic check first, and only force-restarted (graceful SIGTERM +
+/// respawn, marked as an update restart) once `staged_restart_after` passes.
 #[test]
 fn periodic_check_force_restarts_a_staged_version_the_daemon_never_took() {
     let _serial = SERVE_LOOP_SERIAL
@@ -2684,6 +2686,7 @@ fn periodic_check_force_restarts_a_staged_version_the_daemon_never_took() {
             .env_remove(UPDATE_RESTART_ENV)
             .env(CHECK_MIN_ENV, "300")
             .env(CHECK_MAX_ENV, "301")
+            .env(STAGED_RESTART_AFTER_ENV, "1500")
             .env(KILL_TIMEOUT_ENV, "5000")
             .arg("serve"),
     );
@@ -2692,11 +2695,17 @@ fn periodic_check_force_restarts_a_staged_version_the_daemon_never_took() {
         read_or_empty(&log_path).contains("start 0.1.0")
     });
 
-    // Stage 0.2.0 exactly as a SIGUSR2 check leaves it behind a daemon that
-    // never gets idle: installed and named by state.json, not running. The
-    // 0.1.0 manifest is "not newer" than it, so the next periodic check
-    // reports it as already current.
+    // Stage 0.2.0 exactly as a concurrent updater leaves it behind a daemon
+    // that never gets idle: installed and named by state.json, not running.
+    // The 0.1.0 manifest is "not newer" than it, so the next periodic check
+    // reports it as already current, hands it over via SIGUSR2 first, and
+    // forces the restart only after the staged fallback window elapses.
     preinstall(&paths, "0.2.0", &never_idle_script("0.2.0"));
+    wait_until(
+        "daemon 0.1.0 to be asked to restart when idle",
+        Duration::from_secs(15),
+        || read_or_empty(&log_path).contains("usr2 0.1.0"),
+    );
     wait_until("daemon 0.2.0 to start", Duration::from_secs(15), || {
         read_or_empty(&log_path).contains("start 0.2.0")
     });
@@ -2711,18 +2720,235 @@ fn periodic_check_force_restarts_a_staged_version_the_daemon_never_took() {
 
     let lines: Vec<String> = read_or_empty(&log_path).lines().map(String::from).collect();
     assert_eq!(
-        lines,
-        vec![
-            "start 0.1.0 update_restart=unset idle_restart=1".to_string(),
+        lines.first().map(String::as_str),
+        Some("start 0.1.0 update_restart=unset idle_restart=1"),
+        "lines: {lines:?}"
+    );
+    let term_idx = lines
+        .iter()
+        .position(|line| line == "term 0.1.0")
+        .expect("0.1.0 must eventually be stopped by SIGTERM after the fallback window");
+    assert!(
+        term_idx >= 2 && lines[1..term_idx].iter().all(|line| line == "usr2 0.1.0"),
+        "periodic check must hand off via SIGUSR2 before forcing SIGTERM: {lines:?}"
+    );
+    assert_eq!(
+        &lines[term_idx..],
+        &[
             "term 0.1.0".to_string(),
             "start 0.2.0 update_restart=1 idle_restart=1".to_string(),
             "term 0.2.0".to_string(),
         ],
-        "the periodic check must SIGTERM the stale daemon and respawn the staged version"
+        "after the fallback window, the sitter must SIGTERM and respawn the staged version"
     );
     let stderr = read_or_empty(&stderr_path(dir.path()));
     assert!(
-        stderr.contains("found staged intentd 0.2.0 (was 0.1.0); restarting daemon"),
+        stderr
+            .contains("found staged intentd 0.2.0 (was 0.1.0); asking daemon to restart when idle"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("staged intentd 0.2.0 was not taken within"),
+        "stderr: {stderr}"
+    );
+}
+
+/// Alpha/beta periodic checks hand a found update to the daemon via SIGUSR2
+/// ("restart when idle") instead of sending SIGTERM, and subsequent periodic
+/// checks while the daemon stays busy do not force-restart it before
+/// `staged_restart_after`.
+#[test]
+fn alpha_periodic_check_stages_the_update_and_restarts_when_idle() {
+    let _serial = SERVE_LOOP_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = SitterPaths::from_data_dir(dir.path());
+    let release = Barrier::new(dir.path(), "release");
+    preinstall(&paths, "0.1.0", &idle_restart_script("0.1.0", &release));
+    let routes: Routes = Arc::new(Mutex::new(HashMap::from([(
+        ALPHA_MANIFEST_PATH.to_string(),
+        manifest_bare("0.1.0"),
+    )])));
+    let (base_url, requests) = serve_recording(Arc::clone(&routes));
+
+    let mut sitter = spawn_guarded(
+        sitter_command(dir.path(), &base_url)
+            .env_remove(UPDATE_RESTART_ENV)
+            .env(CHECK_MIN_ENV, "200")
+            .env(CHECK_MAX_ENV, "201")
+            .env(STAGED_RESTART_AFTER_ENV, "60000")
+            .env(BACKOFF_INITIAL_ENV, "30000")
+            .env(BACKOFF_CAP_ENV, "30000")
+            .env(KILL_TIMEOUT_ENV, "5000")
+            .args(["serve", "--sitter-channel=alpha"]),
+    );
+    let log_path = daemon_log_path(dir.path());
+    wait_until("daemon 0.1.0 to start", Duration::from_secs(15), || {
+        read_or_empty(&log_path).contains("start 0.1.0")
+    });
+
+    publish(
+        &routes,
+        &base_url,
+        ALPHA_MANIFEST_PATH,
+        "0.2.0",
+        &idle_restart_script("0.2.0", &release),
+    );
+    let stderr = stderr_path(dir.path());
+    wait_until(
+        "the alpha periodic check to stage 0.2.0 and send SIGUSR2",
+        Duration::from_secs(15),
+        || {
+            read_or_empty(&log_path).contains("usr2 0.1.0")
+                && read_or_empty(&stderr).contains(
+                    "installed intentd 0.2.0 (was 0.1.0); asking daemon to restart when idle",
+                )
+        },
+    );
+
+    // Let several more periodic checks fire while 0.1.0 is held busy: none
+    // of them may force SIGTERM before `staged_restart_after`.
+    let checks_after_stage = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| *p == ALPHA_MANIFEST_PATH)
+        .count();
+    wait_until(
+        "subsequent periodic checks to fire while 0.1.0 stays busy",
+        Duration::from_secs(15),
+        || {
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| *p == ALPHA_MANIFEST_PATH)
+                .count()
+                >= checks_after_stage + 2
+        },
+    );
+    let staged = read_or_empty(&log_path);
+    assert!(
+        !staged.contains("term") && !staged.contains("start 0.2.0"),
+        "subsequent periodic checks must not force-restart before staged_restart_after: {staged}"
+    );
+    assert_eq!(
+        state::load(&paths.state_path).current_version.as_deref(),
+        Some("0.2.0")
+    );
+
+    // Once the daemon becomes idle it exits with the restart-for-update code
+    // and the sitter respawns 0.2.0 immediately without backoff.
+    release.release();
+    // fixed-deadline: allow — stays under the 30s BACKOFF_INITIAL_ENV crash backoff
+    wait_until_within("daemon 0.2.0 to start", Duration::from_secs(10), || {
+        read_or_empty(&log_path).contains("start 0.2.0")
+    });
+    send_signal(&sitter, "TERM");
+    let status = wait_exit(&mut sitter, Duration::from_secs(10));
+    assert_eq!(status.code(), Some(0));
+
+    let lines: Vec<String> = read_or_empty(&log_path).lines().map(String::from).collect();
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("start 0.1.0 update_restart=unset idle_restart=1"),
+        "lines: {lines:?}"
+    );
+    let respawn_idx = lines
+        .iter()
+        .position(|line| line == "start 0.2.0 update_restart=1 idle_restart=1")
+        .expect("0.2.0 must start after 0.1.0 exits for the staged update");
+    assert!(
+        respawn_idx >= 2
+            && lines[1..respawn_idx]
+                .iter()
+                .all(|line| line == "usr2 0.1.0"),
+        "alpha periodic checks must hand off via SIGUSR2 without SIGTERM: {lines:?}"
+    );
+    assert_eq!(
+        &lines[respawn_idx..],
+        &[
+            "start 0.2.0 update_restart=1 idle_restart=1".to_string(),
+            "term 0.2.0".to_string(),
+        ],
+        "alpha periodic check must wait for idle exit rather than sending SIGTERM"
+    );
+}
+
+/// Beta: an update staged via SIGUSR2 (idle check) survives subsequent
+/// periodic checks while busy and is only forced once `staged_restart_after`
+/// elapses (even if the next periodic check is far in the future).
+#[test]
+fn beta_sigusr2_staged_update_forces_restart_only_after_fallback_window() {
+    let _serial = SERVE_LOOP_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = SitterPaths::from_data_dir(dir.path());
+    preinstall(&paths, "0.1.0", &never_idle_script("0.1.0"));
+    let routes: Routes = Arc::new(Mutex::new(HashMap::from([(
+        BETA_MANIFEST_PATH.to_string(),
+        manifest_bare("0.1.0"),
+    )])));
+    let base_url = serve(Arc::clone(&routes));
+
+    // Hour-long periodic check interval with a short staged_restart_after:
+    // proves the staged fallback deadline fires on its own without waiting
+    // for the 12-24h periodic timer.
+    let mut sitter = spawn_guarded(
+        sitter_command(dir.path(), &base_url)
+            .env(CHANNEL_ENV, "beta")
+            .env_remove(UPDATE_RESTART_ENV)
+            .env(CHECK_MIN_ENV, "3600000")
+            .env(CHECK_MAX_ENV, "3600001")
+            .env(STAGED_RESTART_AFTER_ENV, "1500")
+            .env(KILL_TIMEOUT_ENV, "5000")
+            .arg("serve"),
+    );
+    let log_path = daemon_log_path(dir.path());
+    wait_until("daemon 0.1.0 to start", Duration::from_secs(15), || {
+        read_or_empty(&log_path).contains("start 0.1.0")
+    });
+
+    publish(
+        &routes,
+        &base_url,
+        BETA_MANIFEST_PATH,
+        "0.2.0",
+        &never_idle_script("0.2.0"),
+    );
+    send_signal(&sitter, "USR2");
+    wait_until(
+        "daemon 0.1.0 to receive SIGUSR2",
+        Duration::from_secs(15),
+        || read_or_empty(&log_path).contains("usr2 0.1.0"),
+    );
+    wait_until(
+        "the fallback window to force 0.2.0",
+        Duration::from_secs(15),
+        || read_or_empty(&log_path).contains("start 0.2.0"),
+    );
+
+    send_signal(&sitter, "TERM");
+    let status = wait_exit(&mut sitter, Duration::from_secs(10));
+    assert_eq!(status.code(), Some(0));
+
+    let lines: Vec<String> = read_or_empty(&log_path).lines().map(String::from).collect();
+    assert_eq!(
+        lines,
+        vec![
+            "start 0.1.0 update_restart=unset idle_restart=1".to_string(),
+            "usr2 0.1.0".to_string(),
+            "term 0.1.0".to_string(),
+            "start 0.2.0 update_restart=1 idle_restart=1".to_string(),
+            "term 0.2.0".to_string(),
+        ],
+        "idle hand-off first, forced restart once staged_restart_after passes"
+    );
+    let stderr = read_or_empty(&stderr_path(dir.path()));
+    assert!(
+        stderr.contains("staged intentd 0.2.0 was not taken within"),
         "stderr: {stderr}"
     );
 }
