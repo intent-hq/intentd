@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.480] - 2026-12-16
+
+### 🚀 Features
+
+- Make the user the final arbiter in Assistant instructions ([#4508](https://github.com/intent-hq/intentd/pull/4508))
+
+### ⚡ Performance
+
+- *(store)* Drop four redundant left-prefix workspace indexes ([#4504](https://github.com/intent-hq/intentd/pull/4504))
+
+### ⚙️ Miscellaneous Tasks
+
+- Enable clippy::significant_drop_in_scrutinee across workspace ([#4501](https://github.com/intent-hq/intentd/pull/4501))
+
+
 ## [0.11.479] - 2026-12-16
 
 ### 🚀 Features
