@@ -305,6 +305,127 @@ async fn set_relations_retries_another_process_write() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_relations_rejects_dependency_invalidated_by_concurrent_move() {
+    let Some(pool) = pool().await else { return };
+    let rig = rig(&pool, "meta-rel-move").await;
+    let folder = rig.insert("folder", None).await;
+    let mut leaf_note = fixtures::note(&rig.ws, "leaf", "body");
+    leaf_note.parent_id = Some(folder.clone());
+    leaf_note.metadata.task = Some(task(TaskStatus::NotStarted));
+    rig.b.insert_note(&leaf_note).await.expect("insert leaf");
+    let leaf = leaf_note.id;
+    let target = rig
+        .insert("target", Some(task(TaskStatus::NotStarted)))
+        .await;
+
+    let svc_b = Services::new_isolated(rig.b.clone());
+    let a = rig.a.clone();
+    let (ws, target_id, leaf_id) = (rig.ws.clone(), target.clone(), leaf.clone());
+    let mut op = tokio::spawn(with_caller(Caller::Daemon, async move {
+        a.task_set_relations(ws, target_id, Some(vec![leaf_id]), None)
+            .await
+    }));
+    assert!(
+        rig.park.reached(&mut op).await.is_none(),
+        "A ended before its write"
+    );
+
+    // While process A is parked before its write tx, process B nests `folder`
+    // (whose child is `leaf`) under `target`.
+    with_caller(
+        Caller::Daemon,
+        svc_b.move_note(
+            rig.ws.clone(),
+            folder.clone(),
+            Some(target.clone()),
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("B moves subtree under target");
+
+    rig.park.release();
+    let res = op.await.expect("A's task");
+    assert!(
+        res.is_err(),
+        "process A must reject now-descendant dependsOn after B's move committed, got {res:?}"
+    );
+    let stored_target = rig.stored(&target).await;
+    assert!(
+        stored_target
+            .metadata
+            .task
+            .as_ref()
+            .unwrap()
+            .depends_on
+            .is_empty(),
+        "invalid ancestor->descendant dependsOn must not be persisted"
+    );
+    assert_eq!(rig.stored(&folder).await.parent_id, Some(target));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mark_as_task_rejects_dependency_invalidated_by_concurrent_move() {
+    let Some(pool) = pool().await else { return };
+    let rig = rig(&pool, "meta-mark-move").await;
+    let folder = rig.insert("folder", None).await;
+    let mut leaf_note = fixtures::note(&rig.ws, "leaf", "body");
+    leaf_note.parent_id = Some(folder.clone());
+    leaf_note.metadata.task = Some(task(TaskStatus::NotStarted));
+    rig.b.insert_note(&leaf_note).await.expect("insert leaf");
+    let leaf = leaf_note.id;
+    let target = rig.insert("target", None).await;
+
+    let svc_b = Services::new_isolated(rig.b.clone());
+    let a = rig.a.clone();
+    let (ws, target_id, leaf_id) = (rig.ws.clone(), target.clone(), leaf.clone());
+    let mut op = tokio::spawn(with_caller(Caller::Daemon, async move {
+        a.mark_as_task(
+            ws,
+            target_id,
+            "not_started".into(),
+            vec![],
+            None,
+            Some(vec![leaf_id]),
+            None,
+            None,
+        )
+        .await
+    }));
+    assert!(
+        rig.park.reached(&mut op).await.is_none(),
+        "A ended before its write"
+    );
+
+    with_caller(
+        Caller::Daemon,
+        svc_b.move_note(
+            rig.ws.clone(),
+            folder.clone(),
+            Some(target.clone()),
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("B moves subtree under target");
+
+    rig.park.release();
+    let res = op.await.expect("A's task");
+    assert!(
+        res.is_err(),
+        "process A must reject now-descendant dependsOn in markAsTask after B's move committed, got {res:?}"
+    );
+    let stored_target = rig.stored(&target).await;
+    assert!(
+        stored_target.metadata.task.is_none(),
+        "rejected markAsTask must not persist task metadata"
+    );
+    assert_eq!(rig.stored(&folder).await.parent_id, Some(target));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn assign_agent_retries_another_process_write() {
     let Some(pool) = pool().await else { return };
     let rig = rig(&pool, "meta-assign").await;

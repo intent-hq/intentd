@@ -5949,6 +5949,106 @@ async fn move_note_concurrent_with_parent_delete_leaves_no_dangling_parent() {
     }
 }
 
+#[intent_test_macros::daemon_test]
+async fn move_note_concurrent_with_task_set_relations_preserves_tree_dependency_invariant() {
+    use intent_core::{TaskMetadata, TaskStatus};
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let ws = WorkspaceId::new();
+    store.insert_workspace(&workspace(&ws)).await.expect("ws");
+    let svc = Services::new_isolated(store.clone());
+
+    for i in 0..20 {
+        let folder_id = NoteId::from(format!("folder-{i}"));
+        let leaf_id = NoteId::from(format!("leaf-{i}"));
+        let target_id = NoteId::from(format!("target-{i}"));
+
+        store
+            .insert_note(&note(&ws, folder_id.as_str(), "Folder"))
+            .await
+            .unwrap();
+        let mut leaf = note(&ws, leaf_id.as_str(), "Leaf");
+        leaf.parent_id = Some(folder_id.clone());
+        leaf.metadata.task = Some(TaskMetadata {
+            status: TaskStatus::NotStarted,
+            ..Default::default()
+        });
+        store.insert_note(&leaf).await.unwrap();
+
+        let mut target = note(&ws, target_id.as_str(), "Target");
+        target.metadata.task = Some(TaskMetadata {
+            status: TaskStatus::NotStarted,
+            ..Default::default()
+        });
+        store.insert_note(&target).await.unwrap();
+
+        let (move_res, rel_res) = if i % 2 == 0 {
+            let (m, r) = tokio::join!(
+                svc.move_note(
+                    ws.clone(),
+                    folder_id.clone(),
+                    Some(target_id.clone()),
+                    None,
+                    None
+                ),
+                svc.task_set_relations(
+                    ws.clone(),
+                    target_id.clone(),
+                    Some(vec![leaf_id.clone()]),
+                    None
+                ),
+            );
+            (m.map(|_| ()), r.map(|_| ()))
+        } else {
+            let (m, r) = tokio::join!(
+                svc.move_note(
+                    ws.clone(),
+                    folder_id.clone(),
+                    Some(target_id.clone()),
+                    None,
+                    None
+                ),
+                svc.mark_as_task(
+                    ws.clone(),
+                    target_id.clone(),
+                    "not_started".into(),
+                    vec![],
+                    None,
+                    Some(vec![leaf_id.clone()]),
+                    None,
+                    None,
+                ),
+            );
+            (m.map(|_| ()), r.map(|_| ()))
+        };
+
+        assert!(
+            !(move_res.is_ok() && rel_res.is_ok()),
+            "round {i}: both subtree move and conflicting dependsOn succeeded"
+        );
+        assert!(
+            move_res.is_ok() || rel_res.is_ok(),
+            "round {i}: expected one of move/relations to win: {move_res:?} / {rel_res:?}"
+        );
+
+        let folder_after = svc.get_note(ws.clone(), folder_id.clone()).await.unwrap();
+        let target_after = svc.get_note(ws.clone(), target_id.clone()).await.unwrap();
+        let nested = folder_after.parent_id.as_ref() == Some(&target_id);
+        let depends = target_after
+            .metadata
+            .task
+            .as_ref()
+            .unwrap()
+            .depends_on
+            .contains(&leaf_id);
+        assert!(
+            !(nested && depends),
+            "round {i}: persisted both ancestor/descendant nesting and dependsOn"
+        );
+    }
+}
+
 /// Agent-flipped completion recording (verifier-flip wake triggers): a status
 /// write crossing INTO `complete` with an agent caller records the pair on
 /// that agent's session; the agent's own linked task and user-initiated
