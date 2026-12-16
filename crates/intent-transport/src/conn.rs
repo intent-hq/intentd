@@ -561,21 +561,23 @@ fn spawn_forwarded_pump(
     })
 }
 
-/// Tracks active/recently-closed forwarded streams and delivered stream event IDs
-/// on a single replica connection (P3b) so `recovery::forward_with_stream_hooks`
-/// and `spawn_forwarded_stream_pump` deduplicate NATS-replicated copies in either
-/// arrival order (including when NATS delivers before `StreamOpened`).
+/// Tracks active/recently-closed forwarded streams and per-subscription delivered
+/// stream event IDs on a single replica connection (P3b) so
+/// `recovery::forward_with_stream_hooks` and `spawn_forwarded_stream_pump`
+/// deduplicate NATS-replicated copies per `(subscription_id, event_id)` in either
+/// arrival order (including when NATS delivers before `StreamOpened` or when two
+/// overlapping subscriptions exist on the same connection).
 #[derive(Default)]
 pub(super) struct StreamForwardLedger {
     next_token: u64,
     active: Vec<(u64, crate::forward::ForwardStreamKind, String)>,
     recent: std::collections::VecDeque<(crate::forward::ForwardStreamKind, String)>,
-    seen_event_ids: std::collections::VecDeque<String>,
+    seen_deliveries: std::collections::VecDeque<(String, String)>,
 }
 
 impl StreamForwardLedger {
     const RECENT_CAP: usize = 64;
-    const SEEN_EVENT_IDS_CAP: usize = 512;
+    const SEEN_DELIVERIES_CAP: usize = 1024;
 
     fn register(&mut self, kind: crate::forward::ForwardStreamKind, resource_id: String) -> u64 {
         self.next_token = self.next_token.wrapping_add(1);
@@ -622,30 +624,44 @@ impl StreamForwardLedger {
         }
     }
 
-    /// Claim delivery of a stream event by `event.id` across both the local
+    /// Claim delivery of `event` for `subscription_id` across both the local
     /// `EventBus` (NATS) path and the forwarded `StreamNotify` path. Returns
-    /// `true` if this caller is the first to deliver `event`, or `false` if the
-    /// other path already delivered it.
-    pub(super) fn claim_stream_event(&mut self, event: &intent_core::Event) -> bool {
+    /// `true` if this caller is the first to deliver `(subscription_id, event.id)`,
+    /// or `false` if the other path already delivered it to this subscription.
+    pub(super) fn claim_delivery(
+        &mut self,
+        subscription_id: &str,
+        event: &intent_core::Event,
+    ) -> bool {
         if !Self::is_stream_event_type(&event.event_type) || event.id.is_empty() {
             return true;
         }
-        if self.seen_event_ids.iter().any(|seen| seen == &event.id) {
+        if self
+            .seen_deliveries
+            .iter()
+            .any(|(sid, eid)| sid == subscription_id && eid == &event.id)
+        {
             return false;
         }
-        if self.seen_event_ids.len() >= Self::SEEN_EVENT_IDS_CAP {
-            self.seen_event_ids.pop_front();
+        if self.seen_deliveries.len() >= Self::SEEN_DELIVERIES_CAP {
+            self.seen_deliveries.pop_front();
         }
-        self.seen_event_ids.push_back(event.id.clone());
+        self.seen_deliveries
+            .push_back((subscription_id.to_owned(), event.id.clone()));
         true
     }
 
     /// Decide whether `recovery::forward_with_stream_hooks` should suppress
-    /// `event` on a replica: suppresses if an active/recent forwarded stream
-    /// owns it OR if the forwarded stream already claimed its `event.id`;
-    /// otherwise records its `event.id` so a later buffered `StreamNotify` will
-    /// not duplicate it.
-    pub(super) fn suppress_bus_delivery(&mut self, event: &intent_core::Event) -> bool {
+    /// `event` for `subscription_id` on a replica: suppresses if an active or
+    /// recent forwarded stream owns it OR if the forwarded stream already
+    /// delivered `event.id` to `subscription_id`; otherwise records
+    /// `(subscription_id, event.id)` so a later buffered `StreamNotify` will
+    /// not duplicate it for this subscription.
+    pub(super) fn suppress_bus_delivery(
+        &mut self,
+        subscription_id: &str,
+        event: &intent_core::Event,
+    ) -> bool {
         let owned = self
             .active
             .iter()
@@ -657,7 +673,7 @@ impl StreamForwardLedger {
         if owned {
             return true;
         }
-        !self.claim_stream_event(event)
+        !self.claim_delivery(subscription_id, event)
     }
 }
 
@@ -789,19 +805,15 @@ fn spawn_forwarded_stream_pump(
         let mut final_reason: Option<crate::forward::ForwardChannelClose> = None;
 
         let deliver_event = |event: &intent_core::Event| -> Vec<String> {
-            let claimed = ledger_for_pump
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .claim_stream_event(event);
-            if !claimed {
-                return Vec::new();
-            }
             let subs = local_event_subs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
+            let mut ledger = ledger_for_pump
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             subs.iter()
-                .filter(|s| s.matches(event))
+                .filter(|s| s.matches(event) && ledger.claim_delivery(&s.subscription_id, event))
                 .map(|s| events::build_event_notification(&s.subscription_id, event))
                 .collect()
         };

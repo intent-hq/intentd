@@ -655,7 +655,7 @@ pub(super) async fn forward_with_stream_hooks(
                                 let suppressed = ledger
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .suppress_bus_delivery(&event);
+                                    .suppress_bus_delivery(&f.id, &event);
                                 if suppressed {
                                     continue;
                                 }

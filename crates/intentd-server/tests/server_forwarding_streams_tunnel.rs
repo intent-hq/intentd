@@ -1336,7 +1336,7 @@ async fn nats_event_before_stream_opened_is_deduplicated_across_both_paths() {
 
     let mut ws = connect_client_wss(replica_listener.ws_port(), "acme.intent.test", &token).await;
     let mut notifs = Vec::new();
-    let sub = rpc_call_collecting_notifications(
+    let sub1 = rpc_call_collecting_notifications(
         &mut ws,
         1,
         "events.subscribe",
@@ -1344,7 +1344,22 @@ async fn nats_event_before_stream_opened_is_deduplicated_across_both_paths() {
         &mut notifs,
     )
     .await;
-    assert!(sub["result"]["subscriptionId"].is_string());
+    let sub1_id = sub1["result"]["subscriptionId"]
+        .as_str()
+        .expect("sub1 id")
+        .to_owned();
+    let sub2 = rpc_call_collecting_notifications(
+        &mut ws,
+        11,
+        "events.subscribe",
+        json!({ "eventTypes": ["host:exec:*"] }),
+        &mut notifs,
+    )
+    .await;
+    let sub2_id = sub2["result"]["subscriptionId"]
+        .as_str()
+        .expect("sub2 id")
+        .to_owned();
 
     let open = rpc_call_collecting_notifications(
         &mut ws,
@@ -1356,13 +1371,16 @@ async fn nats_event_before_stream_opened_is_deduplicated_across_both_paths() {
     .await;
     assert_eq!(open["result"]["requestId"], json!("req-nats-race"));
 
-    // Wait for the exit event (sent after the duplicate stdout in `frames`).
-    let _exit = recv_matching_event(&mut ws, &mut notifs, |f| {
-        f["method"] == "events.event"
-            && f["params"]["event"]["type"] == "host:exec:exit"
-            && f["params"]["event"]["data"]["requestId"] == json!("req-nats-race")
-    })
-    .await;
+    // Wait for exit events on both overlapping subscriptions.
+    for sub_id in [&sub1_id, &sub2_id] {
+        let _exit = recv_matching_event(&mut ws, &mut notifs, |f| {
+            f["method"] == "events.event"
+                && f["params"]["subscriptionId"] == json!(sub_id)
+                && f["params"]["event"]["type"] == "host:exec:exit"
+                && f["params"]["event"]["data"]["requestId"] == json!("req-nats-race")
+        })
+        .await;
+    }
 
     // Barrier RPC to ensure all queued frames have flushed.
     let caps = rpc_call_collecting_notifications(
@@ -1375,18 +1393,21 @@ async fn nats_event_before_stream_opened_is_deduplicated_across_both_paths() {
     .await;
     assert!(caps["result"].is_object());
 
-    let stdout_count = notifs
-        .iter()
-        .filter(|f| {
-            f["method"] == "events.event"
-                && f["params"]["event"]["type"] == "host:exec:stdout"
-                && f["params"]["event"]["data"]["requestId"] == json!("req-nats-race")
-        })
-        .count();
-    assert_eq!(
-        stdout_count, 1,
-        "NATS-before-StreamOpened stdout event must be delivered exactly once, got {stdout_count}: {notifs:?}"
-    );
+    for sub_id in [&sub1_id, &sub2_id] {
+        let stdout_count = notifs
+            .iter()
+            .filter(|f| {
+                f["method"] == "events.event"
+                    && f["params"]["subscriptionId"] == json!(sub_id)
+                    && f["params"]["event"]["type"] == "host:exec:stdout"
+                    && f["params"]["event"]["data"]["requestId"] == json!("req-nats-race")
+            })
+            .count();
+        assert_eq!(
+            stdout_count, 1,
+            "NATS-before-StreamOpened stdout event must be delivered exactly once to {sub_id}, got {stdout_count}: {notifs:?}"
+        );
+    }
 
     replica_listener.stop().await;
 }
