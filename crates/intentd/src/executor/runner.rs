@@ -641,8 +641,9 @@ struct State {
     /// (nodeProtocol 13), with that checkout's owner.
     shares: HashMap<AgentId, AgentId>,
     /// Every agent launched since start into a workspace home (nodeProtocol 19),
-    /// kept while exiting so idle home cleanup sees exiting home agents too.
-    agent_homes: HashMap<AgentId, intent_core::HomeId>,
+    /// kept across plain stops so script runs, home stops and idle home cleanup
+    /// see stopped and exiting home agents too.
+    agent_homes: HashMap<AgentId, intent_core::node_link::HomeRef>,
 }
 
 impl State {
@@ -672,6 +673,29 @@ impl State {
             .iter()
             .filter(|(agent_id, of)| {
                 *of == owner
+                    && (self.agents.contains_key(*agent_id) || self.exiting.contains_key(*agent_id))
+            })
+            .map(|(agent_id, _)| agent_id.clone())
+            .collect()
+    }
+
+    /// Every agent that has worked in `home_id`'s checkout, running or not:
+    /// a plain-stopped one's script runs may still run there.
+    pub(super) fn home_sharers(&self, home_id: &intent_core::HomeId) -> Vec<AgentId> {
+        self.agent_homes
+            .iter()
+            .filter(|(_, of)| &of.home_id == home_id)
+            .map(|(agent_id, _)| agent_id.clone())
+            .collect()
+    }
+
+    /// The agents that work in `home_id`'s checkout and are running or
+    /// exiting.
+    pub(super) fn live_home_sharers(&self, home_id: &intent_core::HomeId) -> Vec<AgentId> {
+        self.agent_homes
+            .iter()
+            .filter(|(agent_id, of)| {
+                &of.home_id == home_id
                     && (self.agents.contains_key(*agent_id) || self.exiting.contains_key(*agent_id))
             })
             .map(|(agent_id, _)| agent_id.clone())
@@ -2115,46 +2139,58 @@ impl Runner {
     }
 
     /// Start one process of a machine run for the link binding
-    /// `generation`, in the agent's checkout when it has one here, or of a
-    /// home run (nodeProtocol 19), in the home checkout when this machine
-    /// holds that home.
+    /// `generation`, in the agent's checkout (or the workspace home checkout
+    /// it shares) when it has one here, or of a home run (nodeProtocol 19),
+    /// in the home checkout when this machine holds that home.
     pub(super) async fn script_start(
         &self,
         link: &intent_transport::node_link::NodeLink,
         generation: NodeCounter,
         command: intent_core::node_link::ScriptStartCommand,
     ) {
-        let checkout = match &command.owner {
+        let (home, agent_owner) = match &command.owner {
+            intent_core::node_link::CheckoutOwner::Home(home) => (Some(home.clone()), None),
             intent_core::node_link::CheckoutOwner::Agent(agent_id) => {
-                let owner = lock(&self.inner.state).checkout_owner(agent_id);
-                let existing = self.inner.checkouts.existing(&owner);
-                if existing.is_some() {
-                    self.touch_agent_activity(&owner, false);
+                if lock(&self.inner.head_session).ended.contains(agent_id) {
+                    (None, None)
+                } else {
+                    let state = lock(&self.inner.state);
+                    let owner = state.checkout_owner(agent_id);
+                    match state.agent_homes.get(&owner).cloned() {
+                        Some(home) => (Some(home), None),
+                        None => (None, Some(owner)),
+                    }
                 }
-                existing
             }
-            intent_core::node_link::CheckoutOwner::Home(home) => {
-                let home = home.clone();
-                if !self.home_run_checkout_now(&home) {
-                    // A home not reopened since a restart is reopened on
-                    // its own task, so no other frame waits on the link's
-                    // gate meanwhile.
-                    self.inner.scripts.reserve(&command);
-                    let runner = self.clone();
-                    let link = link.clone();
-                    // caller-binding: allow — node-local start of one home run after its home is reopened
-                    tokio::spawn(async move {
-                        let checkout = runner.home_run_checkout(&home).await;
-                        runner
-                            .inner
-                            .scripts
-                            .start(&link, generation, checkout.as_deref(), command)
-                            .await;
-                    });
-                    return;
-                }
-                self.home_run_checkout(&home).await
+        };
+        let checkout = if let Some(home) = home {
+            if !self.home_run_checkout_now(&home) {
+                // A home not reopened since a restart is reopened on
+                // its own task, so no other frame waits on the link's
+                // gate meanwhile.
+                self.inner.scripts.reserve(&command);
+                let runner = self.clone();
+                let link = link.clone();
+                // caller-binding: allow — node-local start of one script after its home is reopened
+                tokio::spawn(async move {
+                    let checkout = runner.home_run_checkout(&home).await;
+                    runner
+                        .inner
+                        .scripts
+                        .start(&link, generation, checkout.as_deref(), command)
+                        .await;
+                });
+                return;
             }
+            self.home_run_checkout(&home).await
+        } else if let Some(owner) = agent_owner {
+            let existing = self.inner.checkouts.existing(&owner);
+            if existing.is_some() {
+                self.touch_agent_activity(&owner, false);
+            }
+            existing
+        } else {
+            None
         };
         self.inner
             .scripts
@@ -2628,9 +2664,7 @@ impl Runner {
             None => state.shares.remove(&agent_id),
         };
         match &agent.home {
-            Some(home_ref) => state
-                .agent_homes
-                .insert(agent_id.clone(), home_ref.home_id.clone()),
+            Some(home_ref) => state.agent_homes.insert(agent_id.clone(), home_ref.clone()),
             None => state.agent_homes.remove(&agent_id),
         };
         state.workspaces.insert(agent_id, workspace_id);
@@ -4848,6 +4882,7 @@ impl Runner {
             tracing::warn!(agent = %agent_id, error = %format!("{error:#}"), "node: could not remove a stopped agent's checkout; not acknowledging");
             return None;
         }
+        lock(&self.inner.state).agent_homes.remove(agent_id);
         Some((outcome, push))
     }
 

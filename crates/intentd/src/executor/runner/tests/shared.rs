@@ -339,3 +339,309 @@ async fn a_sharing_agent_gets_its_own_temp_folder() {
     assert!(!child_tmp.exists(), "removed with the sharing agent");
     assert!(checkout.is_dir(), "the owner's checkout stays");
 }
+
+/// An agent running in a workspace home checkout starts saved/one-off scripts
+/// in that home checkout (honoring relative `cwd` and env), refuses escaping
+/// `cwd`, and cannot start scripts after its final stop while the home stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_home_sharing_agent_runs_scripts_in_the_home_checkout() {
+    use intent_core::node_link::{
+        CheckoutOf, CheckoutOwner, HomeOpen, HomeOpenOutcome, HomeRef, LinkFrame, LinkId,
+        PreparedCheckout, ScriptEnvVar, ScriptStartCommand, StopOutcome,
+    };
+    use intent_transport::node_link::LinkEvent;
+
+    let Some(h) = harness(1, &[]) else { return };
+    let ws = WorkspaceId::from("ws-1");
+    let home_id = intent_core::HomeId::from("home-script-1");
+    let home_ref = HomeRef {
+        workspace_id: ws.clone(),
+        home_id: home_id.clone(),
+    };
+    let reply = h
+        .runner
+        .home_open(HomeOpen {
+            request_id: LinkId::new_v4(),
+            workspace_id: ws.clone(),
+            home_id: home_id.clone(),
+            base_commit: "base".into(),
+            repo_key: "repo".into(),
+            checkout: PreparedCheckout::default(),
+            restore: None,
+        })
+        .await;
+    assert_eq!(reply.outcome, HomeOpenOutcome::Ready, "{reply:?}");
+    let opened = h.runner.leased_home(&ws, &home_id).expect("home opened");
+    let mut setup_done = opened.setup_done.subscribe();
+    let _ = setup_done.wait_for(|done| *done).await;
+    let home_worktree = intent_core::canonicalize(&opened.worktree).unwrap();
+    std::fs::create_dir_all(home_worktree.join("sub")).unwrap();
+
+    let agent = AgentId::from("a-home");
+    let mut cmd = launch(&agent.0);
+    cmd.workspace_id = ws.clone();
+    cmd.checkout_of = Some(CheckoutOf::Home(home_ref.clone()));
+    h.runner.launch(cmd).await;
+    wait_for(&h.runner, "home agent started", started(&agent.0)).await;
+    assert!(
+        h.storage.existing_agent_dir(&agent).is_none(),
+        "home-sharing agent has no per-agent checkout"
+    );
+
+    let link_dir = tempfile::tempdir().unwrap();
+    let (link, mut head, _served) = crate::executor::test_link::bound_link(link_dir.path()).await;
+
+    h.runner
+        .script_start(
+            &link,
+            intent_core::nodes::NodeCounter(1),
+            ScriptStartCommand {
+                owner: agent.clone().into(),
+                script_id: "s1".into(),
+                spawn_id: "spawn-1".into(),
+                command: "echo at:$(pwd -P):$HOME_SCRIPT_VAR; exit 5".into(),
+                mode: intent_core::ScriptMode::Command,
+                cwd: Some("sub".into()),
+                env: vec![ScriptEnvVar {
+                    key: "HOME_SCRIPT_VAR".into(),
+                    value: "ok".into(),
+                }],
+            },
+        )
+        .await;
+
+    let mut saw_started = false;
+    let mut output = String::new();
+    let exited = loop {
+        match tokio::time::timeout(wait(), head.events.recv())
+            .await
+            .expect("timed out waiting for home-agent script")
+            .expect("link closed")
+        {
+            LinkEvent::Frame(LinkFrame::ScriptStarted(s)) if s.spawn_id == "spawn-1" => {
+                assert_eq!(s.owner, CheckoutOwner::Agent(agent.clone()));
+                saw_started = true;
+            }
+            LinkEvent::Frame(LinkFrame::ScriptOutput(o)) if o.spawn_id == "spawn-1" => {
+                assert_eq!(o.owner, CheckoutOwner::Agent(agent.clone()));
+                output.push_str(&o.data);
+            }
+            LinkEvent::Frame(LinkFrame::ScriptExited(e)) if e.spawn_id == "spawn-1" => {
+                assert_eq!(e.owner, CheckoutOwner::Agent(agent.clone()));
+                break e;
+            }
+            _ => {}
+        }
+    };
+    assert!(saw_started, "scriptStarted must precede exit");
+    assert!(
+        output.contains(&format!("at:{}:ok", home_worktree.join("sub").display())),
+        "script output did not run in home checkout sub dir: {output}"
+    );
+    assert_eq!(exited.exit_code, Some(5), "{exited:?}");
+    assert_eq!(exited.error, None, "{exited:?}");
+
+    // Escaping cwd is refused inside the home checkout.
+    h.runner
+        .script_start(
+            &link,
+            intent_core::nodes::NodeCounter(1),
+            ScriptStartCommand {
+                owner: agent.clone().into(),
+                script_id: "s1".into(),
+                spawn_id: "spawn-bad-cwd".into(),
+                command: "echo nope".into(),
+                mode: intent_core::ScriptMode::Command,
+                cwd: Some("../outside".into()),
+                env: vec![],
+            },
+        )
+        .await;
+    let bad_cwd = loop {
+        if let LinkEvent::Frame(LinkFrame::ScriptExited(e)) =
+            tokio::time::timeout(wait(), head.events.recv())
+                .await
+                .expect("timed out waiting for bad-cwd refusal")
+                .expect("link closed")
+        {
+            if e.spawn_id == "spawn-bad-cwd" {
+                break e;
+            }
+        }
+    };
+    assert!(
+        bad_cwd
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("node-script-invalid-cwd")),
+        "{bad_cwd:?}"
+    );
+
+    // Final stop ends the agent and blocks further scripts while keeping the home checkout.
+    let final_outcome = h.runner.final_stop(&agent).await.expect("final stop");
+    assert_eq!(final_outcome.0, StopOutcome::Stopped);
+    assert!(
+        opened.worktree.is_dir(),
+        "home checkout stays after agent final stop"
+    );
+
+    h.runner
+        .script_start(
+            &link,
+            intent_core::nodes::NodeCounter(1),
+            ScriptStartCommand {
+                owner: agent.clone().into(),
+                script_id: "s1".into(),
+                spawn_id: "spawn-after-final".into(),
+                command: "echo nope".into(),
+                mode: intent_core::ScriptMode::Command,
+                cwd: None,
+                env: vec![],
+            },
+        )
+        .await;
+    let refused = loop {
+        if let LinkEvent::Frame(LinkFrame::ScriptExited(e)) =
+            tokio::time::timeout(wait(), head.events.recv())
+                .await
+                .expect("timed out waiting for finalized refusal")
+                .expect("link closed")
+        {
+            if e.spawn_id == "spawn-after-final" {
+                break e;
+            }
+        }
+    };
+    assert!(
+        refused
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("node-script-agent-unknown")),
+        "{refused:?}"
+    );
+}
+
+/// A home-sharing agent's script outlives its plain stop, keeps the workspace
+/// home busy against idle purge, and is stopped and reaped by `home_stop`
+/// before the home checkout is removed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stopped_home_sharers_script_blocks_idle_purge_and_ends_on_home_stop() {
+    use intent_core::node_link::{
+        CheckoutOf, HomeOpen, HomeOpenOutcome, HomeRef, HomeStop, HomeStopOutcome, HomeStopReason,
+        LinkFrame, LinkId, PreparedCheckout, ScriptStartCommand,
+    };
+    use intent_transport::node_link::LinkEvent;
+
+    let alive = |pid: i32| nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+    let Some(h) = harness(1, &[]) else { return };
+    let ws = WorkspaceId::from("ws-1");
+    let home_id = intent_core::HomeId::from("home-script-lifecycle");
+    let home_ref = HomeRef {
+        workspace_id: ws.clone(),
+        home_id: home_id.clone(),
+    };
+    let reply = h
+        .runner
+        .home_open(HomeOpen {
+            request_id: LinkId::new_v4(),
+            workspace_id: ws.clone(),
+            home_id: home_id.clone(),
+            base_commit: "base".into(),
+            repo_key: "repo".into(),
+            checkout: PreparedCheckout::default(),
+            restore: None,
+        })
+        .await;
+    assert_eq!(reply.outcome, HomeOpenOutcome::Ready, "{reply:?}");
+    let opened = h.runner.leased_home(&ws, &home_id).expect("home opened");
+    let mut setup_done = opened.setup_done.subscribe();
+    let _ = setup_done.wait_for(|done| *done).await;
+    let checkout = opened.worktree.clone();
+
+    let agent = AgentId::from("a-home-stop");
+    let mut cmd = launch(&agent.0);
+    cmd.workspace_id = ws.clone();
+    cmd.checkout_of = Some(CheckoutOf::Home(home_ref.clone()));
+    h.runner.launch(cmd).await;
+    wait_for(&h.runner, "home agent started", started(&agent.0)).await;
+
+    let link_dir = tempfile::tempdir().unwrap();
+    let (link, mut head, _served) = crate::executor::test_link::bound_link(link_dir.path()).await;
+
+    h.runner
+        .script_start(
+            &link,
+            intent_core::nodes::NodeCounter(1),
+            ScriptStartCommand {
+                owner: agent.clone().into(),
+                script_id: "s1".into(),
+                spawn_id: "spawn-1".into(),
+                command: "while :; do sleep 1; done".into(),
+                mode: intent_core::ScriptMode::Command,
+                cwd: None,
+                env: vec![],
+            },
+        )
+        .await;
+    let pid = loop {
+        match tokio::time::timeout(wait(), head.events.recv())
+            .await
+            .expect("timed out waiting for scriptStarted")
+            .expect("link closed")
+        {
+            LinkEvent::Frame(LinkFrame::ScriptStarted(started)) => {
+                break i32::try_from(started.pid).unwrap();
+            }
+            LinkEvent::Frame(LinkFrame::ScriptExited(exited)) => {
+                panic!("script did not start: {exited:?}")
+            }
+            _ => {}
+        }
+    };
+
+    // Plain stop ends only the provider; the script stays alive.
+    h.runner.stop(&agent).wait().await.unwrap();
+    assert!(
+        alive(pid),
+        "plain stop must not kill the home sharer's script"
+    );
+
+    // Running script keeps the home busy against idle purge.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let cutoff = old + std::time::Duration::from_secs(86_400);
+    h.checkouts.touch_home(&home_id, old);
+    let report = h
+        .runner
+        .purge_idle_homes(cutoff, "2026-12-16T00:00:00Z")
+        .await;
+    assert_eq!(
+        report.purged_homes, 0,
+        "running script of plain-stopped home agent must block idle home purge"
+    );
+    assert!(
+        checkout.is_dir(),
+        "home checkout must stay while script runs"
+    );
+    assert!(alive(pid), "script must still run after skipped idle purge");
+
+    // Home stop ends the plain-stopped home sharer's script before removing the checkout.
+    let ack = h
+        .runner
+        .home_stop(HomeStop {
+            stop_id: "stop-1".into(),
+            workspace_id: ws,
+            home_id,
+            reason: HomeStopReason::Retired,
+            orphaned_at: None,
+        })
+        .await
+        .expect("home stop ack");
+    assert_eq!(ack.outcome, HomeStopOutcome::Removed, "{ack:?}");
+    assert!(
+        !alive(pid),
+        "home_stop left a plain-stopped home sharer's script running"
+    );
+    assert!(!checkout.exists(), "home checkout was removed");
+}
