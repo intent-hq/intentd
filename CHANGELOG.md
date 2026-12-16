@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.485] - 2026-12-16
+
+### 🚀 Features
+
+- *(server)* Forward channels and app sessions over /internal/forward (P3a) ([#4518](https://github.com/intent-hq/intentd/pull/4518))
+- *(desktop)* Add 1-RTT executeCommand, inline JPEG screenshots, batching, and accessibility actions ([#4519](https://github.com/intent-hq/intentd/pull/4519))
+
+
 ## [0.11.484] - 2026-12-16
 
 ### 🚀 Features
