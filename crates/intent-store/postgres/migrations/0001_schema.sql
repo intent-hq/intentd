@@ -2255,7 +2255,7 @@ CREATE INDEX IF NOT EXISTS idx_completion_watch_parent ON completion_watch (tena
 CREATE INDEX IF NOT EXISTS idx_delegation_group_delivered ON delegation_group (tenant_id, delivered);
 CREATE INDEX IF NOT EXISTS idx_delegation_group_parent ON delegation_group (tenant_id, parent_agent_id);
 CREATE INDEX IF NOT EXISTS idx_delegation_group_workspace ON delegation_group (tenant_id, workspace_id);
-CREATE INDEX IF NOT EXISTS idx_diffs_ws ON diffs (tenant_id, workspace_id);
+-- sqlite: 0226_drop_redundant_indexes.sql
 CREATE INDEX IF NOT EXISTS idx_discussion_agent_activity_agent ON discussion_agent_activity (tenant_id, agent_id);
 CREATE INDEX IF NOT EXISTS idx_discussion_agent_delivery_agent ON discussion_agent_delivery (tenant_id, agent_id);
 CREATE INDEX IF NOT EXISTS discussion_conversation_workspace ON discussion_conversation (tenant_id, workspace_id, id);
@@ -2293,9 +2293,7 @@ CREATE INDEX IF NOT EXISTS idx_note_workspace_parented ON note (tenant_id, works
 CREATE INDEX IF NOT EXISTS idx_note_workspace_updated_at ON note (tenant_id, workspace_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_note_task ON note (tenant_id, workspace_id) WHERE task_json IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_note_parent ON note (tenant_id, parent_id);
-CREATE INDEX IF NOT EXISTS idx_note_workspace ON note (tenant_id, workspace_id);
 CREATE INDEX IF NOT EXISTS note_search_tsv ON note USING gin (search_tsv);
-CREATE INDEX IF NOT EXISTS idx_note_line_attribution_workspace ON note_line_attribution (tenant_id, workspace_id);
 CREATE INDEX IF NOT EXISTS note_page_map_end ON note_page_entry (tenant_id, workspace_id, note_id, collection, source_end, position) WHERE source_end IS NOT NULL;
 CREATE INDEX IF NOT EXISTS note_page_map_start ON note_page_entry (tenant_id, workspace_id, note_id, collection, source_start, position) WHERE source_start IS NOT NULL;
 CREATE INDEX IF NOT EXISTS note_page_pending ON note_page_head (tenant_id, workspace_id, note_id) WHERE indexed_rev=-1;
@@ -2334,7 +2332,6 @@ CREATE INDEX IF NOT EXISTS script_monitor_agent ON script_monitor (tenant_id, ag
 CREATE UNIQUE INDEX IF NOT EXISTS script_monitor_owner ON script_monitor (tenant_id, workspace_id, script_id);
 CREATE INDEX IF NOT EXISTS script_notification_owner ON script_notification_job (tenant_id, agent_id);
 CREATE INDEX IF NOT EXISTS idx_task_agent_link_agent ON task_agent_link (tenant_id, workspace_id, agent_id);
-CREATE INDEX IF NOT EXISTS idx_task_agent_link_workspace ON task_agent_link (tenant_id, workspace_id);
 CREATE INDEX IF NOT EXISTS idx_tracked_changes_ws_path_stage_agent ON tracked_changes (tenant_id, workspace_id, path, stage, agent_id);
 CREATE INDEX IF NOT EXISTS idx_tracked_changes_agent ON tracked_changes (tenant_id, agent_id);
 CREATE INDEX IF NOT EXISTS idx_tracked_changes_commit ON tracked_changes (tenant_id, commit_hash);
