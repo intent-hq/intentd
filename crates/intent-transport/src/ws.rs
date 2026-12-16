@@ -2892,19 +2892,25 @@ mod tests {
         });
 
         // Wait until the spawned slow-path handler is actively executing.
-        tokio::time::timeout(Duration::from_secs(5), entered_rx)
-            .await
-            .expect("handler should enter")
-            .expect("entered channel open");
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            entered_rx,
+        )
+        .await
+        .expect("handler should enter")
+        .expect("entered channel open");
 
         // Abort the forwarding dispatch task -> must abort the inner RPC task.
         handle.abort();
         let _ = handle.await;
 
-        tokio::time::timeout(Duration::from_secs(5), dropped_rx)
-            .await
-            .expect("aborted forwarded RPC handler must drop promptly")
-            .expect("drop signal sent");
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            dropped_rx,
+        )
+        .await
+        .expect("aborted forwarded RPC handler must drop promptly")
+        .expect("drop signal sent");
 
         // The single RpcLimiter permit must now be free: a follow-up call
         // succeeds instead of returning -32011 Server overloaded.

@@ -898,10 +898,13 @@ async fn cancel_and_parent_conn_dropped_abort_in_flight_handler() {
     ws.send(Message::Text(serde_json::to_string(&env1).unwrap().into()))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), e1_rx)
-        .await
-        .expect("handler 1 entered")
-        .unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        e1_rx,
+    )
+    .await
+    .expect("handler 1 entered")
+    .unwrap();
 
     let cancel = ForwardEnvelope {
         kind: ForwardKind::Cancel,
@@ -925,10 +928,13 @@ async fn cancel_and_parent_conn_dropped_abort_in_flight_handler() {
     ))
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), d1_rx)
-        .await
-        .expect("Cancel must abort the spawned RPC handler promptly")
-        .unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        d1_rx,
+    )
+    .await
+    .expect("Cancel must abort the spawned RPC handler promptly")
+    .unwrap();
 
     // 2. ForwardKind::ParentConnDropped aborts all in-flight handlers for that parent_conn_id.
     let (e2_tx, e2_rx) = oneshot::channel();
@@ -940,10 +946,13 @@ async fn cancel_and_parent_conn_dropped_abort_in_flight_handler() {
     ws.send(Message::Text(serde_json::to_string(&env2).unwrap().into()))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), e2_rx)
-        .await
-        .expect("handler 2 entered")
-        .unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        e2_rx,
+    )
+    .await
+    .expect("handler 2 entered")
+    .unwrap();
 
     let drop_parent = ForwardEnvelope {
         kind: ForwardKind::ParentConnDropped,
@@ -967,10 +976,13 @@ async fn cancel_and_parent_conn_dropped_abort_in_flight_handler() {
     ))
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), d2_rx)
-        .await
-        .expect("ParentConnDropped must abort the spawned RPC handler promptly")
-        .unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        d2_rx,
+    )
+    .await
+    .expect("ParentConnDropped must abort the spawned RPC handler promptly")
+    .unwrap();
 
     // 3. Peer disconnect aborts any remaining in-flight handler and frees the permit.
     let (e3_tx, e3_rx) = oneshot::channel();
@@ -982,16 +994,22 @@ async fn cancel_and_parent_conn_dropped_abort_in_flight_handler() {
     ws.send(Message::Text(serde_json::to_string(&env3).unwrap().into()))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), e3_rx)
-        .await
-        .expect("handler 3 entered")
-        .unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        e3_rx,
+    )
+    .await
+    .expect("handler 3 entered")
+    .unwrap();
 
     drop(ws);
-    tokio::time::timeout(Duration::from_secs(5), d3_rx)
-        .await
-        .expect("peer disconnect must abort the spawned RPC handler promptly")
-        .unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        d3_rx,
+    )
+    .await
+    .expect("peer disconnect must abort the spawned RPC handler promptly")
+    .unwrap();
 
     // 4. Verify the single RpcLimiter permit was released: a follow-up call
     //    succeeds instead of returning -32011 Server overloaded.
@@ -1003,14 +1021,17 @@ async fn cancel_and_parent_conn_dropped_abort_in_flight_handler() {
     ws2.send(Message::Text(serde_json::to_string(&env4).unwrap().into()))
         .await
         .unwrap();
-    let reply_text = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(msg) = ws2.next().await {
-            if let Ok(Message::Text(t)) = msg {
-                return t;
+    let reply_text = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while let Some(msg) = ws2.next().await {
+                if let Ok(Message::Text(t)) = msg {
+                    return t;
+                }
             }
-        }
-        panic!("closed before reply");
-    })
+            panic!("closed before reply");
+        },
+    )
     .await
     .unwrap();
     let reply: ForwardReplyFrame = serde_json::from_str(&reply_text).unwrap();
