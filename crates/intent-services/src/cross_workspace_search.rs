@@ -71,6 +71,41 @@ impl Services {
         search: CrossWorkspaceSearch,
     ) -> Result<Value> {
         let search = normalize_search(search)?;
+        if self
+            .effective_settings()
+            .agent_features
+            .cross_workspace_search
+            && self
+                .store
+                .count_workspace_guests(&workspace_id)
+                .await?
+                .collaborators
+                == 0
+        {
+            self.require_member(&workspace_id).await?;
+            match self.store.get_workspace(&workspace_id).await {
+                Ok(_) => {}
+                Err(Error::NotFound(_)) => {
+                    return Err(Error::Internal("Current workspace not found".to_string()));
+                }
+                Err(e) => return Err(e),
+            }
+            let mut candidates = self
+                .store
+                .list_workspaces(intent_core::WorkspaceListFilter::new(
+                    true,
+                    search.include_retired,
+                ))
+                .await?;
+            self.retain_member_workspaces(&mut candidates).await?;
+            candidates.retain(|w| {
+                w.id != workspace_id
+                    && !w.id.is_chief()
+                    && !w.id.is_home_record()
+                    && w.status != WorkspaceStatus::Deleted
+            });
+            return self.search_workspaces(candidates, search, true).await;
+        }
         let siblings = self
             .cross_workspace_siblings(&workspace_id, search.include_retired)
             .await?;

@@ -170,8 +170,14 @@ impl Services {
         if is_self {
             return Ok(target);
         }
+        let cross_workspace_read = allow_self
+            && self
+                .effective_settings()
+                .agent_features
+                .cross_workspace_search;
         let related = are_relatives(&current, &target)
-            || (allow_self && self.are_visible_siblings(&current, &target).await?);
+            || (allow_self && self.are_visible_siblings(&current, &target).await?)
+            || cross_workspace_read;
         if !related {
             return Err(refusal());
         }
@@ -291,8 +297,8 @@ impl Services {
             Err(e) => return Err(e),
         }
         match self.store.get_workspace(id).await {
-            Ok(ws) => Ok(Some(ws)),
-            Err(Error::NotFound(_)) => Ok(None),
+            Ok(ws) if ws.status != intent_core::WorkspaceStatus::Deleted => Ok(Some(ws)),
+            Ok(_) | Err(Error::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
     }

@@ -98,6 +98,7 @@ fn all_features() -> AgentFeaturesSettings {
         task_graph: true,
         peer_agents: true,
         mcp_tools: true,
+        cross_workspace_search: true,
     }
 }
 

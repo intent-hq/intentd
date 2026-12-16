@@ -25110,9 +25110,12 @@ pub(crate) fn agent_features_snapshot(
     features: &intent_core::settings_file::AgentFeaturesSettings,
 ) -> serde_json::Result<serde_json::Value> {
     let mut snapshot = serde_json::to_value(features)?;
-    if !features.secret_requests {
-        if let Some(fields) = snapshot.as_object_mut() {
+    if let Some(fields) = snapshot.as_object_mut() {
+        if !features.secret_requests {
             fields.remove("secretRequests");
+        }
+        if !features.cross_workspace_search {
+            fields.remove("crossWorkspaceSearch");
         }
     }
     Ok(snapshot)
@@ -25120,14 +25123,15 @@ pub(crate) fn agent_features_snapshot(
 
 /// Decodes a persisted [`agent_features_snapshot`]. A toggle that was added
 /// or turned on by default after a snapshot was written keeps the value the
-/// session was created with: an absent `peerAgents` or `secretRequests` key
-/// reads as off, not as the current configuration default.
+/// session was created with: an absent `peerAgents`, `secretRequests`, or
+/// `crossWorkspaceSearch` key reads as off, not as the current configuration
+/// default.
 pub(crate) fn decode_agent_features_snapshot(
     snapshot: &serde_json::Value,
 ) -> Option<intent_core::settings_file::AgentFeaturesSettings> {
     let mut snapshot = snapshot.clone();
     if let Some(fields) = snapshot.as_object_mut() {
-        for key in ["peerAgents", "secretRequests"] {
+        for key in ["peerAgents", "secretRequests", "crossWorkspaceSearch"] {
             fields.entry(key).or_insert(serde_json::Value::Bool(false));
         }
     }
@@ -25255,5 +25259,32 @@ mod legacy_auggie_shape_tests {
             "warning": "auggie CLI unavailable", "warningKind": "cli-missing",
         }));
         assert_eq!(failed, json!({ "models": [], "source": "static" }));
+    }
+
+    #[test]
+    fn cross_workspace_search_snapshot_round_trips_and_omits_default_false() {
+        use super::{agent_features_snapshot, decode_agent_features_snapshot};
+        use intent_core::settings_file::AgentFeaturesSettings;
+
+        let default_features = AgentFeaturesSettings::default();
+        let off_snap = agent_features_snapshot(&default_features).expect("encode default");
+        assert!(
+            !off_snap
+                .as_object()
+                .unwrap()
+                .contains_key("crossWorkspaceSearch"),
+            "default false must be omitted from snapshot: {off_snap}"
+        );
+        let decoded_off = decode_agent_features_snapshot(&off_snap).expect("decode default");
+        assert!(!decoded_off.cross_workspace_search);
+
+        let on_features = AgentFeaturesSettings {
+            cross_workspace_search: true,
+            ..default_features
+        };
+        let on_snap = agent_features_snapshot(&on_features).expect("encode on");
+        assert_eq!(on_snap["crossWorkspaceSearch"], json!(true));
+        let decoded_on = decode_agent_features_snapshot(&on_snap).expect("decode on");
+        assert!(decoded_on.cross_workspace_search);
     }
 }

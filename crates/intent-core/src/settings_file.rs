@@ -1305,8 +1305,9 @@ impl Default for HooksSettings {
 }
 
 /// `[agentFeatures]` — per-feature toggles for what agents see and may call
-/// (`agentFeatures.*`). All default **on**; changes apply to new agent
-/// sessions only.
+/// (`agentFeatures.*`). All default **on** except `crossWorkspaceSearch`
+/// (default **off**); prompt/tool-surface changes apply to new agent sessions
+/// only.
 // One bool per independent settings toggle; the flat shape IS the settings
 // file contract.
 #[expect(clippy::struct_excessive_bools)]
@@ -1373,6 +1374,15 @@ pub struct AgentFeaturesSettings {
     /// is also enforced server-side on every forwarded call, reading the
     /// live setting.
     pub mcp_tools: bool,
+    /// `agentFeatures.crossWorkspaceSearch` — allow read-only cross-workspace
+    /// search and reads (`ws.crossWorkspace.search`, `listNotes`, `readNote`,
+    /// `listAgents`, `readConversation`) across all visible workspaces in any
+    /// repository, and hint agents that they can search across all workspaces
+    /// for relevant information. Defaults **off** (`false`); read-only scope
+    /// widening is checked live in the services layer (and blocked while the
+    /// caller workspace has guest collaborators), while the prompt hint and
+    /// tool docs are captured at session creation.
+    pub cross_workspace_search: bool,
 }
 
 impl Default for AgentFeaturesSettings {
@@ -1393,6 +1403,7 @@ impl Default for AgentFeaturesSettings {
             task_graph: true,
             peer_agents: true,
             mcp_tools: true,
+            cross_workspace_search: false,
         }
     }
 }
@@ -3205,6 +3216,32 @@ mod tests {
             let saved = toml::to_string(&parsed).expect("serialize settings");
             let reloaded = SettingsFile::parse_str(&saved).expect("saved settings parse");
             assert_eq!(reloaded.agent_features.peer_agents, enabled);
+        }
+    }
+
+    #[test]
+    fn cross_workspace_search_defaults_off_and_opts_in() {
+        for config in [
+            "",
+            "[agentFeatures]\n",
+            "[agentFeatures]\nhostExec = false\n",
+        ] {
+            let parsed = SettingsFile::parse_str(config).expect("config parses");
+            assert!(!parsed.agent_features.cross_workspace_search);
+        }
+        assert!(!DEFAULT_CONFIG_TEMPLATE.contains("crossWorkspaceSearch"));
+        let templated = SettingsFile::parse_str(DEFAULT_CONFIG_TEMPLATE).expect("template parses");
+        assert!(!templated.agent_features.cross_workspace_search);
+
+        for enabled in [false, true] {
+            let parsed = SettingsFile::parse_str(&format!(
+                "[agentFeatures]\ncrossWorkspaceSearch = {enabled}\n"
+            ))
+            .expect("explicit setting parses");
+            assert_eq!(parsed.agent_features.cross_workspace_search, enabled);
+            let saved = toml::to_string(&parsed).expect("serialize settings");
+            let reloaded = SettingsFile::parse_str(&saved).expect("saved settings parse");
+            assert_eq!(reloaded.agent_features.cross_workspace_search, enabled);
         }
     }
 

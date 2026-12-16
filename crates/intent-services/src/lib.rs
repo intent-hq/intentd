@@ -13082,12 +13082,21 @@ async fn sibling_workspace_or_throw(
     // A same-repository sibling passes as before. A direct parent or child,
     // or a lineage sibling under a visible parent, also passes in any
     // repository, unless the caller's workspace has guest collaborators
-    // (§5.11 "Lineage access").
+    // (§5.11 "Lineage access"). When `agentFeatures.crossWorkspaceSearch` is
+    // enabled, any visible non-deleted, non-Assistant, non-home-record
+    // workspace passes for read-only access under the same guest guard.
     let same_repository =
         has_repository_identity(&current) && workspaces_share_repository(&current, &target);
     if !same_repository
         && (workspace_lineage::are_relatives(&current, &target)
-            || services.are_visible_siblings(&current, &target).await?)
+            || services.are_visible_siblings(&current, &target).await?
+            || (services
+                .effective_settings()
+                .agent_features
+                .cross_workspace_search
+                && !target.id.is_chief()
+                && !target.id.is_home_record()
+                && target.status != intent_core::WorkspaceStatus::Deleted))
     {
         workspace_lineage::refuse_if_shared_with_guests(store, current_workspace_id).await?;
         return Ok(target);

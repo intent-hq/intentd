@@ -47,6 +47,7 @@ fn documented_paths() -> &'static BTreeSet<String> {
             task_graph: true,
             peer_agents: true,
             mcp_tools: true,
+            cross_workspace_search: false,
         };
         [false, true]
             .into_iter()
