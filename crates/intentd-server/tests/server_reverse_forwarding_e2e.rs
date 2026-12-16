@@ -1278,26 +1278,36 @@ async fn renewal_gap_longer_than_ttl_re_registers_live_desktop() {
         .expect("row present before expiry")
         .connection_epoch;
 
-    // Expire the row in Postgres (simulating a DB outage / pause longer than the 30 s TTL).
-    sqlx::query(
+    // Atomically expire the row in Postgres (simulating a DB outage / pause
+    // longer than the 30 s TTL) and verify it is invisible to live queries
+    // before committing so the background renewal task cannot race the check.
+    let mut expire_tx = pool.begin().await.expect("begin expire tx");
+    let expired_rows = sqlx::query(
         "UPDATE desktop_connection \
          SET expires_at = clock_timestamp() - interval '60 seconds' \
          WHERE tenant_id = $1 AND connection_epoch = $2",
     )
     .bind(&rig.tenant)
     .bind(&original_epoch)
-    .execute(&pool)
+    .execute(&mut *expire_tx)
     .await
-    .expect("expire desktop_connection row");
-
-    // Confirm the row is currently invisible to live queries.
-    let after_expire = rig.holder_cluster.refresh_remote_cache().await;
-    assert!(
-        !after_expire
-            .iter()
-            .any(|e| e.connection_epoch == original_epoch),
-        "expired row must not appear before renewal self-heal"
+    .expect("expire desktop_connection row")
+    .rows_affected();
+    assert_eq!(expired_rows, 1, "expected exactly one row to expire");
+    let visible_while_expired: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM desktop_connection \
+         WHERE tenant_id = $1 AND connection_epoch = $2 AND expires_at > clock_timestamp()",
+    )
+    .bind(&rig.tenant)
+    .bind(&original_epoch)
+    .fetch_one(&mut *expire_tx)
+    .await
+    .expect("count live rows in expire tx");
+    assert_eq!(
+        visible_while_expired, 0,
+        "expired row must not match live query predicate"
     );
+    expire_tx.commit().await.expect("commit expire tx");
 
     // Wait for `drive_batch_renewals` to observe 0 renewed rows and re-upsert
     // the exact same `connection_epoch`.
