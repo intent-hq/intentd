@@ -1083,3 +1083,262 @@ async fn stale_desktop_connection_row_fails_cleanly_and_falls_back_to_next_candi
 
     rig.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn post_send_peer_drop_preserves_unknown_outcome_without_fallback() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let mut rig = TwoProcessRig::start(&url, "post-send-drop").await;
+    let token = owner_token(rig.served.services());
+    let owner_principal = rig.served.services().primary_principal_id().await.unwrap();
+    let tenant_host = format!("{}.intent.test", rig.tenant);
+
+    // Connect primary desktop on the replica (oldest -> Default target) and a
+    // second desktop directly on the holder (would be a fallback candidate if
+    // the holder wrongly treated a post-send drop as TargetGone).
+    let mut replica_desktop_ws =
+        connect_client_wss(rig.replica_listener.ws_port(), &tenant_host, &token).await;
+    let h1 = send_rpc(
+        &mut replica_desktop_ws,
+        "h1",
+        "client.hello",
+        json!({
+            "clientId": "desktop-on-replica",
+            "name": "Replica Desktop",
+            "capabilities": { "browserExec": true, "desktopControl": 1 }
+        }),
+    )
+    .await;
+    assert!(h1.get("result").is_some());
+    rig.wait_for_remote_client("desktop-on-replica").await;
+
+    let mut fallback_ws =
+        connect_client_wss(rig.holder_listener.ws_port(), &tenant_host, &token).await;
+    let h2 = send_rpc(
+        &mut fallback_ws,
+        "h2",
+        "client.hello",
+        json!({
+            "clientId": "desktop-on-holder",
+            "name": "Holder Fallback",
+            "capabilities": { "browserExec": true, "desktopControl": 1 }
+        }),
+    )
+    .await;
+    assert!(h2.get("result").is_some());
+
+    // Resolve the replica desktop for `desktop.control` (operation: "execute").
+    let replica_conn = rig
+        .served
+        .reverse()
+        .desktop_resolve(
+            &ReverseTarget::Client(ClientId::from("desktop-on-replica")),
+            &owner_principal,
+        )
+        .expect("resolve desktop on replica");
+
+    // Start both a `Preferred([replica, holder])` browser.exec AND a
+    // `desktop.control` execute against the replica desktop.
+    let holder_reverse_a = rig.served.reverse().clone();
+    let browser_task = tokio::spawn(async move {
+        holder_reverse_a
+            .dispatch(
+                "browser.exec",
+                json!({ "actions": [{ "action": "click", "selector": "#submit" }] }),
+                ReverseTarget::Preferred(vec![
+                    ClientId::from("desktop-on-replica"),
+                    ClientId::from("desktop-on-holder"),
+                ]),
+            )
+            .await
+    });
+
+    let holder_reverse_b = rig.served.reverse().clone();
+    let conn_clone = replica_conn.clone();
+    let desktop_task = tokio::spawn(async move {
+        holder_reverse_b
+            .desktop_dispatch(
+                conn_clone,
+                json!({
+                    "operation": "execute",
+                    "connectionEpoch": replica_conn.connection_epoch,
+                    "principalId": replica_conn.principal_id.as_str(),
+                }),
+            )
+            .await
+    });
+
+    // Wait until BOTH reverse requests have actually arrived on the replica
+    // desktop (proving post-send delivery) without replying.
+    let mut saw_browser = false;
+    let mut saw_desktop = false;
+    while !(saw_browser && saw_desktop) {
+        let msg = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            replica_desktop_ws.next(),
+        )
+        .await
+        .expect("timed out waiting for reverse frames on replica desktop")
+        .expect("replica desktop WS closed early")
+        .expect("replica desktop WS error");
+        if let Message::Text(text) = msg {
+            let val: Value = serde_json::from_str(&text).unwrap();
+            match val.get("method").and_then(Value::as_str) {
+                Some("browser.exec") => saw_browser = true,
+                Some("desktop.control") => saw_desktop = true,
+                _ => {}
+            }
+        }
+    }
+
+    // Drop the replica listener (severs the /internal/forward peer link after send).
+    rig.replica_listener.stop().await;
+
+    // 1. `browser.exec` must return Transport error (unknown outcome) and MUST
+    //    NOT fall back to `desktop-on-holder`.
+    let browser_err = browser_task
+        .await
+        .unwrap()
+        .expect_err("post-send peer drop must fail");
+    assert!(
+        matches!(browser_err, ReverseDispatchError::Transport { .. }),
+        "expected Transport error preserving unknown outcome, got {browser_err:?}"
+    );
+    assert_no_reverse_request(&mut fallback_ws).await;
+
+    // 2. `desktop.control` execute must preserve `desktop-outcome-unknown` with
+    //    `execution = "unknown"` (never `desktop-offline`).
+    let desktop_err = desktop_task
+        .await
+        .unwrap()
+        .expect_err("post-send desktop.control drop must fail");
+    assert_eq!(desktop_err.code, "desktop-outcome-unknown");
+    assert_eq!(desktop_err.execution.as_deref(), Some("unknown"));
+
+    let _ = fallback_ws.close(None).await;
+    rig.replica_cluster.stop().await;
+    rig.holder_cluster.stop().await;
+    rig.holder_listener.stop().await;
+    rig.replica.shutdown().await;
+    rig.served.fence().fire("test done");
+    let _ = rig.served.stopped().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewal_gap_longer_than_ttl_re_registers_live_desktop() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let rig = TwoProcessRig::start(&url, "renew-gap").await;
+    let pool = connect(&url, 4).await.unwrap();
+    let mtls_renew = Duration::from_millis(150);
+
+    // Replace replica's cluster bridge with a fast-renewing one so the test
+    // observes re-registration without waiting 10 s.
+    rig.replica_cluster.stop().await;
+    let fast_replica_cluster = ClusterReverseRegistry::start_with_timings(
+        rig.tenant.clone(),
+        rig.replica_instance.clone(),
+        rig.replica.services().store().clone(),
+        pool.clone(),
+        rig.holder_peer_pool.clone(),
+        DESKTOP_CONNECTION_TTL,
+        mtls_renew,
+        Duration::from_millis(150),
+    );
+    rig.replica
+        .reverse()
+        .set_cluster_bridge(Some(fast_replica_cluster.clone()));
+
+    let token = owner_token(rig.served.services());
+    let tenant_host = format!("{}.intent.test", rig.tenant);
+    let mut desktop_ws =
+        connect_client_wss(rig.replica_listener.ws_port(), &tenant_host, &token).await;
+    let hello = send_rpc(
+        &mut desktop_ws,
+        "rh1",
+        "client.hello",
+        json!({
+            "clientId": "desktop-renew-gap",
+            "name": "Renew Gap Desktop",
+            "capabilities": { "browserExec": true, "desktopControl": 1 }
+        }),
+    )
+    .await;
+    assert!(hello.get("result").is_some());
+    rig.wait_for_remote_client("desktop-renew-gap").await;
+
+    let original_epoch = rig
+        .holder_cluster
+        .refresh_remote_cache()
+        .await
+        .into_iter()
+        .find(|e| e.client_id.as_str() == "desktop-renew-gap")
+        .expect("row present before expiry")
+        .connection_epoch;
+
+    // Expire the row in Postgres (simulating a DB outage / pause longer than the 30 s TTL).
+    sqlx::query(
+        "UPDATE desktop_connection \
+         SET expires_at = clock_timestamp() - interval '60 seconds' \
+         WHERE tenant_id = $1 AND connection_epoch = $2",
+    )
+    .bind(&rig.tenant)
+    .bind(&original_epoch)
+    .execute(&pool)
+    .await
+    .expect("expire desktop_connection row");
+
+    // Confirm the row is currently invisible to live queries.
+    let after_expire = rig.holder_cluster.refresh_remote_cache().await;
+    assert!(
+        !after_expire
+            .iter()
+            .any(|e| e.connection_epoch == original_epoch),
+        "expired row must not appear before renewal self-heal"
+    );
+
+    // Wait for `drive_batch_renewals` to observe 0 renewed rows and re-upsert
+    // the exact same `connection_epoch`.
+    let mut recovered = false;
+    for _ in 0..100 {
+        let entries = rig.holder_cluster.refresh_remote_cache().await;
+        if entries.iter().any(|e| e.connection_epoch == original_epoch) {
+            recovered = true;
+            break;
+        }
+        // timing-guard: poll interval waiting for renewal self-heal upsert in Postgres
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        recovered,
+        "live desktop must re-register with the same connection_epoch after a renewal gap"
+    );
+
+    // Confirm holder can still dispatch `browser.exec` to the recovered desktop.
+    let holder_reverse = rig.served.reverse().clone();
+    let task = tokio::spawn(async move {
+        holder_reverse
+            .dispatch(
+                "browser.exec",
+                json!({ "actions": [{ "action": "listTabs" }] }),
+                ReverseTarget::Client(ClientId::from("desktop-renew-gap")),
+            )
+            .await
+    });
+    expect_reverse_request_and_reply(
+        &mut desktop_ws,
+        "browser.exec",
+        json!({ "tabs": [{ "id": "recovered-tab" }] }),
+    )
+    .await;
+    assert_eq!(
+        task.await.unwrap().unwrap()["tabs"][0]["id"],
+        "recovered-tab"
+    );
+
+    let _ = desktop_ws.close(None).await;
+    fast_replica_cluster.stop().await;
+    rig.shutdown().await;
+}

@@ -904,13 +904,15 @@ impl PrimaryReverseRegistry {
             }
         }
 
-        channel.request(method, params, timeout).await.map_err(|e| {
-            if !e.timed_out && e.code == 0 && e.message.contains("closed") {
-                RemoteReverseError::TargetGone
-            } else {
-                RemoteReverseError::Reverse(e)
-            }
-        })
+        // Once `channel.request` is invoked, the frame may already have been
+        // written to the desktop WebSocket. Any error from `channel.request`
+        // (including a mid-flight connection close) is an unknown outcome and
+        // MUST NEVER map to `TargetGone` (which would cause the holder to
+        // fall back and re-execute on another desktop).
+        channel
+            .request(method, params, timeout)
+            .await
+            .map_err(RemoteReverseError::Reverse)
     }
 
     /// Register `channel` (accepted by `transport`) as a live connection and
