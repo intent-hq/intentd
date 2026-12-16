@@ -1,18 +1,26 @@
-//! Transport seam for server-side unary RPC forwarding (P1).
+//! Transport seam for server-side RPC and channel forwarding (P1, P3).
 //!
 //! `intent-transport` defines only the trait and request/outcome DTOs so that
-//! `WsApiServer` and `conn` can hand refused unary calls to an installed
-//! [`ReplicaForwarder`] without linking any server-only forwarding, Postgres,
-//! or peer-mTLS mux code into desktop `intentd`.
+//! `WsApiServer` and `conn` can hand refused unary calls and channels to an
+//! installed [`ReplicaForwarder`] without linking any server-only forwarding,
+//! Postgres, or peer-mTLS mux code into desktop `intentd`.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use intent_core::caller::WireCredential;
 use intent_core::desktop::DesktopConnection;
 use intent_core::{BoxFuture, Caller, ClientId};
 use serde_json::Value;
+use tokio::sync::{mpsc, watch};
 
-/// One refused unary JSON-RPC frame handed by a replica's WebSocket connection
+/// Bounded per-forwarded-channel notification queue capacity on the replica
+/// (P0 §9). When a slow client fills this queue, the peer-link reader drops
+/// that channel and closes the client WS with `1001` without blocking the
+/// shared peer link.
+pub const FORWARD_CHANNEL_QUEUE_CAPACITY: usize = 256;
+
+/// One refused JSON-RPC frame handed by a replica's WebSocket connection
 /// to the installed [`ReplicaForwarder`].
 pub struct ForwardUnaryRequest {
     /// Monotonic per-process identifier of the client WebSocket connection on
@@ -51,7 +59,103 @@ pub enum ForwardUnaryOutcome {
     AuthRevoked,
 }
 
-/// Server-installed forwarder for refused unary RPCs on a replica.
+/// Terminal close signal for an open forwarded channel or app session.
+/// Delivered out-of-band via a `watch` channel so a full notification queue
+/// can never drop or block delivery of the close signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardChannelClose {
+    /// Channel ended cleanly on the holder (e.g. target agent deleted).
+    Ended,
+    /// Holder crashed, fenced, or peer link dropped mid-channel -> WS `1001`.
+    HolderChanged,
+    /// Client fell behind the bounded per-channel queue -> WS `1001`.
+    SlowClient,
+    /// Caller's credential was revoked or membership removed -> WS `1008`.
+    AuthRevoked,
+    /// Attached app session ended on the holder -> WS `1008`.
+    AppSessionEnded,
+}
+
+/// Callback invoked when the replica drops/unsubscribes a forwarded channel
+/// or app session, sending `ChannelClose` to the holder.
+pub struct ForwardChannelDropGuard {
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ForwardChannelDropGuard {
+    /// Create a drop guard that invokes `on_drop` once when dropped.
+    pub fn new(on_drop: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            on_drop: Some(Box::new(on_drop)),
+        }
+    }
+}
+
+impl Drop for ForwardChannelDropGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.on_drop.take() {
+            f();
+        }
+    }
+}
+
+/// Active forwarded subscription channel returned by [`ReplicaForwarder::open_channel`].
+pub struct ForwardChannelHandle {
+    /// JSON-RPC ack frame to send to the client (contains `result.subscriptionId`).
+    pub ack: String,
+    /// Subscription ID allocated by the holder (used to key `ConnSubs` for
+    /// unsubscribe / `replaceGroup` / `MAX_WORKER_SUBSCRIPTIONS`).
+    pub subscription_id: String,
+    /// Bounded stream of JSON-RPC notification frames from the holder.
+    pub frames: mpsc::Receiver<String>,
+    /// Out-of-band terminal close signal (never blocked by a full `frames` queue).
+    pub closed: watch::Receiver<Option<ForwardChannelClose>>,
+    /// Drop guard that notifies the holder (`ChannelClose`) when the replica
+    /// tears down the channel.
+    pub drop_guard: ForwardChannelDropGuard,
+}
+
+/// Outcome of opening a forwarded subscription channel on the holder.
+pub enum ForwardChannelOutcome {
+    /// Channel opened on the holder; replica should send `ack` and pump `frames`.
+    Opened(ForwardChannelHandle),
+    /// Channel did not open (validation error, not-found, holder-unavailable,
+    /// etc.); send the JSON-RPC frame if present.
+    Response(Option<String>),
+    /// Holder rejected the caller's credential or membership -> WS `1008`.
+    AuthRevoked,
+}
+
+/// Async sender for piping subsequent raw frames from a forwarded app WS
+/// connection (`app.session.attach`) to the holder over `/internal/forward`.
+pub type ForwardAppFrameSender =
+    Arc<dyn Fn(String) -> BoxFuture<'static, Result<(), ()>> + Send + Sync>;
+
+/// Active forwarded `app.session.attach` whole-socket session.
+pub struct ForwardAppSessionHandle {
+    /// JSON-RPC attach success frame to send to the app client.
+    pub ack: String,
+    /// Bounded stream of JSON-RPC reply/notification frames from the holder.
+    pub frames: mpsc::Receiver<String>,
+    /// Out-of-band terminal close signal.
+    pub closed: watch::Receiver<Option<ForwardChannelClose>>,
+    /// Pipes every subsequent raw JSON-RPC frame from the app client to the holder.
+    pub send_frame: ForwardAppFrameSender,
+    /// Drop guard that sends `ChannelClose` to the holder when the app WS closes.
+    pub drop_guard: ForwardChannelDropGuard,
+}
+
+/// Outcome of forwarding `app.session.attach` to the tenant holder.
+pub enum ForwardAppAttachOutcome {
+    /// Attach succeeded; replica switches the socket into forwarded-app mode.
+    Attached(ForwardAppSessionHandle),
+    /// Attach failed; replica sends the error frame (if any) and closes with `1008`.
+    Rejected(Option<String>),
+    /// Holder rejected the caller's credential or membership -> WS `1008`.
+    AuthRevoked,
+}
+
+/// Server-installed forwarder for refused RPCs and channels on a replica.
 ///
 /// Desktop `intentd` installs none; `intentd-server` installs its pooled
 /// `/internal/forward` mTLS forwarder when `INTENTD_SERVER_FORWARDING=1`.
@@ -60,7 +164,49 @@ pub trait ReplicaForwarder: Send + Sync + 'static {
     /// JSON-RPC response frame (or an [`ForwardUnaryOutcome::AuthRevoked`] signal).
     fn forward_unary(&self, req: ForwardUnaryRequest) -> BoxFuture<'_, ForwardUnaryOutcome>;
 
+    /// Open a forwarded subscription channel (`agent.subscribe`,
+    /// `agent.workers.subscribe`, `chat.subscribe`, `workspace.subscribe`) on
+    /// the resource holder.
+    fn open_channel(&self, req: ForwardUnaryRequest) -> BoxFuture<'_, ForwardChannelOutcome> {
+        let rpc_id = req.rpc_id.unwrap_or(Value::Null);
+        Box::pin(async move {
+            ForwardChannelOutcome::Response(Some(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {
+                        "code": -32603,
+                        "message": "Channel forwarding not supported by this forwarder",
+                    }
+                })
+                .to_string(),
+            ))
+        })
+    }
+
+    /// Forward `app.session.attach` to the tenant holder and enter whole-socket
+    /// forwarded-app mode on success.
+    fn attach_app_session(
+        &self,
+        req: ForwardUnaryRequest,
+    ) -> BoxFuture<'_, ForwardAppAttachOutcome> {
+        let rpc_id = req.rpc_id.unwrap_or(Value::Null);
+        Box::pin(async move {
+            ForwardAppAttachOutcome::Rejected(Some(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {
+                        "code": -32603,
+                        "message": "App session forwarding not supported by this forwarder",
+                    }
+                })
+                .to_string(),
+            ))
+        })
+    }
+
     /// Notify the forwarder that client connection `parent_conn_id` dropped on
-    /// this replica so in-flight forwarded calls for it can be cancelled.
+    /// this replica so in-flight forwarded calls and open channels can be torn down.
     fn notify_conn_dropped(&self, parent_conn_id: u64) -> BoxFuture<'_, ()>;
 }

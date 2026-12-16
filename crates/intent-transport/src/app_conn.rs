@@ -34,12 +34,28 @@ pub(crate) fn is_attach(method: &str) -> bool {
     method == "app.session.attach"
 }
 
+struct ForwardedAppState {
+    in_tx: tokio::sync::mpsc::Sender<String>,
+    pump: tokio::task::JoinHandle<()>,
+    sender: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ForwardedAppState {
+    fn drop(&mut self) {
+        self.sender.abort();
+        self.pump.abort();
+    }
+}
+
 /// Per-connection app state, owned by `ConnSubs`.
 #[derive(Default)]
 pub(crate) struct AppConn {
     /// Inbound frames seen so far (every text frame, malformed included).
     frames: u64,
     bound: Option<Arc<AppPrincipal>>,
+    /// Forwarded app session state (replica mode, P3a): when `Some`, every
+    /// subsequent frame is piped to the holder over `/internal/forward`.
+    forwarded: Option<ForwardedAppState>,
     /// Resolves (`true` or sender dropped) when the connection must close:
     /// the bound session ended, or an attach failed.
     end: Option<watch::Receiver<bool>>,
@@ -58,6 +74,28 @@ impl AppConn {
         self.bound.as_ref()
     }
 
+    /// Bounded FIFO inbound sender for a forwarded app session on a replica
+    /// (`None` unless `app.session.attach` succeeded in forwarded mode).
+    pub(crate) fn forwarded_in_tx(&self) -> Option<&tokio::sync::mpsc::Sender<String>> {
+        self.forwarded.as_ref().map(|f| &f.in_tx)
+    }
+
+    /// Bind this connection in forwarded-app mode (replica side).
+    pub(crate) fn bind_forwarded(
+        &mut self,
+        in_tx: tokio::sync::mpsc::Sender<String>,
+        end: watch::Receiver<bool>,
+        pump: tokio::task::JoinHandle<()>,
+        sender: tokio::task::JoinHandle<()>,
+    ) {
+        self.forwarded = Some(ForwardedAppState {
+            in_tx,
+            pump,
+            sender,
+        });
+        self.end = Some(end);
+    }
+
     /// The close signal for the read loop's select; `None` while the
     /// connection has no reason to close.
     pub(crate) fn end_signal(&self) -> Option<watch::Receiver<bool>> {
@@ -65,10 +103,20 @@ impl AppConn {
     }
 
     /// Close after the pending replies flush (an attach failure).
-    fn close_after_reply(&mut self) {
+    pub(crate) fn close_after_reply(&mut self) {
         let (tx, rx) = watch::channel(true);
         drop(tx);
         self.end = Some(rx);
+    }
+
+    /// Take the session IDs opened on this `AppConn` without ending them on
+    /// drop (used by forwarded unary `app.session.open` so the holder's
+    /// peer-link registry owns their lifetime until `ParentConnDropped`).
+    pub(crate) fn take_opened_session_ids(&mut self) -> Vec<String> {
+        self.opened
+            .as_mut()
+            .map(|o| std::mem::take(&mut o.ids))
+            .unwrap_or_default()
     }
 
     /// Record a session this administrator connection opened.

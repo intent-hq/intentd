@@ -32,7 +32,30 @@ pub struct ForwardEnvelope {
     pub deadline_ms: u64,
 }
 
-/// Frame kind on `/internal/forward` (P1 subset; P3/P4 add channels, streams, reverse calls).
+/// Unique isolation key for a forwarded channel or app session on a shared
+/// `/internal/forward` peer link (Coordinator condition: prevents cross-tenant
+/// or cross-connection notification leaks, including after `stream_id` reuse).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ForwardChannelKey {
+    pub tenant_id: String,
+    pub parent_conn_id: u64,
+    pub stream_id: u64,
+}
+
+/// Reason a holder-side forwarded channel or app session closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelCloseReason {
+    /// Channel ended cleanly on the holder (e.g. target agent deleted).
+    Ended,
+    /// Holder fenced or lost ownership mid-channel -> replica closes WS `1001`.
+    HolderChanged,
+    /// Caller credential revoked or membership removed -> replica closes WS `1008`.
+    AuthRevoked,
+    /// Attached app session ended on the holder -> replica closes WS `1008`.
+    AppSessionEnded,
+}
+
+/// Frame kind on `/internal/forward` (P1 unary + P3a channels/app sessions).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ForwardKind {
     /// One unary JSON-RPC request (or notification when `rpc_id` is `None`).
@@ -40,12 +63,24 @@ pub enum ForwardKind {
     /// Cancel an in-flight unary `stream_id` (e.g. after replica timeout).
     Cancel,
     /// The client WebSocket `parent_conn_id` dropped on the replica; cancel all
-    /// in-flight work bound to it.
+    /// in-flight work, channels, and opened app sessions bound to it.
     ParentConnDropped,
     /// Holder-to-replica reverse RPC targeting a specific desktop connection
     /// (`desktop.client_id`, `desktop.connection_epoch`, `desktop.principal_id`)
     /// hosted by the receiving process (P4).
     ReverseCall,
+    /// Open a subscription channel (`agent.subscribe`, `agent.workers.subscribe`,
+    /// `chat.subscribe`, `workspace.subscribe`) on the holder.
+    ChannelOpen,
+    /// Close an open forwarded channel or app session identified by
+    /// `(tenant_id, parent_conn_id, stream_id)`.
+    ChannelClose,
+    /// Forward `app.session.attach` to the tenant holder to enter whole-socket
+    /// forwarded-app mode.
+    AppSessionAttach,
+    /// Forward one raw JSON-RPC frame from an attached app WS on the replica
+    /// to its holder-side `OpenedForwardedAppSession`.
+    AppSessionFrame,
 }
 
 /// Authenticated caller metadata carried across `/internal/forward` (P0 §2.2).
@@ -126,6 +161,43 @@ pub enum ForwardReply {
     /// Target `(connection_epoch, client_id)` is not live on the receiving
     /// process (stale `desktop_connection` row) (P4).
     ReverseTargetGone,
+    /// Forwarded subscription channel opened on the holder.
+    ChannelOpened {
+        tenant_id: String,
+        parent_conn_id: u64,
+        ack: Value,
+        subscription_id: String,
+    },
+    /// One notification frame emitted by an open forwarded subscription channel.
+    ChannelNotify {
+        tenant_id: String,
+        parent_conn_id: u64,
+        frame: Value,
+    },
+    /// Open forwarded subscription channel terminated on the holder.
+    ChannelClosed {
+        tenant_id: String,
+        parent_conn_id: u64,
+        reason: ChannelCloseReason,
+    },
+    /// Forwarded `app.session.attach` succeeded on the holder.
+    AppSessionAttached {
+        tenant_id: String,
+        parent_conn_id: u64,
+        ack: Value,
+    },
+    /// One response or notification frame from an attached app session on the holder.
+    AppSessionNotify {
+        tenant_id: String,
+        parent_conn_id: u64,
+        frame: Value,
+    },
+    /// Attached app session terminated on the holder.
+    AppSessionClosed {
+        tenant_id: String,
+        parent_conn_id: u64,
+        reason: ChannelCloseReason,
+    },
 }
 
 /// JSON-RPC error frame when no live holder is available after the 2 s grace

@@ -213,6 +213,23 @@ pub async fn try_connect_tls_client(
     port: u16,
     sni: &str,
 ) -> std::io::Result<(tokio_rustls::client::TlsStream<TcpStream>, String)> {
+    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+    try_connect_tls_client_on_stream(tcp, sni).await
+}
+
+/// Like [`try_connect_tls_client`] over a caller-configured [`TcpStream`]
+/// (e.g., with a small `SO_RCVBUF` for deterministic backpressure tests).
+///
+/// # Errors
+/// Returns an I/O error if the TLS handshake fails.
+///
+/// # Panics
+/// Panics if building the default rustls client configuration or acquiring the
+/// internal fingerprint mutex fails.
+pub async fn try_connect_tls_client_on_stream(
+    tcp: TcpStream,
+    sni: &str,
+) -> std::io::Result<(tokio_rustls::client::TlsStream<TcpStream>, String)> {
     let seen = Arc::new(Mutex::new(None));
     let verifier = Arc::new(FingerprintCapturingVerifier::new(seen.clone()));
     let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -224,7 +241,6 @@ pub async fn try_connect_tls_client(
     .with_custom_certificate_verifier(verifier)
     .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(cfg));
-    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
     let server_name = ServerName::try_from(sni.to_owned())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     let tls = connector.connect(server_name, tcp).await?;

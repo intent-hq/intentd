@@ -74,7 +74,7 @@ agent.update forward
 agent.wakeOrCreate forward
 agent.workers.list forward
 agent.workers.stop forward
-agent.workers.subscribe refuse
+agent.workers.subscribe forward
 app.approve forward
 app.audit.list local
 app.complete forward
@@ -100,10 +100,10 @@ app.secrets.forget forward
 app.secrets.list forward
 app.secrets.provide forward
 app.secrets.request forward
-app.session.attach refuse
+app.session.attach forward
 app.session.close forward
 app.session.grantPath forward
-app.session.open refuse
+app.session.open forward
 app.storage.delete forward
 app.storage.get forward
 app.storage.list forward
@@ -119,7 +119,7 @@ browser.navigateTab forward
 browser.removeTab forward
 browser.syncTabs forward
 browser.upsertTab forward
-chat.subscribe refuse
+chat.subscribe forward
 chat.unsubscribe local-unscoped
 client.hello local
 client.list forward
@@ -580,7 +580,7 @@ workspace.saveSetupScript forward
 workspace.setAutoCommit local
 workspace.setBrowserClient forward
 workspace.setHome forward
-workspace.subscribe refuse
+workspace.subscribe forward
 workspace.transfer.plan forward
 workspace.unarchive forward
 workspace.unsubscribe local-unscoped

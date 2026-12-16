@@ -12,7 +12,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use intent_core::caller::WireCredential;
 use intent_core::desktop::DesktopConnection;
 use intent_core::tenant_fence::TenantFence;
-use intent_core::{Caller, ClientId, HostRole};
+use intent_core::{Caller, ClientId, HostRole, PrincipalId, WorkspaceApi};
 use intent_transport::http_head::{reject, ParsedUpgradeHead};
 use intent_transport::{constant_time_str_eq, hash_token, WsApiServer};
 use serde_json::{json, Value};
@@ -23,9 +23,10 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Message, Role, WebSocketConfig};
 use tokio_tungstenite::WebSocketStream;
 
+use super::channel::HolderChannelRegistry;
 use super::envelope::{
-    ForwardEnvelope, ForwardKind, ForwardReply, ForwardReplyFrame, ForwardedCaller,
-    MAX_PEER_FRAME_BYTES,
+    ForwardChannelKey, ForwardEnvelope, ForwardKind, ForwardReply, ForwardReplyFrame,
+    ForwardedCaller, MAX_PEER_FRAME_BYTES,
 };
 use super::{
     DEFAULT_PEER_HEARTBEAT_INTERVAL, DEFAULT_PEER_HEARTBEAT_TIMEOUT, PEER_OUTBOUND_QUEUE_CAPACITY,
@@ -95,6 +96,7 @@ pub async fn drive_forward_peer<S>(
     let (mut sink, mut stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::channel::<ForwardReplyFrame>(PEER_OUTBOUND_QUEUE_CAPACITY);
     let inflight: Arc<Mutex<HashMap<u64, InflightEntry>>> = Arc::new(Mutex::new(HashMap::new()));
+    let channels = Arc::new(HolderChannelRegistry::default());
 
     let mut ping_interval = tokio::time::interval(DEFAULT_PEER_HEARTBEAT_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -167,6 +169,13 @@ pub async fn drive_forward_peer<S>(
                             let targets = targets.clone();
                             let out_tx = out_tx.clone();
                             let inflight_ref = inflight.clone();
+                            let channels_ref = channels.clone();
+                            let key = ForwardChannelKey {
+                                tenant_id: tenant_id.clone(),
+                                parent_conn_id,
+                                stream_id,
+                            };
+                            channels.begin_pending(key.clone());
                             // Hold the lock across spawn + insert so a fast-completing
                             // task cannot remove before insert and leak the entry;
                             // abort any superseded task on duplicate stream_id.
@@ -174,7 +183,13 @@ pub async fn drive_forward_peer<S>(
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             let handle = tokio::spawn(async move {
-                                let outcome = handle_unary_envelope(envelope, targets.as_ref()).await;
+                                let outcome = handle_unary_envelope(
+                                    envelope,
+                                    targets.as_ref(),
+                                    &channels_ref,
+                                )
+                                .await;
+                                channels_ref.finish_pending(&key);
                                 inflight_ref
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -194,6 +209,114 @@ pub async fn drive_forward_peer<S>(
                                 prev.abort.abort();
                             }
                         }
+                        ForwardKind::ChannelOpen => {
+                            let stream_id = envelope.stream_id;
+                            let parent_conn_id = envelope.parent_conn_id;
+                            let tenant_id = envelope.tenant_id.clone();
+                            let targets = targets.clone();
+                            let out_tx = out_tx.clone();
+                            let inflight_ref = inflight.clone();
+                            let channels_ref = channels.clone();
+                            let key = ForwardChannelKey {
+                                tenant_id: tenant_id.clone(),
+                                parent_conn_id,
+                                stream_id,
+                            };
+                            channels.begin_pending(key.clone());
+                            let mut guard = inflight
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let handle = tokio::spawn(async move {
+                                Arc::clone(&channels_ref)
+                                    .handle_channel_open(envelope, targets, out_tx)
+                                    .await;
+                                channels_ref.finish_pending(&key);
+                                inflight_ref
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(&stream_id);
+                            });
+                            if let Some(prev) = guard.insert(
+                                stream_id,
+                                InflightEntry {
+                                    tenant_id,
+                                    parent_conn_id,
+                                    abort: handle.abort_handle(),
+                                },
+                            ) {
+                                prev.abort.abort();
+                            }
+                        }
+                        ForwardKind::AppSessionAttach => {
+                            let stream_id = envelope.stream_id;
+                            let parent_conn_id = envelope.parent_conn_id;
+                            let tenant_id = envelope.tenant_id.clone();
+                            let targets = targets.clone();
+                            let out_tx = out_tx.clone();
+                            let inflight_ref = inflight.clone();
+                            let channels_ref = channels.clone();
+                            let key = ForwardChannelKey {
+                                tenant_id: tenant_id.clone(),
+                                parent_conn_id,
+                                stream_id,
+                            };
+                            channels.begin_pending(key.clone());
+                            let mut guard = inflight
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let handle = tokio::spawn(async move {
+                                Arc::clone(&channels_ref)
+                                    .handle_app_session_attach(envelope, targets, out_tx)
+                                    .await;
+                                channels_ref.finish_pending(&key);
+                                inflight_ref
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(&stream_id);
+                            });
+                            if let Some(prev) = guard.insert(
+                                stream_id,
+                                InflightEntry {
+                                    tenant_id,
+                                    parent_conn_id,
+                                    abort: handle.abort_handle(),
+                                },
+                            ) {
+                                prev.abort.abort();
+                            }
+                        }
+                        ForwardKind::AppSessionFrame => {
+                            let key = ForwardChannelKey {
+                                tenant_id: envelope.tenant_id,
+                                parent_conn_id: envelope.parent_conn_id,
+                                stream_id: envelope.stream_id,
+                            };
+                            if let Some(raw) = envelope.params.as_str() {
+                                channels.forward_app_frame(&key, raw.to_owned(), &out_tx);
+                            }
+                        }
+                        ForwardKind::ChannelClose => {
+                            let key = ForwardChannelKey {
+                                tenant_id: envelope.tenant_id,
+                                parent_conn_id: envelope.parent_conn_id,
+                                stream_id: envelope.stream_id,
+                            };
+                            {
+                                let mut guard = inflight
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let matches = guard.get(&key.stream_id).is_some_and(|e| {
+                                    e.tenant_id == key.tenant_id
+                                        && e.parent_conn_id == key.parent_conn_id
+                                });
+                                if matches {
+                                    if let Some(entry) = guard.remove(&key.stream_id) {
+                                        entry.abort.abort();
+                                    }
+                                }
+                            }
+                            channels.close_channel(&key);
+                        }
                         ForwardKind::Cancel => {
                             let entry = inflight
                                 .lock()
@@ -209,22 +332,25 @@ pub async fn drive_forward_peer<S>(
                                 continue;
                             }
                             let target_tenant = envelope.tenant_id.as_str();
-                            let mut guard = inflight
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let to_drop: Vec<u64> = guard
-                                .iter()
-                                .filter_map(|(sid, entry)| {
-                                    (entry.tenant_id == target_tenant
-                                        && entry.parent_conn_id == target_conn)
-                                        .then_some(*sid)
-                                })
-                                .collect();
-                            for sid in to_drop {
-                                if let Some(entry) = guard.remove(&sid) {
-                                    entry.abort.abort();
+                            {
+                                let mut guard = inflight
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let to_drop: Vec<u64> = guard
+                                    .iter()
+                                    .filter_map(|(sid, entry)| {
+                                        (entry.tenant_id == target_tenant
+                                            && entry.parent_conn_id == target_conn)
+                                            .then_some(*sid)
+                                    })
+                                    .collect();
+                                for sid in to_drop {
+                                    if let Some(entry) = guard.remove(&sid) {
+                                        entry.abort.abort();
+                                    }
                                 }
                             }
+                            channels.drop_parent_conn(target_tenant, target_conn);
                         }
                         ForwardKind::ReverseCall => {
                             let stream_id = envelope.stream_id;
@@ -276,102 +402,116 @@ pub async fn drive_forward_peer<S>(
         }
     }
 
-    // Abort every remaining in-flight forwarded task when the peer drops.
-    let mut guard = inflight
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (_, entry) in guard.drain() {
-        entry.abort.abort();
+    // Abort every remaining in-flight forwarded task and channel when the peer drops.
+    {
+        let mut guard = inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, entry) in guard.drain() {
+            entry.abort.abort();
+        }
     }
+    channels.drop_all();
     tracing::info!(peer_instance = %peer_instance, "closed /internal/forward peer link");
 }
 
-async fn handle_unary_envelope(
-    envelope: ForwardEnvelope,
+pub(crate) struct VerifiedCaller {
+    pub(crate) target: MountedForwardTarget,
+    pub(crate) api: Arc<dyn WorkspaceApi>,
+    pub(crate) caller: Caller,
+    pub(crate) credential: WireCredential,
+    pub(crate) desktop: Option<DesktopConnection>,
+    pub(crate) principal_id: PrincipalId,
+}
+
+/// Pre-dispatch holdership, one-hop, and caller credential/membership check
+/// shared by unary RPCs, forwarded channels, and forwarded app sessions.
+pub(crate) async fn verify_forwarded_caller(
+    envelope: &ForwardEnvelope,
     targets: &dyn ForwardTargetLookup,
-) -> ForwardReply {
+) -> Result<VerifiedCaller, ForwardReply> {
     // 1. Pre-dispatch holdership & one-hop check (§13.2, §13.3):
     //    Only this pre-dispatch check may return `NotHolder`.
     let Some(target) = targets.lookup_forward_target(&envelope.tenant_id) else {
-        return ForwardReply::NotHolder;
+        return Err(ForwardReply::NotHolder);
     };
     let Some(api) = target.ws.api().cloned() else {
-        return ForwardReply::NotHolder;
+        return Err(ForwardReply::NotHolder);
     };
     // One-hop rule (§13.2): a replica / stale holder NEVER forwards a received
     // envelope; it immediately returns `NotHolder`.
     if api.is_replica() {
-        return ForwardReply::NotHolder;
+        return Err(ForwardReply::NotHolder);
     }
     if target.fence.as_ref().is_some_and(TenantFence::is_fenced) {
-        return ForwardReply::NotHolder;
+        return Err(ForwardReply::NotHolder);
     }
 
     // 2. Re-verify caller credential & membership against the holder's store on
     //    every call (P0 §2.3). If the tenant fence fired during the store read,
     //    return `NotHolder` (pre-dispatch) instead of kicking the client with
     //    `AuthRevoked`.
-    let (caller, credential, verified_principal) = match envelope.caller {
+    let (caller, credential, verified_principal) = match &envelope.caller {
         ForwardedCaller::Principal {
             principal_id,
             host_role,
             token_hash,
         } => {
             let current = api
-                .replica_credential_current(principal_id.clone(), token_hash.clone(), host_role)
+                .replica_credential_current(principal_id.clone(), token_hash.clone(), *host_role)
                 .await;
             match current {
                 Ok(true) => {}
                 Err(_) if target.fence.as_ref().is_some_and(TenantFence::is_fenced) => {
-                    return ForwardReply::NotHolder;
+                    return Err(ForwardReply::NotHolder);
                 }
                 Ok(false) | Err(_) => {
-                    return ForwardReply::AuthRevoked {
+                    return Err(ForwardReply::AuthRevoked {
                         reason: "principal credential revoked or host role changed".to_owned(),
-                    };
+                    });
                 }
             }
             let caller = Caller::Wire {
                 principal_id: principal_id.clone(),
-                host_role,
+                host_role: *host_role,
             };
             let cred = WireCredential::Principal {
                 principal_id: principal_id.clone(),
-                token_hash,
+                token_hash: token_hash.clone(),
             };
-            (caller, cred, principal_id)
+            (caller, cred, principal_id.clone())
         }
         ForwardedCaller::LegacyOwner {
             principal_id,
             token_hash,
         } => {
             let Some(token_store) = target.ws.token_store() else {
-                return ForwardReply::AuthRevoked {
+                return Err(ForwardReply::AuthRevoked {
                     reason: "holder has no token store for legacy credential".to_owned(),
-                };
+                });
             };
             let Some(stored) = token_store.load_token().await else {
                 if target.fence.as_ref().is_some_and(TenantFence::is_fenced) {
-                    return ForwardReply::NotHolder;
+                    return Err(ForwardReply::NotHolder);
                 }
-                return ForwardReply::AuthRevoked {
+                return Err(ForwardReply::AuthRevoked {
                     reason: "holder legacy token unavailable".to_owned(),
-                };
+                });
             };
-            if !constant_time_str_eq(&hash_token(&stored), &token_hash) {
-                return ForwardReply::AuthRevoked {
+            if !constant_time_str_eq(&hash_token(&stored), token_hash) {
+                return Err(ForwardReply::AuthRevoked {
                     reason: "legacy owner token rotated or invalid".to_owned(),
-                };
+                });
             }
             match api.primary_principal_id().await {
-                Ok(primary) if primary == principal_id => {}
+                Ok(primary) if primary == *principal_id => {}
                 Err(_) if target.fence.as_ref().is_some_and(TenantFence::is_fenced) => {
-                    return ForwardReply::NotHolder;
+                    return Err(ForwardReply::NotHolder);
                 }
                 Ok(_) | Err(_) => {
-                    return ForwardReply::AuthRevoked {
+                    return Err(ForwardReply::AuthRevoked {
                         reason: "legacy owner principal mismatch".to_owned(),
-                    };
+                    });
                 }
             }
             let caller = Caller::Wire {
@@ -382,27 +522,27 @@ async fn handle_unary_envelope(
                 principal_id: principal_id.clone(),
                 authority: token_store.legacy_authority(stored),
             };
-            (caller, cred, principal_id)
+            (caller, cred, principal_id.clone())
         }
         ForwardedCaller::App { .. } | ForwardedCaller::UnauthenticatedInvite => {
-            return ForwardReply::AuthRevoked {
-                reason: "caller kind is not permitted on unary /internal/forward".to_owned(),
-            };
+            return Err(ForwardReply::AuthRevoked {
+                reason: "caller kind is not permitted on /internal/forward".to_owned(),
+            });
         }
     };
 
     // Verify DesktopConnection principal matches the authenticated caller (P0 §2.3).
-    let desktop = match envelope.desktop {
+    let desktop = match &envelope.desktop {
         Some(d) => {
             if d.principal_id != verified_principal {
-                return ForwardReply::AuthRevoked {
+                return Err(ForwardReply::AuthRevoked {
                     reason: "desktop connection principal does not match caller".to_owned(),
-                };
+                });
             }
             Some(DesktopConnection {
-                client_id: ClientId(d.client_id),
-                principal_id: d.principal_id,
-                connection_epoch: d.connection_epoch,
+                client_id: ClientId(d.client_id.clone()),
+                principal_id: d.principal_id.clone(),
+                connection_epoch: d.connection_epoch.clone(),
             })
         }
         None => None,
@@ -411,8 +551,28 @@ async fn handle_unary_envelope(
     // 3. Final pre-dispatch fence check (in case the fence fired while
     //    re-verifying the credential in Postgres). Still zero side effects.
     if target.fence.as_ref().is_some_and(TenantFence::is_fenced) {
-        return ForwardReply::NotHolder;
+        return Err(ForwardReply::NotHolder);
     }
+
+    Ok(VerifiedCaller {
+        target,
+        api,
+        caller,
+        credential,
+        desktop,
+        principal_id: verified_principal,
+    })
+}
+
+async fn handle_unary_envelope(
+    envelope: ForwardEnvelope,
+    targets: &dyn ForwardTargetLookup,
+    channels: &HolderChannelRegistry,
+) -> ForwardReply {
+    let verified = match verify_forwarded_caller(&envelope, targets).await {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
 
     // 4. Reconstruct the JSON-RPC frame cleanly from `method`, `params`, `rpc_id`.
     let raw_request =
@@ -425,20 +585,32 @@ async fn handle_unary_envelope(
     let deadline = Duration::from_millis(envelope.deadline_ms.max(1));
     let dispatched = tokio::time::timeout(
         deadline,
-        target.ws.dispatch_forwarded_unary(
+        verified.target.ws.dispatch_forwarded_unary_with_sessions(
             &raw_request,
-            caller,
-            Some(credential),
-            desktop,
+            verified.caller,
+            Some(verified.credential),
+            verified.desktop,
             client_id,
             true,
         ),
     )
     .await;
 
-    let fenced_after = target.fence.as_ref().is_some_and(TenantFence::is_fenced);
+    let fenced_after = verified
+        .target
+        .fence
+        .as_ref()
+        .is_some_and(TenantFence::is_fenced);
     match dispatched {
-        Ok(frame) => {
+        Ok((frame, opened_sessions)) => {
+            if !opened_sessions.is_empty() {
+                let key = ForwardChannelKey {
+                    tenant_id: envelope.tenant_id,
+                    parent_conn_id: envelope.parent_conn_id,
+                    stream_id: envelope.stream_id,
+                };
+                channels.record_opened_app_sessions(&key, &verified.api, opened_sessions);
+            }
             let parsed = frame
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok());
@@ -467,7 +639,7 @@ async fn handle_unary_envelope(
     }
 }
 
-fn build_jsonrpc_frame(method: &str, params: &Value, rpc_id: Option<&Value>) -> String {
+pub(crate) fn build_jsonrpc_frame(method: &str, params: &Value, rpc_id: Option<&Value>) -> String {
     let mut obj = serde_json::Map::new();
     obj.insert("jsonrpc".to_owned(), json!("2.0"));
     if let Some(id) = rpc_id {

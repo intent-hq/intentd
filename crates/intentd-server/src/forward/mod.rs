@@ -7,6 +7,8 @@
 //! leaf cert carrying `urn:intent:peer:server`). When off (the default), every
 //! hop kind receives `404 Not Found` on `/internal/*`.
 
+pub mod channel;
+pub mod channel_client;
 pub mod client;
 pub mod envelope;
 pub mod resolver;
@@ -24,8 +26,8 @@ pub use resolver::{ResourceHolderResolver, ResourceSlot, MACHINE_LINK_LEASE_SCOP
 
 pub use envelope::{
     forward_timeout_frame, holder_changed_frame, holder_unavailable_frame, server_overloaded_frame,
-    ForwardEnvelope, ForwardKind, ForwardReply, ForwardReplyFrame, ForwardedCaller,
-    ForwardedDesktopConnection, MAX_PEER_FRAME_BYTES,
+    ChannelCloseReason, ForwardChannelKey, ForwardEnvelope, ForwardKind, ForwardReply,
+    ForwardReplyFrame, ForwardedCaller, ForwardedDesktopConnection, MAX_PEER_FRAME_BYTES,
 };
 pub use reverse::handle_reverse_call_envelope;
 #[cfg(feature = "postgres")]

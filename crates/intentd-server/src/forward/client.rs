@@ -11,8 +11,9 @@ use intent_core::{BoxFuture, Caller};
 use intent_transport::http_head::{strip_host_port, HEADER_PEER_INSTANCE, HEADER_PEER_PROTOCOL};
 use intent_transport::replica_resource::{extract_resource_key, ResourceKey};
 use intent_transport::{
-    build_internal_client_tls_config, ForwardUnaryOutcome, ForwardUnaryRequest, ReplicaForwarder,
-    PEER_PROTOCOL_VERSION,
+    build_internal_client_tls_config, ForwardAppAttachOutcome, ForwardAppFrameSender,
+    ForwardAppSessionHandle, ForwardChannelHandle, ForwardChannelOutcome, ForwardUnaryOutcome,
+    ForwardUnaryRequest, ReplicaForwarder, PEER_PROTOCOL_VERSION,
 };
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
@@ -24,10 +25,11 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 
+use super::channel_client::{build_app_frame_envelope, ReplicaChannelTable};
 use super::envelope::{
     forward_timeout_frame, holder_changed_frame, holder_unavailable_frame, server_overloaded_frame,
-    ForwardEnvelope, ForwardKind, ForwardReply, ForwardReplyFrame, ForwardedCaller,
-    ForwardedDesktopConnection, MAX_PEER_FRAME_BYTES,
+    ForwardChannelKey, ForwardEnvelope, ForwardKind, ForwardReply, ForwardReplyFrame,
+    ForwardedCaller, ForwardedDesktopConnection, MAX_PEER_FRAME_BYTES,
 };
 use super::resolver::ResourceHolderResolver;
 use super::{
@@ -118,6 +120,7 @@ struct PendingCall {
 struct PeerLink {
     tx: mpsc::Sender<ForwardEnvelope>,
     pending: Arc<Mutex<HashMap<u64, PendingCall>>>,
+    channels: Arc<ReplicaChannelTable>,
 }
 
 struct ReverseCallGuard {
@@ -425,9 +428,12 @@ impl PeerLinkPool {
 
         let (tx, mut rx) = mpsc::channel::<ForwardEnvelope>(PEER_OUTBOUND_QUEUE_CAPACITY);
         let pending: Arc<Mutex<HashMap<u64, PendingCall>>> = Arc::new(Mutex::new(HashMap::new()));
+        let channels = Arc::new(ReplicaChannelTable::default());
+        let peer_tx_for_reader = tx.clone();
         let link = Arc::new(PeerLink {
             tx,
             pending: pending.clone(),
+            channels: channels.clone(),
         });
 
         let links_map = self.links.clone();
@@ -476,6 +482,13 @@ impl PeerLinkPool {
                                 );
                                 break;
                             };
+                            if channels.dispatch_streaming_reply(
+                                reply.stream_id,
+                                &reply.outcome,
+                                &peer_tx_for_reader,
+                            ) {
+                                continue;
+                            }
                             let waiter = pending
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -517,6 +530,7 @@ impl PeerLinkPool {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
+            channels.fail_all_holder_changed();
         });
 
         Ok(link)
@@ -554,7 +568,9 @@ impl PeerLinkPool {
             for call in removed_calls {
                 let _ = call.reply_tx.send(PendingOutcome::ClientDropped);
             }
-            if had_streams {
+            link.channels.drop_parent_conn(tenant_id, parent_conn_id);
+            let _ = had_streams;
+            if !link.is_closed() {
                 let env = ForwardEnvelope {
                     tenant_id: tenant_id.to_owned(),
                     source_instance_id: self.config.source_instance_id.clone(),
@@ -572,7 +588,14 @@ impl PeerLinkPool {
                     params: serde_json::Value::Null,
                     deadline_ms: 0,
                 };
-                let _ = link.tx.try_send(env);
+                if let Err(mpsc::error::TrySendError::Full(env)) = link.tx.try_send(env) {
+                    let tx = link.tx.clone();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = tx.send(env).await;
+                        });
+                    }
+                }
             }
         }
     }
@@ -1001,14 +1024,10 @@ impl ReplicaForwarder for ServerForwarder {
                             req.rpc_id.as_ref().map(holder_changed_frame),
                         );
                     }
-                    Ok(Ok(PendingOutcome::Reply(
-                        ForwardReply::ReverseOk(_)
-                        | ForwardReply::ReverseErr { .. }
-                        | ForwardReply::ReverseTargetGone,
-                    ))) => {
-                        // Unexpected reverse reply on a unary stream; treat as
+                    Ok(Ok(PendingOutcome::Reply(_))) => {
+                        // Unexpected non-unary reply on a unary stream; treat as
                         // protocol mismatch / unknown outcome without retry.
-                        self.invalidate_cache();
+                        self.invalidate_for(&resource_key);
                         self.pool.evict_if_same(&target, &link);
                         return ForwardUnaryOutcome::Response(
                             req.rpc_id.as_ref().map(holder_changed_frame),
@@ -1061,11 +1080,353 @@ impl ReplicaForwarder for ServerForwarder {
         })
     }
 
+    fn open_channel(&self, req: ForwardUnaryRequest) -> BoxFuture<'_, ForwardChannelOutcome> {
+        let rpc_id = req.rpc_id.clone();
+        Box::pin(async move {
+            match self
+                .open_streaming_channel(req, ForwardKind::ChannelOpen)
+                .await
+            {
+                OpenStreamResult::Reply {
+                    link,
+                    key,
+                    registered,
+                    reply:
+                        ForwardReply::ChannelOpened {
+                            tenant_id,
+                            parent_conn_id,
+                            ack,
+                            subscription_id,
+                        },
+                } if tenant_id == key.tenant_id && parent_conn_id == key.parent_conn_id => {
+                    let drop_guard = link.channels.drop_guard(
+                        key,
+                        self.source_instance_id.clone(),
+                        link.tx.clone(),
+                    );
+                    ForwardChannelOutcome::Opened(ForwardChannelHandle {
+                        ack: ack.to_string(),
+                        subscription_id,
+                        frames: registered.frames_rx,
+                        closed: registered.closed_rx,
+                        drop_guard,
+                    })
+                }
+                OpenStreamResult::Reply { link, key, .. } => {
+                    link.channels.remove(&key);
+                    super::channel_client::send_channel_close_nonblocking(
+                        &link.tx,
+                        &key,
+                        &self.source_instance_id,
+                    );
+                    ForwardChannelOutcome::Response(rpc_id.as_ref().map(holder_changed_frame))
+                }
+                OpenStreamResult::Response(frame) => ForwardChannelOutcome::Response(frame),
+                OpenStreamResult::AuthRevoked => ForwardChannelOutcome::AuthRevoked,
+            }
+        })
+    }
+
+    fn attach_app_session(
+        &self,
+        req: ForwardUnaryRequest,
+    ) -> BoxFuture<'_, ForwardAppAttachOutcome> {
+        let rpc_id = req.rpc_id.clone();
+        Box::pin(async move {
+            match self
+                .open_streaming_channel(req, ForwardKind::AppSessionAttach)
+                .await
+            {
+                OpenStreamResult::Reply {
+                    link,
+                    key,
+                    registered,
+                    reply:
+                        ForwardReply::AppSessionAttached {
+                            tenant_id,
+                            parent_conn_id,
+                            ack,
+                        },
+                } if tenant_id == key.tenant_id && parent_conn_id == key.parent_conn_id => {
+                    let send_key = key.clone();
+                    let send_tx = link.tx.clone();
+                    let source_id = self.source_instance_id.clone();
+                    let send_frame: ForwardAppFrameSender = Arc::new(move |raw: String| {
+                        let env = build_app_frame_envelope(&send_key, &source_id, raw);
+                        let tx = send_tx.clone();
+                        Box::pin(async move { tx.send(env).await.map_err(|_| ()) })
+                    });
+                    let drop_guard = link.channels.drop_guard(
+                        key,
+                        self.source_instance_id.clone(),
+                        link.tx.clone(),
+                    );
+                    ForwardAppAttachOutcome::Attached(ForwardAppSessionHandle {
+                        ack: ack.to_string(),
+                        frames: registered.frames_rx,
+                        closed: registered.closed_rx,
+                        send_frame,
+                        drop_guard,
+                    })
+                }
+                OpenStreamResult::Reply { link, key, .. } => {
+                    link.channels.remove(&key);
+                    super::channel_client::send_channel_close_nonblocking(
+                        &link.tx,
+                        &key,
+                        &self.source_instance_id,
+                    );
+                    ForwardAppAttachOutcome::Rejected(rpc_id.as_ref().map(holder_changed_frame))
+                }
+                OpenStreamResult::Response(frame) => ForwardAppAttachOutcome::Rejected(frame),
+                OpenStreamResult::AuthRevoked => ForwardAppAttachOutcome::AuthRevoked,
+            }
+        })
+    }
+
     fn notify_conn_dropped(&self, parent_conn_id: u64) -> BoxFuture<'_, ()> {
         let tenant_id = self.tenant_id.clone();
         let pool = self.pool.clone();
         Box::pin(async move {
             pool.notify_conn_dropped(&tenant_id, parent_conn_id);
         })
+    }
+}
+
+enum OpenStreamResult {
+    Reply {
+        link: Arc<PeerLink>,
+        key: ForwardChannelKey,
+        registered: super::channel_client::RegisteredChannel,
+        reply: ForwardReply,
+    },
+    Response(Option<String>),
+    AuthRevoked,
+}
+
+impl ServerForwarder {
+    async fn open_streaming_channel(
+        &self,
+        req: ForwardUnaryRequest,
+        kind: ForwardKind,
+    ) -> OpenStreamResult {
+        let Ok(_permit) = self.inflight_permits.clone().try_acquire_owned() else {
+            return OpenStreamResult::Response(req.rpc_id.as_ref().map(server_overloaded_frame));
+        };
+        let Some(forwarded_caller) =
+            build_forwarded_caller(req.caller.as_ref(), req.credential.as_ref())
+        else {
+            return OpenStreamResult::AuthRevoked;
+        };
+        let desktop = req.desktop.as_ref().map(|d| ForwardedDesktopConnection {
+            client_id: d.client_id.0.clone(),
+            principal_id: d.principal_id.clone(),
+            connection_epoch: d.connection_epoch.clone(),
+        });
+        let call_deadline = tokio::time::Instant::now() + self.default_timeout;
+        let resource_key = extract_resource_key(&req.method, &req.params);
+        let mut rejected_instance: Option<String> = None;
+
+        for attempt in 0..2 {
+            let grace_deadline =
+                (tokio::time::Instant::now() + self.holder_gap_grace).min(call_deadline);
+            let target = match self
+                .resolve_with_grace(
+                    &resource_key,
+                    grace_deadline,
+                    call_deadline,
+                    attempt > 0,
+                    rejected_instance.as_deref(),
+                )
+                .await
+            {
+                Ok(Some(target)) => target,
+                Ok(None) => {
+                    return OpenStreamResult::Response(
+                        req.rpc_id.as_ref().map(holder_unavailable_frame),
+                    );
+                }
+                Err(()) => {
+                    return OpenStreamResult::Response(
+                        req.rpc_id
+                            .as_ref()
+                            .map(|id| forward_timeout_frame(id, false)),
+                    );
+                }
+            };
+            let link =
+                match tokio::time::timeout_at(call_deadline, self.pool.get_or_connect(&target))
+                    .await
+                {
+                    Ok(Ok(link)) => link,
+                    Ok(Err(_)) => {
+                        self.invalidate_for(&resource_key);
+                        self.pool.evict(&target);
+                        if attempt == 0 && tokio::time::Instant::now() < grace_deadline {
+                            continue;
+                        }
+                        return OpenStreamResult::Response(
+                            req.rpc_id.as_ref().map(holder_unavailable_frame),
+                        );
+                    }
+                    Err(_) => {
+                        return OpenStreamResult::Response(
+                            req.rpc_id
+                                .as_ref()
+                                .map(|id| forward_timeout_frame(id, false)),
+                        );
+                    }
+                };
+
+            let stream_id = self.pool.next_stream_id();
+            let key = ForwardChannelKey {
+                tenant_id: self.tenant_id.clone(),
+                parent_conn_id: req.parent_conn_id,
+                stream_id,
+            };
+            let remaining_ms = call_deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis();
+            let deadline_ms = u64::try_from(remaining_ms).unwrap_or(u64::MAX).max(1);
+
+            let registered = link
+                .channels
+                .register(key.clone(), self.source_instance_id.clone());
+            let (reply_tx, reply_rx) = oneshot::channel();
+            link.pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    stream_id,
+                    PendingCall {
+                        tenant_id: self.tenant_id.clone(),
+                        parent_conn_id: req.parent_conn_id,
+                        reply_tx,
+                    },
+                );
+
+            let env = ForwardEnvelope {
+                tenant_id: self.tenant_id.clone(),
+                source_instance_id: self.source_instance_id.clone(),
+                stream_id,
+                parent_conn_id: req.parent_conn_id,
+                kind,
+                caller: forwarded_caller.clone(),
+                client_id: req.client_id.as_ref().map(|c| c.0.clone()),
+                device_name: None,
+                is_tcp: req.is_tcp,
+                desktop: desktop.clone(),
+                client_ip: req.client_ip,
+                rpc_id: req.rpc_id.clone(),
+                method: req.method.clone(),
+                params: req.params.clone(),
+                deadline_ms,
+            };
+
+            match tokio::time::timeout_at(call_deadline, link.tx.send(env)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    link.pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&stream_id);
+                    link.channels.remove(&key);
+                    self.invalidate_for(&resource_key);
+                    self.pool.evict_if_same(&target, &link);
+                    if attempt == 0 && tokio::time::Instant::now() < grace_deadline {
+                        continue;
+                    }
+                    return OpenStreamResult::Response(
+                        req.rpc_id.as_ref().map(holder_unavailable_frame),
+                    );
+                }
+                Err(_) => {
+                    link.pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&stream_id);
+                    link.channels.remove(&key);
+                    return OpenStreamResult::Response(
+                        req.rpc_id
+                            .as_ref()
+                            .map(|id| forward_timeout_frame(id, false)),
+                    );
+                }
+            }
+
+            match tokio::time::timeout_at(call_deadline, reply_rx).await {
+                Ok(Ok(PendingOutcome::ClientDropped)) => {
+                    link.channels.remove(&key);
+                    return OpenStreamResult::Response(None);
+                }
+                Ok(Ok(PendingOutcome::Reply(
+                    reply @ (ForwardReply::ChannelOpened { .. }
+                    | ForwardReply::AppSessionAttached { .. }),
+                ))) => {
+                    return OpenStreamResult::Reply {
+                        link,
+                        key,
+                        registered,
+                        reply,
+                    };
+                }
+                Ok(Ok(PendingOutcome::Reply(ForwardReply::RpcResponse(frame)))) => {
+                    link.channels.remove(&key);
+                    return OpenStreamResult::Response(frame.map(|v| v.to_string()));
+                }
+                Ok(Ok(PendingOutcome::Reply(ForwardReply::AuthRevoked { .. }))) => {
+                    link.channels.remove(&key);
+                    return OpenStreamResult::AuthRevoked;
+                }
+                Ok(Ok(PendingOutcome::Reply(ForwardReply::NotHolder))) => {
+                    link.channels.remove(&key);
+                    self.invalidate_for(&resource_key);
+                    if attempt == 0 {
+                        rejected_instance = Some(target.instance_id.clone());
+                        continue;
+                    }
+                    return OpenStreamResult::Response(
+                        req.rpc_id.as_ref().map(holder_unavailable_frame),
+                    );
+                }
+                Ok(Ok(PendingOutcome::Reply(ForwardReply::HolderChanged))) => {
+                    // Single-tenant `HolderChanged`: do NOT evict the healthy
+                    // shared PeerLink used by other tenants.
+                    link.channels.remove(&key);
+                    self.invalidate_for(&resource_key);
+                    return OpenStreamResult::Response(
+                        req.rpc_id.as_ref().map(holder_changed_frame),
+                    );
+                }
+                Ok(Ok(PendingOutcome::Reply(_)) | Err(_)) => {
+                    // Unexpected reply or peer link dropped after send: evict this link.
+                    link.channels.remove(&key);
+                    self.invalidate_for(&resource_key);
+                    self.pool.evict_if_same(&target, &link);
+                    return OpenStreamResult::Response(
+                        req.rpc_id.as_ref().map(holder_changed_frame),
+                    );
+                }
+                Err(_) => {
+                    link.pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&stream_id);
+                    link.channels.remove(&key);
+                    super::channel_client::send_channel_close_nonblocking(
+                        &link.tx,
+                        &key,
+                        &self.source_instance_id,
+                    );
+                    return OpenStreamResult::Response(
+                        req.rpc_id
+                            .as_ref()
+                            .map(|id| forward_timeout_frame(id, true)),
+                    );
+                }
+            }
+        }
+
+        OpenStreamResult::Response(req.rpc_id.as_ref().map(holder_unavailable_frame))
     }
 }

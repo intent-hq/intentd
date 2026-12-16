@@ -223,6 +223,13 @@ impl AsyncTokenStore {
         }
     }
 
+    /// Subscribe to secret-free hash notifications whenever the legacy owner
+    /// token is rotated.
+    #[must_use]
+    pub fn subscribe_token_hash_changes(&self) -> watch::Receiver<Option<String>> {
+        self.changes.subscribe()
+    }
+
     /// Read the token, returning `None` on absent / timeout / backing-error.
     /// Concurrent callers are coalesced into a single `spawn_blocking`; a cached
     /// result is served without touching the backing store until it expires.

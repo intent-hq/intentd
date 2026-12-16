@@ -296,6 +296,22 @@ impl OutboundReceiver {
             }
         }
     }
+
+    /// Non-blocking pop from the priority lane (used by holder-side inline
+    /// forwarded channel/app-session open where a notification produces no ack).
+    pub(crate) fn try_recv_priority(&mut self) -> Option<crate::OutboundFrame> {
+        if !self.priority_open {
+            return None;
+        }
+        match self.priority.try_recv() {
+            Ok(frame) => Some(frame),
+            Err(mpsc::error::TryRecvError::Empty) => None,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                self.priority_open = false;
+                None
+            }
+        }
+    }
 }
 
 /// Build one connection's two-lane outbound queue ([`PRIORITY_CAPACITY`] /
@@ -380,11 +396,169 @@ pub(crate) struct ConnForwarder {
     /// Signalled with `true` when the holder rejects the caller's credential
     /// (`AuthRevoked`), causing the WebSocket loop to close with `1008`.
     pub(crate) revoke_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    /// Signalled with a close reason when a forwarded channel/session loses
+    /// its holder or falls behind its bounded queue, closing the WS with `1001`.
+    pub(crate) holder_lost_tx: Arc<tokio::sync::watch::Sender<Option<&'static str>>>,
     /// In-flight forwarding tasks spawned for this connection. Shared with
     /// `ws.rs` teardown so every task is aborted and awaited to completion
     /// BEFORE `notify_conn_dropped` sweeps `PeerLink.pending` and emits
     /// `ForwardKind::ParentConnDropped`.
     pub(crate) tasks: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
+}
+
+fn build_forward_req(
+    conn_fwd: &ConnForwarder,
+    raw: &str,
+    method: &str,
+    params: Value,
+    rpc_id: Option<Value>,
+    client_id: Option<ClientId>,
+) -> crate::forward::ForwardUnaryRequest {
+    crate::forward::ForwardUnaryRequest {
+        parent_conn_id: conn_fwd.conn_id,
+        raw_request: raw.to_owned(),
+        method: method.to_owned(),
+        params,
+        rpc_id,
+        caller: crate::context::current_caller(),
+        credential: intent_core::caller::current_wire_credential(),
+        desktop: intent_core::desktop::current_connection(),
+        client_id,
+        is_tcp: crate::context::is_tcp_connection(),
+        client_ip: conn_fwd.client_ip,
+    }
+}
+
+fn spawn_forwarded_pump(
+    mut frames: mpsc::Receiver<String>,
+    mut closed: tokio::sync::watch::Receiver<Option<crate::forward::ForwardChannelClose>>,
+    drop_guard: crate::forward::ForwardChannelDropGuard,
+    pump_out: OutboundSender,
+    revoke_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    holder_lost_tx: Arc<tokio::sync::watch::Sender<Option<&'static str>>>,
+    app_end_tx: Option<tokio::sync::watch::Sender<bool>>,
+) -> JoinHandle<()> {
+    let is_app = app_end_tx.is_some();
+    let apply_close = move |reason: Option<crate::forward::ForwardChannelClose>| match reason {
+        Some(crate::forward::ForwardChannelClose::Ended) => {
+            if let Some(tx) = &app_end_tx {
+                let _ = tx.send(true);
+            }
+        }
+        Some(crate::forward::ForwardChannelClose::AppSessionEnded) => {
+            if let Some(tx) = &app_end_tx {
+                let _ = tx.send(true);
+            } else {
+                holder_lost_tx.send_replace(Some("holder changed"));
+            }
+        }
+        Some(crate::forward::ForwardChannelClose::AuthRevoked) => {
+            revoke_tx.send_replace(true);
+        }
+        Some(crate::forward::ForwardChannelClose::SlowClient) => {
+            holder_lost_tx.send_replace(Some("slow client"));
+        }
+        Some(crate::forward::ForwardChannelClose::HolderChanged) | None => {
+            holder_lost_tx.send_replace(Some("holder changed"));
+        }
+    };
+    tokio::spawn(async move {
+        let _guard = drop_guard;
+        loop {
+            tokio::select! {
+                biased;
+                reason = async {
+                    closed.wait_for(Option::is_some).await.ok().and_then(|v| *v)
+                } => {
+                    if matches!(
+                        reason,
+                        Some(
+                            crate::forward::ForwardChannelClose::Ended
+                            | crate::forward::ForwardChannelClose::AppSessionEnded
+                        )
+                    ) {
+                        while let Ok(text) = frames.try_recv() {
+                            let sent = if is_app {
+                                pump_out.send_priority(text).await
+                            } else {
+                                pump_out.send_bulk(text).await
+                            };
+                            if sent.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    apply_close(reason);
+                    break;
+                }
+                frame = frames.recv() => if let Some(text) = frame {
+                    let send_fut = async {
+                        if is_app {
+                            pump_out.send_priority(text).await
+                        } else {
+                            pump_out.send_bulk(text).await
+                        }
+                    };
+                    // Race outbound send against URGENT out-of-band close signals
+                    // (`SlowClient`, `HolderChanged`, `AuthRevoked`) or an abnormal
+                    // sender drop (`None`) so a full client outbound lane never
+                    // delays urgent closure. When the sender sends a graceful
+                    // `Ended` / `AppSessionEnded` and drops, stay pending here so
+                    // the in-hand frame finishes and the outer loop drains any
+                    // remaining queued frames cleanly.
+                    tokio::select! {
+                        biased;
+                        reason = async {
+                            let is_urgent = |r: Option<crate::forward::ForwardChannelClose>| {
+                                matches!(
+                                    r,
+                                    Some(
+                                        crate::forward::ForwardChannelClose::SlowClient
+                                            | crate::forward::ForwardChannelClose::HolderChanged
+                                            | crate::forward::ForwardChannelClose::AuthRevoked
+                                    )
+                                )
+                            };
+                            let waited = closed
+                                .wait_for(|r| is_urgent(*r))
+                                .await
+                                .ok()
+                                .map(|guard| *guard);
+                            if let Some(reason) = waited {
+                                return reason;
+                            }
+                            let last = *closed.borrow();
+                            if matches!(
+                                last,
+                                Some(
+                                    crate::forward::ForwardChannelClose::Ended
+                                        | crate::forward::ForwardChannelClose::AppSessionEnded
+                                )
+                            ) {
+                                std::future::pending().await
+                            } else {
+                                last
+                            }
+                        } => {
+                            apply_close(reason);
+                            break;
+                        }
+                        sent = send_fut => {
+                            if sent.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let reason = *closed.borrow();
+                    if let Some(reason) = reason {
+                        apply_close(Some(reason));
+                    }
+                    break;
+                }
+            }
+        }
+    })
 }
 
 /// Runtime subscription registry for a single connection. Dropping it (on
@@ -448,6 +622,11 @@ impl ConnSubs {
         let mut subs = Self::default();
         subs.owned_rpc_tasks = Some(Vec::new());
         subs
+    }
+
+    /// Whether this connection currently holds at least one active subscription.
+    pub(crate) fn has_active_subs(&self) -> bool {
+        !self.subs.is_empty()
     }
 
     fn track_rpc_task(&mut self, handle: JoinHandle<()>) {
@@ -700,6 +879,19 @@ pub(crate) async fn process_captured_frame(
     // path, reverse responses and `system.startupStatus` included. Every
     // frame counts toward `app.session.attach`'s first-request rule.
     let earlier_frames = subs.app.note_frame();
+    if let Some(app_in_tx) = subs.app.forwarded_in_tx() {
+        let _request_guard = request_guard;
+        match app_in_tx.try_send(raw.to_owned()) {
+            Ok(()) => return true,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                if let Some(conn_fwd) = &subs.forward {
+                    conn_fwd.holder_lost_tx.send_replace(Some("slow client"));
+                }
+                return false;
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+    }
     if let Some(app) = subs.app.bound().cloned() {
         return dispatch_app_frame(
             app,
@@ -721,12 +913,87 @@ pub(crate) async fn process_captured_frame(
             if crate::context::is_non_administrator_caller() {
                 return refuse_forbidden(&method, rpc_id, out_tx).await;
             }
-            // A replica opens no app session (`replica_gate`).
+            // A replica opens no local app session (`replica_gate`); when
+            // forwarding is enabled (P3a), forward `app.session.attach` to the
+            // tenant holder and switch this socket into forwarded-app mode.
             if api.is_replica() {
                 if !crate::replica_gate::credential_current(api.as_ref()).await {
                     return false;
                 }
-                return refuse_owner_required(api.as_ref(), &method, rpc_id, out_tx).await;
+                let Some(conn_fwd) = subs.forward.clone() else {
+                    return refuse_owner_required(api.as_ref(), &method, rpc_id, out_tx).await;
+                };
+                if earlier_frames != 0 {
+                    subs.app.close_after_reply();
+                    return match rpc_id {
+                        Some(id) => out_tx
+                            .send_priority(events::error_frame_with_data(
+                                &id,
+                                -32602,
+                                "app.session.attach must be the first request on the connection",
+                                &serde_json::json!({ "code": "attach-not-first" }),
+                            ))
+                            .await
+                            .is_ok(),
+                        None => !out_tx.is_closed(),
+                    };
+                }
+                let req = build_forward_req(
+                    &conn_fwd,
+                    raw,
+                    &method,
+                    value.get("params").cloned().unwrap_or(Value::Null),
+                    rpc_id.clone(),
+                    client_id.clone(),
+                );
+                match conn_fwd.forwarder.attach_app_session(req).await {
+                    crate::forward::ForwardAppAttachOutcome::Attached(handle) => {
+                        let crate::forward::ForwardAppSessionHandle {
+                            ack,
+                            frames,
+                            closed,
+                            send_frame,
+                            drop_guard,
+                        } = handle;
+                        if rpc_id.is_some() && out_tx.send_priority(ack).await.is_err() {
+                            return false;
+                        }
+                        let (end_tx, end_rx) = tokio::sync::watch::channel(false);
+                        let (app_in_tx, mut app_in_rx) = tokio::sync::mpsc::channel::<String>(
+                            crate::forward::FORWARD_CHANNEL_QUEUE_CAPACITY,
+                        );
+                        let sender_task = tokio::spawn(async move {
+                            while let Some(raw_frame) = app_in_rx.recv().await {
+                                if send_frame(raw_frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        let pump = spawn_forwarded_pump(
+                            frames,
+                            closed,
+                            drop_guard,
+                            out_tx.clone(),
+                            conn_fwd.revoke_tx.clone(),
+                            conn_fwd.holder_lost_tx.clone(),
+                            Some(end_tx),
+                        );
+                        subs.app
+                            .bind_forwarded(app_in_tx, end_rx, pump, sender_task);
+                        return true;
+                    }
+                    crate::forward::ForwardAppAttachOutcome::Rejected(frame) => {
+                        subs.app.close_after_reply();
+                        return match frame {
+                            Some(f) => out_tx.send_priority(f).await.is_ok(),
+                            None => !out_tx.is_closed(),
+                        };
+                    }
+                    crate::forward::ForwardAppAttachOutcome::AuthRevoked => {
+                        conn_fwd.revoke_tx.send_replace(true);
+                        return false;
+                    }
+                }
             }
             return crate::app_conn::handle_attach(
                 value,
@@ -848,22 +1115,90 @@ pub(crate) async fn process_captured_frame(
             };
             if decision == crate::replica_gate::ReplicaDecision::Forward {
                 if let Some(conn_fwd) = subs.forward.clone() {
+                    let is_workers_sub = crate::agent_workers::classify(value).is_some();
+                    if channel || is_workers_sub {
+                        if is_workers_sub {
+                            subs.reclaim_finished_workers();
+                            if subs.worker_subs.len()
+                                >= crate::agent_workers::MAX_WORKER_SUBSCRIPTIONS
+                            {
+                                let frame = events::error_frame_with_data(
+                                    &rpc_id.clone().unwrap_or(Value::Null),
+                                    -32602,
+                                    "Too many agent.workers subscriptions on this connection",
+                                    &serde_json::json!({ "code": "capacity" }),
+                                );
+                                return rpc_id.is_none()
+                                    || out_tx.send_priority(frame).await.is_ok();
+                            }
+                        }
+                        let replace_group = value
+                            .get("params")
+                            .and_then(|p| p.get("replaceGroup"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let req = build_forward_req(
+                            &conn_fwd,
+                            raw,
+                            &method,
+                            value.get("params").cloned().unwrap_or(Value::Null),
+                            rpc_id.clone(),
+                            client_id.clone(),
+                        );
+                        match conn_fwd.forwarder.open_channel(req).await {
+                            crate::forward::ForwardChannelOutcome::Opened(handle) => {
+                                let crate::forward::ForwardChannelHandle {
+                                    ack,
+                                    subscription_id,
+                                    frames,
+                                    closed,
+                                    drop_guard,
+                                } = handle;
+                                if let Some(group) = replace_group.as_deref() {
+                                    subs.remove_group(api, group).await;
+                                }
+                                if rpc_id.is_some() && out_tx.send_priority(ack).await.is_err() {
+                                    return false;
+                                }
+                                let pump = spawn_forwarded_pump(
+                                    frames,
+                                    closed,
+                                    drop_guard,
+                                    out_tx.clone(),
+                                    conn_fwd.revoke_tx.clone(),
+                                    conn_fwd.holder_lost_tx.clone(),
+                                    None,
+                                );
+                                subs.insert(subscription_id.clone(), pump, replace_group, None);
+                                if is_workers_sub {
+                                    subs.worker_subs.insert(subscription_id);
+                                }
+                                return true;
+                            }
+                            crate::forward::ForwardChannelOutcome::Response(Some(frame)) => {
+                                return out_tx.send_priority(frame).await.is_ok();
+                            }
+                            crate::forward::ForwardChannelOutcome::Response(None) => {
+                                return true;
+                            }
+                            crate::forward::ForwardChannelOutcome::AuthRevoked => {
+                                conn_fwd.revoke_tx.send_replace(true);
+                                return false;
+                            }
+                        }
+                    }
                     let Ok(slot) = out_tx.reserve_priority().await else {
                         return false;
                     };
-                    let req = crate::forward::ForwardUnaryRequest {
-                        parent_conn_id: conn_fwd.conn_id,
-                        raw_request: raw.to_owned(),
-                        method: method.clone(),
-                        params: value.get("params").cloned().unwrap_or(Value::Null),
-                        rpc_id: rpc_id.clone(),
-                        caller: crate::context::current_caller(),
-                        credential: intent_core::caller::current_wire_credential(),
-                        desktop: intent_core::desktop::current_connection(),
-                        client_id: client_id.clone(),
-                        is_tcp: crate::context::is_tcp_connection(),
-                        client_ip: conn_fwd.client_ip,
-                    };
+                    let req = build_forward_req(
+                        &conn_fwd,
+                        raw,
+                        &method,
+                        value.get("params").cloned().unwrap_or(Value::Null),
+                        rpc_id.clone(),
+                        client_id.clone(),
+                    );
                     let tasks = conn_fwd.tasks.clone();
                     let handle = tokio::spawn(async move {
                         let _request_guard = request_guard;
