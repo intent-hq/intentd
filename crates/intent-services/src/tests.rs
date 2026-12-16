@@ -5848,6 +5848,107 @@ async fn move_note_enforces_task_depends_on_invariants_and_recomputes_readiness(
     );
 }
 
+#[intent_test_macros::daemon_test]
+async fn move_note_concurrent_opposite_reparents_cannot_create_cycle() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let ws = WorkspaceId::new();
+    store.insert_workspace(&workspace(&ws)).await.expect("ws");
+    store.insert_note(&note(&ws, "a", "A")).await.unwrap();
+    store.insert_note(&note(&ws, "b", "B")).await.unwrap();
+    let svc = Services::new_isolated(store);
+
+    for _ in 0..20 {
+        svc.move_note(ws.clone(), NoteId::from("a"), None, None, None)
+            .await
+            .unwrap();
+        svc.move_note(ws.clone(), NoteId::from("b"), None, None, None)
+            .await
+            .unwrap();
+
+        let (r1, r2) = tokio::join!(
+            svc.move_note(
+                ws.clone(),
+                NoteId::from("a"),
+                Some(NoteId::from("b")),
+                None,
+                None,
+            ),
+            svc.move_note(
+                ws.clone(),
+                NoteId::from("b"),
+                Some(NoteId::from("a")),
+                None,
+                None,
+            ),
+        );
+
+        assert!(
+            !(r1.is_ok() && r2.is_ok()),
+            "concurrent opposite moves must not both succeed: r1={r1:?}, r2={r2:?}"
+        );
+        assert!(
+            r1.is_ok() || r2.is_ok(),
+            "at least one concurrent move should succeed: r1={r1:?}, r2={r2:?}"
+        );
+        let a = svc.get_note(ws.clone(), NoteId::from("a")).await.unwrap();
+        let b = svc.get_note(ws.clone(), NoteId::from("b")).await.unwrap();
+        assert!(
+            !(a.parent_id == Some(NoteId::from("b")) && b.parent_id == Some(NoteId::from("a"))),
+            "stored hierarchy must remain acyclic: a={:?}, b={:?}",
+            a.parent_id,
+            b.parent_id
+        );
+    }
+}
+
+#[intent_test_macros::daemon_test]
+async fn move_note_concurrent_with_parent_delete_leaves_no_dangling_parent() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let ws = WorkspaceId::new();
+    store.insert_workspace(&workspace(&ws)).await.expect("ws");
+    store
+        .insert_note(&note(&ws, "child", "Child"))
+        .await
+        .unwrap();
+    let svc = Services::new_isolated(store.clone());
+
+    for i in 0..20 {
+        let parent_id = NoteId::from(format!("parent-{i}"));
+        store
+            .insert_note(&note(&ws, parent_id.as_str(), "Parent"))
+            .await
+            .unwrap();
+
+        let (move_res, del_res) = tokio::join!(
+            svc.move_note(
+                ws.clone(),
+                NoteId::from("child"),
+                Some(parent_id.clone()),
+                None,
+                None,
+            ),
+            svc.delete_note(ws.clone(), parent_id.clone(), None),
+        );
+        del_res.expect("delete parent");
+        if let Err(err) = &move_res {
+            assert!(
+                matches!(err, Error::InvalidParams(_)),
+                "unexpected move error: {err:?}"
+            );
+        }
+        let child = svc
+            .get_note(ws.clone(), NoteId::from("child"))
+            .await
+            .unwrap();
+        assert_eq!(
+            child.parent_id, None,
+            "child must never retain a deleted parent (round {i})"
+        );
+    }
+}
+
 /// Agent-flipped completion recording (verifier-flip wake triggers): a status
 /// write crossing INTO `complete` with an agent caller records the pair on
 /// that agent's session; the agent's own linked task and user-initiated

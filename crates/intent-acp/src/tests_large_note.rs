@@ -420,6 +420,7 @@ async fn unbounded_read_keeps_its_existing_shape() {
                 "id": "big",
                 "title": "big",
                 "tags": [],
+                "parentId": null,
                 "content": "   1 | a\n   2 | b",
                 "rawContent": "a\nb",
                 "totalLines": 2,

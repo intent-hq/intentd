@@ -29382,86 +29382,68 @@ impl WorkspaceApi for Services {
                 ));
             }
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
-            let mut attempt = 0;
-            let (note, previous_parent_id, changed, before_ready) = loop {
-                attempt += 1;
-                self.park_note_metadata_write(attempt).await;
-                let all_notes = store.list_notes(&workspace_id).await?;
-                let mut tx = store.begin_note_write(&write_lane).await?;
-                let mut note = fetch_note_peer_in_tx(&mut tx, &note_id).await?;
-                if note.parent_id == parent_id {
-                    if expected_version.is_some_and(|v| v != note.rev) {
-                        let current = serde_json::to_value(&note).map_err(|e| {
-                            Error::Internal(format!("encode current note failed: {e}"))
-                        })?;
-                        return Err(Error::Conflict { current });
-                    }
+            let outcome = store
+                .move_note_atomic(
+                    &write_lane,
+                    &workspace_id,
+                    &note_id,
+                    parent_id.as_ref(),
+                    expected_version,
+                    &now_iso(),
+                    |_note, all_notes| {
+                        validate_note_move_invariants(&note_id, parent_id.as_ref(), all_notes)
+                    },
+                )
+                .await?;
+            drop(write_lane);
+            let (note, previous_parent_id) = match outcome {
+                intent_store::MoveNoteAtomicOutcome::Unchanged(note) => {
                     let prev = note.parent_id.clone();
-                    break (note, prev, false, None);
+                    (note, prev)
                 }
-                validate_note_move_invariants(&note.id, parent_id.as_ref(), &all_notes)?;
-                let before_ready = note
-                    .metadata
-                    .task
-                    .as_ref()
-                    .map(|_| compute_ready_task_ids(&all_notes));
-                let previous_parent_id = note.parent_id.clone();
-                note.parent_id.clone_from(&parent_id);
-                note.updated_at = now_iso();
-                match tx
-                    .update_note_metadata_versioned(&note, expected_version)
-                    .await
-                {
-                    Ok(_) => {
-                        let committed = fetch_note_peer_in_tx(&mut tx, &note_id).await?;
-                        tx.commit().await?;
-                        break (committed, previous_parent_id, true, before_ready);
+                intent_store::MoveNoteAtomicOutcome::Moved {
+                    note,
+                    previous_parent_id,
+                    notes_before,
+                } => {
+                    publish_event(
+                        bus.as_ref(),
+                        note_change_event(
+                            &note.workspace_id,
+                            &note.id,
+                            &note.title,
+                            NOTE_UPDATED,
+                            "update",
+                        ),
+                    )
+                    .await;
+                    if note.metadata.task.is_some() {
+                        let before = compute_ready_task_ids(&notes_before);
+                        let mut notes_after = notes_before;
+                        if let Some(slot) = notes_after.iter_mut().find(|n| n.id == note.id) {
+                            *slot = note.clone();
+                        }
+                        let after = compute_ready_task_ids(&notes_after);
+                        if before != after {
+                            publish_event(
+                                bus.as_ref(),
+                                ready_tasks_changed_reason_event(
+                                    &workspace_id,
+                                    &after,
+                                    &note.id,
+                                    "note-moved",
+                                    &now_iso(),
+                                ),
+                            )
+                            .await;
+                        }
+                        services
+                            .maybe_emit_display_status_changed(&workspace_id)
+                            .await;
                     }
-                    Err(e)
-                        if retry_metadata_conflict(
-                            &e,
-                            expected_version.is_some(),
-                            attempt,
-                            "note.move",
-                            &note_id,
-                        ) => {}
-                    Err(e) => return Err(e),
+                    (note, previous_parent_id)
                 }
             };
-            drop(write_lane);
-            if changed {
-                publish_event(
-                    bus.as_ref(),
-                    note_change_event(
-                        &note.workspace_id,
-                        &note.id,
-                        &note.title,
-                        NOTE_UPDATED,
-                        "update",
-                    ),
-                )
-                .await;
-                if let Some(before) = before_ready {
-                    let after_notes = store.list_notes(&workspace_id).await?;
-                    let after_ready = compute_ready_task_ids(&after_notes);
-                    if before != after_ready {
-                        publish_event(
-                            bus.as_ref(),
-                            ready_tasks_changed_reason_event(
-                                &workspace_id,
-                                &after_ready,
-                                &note.id,
-                                "note-moved",
-                                &now_iso(),
-                            ),
-                        )
-                        .await;
-                    }
-                    services
-                        .maybe_emit_display_status_changed(&workspace_id)
-                        .await;
-                }
-            }
             Ok(NoteMoveResult {
                 ok: true,
                 note_id: note.id,

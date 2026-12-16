@@ -36,7 +36,7 @@ pub(crate) const PRELUDE: &str = r"
             const opts = (Array.isArray(tagsOrOptions) || typeof tagsOrOptions === 'string')
                 ? { tags: tagsOrOptions, ...(options || {}) }
                 : { ...(tagsOrOptions || {}), ...(options || {}) };
-            return host({ method: 'note.create', args: { title, content, ...opts } });
+            return host({ method: 'note.create', args: { ...opts, title, content } });
         },
         list: (tag) => host({ method: 'note.list', args: { tag } }),
         listTasks: (id) => host({ method: 'note.listTasks', args: { id } }),
@@ -310,7 +310,10 @@ async fn create(
         Some(Value::String(s)) if !s.trim().is_empty() => {
             api.get_note(ws.clone(), NoteId::from_string(s))
                 .await
-                .map_err(|_| format!("Parent note not found: {s}"))?;
+                .map_err(|e| match e {
+                    intent_core::Error::NotFound(_) => format!("Parent note not found: {s}"),
+                    other => map_err(other),
+                })?;
             Some(s.clone())
         }
         Some(_) => {

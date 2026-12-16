@@ -165,6 +165,123 @@ parity_test!(notes_insert_list_get_and_delete, |store, tenant| {
     notes_crud(&store, tenant).await;
 });
 
+parity_test!(notes_move_atomic_serializes_hierarchy, |store, _tenant| {
+    store
+        .insert_note(&note("a", "A", "body", "2026-01-01T00:00:01Z"))
+        .await
+        .unwrap();
+    store
+        .insert_note(&note("b", "B", "body", "2026-01-01T00:00:02Z"))
+        .await
+        .unwrap();
+
+    let lock_a = store.lock_note_content(&ws(), &nid("a")).await;
+    let moved = store
+        .move_note_atomic(
+            &lock_a,
+            &ws(),
+            &nid("a"),
+            Some(&nid("b")),
+            Some(0),
+            "2026-01-01T00:00:03Z",
+            |_note, all| {
+                assert!(all.iter().any(|n| n.id == nid("b")));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    drop(lock_a);
+    match moved {
+        intent_store::MoveNoteAtomicOutcome::Moved {
+            note,
+            previous_parent_id,
+            ..
+        } => {
+            assert_eq!(note.parent_id, Some(nid("b")));
+            assert_eq!(previous_parent_id, None);
+            assert_eq!(note.rev, 1);
+        }
+        other @ intent_store::MoveNoteAtomicOutcome::Unchanged(_) => {
+            panic!("expected Moved, got {other:?}")
+        }
+    }
+
+    // Stale expected_version fails without modifying.
+    let lock_a = store.lock_note_content(&ws(), &nid("a")).await;
+    assert!(matches!(
+        store
+            .move_note_atomic(
+                &lock_a,
+                &ws(),
+                &nid("a"),
+                None,
+                Some(99),
+                "2026-01-01T00:00:04Z",
+                |_, _| Ok(()),
+            )
+            .await,
+        Err(Error::Conflict { .. })
+    ));
+    drop(lock_a);
+
+    // Concurrent opposing moves cannot create a cycle on either backend.
+    let lock_a = store.lock_note_content(&ws(), &nid("a")).await;
+    store
+        .move_note_atomic(
+            &lock_a,
+            &ws(),
+            &nid("a"),
+            None,
+            None,
+            "2026-01-01T00:00:05Z",
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+    drop(lock_a);
+
+    let move_one = |id: &str, target: &str| {
+        let store = store.clone();
+        let id = nid(id);
+        let target = nid(target);
+        async move {
+            let lock = store.lock_note_content(&ws(), &id).await;
+            let res = store
+                .move_note_atomic(
+                    &lock,
+                    &ws(),
+                    &id,
+                    Some(&target),
+                    None,
+                    "2026-01-01T00:00:06Z",
+                    |_, all| {
+                        let mut cur = Some(target.as_str());
+                        while let Some(c) = cur {
+                            if c == id.as_str() {
+                                return Err(Error::InvalidParams("cycle".into()));
+                            }
+                            cur = all
+                                .iter()
+                                .find(|n| n.id.as_str() == c)
+                                .and_then(|n| n.parent_id.as_ref().map(NoteId::as_str));
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
+            drop(lock);
+            res
+        }
+    };
+    let (r1, r2) = tokio::join!(move_one("a", "b"), move_one("b", "a"));
+    assert!(
+        !(r1.is_ok() && r2.is_ok()),
+        "both concurrent opposing moves succeeded: {r1:?} / {r2:?}"
+    );
+    assert!(r1.is_ok() || r2.is_ok());
+});
+
 async fn note_updates(store: &Store, tenant: &str) {
     let base = note("u1", "Title", "v0", "2026-02-01T00:00:00Z");
     store.insert_note(&base).await.unwrap();
