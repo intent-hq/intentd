@@ -1139,6 +1139,7 @@ pub(crate) async fn resolve_repo_root(cwd: &str) -> Option<String> {
         return None;
     }
     let mut command = tokio::process::Command::new("git");
+    intent_git::apply_enhanced_git_path_tokio(&mut command);
     command
         .arg("-C")
         .arg(path)

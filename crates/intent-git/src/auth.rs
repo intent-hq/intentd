@@ -167,6 +167,7 @@ pub fn discover_github_helpers(
     inherited_config_parameters: Option<&str>,
 ) -> Option<Vec<String>> {
     let mut cmd = Command::new("git");
+    crate::apply_enhanced_git_path(&mut cmd);
     cmd.arg("-C").arg(cwd.unwrap_or(Path::new("/")));
     cmd.args(["config", "--list", "-z"]);
     match inherited_config_parameters {

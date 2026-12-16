@@ -14378,7 +14378,9 @@ fn initialize_repository_blocking(repo_path: &Path) -> Result<()> {
     })?;
     let git_dir = repo_path.join(".git");
     if git_dir.exists() {
-        let head = Command::new("git")
+        let mut head_cmd = Command::new("git");
+        intent_git::apply_enhanced_git_path(&mut head_cmd);
+        let head = head_cmd
             .args(["rev-parse", "HEAD"])
             .current_dir(repo_path)
             .output();
@@ -14389,7 +14391,9 @@ fn initialize_repository_blocking(repo_path: &Path) -> Result<()> {
         }
     }
     let run = |args: &[&str]| -> Result<()> {
-        let out = Command::new("git")
+        let mut cmd = Command::new("git");
+        intent_git::apply_enhanced_git_path(&mut cmd);
+        let out = cmd
             .args(args)
             .current_dir(repo_path)
             .output()
@@ -14410,7 +14414,9 @@ fn initialize_repository_blocking(repo_path: &Path) -> Result<()> {
     };
     run(&["init", "-b", "main"])?;
     let read_global = |key: &str| -> Option<String> {
-        let out = Command::new("git")
+        let mut cmd = Command::new("git");
+        intent_git::apply_enhanced_git_path(&mut cmd);
+        let out = cmd
             .args(["config", "--global", key])
             .current_dir(repo_path)
             .output()
@@ -14458,7 +14464,9 @@ fn initialize_repository_blocking(repo_path: &Path) -> Result<()> {
     run(&["add", "."])?;
     // Initial commit tolerates "nothing to commit" (reruns after a manual
     // seed), matching the FE reference. Every other non-zero exit propagates.
-    let commit = Command::new("git")
+    let mut commit_cmd = Command::new("git");
+    intent_git::apply_enhanced_git_path(&mut commit_cmd);
+    let commit = commit_cmd
         .args(["commit", "-m", "Initial commit"])
         .current_dir(repo_path)
         .output()
@@ -27609,11 +27617,9 @@ impl WorkspaceApi for Services {
             {
                 if wt.exists() {
                     let gc = tokio::task::spawn_blocking(move || {
-                        std::process::Command::new("git")
-                            .arg("gc")
-                            .arg("--auto")
-                            .current_dir(&wt)
-                            .output()
+                        let mut cmd = std::process::Command::new("git");
+                        intent_git::apply_enhanced_git_path(&mut cmd);
+                        cmd.arg("gc").arg("--auto").current_dir(&wt).output()
                     })
                     .await;
                     match gc {

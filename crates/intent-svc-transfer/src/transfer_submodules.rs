@@ -244,7 +244,9 @@ fn safe_rel_path(rel: &str) -> Option<PathBuf> {
 /// repo) — the size its self-contained bundle would add to the archive.
 /// Degrades to 0 when git is unavailable or the commit cannot be walked.
 pub(crate) fn estimate_submodule_bundle_bytes(sub: &UnpublishedSubmodule) -> u64 {
-    let out = std::process::Command::new("git")
+    let mut cmd = std::process::Command::new("git");
+    intent_git::apply_enhanced_git_path(&mut cmd);
+    let out = cmd
         .arg("-C")
         .arg(&sub.repo_dir)
         .args(["rev-list", "--disk-usage", "--objects"])

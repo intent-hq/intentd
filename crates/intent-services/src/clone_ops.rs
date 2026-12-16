@@ -91,6 +91,22 @@ pub(crate) fn redact_credentials(text: &str) -> String {
     intent_git::redact::redact_credentials(text)
 }
 
+/// Local checkout / external-filter failures (such as a missing `git-lfs`
+/// binary configured under `[filter "lfs"]`) close the filter subprocess pipe,
+/// which causes git to emit `fatal: the remote end hung up unexpectedly` and
+/// `warning: Clone succeeded, but checkout failed.` even though the network
+/// fetch itself succeeded.
+fn is_local_checkout_or_filter_failure(m: &str) -> bool {
+    m.contains("clone succeeded, but checkout failed")
+        || m.contains("filter-process")
+        || m.contains("external filter")
+        || (m.contains("git-lfs")
+            && (m.contains("command not found")
+                || m.contains("not found")
+                || m.contains("is not recognized")
+                || m.contains("no such file or directory")))
+}
+
 /// Classify a (already-redacted) clone failure message into a machine-readable
 /// [`CloneErrorCategory`] so `workspace.create` can surface a typed error
 /// instead of a bare "Internal error" (monorepo#826). Best-effort pattern
@@ -99,6 +115,7 @@ pub(crate) fn redact_credentials(text: &str) -> String {
 pub(crate) fn classify_clone_error(detail: &str) -> intent_core::CloneErrorCategory {
     use intent_core::CloneErrorCategory as C;
     let m = detail.to_lowercase();
+    let local_checkout_or_filter = is_local_checkout_or_filter_failure(&m);
     if m.contains("already exists and is not an empty directory") {
         return C::DestinationExistsNonEmpty;
     }
@@ -147,10 +164,13 @@ pub(crate) fn classify_clone_error(detail: &str) -> intent_core::CloneErrorCateg
         || m.contains("connection reset")
         || m.contains("timed out")
         || m.contains("could not connect to")
-        || m.contains("early eof")
-        || m.contains("remote end hung up unexpectedly")
+        || (!local_checkout_or_filter
+            && (m.contains("early eof") || m.contains("remote end hung up unexpectedly")))
     {
         return C::Network;
+    }
+    if local_checkout_or_filter {
+        return C::Other;
     }
     // Path-shaped git stderr (remaining #826/#562 slice): git reports
     // destination failures via `die_errno` prefixes ("could not create
@@ -262,6 +282,7 @@ fn build_clone_command(
     recurse_submodules: bool,
 ) -> Command {
     let mut cmd = Command::new("git");
+    intent_git::apply_enhanced_git_path_tokio(&mut cmd);
     for (key, value) in intent_git::auth::scoped_credential_env(token, inherited_config_parameters)
     {
         cmd.env(key, value);
@@ -1353,9 +1374,116 @@ mod tests {
             "error: RPC failed; curl 56 Recv failure: Connection reset by peer",
             "git clone timed out",
             "fatal: the remote end hung up unexpectedly",
+            // Real network error during LFS checkout still classifies as Network.
+            "Error downloading object: assets/foo.bin: Could not resolve host: github.com\n\
+             error: external filter 'git-lfs filter-process' failed\n\
+             warning: Clone succeeded, but checkout failed.",
         ] {
             assert_eq!(classify_clone_error(msg), C::Network, "msg: {msg}");
         }
+    }
+
+    #[test]
+    fn classify_clone_error_local_filter_and_checkout_failures_are_not_network() {
+        use intent_core::CloneErrorCategory as C;
+        for msg in [
+            // Exact repo_cache stderr when git-lfs is missing from PATH.
+            "git clone failed: Cloning into 'clementos'... \
+             git-lfs filter-process: git-lfs: command not found \
+             fatal: the remote end hung up unexpectedly \
+             warning: Clone succeeded, but checkout failed. \
+             You can inspect what was checked out with 'git status' and retry with 'git restore --source=HEAD :/'",
+            // Debian/Ubuntu dash spelling (`not found` instead of `command not found`).
+            "git-lfs filter-process: 1: git-lfs: not found\n\
+             fatal: the remote end hung up unexpectedly\n\
+             warning: Clone succeeded, but checkout failed.",
+            // Windows shell spelling.
+            "git-lfs filter-process: 'git-lfs' is not recognized as an internal or external command\n\
+             fatal: the remote end hung up unexpectedly",
+            // Truncated tail where only the checkout warning + hangup survive.
+            "fatal: the remote end hung up unexpectedly\n\
+             warning: Clone succeeded, but checkout failed.",
+            // Local filter binary errno must not fall through to PathInvalid.
+            "git-lfs filter-process: /opt/homebrew/bin/git-lfs: No such file or directory\n\
+             fatal: the remote end hung up unexpectedly\n\
+             warning: Clone succeeded, but checkout failed.",
+            "git-lfs filter-process: /opt/homebrew/bin/git-lfs: Permission denied\n\
+             fatal: the remote end hung up unexpectedly\n\
+             warning: Clone succeeded, but checkout failed.",
+        ] {
+            assert_eq!(classify_clone_error(msg), C::Other, "msg: {msg}");
+        }
+    }
+
+    /// End-to-end regression against real `git` stderr: cloning a repository
+    /// whose configured `filter.lfs.process` binary is missing emits a local
+    /// checkout failure that must not be misclassified as `Network` or
+    /// `PathInvalid`.
+    #[test]
+    fn classify_clone_error_real_git_missing_lfs_filter_is_not_network() {
+        use intent_core::CloneErrorCategory as C;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        let empty_gitconfig = dir.path().join("empty.gitconfig");
+        std::fs::write(&empty_gitconfig, "").unwrap();
+        let git_run = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &empty_gitconfig)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        std::fs::create_dir_all(&src).unwrap();
+        git_run(&src, &["init", "-b", "main"]);
+        std::fs::write(
+            src.join(".gitattributes"),
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("blob.bin"), "lfs-pointer-placeholder\n").unwrap();
+        git_run(&src, &["add", ".gitattributes", "blob.bin"]);
+        git_run(&src, &["commit", "-m", "add lfs-tracked file"]);
+
+        let clone_out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "filter.lfs.process=intent-missing-git-lfs-binary filter-process",
+                "-c",
+                "filter.lfs.required=true",
+                "clone",
+                "--",
+            ])
+            .arg(&src)
+            .arg(&dst)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &empty_gitconfig)
+            .env("LC_ALL", "C")
+            .output()
+            .expect("run git clone");
+        assert!(
+            !clone_out.status.success(),
+            "clone with missing required filter-process must fail"
+        );
+        let stderr = String::from_utf8_lossy(&clone_out.stderr);
+        assert_eq!(
+            classify_clone_error(&stderr),
+            C::Other,
+            "real git missing filter-process stderr misclassified: {stderr}"
+        );
     }
 
     #[test]
@@ -1517,6 +1645,23 @@ mod tests {
             .find(|(k, _)| k.to_str() == Some("LC_ALL"))
             .and_then(|(_, v)| v);
         assert_eq!(lc_all, Some(std::ffi::OsStr::new("C")));
+    }
+
+    #[test]
+    fn build_clone_command_enriches_path() {
+        let cmd = build_clone_command(
+            "https://github.com/acme/repo.git",
+            Path::new("clone-target"),
+            None,
+            None,
+            true,
+        );
+        let path = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| k.to_str() == Some("PATH"))
+            .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string));
+        assert_eq!(path, intent_git::enhanced_git_path());
     }
 
     /// Regression for monorepo#825: a usable token is offered to the clone

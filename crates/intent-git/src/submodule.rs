@@ -38,7 +38,9 @@ pub(crate) fn update_submodules_with_timeout(
     worktree_path: &Path,
     timeout: Duration,
 ) -> Result<()> {
-    let mut child = Command::new("git")
+    let mut cmd = Command::new("git");
+    crate::apply_enhanced_git_path(&mut cmd);
+    let mut child = cmd
         .arg("-C")
         .arg(worktree_path)
         .arg("submodule")

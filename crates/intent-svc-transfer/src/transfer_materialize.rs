@@ -491,6 +491,7 @@ pub(crate) fn git_stdout(
     configure: impl FnOnce(&mut Command),
 ) -> std::result::Result<String, String> {
     let mut cmd = Command::new("git");
+    intent_git::apply_enhanced_git_path(&mut cmd);
     configure(&mut cmd);
     let out = cmd
         .current_dir(dir)

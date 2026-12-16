@@ -897,7 +897,9 @@ impl Checkouts for GitCheckouts {
 
     fn head_commit<'a>(&'a self, worktree: &'a Path) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
-            let output = tokio::process::Command::new("git")
+            let mut cmd = tokio::process::Command::new("git");
+            intent_git::apply_enhanced_git_path_tokio(&mut cmd);
+            let output = cmd
                 .arg("-C")
                 .arg(worktree)
                 .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
@@ -982,8 +984,9 @@ impl Checkouts for GitCheckouts {
 /// Whether `old` is in `new`'s history in `worktree`'s repository. An
 /// unknown commit (pruned, or never fetched) counts as not.
 async fn is_ancestor(worktree: &Path, old: &str, new: &str) -> bool {
-    tokio::process::Command::new("git")
-        .arg("-C")
+    let mut cmd = tokio::process::Command::new("git");
+    intent_git::apply_enhanced_git_path_tokio(&mut cmd);
+    cmd.arg("-C")
         .arg(worktree)
         .args(["merge-base", "--is-ancestor", old, new])
         .env("GIT_TERMINAL_PROMPT", "0")

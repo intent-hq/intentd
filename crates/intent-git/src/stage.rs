@@ -559,7 +559,9 @@ fn apply_patch_cached(worktree_path: &Path, patch: &str, reverse: bool) -> Resul
 /// Spawn `git <args>` in `worktree_path` and pipe `patch` on stdin. Non-zero
 /// exit surfaces as [`Error::Internal`] with the stderr the git binary produced.
 fn run_git_apply(worktree_path: &Path, args: &[&str], patch: &str) -> Result<()> {
-    let mut child = Command::new("git")
+    let mut cmd = Command::new("git");
+    crate::apply_enhanced_git_path(&mut cmd);
+    let mut child = cmd
         .current_dir(worktree_path)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")

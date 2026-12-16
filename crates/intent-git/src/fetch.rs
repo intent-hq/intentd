@@ -386,6 +386,7 @@ fn fetch_refspec_with_timeout(
 /// git's messages English for [`classify_fetch_error`].
 fn fetch_command(worktree_path: &Path, token: Option<&str>) -> Command {
     let mut cmd = Command::new("git");
+    crate::apply_enhanced_git_path(&mut cmd);
     cmd.arg("-C").arg(worktree_path).env("LC_ALL", "C");
     // Offer the resolved token as an extra credential helper scoped to
     // github.com HTTPS only, consulted *ahead* of the configured helpers
@@ -579,6 +580,16 @@ mod tests {
             other => panic!("expected BaseRefreshFailed, got {other:?}"),
         }
         assert_eq!(repo.head().unwrap().target(), Some(tip.id()));
+    }
+
+    #[test]
+    fn fetch_command_enriches_path() {
+        let cmd = fetch_command(Path::new("worktree"), None);
+        let path = cmd
+            .get_envs()
+            .find(|(k, _)| k.to_str() == Some("PATH"))
+            .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string));
+        assert_eq!(path, crate::enhanced_git_path());
     }
 
     #[test]

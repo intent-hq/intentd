@@ -264,6 +264,7 @@ async fn stage(paths: &PluginPaths, kind: PluginSourceKind, source: &str) -> Res
 
 async fn clone(url: &str, dir: &Path) -> Result<()> {
     let mut command = tokio::process::Command::new("git");
+    intent_git::apply_enhanced_git_path_tokio(&mut command);
     command
         .args(["clone", "--depth", "1", "--quiet", "--", url])
         .arg(dir)

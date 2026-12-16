@@ -1090,8 +1090,9 @@ fn commit(
         })
         .collect::<Vec<_>>();
     let git = |args: &[&str]| -> Result<std::process::Output> {
-        std::process::Command::new("git")
-            .arg("-C")
+        let mut cmd = std::process::Command::new("git");
+        intent_git::apply_enhanced_git_path(&mut cmd);
+        cmd.arg("-C")
             .arg(worktree)
             .args(args)
             .envs(identity_env.iter().copied())
