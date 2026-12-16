@@ -895,7 +895,7 @@ pub const EVENT_DISCRIMINATORS: &[EventDiscriminator] = &[
         event_type: TASK_READY_TASKS_CHANGED,
         path: "data.triggeredBy.reason",
         kind: DiscriminatorKind::Value,
-        values: &["note-deleted", "relations-changed"],
+        values: &["note-deleted", "note-moved", "relations-changed"],
         absent: Some("status change: triggeredBy is { noteId, previousStatus, newStatus }"),
     },
     EventDiscriminator {

@@ -329,6 +329,7 @@ note.lineAttribution.load guest=allowed member=allowed chat=none
 note.list guest=allowed member=allowed chat=none
 note.listTasks guest=allowed member=allowed chat=none
 note.listVersions guest=allowed member=allowed chat=none
+note.move guest=allowed member=allowed chat=none
 note.presence.subscribe guest=allowed member=allowed chat=none
 note.presence.unsubscribe guest=allowed member=allowed chat=none
 note.presence.update guest=allowed member=allowed chat=none

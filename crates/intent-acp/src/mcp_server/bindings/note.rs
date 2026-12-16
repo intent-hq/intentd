@@ -32,10 +32,15 @@ pub(crate) const PRELUDE: &str = r"
             }
             return host({ method: 'note.read', args });
         },
-        create: (title, content, tags) =>
-            host({ method: 'note.create', args: { title, content, tags } }),
+        create: (title, content, tagsOrOptions, options) => {
+            const opts = (Array.isArray(tagsOrOptions) || typeof tagsOrOptions === 'string')
+                ? { tags: tagsOrOptions, ...(options || {}) }
+                : { ...(tagsOrOptions || {}), ...(options || {}) };
+            return host({ method: 'note.create', args: { title, content, ...opts } });
+        },
         list: (tag) => host({ method: 'note.list', args: { tag } }),
         listTasks: (id) => host({ method: 'note.listTasks', args: { id } }),
+        move: (id, parentId) => host({ method: 'note.move', args: { id, parentId } }),
         readAsset: (asset) => host({ method: 'note.readAsset', args: { asset } }),
         saveAsset: (asset) => host({ method: 'note.saveAsset', args: asset || {} }),
         setContent: (id, content, confirmReplacement) =>
@@ -103,6 +108,7 @@ pub(crate) async fn dispatch(
             .await
             .map(bound_mutation_echo),
         "updateMetadata" => update_metadata(api, ws, caller_agent_id, args).await,
+        "move" => move_note(api, ws, caller_agent_id, args).await,
         "delete" => delete(api, ws, args).await,
         other => Err(format!("host: unknown method `note.{other}`")),
     }
@@ -257,6 +263,7 @@ async fn read(
         "id": note.id.as_str(),
         "title": note.title,
         "tags": note.tags,
+        "parentId": note.parent_id.as_ref().map(NoteId::as_str),
         "content": rendered,
         "rawContent": raw_content,
         "totalLines": total_lines,
@@ -298,6 +305,18 @@ async fn create(
     let content =
         req_str(args, "content").map_err(|_| "Title and content are required".to_string())?;
     let tags = opt_vec_str(args, "tags");
+    let parent_id = match args.get("parentId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            api.get_note(ws.clone(), NoteId::from_string(s))
+                .await
+                .map_err(|_| format!("Parent note not found: {s}"))?;
+            Some(s.clone())
+        }
+        Some(_) => {
+            return Err("parentId must be a non-empty note ID string or null".to_string());
+        }
+    };
     // Idempotency-wrapped in `intent-services`: honor a caller-supplied
     // `idempotencyKey` when present so retries of the same tool call dedupe,
     // otherwise mint a fresh UUID. Blank / whitespace-only keys are treated
@@ -313,7 +332,7 @@ async fn create(
                 title,
                 content: Some(content),
                 tags,
-                parent_id: None,
+                parent_id,
             },
             idempotency_key,
             caller_agent_id.cloned(),
@@ -326,6 +345,7 @@ async fn create(
         "id": note.id.as_str(),
         "title": note.title,
         "tags": note.tags,
+        "parentId": note.parent_id.as_ref().map(NoteId::as_str),
         "link": link,
         "markdownLink": markdown_link,
         "convertedCount": result.converted_count,
@@ -354,6 +374,7 @@ async fn list(
                 "id": n.id.as_str(),
                 "title": n.title,
                 "tags": n.tags,
+                "parentId": n.parent_id.as_ref().map(NoteId::as_str),
                 "createdAt": n.created_at,
                 "updatedAt": n.updated_at,
                 "link": link,
@@ -591,6 +612,39 @@ async fn update_metadata(
             NoteId::from_string(&id),
             title,
             tags,
+            None,
+            caller_agent_id.cloned(),
+        )
+        .await
+        .map_err(map_err)?;
+    serde_json::to_value(r).map_err(|e| e.to_string())
+}
+
+async fn move_note(
+    api: &Arc<dyn WorkspaceApi>,
+    ws: &WorkspaceId,
+    caller_agent_id: Option<&AgentId>,
+    args: &Value,
+) -> Result<Value, String> {
+    let id = req_str(args, "id").map_err(|_| "Note ID is required".to_string())?;
+    let parent_id = match args.get("parentId") {
+        None => {
+            return Err(
+                "parentId is required (pass a parent note ID, or null to move to top level)"
+                    .to_string(),
+            );
+        }
+        Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(NoteId::from_string(s)),
+        Some(_) => {
+            return Err("parentId must be a non-empty note ID string or null".to_string());
+        }
+    };
+    let r = api
+        .move_note(
+            ws.clone(),
+            NoteId::from_string(&id),
+            parent_id,
             None,
             caller_agent_id.cloned(),
         )

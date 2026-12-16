@@ -5422,6 +5422,432 @@ async fn update_metadata_renames_spec_title_and_applies_tags() {
     assert_eq!(stored.tags, vec!["a".to_string()]);
 }
 
+#[intent_test_macros::daemon_test]
+async fn move_note_nests_and_unnests_and_handles_noop_and_conflict() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let ws = WorkspaceId::new();
+    store.insert_workspace(&workspace(&ws)).await.expect("ws");
+    let spec = NoteId::from("spec");
+    let parent = NoteId::from("parent");
+    let other_parent = NoteId::from("other-parent");
+    let child = NoteId::from("child");
+    store
+        .insert_note(&note(&ws, "spec", "Spec body"))
+        .await
+        .expect("spec");
+    store
+        .insert_note(&note(&ws, "parent", "Parent body"))
+        .await
+        .expect("parent");
+    store
+        .insert_note(&note(&ws, "other-parent", "Other parent body"))
+        .await
+        .expect("other");
+    store
+        .insert_note(&note(&ws, "child", "Child body"))
+        .await
+        .expect("child");
+    let svc = Services::new_isolated(store);
+
+    let versions_before = svc
+        .list_note_versions(ws.clone(), child.clone())
+        .await
+        .expect("versions");
+
+    // Nest under parent.
+    let moved = svc
+        .move_note(ws.clone(), child.clone(), Some(parent.clone()), None, None)
+        .await
+        .expect("nest under parent");
+    assert!(moved.ok);
+    assert_eq!(moved.note_id, child);
+    assert_eq!(moved.parent_id, Some(parent.clone()));
+    assert_eq!(moved.previous_parent_id, None);
+    let stored = svc.get_note(ws.clone(), child.clone()).await.unwrap();
+    assert_eq!(stored.parent_id, Some(parent.clone()));
+    assert_eq!(stored.content, "Child body");
+    assert_eq!(stored.rev, moved.rev);
+    // Metadata-only move creates no version snapshot.
+    assert_eq!(
+        svc.list_note_versions(ws.clone(), child.clone())
+            .await
+            .unwrap()
+            .len(),
+        versions_before.len()
+    );
+
+    // No-op move (already under parent) keeps rev unchanged.
+    let noop = svc
+        .move_note(
+            ws.clone(),
+            child.clone(),
+            Some(parent.clone()),
+            Some(moved.rev),
+            None,
+        )
+        .await
+        .expect("noop");
+    assert_eq!(noop.rev, moved.rev);
+    assert_eq!(noop.parent_id, Some(parent.clone()));
+    assert_eq!(noop.previous_parent_id, Some(parent.clone()));
+
+    // Stale expectedVersion returns Conflict even on a no-op target.
+    let err = svc
+        .move_note(
+            ws.clone(),
+            child.clone(),
+            Some(parent.clone()),
+            Some(moved.rev + 99),
+            None,
+        )
+        .await
+        .expect_err("stale rev conflict");
+    assert!(matches!(err, Error::Conflict { .. }), "got {err:?}");
+
+    // Reparent under another note and then under spec.
+    let moved2 = svc
+        .move_note(
+            ws.clone(),
+            child.clone(),
+            Some(other_parent.clone()),
+            Some(moved.rev),
+            None,
+        )
+        .await
+        .expect("reparent");
+    assert_eq!(moved2.previous_parent_id, Some(parent.clone()));
+    assert_eq!(moved2.parent_id, Some(other_parent.clone()));
+    assert!(moved2.rev > moved.rev);
+
+    let under_spec = svc
+        .move_note(ws.clone(), child.clone(), Some(spec.clone()), None, None)
+        .await
+        .expect("nest under spec");
+    assert_eq!(under_spec.parent_id, Some(spec.clone()));
+    assert_eq!(under_spec.previous_parent_id, Some(other_parent));
+
+    // Un-nest back to top level.
+    let unnested = svc
+        .move_note(ws.clone(), child.clone(), None, Some(under_spec.rev), None)
+        .await
+        .expect("un-nest");
+    assert_eq!(unnested.parent_id, None);
+    assert_eq!(unnested.previous_parent_id, Some(spec));
+    assert_eq!(svc.get_note(ws, child).await.unwrap().parent_id, None);
+}
+
+#[intent_test_macros::daemon_test]
+async fn move_note_rejects_invalid_targets_spec_self_and_cycles() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let ws = WorkspaceId::new();
+    let other_ws = WorkspaceId::new();
+    store.insert_workspace(&workspace(&ws)).await.expect("ws");
+    store
+        .insert_workspace(&workspace(&other_ws))
+        .await
+        .expect("other ws");
+    for id in ["spec", "a", "b", "c"] {
+        store
+            .insert_note(&note(&ws, id, id))
+            .await
+            .expect("insert note");
+    }
+    store
+        .insert_note(&note(&other_ws, "foreign", "foreign"))
+        .await
+        .expect("foreign");
+    let svc = Services::new_isolated(store);
+
+    // Spec cannot be moved.
+    assert!(matches!(
+        svc.move_note(
+            ws.clone(),
+            NoteId::from("spec"),
+            Some(NoteId::from("a")),
+            None,
+            None
+        )
+        .await,
+        Err(Error::InvalidParams(_))
+    ));
+    assert!(matches!(
+        svc.move_note(ws.clone(), NoteId::from("spec"), None, None, None)
+            .await,
+        Err(Error::InvalidParams(_))
+    ));
+
+    // Empty / whitespace parentId rejected.
+    assert!(matches!(
+        svc.move_note(
+            ws.clone(),
+            NoteId::from("a"),
+            Some(NoteId::from("   ")),
+            None,
+            None
+        )
+        .await,
+        Err(Error::InvalidParams(_))
+    ));
+
+    // Self-parenting rejected.
+    assert!(matches!(
+        svc.move_note(
+            ws.clone(),
+            NoteId::from("a"),
+            Some(NoteId::from("a")),
+            None,
+            None
+        )
+        .await,
+        Err(Error::InvalidParams(_))
+    ));
+
+    // Missing or foreign-workspace parent rejected.
+    assert!(matches!(
+        svc.move_note(
+            ws.clone(),
+            NoteId::from("a"),
+            Some(NoteId::from("nope")),
+            None,
+            None
+        )
+        .await,
+        Err(Error::InvalidParams(_))
+    ));
+    assert!(matches!(
+        svc.move_note(
+            ws.clone(),
+            NoteId::from("a"),
+            Some(NoteId::from("foreign")),
+            None,
+            None
+        )
+        .await,
+        Err(Error::InvalidParams(_))
+    ));
+
+    // Build chain a -> b -> c, then reject direct cycle (a under b) and transitive cycle (a under c).
+    svc.move_note(
+        ws.clone(),
+        NoteId::from("b"),
+        Some(NoteId::from("a")),
+        None,
+        None,
+    )
+    .await
+    .expect("b under a");
+    svc.move_note(
+        ws.clone(),
+        NoteId::from("c"),
+        Some(NoteId::from("b")),
+        None,
+        None,
+    )
+    .await
+    .expect("c under b");
+
+    assert!(matches!(
+        svc.move_note(
+            ws.clone(),
+            NoteId::from("a"),
+            Some(NoteId::from("b")),
+            None,
+            None
+        )
+        .await,
+        Err(Error::InvalidParams(_))
+    ));
+    assert!(matches!(
+        svc.move_note(
+            ws.clone(),
+            NoteId::from("a"),
+            Some(NoteId::from("c")),
+            None,
+            None
+        )
+        .await,
+        Err(Error::InvalidParams(_))
+    ));
+}
+
+#[intent_test_macros::daemon_test]
+async fn move_note_enforces_task_depends_on_invariants_and_recomputes_readiness() {
+    use intent_core::{TaskMetadata, TaskStatus};
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let ws = WorkspaceId::new();
+    store.insert_workspace(&workspace(&ws)).await.expect("ws");
+
+    let make_task = |id: &str, parent: Option<&str>, deps: Vec<&str>| {
+        let mut n = note(&ws, id, id);
+        n.parent_id = parent.map(NoteId::from);
+        n.metadata.task = Some(TaskMetadata {
+            status: TaskStatus::NotStarted,
+            depends_on: deps.into_iter().map(NoteId::from).collect(),
+            ..Default::default()
+        });
+        n
+    };
+    store
+        .insert_note(&make_task("parent-task", None, vec![]))
+        .await
+        .unwrap();
+    store
+        .insert_note(&make_task("dep-target", None, vec![]))
+        .await
+        .unwrap();
+    store
+        .insert_note(&make_task("dep-child", None, vec!["dep-target"]))
+        .await
+        .unwrap();
+    store
+        .insert_note(&note(&ws, "folder", "plain folder"))
+        .await
+        .unwrap();
+    store
+        .insert_note(&make_task(
+            "nested-in-folder",
+            Some("folder"),
+            vec!["dep-target"],
+        ))
+        .await
+        .unwrap();
+    store
+        .insert_note(&make_task("open-subtask", Some("parent-task"), vec![]))
+        .await
+        .unwrap();
+
+    let bus = crate::EventBus::new(store.clone());
+    let svc = Services::new_isolated(store).with_event_bus(bus.clone());
+    let mut sub = bus.subscribe(crate::SubscriptionFilter {
+        event_types: vec![
+            "note:updated".to_string(),
+            "task:ready-tasks-changed".to_string(),
+        ],
+        workspace_id: Some(ws.0.clone()),
+        ..Default::default()
+    });
+
+    // Direct dependsOn conflict: dep-child dependsOn dep-target, so nesting either under the other fails.
+    assert!(matches!(
+        svc.move_note(
+            ws.clone(),
+            NoteId::from("dep-child"),
+            Some(NoteId::from("dep-target")),
+            None,
+            None,
+        )
+        .await,
+        Err(Error::InvalidParams(_))
+    ));
+    assert!(matches!(
+        svc.move_note(
+            ws.clone(),
+            NoteId::from("dep-target"),
+            Some(NoteId::from("dep-child")),
+            None,
+            None,
+        )
+        .await,
+        Err(Error::InvalidParams(_))
+    ));
+
+    // Transitive conflict through non-task folder: folder has child task depending on dep-target.
+    assert!(matches!(
+        svc.move_note(
+            ws.clone(),
+            NoteId::from("folder"),
+            Some(NoteId::from("dep-target")),
+            None,
+            None,
+        )
+        .await,
+        Err(Error::InvalidParams(_))
+    ));
+
+    // Moving open-subtask out of parent-task readies parent-task and emits task:ready-tasks-changed (note-moved).
+    svc.move_note(ws.clone(), NoteId::from("open-subtask"), None, None, None)
+        .await
+        .expect("un-nest subtask");
+    let ev1 = tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(2)),
+        sub.recv(),
+    )
+    .await
+    .expect("note:updated")
+    .expect("open");
+    assert_eq!(ev1[0].event_type, "note:updated");
+    assert_eq!(ev1[0].data["noteId"], "open-subtask");
+
+    let ev2 = tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(2)),
+        sub.recv(),
+    )
+    .await
+    .expect("ready-tasks-changed")
+    .expect("open");
+    assert_eq!(ev2[0].event_type, "task:ready-tasks-changed");
+    assert_eq!(
+        ev2[0].data["triggeredBy"],
+        serde_json::json!({ "noteId": "open-subtask", "reason": "note-moved" })
+    );
+    let ready_ids: Vec<&str> = ev2[0].data["readyTaskIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        ready_ids.contains(&"parent-task"),
+        "parent-task should now be ready: {ready_ids:?}"
+    );
+
+    // Moving open-subtask back under parent-task un-readies parent-task and emits note-moved again.
+    svc.move_note(
+        ws.clone(),
+        NoteId::from("open-subtask"),
+        Some(NoteId::from("parent-task")),
+        None,
+        None,
+    )
+    .await
+    .expect("re-nest subtask");
+    let ev3 = tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(2)),
+        sub.recv(),
+    )
+    .await
+    .expect("note:updated 2")
+    .expect("open");
+    assert_eq!(ev3[0].event_type, "note:updated");
+
+    let ev4 = tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(2)),
+        sub.recv(),
+    )
+    .await
+    .expect("ready-tasks-changed 2")
+    .expect("open");
+    assert_eq!(ev4[0].event_type, "task:ready-tasks-changed");
+    assert_eq!(
+        ev4[0].data["triggeredBy"],
+        serde_json::json!({ "noteId": "open-subtask", "reason": "note-moved" })
+    );
+    let ready_ids: Vec<&str> = ev4[0].data["readyTaskIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        !ready_ids.contains(&"parent-task"),
+        "parent-task should be blocked again: {ready_ids:?}"
+    );
+}
+
 /// Agent-flipped completion recording (verifier-flip wake triggers): a status
 /// write crossing INTO `complete` with an agent caller records the pair on
 /// that agent's session; the agent's own linked task and user-initiated

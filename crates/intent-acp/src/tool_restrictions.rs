@@ -45,6 +45,7 @@ pub(crate) const NOTE_WRITE_TOOLS: &[&str] = &[
     "edit_note",
     "edit_note_lines",
     "update_note_metadata",
+    "move_note",
     "delete_note",
     "update_task_status",
     "update_note_task_status",

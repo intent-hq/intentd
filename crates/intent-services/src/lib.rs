@@ -36,7 +36,7 @@ use intent_core::{
     LineAttributionAuthor, LineAttributionComputeResult, LineAttributionData, LineAttributionInfo,
     Note, NoteAddInput, NoteAddResult, NoteCreate, NoteCreateResult, NoteDeleteResult,
     NoteEditInput, NoteEditLinesInput, NoteEditLinesResult, NoteEditResult, NoteId, NoteMetadata,
-    NoteRestoreVersionResult, NoteSetContentResult, NoteTaskRow, NoteUpdateInput,
+    NoteMoveResult, NoteRestoreVersionResult, NoteSetContentResult, NoteTaskRow, NoteUpdateInput,
     NoteUpdateMetadataResult, NoteVersion, NoteVersionAuthor, NoteVersionSummary, NoteVisibility,
     ProjectType, PullRequestInfo, ReadAssetResult, RepoRef, SaveAssetResult, ScriptCreateParams,
     SessionStats, SetupScript, TaskAgentLink, TaskAssignAgentResult, TaskConvertBlocksResult,
@@ -13636,6 +13636,93 @@ fn ensure_no_tree_relative_dependency(
                 dep.as_str(),
                 source.as_str()
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that reparenting `note_id` under `target_parent` keeps the
+/// workspace note tree acyclic, targets an existing same-workspace note, and
+/// preserves the task `dependsOn` ancestor/descendant invariant across the
+/// entire moved subtree and new ancestor chain.
+fn validate_note_move_invariants(
+    note_id: &NoteId,
+    target_parent: Option<&NoteId>,
+    notes: &[Note],
+) -> Result<()> {
+    let Some(target_id) = target_parent else {
+        return Ok(());
+    };
+    if !notes.iter().any(|n| &n.id == target_id) {
+        return Err(Error::InvalidParams(format!(
+            "Parent note not found: {}",
+            target_id.as_str()
+        )));
+    }
+    let parent_of: HashMap<&str, &str> = notes
+        .iter()
+        .filter_map(|n| n.parent_id.as_ref().map(|p| (n.id.as_str(), p.as_str())))
+        .collect();
+    let mut new_ancestors: HashSet<&str> = HashSet::new();
+    let mut cur = target_id.as_str();
+    while new_ancestors.insert(cur) {
+        if cur == note_id.as_str() {
+            return Err(Error::InvalidParams(format!(
+                "Cannot move note {} under its own descendant {}: would create a cycle",
+                note_id.as_str(),
+                target_id.as_str()
+            )));
+        }
+        let Some(p) = parent_of.get(cur).copied() else {
+            break;
+        };
+        cur = p;
+    }
+
+    let mut children_of: HashMap<&str, Vec<&str>> = HashMap::new();
+    for n in notes {
+        if let Some(p) = n.parent_id.as_ref() {
+            children_of
+                .entry(p.as_str())
+                .or_default()
+                .push(n.id.as_str());
+        }
+    }
+    let mut moved_subtree: HashSet<&str> = HashSet::new();
+    let mut stack = vec![note_id.as_str()];
+    while let Some(id) = stack.pop() {
+        if moved_subtree.insert(id) {
+            if let Some(kids) = children_of.get(id) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+    }
+
+    for n in notes {
+        let Some(task) = n.metadata.task.as_ref() else {
+            continue;
+        };
+        if moved_subtree.contains(n.id.as_str()) {
+            for dep in &task.depends_on {
+                if new_ancestors.contains(dep.as_str()) {
+                    return Err(Error::InvalidParams(format!(
+                        "Cannot move note: task {} dependsOn new ancestor {}",
+                        n.id.as_str(),
+                        dep.as_str()
+                    )));
+                }
+            }
+        }
+        if new_ancestors.contains(n.id.as_str()) {
+            for dep in &task.depends_on {
+                if moved_subtree.contains(dep.as_str()) {
+                    return Err(Error::InvalidParams(format!(
+                        "Cannot move note: ancestor task {} dependsOn moved note {}",
+                        n.id.as_str(),
+                        dep.as_str()
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -29258,6 +29345,130 @@ impl WorkspaceApi for Services {
                 skipped: None,
                 reason: None,
                 rev: Some(note.rev),
+            })
+        })
+    }
+
+    fn move_note(
+        &self,
+        workspace_id: WorkspaceId,
+        note_id: NoteId,
+        parent_id: Option<NoteId>,
+        expected_version: Option<i64>,
+        _caller_agent_id: Option<AgentId>,
+    ) -> BoxFuture<'_, Result<NoteMoveResult>> {
+        let store = self.store.clone();
+        let bus = self.event_bus.clone();
+        let services = self.clone();
+        Box::pin(async move {
+            let _mutation = self.workspace_mutations.enter(&workspace_id)?;
+            self.require_member(&workspace_id).await?;
+            if note_id.as_str() == "spec" {
+                return Err(Error::InvalidParams(
+                    "The spec note cannot be nested under another note".to_string(),
+                ));
+            }
+            if parent_id
+                .as_ref()
+                .is_some_and(|p| p.as_str().trim().is_empty())
+            {
+                return Err(Error::InvalidParams(
+                    "parentId must be a non-empty note ID or null".to_string(),
+                ));
+            }
+            if parent_id.as_ref() == Some(&note_id) {
+                return Err(Error::InvalidParams(
+                    "A note cannot be nested under itself".to_string(),
+                ));
+            }
+            let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
+            let mut attempt = 0;
+            let (note, previous_parent_id, changed, before_ready) = loop {
+                attempt += 1;
+                self.park_note_metadata_write(attempt).await;
+                let all_notes = store.list_notes(&workspace_id).await?;
+                let mut tx = store.begin_note_write(&write_lane).await?;
+                let mut note = fetch_note_peer_in_tx(&mut tx, &note_id).await?;
+                if note.parent_id == parent_id {
+                    if expected_version.is_some_and(|v| v != note.rev) {
+                        let current = serde_json::to_value(&note).map_err(|e| {
+                            Error::Internal(format!("encode current note failed: {e}"))
+                        })?;
+                        return Err(Error::Conflict { current });
+                    }
+                    let prev = note.parent_id.clone();
+                    break (note, prev, false, None);
+                }
+                validate_note_move_invariants(&note.id, parent_id.as_ref(), &all_notes)?;
+                let before_ready = note
+                    .metadata
+                    .task
+                    .as_ref()
+                    .map(|_| compute_ready_task_ids(&all_notes));
+                let previous_parent_id = note.parent_id.clone();
+                note.parent_id.clone_from(&parent_id);
+                note.updated_at = now_iso();
+                match tx
+                    .update_note_metadata_versioned(&note, expected_version)
+                    .await
+                {
+                    Ok(_) => {
+                        let committed = fetch_note_peer_in_tx(&mut tx, &note_id).await?;
+                        tx.commit().await?;
+                        break (committed, previous_parent_id, true, before_ready);
+                    }
+                    Err(e)
+                        if retry_metadata_conflict(
+                            &e,
+                            expected_version.is_some(),
+                            attempt,
+                            "note.move",
+                            &note_id,
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+            };
+            drop(write_lane);
+            if changed {
+                publish_event(
+                    bus.as_ref(),
+                    note_change_event(
+                        &note.workspace_id,
+                        &note.id,
+                        &note.title,
+                        NOTE_UPDATED,
+                        "update",
+                    ),
+                )
+                .await;
+                if let Some(before) = before_ready {
+                    let after_notes = store.list_notes(&workspace_id).await?;
+                    let after_ready = compute_ready_task_ids(&after_notes);
+                    if before != after_ready {
+                        publish_event(
+                            bus.as_ref(),
+                            ready_tasks_changed_reason_event(
+                                &workspace_id,
+                                &after_ready,
+                                &note.id,
+                                "note-moved",
+                                &now_iso(),
+                            ),
+                        )
+                        .await;
+                    }
+                    services
+                        .maybe_emit_display_status_changed(&workspace_id)
+                        .await;
+                }
+            }
+            Ok(NoteMoveResult {
+                ok: true,
+                note_id: note.id,
+                parent_id: note.parent_id,
+                previous_parent_id,
+                updated_at: note.updated_at,
+                rev: note.rev,
             })
         })
     }

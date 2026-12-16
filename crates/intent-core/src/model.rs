@@ -2554,6 +2554,18 @@ pub struct NoteUpdateMetadataResult {
     pub rev: Option<i64>,
 }
 
+/// Result of `note.move`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteMoveResult {
+    pub ok: bool,
+    pub note_id: NoteId,
+    pub parent_id: Option<NoteId>,
+    pub previous_parent_id: Option<NoteId>,
+    pub updated_at: String,
+    pub rev: i64,
+}
+
 /// Result of `note.delete`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

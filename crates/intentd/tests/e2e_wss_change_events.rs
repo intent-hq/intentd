@@ -4848,3 +4848,162 @@ async fn task_push_complete_payloads_and_deletion_over_wss() {
         json!({"total":0,"completed":0,"inProgress":0})
     );
 }
+
+#[tokio::test]
+async fn note_move_end_to_end_over_wss() {
+    let (daemon, port, cfg) = boot().await;
+
+    let socket = daemon.data_dir.join("intentd.sock");
+    let create = uds_rpc(
+        &socket,
+        1,
+        "workspace.create",
+        json!({ "title": "MoveNoteWss", "branch": "main", "skipWorktree": true }),
+    )
+    .await;
+    let ws_id = create["result"]["workspace"]["id"]
+        .as_str()
+        .expect("workspace id")
+        .to_string();
+
+    let mut sub = connect_ws(port, cfg.clone()).await;
+    let sub_ack = wss_rpc(
+        &mut sub,
+        2,
+        "events.subscribe",
+        json!({
+            "workspaceId": ws_id,
+            "eventTypes": ["note:updated", "task:ready-tasks-changed"],
+        }),
+    )
+    .await;
+    assert!(sub_ack["subscriptionId"].is_string(), "sub ack: {sub_ack}");
+
+    let mut rpc = connect_ws(port, cfg.clone()).await;
+
+    let parent = wss_rpc(
+        &mut rpc,
+        10,
+        "note.create",
+        json!({ "workspaceId": ws_id, "title": "Parent", "content": "P" }),
+    )
+    .await["note"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child = wss_rpc(
+        &mut rpc,
+        11,
+        "note.create",
+        json!({ "workspaceId": ws_id, "title": "Child", "content": "C" }),
+    )
+    .await["note"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Nest child under parent over WSS and verify response shape + note:updated event.
+    let moved = wss_rpc(
+        &mut rpc,
+        12,
+        "note.move",
+        json!({ "workspaceId": ws_id, "noteId": child, "parentId": parent }),
+    )
+    .await;
+    assert_eq!(moved["ok"], json!(true));
+    assert_eq!(moved["noteId"], json!(child));
+    assert_eq!(moved["parentId"], json!(parent));
+    assert_eq!(moved["previousParentId"], json!(null));
+    assert!(moved["updatedAt"].is_string());
+    let moved_rev = moved["rev"].as_i64().expect("rev");
+
+    let evt = next_event(&mut sub, &["note:updated"], 10).await;
+    assert_eq!(evt["data"]["noteId"], json!(child));
+
+    // Verify note.get reflects the new parentId.
+    let fetched = wss_rpc(
+        &mut rpc,
+        13,
+        "note.get",
+        json!({ "workspaceId": ws_id, "noteId": child }),
+    )
+    .await;
+    assert_eq!(fetched["note"]["parentId"], json!(parent));
+
+    // 2. Cycle (moving parent under its child) and moving spec both reject with -32602.
+    let cycle_env = wss_rpc_envelope(
+        &mut rpc,
+        14,
+        "note.move",
+        json!({ "workspaceId": ws_id, "noteId": parent, "parentId": child }),
+    )
+    .await;
+    assert_eq!(cycle_env["error"]["code"], json!(-32602));
+
+    let spec_env = wss_rpc_envelope(
+        &mut rpc,
+        15,
+        "note.move",
+        json!({ "workspaceId": ws_id, "noteId": "spec", "parentId": parent }),
+    )
+    .await;
+    assert_eq!(spec_env["error"]["code"], json!(-32602));
+
+    // 3. Stale expectedVersion rejects with -32005 Conflict carrying current entity.
+    let conflict_env = wss_rpc_envelope(
+        &mut rpc,
+        16,
+        "note.move",
+        json!({
+            "workspaceId": ws_id,
+            "noteId": child,
+            "parentId": null,
+            "expectedVersion": moved_rev + 10,
+        }),
+    )
+    .await;
+    assert_eq!(conflict_env["error"]["code"], json!(-32005));
+    assert_eq!(conflict_env["error"]["data"]["code"], json!("conflict"));
+
+    // 4. Mark both as tasks, then un-nest child -> parent becomes ready and emits note-moved.
+    wss_rpc(
+        &mut rpc,
+        17,
+        "task.markAsTask",
+        json!({ "workspaceId": ws_id, "noteId": parent, "status": "not_started" }),
+    )
+    .await;
+    let _ = next_event(&mut sub, &["note:updated"], 10).await;
+    wss_rpc(
+        &mut rpc,
+        18,
+        "task.markAsTask",
+        json!({ "workspaceId": ws_id, "noteId": child, "status": "not_started" }),
+    )
+    .await;
+    let _ = next_event(&mut sub, &["note:updated"], 10).await;
+
+    let unnested = wss_rpc(
+        &mut rpc,
+        19,
+        "note.move",
+        json!({ "workspaceId": ws_id, "noteId": child, "parentId": null }),
+    )
+    .await;
+    assert_eq!(unnested["ok"], json!(true));
+    assert_eq!(unnested["parentId"], json!(null));
+    assert_eq!(unnested["previousParentId"], json!(parent));
+
+    let ready_evt = next_event(&mut sub, &["task:ready-tasks-changed"], 10).await;
+    assert_eq!(
+        ready_evt["data"]["triggeredBy"],
+        json!({ "noteId": child, "reason": "note-moved" })
+    );
+    let ready_ids = ready_evt["data"]["readyTaskIds"].as_array().unwrap();
+    assert!(
+        ready_ids
+            .iter()
+            .any(|v| v.as_str() == Some(parent.as_str())),
+        "parent should be ready after un-nesting open child: {ready_evt}"
+    );
+}
