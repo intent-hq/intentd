@@ -20,8 +20,8 @@ use intent_core::{
     AgentListRowScope, AgentLite, AgentMessage, AgentScopeCounts, AgentSession, AgentStatus,
     AgentWakeCreateOptions, AgentWakeOrCreateInput, ConversationProjection, Error, Event,
     EventActor, MessageOrigin, NoteId, PrincipalId, PullRequestInfo, PullRequestStatus, Result,
-    SessionStats, TaskStatus, WorkspaceApi, WorkspaceId, MAX_DELEGATION_DEPTH,
-    PROPOSAL_OUTCOME_APPLIED, PROPOSAL_OUTCOME_DISMISSED, SLIM_PAGE_BUDGET_BYTES,
+    SessionStats, TaskStatus, WorkspaceApi, WorkspaceId, PROPOSAL_OUTCOME_APPLIED,
+    PROPOSAL_OUTCOME_DISMISSED, SLIM_PAGE_BUDGET_BYTES,
 };
 use intent_sourcecontrol::RepoRef;
 
@@ -7969,6 +7969,7 @@ impl Services {
         // callers that bypass the dispatch-level guard. An unknown parent reads
         // as depth 0 (same leniency as the dispatch check).
         if let Some(parent) = &parent_agent_id {
+            let max_depth = crate::settings::max_delegation_depth(&self.effective_settings());
             let parent_depth = self
                 .store
                 .get_agent_session_summary(parent)
@@ -7976,9 +7977,9 @@ impl Services {
                 .ok()
                 .and_then(|s| s.delegation_depth)
                 .unwrap_or(0);
-            if parent_depth >= MAX_DELEGATION_DEPTH {
+            if parent_depth >= max_depth {
                 return Err(Error::InvalidParams(format!(
-                    "Cannot create sub-agent: maximum delegation depth ({MAX_DELEGATION_DEPTH}) reached. You are at depth {parent_depth}. Please complete this task directly instead of delegating further."
+                    "Cannot create sub-agent: maximum delegation depth ({max_depth}) reached. You are at depth {parent_depth}. Please complete this task directly instead of delegating further."
                 )));
             }
         }
@@ -15536,13 +15537,14 @@ impl Services {
         // cannot delegate further. Enforced only when a caller is present
         // (MCP front door); RPC-level creates stay parentless and skip it.
         if parent_agent_id.is_some() {
+            let max_depth = crate::settings::max_delegation_depth(&self.effective_settings());
             let parent_depth = parent_session
                 .as_ref()
                 .and_then(|s| s.delegation_depth)
                 .unwrap_or(0);
-            if parent_depth >= MAX_DELEGATION_DEPTH {
+            if parent_depth >= max_depth {
                 return Err(Error::InvalidParams(format!(
-                    "Cannot delegate task: maximum delegation depth ({MAX_DELEGATION_DEPTH}) reached. You are at depth {parent_depth}. Please complete this task directly instead of delegating further."
+                    "Cannot delegate task: maximum delegation depth ({max_depth}) reached. You are at depth {parent_depth}. Please complete this task directly instead of delegating further."
                 )));
             }
         }
@@ -16162,14 +16164,15 @@ impl Services {
         // rejection is one clear error before any child is created, not N
         // identical per-task failures.
         if let Some(parent) = &parent_agent_id {
+            let max_depth = crate::settings::max_delegation_depth(&self.effective_settings());
             let parent_session = self.store.get_agent_session_summary(parent).await.ok();
             let parent_depth = parent_session
                 .as_ref()
                 .and_then(|s| s.delegation_depth)
                 .unwrap_or(0);
-            if parent_depth >= MAX_DELEGATION_DEPTH {
+            if parent_depth >= max_depth {
                 return Err(Error::InvalidParams(format!(
-                    "Cannot delegate task: maximum delegation depth ({MAX_DELEGATION_DEPTH}) reached. You are at depth {parent_depth}. Please complete this task directly instead of delegating further."
+                    "Cannot delegate task: maximum delegation depth ({max_depth}) reached. You are at depth {parent_depth}. Please complete this task directly instead of delegating further."
                 )));
             }
             if let Some(session) = parent_session
@@ -18880,10 +18883,11 @@ impl Services {
         // pre-widening 3-param callers).
         let parent_depth = self.resolve_parent_delegation_depth(&input).await?;
         if let Some(depth) = parent_depth {
-            if depth >= MAX_DELEGATION_DEPTH {
+            let max_depth = crate::settings::max_delegation_depth(&self.effective_settings());
+            if depth >= max_depth {
                 return Err(Error::InvalidParams(format!(
                     "agent.wakeOrCreate: delegation depth {depth} exceeds \
-                     MAX_DELEGATION_DEPTH ({MAX_DELEGATION_DEPTH})"
+                     MAX_DELEGATION_DEPTH ({max_depth})"
                 )));
             }
         }

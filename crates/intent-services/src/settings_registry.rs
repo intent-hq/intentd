@@ -150,6 +150,7 @@ pub(crate) const KNOWN_PATHS: &[&str] = &[
     "agents.maxConcurrent",
     "agents.maxConcurrentAdapters",
     "agents.maxTopLevelAgents",
+    "agents.maxDelegationDepth",
     "agents.memoryBudgetMb",
     "agents.workloadMemoryMaxMb",
     "agents.acpNodeMaxOldSpaceMb",

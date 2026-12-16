@@ -14142,6 +14142,149 @@ async fn create_rejects_when_parent_at_max_depth() {
     .expect("create under a shallow parent succeeds");
 }
 
+/// Live `agents.maxDelegationDepth` setting governs every service-layer depth
+/// guard: setting `0` blocks depth-0 delegation across create/delegate/batch/
+/// wakeOrCreate while parentless user-created agents stay allowed, and raising
+/// to `3` lets depth-2 parents delegate while blocking depth-3 parents.
+#[tokio::test]
+async fn delegation_depth_guards_honor_live_setting() {
+    let (_t, svc, ws) = setup().await;
+    let task_note = svc
+        .create_note(
+            ws.clone(),
+            NoteCreate {
+                title: "Depth Task".into(),
+                content: Some("body".into()),
+                tags: Some(vec!["task".into()]),
+                parent_id: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("create task note")
+        .note;
+    let top = create_agent(&svc, &ws, "TopLevel").await;
+
+    // Setting 0 disables delegation for depth-0 parents across all four seams.
+    svc.settings_update(json!([{ "path": "agents.maxDelegationDepth", "value": 0 }]))
+        .await
+        .expect("set maxDelegationDepth = 0");
+
+    // Parentless user create stays allowed even at 0.
+    let _user_agent = create_agent(&svc, &ws, "UserCreated").await;
+
+    let err = svc
+        .agent_create_op(
+            ws.clone(),
+            Some("BlockedChild".into()),
+            None,
+            None,
+            Some(top.clone()),
+            None,
+            false,
+            intent_core::AgentCreateExtra::default(),
+        )
+        .await
+        .expect_err("create under depth-0 parent must fail when maxDelegationDepth = 0");
+    assert!(err.to_string().contains("(0)"), "unexpected err: {err}");
+
+    let err = svc
+        .agent_delegate_op(
+            ws.clone(),
+            AgentDelegateInput {
+                agent_instructions: Some("blocked".into()),
+                ..Default::default()
+            },
+            Some(top.clone()),
+        )
+        .await
+        .expect_err("delegate from depth-0 parent must fail when maxDelegationDepth = 0");
+    assert!(err.to_string().contains("(0)"), "unexpected err: {err}");
+
+    let err = svc
+        .agent_delegate_op(
+            ws.clone(),
+            AgentDelegateInput {
+                tasks: Some(vec![intent_core::model::BatchTaskEntry::Id(
+                    task_note.id.clone(),
+                )]),
+                ..Default::default()
+            },
+            Some(top.clone()),
+        )
+        .await
+        .expect_err("batch delegate from depth-0 parent must fail when maxDelegationDepth = 0");
+    assert!(err.to_string().contains("(0)"), "unexpected err: {err}");
+
+    let err = svc
+        .agent_wake_or_create_op(
+            ws.clone(),
+            task_note.id.clone(),
+            "kickoff".into(),
+            intent_core::AgentWakeOrCreateInput {
+                caller_agent_id: Some(top.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("wakeOrCreate from depth-0 caller must fail when maxDelegationDepth = 0");
+    assert!(
+        err.to_string().contains("MAX_DELEGATION_DEPTH (0)"),
+        "unexpected err: {err}"
+    );
+
+    // Raising to 3 allows a depth-2 parent to spawn a depth-3 child, and
+    // rejects a depth-3 parent.
+    svc.settings_update(json!([{ "path": "agents.maxDelegationDepth", "value": 3 }]))
+        .await
+        .expect("set maxDelegationDepth = 3");
+
+    let depth2_created = svc
+        .agent_create_op(
+            ws.clone(),
+            Some("Depth2".into()),
+            None,
+            None,
+            None,
+            None,
+            false,
+            intent_core::AgentCreateExtra {
+                metadata: Some(json!({ "delegationDepth": 2 })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed depth-2 parent");
+    let depth2 = AgentId::from(depth2_created["agent"]["id"].as_str().unwrap());
+
+    let depth3_created = svc
+        .agent_delegate_op(
+            ws.clone(),
+            AgentDelegateInput {
+                agent_instructions: Some("depth 3 work".into()),
+                ..Default::default()
+            },
+            Some(depth2.clone()),
+        )
+        .await
+        .expect("depth-2 parent can delegate when maxDelegationDepth = 3");
+    let depth3 = AgentId::from(depth3_created["agentId"].as_str().unwrap());
+
+    let err = svc
+        .agent_delegate_op(
+            ws.clone(),
+            AgentDelegateInput {
+                agent_instructions: Some("depth 4 blocked".into()),
+                ..Default::default()
+            },
+            Some(depth3),
+        )
+        .await
+        .expect_err("depth-3 parent must fail when maxDelegationDepth = 3");
+    assert!(err.to_string().contains("(3)"), "unexpected err: {err}");
+}
+
 /// Delegations run in the workspace's shared checkout.
 #[intent_test_macros::daemon_test]
 async fn delegate_defaults_to_shared_checkout() {

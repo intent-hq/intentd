@@ -4747,13 +4747,14 @@ impl MessageOrigin {
     }
 }
 
-/// Maximum delegation depth to prevent unbounded recursive agent creation
-/// (port of the TS `MAX_DELEGATION_DEPTH` in `agent-interaction-tools.ts`).
+/// Default maximum delegation depth to prevent unbounded recursive agent
+/// creation (port of the TS `MAX_DELEGATION_DEPTH` in
+/// `agent-interaction-tools.ts`). Runtime enforcement reads the live
+/// `agents.maxDelegationDepth` setting (`0..=10`, defaulting to this constant).
 /// Depth 0 = user-created agents, depth 1 = their children, depth 2 =
-/// grandchildren (max). A parent already at this depth cannot spawn further
-/// delegates. Lives in `intent-core` so both the service impl and the MCP tool
-/// dispatcher (which cannot depend on `intent-services`) share one policy value.
-pub const MAX_DELEGATION_DEPTH: i64 = 2;
+/// grandchildren (default max). A parent already at or above the configured
+/// depth cannot spawn further delegates.
+pub const MAX_DELEGATION_DEPTH: i64 = crate::config::DEFAULT_MAX_DELEGATION_DEPTH as i64;
 
 /// Maximum length (chars) of a workspace `statusMessage` (port of the TS
 /// `WORKSPACE_STATUS_MESSAGE_MAX_LENGTH` in `src/shared/types.ts`). The MCP

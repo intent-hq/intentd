@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use intent_core::config::DEFAULT_MAX_TOP_LEVEL_AGENTS;
+use intent_core::config::{DEFAULT_MAX_TOP_LEVEL_AGENTS, MAX_DELEGATION_DEPTH_LIMIT};
 use intent_core::settings_file::AgentFeaturesSettings;
 use intent_core::{
     model::{AgentDelegateInput, AgentWakeCreateOptions, BatchTaskEntry},
@@ -549,12 +549,13 @@ async fn create(
         req_str(args, "message").map_err(|_| "message is required".to_string())?;
     let mut caller_depth: i64 = 0;
     if let Some(c) = caller {
+        let max_depth = max_delegation_depth(api).await;
         if let Ok(caller_lite) = api.agent_get(c.clone(), Some(ws.clone())).await {
             caller_depth = caller_lite.metadata.delegation_depth.unwrap_or(0);
         }
-        if caller_depth >= MAX_DELEGATION_DEPTH {
+        if caller_depth >= max_depth {
             return Err(format!(
-                "Cannot create sub-agent: maximum delegation depth ({MAX_DELEGATION_DEPTH}) reached. You are at depth {caller_depth}. Please complete this task directly instead of delegating further."
+                "Cannot create sub-agent: maximum delegation depth ({max_depth}) reached. You are at depth {caller_depth}. Please complete this task directly instead of delegating further."
             ));
         }
     }
@@ -679,6 +680,26 @@ async fn create(
     remote_fields(&created, &mut out);
     add_runs_on(api, ws, &mut out).await;
     Ok(out)
+}
+
+/// Maximum sub-agent delegation depth, read live from `agents.maxDelegationDepth`
+/// with [`MAX_DELEGATION_DEPTH`] as the fallback when the settings read fails or
+/// returns an out-of-range value. `settings.get` normalizes number settings to
+/// the float wire shape (e.g. `2.0`), so the value is read as `f64` — `as_i64`
+/// would return `None` for floats and silently ignore user overrides.
+#[expect(clippy::cast_possible_truncation)]
+async fn max_delegation_depth(api: &Arc<dyn WorkspaceApi>) -> i64 {
+    api.settings_get("agents.maxDelegationDepth".to_string())
+        .await
+        .ok()
+        .and_then(|v| v.get("value").and_then(Value::as_f64))
+        .filter(|n| {
+            n.is_finite()
+                && *n >= 0.0
+                && *n <= f64::from(MAX_DELEGATION_DEPTH_LIMIT)
+                && n.fract() == 0.0
+        })
+        .map_or(MAX_DELEGATION_DEPTH, |n| n as i64)
 }
 
 /// Cap on live top-level agents for `ws.agent.create({ topLevel: true })`,
@@ -1767,10 +1788,11 @@ async fn wake_or_create(
         req_str(args, "contextMessage").map_err(|_| "contextMessage is required".to_string())?;
     if let Some(c) = caller {
         if let Ok(caller_lite) = api.agent_get(c.clone(), Some(ws.clone())).await {
+            let max_depth = max_delegation_depth(api).await;
             let depth = caller_lite.metadata.delegation_depth.unwrap_or(0);
-            if depth >= MAX_DELEGATION_DEPTH {
+            if depth >= max_depth {
                 return Err(format!(
-                    "Cannot delegate task: maximum delegation depth ({MAX_DELEGATION_DEPTH}) reached. You are at depth {depth}. Please complete this task directly instead of delegating further."
+                    "Cannot delegate task: maximum delegation depth ({max_depth}) reached. You are at depth {depth}. Please complete this task directly instead of delegating further."
                 ));
             }
         }
