@@ -242,11 +242,7 @@ impl HeadLease {
             if lease_agents.contains(&record.agent_id) {
                 continue;
             }
-            let ended = match self
-                .store
-                .get_agent_session_with_transcript(&record.agent_id)
-                .await
-            {
+            let ended = match self.store.get_agent_session_summary(&record.agent_id).await {
                 Ok(session) => session_ended(&session),
                 Err(Error::NotFound(_)) => true,
                 Err(_) => false,
@@ -475,4 +471,262 @@ pub async fn record_new_lease(
         fence: None,
     };
     store.renew_machine_lease(&record, &lease, generation).await
+}
+
+#[cfg(test)]
+mod tests {
+    use intent_core::node_link::StopId;
+    use intent_core::remote_launch::{FinalStopReason, RemoteAgentRecord, RemoteFinalStopRecord};
+    use intent_core::{Workspace, WorkspaceId};
+
+    use super::*;
+
+    async fn setup_lease() -> (tempfile::TempDir, Store, HeadLease, WorkspaceId) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("intent.db")).await.unwrap();
+        let owner = new_owner(&store, "machine-1").await.unwrap();
+        let now = now_iso();
+        let record = NodeRecord {
+            id: owner.node_id.clone(),
+            head_id: owner.head_id.clone(),
+            node_identity: owner.node_identity.clone(),
+            name: "Machine".into(),
+            kind: NodeKind::Static,
+            os: NodeOs::Linux,
+            arch: NodeArch::X86_64,
+            state: NodeState::Offline,
+            draining: false,
+            capacity: NodeCapacity {
+                max_agents: 0,
+                reserved_agents: 0,
+                memory_budget_bytes: 0,
+                used_memory_bytes: 0,
+                exclusive_reserved: false,
+            },
+            version: String::new(),
+            endpoint: Some("wss://localhost:7443/node".into()),
+            certificate_sha256: Some("a".repeat(64)),
+            last_seen_at: None,
+        };
+        let lease_row = NodeLease {
+            owner: owner.clone(),
+            state: LeaseState::Acquiring,
+            created_at: now.clone(),
+            last_seen_at: None,
+            ack_seq: NodeCounter(0),
+            link_generation: NodeCounter(0),
+            release_requested: false,
+            fence: None,
+        };
+        store
+            .renew_machine_lease(&record, &lease_row, NodeCounter(1))
+            .await
+            .unwrap();
+        let workspace_id = WorkspaceId("ws-lease-agents".into());
+        store
+            .insert_workspace(&Workspace {
+                id: workspace_id.clone(),
+                title: "Lease test".into(),
+                branch: "main".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ownership: Arc<dyn LinkOwnership> = Arc::new(LocalOwnership::new(store.clone()));
+        let lease = HeadLease::open(store.clone(), "machine-1", ownership)
+            .await
+            .unwrap();
+        (dir, store, lease, workspace_id)
+    }
+
+    async fn place_session(
+        store: &Store,
+        lease: &HeadLease,
+        workspace_id: &WorkspaceId,
+        id: &str,
+        status: AgentStatus,
+        retired_at: Option<String>,
+    ) -> AgentId {
+        let agent_id = AgentId(id.into());
+        let now = now_iso();
+        store
+            .insert_agent_session(&AgentSession {
+                id: agent_id.clone(),
+                workspace_id: workspace_id.clone(),
+                name: id.into(),
+                status,
+                retired_at,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .record_remote_agent(&RemoteAgentRecord {
+                agent_id: agent_id.clone(),
+                workspace_id: workspace_id.clone(),
+                node_id: lease.owner().node_id.clone(),
+                lease_id: lease.owner().lease_id.clone(),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        agent_id
+    }
+
+    #[tokio::test]
+    async fn lease_agents_filters_without_hydrating_transcripts() {
+        let (_dir, store, lease, workspace_id) = setup_lease().await;
+        let now = now_iso();
+
+        let active = place_session(
+            &store,
+            &lease,
+            &workspace_id,
+            "agent-active",
+            AgentStatus::Active,
+            None,
+        )
+        .await;
+        let idle = place_session(
+            &store,
+            &lease,
+            &workspace_id,
+            "agent-idle",
+            AgentStatus::Idle,
+            None,
+        )
+        .await;
+        let completed = place_session(
+            &store,
+            &lease,
+            &workspace_id,
+            "agent-completed",
+            AgentStatus::Completed,
+            None,
+        )
+        .await;
+        let deleted = place_session(
+            &store,
+            &lease,
+            &workspace_id,
+            "agent-deleted",
+            AgentStatus::Deleted,
+            None,
+        )
+        .await;
+        let retired = place_session(
+            &store,
+            &lease,
+            &workspace_id,
+            "agent-retired",
+            AgentStatus::Idle,
+            Some(now.clone()),
+        )
+        .await;
+        let final_stop = place_session(
+            &store,
+            &lease,
+            &workspace_id,
+            "agent-final-stop",
+            AgentStatus::Completed,
+            None,
+        )
+        .await;
+        store
+            .record_final_stop(&RemoteFinalStopRecord {
+                agent_id: final_stop.clone(),
+                workspace_id: workspace_id.clone(),
+                machine_id: lease.owner().node_id.clone(),
+                lease_id: lease.owner().lease_id.clone(),
+                stop_id: StopId::new_v4().to_string(),
+                reason: FinalStopReason::AgentDeleted,
+                repo_path: "/repo".into(),
+                requested_at: now.clone(),
+                submodules: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        // Corrupt the completed agent's transcript row so any code path that
+        // hydrates messages fails and would misclassify it as live via Err(_) => false.
+        store
+            .append_agent_message(
+                &completed,
+                "assistant",
+                &serde_json::json!([{"type": "text", "text": "done"}]),
+                &now,
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE agent_message SET content = '{not-valid-json' WHERE agent_id = ?")
+            .bind(completed.as_str())
+            .execute(store.write_pool())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .get_agent_session_with_transcript(&completed)
+                .await
+                .is_err(),
+            "corrupted message row must fail transcript hydration"
+        );
+
+        // Orphan remote_agent with no agent_session row (NotFound => ended = true).
+        let not_found = AgentId("agent-not-found".into());
+        {
+            let mut conn = store.write_pool().acquire().await.unwrap();
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO remote_agent (agent_id, workspace_id, node_id, lease_id, created_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(not_found.as_str())
+            .bind(workspace_id.as_str())
+            .bind(&lease.owner().node_id)
+            .bind(&lease.owner().lease_id)
+            .bind(&now)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+
+        // Unreadable session row (non-NotFound store error => ended = false, kept).
+        let unreadable = place_session(
+            &store,
+            &lease,
+            &workspace_id,
+            "agent-unreadable",
+            AgentStatus::Completed,
+            None,
+        )
+        .await;
+        sqlx::query("UPDATE agent_session SET metadata = '{not-valid-json' WHERE id = ?")
+            .bind(unreadable.as_str())
+            .execute(store.write_pool())
+            .await
+            .unwrap();
+
+        let mut got = lease.lease_agents().await.unwrap();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut expected = vec![active, idle, final_stop, unreadable];
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(got, expected);
+        assert!(!got.contains(&completed));
+        assert!(!got.contains(&deleted));
+        assert!(!got.contains(&retired));
+        assert!(!got.contains(&not_found));
+    }
 }
