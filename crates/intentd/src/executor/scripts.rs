@@ -177,7 +177,8 @@ struct PendingGuard {
 impl Drop for PendingGuard {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            if let Some(entry) = lock(&self.pending).remove(&key) {
+            let entry = lock(&self.pending).remove(&key);
+            if let Some(entry) = entry {
                 entry.settled_tx.send_replace(true);
             }
         }
