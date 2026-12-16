@@ -897,7 +897,12 @@ impl WsApiServer {
         let ready = self.inner.dispatch.ready()?;
         let (out_tx, mut out_rx) = conn::outbound_channel();
         let mut subs = ConnSubs::default();
-        let reverse = ReverseChannel::new(out_tx.priority_sender())
+        // Use a closed dummy sender for ReverseChannel so daemon->client reverse
+        // RPCs fail fast instead of writing reverse request frames into `out_tx`
+        // and corrupting the unary reply (reverse forwarding is P4).
+        let (rev_tx, rev_rx) = mpsc::channel(1);
+        drop(rev_rx);
+        let reverse = ReverseChannel::new(rev_tx)
             .with_administrator(caller.is_administrator())
             .with_member_authority(ready.api.clone(), Some(&caller));
         let reverse_guard =

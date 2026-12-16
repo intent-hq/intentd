@@ -221,6 +221,7 @@ impl MultiTenantListenConfig {
             set(INTERNAL_CERT_ENV),
             set(INTERNAL_KEY_ENV),
             set(INTERNAL_CA_ENV),
+            set(INTERNAL_PEER_CA_ENV),
         ];
         let internal = if internal_vars.iter().any(Option::is_some) {
             let port_raw = internal_vars[0].as_deref().ok_or_else(|| {

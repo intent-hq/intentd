@@ -296,4 +296,59 @@ async fn unlabelled_ca_signed_cert_refused_on_internal_port() {
         server_res.is_err() || client_res.is_err(),
         "CA-signed client cert without a positive role SAN must be refused"
     );
+
+    // Dual-role cert (carrying BOTH router and server SANs) must also be refused.
+    let mut dual_params = CertificateParams::new(vec!["dual".to_owned()]).unwrap();
+    dual_params.subject_alt_names.push(rcgen::SanType::URI(
+        PEER_ROLE_ROUTER_URI.try_into().unwrap(),
+    ));
+    dual_params.subject_alt_names.push(rcgen::SanType::URI(
+        PEER_ROLE_SERVER_URI.try_into().unwrap(),
+    ));
+    let dual_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let dual_cert = dual_params.signed_by(&dual_key, &ca_issuer).unwrap();
+    assert_eq!(classify_internal_peer_cert_pem(&dual_cert.pem()), None);
+
+    // Dual-CA reverse isolation: router cert signed by peer CA is rejected.
+    let mut peer_ca_params = CertificateParams::default();
+    peer_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let peer_ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let peer_ca_cert = peer_ca_params.self_signed(&peer_ca_key).unwrap();
+    let peer_ca_issuer = Issuer::new(peer_ca_params, peer_ca_key);
+
+    let mut wrong_router_params = CertificateParams::new(vec!["router".to_owned()]).unwrap();
+    wrong_router_params
+        .subject_alt_names
+        .push(rcgen::SanType::URI(
+            PEER_ROLE_ROUTER_URI.try_into().unwrap(),
+        ));
+    let wrong_router_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let wrong_router_cert = wrong_router_params
+        .signed_by(&wrong_router_key, &peer_ca_issuer)
+        .unwrap();
+
+    let dual_ca_server = build_mtls_server_tls_config_with_peer_ca(
+        &srv_cert.pem(),
+        &srv_key.serialize_pem(),
+        &ca_cert.pem(),
+        Some(&peer_ca_cert.pem()),
+    )
+    .unwrap();
+    let wrong_router_cfg = build_internal_client_tls_config(
+        &wrong_router_cert.pem(),
+        &wrong_router_key.serialize_pem(),
+        &ca_cert.pem(),
+    )
+    .unwrap();
+    let acceptor2 = tokio_rustls::TlsAcceptor::from(dual_ca_server);
+    let (a2, b2) = tokio::io::duplex(4096);
+    let srv_task2 = tokio::spawn(async move { acceptor2.accept(a2).await });
+    let conn2 = tokio_rustls::TlsConnector::from(wrong_router_cfg);
+    let name2 = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+    let cli_res2 = conn2.connect(name2, b2).await;
+    let srv_res2 = srv_task2.await.unwrap();
+    assert!(
+        srv_res2.is_err() || cli_res2.is_err(),
+        "router cert signed by peer CA must be refused when INTENTD_SERVER_PEER_CA is set"
+    );
 }

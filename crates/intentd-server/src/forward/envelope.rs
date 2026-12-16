@@ -96,8 +96,10 @@ pub struct ForwardReplyFrame {
 /// Outcome of one forwarded unary call on the holder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ForwardReply {
-    /// Complete JSON-RPC response frame text, or `None` for notifications.
-    RpcResponse(Option<String>),
+    /// Complete JSON-RPC response object (embedded as JSON without string
+    /// double-escaping so 40 MiB payloads stay within `MAX_PEER_FRAME_BYTES`),
+    /// or `None` for notifications.
+    RpcResponse(Option<Value>),
     /// Pre-dispatch check failed: this process is not the unfenced holder of
     /// `tenant_id`. Guaranteed zero side effects; replica may retry once (§13.3).
     NotHolder,

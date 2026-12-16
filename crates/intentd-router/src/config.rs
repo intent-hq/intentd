@@ -467,4 +467,20 @@ mod tests {
         .unwrap();
         assert_eq!(ring.active_key_id(), "k1");
     }
+
+    #[test]
+    fn router_config_validates_positive_router_role_san() {
+        let bundle = intentd_test_support::mtls::generate_mtls_bundle();
+        let make_cfg = |cert: String| {
+            RouterConfig::new(InternalHopTls::Mtls {
+                client_cert_pem: cert,
+                client_key_pem: bundle.client_key.clone(),
+                server_ca_pem: bundle.ca.clone(),
+                server_name: None,
+            })
+        };
+        assert!(make_cfg(bundle.client_cert.clone()).validate().is_ok());
+        assert!(make_cfg(bundle.unlabelled_cert.clone()).validate().is_err());
+        assert!(make_cfg(bundle.server_cert.clone()).validate().is_err());
+    }
 }

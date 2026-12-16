@@ -124,8 +124,24 @@ async fn drive_forward_peer<S>(
                         peer_instance = %peer_instance,
                         stream_id = reply.stream_id,
                         bytes = text.len(),
-                        "dropping oversized /internal/forward reply frame"
+                        "oversized /internal/forward reply frame; sending -32010 error"
                     );
+                    let fallback = ForwardReplyFrame {
+                        stream_id: reply.stream_id,
+                        outcome: ForwardReply::RpcResponse(Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": {
+                                "code": -32010,
+                                "message": "Oversized response",
+                            }
+                        }))),
+                    };
+                    if let Ok(fallback_text) = serde_json::to_string(&fallback) {
+                        if sink.send(Message::Text(fallback_text.into())).await.is_err() {
+                            break;
+                        }
+                    }
                     continue;
                 }
                 if sink.send(Message::Text(text.into())).await.is_err() {
@@ -149,6 +165,12 @@ async fn drive_forward_peer<S>(
                             let targets = targets.clone();
                             let out_tx = out_tx.clone();
                             let inflight_ref = inflight.clone();
+                            // Hold the lock across spawn + insert so a fast-completing
+                            // task cannot remove before insert and leak the entry;
+                            // abort any superseded task on duplicate stream_id.
+                            let mut guard = inflight
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             let handle = tokio::spawn(async move {
                                 let outcome = handle_unary_envelope(envelope, targets.as_ref()).await;
                                 inflight_ref
@@ -159,16 +181,15 @@ async fn drive_forward_peer<S>(
                                     .send(ForwardReplyFrame { stream_id, outcome })
                                     .await;
                             });
-                            inflight
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .insert(
-                                    stream_id,
-                                    InflightEntry {
-                                        parent_conn_id,
-                                        abort: handle.abort_handle(),
-                                    },
-                                );
+                            if let Some(prev) = guard.insert(
+                                stream_id,
+                                InflightEntry {
+                                    parent_conn_id,
+                                    abort: handle.abort_handle(),
+                                },
+                            ) {
+                                prev.abort.abort();
+                            }
                         }
                         ForwardKind::Cancel => {
                             if let Some(entry) = inflight
@@ -244,7 +265,9 @@ async fn handle_unary_envelope(
     }
 
     // 2. Re-verify caller credential & membership against the holder's store on
-    //    every call (P0 §2.3).
+    //    every call (P0 §2.3). If the tenant fence fired during the store read,
+    //    return `NotHolder` (pre-dispatch) instead of kicking the client with
+    //    `AuthRevoked`.
     let (caller, credential, verified_principal) = match envelope.caller {
         ForwardedCaller::Principal {
             principal_id,
@@ -254,10 +277,16 @@ async fn handle_unary_envelope(
             let current = api
                 .replica_credential_current(principal_id.clone(), token_hash.clone(), host_role)
                 .await;
-            if !matches!(current, Ok(true)) {
-                return ForwardReply::AuthRevoked {
-                    reason: "principal credential revoked or host role changed".to_owned(),
-                };
+            match current {
+                Ok(true) => {}
+                Err(_) if target.fence.as_ref().is_some_and(TenantFence::is_fenced) => {
+                    return ForwardReply::NotHolder;
+                }
+                Ok(false) | Err(_) => {
+                    return ForwardReply::AuthRevoked {
+                        reason: "principal credential revoked or host role changed".to_owned(),
+                    };
+                }
             }
             let caller = Caller::Wire {
                 principal_id: principal_id.clone(),
@@ -279,6 +308,9 @@ async fn handle_unary_envelope(
                 };
             };
             let Some(stored) = token_store.load_token().await else {
+                if target.fence.as_ref().is_some_and(TenantFence::is_fenced) {
+                    return ForwardReply::NotHolder;
+                }
                 return ForwardReply::AuthRevoked {
                     reason: "holder legacy token unavailable".to_owned(),
                 };
@@ -288,14 +320,16 @@ async fn handle_unary_envelope(
                     reason: "legacy owner token rotated or invalid".to_owned(),
                 };
             }
-            if !api
-                .primary_principal_id()
-                .await
-                .is_ok_and(|primary| primary == principal_id)
-            {
-                return ForwardReply::AuthRevoked {
-                    reason: "legacy owner principal mismatch".to_owned(),
-                };
+            match api.primary_principal_id().await {
+                Ok(primary) if primary == principal_id => {}
+                Err(_) if target.fence.as_ref().is_some_and(TenantFence::is_fenced) => {
+                    return ForwardReply::NotHolder;
+                }
+                Ok(_) | Err(_) => {
+                    return ForwardReply::AuthRevoked {
+                        reason: "legacy owner principal mismatch".to_owned(),
+                    };
+                }
             }
             let caller = Caller::Wire {
                 principal_id: principal_id.clone(),
@@ -362,17 +396,19 @@ async fn handle_unary_envelope(
     let fenced_after = target.fence.as_ref().is_some_and(TenantFence::is_fenced);
     match dispatched {
         Ok(frame) => {
-            if fenced_after
-                && frame
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                    .is_some_and(|v| v.get("error").is_some())
-            {
+            let parsed = frame
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let missing_reply_on_fence =
+                fenced_after && parsed.is_none() && envelope.rpc_id.is_some();
+            let error_on_fence =
+                fenced_after && parsed.as_ref().is_some_and(|v| v.get("error").is_some());
+            if missing_reply_on_fence || error_on_fence {
                 // Loss of holdership after dispatch maps to `HolderChanged`,
                 // NEVER `NotHolder` (§13.3).
                 return ForwardReply::HolderChanged;
             }
-            ForwardReply::RpcResponse(frame)
+            ForwardReply::RpcResponse(parsed)
         }
         Err(_) => {
             if fenced_after {
@@ -380,12 +416,9 @@ async fn handle_unary_envelope(
             } else {
                 // Let the replica's own post-send timeout handle deadline expiry
                 // or report a holder-side timeout as unknown outcome.
-                ForwardReply::RpcResponse(
-                    envelope
-                        .rpc_id
-                        .as_ref()
-                        .map(|id| super::envelope::forward_timeout_frame(id, true)),
-                )
+                ForwardReply::RpcResponse(envelope.rpc_id.as_ref().and_then(|id| {
+                    serde_json::from_str(&super::envelope::forward_timeout_frame(id, true)).ok()
+                }))
             }
         }
     }

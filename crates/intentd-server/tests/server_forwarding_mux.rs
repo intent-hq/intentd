@@ -573,9 +573,8 @@ async fn not_holder_only_before_side_effects_on_fenced_holder() {
     );
     let reply = send_envelope(&mut ws, &env).await;
     match reply.outcome {
-        ForwardReply::RpcResponse(Some(frame)) => {
-            let v: Value = serde_json::from_str(&frame).unwrap();
-            assert!(v.get("result").is_some(), "expected result, got {frame}");
+        ForwardReply::RpcResponse(Some(v)) => {
+            assert!(v.get("result").is_some(), "expected result, got {v}");
         }
         other => panic!("expected RpcResponse, got {other:?}"),
     }
@@ -633,12 +632,11 @@ async fn is_tcp_clamped_to_true_on_forwarded_calls() {
     let mut ws = connect_forward_ws(int_port, &mtls, "peer-a").await;
     let reply = send_envelope(&mut ws, &env).await;
     match reply.outcome {
-        ForwardReply::RpcResponse(Some(frame)) => {
-            let v: Value = serde_json::from_str(&frame).unwrap();
+        ForwardReply::RpcResponse(Some(v)) => {
             assert_eq!(
                 v["error"]["code"],
                 json!(-32001),
-                "local-only pairing.getInfo must be refused with -32001 when is_tcp is clamped: {frame}"
+                "local-only pairing.getInfo must be refused with -32001 when is_tcp is clamped: {v}"
             );
         }
         other => panic!("expected -32001 RpcResponse, got {other:?}"),
