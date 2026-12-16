@@ -44,11 +44,12 @@ use intentd_server::serve::{
     serve_replica, try_serve_tenant, LeaseTiming, Reclaim, ServedReplica, ServedTenant, Serving,
 };
 use intentd_server::{
-    claim_wait_from_env, forwarding_from_env, handoff_from_env, install_nats, instance_id,
-    internal_addr_from_env, is_fatal, nats_from_env, replica_from_env, request_writes_from_env,
-    tenants_from_env, wait_for_lease, StopMode, CLAIM_POLL, CLAIM_WAIT_ENV, DEFAULT_TENANT,
-    FENCE_OVERRAN_EXIT, FORWARDING_ENV, HANDOFF_ENV, INSTANCE_ENV, INTERNAL_ADDR_ENV,
-    NATS_CREDS_ENV, NATS_URL_ENV, POSTGRES_URL_ENV, REPLICA_ENV, REQUEST_WRITES_ENV, TENANTS_ENV,
+    claim_wait_from_env, forward_max_inflight_from_env, forwarding_from_env, handoff_from_env,
+    install_nats, instance_id, internal_addr_from_env, is_fatal, nats_from_env, replica_from_env,
+    request_writes_from_env, tenants_from_env, wait_for_lease, StopMode, CLAIM_POLL,
+    CLAIM_WAIT_ENV, DEFAULT_TENANT, FENCE_OVERRAN_EXIT, FORWARDING_ENV, FORWARD_MAX_INFLIGHT_ENV,
+    HANDOFF_ENV, INSTANCE_ENV, INTERNAL_ADDR_ENV, NATS_CREDS_ENV, NATS_URL_ENV,
+    PEER_SERVER_NAME_ENV, POSTGRES_URL_ENV, REPLICA_ENV, REQUEST_WRITES_ENV, TENANTS_ENV,
 };
 
 /// Connections the shared pool keeps; each tenant writes through it.
@@ -233,8 +234,17 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
         );
     }
     let forwarding = forwarding_from_env(std::env::var(FORWARDING_ENV).ok().as_deref())?;
+    let forward_max_inflight =
+        forward_max_inflight_from_env(std::env::var(FORWARD_MAX_INFLIGHT_ENV).ok().as_deref())?;
+    let peer_server_name = std::env::var(PEER_SERVER_NAME_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     if forwarding {
-        tracing::info!("{FORWARDING_ENV} is on: /internal/forward peer mux is mounted");
+        tracing::info!(
+            max_inflight = forward_max_inflight,
+            "{FORWARDING_ENV} is on: /internal/forward peer mux and replica unary forwarding are enabled"
+        );
     }
     // Read once, before anything connects: a bad value claims nothing.
     let nats = nats_from_env(
@@ -431,6 +441,10 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
             &replicas,
             &data_dir,
             default_tenant,
+            &instance,
+            forwarding,
+            forward_max_inflight,
+            peer_server_name.clone(),
         )
         .await
         {
@@ -716,6 +730,7 @@ fn watch(tenant: &mut ServedTenant, stopped: &tokio::sync::mpsc::UnboundedSender
 /// Start the shared multi-tenant client listener and mount every opened
 /// tenant (owners and replicas).
 #[cfg(unix)]
+#[expect(clippy::too_many_arguments)]
 async fn start_multi_tenant_listener(
     pool: &intent_store::postgres::PgPool,
     keyring: &SecretKeyring,
@@ -723,10 +738,41 @@ async fn start_multi_tenant_listener(
     replicas: &[ServedReplica],
     data_dir: &std::path::Path,
     default_tenant: Option<String>,
+    instance: &str,
+    forwarding: bool,
+    forward_max_inflight: usize,
+    peer_server_name: Option<String>,
 ) -> Result<intentd_server::listen::MultiTenantListener, String> {
     let var = |name: &str| std::env::var(name).ok();
     let config =
         intentd_server::listen::MultiTenantListenConfig::from_env(var, data_dir, default_tenant)?;
+    let peer_pool = if forwarding {
+        let internal = config.internal.as_ref().ok_or_else(|| {
+            format!(
+                "{FORWARDING_ENV}=1 requires internal mTLS ({}, {}, {}, {})",
+                intentd_server::listen::INTERNAL_PORT_ENV,
+                intentd_server::listen::INTERNAL_CERT_ENV,
+                intentd_server::listen::INTERNAL_KEY_ENV,
+                intentd_server::listen::INTERNAL_CA_ENV,
+            )
+        })?;
+        let ca = internal
+            .peer_ca_pem
+            .as_deref()
+            .unwrap_or(&internal.client_ca_pem);
+        let pool_cfg = intentd_server::forward::PeerPoolConfig::from_pem(
+            instance.to_owned(),
+            &internal.server_cert_pem,
+            &internal.server_key_pem,
+            ca,
+            peer_server_name,
+        )?;
+        Some(Arc::new(intentd_server::forward::PeerLinkPool::new(
+            pool_cfg,
+        )))
+    } else {
+        None
+    };
     let listener = intentd_server::listen::MultiTenantListener::start(config).await?;
     let validator_pool = pool.clone();
     listener.set_peer_instance_validator(Arc::new(move |peer_instance| {
@@ -746,7 +792,34 @@ async fn start_multi_tenant_listener(
         }
     }
     for replica in replicas {
-        if let Err(error) = mount_replica(pool, keyring, &listener, replica).await {
+        let forwarder = peer_pool.as_ref().map(|peer_pool| {
+            let lookup_pool = pool.clone();
+            let lookup: intentd_server::forward::HolderLookupFn = Arc::new(move |tenant_id| {
+                let pool = lookup_pool.clone();
+                Box::pin(async move {
+                    let tid = intent_store::postgres::TenantId::new(&tenant_id)
+                        .map_err(|e| e.to_string())?;
+                    let info = intent_store::postgres::live_tenant_holder_process(&pool, tid)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(info.map(|p| intentd_server::forward::PeerTarget {
+                        instance_id: p.instance_id,
+                        internal_addr: p.internal_addr,
+                    }))
+                })
+            });
+            Arc::new(intentd_server::forward::ServerForwarder::with_limits(
+                replica.tenant().to_owned(),
+                instance.to_owned(),
+                peer_pool.clone(),
+                lookup,
+                forward_max_inflight,
+                intentd_server::forward::DEFAULT_FORWARD_TIMEOUT,
+                intentd_server::forward::DEFAULT_HOLDER_GAP_GRACE,
+                intentd_server::forward::DEFAULT_HOLDER_GAP_POLL,
+            )) as Arc<dyn intent_transport::ReplicaForwarder>
+        });
+        if let Err(error) = mount_replica(pool, keyring, &listener, replica, forwarder).await {
             listener.stop().await;
             return Err(error);
         }
@@ -807,18 +880,23 @@ async fn mount_replica(
     keyring: &SecretKeyring,
     listener: &intentd_server::listen::MultiTenantListener,
     replica: &ServedReplica,
+    forwarder: Option<Arc<dyn intent_transport::ReplicaForwarder>>,
 ) -> Result<(), String> {
     let router_fingerprint =
         resolve_router_fingerprint(pool, keyring, listener, replica.tenant()).await?;
     listener
-        .mount_tenant(intentd_server::listen::TenantMount {
-            tenant: replica.tenant(),
-            services: replica.services(),
-            bus: replica.bus(),
-            reverse: replica.reverse().clone(),
-            connections: replica.connections(),
-            router_fingerprint,
-        })
+        .mount_tenant_with(
+            intentd_server::listen::TenantMount {
+                tenant: replica.tenant(),
+                services: replica.services(),
+                bus: replica.bus(),
+                reverse: replica.reverse().clone(),
+                connections: replica.connections(),
+                router_fingerprint,
+            },
+            None,
+            forwarder,
+        )
         .await
         .map_err(|e| format!("tenant {}: client listener: {e}", replica.tenant()))
 }

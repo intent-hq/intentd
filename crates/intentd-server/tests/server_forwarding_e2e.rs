@@ -1,0 +1,1515 @@
+//! End-to-end and contract tests for PR 1b: replica unary forwarding,
+//! `ServerForwarder`, pooled `/internal/forward` mux, error contract (§13.4),
+//! pre-dispatch `NotHolder` single retry vs post-dispatch `HolderChanged` (§13.3),
+//! holder crash without retry, forward concurrency cap, `ParentConnDropped`,
+//! Postgres two-process forwarding + holder-gap + credential/membership revocation,
+//! and per-call credential-check cost benchmark (§13.5).
+
+#![cfg(unix)]
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::{SinkExt as _, StreamExt as _};
+use intent_app::tenant::ClientConnections;
+use intent_core::tenant_fence::TenantFence;
+use intent_core::WorkspaceApi as _;
+use intent_services::{EventBus, Services};
+use intent_transport::http_head::{parse_upgrade_head, read_request_head};
+use intent_transport::{
+    build_mtls_server_tls_config, PrimaryReverseRegistry, SecretTokenStore, TokenStore as _,
+};
+use intentd_server::forward::{
+    ForwardEnvelope, ForwardKind, ForwardReply, ForwardReplyFrame, HolderLookupFn, PeerLinkPool,
+    PeerPoolConfig, PeerTarget, ServerForwarder, MAX_PEER_FRAME_BYTES,
+};
+use intentd_server::listen::{
+    InternalMtlsConfig, ListenConfig, MultiTenantListenConfig, MultiTenantListener,
+    PublicRouterConfig, TenantMount,
+};
+use intentd_test_support::mtls::{generate_mtls_bundle, try_connect_tls_client, MtlsBundle};
+use serde_json::{json, Value};
+use tokio::io::AsyncWriteExt as _;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, Notify};
+use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::client_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HOST};
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{Message, Role, WebSocketConfig};
+use tokio_tungstenite::WebSocketStream;
+
+async fn sqlite_tenant(
+    dir: &Path,
+    name: &str,
+) -> (Services, EventBus, Arc<PrimaryReverseRegistry>) {
+    let root = dir.join(name);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = intent_store::Store::open(&root.join("db.sqlite"))
+        .await
+        .unwrap();
+    let bus = EventBus::new(store.clone());
+    let reverse = Arc::new(PrimaryReverseRegistry::new());
+    let services = Services::new_isolated(store)
+        .with_event_bus(bus.clone())
+        .with_reverse_dispatch(reverse.clone())
+        .with_workspaces_root(root.join("workspaces"));
+    (services, bus, reverse)
+}
+
+fn listen_config(
+    dir: &Path,
+    mtls: &MtlsBundle,
+    forwarding_enabled: bool,
+) -> MultiTenantListenConfig {
+    MultiTenantListenConfig {
+        listen: ListenConfig {
+            socket_path: dir.join("server.sock"),
+            bind_addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ws_port: 0,
+            tls_dir: dir.join("tls"),
+            insecure: false,
+        },
+        router: PublicRouterConfig {
+            domain: Some("intent.test".to_owned()),
+            port: None,
+            public_hosts: Vec::new(),
+            default_tenant: None,
+        },
+        internal: Some(InternalMtlsConfig {
+            bind_addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            port: 0,
+            server_cert_pem: mtls.server_cert.clone(),
+            server_key_pem: mtls.server_key.clone(),
+            client_ca_pem: mtls.ca.clone(),
+            peer_ca_pem: None,
+        }),
+        forwarding_enabled,
+    }
+}
+
+fn owner_token(svc: &Services) -> String {
+    SecretTokenStore::new(svc.secret_source())
+        .load_token()
+        .expect("tenant owner token created on mount")
+}
+
+async fn connect_client_wss(
+    port: u16,
+    tenant_host: &str,
+    token: &str,
+    extra_headers: &[(&str, &str)],
+) -> WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let (tls, _) = try_connect_tls_client(port, tenant_host).await.unwrap();
+    let uri = format!("ws://{tenant_host}/ws");
+    let mut req = uri.into_client_request().unwrap();
+    req.headers_mut()
+        .insert(HOST, HeaderValue::from_str(tenant_host).unwrap());
+    req.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+    );
+    for (k, v) in extra_headers {
+        req.headers_mut().insert(
+            tokio_tungstenite::tungstenite::http::header::HeaderName::from_bytes(k.as_bytes())
+                .unwrap(),
+            HeaderValue::from_str(v).unwrap(),
+        );
+    }
+    let (ws, _) = client_async(req, tls).await.expect("client WSS upgrade");
+    ws
+}
+
+async fn rpc_call(
+    ws: &mut WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    let frame = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    })
+    .to_string();
+    ws.send(Message::Text(frame.into())).await.unwrap();
+    loop {
+        match ws.next().await.expect("ws frame").unwrap() {
+            Message::Text(text) => {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                if v.get("id") == Some(&json!(id)) {
+                    return v;
+                }
+            }
+            Message::Ping(p) => {
+                ws.send(Message::Pong(p)).await.unwrap();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Scripted mTLS `/internal/forward` peer server for deterministic fault injection
+/// (mid-flight crash, slow/hung holder, `HolderChanged`, `Cancel`, `ParentConnDropped`).
+enum MockPeerAction {
+    /// Reply with an explicit `ForwardReply`.
+    Reply(ForwardReply),
+    /// Drop the TCP connection immediately after receiving the envelope (mid-flight crash).
+    CrashAfterReceive,
+    /// Park forever until notified or cancelled (for timeout, cap, and `ParentConnDropped` tests).
+    Hold(Arc<Notify>),
+}
+
+async fn spawn_scripted_peer(
+    mtls: &MtlsBundle,
+    action: Arc<dyn Fn(ForwardEnvelope) -> MockPeerAction + Send + Sync>,
+    seen_envelopes: Arc<Mutex<Vec<ForwardEnvelope>>>,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    let tls_cfg =
+        build_mtls_server_tls_config(&mtls.server_cert, &mtls.server_key, &mtls.ca).unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let action = action.clone();
+            let seen = seen_envelopes.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let Ok(raw) = read_request_head(&mut tls).await else {
+                    return;
+                };
+                let Some(head) = parse_upgrade_head(&raw) else {
+                    return;
+                };
+                let Some(key) = head.ws_key.as_deref() else {
+                    return;
+                };
+                let accept = derive_accept_key(key.as_bytes());
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                if tls.write_all(resp.as_bytes()).await.is_err() {
+                    return;
+                }
+                let mut cfg = WebSocketConfig::default();
+                cfg.max_message_size = Some(MAX_PEER_FRAME_BYTES);
+                cfg.max_frame_size = Some(MAX_PEER_FRAME_BYTES);
+                let ws = WebSocketStream::from_raw_socket(tls, Role::Server, Some(cfg)).await;
+                let (mut sink, mut stream) = ws.split();
+                let (out_tx, mut out_rx) = mpsc::channel::<ForwardReplyFrame>(64);
+
+                loop {
+                    tokio::select! {
+                        Some(reply) = out_rx.recv() => {
+                            let text = serde_json::to_string(&reply).unwrap();
+                            if sink.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        incoming = stream.next() => match incoming {
+                            Some(Ok(Message::Text(text))) => {
+                                let Ok(env) = serde_json::from_str::<ForwardEnvelope>(&text) else {
+                                    break;
+                                };
+                                seen.lock().unwrap().push(env.clone());
+                                if env.kind != ForwardKind::Unary {
+                                    continue;
+                                }
+                                let sid = env.stream_id;
+                                match action(env) {
+                                    MockPeerAction::Reply(outcome) => {
+                                        let _ = out_tx
+                                            .send(ForwardReplyFrame {
+                                                stream_id: sid,
+                                                outcome,
+                                            })
+                                            .await;
+                                    }
+                                    MockPeerAction::CrashAfterReceive => {
+                                        // Drop the socket immediately without sending a reply.
+                                        break;
+                                    }
+                                    MockPeerAction::Hold(notify) => {
+                                        let out_tx = out_tx.clone();
+                                        tokio::spawn(async move {
+                                            notify.notified().await;
+                                            let _ = out_tx
+                                                .send(ForwardReplyFrame {
+                                                    stream_id: sid,
+                                                    outcome: ForwardReply::RpcResponse(Some(json!({
+                                                        "jsonrpc": "2.0",
+                                                        "id": sid,
+                                                        "result": { "ok": true }
+                                                    }))),
+                                                })
+                                                .await;
+                                        });
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Ping(p))) => {
+                                let _ = sink.send(Message::Pong(p)).await;
+                            }
+                            Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                            _ => {}
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (port, task)
+}
+
+fn make_peer_pool(instance_id: &str, mtls: &MtlsBundle) -> Arc<PeerLinkPool> {
+    let cfg = PeerPoolConfig::from_pem(
+        instance_id.to_owned(),
+        &mtls.server_cert,
+        &mtls.server_key,
+        &mtls.ca,
+        Some("localhost".to_owned()),
+    )
+    .unwrap();
+    Arc::new(PeerLinkPool::new(cfg))
+}
+
+/// Client cannot inject caller context via JSON-RPC `params` or HTTP `X-Intent-*`
+/// headers on public WS: forwarded envelope carries ONLY the connection-bound
+/// caller and clamped `is_tcp: true`.
+#[tokio::test]
+async fn client_cannot_inject_caller_context_via_params_or_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let seen = Arc::new(Mutex::new(Vec::<ForwardEnvelope>::new()));
+    let (peer_port, peer_task) = spawn_scripted_peer(
+        &mtls,
+        Arc::new(|env| {
+            MockPeerAction::Reply(ForwardReply::RpcResponse(Some(json!({
+                "jsonrpc": "2.0",
+                "id": env.rpc_id,
+                "result": { "forwarded": true }
+            }))))
+        }),
+        seen.clone(),
+    )
+    .await;
+
+    let replica_listener = MultiTenantListener::start(listen_config(dir.path(), &mtls, true))
+        .await
+        .unwrap();
+    let (svc, bus, rev) = sqlite_tenant(dir.path(), "alpha").await;
+    // Seed owner token so replica can authenticate the client.
+    let token = intent_transport::get_or_create_token(&intent_transport::AsyncTokenStore::new(
+        Arc::new(SecretTokenStore::new(svc.secret_source())),
+    ))
+    .await
+    .unwrap();
+    let primary_id = svc.primary_principal_id().await.unwrap();
+
+    let (_tx, rx) = tokio::sync::watch::channel(Some("holder-1".to_owned()));
+    let replica_svc = svc.with_replica(intent_services::replica::ReplicaState::new(rx));
+    let conn = ClientConnections::default();
+
+    let pool = make_peer_pool("replica-1", &mtls);
+    let lookup: HolderLookupFn = Arc::new(move |_| {
+        Box::pin(async move {
+            Ok(Some(PeerTarget {
+                instance_id: "holder-1".to_owned(),
+                internal_addr: format!("127.0.0.1:{peer_port}"),
+            }))
+        })
+    });
+    let forwarder = Arc::new(ServerForwarder::new(
+        "alpha".to_owned(),
+        "replica-1".to_owned(),
+        pool,
+        lookup,
+    ));
+
+    replica_listener
+        .mount_tenant_with(
+            TenantMount {
+                tenant: "alpha",
+                services: &replica_svc,
+                bus: &bus,
+                reverse: rev,
+                connections: &conn,
+                router_fingerprint: None,
+            },
+            None,
+            Some(forwarder),
+        )
+        .await
+        .unwrap();
+
+    let mut ws = connect_client_wss(
+        replica_listener.ws_port(),
+        "alpha.intent.test",
+        &token,
+        &[
+            ("X-Intent-Tenant", "victim-tenant"),
+            ("X-Forwarded-For", "203.0.113.99"),
+        ],
+    )
+    .await;
+
+    let resp = rpc_call(
+        &mut ws,
+        1,
+        "agent.list",
+        json!({
+            "caller": { "hostRole": "owner", "principalId": "forged-principal" },
+            "principalId": "forged-principal",
+            "isTcp": false,
+            "tenantId": "victim-tenant"
+        }),
+    )
+    .await;
+    assert_eq!(resp["result"]["forwarded"], json!(true));
+
+    {
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let env = &captured[0];
+        assert_eq!(
+            env.tenant_id, "alpha",
+            "public X-Intent-Tenant must be ignored"
+        );
+        assert_eq!(
+            env.client_ip,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "public X-Forwarded-For must be ignored"
+        );
+        assert!(env.is_tcp, "WSS client must always have is_tcp=true");
+        assert_eq!(
+            env.caller.principal_id(),
+            Some(&primary_id),
+            "caller principal must come from admission, never params"
+        );
+    }
+
+    peer_task.abort();
+    replica_listener.stop().await;
+}
+
+/// §13.3: Pre-dispatch `NotHolder` triggers a single retry against the newly
+/// resolved holder; post-dispatch `HolderChanged` NEVER retries and returns
+/// `retryable: false, outcome: "unknown"`.
+#[tokio::test]
+async fn pre_dispatch_not_holder_retries_once_and_post_dispatch_holder_changed_does_not_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+
+    // Holder 1 (fenced pre-dispatch -> NotHolder) and Holder 2 (healthy).
+    let dir_h1 = tempfile::tempdir().unwrap();
+    let dir_h2 = tempfile::tempdir().unwrap();
+    let h1 = MultiTenantListener::start(listen_config(dir_h1.path(), &mtls, true))
+        .await
+        .unwrap();
+    let h2 = MultiTenantListener::start(listen_config(dir_h2.path(), &mtls, true))
+        .await
+        .unwrap();
+
+    let (svc_h1, bus_h1, rev_h1) = sqlite_tenant(dir_h1.path(), "alpha").await;
+    let (svc_h2, bus_h2, rev_h2) = sqlite_tenant(dir_h2.path(), "alpha").await;
+    let conn_h1 = ClientConnections::default();
+    let conn_h2 = ClientConnections::default();
+    let fence_h1 = TenantFence::new();
+    fence_h1.fire("handed off");
+
+    h1.mount_tenant_with_fence(
+        TenantMount {
+            tenant: "alpha",
+            services: &svc_h1,
+            bus: &bus_h1,
+            reverse: rev_h1,
+            connections: &conn_h1,
+            router_fingerprint: None,
+        },
+        Some(fence_h1),
+    )
+    .await
+    .unwrap();
+    h2.mount_tenant(TenantMount {
+        tenant: "alpha",
+        services: &svc_h2,
+        bus: &bus_h2,
+        reverse: rev_h2,
+        connections: &conn_h2,
+        router_fingerprint: None,
+    })
+    .await
+    .unwrap();
+
+    // Replica shares H2's owner token & primary principal so H2 verifies it.
+    let token_h2 = owner_token(&svc_h2);
+    let primary_h2 = svc_h2.primary_principal_id().await.unwrap();
+    let h1_port = h1.internal_port().unwrap();
+    let h2_port = h2.internal_port().unwrap();
+
+    let lookup_calls = Arc::new(AtomicUsize::new(0));
+    let lookup_calls_clone = lookup_calls.clone();
+    let lookup: HolderLookupFn = Arc::new(move |_| {
+        let n = lookup_calls_clone.fetch_add(1, Ordering::SeqCst);
+        let target = if n == 0 {
+            PeerTarget {
+                instance_id: "holder-1".to_owned(),
+                internal_addr: format!("127.0.0.1:{h1_port}"),
+            }
+        } else {
+            PeerTarget {
+                instance_id: "holder-2".to_owned(),
+                internal_addr: format!("127.0.0.1:{h2_port}"),
+            }
+        };
+        Box::pin(async move { Ok(Some(target)) })
+    });
+
+    let pool = make_peer_pool("replica-1", &mtls);
+    let forwarder = ServerForwarder::new("alpha".to_owned(), "replica-1".to_owned(), pool, lookup);
+
+    // Direct forward_unary call using H2's LegacyOwner credential:
+    // attempt 0 hits fenced H1 -> NotHolder -> invalidates cache -> attempt 1 hits H2 -> succeeds!
+    let token_store = intent_transport::AsyncTokenStore::new(Arc::new(SecretTokenStore::new(
+        svc_h2.secret_source(),
+    )));
+    let req = intent_transport::ForwardUnaryRequest {
+        parent_conn_id: 1,
+        raw_request: String::new(),
+        method: "system.capabilities".to_owned(),
+        params: json!({}),
+        rpc_id: Some(json!(42)),
+        caller: Some(intent_core::Caller::Wire {
+            principal_id: primary_h2.clone(),
+            host_role: intent_core::HostRole::Owner,
+        }),
+        credential: Some(intent_core::caller::WireCredential::Legacy {
+            principal_id: primary_h2.clone(),
+            authority: token_store.legacy_authority(token_h2.clone()),
+        }),
+        desktop: None,
+        client_id: None,
+        is_tcp: true,
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+    let outcome = intent_transport::ReplicaForwarder::forward_unary(&forwarder, req).await;
+    assert_eq!(
+        lookup_calls.load(Ordering::SeqCst),
+        2,
+        "NotHolder must trigger exactly one fresh lookup retry"
+    );
+    match outcome {
+        intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+            let v: Value = serde_json::from_str(&frame).unwrap();
+            assert!(
+                v.get("result").is_some(),
+                "retry on H2 must succeed: {frame}"
+            );
+        }
+        other => panic!("expected success after single NotHolder retry, got {other:?}"),
+    }
+
+    // Part B: Post-dispatch `HolderChanged` must NEVER retry and must return
+    // `retryable: false, outcome: "unknown"`.
+    let seen = Arc::new(Mutex::new(Vec::<ForwardEnvelope>::new()));
+    let (changed_port, hc_task) = spawn_scripted_peer(
+        &mtls,
+        Arc::new(|_| MockPeerAction::Reply(ForwardReply::HolderChanged)),
+        seen.clone(),
+    )
+    .await;
+    let hc_lookup: HolderLookupFn = Arc::new(move |_| {
+        Box::pin(async move {
+            Ok(Some(PeerTarget {
+                instance_id: "holder-hc".to_owned(),
+                internal_addr: format!("127.0.0.1:{changed_port}"),
+            }))
+        })
+    });
+    let hc_forwarder = ServerForwarder::new(
+        "alpha".to_owned(),
+        "replica-1".to_owned(),
+        make_peer_pool("replica-1", &mtls),
+        hc_lookup,
+    );
+    let req2 = intent_transport::ForwardUnaryRequest {
+        parent_conn_id: 1,
+        raw_request: String::new(),
+        method: "agent.list".to_owned(),
+        params: json!({}),
+        rpc_id: Some(json!(43)),
+        caller: Some(intent_core::Caller::Wire {
+            principal_id: primary_h2.clone(),
+            host_role: intent_core::HostRole::Owner,
+        }),
+        credential: Some(intent_core::caller::WireCredential::Legacy {
+            principal_id: primary_h2,
+            authority: token_store.legacy_authority(token_h2),
+        }),
+        desktop: None,
+        client_id: None,
+        is_tcp: true,
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+    let outcome2 = intent_transport::ReplicaForwarder::forward_unary(&hc_forwarder, req2).await;
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "HolderChanged must NEVER retry"
+    );
+    match outcome2 {
+        intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+            let v: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(v["error"]["code"], json!(-32603));
+            assert_eq!(v["error"]["data"]["code"], json!("holder-changed"));
+            assert_eq!(v["error"]["data"]["retryable"], json!(false));
+            assert_eq!(v["error"]["data"]["outcome"], json!("unknown"));
+        }
+        other => panic!("expected holder-changed error, got {other:?}"),
+    }
+
+    hc_task.abort();
+    h1.stop().await;
+    h2.stop().await;
+    drop(dir);
+}
+
+/// §11 & §13.4: Holder crash mid-unary (peer socket drops after send) returns
+/// `-32603 { code: "holder-changed", retryable: false, outcome: "unknown" }`
+/// and NEVER retries.
+#[tokio::test]
+async fn holder_crash_mid_unary_returns_holder_changed_without_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let seen = Arc::new(Mutex::new(Vec::<ForwardEnvelope>::new()));
+    let (peer_port, peer_task) = spawn_scripted_peer(
+        &mtls,
+        Arc::new(|_| MockPeerAction::CrashAfterReceive),
+        seen.clone(),
+    )
+    .await;
+
+    let (svc, _, _) = sqlite_tenant(dir.path(), "alpha").await;
+    let token_store = intent_transport::AsyncTokenStore::new(Arc::new(SecretTokenStore::new(
+        svc.secret_source(),
+    )));
+    let token = intent_transport::get_or_create_token(&token_store)
+        .await
+        .unwrap();
+    let primary_id = svc.primary_principal_id().await.unwrap();
+
+    let lookup: HolderLookupFn = Arc::new(move |_| {
+        Box::pin(async move {
+            Ok(Some(PeerTarget {
+                instance_id: "holder-crash".to_owned(),
+                internal_addr: format!("127.0.0.1:{peer_port}"),
+            }))
+        })
+    });
+    let forwarder = ServerForwarder::new(
+        "alpha".to_owned(),
+        "replica-1".to_owned(),
+        make_peer_pool("replica-1", &mtls),
+        lookup,
+    );
+
+    let req = intent_transport::ForwardUnaryRequest {
+        parent_conn_id: 1,
+        raw_request: String::new(),
+        method: "system.capabilities".to_owned(),
+        params: json!({}),
+        rpc_id: Some(json!(7)),
+        caller: Some(intent_core::Caller::Wire {
+            principal_id: primary_id.clone(),
+            host_role: intent_core::HostRole::Owner,
+        }),
+        credential: Some(intent_core::caller::WireCredential::Legacy {
+            principal_id: primary_id,
+            authority: token_store.legacy_authority(token),
+        }),
+        desktop: None,
+        client_id: None,
+        is_tcp: true,
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+    let outcome = intent_transport::ReplicaForwarder::forward_unary(&forwarder, req).await;
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "mid-unary crash must NEVER auto-retry"
+    );
+    match outcome {
+        intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+            let v: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(v["error"]["code"], json!(-32603));
+            assert_eq!(v["error"]["data"]["code"], json!("holder-changed"));
+            assert_eq!(v["error"]["data"]["retryable"], json!(false));
+            assert_eq!(v["error"]["data"]["outcome"], json!("unknown"));
+        }
+        other => panic!("expected holder-changed, got {other:?}"),
+    }
+    peer_task.abort();
+}
+
+/// §13.4: Timeout before send keeps `retryable: true`; timeout after send
+/// returns `retryable: false, outcome: "unknown"` and sends `ForwardKind::Cancel`.
+#[tokio::test]
+async fn forward_timeout_before_send_is_retryable_and_after_send_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let (svc, _, _) = sqlite_tenant(dir.path(), "alpha").await;
+    let token_store = intent_transport::AsyncTokenStore::new(Arc::new(SecretTokenStore::new(
+        svc.secret_source(),
+    )));
+    let token = intent_transport::get_or_create_token(&token_store)
+        .await
+        .unwrap();
+    let primary_id = svc.primary_principal_id().await.unwrap();
+
+    // 1. Pre-send timeout (no holder appears before short call deadline < grace).
+    let none_lookup: HolderLookupFn = Arc::new(|_| Box::pin(async { Ok(None) }));
+    let pre_fwd = ServerForwarder::with_limits(
+        "alpha".to_owned(),
+        "replica-1".to_owned(),
+        make_peer_pool("replica-1", &mtls),
+        none_lookup,
+        16,
+        Duration::from_millis(80), // call timeout
+        Duration::from_secs(2),    // grace > timeout
+        Duration::from_millis(20),
+    );
+    let make_req = |id: u64| intent_transport::ForwardUnaryRequest {
+        parent_conn_id: 1,
+        raw_request: String::new(),
+        method: "agent.list".to_owned(),
+        params: json!({}),
+        rpc_id: Some(json!(id)),
+        caller: Some(intent_core::Caller::Wire {
+            principal_id: primary_id.clone(),
+            host_role: intent_core::HostRole::Owner,
+        }),
+        credential: Some(intent_core::caller::WireCredential::Legacy {
+            principal_id: primary_id.clone(),
+            authority: token_store.legacy_authority(token.clone()),
+        }),
+        desktop: None,
+        client_id: None,
+        is_tcp: true,
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+    match intent_transport::ReplicaForwarder::forward_unary(&pre_fwd, make_req(1)).await {
+        intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+            let v: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(v["error"]["code"], json!(-32603));
+            assert_eq!(v["error"]["data"]["code"], json!("forward-timeout"));
+            assert_eq!(v["error"]["data"]["retryable"], json!(true));
+            assert!(
+                v["error"]["data"].get("outcome").is_none(),
+                "pre-send timeout must not be marked outcome: unknown"
+            );
+        }
+        other => panic!("expected pre-send forward-timeout, got {other:?}"),
+    }
+
+    // 2. Post-send timeout (warm link first, then peer holds without replying)
+    //    -> retryable: false, outcome: "unknown" + Cancel.
+    let hold = Arc::new(Notify::new());
+    let seen = Arc::new(Mutex::new(Vec::<ForwardEnvelope>::new()));
+    let hold_clone = hold.clone();
+    let (peer_port, peer_task) = spawn_scripted_peer(
+        &mtls,
+        Arc::new(move |env| {
+            if env.rpc_id == Some(json!(2)) {
+                MockPeerAction::Reply(ForwardReply::RpcResponse(Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "result": { "warm": true }
+                }))))
+            } else {
+                MockPeerAction::Hold(hold_clone.clone())
+            }
+        }),
+        seen.clone(),
+    )
+    .await;
+    let post_lookup: HolderLookupFn = Arc::new(move |_| {
+        Box::pin(async move {
+            Ok(Some(PeerTarget {
+                instance_id: "holder-slow".to_owned(),
+                internal_addr: format!("127.0.0.1:{peer_port}"),
+            }))
+        })
+    });
+    let post_fwd = ServerForwarder::with_limits(
+        "alpha".to_owned(),
+        "replica-1".to_owned(),
+        make_peer_pool("replica-1", &mtls),
+        post_lookup,
+        16,
+        Duration::from_millis(1500),
+        Duration::from_secs(2),
+        Duration::from_millis(20),
+    );
+    // Warm the pooled mTLS link so call #3 sends immediately without racing
+    // the call timeout against TLS/WS handshake under heavy CPU/stall load.
+    match intent_transport::ReplicaForwarder::forward_unary(&post_fwd, make_req(2)).await {
+        intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+            let v: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(v["result"]["warm"], json!(true));
+        }
+        other => panic!("expected warm-up reply, got {other:?}"),
+    }
+    match intent_transport::ReplicaForwarder::forward_unary(&post_fwd, make_req(3)).await {
+        intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+            let v: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(v["error"]["code"], json!(-32603));
+            assert_eq!(v["error"]["data"]["code"], json!("forward-timeout"));
+            assert_eq!(v["error"]["data"]["retryable"], json!(false));
+            assert_eq!(v["error"]["data"]["outcome"], json!("unknown"));
+        }
+        other => panic!("expected post-send forward-timeout, got {other:?}"),
+    }
+    // Confirm Cancel frame arrived at the peer.
+    let cancel_seen = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        async {
+            loop {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.kind == ForwardKind::Cancel)
+                {
+                    return true;
+                }
+                // timing-guard: poll scripted peer envelope buffer inside test_timeout
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .unwrap_or(false);
+    assert!(
+        cancel_seen,
+        "post-send timeout must send ForwardKind::Cancel"
+    );
+    peer_task.abort();
+}
+
+/// Forward concurrency cap returns `-32011 Server overloaded` without blocking
+/// local replica reads on the same WebSocket, and dropping the client WS emits
+/// `ForwardKind::ParentConnDropped` to the peer.
+#[tokio::test]
+async fn forward_concurrency_cap_and_parent_conn_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let hold = Arc::new(Notify::new());
+    let hold_clone = hold.clone();
+    let seen = Arc::new(Mutex::new(Vec::<ForwardEnvelope>::new()));
+    let (peer_port, peer_task) = spawn_scripted_peer(
+        &mtls,
+        Arc::new(move |_| MockPeerAction::Hold(hold_clone.clone())),
+        seen.clone(),
+    )
+    .await;
+
+    let replica_listener = MultiTenantListener::start(listen_config(dir.path(), &mtls, true))
+        .await
+        .unwrap();
+    let (svc, bus, rev) = sqlite_tenant(dir.path(), "alpha").await;
+    let token = intent_transport::get_or_create_token(&intent_transport::AsyncTokenStore::new(
+        Arc::new(SecretTokenStore::new(svc.secret_source())),
+    ))
+    .await
+    .unwrap();
+    let (_tx, rx) = tokio::sync::watch::channel(Some("holder-1".to_owned()));
+    let replica_svc = svc.with_replica(intent_services::replica::ReplicaState::new(rx));
+    let conn = ClientConnections::default();
+
+    let lookup: HolderLookupFn = Arc::new(move |_| {
+        Box::pin(async move {
+            Ok(Some(PeerTarget {
+                instance_id: "holder-1".to_owned(),
+                internal_addr: format!("127.0.0.1:{peer_port}"),
+            }))
+        })
+    });
+    // Cap = 1 in-flight forwarded call.
+    let forwarder = Arc::new(ServerForwarder::with_limits(
+        "alpha".to_owned(),
+        "replica-1".to_owned(),
+        make_peer_pool("replica-1", &mtls),
+        lookup,
+        1,
+        Duration::from_secs(10),
+        Duration::from_secs(2),
+        Duration::from_millis(50),
+    ));
+
+    replica_listener
+        .mount_tenant_with(
+            TenantMount {
+                tenant: "alpha",
+                services: &replica_svc,
+                bus: &bus,
+                reverse: rev,
+                connections: &conn,
+                router_fingerprint: None,
+            },
+            None,
+            Some(forwarder),
+        )
+        .await
+        .unwrap();
+
+    let mut ws =
+        connect_client_wss(replica_listener.ws_port(), "alpha.intent.test", &token, &[]).await;
+
+    // 1. Send first forwarded unary call (occupies the single forward permit).
+    ws.send(Message::Text(
+        json!({"jsonrpc":"2.0","id":1,"method":"agent.list","params":{}})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    // Wait until peer receives envelope #1.
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if !seen.lock().unwrap().is_empty() {
+                    break;
+                }
+                // timing-guard: poll scripted peer envelope buffer inside test_timeout
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("peer receives first forwarded call");
+
+    // 2. Second forwarded call immediately gets -32011 Server overloaded.
+    let overloaded = rpc_call(&mut ws, 2, "agent.list", json!({})).await;
+    assert_eq!(overloaded["error"]["code"], json!(-32011));
+
+    // 3. Local replica read (`system.capabilities`) still succeeds!
+    let local = rpc_call(&mut ws, 3, "system.capabilities", json!({})).await;
+    assert!(
+        local.get("result").is_some(),
+        "local replica read must not be blocked by forward concurrency cap: {local}"
+    );
+
+    // 4. Drop client WS -> peer receives ParentConnDropped.
+    drop(ws);
+    let dropped_seen = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.kind == ForwardKind::ParentConnDropped)
+                {
+                    return true;
+                }
+                // timing-guard: poll scripted peer envelope buffer inside test_timeout
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .unwrap_or(false);
+    assert!(
+        dropped_seen,
+        "dropping client WS on replica must emit ForwardKind::ParentConnDropped"
+    );
+
+    hold.notify_waiters();
+    peer_task.abort();
+    replica_listener.stop().await;
+}
+
+/// When the holder returns `ForwardReply::AuthRevoked` (e.g. credential revoked
+/// between the replica's local check and holder re-check), the replica closes
+/// the client WebSocket with `1008 Policy Violation` and emits no RPC reply.
+#[tokio::test]
+async fn holder_auth_revoked_closes_client_ws_with_1008_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let seen = Arc::new(Mutex::new(Vec::<ForwardEnvelope>::new()));
+    let (peer_port, peer_task) = spawn_scripted_peer(
+        &mtls,
+        Arc::new(|_| {
+            MockPeerAction::Reply(ForwardReply::AuthRevoked {
+                reason: "revoked on holder".to_owned(),
+            })
+        }),
+        seen.clone(),
+    )
+    .await;
+
+    let replica_listener = MultiTenantListener::start(listen_config(dir.path(), &mtls, true))
+        .await
+        .unwrap();
+    let (svc, bus, rev) = sqlite_tenant(dir.path(), "alpha").await;
+    let token = intent_transport::get_or_create_token(&intent_transport::AsyncTokenStore::new(
+        Arc::new(SecretTokenStore::new(svc.secret_source())),
+    ))
+    .await
+    .unwrap();
+    let (_tx, rx) = tokio::sync::watch::channel(Some("holder-1".to_owned()));
+    let replica_svc = svc.with_replica(intent_services::replica::ReplicaState::new(rx));
+    let conn = ClientConnections::default();
+
+    let lookup: HolderLookupFn = Arc::new(move |_| {
+        Box::pin(async move {
+            Ok(Some(PeerTarget {
+                instance_id: "holder-1".to_owned(),
+                internal_addr: format!("127.0.0.1:{peer_port}"),
+            }))
+        })
+    });
+    let forwarder = Arc::new(ServerForwarder::with_limits(
+        "alpha".to_owned(),
+        "replica-1".to_owned(),
+        make_peer_pool("replica-1", &mtls),
+        lookup,
+        16,
+        Duration::from_secs(10),
+        Duration::from_secs(2),
+        Duration::from_millis(50),
+    ));
+
+    replica_listener
+        .mount_tenant_with(
+            TenantMount {
+                tenant: "alpha",
+                services: &replica_svc,
+                bus: &bus,
+                reverse: rev,
+                connections: &conn,
+                router_fingerprint: None,
+            },
+            None,
+            Some(forwarder),
+        )
+        .await
+        .unwrap();
+
+    let mut ws =
+        connect_client_wss(replica_listener.ws_port(), "alpha.intent.test", &token, &[]).await;
+    ws.send(Message::Text(
+        json!({"jsonrpc":"2.0","id":1,"method":"agent.list","params":{}})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+
+    let close_code = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while let Some(msg) = ws.next().await {
+                match msg {
+                    Ok(Message::Text(t)) => {
+                        panic!("AuthRevoked must not emit a JSON-RPC reply: {t}")
+                    }
+                    Ok(Message::Close(Some(frame))) => return Some(frame.code),
+                    Ok(Message::Close(None)) => return Some(CloseCode::Normal),
+                    Err(_) => return Some(CloseCode::Abnormal),
+                    _ => {}
+                }
+            }
+            None
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        close_code,
+        Some(CloseCode::Policy),
+        "holder AuthRevoked must close client WS with 1008 Policy Violation"
+    );
+
+    peer_task.abort();
+    replica_listener.stop().await;
+}
+
+#[cfg(feature = "postgres")]
+mod postgres_e2e {
+    use super::*;
+    use intent_core::HostRole;
+    use intent_store::postgres::{
+        connect, live_tenant_holder_process, SecretKeyring, ServerProcessKeeper, TenantId,
+        PROCESS_HEARTBEAT_INTERVAL, PROCESS_HEARTBEAT_TTL,
+    };
+    use intent_store::OrchestratorOnly;
+    use intent_transport::ROUTER_PROTOCOL_VERSION;
+    use intentd_server::serve::{serve_replica, serve_tenant, LeaseTiming};
+
+    fn postgres_url() -> Option<String> {
+        std::env::var("INTENTD_TEST_POSTGRES_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    fn keyring() -> Arc<SecretKeyring> {
+        Arc::new(SecretKeyring::new("test-k1", &[0x5Au8; 32]).unwrap())
+    }
+
+    async fn setup_holder_and_replica(
+        url: &str,
+        tenant: &str,
+        mtls: &MtlsBundle,
+        holder_gap_grace: Duration,
+    ) -> (
+        intent_store::postgres::PgPool,
+        tempfile::TempDir,
+        intentd_server::serve::ServedTenant,
+        intentd_server::serve::ServedReplica,
+        MultiTenantListener,
+        MultiTenantListener,
+        ServerProcessKeeper,
+        ServerProcessKeeper,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = connect(url, 8).await.unwrap();
+        intent_store::postgres::migrate(&pool).await.unwrap();
+        let ring = keyring();
+        let holder_dir = dir.path().join("holder");
+        let replica_dir = dir.path().join("replica");
+        std::fs::create_dir_all(&holder_dir).unwrap();
+        std::fs::create_dir_all(&replica_dir).unwrap();
+
+        let holder_instance = format!("holder-{tenant}");
+        let replica_instance = format!("replica-{tenant}");
+
+        let served = serve_tenant(
+            pool.clone(),
+            tenant,
+            &holder_dir,
+            &holder_instance,
+            LeaseTiming::default(),
+            ring.clone(),
+            OrchestratorOnly::for_tests(),
+        )
+        .await
+        .unwrap();
+
+        let replica = serve_replica(
+            pool.clone(),
+            tenant,
+            &replica_dir,
+            &replica_instance,
+            ring,
+            OrchestratorOnly::for_tests(),
+        )
+        .await
+        .unwrap();
+
+        let holder_listener = MultiTenantListener::start(listen_config(&holder_dir, mtls, true))
+            .await
+            .unwrap();
+        let replica_listener = MultiTenantListener::start(listen_config(&replica_dir, mtls, true))
+            .await
+            .unwrap();
+
+        let val_pool = pool.clone();
+        holder_listener.set_peer_instance_validator(Arc::new(move |inst| {
+            let pool = val_pool.clone();
+            Box::pin(async move {
+                intent_store::postgres::live_server_process(&pool, &inst)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+        }));
+
+        holder_listener
+            .mount_tenant_with_fence(
+                TenantMount {
+                    tenant,
+                    services: served.services(),
+                    bus: served.bus(),
+                    reverse: served.reverse().clone(),
+                    connections: served.connections(),
+                    router_fingerprint: None,
+                },
+                Some(served.fence().clone()),
+            )
+            .await
+            .unwrap();
+
+        let lookup_pool = pool.clone();
+        let lookup: HolderLookupFn = Arc::new(move |tid_str| {
+            let pool = lookup_pool.clone();
+            Box::pin(async move {
+                let tid = TenantId::new(&tid_str).map_err(|e| e.to_string())?;
+                let info = live_tenant_holder_process(&pool, tid)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(info.map(|p| PeerTarget {
+                    instance_id: p.instance_id,
+                    internal_addr: p.internal_addr,
+                }))
+            })
+        });
+        let forwarder = Arc::new(ServerForwarder::with_limits(
+            tenant.to_owned(),
+            replica_instance.clone(),
+            make_peer_pool(&replica_instance, mtls),
+            lookup,
+            64,
+            Duration::from_secs(10),
+            holder_gap_grace,
+            Duration::from_millis(50),
+        ));
+
+        replica_listener
+            .mount_tenant_with(
+                TenantMount {
+                    tenant,
+                    services: replica.services(),
+                    bus: replica.bus(),
+                    reverse: replica.reverse().clone(),
+                    connections: replica.connections(),
+                    router_fingerprint: None,
+                },
+                None,
+                Some(forwarder),
+            )
+            .await
+            .unwrap();
+
+        let holder_keeper = ServerProcessKeeper::register_and_spawn(
+            pool.clone(),
+            &holder_instance,
+            &format!("127.0.0.1:{}", holder_listener.internal_port().unwrap()),
+            ROUTER_PROTOCOL_VERSION,
+            "test-commit",
+            PROCESS_HEARTBEAT_TTL,
+            PROCESS_HEARTBEAT_INTERVAL,
+        )
+        .await
+        .unwrap();
+        let replica_keeper = ServerProcessKeeper::register_and_spawn(
+            pool.clone(),
+            &replica_instance,
+            &format!("127.0.0.1:{}", replica_listener.internal_port().unwrap()),
+            ROUTER_PROTOCOL_VERSION,
+            "test-commit",
+            PROCESS_HEARTBEAT_TTL,
+            PROCESS_HEARTBEAT_INTERVAL,
+        )
+        .await
+        .unwrap();
+
+        (
+            pool,
+            dir,
+            served,
+            replica,
+            holder_listener,
+            replica_listener,
+            holder_keeper,
+            replica_keeper,
+        )
+    }
+
+    /// §11: Forwarded unary call succeeds end-to-end across Postgres holder +
+    /// replica, and a holder gap returns `-32603 { code: "holder-unavailable", retryable: true }`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forwarded_unary_succeeds_and_holder_gap_returns_holder_unavailable() {
+        let Some(url) = postgres_url() else {
+            return;
+        };
+        let mtls = generate_mtls_bundle();
+        let tenant = format!("p1fwd{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let (
+            _pool,
+            _dir,
+            mut served,
+            replica,
+            holder_listener,
+            replica_listener,
+            holder_keeper,
+            replica_keeper,
+        ) = setup_holder_and_replica(&url, &tenant, &mtls, Duration::from_millis(250)).await;
+
+        let token = owner_token(served.services());
+        let host = format!("{tenant}.intent.test");
+        let mut ws = connect_client_wss(replica_listener.ws_port(), &host, &token, &[]).await;
+
+        // 1. Forwarded unary call (`agent.getCreationPreferences`) forwards to holder and succeeds!
+        let resp = rpc_call(&mut ws, 1, "host.executionContext", json!({})).await;
+        assert!(
+            resp.get("result").is_some(),
+            "forwarded unary agent.getCreationPreferences must succeed on replica: {resp}"
+        );
+
+        // 2. Deregister holder's server_process row + stop holder listener to create a holder gap.
+        let _ = holder_keeper.deregister().await;
+        holder_listener.stop().await;
+
+        let gap_resp = rpc_call(&mut ws, 2, "host.executionContext", json!({})).await;
+        assert_eq!(gap_resp["error"]["code"], json!(-32603));
+        assert_eq!(
+            gap_resp["error"]["data"]["code"],
+            json!("holder-unavailable")
+        );
+        assert_eq!(gap_resp["error"]["data"]["retryable"], json!(true));
+
+        drop(ws);
+        let _ = replica_keeper.deregister().await;
+        replica_listener.stop().await;
+        replica.shutdown().await;
+        served.fence().fire("test done");
+        let _ = served.stopped().await;
+    }
+
+    async fn add_member_with_token(
+        store: &intent_store::Store,
+        primary_id: &intent_core::PrincipalId,
+        name: &str,
+        raw_token: &str,
+    ) -> (intent_core::PrincipalId, String) {
+        let ext_id = uuid::Uuid::new_v4().simple().to_string();
+        let pin_identity = intent_core::PrincipalIdentity {
+            provider: intent_core::PrincipalIdentity::GITHUB_PROVIDER.to_owned(),
+            host: intent_core::PrincipalIdentity::GITHUB_HOST.to_owned(),
+            external_user_id: ext_id.clone(),
+        };
+        let invite_id = format!("inv-{ext_id}");
+        let invite = intent_core::HostInvite::new(
+            invite_id.clone(),
+            primary_id.clone(),
+            pin_identity.clone(),
+            format!("user-{ext_id}"),
+            intent_transport::hash_token(&format!("secret-{ext_id}")),
+            None,
+        )
+        .unwrap();
+        store.insert_host_invite(&invite).await.unwrap();
+        let principal_id = intent_core::PrincipalId::from(format!("p-{ext_id}"));
+        let principal = intent_core::Principal {
+            id: principal_id.clone(),
+            display_name: Some(name.to_owned()),
+            avatar_url: None,
+            identity: Some(pin_identity),
+            github_user_id: None,
+            login: Some(format!("user-{ext_id}")),
+            is_primary: false,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        let hash = intent_transport::hash_token(raw_token);
+        let state = store.host_membership_state().await.unwrap();
+        let outcome = store
+            .join_host_by_invite(
+                &invite_id,
+                &principal,
+                intent_store::HostJoinCredential::Proof {
+                    token_hash: &hash,
+                    authorization_generation: state.authorization_generation,
+                },
+            )
+            .await
+            .unwrap();
+        match outcome {
+            intent_store::HostInviteJoinOutcome::Joined { principal, .. } => (principal.id, hash),
+            other => panic!("expected HostInviteJoinOutcome::Joined, got {other:?}"),
+        }
+    }
+
+    /// §11: Revoked credential and removed host member are refused immediately
+    /// at the holder (`AuthRevoked`), closing the client WS with `1008 Policy Violation`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoked_credential_and_removed_member_are_refused_at_holder() {
+        let Some(url) = postgres_url() else {
+            return;
+        };
+        let mtls = generate_mtls_bundle();
+        let tenant = format!("p1rev{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let (
+            _pool,
+            _dir,
+            mut served,
+            replica,
+            holder_listener,
+            replica_listener,
+            holder_keeper,
+            replica_keeper,
+        ) = setup_holder_and_replica(&url, &tenant, &mtls, Duration::from_millis(250)).await;
+
+        let store = served.services().store().clone();
+        let primary_id = served.services().primary_principal_id().await.unwrap();
+        let host = format!("{tenant}.intent.test");
+
+        // Case A: Revoke credential -> holder returns AuthRevoked -> replica closes WS with 1008.
+        let tok_a = format!("member-a-{}", uuid::Uuid::new_v4().simple());
+        let (_pid_a, hash_a) = add_member_with_token(&store, &primary_id, "Member A", &tok_a).await;
+        let mut ws_a = connect_client_wss(replica_listener.ws_port(), &host, &tok_a, &[]).await;
+        let ok_a = rpc_call(&mut ws_a, 1, "host.executionContext", json!({})).await;
+        assert!(
+            ok_a.get("result").is_some(),
+            "member A should succeed before revoke: {ok_a}"
+        );
+
+        store.revoke_principal_credential(&hash_a).await.unwrap();
+        ws_a.send(Message::Text(
+            json!({"jsonrpc":"2.0","id":2,"method":"host.executionContext","params":{}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let closed_a = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            async {
+                while let Some(msg) = ws_a.next().await {
+                    match msg {
+                        Ok(Message::Text(t)) => {
+                            panic!("revoked credential must not receive a JSON-RPC reply: {t}")
+                        }
+                        Ok(Message::Close(Some(frame))) => return Some(frame.code),
+                        Ok(Message::Close(None)) => return Some(CloseCode::Normal),
+                        Err(_) => return Some(CloseCode::Abnormal),
+                        _ => {}
+                    }
+                }
+                None
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(closed_a, Some(CloseCode::Policy | CloseCode::Normal)),
+            "revoked credential must close client WS without executing RPC (got {closed_a:?})"
+        );
+
+        // Case B: Remove host member -> replica/holder closes WS without executing RPC.
+        let tok_b = format!("member-b-{}", uuid::Uuid::new_v4().simple());
+        let (pid_b, _hash_b) = add_member_with_token(&store, &primary_id, "Member B", &tok_b).await;
+        let mut ws_b = connect_client_wss(replica_listener.ws_port(), &host, &tok_b, &[]).await;
+        let ok_b = rpc_call(&mut ws_b, 1, "host.executionContext", json!({})).await;
+        assert!(
+            ok_b.get("result").is_some(),
+            "member B should succeed before removal: {ok_b}"
+        );
+
+        store.remove_host_member(&pid_b).await.unwrap();
+        ws_b.send(Message::Text(
+            json!({"jsonrpc":"2.0","id":2,"method":"host.executionContext","params":{}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let closed_b = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            async {
+                while let Some(msg) = ws_b.next().await {
+                    match msg {
+                        Ok(Message::Text(t)) => {
+                            panic!("removed member must not receive a JSON-RPC reply: {t}")
+                        }
+                        Ok(Message::Close(Some(frame))) => return Some(frame.code),
+                        Ok(Message::Close(None)) => return Some(CloseCode::Normal),
+                        Err(_) => return Some(CloseCode::Abnormal),
+                        _ => {}
+                    }
+                }
+                None
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(closed_b, Some(CloseCode::Policy | CloseCode::Normal)),
+            "removed host member must close client WS without executing RPC (got {closed_b:?})"
+        );
+
+        let _ = holder_keeper.deregister().await;
+        let _ = replica_keeper.deregister().await;
+        holder_listener.stop().await;
+        replica_listener.stop().await;
+        replica.shutdown().await;
+        served.fence().fire("test done");
+        let _ = served.stopped().await;
+    }
+
+    /// §13.5: Measure per-call `replica_credential_current` indexed Postgres read
+    /// latency (p50/p99) for recording in the PR body (no wall-clock assertions).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn credential_recheck_latency_benchmark() {
+        let Some(url) = postgres_url() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let pool = connect(&url, 8).await.unwrap();
+        intent_store::postgres::migrate(&pool).await.unwrap();
+        let tenant = format!("p1ben{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let mut served = serve_tenant(
+            pool.clone(),
+            &tenant,
+            dir.path(),
+            &format!("bench-{tenant}"),
+            LeaseTiming::default(),
+            keyring(),
+            OrchestratorOnly::for_tests(),
+        )
+        .await
+        .unwrap();
+
+        let store = served.services().store().clone();
+        let primary_id = served.services().primary_principal_id().await.unwrap();
+        let (principal_id, token_hash) =
+            add_member_with_token(&store, &primary_id, "Bench User", "bench-token").await;
+
+        // Warmup
+        assert!(served
+            .services()
+            .replica_credential_current(principal_id.clone(), token_hash.clone(), HostRole::Member)
+            .await
+            .unwrap());
+
+        let mut samples_us = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let t0 = std::time::Instant::now();
+            let ok = served
+                .services()
+                .replica_credential_current(
+                    principal_id.clone(),
+                    token_hash.clone(),
+                    HostRole::Member,
+                )
+                .await
+                .unwrap();
+            let us = t0.elapsed().as_micros();
+            assert!(ok);
+            samples_us.push(us);
+        }
+        samples_us.sort_unstable();
+        let p50 = samples_us[samples_us.len() / 2];
+        let p99 = samples_us[(samples_us.len() * 99) / 100];
+        println!("credential_recheck_latency: n=200 p50={p50}us p99={p99}us");
+
+        served.fence().fire("test done");
+        let _ = served.stopped().await;
+    }
+}

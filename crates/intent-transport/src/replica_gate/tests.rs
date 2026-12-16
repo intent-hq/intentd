@@ -16,14 +16,19 @@ const REGENERATE: &str = "INTENTD_UPDATE_GOLDENS=1 cargo test -p intent-transpor
 
 fn render_golden() -> String {
     let mut out = String::from(
-        "# Golden list of every client-callable method's decision on a replica (stage D):\n\
+        "# Golden list of every client-callable method's decision on a replica (stage D / P1):\n\
          # local (served in the replica's request scope), local-unscoped (served outside\n\
-         # it), or refuse (-32003, data.code \"owner-required\"). Generated from\n\
+         # it), forward (forwarded to the resource holder when INTENTD_SERVER_FORWARDING=1;\n\
+         # refused with -32003, data.code \"owner-required\" when off), or refuse (non-unary\n\
+         # channels and streams, refused until P3). Generated from\n\
          # crates/intent-transport/src/replica_gate.rs; do not hand-edit. Regenerate:\n",
     );
     let _ = writeln!(out, "#   {REGENERATE}");
     for method in client_callable_universe() {
-        let mut line = format!("{method} {}", method_decision(&method).as_str());
+        let mut line = format!(
+            "{method} {}",
+            method_decision_with_forwarding(&method, true).as_str()
+        );
         // The two router methods that are also subscription channels.
         if let Some((_, channel)) = AGENT_CHANNEL.iter().find(|(m, _)| *m == method) {
             let _ = write!(line, " channel={}", channel.as_str());
@@ -115,6 +120,15 @@ fn the_lists_name_what_they_claim() {
     }
     let outside: Vec<&str> = REPLICA_OUTSIDE_ROUTER.iter().map(|(m, _, _)| *m).collect();
     sorted_unique(&outside, "REPLICA_OUTSIDE_ROUTER");
+    sorted_unique(REPLICA_NON_UNARY_REFUSED, "REPLICA_NON_UNARY_REFUSED");
+    for method in REPLICA_NON_UNARY_REFUSED {
+        assert!(universe.contains(*method), "{method} is not cataloged");
+        assert_eq!(
+            method_decision_with_forwarding(method, true),
+            ReplicaDecision::Refuse,
+            "{method}: non-unary method stays refused in P1"
+        );
+    }
     for (method, decision, why) in REPLICA_OUTSIDE_ROUTER {
         assert!(universe.contains(*method), "{method} is not cataloged");
         assert_eq!(

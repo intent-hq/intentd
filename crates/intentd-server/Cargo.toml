@@ -34,6 +34,8 @@ intent-git = { workspace = true }
 intent-services = { workspace = true }
 intent-store = { workspace = true }
 intent-transport = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.11"
@@ -55,8 +57,6 @@ intent-services = { workspace = true, features = ["test-hooks"] }
 # The identity transition test hands an account to `apply_primary_identity`.
 intent-sourcecontrol = { workspace = true }
 rcgen = { workspace = true }
-rustls = { workspace = true }
-rustls-pki-types = "1"
 intent-store = { workspace = true, features = ["test-support"] }
 # The link-ownership test drives the leased link ownership directly.
 intent-node-connections = { workspace = true, features = ["test-support"] }

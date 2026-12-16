@@ -596,6 +596,9 @@ pub(crate) struct WsInner {
     /// The set every accepted connection joins
     /// ([`WsApiServer::install_connection_set`]); `None` in `intentd`.
     pub connections: Option<crate::connection_set::ConnectionHook>,
+    /// Optional server-side unary RPC forwarder installed by `intentd-server`
+    /// when `INTENTD_SERVER_FORWARDING=1`; always `None` in desktop `intentd`.
+    pub forwarder: Option<Arc<dyn crate::forward::ReplicaForwarder>>,
 }
 
 /// The HTTPS+WSS listener. Cheap to clone (`Arc` inside); `start()`/`stop()` are
@@ -660,6 +663,7 @@ impl WsApiServer {
             guests: GuestRegistry::new(options.guest_limits),
             executor_links: None,
             connections: None,
+            forwarder: None,
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -712,6 +716,7 @@ impl WsApiServer {
             guests: GuestRegistry::new(options.guest_limits),
             executor_links: None,
             connections: None,
+            forwarder: None,
         };
         Self {
             inner: Arc::new(inner),
@@ -758,6 +763,7 @@ impl WsApiServer {
             guests: GuestRegistry::new(options.guest_limits),
             executor_links: None,
             connections: None,
+            forwarder: None,
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -866,6 +872,18 @@ impl WsApiServer {
             self.inner.guests.shared.set(seats).is_ok(),
             "guest seats are installed once"
         );
+    }
+
+    /// Install a server-side unary RPC forwarder for replica mode (P1b).
+    /// Call once before [`Self::start`] / [`Self::start_headless`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the inner state is already shared (called after `start`).
+    pub fn install_forwarder(&mut self, forwarder: Arc<dyn crate::forward::ReplicaForwarder>) {
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("WsApiServer inner not yet shared before install_forwarder");
+        inner.forwarder = Some(forwarder);
     }
 
     /// The bearer-token store configured on this listener, if any.
@@ -1514,7 +1532,8 @@ impl WsInner {
                 guest_workspace,
             );
         } else {
-            self.spawn_connection(ws, caller, guest, revocations, admitted);
+            let effective_ip = client_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            self.spawn_connection(ws, caller, guest, revocations, admitted, effective_ip);
         }
         Ok(())
     }
@@ -1561,6 +1580,7 @@ impl WsInner {
         guest: Option<GuestAdmission>,
         revocations: Option<tokio::sync::broadcast::Receiver<intent_core::PrincipalRevocation>>,
         admitted: Option<crate::auth::AdmittedCredential>,
+        client_ip: IpAddr,
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -1575,6 +1595,24 @@ impl WsInner {
             let this = self.clone();
             let last_pong = last_pong.clone();
             async move {
+                struct ForwardConnDropGuard {
+                    forwarder: Option<Arc<dyn crate::forward::ReplicaForwarder>>,
+                    conn_id: u64,
+                }
+                impl Drop for ForwardConnDropGuard {
+                    fn drop(&mut self) {
+                        if let Some(forwarder) = self.forwarder.take() {
+                            let conn_id = self.conn_id;
+                            tokio::spawn(async move {
+                                forwarder.notify_conn_dropped(conn_id).await;
+                            });
+                        }
+                    }
+                }
+                let _forward_drop = ForwardConnDropGuard {
+                    forwarder: this.forwarder.clone(),
+                    conn_id: id,
+                };
                 let mut guest = guest;
                 let connection = this.clone().connection_loop(
                     id,
@@ -1584,6 +1622,7 @@ impl WsInner {
                     caller,
                     revocations,
                     admitted,
+                    client_ip,
                 );
                 if until_seat_lost(&mut guest, connection).await {
                     this.deregister(id);
@@ -1918,6 +1957,7 @@ impl WsInner {
         caller: Option<Caller>,
         mut revocations: Option<tokio::sync::broadcast::Receiver<intent_core::PrincipalRevocation>>,
         mut admitted: Option<crate::auth::AdmittedCredential>,
+        peer_ip: IpAddr,
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -1941,6 +1981,15 @@ impl WsInner {
             conn::outbound_channel()
         };
         let mut subs = ConnSubs::default();
+        let (forward_revoke_tx, mut forward_revoke_rx) = watch::channel(false);
+        if let Some(forwarder) = self.forwarder.clone() {
+            subs.forward = Some(conn::ConnForwarder {
+                forwarder,
+                conn_id: id,
+                client_ip: peer_ip,
+                revoke_tx: Arc::new(forward_revoke_tx),
+            });
+        }
         let credential_binding = admitted
             .as_ref()
             .and_then(|admitted| admitted.binding(self.token_store.as_ref()?, caller.as_ref()?));
@@ -2039,6 +2088,12 @@ impl WsInner {
                                 Some(lost) => { let _ = lost.await; }
                                 None => std::future::pending().await,
                             }
+                        } => Input::Revoked(Err(())),
+                        () = async {
+                            if *forward_revoke_rx.borrow() {
+                                return;
+                            }
+                            let _ = forward_revoke_rx.wait_for(|revoked| *revoked).await;
                         } => Input::Revoked(Err(())),
                         () = crate::app_conn::wait_end(app_end) => Input::AppEnded,
                         input = async {

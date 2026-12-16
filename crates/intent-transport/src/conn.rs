@@ -370,11 +370,24 @@ impl Drop for ConnSub {
     }
 }
 
+/// Per-connection forwarding handle installed by `WsApiServer` when
+/// `INTENTD_SERVER_FORWARDING=1` on a replica.
+#[derive(Clone)]
+pub(crate) struct ConnForwarder {
+    pub(crate) forwarder: Arc<dyn crate::forward::ReplicaForwarder>,
+    pub(crate) conn_id: u64,
+    pub(crate) client_ip: std::net::IpAddr,
+    /// Signalled with `true` when the holder rejects the caller's credential
+    /// (`AuthRevoked`), causing the WebSocket loop to close with `1008`.
+    pub(crate) revoke_tx: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
 /// Runtime subscription registry for a single connection. Dropping it (on
 /// connection close) aborts every forwarder → disconnect cleanup (§6.1).
 #[derive(Default)]
 pub(crate) struct ConnSubs {
     pub(crate) pairing: crate::pairing::ConnectionPairing,
+    pub(crate) forward: Option<ConnForwarder>,
     subs: HashMap<String, ConnSub>,
     fences: Vec<JoinHandle<()>>,
     /// The last successful hello's identity, paired with the reservation
@@ -816,13 +829,57 @@ pub(crate) async fn process_captured_frame(
         // still gets its refusal without `data` first.
         if !method.is_empty() && api.is_replica() {
             let channel = subscriptions::classify(value).is_some();
+            let forwarding = subs.forward.is_some();
             let decision = match value.get("params").and_then(Value::as_object) {
-                Some(params) => crate::replica_gate::call_decision(&method, params, channel),
-                None => {
-                    crate::replica_gate::call_decision(&method, &serde_json::Map::new(), channel)
-                }
+                Some(params) => crate::replica_gate::call_decision_with_forwarding(
+                    &method, params, channel, forwarding,
+                ),
+                None => crate::replica_gate::call_decision_with_forwarding(
+                    &method,
+                    &serde_json::Map::new(),
+                    channel,
+                    forwarding,
+                ),
             };
-            if decision == crate::replica_gate::ReplicaDecision::Refuse {
+            if decision == crate::replica_gate::ReplicaDecision::Forward {
+                if let Some(conn_fwd) = subs.forward.clone() {
+                    let Ok(slot) = out_tx.reserve_priority().await else {
+                        return false;
+                    };
+                    let req = crate::forward::ForwardUnaryRequest {
+                        parent_conn_id: conn_fwd.conn_id,
+                        raw_request: raw.to_owned(),
+                        method: method.clone(),
+                        params: value.get("params").cloned().unwrap_or(Value::Null),
+                        rpc_id: rpc_id.clone(),
+                        caller: crate::context::current_caller(),
+                        credential: intent_core::caller::current_wire_credential(),
+                        desktop: intent_core::desktop::current_connection(),
+                        client_id: client_id.clone(),
+                        is_tcp: crate::context::is_tcp_connection(),
+                        client_ip: conn_fwd.client_ip,
+                    };
+                    tokio::spawn(async move {
+                        let _request_guard = request_guard;
+                        match conn_fwd.forwarder.forward_unary(req).await {
+                            crate::forward::ForwardUnaryOutcome::Response(Some(frame)) => {
+                                let _ = slot.send(frame.into());
+                            }
+                            crate::forward::ForwardUnaryOutcome::Response(None) => {
+                                drop(slot);
+                            }
+                            crate::forward::ForwardUnaryOutcome::AuthRevoked => {
+                                drop(slot);
+                                conn_fwd.revoke_tx.send_replace(true);
+                            }
+                        }
+                    });
+                    return true;
+                }
+            }
+            if decision != crate::replica_gate::ReplicaDecision::Local
+                && decision != crate::replica_gate::ReplicaDecision::LocalUnscoped
+            {
                 return refuse_owner_required(api.as_ref(), &method, rpc_id, out_tx).await;
             }
         }

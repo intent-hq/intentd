@@ -23,6 +23,7 @@ pub use control::{
     FileWatchStatus, IdleUpdateCheckStatus, LoadAverage, RemoteLinks, SystemControl, SystemStatus,
 };
 pub use drafts::handle_frame as drafts_fast_path;
+pub use forward::{ForwardUnaryOutcome, ForwardUnaryRequest, ReplicaForwarder};
 pub use host_env::{
     detect_has_display, detect_host_environment, local_hostname, pretty_hostname, HostEnvironment,
 };
@@ -107,6 +108,7 @@ pub mod context;
 pub mod control;
 mod drafts;
 mod events;
+pub mod forward;
 #[cfg(all(test, debug_assertions))]
 mod future_size_tests;
 pub mod host;

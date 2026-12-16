@@ -48,8 +48,9 @@ use intent_transport::{
     build_mtls_server_tls_config_with_peer_ca, build_server_tls_config,
     classify_internal_peer_cert, load_or_generate_cert, parse_bind, AsyncTokenStore,
     ConnectionHook, HostEnvironment, InternalPeerRole, OriginPolicy, PairingSnapshot,
-    PrimaryReverseRegistry, RpcLimiter, SecretTokenStore, ServerPairingInfo, SystemControl,
-    TlsCertificate, WsApiServer, WsOptions, PEER_PROTOCOL_VERSION, ROUTER_PROTOCOL_VERSION,
+    PrimaryReverseRegistry, ReplicaForwarder, RpcLimiter, SecretTokenStore, ServerPairingInfo,
+    SystemControl, TlsCertificate, WsApiServer, WsOptions, PEER_PROTOCOL_VERSION,
+    ROUTER_PROTOCOL_VERSION,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -705,6 +706,22 @@ impl MultiTenantListener {
         mount: TenantMount<'_>,
         fence: Option<TenantFence>,
     ) -> Result<(), String> {
+        self.mount_tenant_with(mount, fence, None).await
+    }
+
+    /// Mount (or replace) `mount.tenant` with an optional owned [`TenantFence`]
+    /// and an optional [`ReplicaForwarder`] (for forwarding refused unary RPCs
+    /// when `INTENTD_SERVER_FORWARDING=1`).
+    ///
+    /// # Errors
+    /// When the tenant's owner token, headless WS server, or local socket
+    /// cannot be initialized.
+    pub async fn mount_tenant_with(
+        &self,
+        mount: TenantMount<'_>,
+        fence: Option<TenantFence>,
+        forwarder: Option<Arc<dyn ReplicaForwarder>>,
+    ) -> Result<(), String> {
         let tenant = mount.tenant.to_owned();
         let hook = ConnectionHook::new(Arc::new(TenantConnections(mount.connections.clone())));
         let limiter = RpcLimiter::new(mount.services.settings_registry().map_or(
@@ -790,6 +807,9 @@ impl MultiTenantListener {
         };
 
         ws.install_connection_set(hook.clone());
+        if let Some(forwarder) = forwarder {
+            ws.install_forwarder(forwarder);
+        }
         let guest_seats = mount
             .services
             .store()

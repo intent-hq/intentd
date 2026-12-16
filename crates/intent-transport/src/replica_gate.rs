@@ -38,6 +38,9 @@ pub enum ReplicaDecision {
     /// task per subscription, which the tripwire would count) or state that
     /// is per process by decision (presence), and writes nothing.
     LocalUnscoped,
+    /// Forwarded to the resource holder when `INTENTD_SERVER_FORWARDING=1`;
+    /// refused with `-32003` (`owner-required`) when forwarding is off.
+    Forward,
     /// Refused with `owner-required` before any handler runs.
     Refuse,
 }
@@ -49,10 +52,24 @@ impl ReplicaDecision {
         match self {
             Self::Local => "local",
             Self::LocalUnscoped => "local-unscoped",
+            Self::Forward => "forward",
             Self::Refuse => "refuse",
         }
     }
 }
+
+/// Non-unary methods (channels and streams) that remain refused on a replica in
+/// P1 even when `INTENTD_SERVER_FORWARDING=1` (channel/stream forwarding is P3).
+/// The channel form of `agent.subscribe` is tracked in [`AGENT_CHANNEL`].
+pub const REPLICA_NON_UNARY_REFUSED: &[&str] = &[
+    "agent.workers.subscribe",
+    "app.session.attach",
+    "chat.subscribe",
+    "host.execStream",
+    "remoteLinkTraffic.start",
+    "terminal.create",
+    "workspace.subscribe",
+];
 
 /// Request-safe router methods a replica still refuses, and why.
 pub const REPLICA_REFUSED_REQUEST_SAFE: &[(&str, &str)] = &[
@@ -289,33 +306,64 @@ fn router_decision(method: &str, params: &Map<String, Value>) -> Option<ReplicaD
     })
 }
 
-/// The decision of a call of `method` (canonicalised) with `params`.
+/// The decision of a call of `method` (canonicalised) with `params` when
+/// forwarding is disabled (`INTENTD_SERVER_FORWARDING=0`, the default).
 /// `channel` says the connection classified the frame as a subscription
 /// channel (`subscriptions::classify`), which only matters for the two
 /// names that are also router methods. Unknown names are refused.
 #[must_use]
 pub fn call_decision(method: &str, params: &Map<String, Value>, channel: bool) -> ReplicaDecision {
+    call_decision_with_forwarding(method, params, channel, false)
+}
+
+/// The decision of a call of `method` (canonicalised) with `params`, accounting
+/// for whether `INTENTD_SERVER_FORWARDING` is enabled.
+///
+/// When `forwarding` is `true`, every refused unary method returns
+/// [`ReplicaDecision::Forward`]; the 5 channels and 3 streams remain
+/// [`ReplicaDecision::Refuse`] until P3.
+#[must_use]
+pub fn call_decision_with_forwarding(
+    method: &str,
+    params: &Map<String, Value>,
+    channel: bool,
+    forwarding: bool,
+) -> ReplicaDecision {
     let method = crate::catalog::canonical_method(method);
     if channel {
         if let Some((_, decision)) = AGENT_CHANNEL.iter().find(|(m, _)| *m == method) {
             return *decision;
         }
     }
-    if let Some(decision) = router_decision(method, params) {
-        return decision;
+    let base = if let Some(decision) = router_decision(method, params) {
+        decision
+    } else {
+        REPLICA_OUTSIDE_ROUTER
+            .iter()
+            .find(|(m, _, _)| *m == method)
+            .map_or(ReplicaDecision::Refuse, |(_, decision, _)| *decision)
+    };
+    if forwarding && base == ReplicaDecision::Refuse && !REPLICA_NON_UNARY_REFUSED.contains(&method)
+    {
+        ReplicaDecision::Forward
+    } else {
+        base
     }
-    REPLICA_OUTSIDE_ROUTER
-        .iter()
-        .find(|(m, _, _)| *m == method)
-        .map_or(ReplicaDecision::Refuse, |(_, decision, _)| *decision)
 }
 
-/// The decision for `method` as the golden records it: a router method's
-/// label decision with request-safe params (`workspace.update` with an
-/// owner field is refused), or the fast path's or channel's.
+/// The decision for `method` with forwarding disabled.
 #[must_use]
 pub fn method_decision(method: &str) -> ReplicaDecision {
     call_decision(method, &Map::new(), false)
+}
+
+/// The decision for `method` as the golden records it when forwarding is on:
+/// `local`, `local-unscoped`, `forward` (for unary methods forwarded when
+/// `INTENTD_SERVER_FORWARDING=1`, refused when off), or `refuse` (non-unary
+/// channels/streams).
+#[must_use]
+pub fn method_decision_with_forwarding(method: &str, forwarding: bool) -> ReplicaDecision {
+    call_decision_with_forwarding(method, &Map::new(), false, forwarding)
 }
 
 /// The refusal of `method` on a replica whose lease watcher last read
