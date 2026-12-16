@@ -499,13 +499,28 @@ fn spawn_forwarded_pump(
                             pump_out.send_bulk(text).await
                         }
                     };
-                    // Race outbound send against out-of-band terminal close signals
-                    // so a full client outbound lane never delays `SlowClient`,
-                    // `AuthRevoked`, or `HolderChanged` closure.
+                    // Race outbound send against URGENT out-of-band close signals
+                    // (`SlowClient`, `HolderChanged`, `AuthRevoked`) so a full
+                    // client outbound lane never delays urgent closure, while
+                    // normal endings (`Ended`, `AppSessionEnded`) let the in-hand
+                    // frame finish and then drain remaining queued frames cleanly.
                     tokio::select! {
                         biased;
                         reason = async {
-                            closed.wait_for(Option::is_some).await.ok().and_then(|v| *v)
+                            closed
+                                .wait_for(|r| {
+                                    matches!(
+                                        r,
+                                        Some(
+                                            crate::forward::ForwardChannelClose::SlowClient
+                                                | crate::forward::ForwardChannelClose::HolderChanged
+                                                | crate::forward::ForwardChannelClose::AuthRevoked
+                                        )
+                                    )
+                                })
+                                .await
+                                .ok()
+                                .and_then(|v| *v)
                         } => {
                             apply_close(reason);
                             break;

@@ -47,37 +47,49 @@ struct ChannelSlot {
 
 type OpenedAppSessionsMap = HashMap<(String, u64), Vec<(Arc<dyn WorkspaceApi>, String)>>;
 
+#[derive(Default)]
+struct HolderRegistryState {
+    pending_opens: HashSet<ForwardChannelKey>,
+    channels: HashMap<ForwardChannelKey, ChannelSlot>,
+    opened_app_sessions: OpenedAppSessionsMap,
+}
+
 /// Holder-side registry of open forwarded channels, attached app sessions, and
 /// `app.session.open` sessions owned by one `/internal/forward` peer link.
+///
+/// `pending_opens`, `channels`, and `opened_app_sessions` share one mutex so
+/// pending-to-active transitions and `ChannelClose` / `ParentConnDropped` /
+/// `drop_all` sweeps are strictly atomic.
 #[derive(Default)]
 pub(crate) struct HolderChannelRegistry {
-    pending_opens: Mutex<HashSet<ForwardChannelKey>>,
-    channels: Mutex<HashMap<ForwardChannelKey, ChannelSlot>>,
-    opened_app_sessions: Mutex<OpenedAppSessionsMap>,
+    state: Mutex<HolderRegistryState>,
 }
 
 impl HolderChannelRegistry {
     /// Mark `key` as in-flight synchronously on the peer-link read loop.
     pub(crate) fn begin_pending(&self, key: ForwardChannelKey) {
-        self.pending_opens
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_opens
             .insert(key);
     }
 
     /// Remove `key` from `pending_opens`, returning `true` if it was still live
     /// (not cancelled by `ChannelClose`, `ParentConnDropped`, or `drop_all`).
     pub(crate) fn finish_pending(&self, key: &ForwardChannelKey) -> bool {
-        self.pending_opens
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_opens
             .remove(key)
     }
 
     /// Record `app.session.open` session IDs created by a forwarded unary call
     /// for `key` so they are ended when that client disconnects
-    /// (`ParentConnDropped`) or the peer link drops. If `key` was already
-    /// cancelled concurrently, end the sessions immediately instead of leaking.
+    /// (`ParentConnDropped`) or the peer link drops. Atomically checks and
+    /// transitions `pending_opens` -> `opened_app_sessions` under one lock;
+    /// if `key` was already cancelled concurrently, ends the sessions immediately.
     pub(crate) fn record_opened_app_sessions(
         &self,
         key: &ForwardChannelKey,
@@ -87,38 +99,43 @@ impl HolderChannelRegistry {
         if session_ids.is_empty() {
             return;
         }
-        let still_live = self.finish_pending(key);
+        let still_live = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.pending_opens.remove(key) {
+                let entry = state
+                    .opened_app_sessions
+                    .entry((key.tenant_id.clone(), key.parent_conn_id))
+                    .or_default();
+                for sid in &session_ids {
+                    entry.push((Arc::clone(api), sid.clone()));
+                }
+                true
+            } else {
+                false
+            }
+        };
         if !still_live {
             let pairs = session_ids
                 .into_iter()
                 .map(|sid| (Arc::clone(api), sid))
                 .collect();
             end_opened_sessions(pairs);
-            return;
-        }
-        let mut guard = self
-            .opened_app_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = guard
-            .entry((key.tenant_id.clone(), key.parent_conn_id))
-            .or_default();
-        for sid in session_ids {
-            entry.push((Arc::clone(api), sid));
         }
     }
 
     /// Close one forwarded channel or app session by exact `(tenant_id, parent_conn_id, stream_id)`.
     pub(crate) fn close_channel(&self, key: &ForwardChannelKey) {
-        self.pending_opens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(key);
-        let slot = self
-            .channels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(key);
+        let slot = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.pending_opens.remove(key);
+            state.channels.remove(key)
+        };
         if let Some(slot) = slot {
             slot.abort.abort();
         }
@@ -133,9 +150,10 @@ impl HolderChannelRegistry {
         out_tx: &mpsc::Sender<ForwardReplyFrame>,
     ) {
         let tx = self
-            .channels
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .channels
             .get(key)
             .and_then(|slot| slot.app_frames.clone());
         if let Some(tx) = tx {
@@ -162,64 +180,62 @@ impl HolderChannelRegistry {
     }
 
     /// Tear down all forwarded channels, attached app sessions, and opened app
-    /// sessions belonging to `(tenant_id, parent_conn_id)`.
+    /// sessions belonging to `(tenant_id, parent_conn_id)` atomically.
     pub(crate) fn drop_parent_conn(&self, tenant_id: &str, parent_conn_id: u64) {
-        {
-            let mut pending = self
+        let (aborts, sessions) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
                 .pending_opens
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            pending.retain(|k| !(k.tenant_id == tenant_id && k.parent_conn_id == parent_conn_id));
-        }
-        {
-            let mut guard = self
+                .retain(|k| !(k.tenant_id == tenant_id && k.parent_conn_id == parent_conn_id));
+            let to_drop: Vec<ForwardChannelKey> = state
                 .channels
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let to_drop: Vec<ForwardChannelKey> = guard
                 .keys()
                 .filter(|k| k.tenant_id == tenant_id && k.parent_conn_id == parent_conn_id)
                 .cloned()
                 .collect();
+            let mut aborts = Vec::with_capacity(to_drop.len());
             for key in to_drop {
-                if let Some(slot) = guard.remove(&key) {
-                    slot.abort.abort();
+                if let Some(slot) = state.channels.remove(&key) {
+                    aborts.push(slot.abort);
                 }
             }
+            let sessions = state
+                .opened_app_sessions
+                .remove(&(tenant_id.to_owned(), parent_conn_id));
+            (aborts, sessions)
+        };
+        for abort in aborts {
+            abort.abort();
         }
-        let sessions = self
-            .opened_app_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&(tenant_id.to_owned(), parent_conn_id));
         if let Some(sessions) = sessions {
             end_opened_sessions(sessions);
         }
     }
 
     /// Tear down every forwarded channel, attached app session, and opened app
-    /// session on this peer link (called when the peer link disconnects).
+    /// session on this peer link atomically (called when the peer link disconnects).
     pub(crate) fn drop_all(&self) {
-        self.pending_opens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        {
-            let mut guard = self
-                .channels
+        let (aborts, all_sessions) = {
+            let mut state = self
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (_, slot) in guard.drain() {
-                slot.abort.abort();
-            }
-        }
-        let all_sessions: Vec<(Arc<dyn WorkspaceApi>, String)> = {
-            let mut guard = self
+            state.pending_opens.clear();
+            let aborts: Vec<AbortHandle> =
+                state.channels.drain().map(|(_, slot)| slot.abort).collect();
+            let all_sessions: Vec<(Arc<dyn WorkspaceApi>, String)> = state
                 .opened_app_sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.drain().flat_map(|(_, v)| v).collect()
+                .drain()
+                .flat_map(|(_, v)| v)
+                .collect();
+            (aborts, all_sessions)
         };
+        for abort in aborts {
+            abort.abort();
+        }
         if !all_sessions.is_empty() {
             end_opened_sessions(all_sessions);
         }
@@ -357,22 +373,23 @@ impl HolderChannelRegistry {
                         .await;
                     return;
                 };
-                if !self.finish_pending(&key) {
-                    return;
-                }
                 let subscription_id = opened.subscription_id.clone();
                 let reg = Arc::clone(&self);
                 let key_for_task = key.clone();
                 let out_for_task = out_tx.clone();
                 let fence = verified.target.fence.clone();
 
-                // Register slot BEFORE sending `ChannelOpened` so an immediate
-                // `ChannelClose` or `ParentConnDropped` always finds and aborts it.
+                // Atomically transition `pending_opens` -> `channels` under one
+                // lock so a concurrent `ChannelClose`/`ParentConnDropped`/`drop_all`
+                // sweep can never run between the check and registration.
                 {
-                    let mut guard = self
-                        .channels
+                    let mut state = self
+                        .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !state.pending_opens.remove(&key) {
+                        return;
+                    }
                     let handle = tokio::spawn(async move {
                         drive_holder_channel(
                             *opened,
@@ -382,12 +399,13 @@ impl HolderChannelRegistry {
                             out_for_task,
                         )
                         .await;
-                        reg.channels
+                        reg.state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .channels
                             .remove(&key_for_task);
                     });
-                    if let Some(prev) = guard.insert(
+                    if let Some(prev) = state.channels.insert(
                         key.clone(),
                         ChannelSlot {
                             abort: handle.abort_handle(),
@@ -550,20 +568,21 @@ impl HolderChannelRegistry {
                     };
                     v
                 };
-                if !self.finish_pending(&key) {
-                    return;
-                }
                 let (frame_tx, frame_rx) = mpsc::channel::<String>(HOLDER_APP_FRAME_QUEUE);
                 let reg = Arc::clone(&self);
                 let key_for_task = key.clone();
                 let out_for_task = out_tx.clone();
                 let fence = verified.target.fence.clone();
 
+                // Atomically transition `pending_opens` -> `channels` under one lock.
                 {
-                    let mut guard = self
-                        .channels
+                    let mut state = self
+                        .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !state.pending_opens.remove(&key) {
+                        return;
+                    }
                     let handle = tokio::spawn(async move {
                         drive_holder_app_session(
                             *session,
@@ -574,12 +593,13 @@ impl HolderChannelRegistry {
                             out_for_task,
                         )
                         .await;
-                        reg.channels
+                        reg.state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .channels
                             .remove(&key_for_task);
                     });
-                    if let Some(prev) = guard.insert(
+                    if let Some(prev) = state.channels.insert(
                         key.clone(),
                         ChannelSlot {
                             abort: handle.abort_handle(),
