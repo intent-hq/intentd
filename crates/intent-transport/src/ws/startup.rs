@@ -49,7 +49,7 @@ impl WsInner {
             .max_message_size(Some(crate::MAX_INBOUND_MESSAGE_BYTES))
             .max_frame_size(Some(crate::MAX_INBOUND_MESSAGE_BYTES));
         let ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)).await;
-        let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let id = super::GLOBAL_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
         let (cmd_tx, cmd_rx) = mpsc::channel(8);
         let last_pong = Arc::new(AtomicI64::new(mono_ms()));
         // Register before polling the task so even immediate retirement removes

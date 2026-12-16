@@ -80,9 +80,15 @@ impl PeerPoolConfig {
     }
 }
 
+enum PendingOutcome {
+    Reply(ForwardReply),
+    ClientDropped,
+}
+
 struct PendingCall {
+    tenant_id: String,
     parent_conn_id: u64,
-    reply_tx: oneshot::Sender<ForwardReply>,
+    reply_tx: oneshot::Sender<PendingOutcome>,
 }
 
 struct PeerLink {
@@ -101,7 +107,9 @@ impl PeerLink {
 pub struct PeerLinkPool {
     config: PeerPoolConfig,
     links: Arc<Mutex<HashMap<PeerTarget, Arc<PeerLink>>>>,
-    connect_lock: tokio::sync::Mutex<()>,
+    /// Per-target dial locks so a slow or unreachable peer never blocks dials
+    /// to other healthy peers.
+    connect_locks: Mutex<HashMap<PeerTarget, Arc<tokio::sync::Mutex<()>>>>,
     next_stream_id: AtomicU64,
 }
 
@@ -112,7 +120,7 @@ impl PeerLinkPool {
         Self {
             config,
             links: Arc::new(Mutex::new(HashMap::new())),
-            connect_lock: tokio::sync::Mutex::new(()),
+            connect_locks: Mutex::new(HashMap::new()),
             next_stream_id: AtomicU64::new(1),
         }
     }
@@ -121,13 +129,25 @@ impl PeerLinkPool {
         self.next_stream_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    fn target_connect_lock(&self, target: &PeerTarget) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .connect_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks
+            .entry(target.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     /// Return a live pooled link to `target`, dialing a new mTLS `/internal/forward`
     /// WebSocket if none exists (or if the previous one closed).
     async fn get_or_connect(&self, target: &PeerTarget) -> Result<Arc<PeerLink>, String> {
         if let Some(existing) = self.live_link(target) {
             return Ok(existing);
         }
-        let _guard = self.connect_lock.lock().await;
+        let target_lock = self.target_connect_lock(target);
+        let _guard = target_lock.lock().await;
         if let Some(existing) = self.live_link(target) {
             return Ok(existing);
         }
@@ -163,6 +183,21 @@ impl PeerLinkPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(target);
+    }
+
+    /// Evict `target` only if the pool still points to `link` (prevents a late
+    /// failure or task exit on an old link from evicting a newer healthy link).
+    fn evict_if_same(&self, target: &PeerTarget, link: &Arc<PeerLink>) {
+        let mut map = self
+            .links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map
+            .get(target)
+            .is_some_and(|existing| Arc::ptr_eq(existing, link))
+        {
+            map.remove(target);
+        }
     }
 
     async fn dial_peer(&self, target: &PeerTarget) -> Result<Arc<PeerLink>, String> {
@@ -265,7 +300,7 @@ impl PeerLinkPool {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .remove(&reply.stream_id);
                             if let Some(call) = waiter {
-                                let _ = call.reply_tx.send(reply.outcome);
+                                let _ = call.reply_tx.send(PendingOutcome::Reply(reply.outcome));
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
@@ -282,13 +317,21 @@ impl PeerLinkPool {
                 }
             }
 
-            // Evict from pool and fail every in-flight waiter (drops reply_tx
-            // -> RecvError -> replica surfaces `holder-changed` with
-            // `retryable: false, outcome: "unknown"` and NEVER retries).
-            links_map
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&target_key);
+            // Evict from pool (only if this exact link is still the active entry)
+            // and fail every in-flight waiter (drops reply_tx -> RecvError ->
+            // replica surfaces `holder-changed` with `retryable: false,
+            // outcome: "unknown"` and NEVER retries).
+            {
+                let mut map = links_map
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if map
+                    .get(&target_key)
+                    .is_some_and(|existing| Arc::ptr_eq(&existing.pending, &pending))
+                {
+                    map.remove(&target_key);
+                }
+            }
             pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -307,7 +350,7 @@ impl PeerLinkPool {
             map.values().cloned().collect()
         };
         for link in targets_and_links {
-            let had_streams = {
+            let removed_calls: Vec<PendingCall> = {
                 let mut guard = link
                     .pending
                     .lock()
@@ -315,14 +358,21 @@ impl PeerLinkPool {
                 let to_remove: Vec<u64> = guard
                     .iter()
                     .filter_map(|(sid, call)| {
-                        (call.parent_conn_id == parent_conn_id).then_some(*sid)
+                        (call.tenant_id == tenant_id && call.parent_conn_id == parent_conn_id)
+                            .then_some(*sid)
                     })
                     .collect();
-                for sid in &to_remove {
-                    guard.remove(sid);
-                }
-                !to_remove.is_empty()
+                to_remove
+                    .into_iter()
+                    .filter_map(|sid| guard.remove(&sid))
+                    .collect()
             };
+            let had_streams = !removed_calls.is_empty();
+            // Wake any still-awaiting forward_unary task with ClientDropped so
+            // it exits cleanly without evicting the healthy shared PeerLink.
+            for call in removed_calls {
+                let _ = call.reply_tx.send(PendingOutcome::ClientDropped);
+            }
             if had_streams {
                 let env = ForwardEnvelope {
                     tenant_id: tenant_id.to_owned(),
@@ -459,7 +509,17 @@ impl ServerForwarder {
             if now >= call_deadline {
                 return Err(());
             }
-            if let Some(target) = self.resolve_holder(bypass).await {
+            let lookup_deadline = call_deadline.min(grace_deadline);
+            let Ok(resolved) =
+                tokio::time::timeout_at(lookup_deadline, self.resolve_holder(bypass)).await
+            else {
+                return if tokio::time::Instant::now() >= call_deadline {
+                    Err(())
+                } else {
+                    Ok(None)
+                };
+            };
+            if let Some(target) = resolved {
                 return Ok(Some(target));
             }
             bypass = true;
@@ -612,6 +672,7 @@ impl ReplicaForwarder for ServerForwarder {
                     .insert(
                         stream_id,
                         PendingCall {
+                            tenant_id: self.tenant_id.clone(),
                             parent_conn_id: req.parent_conn_id,
                             reply_tx,
                         },
@@ -635,20 +696,36 @@ impl ReplicaForwarder for ServerForwarder {
                     deadline_ms,
                 };
 
-                if link.tx.send(env).await.is_err() {
-                    // Peer link died before the envelope could be queued.
-                    link.pending
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&stream_id);
-                    self.invalidate_cache();
-                    self.pool.evict(&target);
-                    if attempt == 0 && tokio::time::Instant::now() < grace_deadline {
-                        continue;
+                match tokio::time::timeout_at(call_deadline, link.tx.send(env)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => {
+                        // Peer link died before the envelope could be queued.
+                        link.pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&stream_id);
+                        self.invalidate_cache();
+                        self.pool.evict_if_same(&target, &link);
+                        if attempt == 0 && tokio::time::Instant::now() < grace_deadline {
+                            continue;
+                        }
+                        return ForwardUnaryOutcome::Response(
+                            req.rpc_id.as_ref().map(holder_unavailable_frame),
+                        );
                     }
-                    return ForwardUnaryOutcome::Response(
-                        req.rpc_id.as_ref().map(holder_unavailable_frame),
-                    );
+                    Err(_) => {
+                        // Timed out BEFORE the envelope entered the outbound queue
+                        // (`retryable: true`, §13.4).
+                        link.pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&stream_id);
+                        return ForwardUnaryOutcome::Response(
+                            req.rpc_id
+                                .as_ref()
+                                .map(|id| forward_timeout_frame(id, false)),
+                        );
+                    }
                 }
 
                 // From this point on, the envelope has been handed to the peer
@@ -656,13 +733,18 @@ impl ReplicaForwarder for ServerForwarder {
                 // reply may trigger the single retry.
                 let awaited = tokio::time::timeout_at(call_deadline, reply_rx).await;
                 match awaited {
-                    Ok(Ok(ForwardReply::RpcResponse(frame))) => {
+                    Ok(Ok(PendingOutcome::ClientDropped)) => {
+                        // Client WS disconnected while call was in flight; do not
+                        // evict the healthy shared PeerLink or invalidate cache.
+                        return ForwardUnaryOutcome::Response(None);
+                    }
+                    Ok(Ok(PendingOutcome::Reply(ForwardReply::RpcResponse(frame)))) => {
                         return ForwardUnaryOutcome::Response(frame.map(|v| v.to_string()));
                     }
-                    Ok(Ok(ForwardReply::AuthRevoked { .. })) => {
+                    Ok(Ok(PendingOutcome::Reply(ForwardReply::AuthRevoked { .. }))) => {
                         return ForwardUnaryOutcome::AuthRevoked;
                     }
-                    Ok(Ok(ForwardReply::NotHolder)) => {
+                    Ok(Ok(PendingOutcome::Reply(ForwardReply::NotHolder))) => {
                         self.invalidate_cache();
                         if attempt == 0 {
                             continue;
@@ -671,11 +753,20 @@ impl ReplicaForwarder for ServerForwarder {
                             req.rpc_id.as_ref().map(holder_unavailable_frame),
                         );
                     }
-                    Ok(Ok(ForwardReply::HolderChanged) | Err(_)) => {
-                        // Holder changed or peer link dropped after send:
-                        // NEVER auto-retry; outcome is unknown (§13.4).
+                    Ok(Ok(PendingOutcome::Reply(ForwardReply::HolderChanged))) => {
+                        // Holder changed after dispatch: NEVER auto-retry; outcome
+                        // is unknown (§13.4). Peer is still alive for other tenants,
+                        // so only invalidate this tenant's holder cache.
                         self.invalidate_cache();
-                        self.pool.evict(&target);
+                        return ForwardUnaryOutcome::Response(
+                            req.rpc_id.as_ref().map(holder_changed_frame),
+                        );
+                    }
+                    Ok(Err(_)) => {
+                        // Peer link dropped after send: NEVER auto-retry; outcome
+                        // is unknown (§13.4).
+                        self.invalidate_cache();
+                        self.pool.evict_if_same(&target, &link);
                         return ForwardUnaryOutcome::Response(
                             req.rpc_id.as_ref().map(holder_changed_frame),
                         );

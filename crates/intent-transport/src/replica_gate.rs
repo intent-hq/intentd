@@ -64,6 +64,7 @@ impl ReplicaDecision {
 pub const REPLICA_NON_UNARY_REFUSED: &[&str] = &[
     "agent.workers.subscribe",
     "app.session.attach",
+    "app.session.open",
     "chat.subscribe",
     "host.execStream",
     "remoteLinkTraffic.start",

@@ -1049,6 +1049,207 @@ async fn holder_auth_revoked_closes_client_ws_with_1008_policy() {
     replica_listener.stop().await;
 }
 
+/// Disconnecting a client on tenant A must NOT cancel tenant B's in-flight
+/// forwarded call on the same shared `PeerLinkPool` (even if `parent_conn_id`
+/// values match) and must NOT evict the healthy shared `PeerLink`.
+#[tokio::test]
+async fn cross_tenant_disconnect_preserves_other_tenant_inflight_and_shared_peer_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let (svc, _, _) = sqlite_tenant(dir.path(), "alpha").await;
+    let token_store = intent_transport::AsyncTokenStore::new(Arc::new(SecretTokenStore::new(
+        svc.secret_source(),
+    )));
+    let token = intent_transport::get_or_create_token(&token_store)
+        .await
+        .unwrap();
+    let primary_id = svc.primary_principal_id().await.unwrap();
+
+    let alpha_hold = Arc::new(Notify::new());
+    let beta_hold = Arc::new(Notify::new());
+    let seen = Arc::new(Mutex::new(Vec::<ForwardEnvelope>::new()));
+
+    let alpha_hold_c = alpha_hold.clone();
+    let beta_hold_c = beta_hold.clone();
+    let seen_c = seen.clone();
+
+    let tls_cfg =
+        build_mtls_server_tls_config(&mtls.server_cert, &mtls.server_key, &mtls.ca).unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_port = listener.local_addr().unwrap().port();
+    let peer_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
+        let ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+        let (mut sink, mut stream) = ws.split();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ForwardReplyFrame>(16);
+        let writer = tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                let text = serde_json::to_string(&frame).unwrap();
+                if sink.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        while let Some(Ok(msg)) = stream.next().await {
+            let Message::Text(text) = msg else {
+                continue;
+            };
+            let env: ForwardEnvelope = serde_json::from_str(&text).unwrap();
+            seen_c.lock().unwrap().push(env.clone());
+            if env.kind == ForwardKind::Unary {
+                let tx = tx.clone();
+                let a = alpha_hold_c.clone();
+                let b = beta_hold_c.clone();
+                tokio::spawn(async move {
+                    if env.tenant_id == "alpha" {
+                        a.notified().await;
+                    } else {
+                        b.notified().await;
+                        let _ = tx
+                            .send(ForwardReplyFrame {
+                                stream_id: env.stream_id,
+                                outcome: ForwardReply::RpcResponse(Some(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": env.rpc_id,
+                                    "result": { "tenant": "beta" }
+                                }))),
+                            })
+                            .await;
+                    }
+                });
+            }
+        }
+        writer.abort();
+    });
+
+    let shared_pool = make_peer_pool("replica-shared", &mtls);
+    let lookup: HolderLookupFn = Arc::new(move |_| {
+        Box::pin(async move {
+            Ok(Some(PeerTarget {
+                instance_id: "holder-shared".to_owned(),
+                internal_addr: format!("127.0.0.1:{peer_port}"),
+            }))
+        })
+    });
+    let fwd_alpha = Arc::new(ServerForwarder::with_limits(
+        "alpha".to_owned(),
+        "replica-shared".to_owned(),
+        shared_pool.clone(),
+        lookup.clone(),
+        16,
+        Duration::from_secs(10),
+        Duration::from_secs(2),
+        Duration::from_millis(50),
+    ));
+    let fwd_beta = Arc::new(ServerForwarder::with_limits(
+        "beta".to_owned(),
+        "replica-shared".to_owned(),
+        shared_pool,
+        lookup,
+        16,
+        Duration::from_secs(10),
+        Duration::from_secs(2),
+        Duration::from_millis(50),
+    ));
+
+    let make_req = |id: u64| intent_transport::ForwardUnaryRequest {
+        parent_conn_id: 1, // Deliberately identical across both tenants.
+        raw_request: String::new(),
+        method: "agent.list".to_owned(),
+        params: json!({}),
+        rpc_id: Some(json!(id)),
+        caller: Some(intent_core::Caller::Wire {
+            principal_id: primary_id.clone(),
+            host_role: intent_core::HostRole::Owner,
+        }),
+        credential: Some(intent_core::caller::WireCredential::Legacy {
+            principal_id: primary_id.clone(),
+            authority: token_store.legacy_authority(token.clone()),
+        }),
+        desktop: None,
+        client_id: None,
+        is_tcp: true,
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+
+    let alpha_call = tokio::spawn({
+        let fwd_alpha = fwd_alpha.clone();
+        let req = make_req(1);
+        async move { intent_transport::ReplicaForwarder::forward_unary(fwd_alpha.as_ref(), req).await }
+    });
+    let beta_call = tokio::spawn({
+        let fwd_beta = fwd_beta.clone();
+        let req = make_req(2);
+        async move { intent_transport::ReplicaForwarder::forward_unary(fwd_beta.as_ref(), req).await }
+    });
+
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.kind == ForwardKind::Unary)
+                    .count()
+                    >= 2
+                {
+                    break;
+                }
+                // timing-guard: poll scripted peer envelope buffer inside test_timeout
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("both alpha and beta envelopes received");
+
+    // Disconnect tenant alpha's client #1.
+    intent_transport::ReplicaForwarder::notify_conn_dropped(fwd_alpha.as_ref(), 1).await;
+
+    let alpha_outcome = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        alpha_call,
+    )
+    .await
+    .expect("alpha call exits on disconnect")
+    .unwrap();
+    assert!(
+        matches!(
+            alpha_outcome,
+            intent_transport::ForwardUnaryOutcome::Response(None)
+        ),
+        "dropped alpha client should exit cleanly with Response(None), got {alpha_outcome:?}"
+    );
+
+    // Release beta's reply -> must succeed on the same shared PeerLink!
+    beta_hold.notify_waiters();
+    let beta_outcome = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        beta_call,
+    )
+    .await
+    .expect("beta call completes unaffected")
+    .unwrap();
+    match beta_outcome {
+        intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+            let v: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(
+                v["result"]["tenant"],
+                json!("beta"),
+                "unexpected beta reply: {v}"
+            );
+        }
+        other => panic!("beta call must not be cancelled by alpha disconnect: {other:?}"),
+    }
+
+    alpha_hold.notify_waiters();
+    peer_task.abort();
+}
+
 #[cfg(feature = "postgres")]
 mod postgres_e2e {
     use super::*;

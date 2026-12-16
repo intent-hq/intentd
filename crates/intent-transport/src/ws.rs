@@ -532,6 +532,10 @@ pub(crate) struct ClientHandle {
 /// before its task is aborted.
 const SET_CLOSE_GRACE: Duration = Duration::from_secs(1);
 
+/// Process-wide monotonically increasing WebSocket connection identifier so
+/// `parent_conn_id` never collides across tenants sharing a `PeerLinkPool`.
+pub(crate) static GLOBAL_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Shared listener state (the TS server instance). Lifecycle methods are in
 /// [`crate::lifecycle`]; transport mechanics are below.
 pub(crate) struct WsInner {
@@ -562,7 +566,6 @@ pub(crate) struct WsInner {
     pub heartbeat_interval: Duration,
     pub heartbeat_timeout: Duration,
     pub clients: Mutex<HashMap<u64, ClientHandle>>,
-    pub next_client_id: AtomicU64,
     pub external_stop_generation: AtomicU64,
     pub state: tokio::sync::Mutex<StartState>,
     pub stop_gate: tokio::sync::Mutex<()>,
@@ -649,7 +652,6 @@ impl WsApiServer {
             heartbeat_interval: options.heartbeat_interval,
             heartbeat_timeout: options.heartbeat_timeout,
             clients: Mutex::new(HashMap::new()),
-            next_client_id: AtomicU64::new(0),
             external_stop_generation: AtomicU64::new(0),
             state: tokio::sync::Mutex::new(StartState::default()),
             stop_gate: tokio::sync::Mutex::new(()),
@@ -702,7 +704,6 @@ impl WsApiServer {
             heartbeat_interval: options.heartbeat_interval,
             heartbeat_timeout: options.heartbeat_timeout,
             clients: Mutex::new(HashMap::new()),
-            next_client_id: AtomicU64::new(0),
             external_stop_generation: AtomicU64::new(0),
             state: tokio::sync::Mutex::new(StartState::default()),
             stop_gate: tokio::sync::Mutex::new(()),
@@ -749,7 +750,6 @@ impl WsApiServer {
             heartbeat_interval: options.heartbeat_interval,
             heartbeat_timeout: options.heartbeat_timeout,
             clients: Mutex::new(HashMap::new()),
-            next_client_id: AtomicU64::new(0),
             external_stop_generation: AtomicU64::new(0),
             state: tokio::sync::Mutex::new(StartState::default()),
             stop_gate: tokio::sync::Mutex::new(()),
@@ -1588,7 +1588,7 @@ impl WsInner {
         if self.set_closed() {
             return;
         }
-        let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let id = GLOBAL_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
         let (cmd_tx, cmd_rx) = mpsc::channel::<ConnCmd>(8);
         let last_pong = Arc::new(AtomicI64::new(mono_ms()));
         let handle = tokio::spawn({
@@ -1651,7 +1651,7 @@ impl WsInner {
         if self.set_closed() {
             return;
         }
-        let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let id = GLOBAL_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
         let (cmd_tx, cmd_rx) = mpsc::channel::<ConnCmd>(8);
         let last_pong = Arc::new(AtomicI64::new(mono_ms()));
         let this = self.clone();
@@ -1712,7 +1712,7 @@ impl WsInner {
         if self.set_closed() {
             return;
         }
-        let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let id = GLOBAL_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
         let (cmd_tx, cmd_rx) = mpsc::channel::<ConnCmd>(8);
         let last_pong = Arc::new(AtomicI64::new(mono_ms()));
         let this = self.clone();
@@ -2093,7 +2093,9 @@ impl WsInner {
                             if *forward_revoke_rx.borrow() {
                                 return;
                             }
-                            let _ = forward_revoke_rx.wait_for(|revoked| *revoked).await;
+                            if forward_revoke_rx.wait_for(|revoked| *revoked).await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
                         } => Input::Revoked(Err(())),
                         () = crate::app_conn::wait_end(app_end) => Input::AppEnded,
                         input = async {

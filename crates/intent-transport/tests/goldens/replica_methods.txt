@@ -103,7 +103,7 @@ app.secrets.request forward
 app.session.attach refuse
 app.session.close forward
 app.session.grantPath forward
-app.session.open forward
+app.session.open refuse
 app.storage.delete forward
 app.storage.get forward
 app.storage.list forward
