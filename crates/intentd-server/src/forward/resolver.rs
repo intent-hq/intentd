@@ -52,12 +52,17 @@ impl ResourceSlot {
 pub trait ResourceHolderResolver: Send + Sync + 'static {
     /// Resolve `(tenant_id, key)` to a live peer holder (excluding the calling
     /// replica's own `source_instance_id`). When `bypass_cache` is `true`,
-    /// skip any short-TTL cache and query authoritative state.
+    /// skip any short-TTL cache and query authoritative state. When
+    /// `exclude_instance` is `Some(inst)` (after a pre-dispatch `NotHolder`
+    /// rejection on a prior attempt), skip `inst` for per-resource lease
+    /// preference so a fenced ex-owner holding a stale `machine-link` lease
+    /// falls back cleanly to the live tenant holder.
     fn resolve(
         &self,
         tenant_id: &str,
         key: &ResourceKey,
         bypass_cache: bool,
+        exclude_instance: Option<&str>,
     ) -> BoxFuture<'_, Result<Option<PeerTarget>, String>>;
 
     /// Invalidate cached entries for `(tenant_id, key)` (for example on
@@ -82,9 +87,40 @@ mod pg {
     use crate::forward::client::PeerTarget;
 
     const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(2);
+    pub(super) const MAX_CACHE_ENTRIES: usize = 4096;
 
     type HolderCache = HashMap<(String, ResourceKey), (PeerTarget, Instant)>;
     type WorkspaceHomeCache = HashMap<(String, String), (Option<String>, Instant)>;
+
+    /// Normalize keys that share the tenant-holder lookup in Phase 2 so random
+    /// client-supplied IDs in Phase 2 slots cannot fan out `holder_cache`.
+    pub(super) fn holder_cache_key(tenant_id: &str, key: &ResourceKey) -> (String, ResourceKey) {
+        let normalized = match key {
+            ResourceKey::MachineId(_) | ResourceKey::WorkspaceMachine(_) => key.clone(),
+            ResourceKey::Tenant
+            | ResourceKey::MachineUnscoped
+            | ResourceKey::AgentRuntime(_)
+            | ResourceKey::Script(_)
+            | ResourceKey::Terminal(_)
+            | ResourceKey::ConnectionAffine => ResourceKey::Tenant,
+        };
+        (tenant_id.to_owned(), normalized)
+    }
+
+    pub(super) fn insert_bounded<K: Eq + std::hash::Hash, V>(
+        map: &mut HashMap<K, (V, Instant)>,
+        key: K,
+        value: V,
+        ttl: Duration,
+    ) {
+        if map.len() >= MAX_CACHE_ENTRIES {
+            map.retain(|_, (_, fetched_at)| fetched_at.elapsed() < ttl);
+            if map.len() >= MAX_CACHE_ENTRIES {
+                map.clear();
+            }
+        }
+        map.insert(key, (value, Instant::now()));
+    }
 
     /// Postgres-backed [`ResourceHolderResolver`] (server-only, `--features postgres`).
     pub struct PostgresResourceResolver {
@@ -151,6 +187,7 @@ mod pg {
             &self,
             tenant_id: &str,
             machine_id: &str,
+            exclude_instance: Option<&str>,
         ) -> Result<Option<PeerTarget>, String> {
             let tid = TenantId::new(tenant_id).map_err(|e| e.to_string())?;
             if let Some(info) =
@@ -158,7 +195,9 @@ mod pg {
                     .await
                     .map_err(|e| e.to_string())?
             {
-                if info.instance_id != self.source_instance_id {
+                if info.instance_id != self.source_instance_id
+                    && exclude_instance != Some(info.instance_id.as_str())
+                {
                     return Ok(Some(PeerTarget {
                         instance_id: info.instance_id,
                         internal_addr: info.internal_addr,
@@ -192,10 +231,11 @@ mod pg {
             let node_id = workspace_home_node_id(&self.pool, tid, workspace_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            self.workspace_home_cache
+            let mut guard = self
+                .workspace_home_cache
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(cache_key, (node_id.clone(), Instant::now()));
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            insert_bounded(&mut guard, cache_key, node_id.clone(), self.cache_ttl);
             Ok(node_id)
         }
 
@@ -204,13 +244,14 @@ mod pg {
             tenant_id: &str,
             key: &ResourceKey,
             bypass_cache: bool,
+            exclude_instance: Option<&str>,
         ) -> Result<Option<PeerTarget>, String> {
             match key {
                 ResourceKey::Tenant
                 | ResourceKey::ConnectionAffine
                 | ResourceKey::MachineUnscoped => self.resolve_tenant_holder(tenant_id).await,
                 ResourceKey::MachineId(machine_id) => {
-                    self.resolve_machine_link_holder(tenant_id, machine_id)
+                    self.resolve_machine_link_holder(tenant_id, machine_id, exclude_instance)
                         .await
                 }
                 ResourceKey::WorkspaceMachine(workspace_id) => {
@@ -218,7 +259,7 @@ mod pg {
                         .lookup_workspace_home_node_id(tenant_id, workspace_id, bypass_cache)
                         .await?
                     {
-                        self.resolve_machine_link_holder(tenant_id, &machine_id)
+                        self.resolve_machine_link_holder(tenant_id, &machine_id, exclude_instance)
                             .await
                     } else {
                         self.resolve_tenant_holder(tenant_id).await
@@ -246,12 +287,14 @@ mod pg {
             tenant_id: &str,
             key: &ResourceKey,
             bypass_cache: bool,
+            exclude_instance: Option<&str>,
         ) -> BoxFuture<'_, Result<Option<PeerTarget>, String>> {
             let tenant_owned = tenant_id.to_owned();
             let key_owned = key.clone();
+            let excluded_owned = exclude_instance.map(str::to_owned);
             Box::pin(async move {
-                let cache_key = (tenant_owned.clone(), key_owned.clone());
-                if !bypass_cache {
+                let cache_key = holder_cache_key(&tenant_owned, &key_owned);
+                if !bypass_cache && excluded_owned.is_none() {
                     let cached = self
                         .holder_cache
                         .read()
@@ -267,18 +310,21 @@ mod pg {
                     }
                 }
                 let resolved = self
-                    .resolve_uncached(&tenant_owned, &key_owned, bypass_cache)
+                    .resolve_uncached(
+                        &tenant_owned,
+                        &key_owned,
+                        bypass_cache,
+                        excluded_owned.as_deref(),
+                    )
                     .await?;
+                let mut guard = self
+                    .holder_cache
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(target) = &resolved {
-                    self.holder_cache
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(cache_key, (target.clone(), Instant::now()));
+                    insert_bounded(&mut guard, cache_key, target.clone(), self.cache_ttl);
                 } else {
-                    self.holder_cache
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&cache_key);
+                    guard.remove(&cache_key);
                 }
                 Ok(resolved)
             })
@@ -288,7 +334,7 @@ mod pg {
             self.holder_cache
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&(tenant_id.to_owned(), key.clone()));
+                .remove(&holder_cache_key(tenant_id, key));
             if let ResourceKey::WorkspaceMachine(ws_id) = key {
                 self.workspace_home_cache
                     .write()
@@ -312,5 +358,46 @@ mod tests {
         assert_eq!(ResourceSlot::Script.lease_scope(), "script");
         assert_eq!(ResourceSlot::Terminal.lease_scope(), "terminal");
         assert_eq!(MACHINE_LINK_LEASE_SCOPE, "machine-link");
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn bounded_cache_evicts_expired_and_caps_many_distinct_keys() {
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+
+        let mut map: HashMap<String, (Option<String>, Instant)> = HashMap::new();
+        // 1. Inserting more than MAX_CACHE_ENTRIES fresh distinct keys never exceeds the cap.
+        let ttl = Duration::from_secs(60);
+        for i in 0..(pg::MAX_CACHE_ENTRIES + 500) {
+            pg::insert_bounded(&mut map, format!("k-{i}"), Some(format!("v-{i}")), ttl);
+            assert!(
+                map.len() <= pg::MAX_CACHE_ENTRIES,
+                "cache exceeded cap: {} > {}",
+                map.len(),
+                pg::MAX_CACHE_ENTRIES
+            );
+        }
+
+        // 2. When entries are expired (ttl = ZERO), inserting at capacity sweeps expired
+        //    entries instead of growing unbounded.
+        map.clear();
+        for i in 0..(pg::MAX_CACHE_ENTRIES + 10) {
+            pg::insert_bounded(&mut map, format!("exp-{i}"), None, Duration::ZERO);
+        }
+        assert!(
+            map.len() <= 16,
+            "expired entries should have been swept on cap: len={}",
+            map.len()
+        );
+
+        // 3. Phase 2 slot keys normalize to ResourceKey::Tenant so distinct IDs share one slot.
+        let k1 = pg::holder_cache_key("t1", &ResourceKey::AgentRuntime(Some("a-1".to_owned())));
+        let k2 = pg::holder_cache_key("t1", &ResourceKey::AgentRuntime(Some("a-2".to_owned())));
+        let k3 = pg::holder_cache_key("t1", &ResourceKey::Script(Some("s-1".to_owned())));
+        let k4 = pg::holder_cache_key("t1", &ResourceKey::Terminal(Some("tm-1".to_owned())));
+        assert_eq!(k1, k2);
+        assert_eq!(k2, k3);
+        assert_eq!(k3, k4);
     }
 }

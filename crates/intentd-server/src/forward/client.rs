@@ -486,11 +486,27 @@ impl ServerForwarder {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
-    async fn resolve_holder(&self, key: &ResourceKey, bypass_cache: bool) -> Option<PeerTarget> {
+    async fn resolve_holder(
+        &self,
+        key: &ResourceKey,
+        bypass_cache: bool,
+        exclude_instance: Option<&str>,
+    ) -> Option<PeerTarget> {
         if let Some(resolver) = &self.resource_resolver {
-            return match resolver.resolve(&self.tenant_id, key, bypass_cache).await {
+            return match resolver
+                .resolve(&self.tenant_id, key, bypass_cache, exclude_instance)
+                .await
+            {
                 Ok(Some(target)) if target.instance_id != self.source_instance_id => Some(target),
-                Ok(_) | Err(_) => None,
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::debug!(
+                        tenant = %self.tenant_id,
+                        error = %err,
+                        "resource holder resolution failed"
+                    );
+                    None
+                }
             };
         }
         if !bypass_cache {
@@ -529,6 +545,7 @@ impl ServerForwarder {
         grace_deadline: tokio::time::Instant,
         call_deadline: tokio::time::Instant,
         bypass_cache_first: bool,
+        exclude_instance: Option<&str>,
     ) -> Result<Option<PeerTarget>, ()> {
         let mut bypass = bypass_cache_first;
         loop {
@@ -537,8 +554,11 @@ impl ServerForwarder {
                 return Err(());
             }
             let lookup_deadline = call_deadline.min(grace_deadline);
-            let Ok(resolved) =
-                tokio::time::timeout_at(lookup_deadline, self.resolve_holder(key, bypass)).await
+            let Ok(resolved) = tokio::time::timeout_at(
+                lookup_deadline,
+                self.resolve_holder(key, bypass, exclude_instance),
+            )
+            .await
             else {
                 return if tokio::time::Instant::now() >= call_deadline {
                     Err(())
@@ -625,11 +645,18 @@ impl ReplicaForwarder for ServerForwarder {
             // Each attempt gets a fresh bounded holder-gap grace window, always clamped
             // by the overall `call_deadline` so a slow first attempt never starves the
             // single fresh-lookup retry on `NotHolder`.
+            let mut rejected_instance: Option<String> = None;
             for attempt in 0..2 {
                 let grace_deadline =
                     (tokio::time::Instant::now() + self.holder_gap_grace).min(call_deadline);
                 let target = match self
-                    .resolve_with_grace(&resource_key, grace_deadline, call_deadline, attempt > 0)
+                    .resolve_with_grace(
+                        &resource_key,
+                        grace_deadline,
+                        call_deadline,
+                        attempt > 0,
+                        rejected_instance.as_deref(),
+                    )
                     .await
                 {
                     Ok(Some(target)) => target,
@@ -779,6 +806,7 @@ impl ReplicaForwarder for ServerForwarder {
                     Ok(Ok(PendingOutcome::Reply(ForwardReply::NotHolder))) => {
                         self.invalidate_for(&resource_key);
                         if attempt == 0 {
+                            rejected_instance = Some(target.instance_id.clone());
                             continue;
                         }
                         return ForwardUnaryOutcome::Response(

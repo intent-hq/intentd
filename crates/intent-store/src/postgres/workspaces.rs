@@ -2283,14 +2283,24 @@ pub async fn workspace_home_node_id(
     tenant: super::TenantId,
     workspace_id: &str,
 ) -> Result<Option<String>> {
+    let key = super::tenant_registry::tenant_key(pool, &tenant);
+    let store = PgStore::for_key(
+        pool.clone(),
+        tenant,
+        super::PostgresOptions::default(),
+        key,
+        super::WriteRole::Unclaimed,
+    );
+    let mut tx = store.begin().await?;
     let row: Option<Option<String>> = sqlx::query_scalar(
         "SELECT node_id FROM workspace_home WHERE tenant_id = $1 AND workspace_id = $2",
     )
-    .bind(tenant.as_str())
+    .bind(store.tenant())
     .bind(workspace_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(db)?;
+    tx.commit().await.map_err(db)?;
     Ok(row.flatten().filter(|id| !id.trim().is_empty()))
 }
 

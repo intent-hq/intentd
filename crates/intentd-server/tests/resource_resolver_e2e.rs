@@ -21,22 +21,30 @@ use std::time::Duration;
 use futures_util::{SinkExt as _, StreamExt as _};
 use intent_core::caller::WireCredential;
 use intent_core::{
-    Caller, HomeId, HomeState, HostRole, PrincipalId, Workspace, WorkspaceHome, WorkspaceId,
+    Caller, HomeId, HomeState, HostRole, PrincipalId, Workspace, WorkspaceApi as _, WorkspaceHome,
+    WorkspaceId,
 };
 use intent_store::postgres::{
-    connect, live_tenant_holder_process, migrate, register_server_process, PgPool, PostgresOptions,
-    ServerProcessKeeper, TenantId, ROUTER_PROTOCOL_VERSION,
+    connect, deregister_server_process, live_tenant_holder_process, migrate,
+    register_server_process, PgPool, PostgresOptions, SecretKeyring, ServerProcessKeeper, TenantId,
+    ROUTER_PROTOCOL_VERSION,
 };
 use intent_store::{OrchestratorOnly, Store};
 use intent_transport::http_head::{parse_upgrade_head, read_request_head};
 use intent_transport::{
-    build_mtls_server_tls_config, ForwardUnaryOutcome, ForwardUnaryRequest, ReplicaForwarder as _,
+    build_mtls_server_tls_config, AsyncTokenStore, ForwardUnaryOutcome, ForwardUnaryRequest,
+    ReplicaForwarder as _, SecretTokenStore, TokenStore as _,
 };
 use intentd_server::forward::{
     ForwardEnvelope, ForwardKind, ForwardReply, ForwardReplyFrame, HolderLookupFn, PeerLinkPool,
     PeerPoolConfig, PeerTarget, PostgresResourceResolver, ServerForwarder,
     MACHINE_LINK_LEASE_SCOPE, MAX_PEER_FRAME_BYTES,
 };
+use intentd_server::listen::{
+    InternalMtlsConfig, ListenConfig, MultiTenantListenConfig, MultiTenantListener,
+    PublicRouterConfig, TenantMount,
+};
+use intentd_server::serve::{serve_tenant, LeaseTiming};
 use intentd_test_support::mtls::{generate_mtls_bundle, MtlsBundle};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt as _;
@@ -574,7 +582,7 @@ async fn unconnected_machine_falls_back_to_tenant_holder() {
 
     // 5. Machine whose `machine-link` lease has expired on the DB clock -> tenant holder.
     let expired_inst = format!("expired-holder-{}", fx.tenant);
-    register_server_process(
+    let expired_reg = register_server_process(
         &fx.pool,
         &expired_inst,
         "127.0.0.1:1",
@@ -609,6 +617,7 @@ async fn unconnected_machine_falls_back_to_tenant_holder() {
     // Peer B (link_holder) should never have been contacted for any fallback call.
     assert_eq!(fx.link_holder.handled_count.load(Ordering::SeqCst), 0);
 
+    let _ = deregister_server_process(&fx.pool, &expired_reg).await;
     fx.stop().await;
 }
 
@@ -738,4 +747,359 @@ async fn not_holder_from_stale_link_holder_falls_back_to_tenant_holder() {
 
     let _ = (&fx.tenant_store, &fx.link_store);
     fx.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_home_move_invalidates_caches_and_routes_to_new_holder() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let fx = TwoHolderFixture::start(&url, "home-move", "machine-old").await;
+
+    // Warm both `holder_cache` and `workspace_home_cache` for `ws-remote` -> Peer B.
+    assert_eq!(
+        forward_and_get_handler(
+            &fx.forwarder,
+            1,
+            "file.read",
+            json!({ "workspaceId": "ws-remote", "path": "README.md" }),
+        )
+        .await,
+        fx.link_holder.instance_id
+    );
+
+    // Move `ws-remote` to `machine-new` (unconnected -> should fall back to tenant holder)
+    // while Peer B rejects pre-dispatch with `NotHolder`.
+    fx.tenant_store
+        .set_workspace_home(
+            &WorkspaceId("ws-remote".to_owned()),
+            &WorkspaceHome {
+                home_id: HomeId("home-2".to_owned()),
+                node_id: Some("machine-new".to_owned()),
+                cloud_machine_id: None,
+                name: "Machine 2".to_owned(),
+                state: HomeState::Attached,
+                since: "2026-01-02T00:00:00.000Z".to_owned(),
+                last_backup_at: None,
+                backup_warning: false,
+                setup: None,
+            },
+        )
+        .await
+        .unwrap();
+    fx.link_holder
+        .return_not_holder
+        .store(true, Ordering::SeqCst);
+
+    // Attempt 0 hits cached Peer B -> `NotHolder` -> invalidates BOTH `holder_cache`
+    // and `workspace_home_cache` -> Attempt 1 re-reads `workspace_home.node_id` =
+    // `machine-new` (no link lease) -> falls back to Peer A (tenant holder).
+    assert_eq!(
+        forward_and_get_handler(
+            &fx.forwarder,
+            2,
+            "file.read",
+            json!({ "workspaceId": "ws-remote", "path": "README.md" }),
+        )
+        .await,
+        fx.tenant_holder.instance_id
+    );
+
+    fx.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_held_machine_link_lease_falls_back_to_tenant_holder() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let fx = TwoHolderFixture::start(&url, "self-link", "machine-1").await;
+    let replica_inst = format!("replica-{}", fx.tenant);
+    let self_reg = register_server_process(
+        &fx.pool,
+        &replica_inst,
+        "127.0.0.1:1",
+        ROUTER_PROTOCOL_VERSION,
+        "test",
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+
+    // Point `machine-self`'s live `machine-link` lease at the replica itself:
+    // resolver must never self-dial and must fall back to the tenant holder (Peer A).
+    sqlx::query(
+        "INSERT INTO lease (tenant_id, scope, lease_key, holder, lease_id, token, expires_at, acquired_at) \
+         VALUES ($1, $2, $3, $4, 'self-lease', 1, clock_timestamp() + interval '60 seconds', clock_timestamp())",
+    )
+    .bind(&fx.tenant)
+    .bind(MACHINE_LINK_LEASE_SCOPE)
+    .bind("machine-self")
+    .bind(&replica_inst)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        forward_and_get_handler(
+            &fx.forwarder,
+            1,
+            "remoteMachines.refresh",
+            json!({ "machineId": "machine-self" }),
+        )
+        .await,
+        fx.tenant_holder.instance_id
+    );
+
+    let _ = deregister_server_process(&fx.pool, &self_reg).await;
+    fx.stop().await;
+}
+
+/// Production `/internal/forward` (`MultiTenantListener` + `handle_unary_envelope`)
+/// regression test: when Peer B still holds a live `machine-link` lease and live
+/// `server_process` heartbeat after the tenant moved to Peer A, Peer B's fired
+/// tenant fence rejects the forwarded call with pre-dispatch `NotHolder`. The
+/// retry must exclude Peer B and fall back to Peer A rather than looping on B
+/// and surfacing `holder-unavailable`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fenced_link_holder_through_production_handler_falls_back_to_tenant_holder() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let pool = connect(&url, 8).await.unwrap();
+    migrate(&pool).await.unwrap();
+    let mtls = generate_mtls_bundle();
+    let ring = Arc::new(SecretKeyring::new("k1", &[0x42; 32]).unwrap());
+
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let tenant = format!("p2-prod-{}", &unique[..8]);
+    let owner_inst = format!("prod-owner-{tenant}");
+    let fenced_link_inst = format!("prod-link-{tenant}");
+    let replica_inst = format!("prod-replica-{tenant}");
+
+    let dir_a = dir.path().join("a");
+    let dir_b = dir.path().join("b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let make_listener_cfg = |root: &std::path::Path| MultiTenantListenConfig {
+        listen: ListenConfig {
+            socket_path: root.join("server.sock"),
+            bind_addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ws_port: 0,
+            tls_dir: root.join("tls"),
+            insecure: false,
+        },
+        router: PublicRouterConfig {
+            domain: Some("intent.test".to_owned()),
+            port: None,
+            public_hosts: Vec::new(),
+            default_tenant: None,
+        },
+        internal: Some(InternalMtlsConfig {
+            bind_addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            port: 0,
+            server_cert_pem: mtls.server_cert.clone(),
+            server_key_pem: mtls.server_key.clone(),
+            client_ca_pem: mtls.ca.clone(),
+            peer_ca_pem: None,
+        }),
+        forwarding_enabled: true,
+    };
+
+    // Peer B starts as owner, acquires `machine-link` lease for `machine-1`,
+    // mounts on a real `MultiTenantListener`, then loses the tenant lease (fence fires)
+    // while keeping its `machine-link` lease and `server_process` row live.
+    let served_b = serve_tenant(
+        pool.clone(),
+        &tenant,
+        &dir_b,
+        &fenced_link_inst,
+        LeaseTiming::default(),
+        ring.clone(),
+        OrchestratorOnly::for_tests(),
+    )
+    .await
+    .unwrap();
+    let _link_lease = served_b
+        .services()
+        .store()
+        .acquire_lease(
+            MACHINE_LINK_LEASE_SCOPE,
+            "machine-1",
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap()
+        .expect("peer B acquires machine-link lease");
+    let listener_b = MultiTenantListener::start(make_listener_cfg(&dir_b))
+        .await
+        .unwrap();
+    let val_pool_b = pool.clone();
+    listener_b.set_peer_instance_validator(Arc::new(move |inst| {
+        let pool = val_pool_b.clone();
+        Box::pin(async move {
+            intent_store::postgres::live_server_process(&pool, &inst)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        })
+    }));
+    listener_b
+        .mount_tenant_with_fence(
+            TenantMount {
+                tenant: &tenant,
+                services: served_b.services(),
+                bus: served_b.bus(),
+                reverse: served_b.reverse().clone(),
+                connections: served_b.connections(),
+                router_fingerprint: None,
+            },
+            Some(served_b.fence().clone()),
+        )
+        .await
+        .unwrap();
+    let addr_b = format!("127.0.0.1:{}", listener_b.internal_port().unwrap());
+    let keeper_b = ServerProcessKeeper::register_and_spawn(
+        pool.clone(),
+        &fenced_link_inst,
+        &addr_b,
+        ROUTER_PROTOCOL_VERSION,
+        "test",
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+
+    // Release Peer B's tenant lease and fire its fence (leaving `listener_b`,
+    // `keeper_b`, and the `machine-link` lease alive).
+    served_b.fence().fire("takeover overlap test");
+    served_b
+        .services()
+        .store()
+        .release_tenant_lease(served_b.lease().epoch())
+        .await
+        .unwrap();
+
+    // Peer A takes over the tenant lease and mounts on its own real `MultiTenantListener`.
+    let served_a = serve_tenant(
+        pool.clone(),
+        &tenant,
+        &dir_a,
+        &owner_inst,
+        LeaseTiming::default(),
+        ring,
+        OrchestratorOnly::for_tests(),
+    )
+    .await
+    .unwrap();
+    let listener_a = MultiTenantListener::start(make_listener_cfg(&dir_a))
+        .await
+        .unwrap();
+    let val_pool_a = pool.clone();
+    listener_a.set_peer_instance_validator(Arc::new(move |inst| {
+        let pool = val_pool_a.clone();
+        Box::pin(async move {
+            intent_store::postgres::live_server_process(&pool, &inst)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        })
+    }));
+    listener_a
+        .mount_tenant_with_fence(
+            TenantMount {
+                tenant: &tenant,
+                services: served_a.services(),
+                bus: served_a.bus(),
+                reverse: served_a.reverse().clone(),
+                connections: served_a.connections(),
+                router_fingerprint: None,
+            },
+            Some(served_a.fence().clone()),
+        )
+        .await
+        .unwrap();
+    let addr_a = format!("127.0.0.1:{}", listener_a.internal_port().unwrap());
+    let keeper_a = ServerProcessKeeper::register_and_spawn(
+        pool.clone(),
+        &owner_inst,
+        &addr_a,
+        ROUTER_PROTOCOL_VERSION,
+        "test",
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+
+    // Register Replica C so both listeners' peer_instance_validator accept it.
+    let keeper_r = ServerProcessKeeper::register_and_spawn(
+        pool.clone(),
+        &replica_inst,
+        "127.0.0.1:1",
+        ROUTER_PROTOCOL_VERSION,
+        "test",
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+
+    let forwarder = make_forwarder(pool.clone(), &tenant, &replica_inst, &mtls);
+
+    // Build a real legacy owner credential accepted by Peer A's production handler.
+    let raw_token = SecretTokenStore::new(served_a.services().secret_source())
+        .load_token()
+        .expect("tenant owner token");
+    let token_store = AsyncTokenStore::new(Arc::new(SecretTokenStore::new(
+        served_a.services().secret_source(),
+    )));
+    let primary = served_a.services().primary_principal_id().await.unwrap();
+
+    let req = ForwardUnaryRequest {
+        parent_conn_id: 1,
+        raw_request: String::new(),
+        method: "remoteMachines.models".to_owned(),
+        params: json!({ "nodeId": "machine-1" }),
+        rpc_id: Some(json!(99)),
+        caller: Some(Caller::Wire {
+            principal_id: primary.clone(),
+            host_role: HostRole::Owner,
+        }),
+        credential: Some(WireCredential::Legacy {
+            principal_id: primary,
+            authority: token_store.legacy_authority(raw_token),
+        }),
+        desktop: None,
+        client_id: None,
+        is_tcp: true,
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+
+    // Attempt 0 routes to fenced Peer B -> production `handle_unary_envelope` returns `NotHolder`.
+    // Attempt 1 excludes Peer B -> falls back to Peer A -> production handler runs and answers
+    // `-32602` (`machine-unknown`), NOT `-32603` (`holder-unavailable`).
+    let outcome = forwarder.forward_unary(req).await;
+    let ForwardUnaryOutcome::Response(Some(text)) = outcome else {
+        panic!("expected JSON-RPC response from Peer A, got {outcome:?}");
+    };
+    let parsed: Value = serde_json::from_str(&text).expect("valid JSON-RPC reply");
+    assert_eq!(
+        parsed["error"]["code"],
+        json!(-32602),
+        "expected Peer A's handler to run and return -32602 (machine-unknown), not holder-unavailable: {parsed}"
+    );
+
+    let _ = keeper_r.deregister().await;
+    let _ = keeper_a.deregister().await;
+    let _ = keeper_b.deregister().await;
+    listener_a.stop().await;
+    listener_b.stop().await;
+    served_a.close().await;
+    served_b.close().await;
 }
