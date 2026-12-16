@@ -1,6 +1,6 @@
 [package]
 name = "intent-linear"
-version = "0.11.483"
+version = "0.11.484"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
