@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.481] - 2026-12-16
+
+### 🐛 Bug Fixes
+
+- *(node)* Count starting agents, home ops, one-shots, and WIP pushes in idle-update work ([#4509](https://github.com/intent-hq/intentd/pull/4509))
+- *(executor)* Resolve home checkout for remote agent script_start ([#4510](https://github.com/intent-hq/intentd/pull/4510))
+
+
 ## [0.11.480] - 2026-12-16
 
 ### 🚀 Features
