@@ -157,18 +157,34 @@ pub enum DesktopState {
     },
 }
 
-/// Validate optional coordinate-scaling fields (`imageWidth`, `imageHeight`, `cropOffset`)
-/// on pointer actions. When either image dimension is provided, both must be finite > 0.
+/// Validate optional coordinate-scaling fields (`imageWidth`, `imageHeight`,
+/// `cropOffset`, `cropWidth`, `cropHeight`) on pointer actions.
 fn validate_coord_scaling(object: &serde_json::Map<String, Value>) -> DesktopResult<()> {
     let invalid = || DesktopError::new("invalid-params", "Invalid desktop action arguments");
     let pos_finite = |v: &Value| v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0);
     let nonneg_finite = |v: &Value| v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0);
-    let has_w = object.contains_key("imageWidth");
-    let has_h = object.contains_key("imageHeight");
-    if has_w != has_h {
+    let has_img_width = object.contains_key("imageWidth");
+    let has_img_height = object.contains_key("imageHeight");
+    if has_img_width != has_img_height {
         return Err(invalid());
     }
-    if has_w && (!pos_finite(&object["imageWidth"]) || !pos_finite(&object["imageHeight"])) {
+    if has_img_width && (!pos_finite(&object["imageWidth"]) || !pos_finite(&object["imageHeight"]))
+    {
+        return Err(invalid());
+    }
+    let has_crop_width = object.contains_key("cropWidth");
+    let has_crop_height = object.contains_key("cropHeight");
+    if has_crop_width != has_crop_height {
+        return Err(invalid());
+    }
+    if has_crop_width && (!pos_finite(&object["cropWidth"]) || !pos_finite(&object["cropHeight"])) {
+        return Err(invalid());
+    }
+    let has_offset = object.contains_key("cropOffset");
+    if has_crop_width && !has_offset {
+        return Err(invalid());
+    }
+    if has_offset && has_img_width && !has_crop_width {
         return Err(invalid());
     }
     if let Some(offset) = object.get("cropOffset") {
@@ -221,6 +237,8 @@ fn validate_action_inner(
             "imageWidth",
             "imageHeight",
             "cropOffset",
+            "cropWidth",
+            "cropHeight",
         ],
         "click" => &[
             "displayId",
@@ -233,6 +251,8 @@ fn validate_action_inner(
             "imageWidth",
             "imageHeight",
             "cropOffset",
+            "cropWidth",
+            "cropHeight",
         ],
         "type" => &["text", "windowId"],
         "keypress" => &["key", "modifiers", "windowId"],
@@ -247,6 +267,8 @@ fn validate_action_inner(
             "imageWidth",
             "imageHeight",
             "cropOffset",
+            "cropWidth",
+            "cropHeight",
         ],
         "drag" => &[
             "displayId",
@@ -257,6 +279,8 @@ fn validate_action_inner(
             "imageWidth",
             "imageHeight",
             "cropOffset",
+            "cropWidth",
+            "cropHeight",
         ],
         "focusWindow" => &["windowId"],
         "batch" if !in_batch => &[
@@ -786,9 +810,19 @@ mod tests {
         assert!(validate_action("screenshot", &json!({"maxEdge":9000})).is_err());
         assert!(validate_action(
             "click",
-            &json!({"layoutId":"l","x":100,"y":200,"imageWidth":1280,"imageHeight":800,"cropOffset":{"x":10,"y":20}})
+            &json!({"layoutId":"l","x":100,"y":200,"imageWidth":800,"imageHeight":500,"cropOffset":{"x":10,"y":20},"cropWidth":1600,"cropHeight":1000})
         )
         .is_ok());
+        assert!(validate_action(
+            "click",
+            &json!({"layoutId":"l","x":100,"y":200,"imageWidth":1280,"imageHeight":800,"cropOffset":{"x":10,"y":20}})
+        )
+        .is_err());
+        assert!(validate_action(
+            "click",
+            &json!({"layoutId":"l","x":100,"y":200,"cropWidth":1600,"cropHeight":1000})
+        )
+        .is_err());
         assert!(validate_action(
             "click",
             &json!({"layoutId":"l","x":100,"y":200,"imageWidth":1280})

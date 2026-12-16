@@ -10,6 +10,39 @@ pub(crate) const PRELUDE: &str = r"
     }]));
 ";
 
+pub(crate) async fn dispatch(
+    api: &Arc<dyn WorkspaceApi>,
+    workspace: &WorkspaceId,
+    method: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let method = match method {
+        "startControl" => "startControl",
+        "endControl" => "endControl",
+        "listDisplay" => "listDisplay",
+        "screenshot" => "screenshot",
+        "move" => "move",
+        "click" => "click",
+        "type" => "type",
+        "keypress" => "keypress",
+        "scroll" => "scroll",
+        "drag" => "drag",
+        "focusWindow" => "focusWindow",
+        "batch" => "batch",
+        "uiTree" => "uiTree",
+        "clickElement" => "clickElement",
+        "setValue" => "setValue",
+        "pressMenu" => "pressMenu",
+        other => return Err(format!("Unknown desktop method: {other}")),
+    };
+    intent_core::desktop::validate_action(method, args).map_err(|e| e.to_string())?;
+    let result = api
+        .desktop_agent_call(workspace.clone(), method.to_string(), args.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(attach_inline_mcp_image(method, result))
+}
+
 /// Extract inline base64 image bytes from a `screenshot` (or `batch` with trailing
 /// `screenshot`) into native MCP image content items so the model receives both
 /// compact metadata and pixels in a single tool turn without base64 bloat in text.
@@ -50,39 +83,6 @@ fn extract_display_image(shot: &mut Value) -> Option<(String, String)> {
         return None;
     }
     Some((mime.to_string(), data))
-}
-
-pub(crate) async fn dispatch(
-    api: &Arc<dyn WorkspaceApi>,
-    workspace: &WorkspaceId,
-    method: &str,
-    args: &Value,
-) -> Result<Value, String> {
-    let method = match method {
-        "startControl" => "startControl",
-        "endControl" => "endControl",
-        "listDisplay" => "listDisplay",
-        "screenshot" => "screenshot",
-        "move" => "move",
-        "click" => "click",
-        "type" => "type",
-        "keypress" => "keypress",
-        "scroll" => "scroll",
-        "drag" => "drag",
-        "focusWindow" => "focusWindow",
-        "batch" => "batch",
-        "uiTree" => "uiTree",
-        "clickElement" => "clickElement",
-        "setValue" => "setValue",
-        "pressMenu" => "pressMenu",
-        other => return Err(format!("Unknown desktop method: {other}")),
-    };
-    intent_core::desktop::validate_action(method, args).map_err(|e| e.to_string())?;
-    let result = api
-        .desktop_agent_call(workspace.clone(), method.to_string(), args.clone())
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(attach_inline_mcp_image(method, result))
 }
 
 #[cfg(test)]

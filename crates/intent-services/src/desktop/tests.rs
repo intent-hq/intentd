@@ -93,7 +93,8 @@ impl AgentReverseDispatch for Executor {
             Ok(match params["operation"].as_str().unwrap() {
                 "prepare" => {
                     let mut reply = json!({"computerId":if connection.client_id.as_str()=="primary" {"physical"} else {"second-physical"},"computerName":connection.client_id,"platform":"macos"});
-                    if let Some(caps) = self.prepare_capabilities.lock().unwrap().clone() {
+                    let caps = self.prepare_capabilities.lock().unwrap().clone();
+                    if let Some(caps) = caps {
                         reply["capabilities"] = caps;
                     }
                     reply

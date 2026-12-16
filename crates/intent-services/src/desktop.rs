@@ -948,6 +948,45 @@ impl Services {
             }
         }
         let caps = &live.binding.capabilities;
+        let unsupported = |detail: &str| {
+            let mut e = error("desktop-unsupported-operation", detail);
+            e.execution = Some("not_started".into());
+            e
+        };
+        match action["kind"].as_str() {
+            Some("batch") if !caps.batch => {
+                return Err(unsupported(
+                    "Batch desktop actions are unavailable on this client",
+                ));
+            }
+            Some("uiTree") if !caps.ui_tree => {
+                return Err(unsupported(
+                    "Accessibility tree inspection is unavailable on this client",
+                ));
+            }
+            Some("clickElement" | "setValue" | "pressMenu") if !caps.semantic_actions => {
+                return Err(unsupported(
+                    "Semantic accessibility actions are unavailable on this client",
+                ));
+            }
+            Some("screenshot") if !caps.inline_screenshot => {
+                let uses_fast_opts = action.as_object().is_some_and(|o| {
+                    o.contains_key("maxEdge")
+                        || o.contains_key("format")
+                        || o.contains_key("quality")
+                        || o.contains_key("inline")
+                        || o.contains_key("saveAsset")
+                        || o.contains_key("cropWindowId")
+                        || o.contains_key("region")
+                });
+                if uses_fast_opts {
+                    return Err(unsupported(
+                        "Fast inline/cropped screenshots are unavailable on this client",
+                    ));
+                }
+            }
+            _ => {}
+        }
         if caps.inline_screenshot {
             apply_fast_screenshot_defaults(&mut action);
         }
@@ -1013,33 +1052,42 @@ impl Services {
             Ok(Ok(mut response))
                 if response["commandId"] == command_id && response["sequence"] == sequence =>
             {
-                validate_result(
-                    &response["result"],
-                    &result_action,
-                    &live.binding.workspace_id,
-                )
-                .map(|()| {
-                    let top_telemetry = response
-                        .get_mut("telemetry")
-                        .and_then(Value::as_object_mut)
-                        .map(|t| {
-                            t.insert("validateMs".into(), json!(validate_ms.round()));
-                            t.insert("rpcMs".into(), json!(rpc_ms.round()));
-                            Value::Object(t.clone())
-                        });
-                    if let Some(telemetry) = top_telemetry {
-                        if let Some(obj) = response["result"].as_object_mut() {
-                            obj.insert("telemetry".to_string(), telemetry);
+                if response
+                    .get("telemetry")
+                    .is_some_and(|t| !validate_telemetry(t))
+                {
+                    let mut e = error("desktop-execution-failed", "Invalid native desktop result");
+                    e.execution = Some("unknown".into());
+                    Err(e)
+                } else {
+                    validate_result(
+                        &response["result"],
+                        &result_action,
+                        &live.binding.workspace_id,
+                    )
+                    .map(|()| {
+                        let top_telemetry = response
+                            .get_mut("telemetry")
+                            .and_then(Value::as_object_mut)
+                            .map(|t| {
+                                t.insert("validateMs".into(), json!(validate_ms.round()));
+                                t.insert("rpcMs".into(), json!(rpc_ms.round()));
+                                Value::Object(t.clone())
+                            });
+                        if let Some(telemetry) = top_telemetry {
+                            if let Some(obj) = response["result"].as_object_mut() {
+                                obj.insert("telemetry".to_string(), telemetry);
+                            }
+                        } else if let Some(telemetry) = response["result"]
+                            .get_mut("telemetry")
+                            .and_then(Value::as_object_mut)
+                        {
+                            telemetry.insert("validateMs".into(), json!(validate_ms.round()));
+                            telemetry.insert("rpcMs".into(), json!(rpc_ms.round()));
                         }
-                    } else if let Some(telemetry) = response["result"]
-                        .get_mut("telemetry")
-                        .and_then(Value::as_object_mut)
-                    {
-                        telemetry.insert("validateMs".into(), json!(validate_ms.round()));
-                        telemetry.insert("rpcMs".into(), json!(rpc_ms.round()));
-                    }
-                    response["result"].clone()
-                })
+                        response["result"].clone()
+                    })
+                }
             }
             Ok(Err(e)) => Err(e),
             _ => {
@@ -2140,6 +2188,8 @@ fn validate_screenshot_result(
         "imageWidth",
         "imageHeight",
         "cropOffset",
+        "cropWidth",
+        "cropHeight",
     ];
     if dobj.keys().any(|k| !allowed_display.contains(&k.as_str()))
         || string(display, "displayId").is_err()
@@ -2182,14 +2232,31 @@ fn validate_screenshot_result(
     {
         return Err(());
     }
+    let has_crop_offset = dobj.contains_key("cropOffset");
+    let has_crop_w = dobj.contains_key("cropWidth");
+    let has_crop_h = dobj.contains_key("cropHeight");
+    if has_crop_offset != has_crop_w || has_crop_offset != has_crop_h {
+        return Err(());
+    }
     if let Some(offset) = dobj.get("cropOffset") {
         let Some(omap) = offset.as_object() else {
             return Err(());
         };
-        if omap.len() != 2
-            || omap.get("x").and_then(Value::as_i64).is_none_or(|n| n < 0)
-            || omap.get("y").and_then(Value::as_i64).is_none_or(|n| n < 0)
-        {
+        let Some(ox) = omap.get("x").and_then(Value::as_u64) else {
+            return Err(());
+        };
+        let Some(oy) = omap.get("y").and_then(Value::as_u64) else {
+            return Err(());
+        };
+        let Some(cw) = display["cropWidth"].as_u64().filter(|&n| n > 0) else {
+            return Err(());
+        };
+        let Some(ch) = display["cropHeight"].as_u64().filter(|&n| n > 0) else {
+            return Err(());
+        };
+        let dw = display["width"].as_u64().ok_or(())?;
+        let dh = display["height"].as_u64().ok_or(())?;
+        if omap.len() != 2 || ox.saturating_add(cw) > dw || oy.saturating_add(ch) > dh {
             return Err(());
         }
     }
@@ -2311,8 +2378,26 @@ fn validate_result(result: &Value, action: &Value, workspace: &WorkspaceId) -> D
                 return Err(invalid());
             }
             if let Some(shot) = result.get("screenshot") {
-                let empty_action = json!({"kind": "screenshot"});
-                validate_screenshot_result(shot, &empty_action, workspace)
+                let mut shot_action = json!({"kind": "screenshot"});
+                if action["captureAfter"] == Value::Bool(true) {
+                    if let Some(d) = action
+                        .get("captureOptions")
+                        .and_then(|c| c.get("displayId"))
+                        .or_else(|| action.get("displayId"))
+                        .cloned()
+                    {
+                        shot_action["displayId"] = d;
+                    }
+                    if let Some(l) = action
+                        .get("captureOptions")
+                        .and_then(|c| c.get("layoutId"))
+                        .or_else(|| action.get("layoutId"))
+                        .cloned()
+                    {
+                        shot_action["layoutId"] = l;
+                    }
+                }
+                validate_screenshot_result(shot, &shot_action, workspace)
                     .map_err(|()| invalid())?;
             }
             Ok(())
