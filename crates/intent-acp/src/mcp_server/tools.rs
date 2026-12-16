@@ -929,6 +929,41 @@ const TASK_GRAPH_CONVERT_BLOCKS_GRAMMAR: &str = " The fence line takes optional 
 const TASK_GRAPH_CONVERT_BLOCKS_GRAMMAR_OFF: &str =
     " `createdTasks` is `[{ key?, title, noteId }]` in block order; `warnings` names skipped relation references.";
 
+/// `ws.crossWorkspace.*` doc rewrites applied when
+/// `agentFeatures.crossWorkspaceSearch` is enabled for non-Assistant bridges
+/// (read-only search, notes, and agent conversations span all visible
+/// workspaces across repositories; `send` stays parent/child only).
+const CROSS_WORKSPACE_SEARCH_DOC_REWRITES: &[(&str, &str)] = &[
+    (
+        "ws.crossWorkspace.* — sibling workspaces",
+        "ws.crossWorkspace.* — all workspaces (read-only)",
+    ),
+    (
+        "Read a note from a sibling, parent or child workspace. `listSiblings()` siblings share this repository; the parent, children and lineage siblings (`ws.workspace.details()`) may be in any repository. Use `listSiblings()` first to discover sibling workspace IDs; use noteId=`spec` for its spec.",
+        "Read a note from any visible workspace (read-only). Use `search()` or `listSiblings()` to discover workspace IDs; use noteId=`spec` for its spec.",
+    ),
+    (
+        "List notes in a sibling, parent or child workspace. Same scope as `readNote()`, lineage siblings included.",
+        "List notes in any visible workspace (read-only).",
+    ),
+    (
+        "List the agents of a parent, child or sibling workspace.",
+        "List the agents of any visible workspace (read-only).",
+    ),
+    (
+        "Read an agent's conversation in a parent, child or sibling workspace.",
+        "Read an agent's conversation in any visible workspace (read-only).",
+    ),
+    (
+        "Find sibling workspaces (same scope as `listSiblings`)",
+        "Find workspaces across all repositories (read-only)",
+    ),
+    (
+        ", best first; `limit` defaults to 20 (max 100).",
+        ", plus `repository` / `repositoryPath`, best first; `limit` defaults to 20 (max 100).",
+    ),
+];
+
 /// The `[agentFeatures]` settings path whose toggle is off and gates `method`
 /// (the `host({ method })` frame name, e.g. `hook.list`), or `None` when the
 /// method is not feature-gated or its toggle is on. The dispatch-deny layer
@@ -976,7 +1011,8 @@ pub fn workspace_api_description(
         WORKSPACE_API_DESCRIPTION
     };
     let gated = gated_prefixes(features);
-    if gated.is_empty() && features.task_graph {
+    let cross_workspace_rewrite = !is_chief && features.cross_workspace_search;
+    if gated.is_empty() && features.task_graph && !cross_workspace_rewrite {
         return Cow::Borrowed(base);
     }
     let mut out = prune_doc_lines(base, |line| {
@@ -1036,6 +1072,11 @@ pub fn workspace_api_description(
                 TASK_GRAPH_CONVERT_BLOCKS_GRAMMAR_OFF,
                 1,
             );
+    }
+    if cross_workspace_rewrite {
+        for (from, to) in CROSS_WORKSPACE_SEARCH_DOC_REWRITES {
+            out = out.replacen(from, to, 1);
+        }
     }
     Cow::Owned(out)
 }
@@ -2177,6 +2218,7 @@ mod tests {
                 task_graph: false,
                 peer_agents: false,
                 mcp_tools: false,
+                cross_workspace_search: false,
             },
         ));
         for is_chief in [false, true] {
@@ -3590,6 +3632,7 @@ mod tests {
             task_graph: false,
             peer_agents: false,
             mcp_tools: false,
+            cross_workspace_search: false,
         };
         for is_chief in [false, true] {
             let pruned = workspace_api_description(is_chief, &features);
@@ -4158,6 +4201,7 @@ const run = async (s, out) => {{
             task_graph: false,
             peer_agents: false,
             mcp_tools: false,
+            cross_workspace_search: false,
         };
         assert_eq!(
             denied_feature(&all_off, "hook.schedule"),
@@ -4674,5 +4718,43 @@ mod plain_folder_tests {
                 "stale plain-folder rewrite: {from}"
             );
         }
+    }
+
+    #[test]
+    fn cross_workspace_search_doc_rewrites_match_and_compose_with_plain_folder() {
+        for (from, _) in CROSS_WORKSPACE_SEARCH_DOC_REWRITES {
+            assert!(
+                WORKSPACE_API_DESCRIPTION.contains(from),
+                "stale crossWorkspaceSearch rewrite: {from}"
+            );
+        }
+        let off = AgentFeaturesSettings::default();
+        assert!(matches!(
+            workspace_api_description(false, &off),
+            Cow::Borrowed(_)
+        ));
+        let on = AgentFeaturesSettings {
+            cross_workspace_search: true,
+            ..off
+        };
+        let desc = workspace_api_description(false, &on);
+        assert!(desc.contains("ws.crossWorkspace.* — all workspaces (read-only)"));
+        assert!(desc.contains("Find workspaces across all repositories (read-only)"));
+        assert!(desc.contains("plus `repository` / `repositoryPath`"));
+        assert!(desc.contains("Read a note from any visible workspace (read-only)."));
+        assert!(desc.contains("List notes in any visible workspace (read-only)."));
+        assert!(desc.contains("List the agents of any visible workspace (read-only)."));
+        assert!(desc.contains("Read an agent's conversation in any visible workspace (read-only)."));
+
+        // Plain-folder rewrite still removes git/PR text from the widened search line.
+        let plain = plain_folder_description(&desc);
+        assert!(plain.contains("Find workspaces across all repositories (read-only) by free text."));
+        assert!(!plain.contains("pullRequests?"));
+
+        // Chief (Assistant) description is unaffected.
+        assert!(matches!(
+            workspace_api_description(true, &on),
+            Cow::Borrowed(_)
+        ));
     }
 }

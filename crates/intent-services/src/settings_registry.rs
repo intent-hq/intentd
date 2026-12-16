@@ -184,6 +184,7 @@ pub(crate) const KNOWN_PATHS: &[&str] = &[
     "agentFeatures.taskGraph",
     "agentFeatures.peerAgents",
     "agentFeatures.mcpTools",
+    "agentFeatures.crossWorkspaceSearch",
     "prMonitor.debounceSeconds",
     "prMonitor.maxPerAgent",
     "prMonitor.pollSeconds",

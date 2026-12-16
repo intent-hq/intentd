@@ -2074,6 +2074,8 @@ const READ_ONLY_OWNER_LOCAL_READS: &[(&str, &[&str])] = &[
     ("app.pendingPermissions", &["apps"]),
     ("app.storage.get", &["apps"]),
     ("app.storage.list", &["apps"]),
+    ("crossWorkspace.listNotes", &["settings_registry"]),
+    ("crossWorkspace.readNote", &["settings_registry"]),
     ("github.authStatus", &["github_auth_flow", "secrets"]),
     (
         "github.branches.listCached",

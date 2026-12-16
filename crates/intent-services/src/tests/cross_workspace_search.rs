@@ -370,3 +370,246 @@ async fn app_search_is_assistant_only_and_needs_a_criterion() {
         .unwrap_err();
     assert!(err.to_string().contains("non-empty query"), "{err}");
 }
+
+#[intent_test_macros::daemon_test]
+async fn cross_workspace_search_setting_widens_read_only_access_and_honors_guest_guard() {
+    use std::sync::Arc;
+
+    use intent_core::{
+        note_read_bounds::LineWindow, AgentId, AgentSession, AgentStatus, Error, NoteId, Principal,
+        PrincipalId, WorkspaceRole,
+    };
+    use serde_json::json;
+
+    let tmp = TempDb::new();
+    let config_path = tmp.path.with_extension("toml");
+    std::fs::write(&config_path, "").expect("write empty config");
+    let registry = Arc::new(
+        crate::settings_registry::SettingsRegistry::load(&config_path).expect("load registry"),
+    );
+    let store = Store::open(&tmp.path).await.expect("open store");
+
+    let mut caller = workspace(&WorkspaceId::from("ws-caller"));
+    caller.title = "Caller workspace".to_string();
+    caller.repository_path = Some("/repo/a".to_string());
+
+    let mut sibling = workspace(&WorkspaceId::from("ws-sibling"));
+    sibling.title = "Same repo login".to_string();
+    sibling.repository_path = Some("/repo/a".to_string());
+
+    let mut other = workspace(&WorkspaceId::from("ws-other"));
+    other.title = "Other repo login".to_string();
+    other.repository_path = Some("/repo/b".to_string());
+    other.repository_owner = Some("intent-hq".to_string());
+    other.repository_name = Some("other-repo".to_string());
+
+    let mut plain = workspace(&WorkspaceId::from("ws-plain"));
+    plain.title = "Plain folder".to_string();
+    plain.plain_folder = true;
+
+    let mut deleted = workspace(&WorkspaceId::from("ws-deleted"));
+    deleted.title = "Deleted login".to_string();
+    deleted.repository_path = Some("/repo/c".to_string());
+    deleted.status = WorkspaceStatus::Deleted;
+
+    for w in [&caller, &sibling, &other, &plain, &deleted] {
+        store.insert_workspace(w).await.expect("insert workspace");
+    }
+    store
+        .insert_note(&note(&other.id, "spec", "Cross-repo login architecture"))
+        .await
+        .expect("other note");
+    let caller_agent = AgentId::from("agent-caller");
+    let other_agent = AgentId::from("agent-other");
+    store
+        .insert_agent_session(&AgentSession {
+            id: caller_agent.clone(),
+            workspace_id: caller.id.clone(),
+            name: "Caller".to_string(),
+            status: AgentStatus::Idle,
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+            updated_at: "2026-12-01T00:00:00Z".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("caller agent");
+    store
+        .insert_agent_session(&AgentSession {
+            id: other_agent.clone(),
+            workspace_id: other.id.clone(),
+            name: "Other".to_string(),
+            status: AgentStatus::Idle,
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+            updated_at: "2026-12-01T00:00:00Z".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("other agent");
+
+    let svc = Services::new_isolated(store.clone()).with_settings_registry(Arc::clone(&registry));
+
+    // Off by default: search stays same-repo only, and cross-repo reads fail.
+    let v = svc
+        .cross_workspace_search(caller.id.clone(), search(Some("login"), None))
+        .await
+        .expect("default search");
+    assert_eq!(sorted_ids(&v), ["ws-sibling"]);
+    assert!(svc
+        .cross_workspace_list_notes(caller.id.clone(), other.id.clone())
+        .await
+        .is_err());
+    assert!(svc
+        .cross_workspace_read_note(
+            caller.id.clone(),
+            other.id.clone(),
+            NoteId::from("spec"),
+            LineWindow::default(),
+            true,
+        )
+        .await
+        .is_err());
+    assert!(svc
+        .cross_workspace_lineage_target(caller.id.clone(), other.id.clone())
+        .await
+        .is_err());
+
+    // Turn on agentFeatures.crossWorkspaceSearch: read-only search, notes, and
+    // agent/conversation target reads widen across all visible repositories.
+    registry
+        .apply(&[(
+            "agentFeatures.crossWorkspaceSearch".to_string(),
+            json!(true),
+        )])
+        .expect("enable crossWorkspaceSearch");
+
+    let v = svc
+        .cross_workspace_search(caller.id.clone(), search(Some("login"), None))
+        .await
+        .expect("widened search");
+    assert_eq!(sorted_ids(&v), ["ws-other", "ws-sibling"]);
+    let other_row = v["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "ws-other")
+        .expect("ws-other row");
+    assert_eq!(other_row["repository"], "intent-hq/other-repo");
+    assert_eq!(other_row["repositoryPath"], "/repo/b");
+
+    // Plain-folder / repo-less caller can also search across all workspaces.
+    let from_plain = svc
+        .cross_workspace_search(plain.id.clone(), search(Some("login"), None))
+        .await
+        .expect("plain-folder search");
+    assert_eq!(sorted_ids(&from_plain), ["ws-other", "ws-sibling"]);
+
+    // Notes and agent/conversation reads succeed across repositories.
+    let notes = svc
+        .cross_workspace_list_notes(caller.id.clone(), other.id.clone())
+        .await
+        .expect("cross-repo listNotes");
+    assert_eq!(notes.as_array().map(Vec::len), Some(1));
+    let read = svc
+        .cross_workspace_read_note(
+            caller.id.clone(),
+            other.id.clone(),
+            NoteId::from("spec"),
+            LineWindow::default(),
+            true,
+        )
+        .await
+        .expect("cross-repo readNote");
+    assert_eq!(read["content"], "Cross-repo login architecture");
+    let target = svc
+        .cross_workspace_lineage_target(caller.id.clone(), other.id.clone())
+        .await
+        .expect("cross-repo agent read target");
+    assert_eq!(target.id, other.id);
+
+    // Deleted and Assistant targets are never readable.
+    assert!(svc
+        .cross_workspace_list_notes(caller.id.clone(), deleted.id.clone())
+        .await
+        .is_err());
+    assert!(svc
+        .cross_workspace_lineage_target(caller.id.clone(), deleted.id.clone())
+        .await
+        .is_err());
+    assert!(svc
+        .cross_workspace_lineage_target(caller.id.clone(), chief())
+        .await
+        .is_err());
+
+    // Messaging (`send`) stays strictly direct-lineage only.
+    let send_err = svc
+        .cross_workspace_send(
+            caller.id.clone(),
+            caller_agent.clone(),
+            other.id.clone(),
+            other_agent.clone(),
+            "hello".to_string(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(send_err, Error::NotFound(_)),
+        "send must stay direct-lineage only: {send_err}"
+    );
+
+    // Guest collaborators block cross-repo widening: search falls back to
+    // same-repo siblings and cross-repo reads fail with Forbidden.
+    let guest = Principal {
+        id: PrincipalId::new(),
+        github_user_id: None,
+        login: Some("guest".to_string()),
+        display_name: None,
+        avatar_url: None,
+        is_primary: false,
+        created_at: "2026-12-01T00:00:00Z".to_string(),
+        updated_at: "2026-12-01T00:00:00Z".to_string(),
+        identity: None,
+    };
+    store.upsert_principal(&guest).await.expect("upsert guest");
+    store
+        .add_workspace_member(&caller.id, &guest.id, WorkspaceRole::Collaborator)
+        .await
+        .expect("add guest");
+
+    let guest_search = svc
+        .cross_workspace_search(caller.id.clone(), search(Some("login"), None))
+        .await
+        .expect("guest search falls back to same-repo");
+    assert_eq!(sorted_ids(&guest_search), ["ws-sibling"]);
+    assert!(matches!(
+        svc.cross_workspace_list_notes(caller.id.clone(), other.id.clone())
+            .await
+            .unwrap_err(),
+        Error::Forbidden(_)
+    ));
+    assert!(matches!(
+        svc.cross_workspace_lineage_target(caller.id.clone(), other.id.clone())
+            .await
+            .unwrap_err(),
+        Error::Forbidden(_)
+    ));
+
+    // Flipping the toggle back off revokes cross-repo access live immediately.
+    registry
+        .apply(&[(
+            "agentFeatures.crossWorkspaceSearch".to_string(),
+            json!(false),
+        )])
+        .expect("disable crossWorkspaceSearch");
+    assert!(svc
+        .cross_workspace_search(plain.id.clone(), search(Some("login"), None))
+        .await
+        .is_err());
+    assert!(svc
+        .cross_workspace_list_notes(plain.id.clone(), other.id.clone())
+        .await
+        .is_err());
+
+    let _ = std::fs::remove_file(&config_path);
+}

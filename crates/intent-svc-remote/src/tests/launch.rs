@@ -318,7 +318,13 @@ async fn a_placed_agent_launches_on_its_first_runtime() {
         .unwrap();
     assert_eq!(
         launch.agent_features,
-        serde_json::to_value(f.services.session_agent_features(&session)).unwrap()
+        crate::launch::remote_launch_agent_features(&f.services.session_agent_features(&session))
+            .unwrap()
+    );
+    assert!(
+        launch.agent_features.get("crossWorkspaceSearch").is_none(),
+        "remote launch omits crossWorkspaceSearch for compatibility with older nodes: {}",
+        launch.agent_features
     );
     assert!(!launch.is_sub_agent);
     // The machine builds the agent's workspace_api description for the
@@ -3377,4 +3383,49 @@ async fn reset_revived_workspace_updates_placement_view_and_head_refs() {
         None
     );
     f.node.shutdown();
+}
+
+/// Older remote nodes deserialize `LaunchCommand.agent_features` into
+/// `AgentFeaturesSettings` with `#[serde(deny_unknown_fields)]` and have no
+/// `crossWorkspaceSearch` field. Encoding for remote launch must omit it even
+/// when enabled so upgraded heads keep launching agents on older nodes.
+#[test]
+fn remote_launch_omits_cross_workspace_search_for_older_nodes() {
+    #[expect(clippy::struct_excessive_bools)]
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+    #[derive(Default)]
+    struct PriorNodeAgentFeatures {
+        background_hooks: bool,
+        host_exec: bool,
+        scripts: bool,
+        terminal_access: bool,
+        browser_automation: bool,
+        desktop_control: bool,
+        rich_chat_blocks: bool,
+        structured_questions: bool,
+        secret_requests: bool,
+        attention_requests: bool,
+        state_snapshot: bool,
+        pr_monitor: bool,
+        task_graph: bool,
+        peer_agents: bool,
+        mcp_tools: bool,
+    }
+
+    for enabled in [false, true] {
+        let features = intent_core::settings_file::AgentFeaturesSettings {
+            cross_workspace_search: enabled,
+            ..Default::default()
+        };
+        let encoded = crate::launch::remote_launch_agent_features(&features).unwrap();
+        assert!(
+            encoded.get("crossWorkspaceSearch").is_none(),
+            "encoded features for enabled={enabled} leaked crossWorkspaceSearch: {encoded}"
+        );
+        let decoded: PriorNodeAgentFeatures = serde_json::from_value(encoded)
+            .expect("prior-release node must accept remote Launch.agent_features");
+        assert!(decoded.mcp_tools);
+        assert!(decoded.background_hooks);
+    }
 }

@@ -3327,6 +3327,14 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             true,
         )
         .with_token_impact("~170 tokens/session"),
+        boolean(
+            "agentFeatures.crossWorkspaceSearch",
+            "Cross-workspace search",
+            "Allow agents to search and read notes and conversations across all workspaces (read-only), and hint them to look across workspaces for relevant information",
+            "agentFeatures",
+            false,
+        )
+        .with_token_impact("~100 tokens/session"),
         number(
             "prMonitor.maxPerAgent",
             "PR monitors per agent",
@@ -5599,6 +5607,7 @@ mod tests {
             "agentFeatures.taskGraph",
             "agentFeatures.peerAgents",
             "agentFeatures.mcpTools",
+            "agentFeatures.crossWorkspaceSearch",
             "prMonitor.maxPerAgent",
             "prMonitor.debounceSeconds",
             "prMonitor.pollSeconds",
@@ -9258,6 +9267,7 @@ mod tests {
             ("agentFeatures.taskGraph", true),
             ("agentFeatures.peerAgents", true),
             ("agentFeatures.mcpTools", true),
+            ("agentFeatures.crossWorkspaceSearch", false),
         ];
         for (path, default) in paths {
             let def = find_definition(path).unwrap_or_else(|| panic!("{path} missing"));
@@ -9364,6 +9374,7 @@ mod tests {
                 "~170 tokens/session + variable per completion wake",
             ),
             ("agentFeatures.peerAgents", "~80 tokens/session"),
+            ("agentFeatures.crossWorkspaceSearch", "~100 tokens/session"),
         ];
         for (path, impact) in expected {
             let def = find_definition(path).unwrap_or_else(|| panic!("{path} missing"));
