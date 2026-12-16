@@ -6313,9 +6313,42 @@ impl IdleUpdateState {
         local.filter(|_| self.busy_turns(0) == 0)
     }
 
+    /// Remote non-turn operations in flight on this machine: starting agents
+    /// (and setup retries), workspace home opens/setups/pushes/stops/calls,
+    /// and remote quick actions (`oneShot`).
+    fn remote_operations_in_flight(&self) -> usize {
+        self.remote_work().operations()
+    }
+
+    /// Start of the current stretch with no remote non-turn operation in
+    /// flight: `None` while one is, otherwise the later of boot and the last
+    /// remote work seen.
+    fn remote_operations_idle_since(&self) -> Option<std::time::Instant> {
+        let in_flight = self.remote_operations_in_flight();
+        (in_flight == 0).then(|| {
+            self.remote_busy_at()
+                .map_or(self.boot_at, |t| t.max(self.boot_at))
+        })
+    }
+
+    /// Combined continuous-idle start across turns, command scripts, provider
+    /// background workers, and remote operations.
+    fn idle_since(&self, local_turns: Option<std::time::Instant>) -> Option<std::time::Instant> {
+        combined_idle_since(
+            combined_idle_since(
+                combined_idle_since(
+                    self.turns_idle_since(local_turns),
+                    scripts_idle_since(self.command_scripts(), self.boot_at),
+                ),
+                workers_idle_since(self.background_workers(), self.boot_at),
+            ),
+            self.remote_operations_idle_since(),
+        )
+    }
+
     fn remote_work(&self) -> executor::RemoteWork {
         let work = (self.remote_work)();
-        if work.turns > 0 || work.scripts > 0 || work.workers > 0 {
+        if work.is_busy() {
             *self
                 .remote_busy_at
                 .lock()
@@ -6375,11 +6408,12 @@ impl IdleUpdateState {
         let now_sys = std::time::SystemTime::now();
         let running_scripts = self.command_scripts().in_flight;
         let running_workers = self.background_workers().in_flight;
+        let remote_ops = self.remote_operations_in_flight();
         let restart_pending = self.is_restart_pending();
         let restart_deferred_until = restart_deferred_until(
             restart_pending,
             busy_turns,
-            running_scripts + running_workers,
+            running_scripts + running_workers + remote_ops,
             self.script_wait_deadline(),
             now,
         )
@@ -6652,13 +6686,7 @@ fn spawn_idle_update_requester(
             ticker.tick().await;
             let now = std::time::Instant::now();
             let mut timing = state.timing();
-            timing.idle_since = combined_idle_since(
-                combined_idle_since(
-                    state.turns_idle_since(manager.idle_since()),
-                    scripts_idle_since(state.command_scripts(), state.boot_at),
-                ),
-                workers_idle_since(state.background_workers(), state.boot_at),
-            );
+            timing.idle_since = state.idle_since(manager.idle_since());
             let policy = IdleUpdatePolicy::from_settings(
                 state.advertised,
                 &settings_registry.snapshot().effective.updates,
@@ -6787,7 +6815,8 @@ fn spawn_staged_restart_watcher(
                 let busy = state.busy_turns(manager.list_busy().len());
                 let scripts = state.command_scripts().in_flight;
                 let workers = state.background_workers().in_flight;
-                let background = scripts + workers;
+                let remote_ops = state.remote_operations_in_flight();
+                let background = scripts + workers + remote_ops;
                 let now = std::time::Instant::now();
                 if busy == 0 && background > 0 && script_deadline.is_none() {
                     script_deadline = Some(now + STAGED_RESTART_SCRIPT_WAIT_CAP);
@@ -6799,8 +6828,9 @@ fn spawn_staged_restart_watcher(
                         tracing::warn!(
                             scripts,
                             workers,
+                            remote_ops,
                             cap_minutes = STAGED_RESTART_SCRIPT_WAIT_CAP.as_secs() / 60,
-                            "staged update restart stopped waiting for running scripts/workers; restarting anyway"
+                            "staged update restart stopped waiting for running scripts/workers/remote ops; restarting anyway"
                         );
                         break;
                     }
@@ -6812,15 +6842,17 @@ fn spawn_staged_restart_watcher(
                         tracing::info!(
                             scripts,
                             workers,
+                            remote_ops,
                             cap_minutes = STAGED_RESTART_SCRIPT_WAIT_CAP.as_secs() / 60,
-                            "staged update restart waiting for running scripts/workers"
+                            "staged update restart waiting for running scripts/workers/remote ops"
                         );
                     }
                     StagedRestartWait::Scripts => {
                         tracing::debug!(
                             scripts,
                             workers,
-                            "staged update restart waiting for running scripts/workers"
+                            remote_ops,
+                            "staged update restart waiting for running scripts/workers/remote ops"
                         );
                     }
                 }
@@ -10176,6 +10208,7 @@ for line in sys.stdin:
             turns: 1,
             scripts: 2,
             workers: 1,
+            ..Default::default()
         };
         let seen = std::time::Instant::now();
         assert_eq!(state.busy_turns(3), 4, "remote turns add to local ones");
@@ -10217,6 +10250,111 @@ for line in sys.stdin:
             workers_idle_since(after_workers, state.boot_at),
             after_workers.last_settled_at
         );
+    }
+
+    /// Starting remote agents, home operations, and remote quick actions
+    /// (`oneShot`) hold off idle-update requests and staged restarts (up to
+    /// the script wait cap) and restart the idle grace when they settle,
+    /// without inflating `runningScripts`.
+    #[cfg(unix)]
+    #[test]
+    fn remote_operations_hold_idle_update_and_staged_restart_without_inflating_scripts() {
+        let cases = [
+            (
+                "starting agent",
+                executor::RemoteWork {
+                    starting: 1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "home operation",
+                executor::RemoteWork {
+                    homes: 1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "one-shot",
+                executor::RemoteWork {
+                    one_shots: 1,
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (label, active) in cases {
+            let remote = Arc::new(std::sync::Mutex::new(executor::RemoteWork::default()));
+            let probe = remote.clone();
+            let state = IdleUpdateState::with_probes(
+                true,
+                Arc::new(Default::default),
+                Arc::new(Default::default),
+                Arc::new(move || *probe.lock().unwrap()),
+            );
+            assert_eq!(
+                state.idle_since(Some(state.boot_at)),
+                Some(state.boot_at),
+                "{label}: idle at boot"
+            );
+
+            *remote.lock().unwrap() = active;
+            let seen = std::time::Instant::now();
+            assert_eq!(
+                state.idle_since(Some(state.boot_at)),
+                None,
+                "{label}: holds off idle update requester"
+            );
+            assert_eq!(state.remote_operations_in_flight(), 1, "{label}");
+            assert_eq!(
+                state.command_scripts().in_flight,
+                0,
+                "{label}: does not inflate command_scripts"
+            );
+
+            let now = std::time::Instant::now();
+            let deadline = now + STAGED_RESTART_SCRIPT_WAIT_CAP;
+            state.set_script_wait_deadline(Some(deadline));
+            state
+                .restart_pending
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let status = state.status(true, true, 0);
+            assert_eq!(
+                status.running_scripts, 0,
+                "{label}: does not inflate status.running_scripts"
+            );
+            assert!(
+                status.restart_deferred_until.is_some(),
+                "{label}: pending restart reports deferral deadline"
+            );
+            assert_eq!(
+                staged_restart_wait(0, state.remote_operations_in_flight(), now, Some(deadline)),
+                StagedRestartWait::Scripts,
+                "{label}: holds staged restart before cap"
+            );
+            assert_eq!(
+                staged_restart_wait(
+                    0,
+                    state.remote_operations_in_flight(),
+                    deadline,
+                    Some(deadline)
+                ),
+                StagedRestartWait::ScriptCapReached,
+                "{label}: respects script wait cap"
+            );
+
+            *remote.lock().unwrap() = executor::RemoteWork::default();
+            assert_eq!(state.remote_operations_in_flight(), 0, "{label}");
+            let settled = state.idle_since(Some(state.boot_at));
+            assert!(
+                settled.is_some_and(|at| at >= seen),
+                "{label}: settling restarts idle grace from remote activity: {settled:?}"
+            );
+            assert_eq!(
+                state.status(true, true, 0).restart_deferred_until,
+                None,
+                "{label}: clears deferral deadline once settled"
+            );
+        }
     }
 
     /// intent-hq/intent#10942: running provider background workers hold off

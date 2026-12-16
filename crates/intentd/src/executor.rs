@@ -710,6 +710,9 @@ impl ExecutorService {
                 turns: sum.turns + work.turns,
                 scripts: sum.scripts + work.scripts,
                 workers: sum.workers + work.workers,
+                starting: sum.starting + work.starting,
+                homes: sum.homes + work.homes,
+                one_shots: sum.one_shots + work.one_shots,
             })
     }
 
@@ -1233,18 +1236,42 @@ impl ExecutorLiveness for ExecutorService {
 }
 
 /// Other backends' work on this machine now. The idle update counts it as
-/// busy like local work: turns hold a staged restart, script runs and
-/// provider background workers hold it up to the script cap
+/// busy like local work: turns hold a staged restart, while script runs,
+/// provider background workers, starting agents, home operations, and remote
+/// quick actions hold it up to the script cap
 /// (intent-hq/intent#10372, intent-hq/intent#10942).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RemoteWork {
-    /// Remote agents' turns running.
+    /// Remote agents' turns running (including turn-end WIP pushes).
     pub(crate) turns: usize,
     /// Machine command runs (never services): remote agents' and their
     /// workspace homes'.
     pub(crate) scripts: usize,
     /// Remote agents with at least one running provider background worker.
     pub(crate) workers: usize,
+    /// Remote agents starting up (checkout, setup, provider launch) or running
+    /// a setup retry.
+    pub(crate) starting: usize,
+    /// Workspace home opens, post-open setups, pushes, stops, and home calls
+    /// in flight.
+    pub(crate) homes: usize,
+    /// Remote quick actions (`oneShot`) in flight.
+    pub(crate) one_shots: usize,
+}
+
+impl RemoteWork {
+    pub(crate) fn is_busy(self) -> bool {
+        self.turns > 0
+            || self.scripts > 0
+            || self.workers > 0
+            || self.starting > 0
+            || self.homes > 0
+            || self.one_shots > 0
+    }
+
+    pub(crate) fn operations(self) -> usize {
+        self.starting + self.homes + self.one_shots
+    }
 }
 
 /// The executor host the daemon's listeners are built with before the
