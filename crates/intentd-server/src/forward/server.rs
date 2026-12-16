@@ -45,6 +45,7 @@ pub trait ForwardTargetLookup: Send + Sync + 'static {
 }
 
 struct InflightEntry {
+    tenant_id: String,
     parent_conn_id: u64,
     abort: AbortHandle,
 }
@@ -162,6 +163,7 @@ pub async fn drive_forward_peer<S>(
                         ForwardKind::Unary => {
                             let stream_id = envelope.stream_id;
                             let parent_conn_id = envelope.parent_conn_id;
+                            let tenant_id = envelope.tenant_id.clone();
                             let targets = targets.clone();
                             let out_tx = out_tx.clone();
                             let inflight_ref = inflight.clone();
@@ -184,6 +186,7 @@ pub async fn drive_forward_peer<S>(
                             if let Some(prev) = guard.insert(
                                 stream_id,
                                 InflightEntry {
+                                    tenant_id,
                                     parent_conn_id,
                                     abort: handle.abort_handle(),
                                 },
@@ -202,13 +205,16 @@ pub async fn drive_forward_peer<S>(
                         }
                         ForwardKind::ParentConnDropped => {
                             let target_conn = envelope.parent_conn_id;
+                            let target_tenant = envelope.tenant_id.as_str();
                             let mut guard = inflight
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             let to_drop: Vec<u64> = guard
                                 .iter()
                                 .filter_map(|(sid, entry)| {
-                                    (entry.parent_conn_id == target_conn).then_some(*sid)
+                                    (entry.tenant_id == target_tenant
+                                        && entry.parent_conn_id == target_conn)
+                                        .then_some(*sid)
                                 })
                                 .collect();
                             for sid in to_drop {

@@ -532,6 +532,58 @@ pub(crate) struct ClientHandle {
 /// before its task is aborted.
 const SET_CLOSE_GRACE: Duration = Duration::from_secs(1);
 
+/// Tears down per-connection replica-to-holder forwarding tasks on WS exit:
+/// aborts and awaits every spawned forwarding task to completion *before*
+/// notifying the peer pool (`notify_conn_dropped`), so no task running on
+/// another worker can insert into `PeerLink.pending` or enqueue a `Unary`
+/// envelope after the disconnect sweep finishes.
+struct ForwardConnDropGuard {
+    forwarder: Option<Arc<dyn crate::forward::ReplicaForwarder>>,
+    conn_id: u64,
+    tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+impl ForwardConnDropGuard {
+    /// Transfer the abort-join-notify sequence into an independently owned task
+    /// so listener-shutdown cancellation of `finish()` can never drop cleanup
+    /// before `notify_conn_dropped` runs.
+    fn spawn_cleanup(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let forwarder = self.forwarder.take()?;
+        let conn_id = self.conn_id;
+        let tasks = std::mem::take(
+            &mut *self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for handle in &tasks {
+            handle.abort();
+        }
+        Some(tokio::spawn(async move {
+            for handle in tasks {
+                let _ = handle.await;
+            }
+            forwarder.notify_conn_dropped(conn_id).await;
+        }))
+    }
+
+    async fn finish(&mut self) {
+        if let Some(cleanup) = self.spawn_cleanup() {
+            let _ = cleanup.await;
+        }
+    }
+}
+
+impl Drop for ForwardConnDropGuard {
+    fn drop(&mut self) {
+        let _ = self.spawn_cleanup();
+    }
+}
+
+/// Process-wide monotonically increasing WebSocket connection identifier so
+/// `parent_conn_id` never collides across tenants sharing a `PeerLinkPool`.
+pub(crate) static GLOBAL_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Shared listener state (the TS server instance). Lifecycle methods are in
 /// [`crate::lifecycle`]; transport mechanics are below.
 pub(crate) struct WsInner {
@@ -562,7 +614,6 @@ pub(crate) struct WsInner {
     pub heartbeat_interval: Duration,
     pub heartbeat_timeout: Duration,
     pub clients: Mutex<HashMap<u64, ClientHandle>>,
-    pub next_client_id: AtomicU64,
     pub external_stop_generation: AtomicU64,
     pub state: tokio::sync::Mutex<StartState>,
     pub stop_gate: tokio::sync::Mutex<()>,
@@ -596,6 +647,9 @@ pub(crate) struct WsInner {
     /// The set every accepted connection joins
     /// ([`WsApiServer::install_connection_set`]); `None` in `intentd`.
     pub connections: Option<crate::connection_set::ConnectionHook>,
+    /// Optional server-side unary RPC forwarder installed by `intentd-server`
+    /// when `INTENTD_SERVER_FORWARDING=1`; always `None` in desktop `intentd`.
+    pub forwarder: Option<Arc<dyn crate::forward::ReplicaForwarder>>,
 }
 
 /// The HTTPS+WSS listener. Cheap to clone (`Arc` inside); `start()`/`stop()` are
@@ -646,7 +700,6 @@ impl WsApiServer {
             heartbeat_interval: options.heartbeat_interval,
             heartbeat_timeout: options.heartbeat_timeout,
             clients: Mutex::new(HashMap::new()),
-            next_client_id: AtomicU64::new(0),
             external_stop_generation: AtomicU64::new(0),
             state: tokio::sync::Mutex::new(StartState::default()),
             stop_gate: tokio::sync::Mutex::new(()),
@@ -660,6 +713,7 @@ impl WsApiServer {
             guests: GuestRegistry::new(options.guest_limits),
             executor_links: None,
             connections: None,
+            forwarder: None,
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -698,7 +752,6 @@ impl WsApiServer {
             heartbeat_interval: options.heartbeat_interval,
             heartbeat_timeout: options.heartbeat_timeout,
             clients: Mutex::new(HashMap::new()),
-            next_client_id: AtomicU64::new(0),
             external_stop_generation: AtomicU64::new(0),
             state: tokio::sync::Mutex::new(StartState::default()),
             stop_gate: tokio::sync::Mutex::new(()),
@@ -712,6 +765,7 @@ impl WsApiServer {
             guests: GuestRegistry::new(options.guest_limits),
             executor_links: None,
             connections: None,
+            forwarder: None,
         };
         Self {
             inner: Arc::new(inner),
@@ -744,7 +798,6 @@ impl WsApiServer {
             heartbeat_interval: options.heartbeat_interval,
             heartbeat_timeout: options.heartbeat_timeout,
             clients: Mutex::new(HashMap::new()),
-            next_client_id: AtomicU64::new(0),
             external_stop_generation: AtomicU64::new(0),
             state: tokio::sync::Mutex::new(StartState::default()),
             stop_gate: tokio::sync::Mutex::new(()),
@@ -758,6 +811,7 @@ impl WsApiServer {
             guests: GuestRegistry::new(options.guest_limits),
             executor_links: None,
             connections: None,
+            forwarder: None,
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -866,6 +920,18 @@ impl WsApiServer {
             self.inner.guests.shared.set(seats).is_ok(),
             "guest seats are installed once"
         );
+    }
+
+    /// Install a server-side unary RPC forwarder for replica mode (P1b).
+    /// Call once before [`Self::start`] / [`Self::start_headless`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the inner state is already shared (called after `start`).
+    pub fn install_forwarder(&mut self, forwarder: Arc<dyn crate::forward::ReplicaForwarder>) {
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("WsApiServer inner not yet shared before install_forwarder");
+        inner.forwarder = Some(forwarder);
     }
 
     /// The bearer-token store configured on this listener, if any.
@@ -1514,7 +1580,8 @@ impl WsInner {
                 guest_workspace,
             );
         } else {
-            self.spawn_connection(ws, caller, guest, revocations, admitted);
+            let effective_ip = client_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            self.spawn_connection(ws, caller, guest, revocations, admitted, effective_ip);
         }
         Ok(())
     }
@@ -1561,6 +1628,7 @@ impl WsInner {
         guest: Option<GuestAdmission>,
         revocations: Option<tokio::sync::broadcast::Receiver<intent_core::PrincipalRevocation>>,
         admitted: Option<crate::auth::AdmittedCredential>,
+        client_ip: IpAddr,
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -1568,7 +1636,7 @@ impl WsInner {
         if self.set_closed() {
             return;
         }
-        let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let id = GLOBAL_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
         let (cmd_tx, cmd_rx) = mpsc::channel::<ConnCmd>(8);
         let last_pong = Arc::new(AtomicI64::new(mono_ms()));
         let handle = tokio::spawn({
@@ -1584,6 +1652,7 @@ impl WsInner {
                     caller,
                     revocations,
                     admitted,
+                    client_ip,
                 );
                 if until_seat_lost(&mut guest, connection).await {
                     this.deregister(id);
@@ -1612,7 +1681,7 @@ impl WsInner {
         if self.set_closed() {
             return;
         }
-        let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let id = GLOBAL_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
         let (cmd_tx, cmd_rx) = mpsc::channel::<ConnCmd>(8);
         let last_pong = Arc::new(AtomicI64::new(mono_ms()));
         let this = self.clone();
@@ -1673,7 +1742,7 @@ impl WsInner {
         if self.set_closed() {
             return;
         }
-        let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let id = GLOBAL_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
         let (cmd_tx, cmd_rx) = mpsc::channel::<ConnCmd>(8);
         let last_pong = Arc::new(AtomicI64::new(mono_ms()));
         let this = self.clone();
@@ -1918,6 +1987,7 @@ impl WsInner {
         caller: Option<Caller>,
         mut revocations: Option<tokio::sync::broadcast::Receiver<intent_core::PrincipalRevocation>>,
         mut admitted: Option<crate::auth::AdmittedCredential>,
+        peer_ip: IpAddr,
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -1940,7 +2010,23 @@ impl WsInner {
         } else {
             conn::outbound_channel()
         };
+        let forward_tasks = Arc::new(Mutex::new(Vec::new()));
+        let mut forward_drop = ForwardConnDropGuard {
+            forwarder: self.forwarder.clone(),
+            conn_id: id,
+            tasks: forward_tasks.clone(),
+        };
         let mut subs = ConnSubs::default();
+        let (forward_revoke_tx, mut forward_revoke_rx) = watch::channel(false);
+        if let Some(forwarder) = self.forwarder.clone() {
+            subs.forward = Some(conn::ConnForwarder {
+                forwarder,
+                conn_id: id,
+                client_ip: peer_ip,
+                revoke_tx: Arc::new(forward_revoke_tx),
+                tasks: forward_tasks,
+            });
+        }
         let credential_binding = admitted
             .as_ref()
             .and_then(|admitted| admitted.binding(self.token_store.as_ref()?, caller.as_ref()?));
@@ -2038,6 +2124,14 @@ impl WsInner {
                                 // The watcher ended (lost or gone): fail closed.
                                 Some(lost) => { let _ = lost.await; }
                                 None => std::future::pending().await,
+                            }
+                        } => Input::Revoked(Err(())),
+                        () = async {
+                            if *forward_revoke_rx.borrow() {
+                                return;
+                            }
+                            if forward_revoke_rx.wait_for(|revoked| *revoked).await.is_err() {
+                                std::future::pending::<()>().await;
                             }
                         } => Input::Revoked(Err(())),
                         () = crate::app_conn::wait_end(app_end) => Input::AppEnded,
@@ -2293,6 +2387,7 @@ impl WsInner {
         }
         read_connection.retire();
         drop(subs);
+        forward_drop.finish().await;
         reverse.close();
         drop(reverse_guard);
         drop(app_rx);

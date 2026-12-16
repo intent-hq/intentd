@@ -323,7 +323,7 @@ async fn every_refused_method_is_owner_required_before_any_handler() {
         let reply = conn.call(&method, params.clone()).await;
         let decision = replica_gate::call_decision(&method, params.as_object().unwrap(), false);
         match decision {
-            ReplicaDecision::Refuse => {
+            ReplicaDecision::Refuse | ReplicaDecision::Forward => {
                 assert_owner_required(&reply, &method, Some(HOLDER));
                 let reached = conn.stub.reached();
                 assert_eq!(

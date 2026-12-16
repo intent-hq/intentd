@@ -1,0 +1,823 @@
+//! Pooled `/internal/forward` mTLS client and [`ServerForwarder`] (replica side, P1).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt as _, StreamExt as _};
+use intent_core::caller::WireCredential;
+use intent_core::{BoxFuture, Caller};
+use intent_transport::http_head::{strip_host_port, HEADER_PEER_INSTANCE, HEADER_PEER_PROTOCOL};
+use intent_transport::{
+    build_internal_client_tls_config, ForwardUnaryOutcome, ForwardUnaryRequest, ReplicaForwarder,
+    PEER_PROTOCOL_VERSION,
+};
+use rustls::ClientConfig;
+use rustls_pki_types::ServerName;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::client_async_with_config;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
+use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
+
+use super::envelope::{
+    forward_timeout_frame, holder_changed_frame, holder_unavailable_frame, server_overloaded_frame,
+    ForwardEnvelope, ForwardKind, ForwardReply, ForwardReplyFrame, ForwardedCaller,
+    ForwardedDesktopConnection, MAX_PEER_FRAME_BYTES,
+};
+use super::{
+    DEFAULT_FORWARD_MAX_INFLIGHT, DEFAULT_FORWARD_TIMEOUT, DEFAULT_HOLDER_GAP_GRACE,
+    DEFAULT_HOLDER_GAP_POLL, DEFAULT_PEER_HEARTBEAT_INTERVAL, DEFAULT_PEER_HEARTBEAT_TIMEOUT,
+    INTERNAL_FORWARD_PATH, PEER_OUTBOUND_QUEUE_CAPACITY,
+};
+
+/// Resolved target peer `intentd-server` for forwarding.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PeerTarget {
+    pub instance_id: String,
+    pub internal_addr: String,
+}
+
+/// Async lookup resolving a `tenant_id` to its live holder [`PeerTarget`].
+pub type HolderLookupFn =
+    Arc<dyn Fn(String) -> BoxFuture<'static, Result<Option<PeerTarget>, String>> + Send + Sync>;
+
+/// Configuration for [`PeerLinkPool`].
+#[derive(Clone)]
+pub struct PeerPoolConfig {
+    pub source_instance_id: String,
+    pub client_tls: Arc<ClientConfig>,
+    pub server_name_override: Option<String>,
+    pub heartbeat_interval: Duration,
+    pub heartbeat_timeout: Duration,
+}
+
+impl PeerPoolConfig {
+    /// Build a [`PeerPoolConfig`] from PEM strings (server's own `urn:intent:peer:server`
+    /// cert/key + cluster/peer CA).
+    ///
+    /// # Errors
+    /// When the PEM material cannot be parsed into a rustls [`ClientConfig`].
+    pub fn from_pem(
+        source_instance_id: String,
+        server_cert_pem: &str,
+        server_key_pem: &str,
+        ca_pem: &str,
+        server_name_override: Option<String>,
+    ) -> Result<Self, String> {
+        let client_tls = build_internal_client_tls_config(server_cert_pem, server_key_pem, ca_pem)
+            .map_err(|e| format!("server peer mTLS client config: {e}"))?;
+        Ok(Self {
+            source_instance_id,
+            client_tls,
+            server_name_override,
+            heartbeat_interval: DEFAULT_PEER_HEARTBEAT_INTERVAL,
+            heartbeat_timeout: DEFAULT_PEER_HEARTBEAT_TIMEOUT,
+        })
+    }
+}
+
+enum PendingOutcome {
+    Reply(ForwardReply),
+    ClientDropped,
+}
+
+struct PendingCall {
+    tenant_id: String,
+    parent_conn_id: u64,
+    reply_tx: oneshot::Sender<PendingOutcome>,
+}
+
+struct PeerLink {
+    tx: mpsc::Sender<ForwardEnvelope>,
+    pending: Arc<Mutex<HashMap<u64, PendingCall>>>,
+}
+
+impl PeerLink {
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
+/// Pool of persistent `/internal/forward` mTLS WebSocket mux links keyed by
+/// `(instance_id, internal_addr)`.
+pub struct PeerLinkPool {
+    config: PeerPoolConfig,
+    links: Arc<Mutex<HashMap<PeerTarget, Arc<PeerLink>>>>,
+    /// Per-target dial locks so a slow or unreachable peer never blocks dials
+    /// to other healthy peers.
+    connect_locks: Mutex<HashMap<PeerTarget, Arc<tokio::sync::Mutex<()>>>>,
+    next_stream_id: AtomicU64,
+}
+
+impl PeerLinkPool {
+    /// Create a new [`PeerLinkPool`].
+    #[must_use]
+    pub fn new(config: PeerPoolConfig) -> Self {
+        Self {
+            config,
+            links: Arc::new(Mutex::new(HashMap::new())),
+            connect_locks: Mutex::new(HashMap::new()),
+            next_stream_id: AtomicU64::new(1),
+        }
+    }
+
+    fn next_stream_id(&self) -> u64 {
+        self.next_stream_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn target_connect_lock(&self, target: &PeerTarget) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .connect_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks
+            .entry(target.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Return a live pooled link to `target`, dialing a new mTLS `/internal/forward`
+    /// WebSocket if none exists (or if the previous one closed).
+    async fn get_or_connect(&self, target: &PeerTarget) -> Result<Arc<PeerLink>, String> {
+        if let Some(existing) = self.live_link(target) {
+            return Ok(existing);
+        }
+        let target_lock = self.target_connect_lock(target);
+        let _guard = target_lock.lock().await;
+        if let Some(existing) = self.live_link(target) {
+            return Ok(existing);
+        }
+        // Evict any stale link for the same instance_id at an old internal_addr.
+        {
+            let mut map = self
+                .links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.retain(|k, v| {
+                !(v.is_closed() || k.instance_id == target.instance_id && k != target)
+            });
+        }
+        let link = self.dial_peer(target).await?;
+        self.links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(target.clone(), link.clone());
+        Ok(link)
+    }
+
+    fn live_link(&self, target: &PeerTarget) -> Option<Arc<PeerLink>> {
+        let map = self
+            .links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(target).filter(|link| !link.is_closed()).cloned()
+    }
+
+    /// Evict a peer link from the pool.
+    pub fn evict(&self, target: &PeerTarget) {
+        self.links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(target);
+    }
+
+    /// Evict `target` only if the pool still points to `link` (prevents a late
+    /// failure or task exit on an old link from evicting a newer healthy link).
+    fn evict_if_same(&self, target: &PeerTarget, link: &Arc<PeerLink>) {
+        let mut map = self
+            .links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map
+            .get(target)
+            .is_some_and(|existing| Arc::ptr_eq(existing, link))
+        {
+            map.remove(target);
+        }
+    }
+
+    async fn dial_peer(&self, target: &PeerTarget) -> Result<Arc<PeerLink>, String> {
+        let tcp = TcpStream::connect(&target.internal_addr)
+            .await
+            .map_err(|e| format!("connect peer {}: {e}", target.internal_addr))?;
+        let _ = tcp.set_nodelay(true);
+
+        let host = self
+            .config
+            .server_name_override
+            .as_deref()
+            .unwrap_or_else(|| strip_host_port(&target.internal_addr));
+        let server_name = ServerName::try_from(host.to_owned())
+            .map_err(|e| format!("peer TLS server name {host:?}: {e}"))?;
+        let connector = TlsConnector::from(self.config.client_tls.clone());
+        let tls = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| format!("peer mTLS handshake {}: {e}", target.internal_addr))?;
+
+        let uri = format!("ws://{}{INTERNAL_FORWARD_PATH}", target.internal_addr);
+        let mut req = uri
+            .into_client_request()
+            .map_err(|e| format!("peer WS request: {e}"))?;
+        req.headers_mut().insert(
+            HeaderName::from_static(HEADER_PEER_PROTOCOL),
+            HeaderValue::from_str(&PEER_PROTOCOL_VERSION.to_string())
+                .map_err(|e| format!("peer protocol header: {e}"))?,
+        );
+        req.headers_mut().insert(
+            HeaderName::from_static(HEADER_PEER_INSTANCE),
+            HeaderValue::from_str(&self.config.source_instance_id)
+                .map_err(|e| format!("peer instance header: {e}"))?,
+        );
+
+        let mut ws_cfg = WebSocketConfig::default();
+        ws_cfg.max_message_size = Some(MAX_PEER_FRAME_BYTES);
+        ws_cfg.max_frame_size = Some(MAX_PEER_FRAME_BYTES);
+
+        let (ws, _resp) = client_async_with_config(req, tls, Some(ws_cfg))
+            .await
+            .map_err(|e| format!("peer WS upgrade {}: {e}", target.internal_addr))?;
+
+        let (tx, mut rx) = mpsc::channel::<ForwardEnvelope>(PEER_OUTBOUND_QUEUE_CAPACITY);
+        let pending: Arc<Mutex<HashMap<u64, PendingCall>>> = Arc::new(Mutex::new(HashMap::new()));
+        let link = Arc::new(PeerLink {
+            tx,
+            pending: pending.clone(),
+        });
+
+        let links_map = self.links.clone();
+        let target_key = target.clone();
+        let hb_interval = self.config.heartbeat_interval;
+        let hb_timeout = self.config.heartbeat_timeout;
+
+        tokio::spawn(async move {
+            let (mut sink, mut stream) = ws.split();
+            let mut ping_interval = tokio::time::interval(hb_interval);
+            ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_activity = Instant::now();
+
+            loop {
+                tokio::select! {
+                    _ = ping_interval.tick() => {
+                        if last_activity.elapsed() > hb_timeout {
+                            tracing::warn!(
+                                target_instance = %target_key.instance_id,
+                                "peer /internal/forward heartbeat timed out; evicting link"
+                            );
+                            break;
+                        }
+                        if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    maybe_env = rx.recv() => match maybe_env {
+                        Some(env) => {
+                            let Ok(text) = serde_json::to_string(&env) else {
+                                continue;
+                            };
+                            if sink.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    incoming = stream.next() => match incoming {
+                        Some(Ok(Message::Text(text))) => {
+                            last_activity = Instant::now();
+                            let Ok(reply) = serde_json::from_str::<ForwardReplyFrame>(&text) else {
+                                tracing::warn!(
+                                    target_instance = %target_key.instance_id,
+                                    "malformed ForwardReplyFrame on /internal/forward; closing link"
+                                );
+                                break;
+                            };
+                            let waiter = pending
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&reply.stream_id);
+                            if let Some(call) = waiter {
+                                let _ = call.reply_tx.send(PendingOutcome::Reply(reply.outcome));
+                            }
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            last_activity = Instant::now();
+                            if sink.send(Message::Pong(payload)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_))) => {
+                            last_activity = Instant::now();
+                        }
+                        Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    }
+                }
+            }
+
+            // Evict from pool (only if this exact link is still the active entry)
+            // and fail every in-flight waiter (drops reply_tx -> RecvError ->
+            // replica surfaces `holder-changed` with `retryable: false,
+            // outcome: "unknown"` and NEVER retries).
+            {
+                let mut map = links_map
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if map
+                    .get(&target_key)
+                    .is_some_and(|existing| Arc::ptr_eq(&existing.pending, &pending))
+                {
+                    map.remove(&target_key);
+                }
+            }
+            pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        });
+
+        Ok(link)
+    }
+
+    fn notify_conn_dropped(&self, tenant_id: &str, parent_conn_id: u64) {
+        let targets_and_links: Vec<Arc<PeerLink>> = {
+            let map = self
+                .links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.values().cloned().collect()
+        };
+        for link in targets_and_links {
+            let removed_calls: Vec<PendingCall> = {
+                let mut guard = link
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let to_remove: Vec<u64> = guard
+                    .iter()
+                    .filter_map(|(sid, call)| {
+                        (call.tenant_id == tenant_id && call.parent_conn_id == parent_conn_id)
+                            .then_some(*sid)
+                    })
+                    .collect();
+                to_remove
+                    .into_iter()
+                    .filter_map(|sid| guard.remove(&sid))
+                    .collect()
+            };
+            let had_streams = !removed_calls.is_empty();
+            // Wake any still-awaiting forward_unary task with ClientDropped so
+            // it exits cleanly without evicting the healthy shared PeerLink.
+            for call in removed_calls {
+                let _ = call.reply_tx.send(PendingOutcome::ClientDropped);
+            }
+            if had_streams {
+                let env = ForwardEnvelope {
+                    tenant_id: tenant_id.to_owned(),
+                    source_instance_id: self.config.source_instance_id.clone(),
+                    stream_id: 0,
+                    parent_conn_id,
+                    kind: ForwardKind::ParentConnDropped,
+                    caller: ForwardedCaller::UnauthenticatedInvite,
+                    client_id: None,
+                    device_name: None,
+                    is_tcp: true,
+                    desktop: None,
+                    client_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    rpc_id: None,
+                    method: String::new(),
+                    params: serde_json::Value::Null,
+                    deadline_ms: 0,
+                };
+                let _ = link.tx.try_send(env);
+            }
+        }
+    }
+}
+
+/// Per-tenant unary RPC forwarder installed on a replica's [`intent_transport::WsApiServer`].
+pub struct ServerForwarder {
+    tenant_id: String,
+    source_instance_id: String,
+    pool: Arc<PeerLinkPool>,
+    holder_lookup: HolderLookupFn,
+    holder_cache: RwLock<Option<(PeerTarget, Instant)>>,
+    cache_ttl: Duration,
+    inflight_permits: Arc<Semaphore>,
+    default_timeout: Duration,
+    holder_gap_grace: Duration,
+    holder_gap_poll: Duration,
+}
+
+impl ServerForwarder {
+    /// Create a new [`ServerForwarder`] with default P0 §9 limits.
+    #[must_use]
+    pub fn new(
+        tenant_id: String,
+        source_instance_id: String,
+        pool: Arc<PeerLinkPool>,
+        holder_lookup: HolderLookupFn,
+    ) -> Self {
+        Self::with_limits(
+            tenant_id,
+            source_instance_id,
+            pool,
+            holder_lookup,
+            DEFAULT_FORWARD_MAX_INFLIGHT,
+            DEFAULT_FORWARD_TIMEOUT,
+            DEFAULT_HOLDER_GAP_GRACE,
+            DEFAULT_HOLDER_GAP_POLL,
+        )
+    }
+
+    /// Create a [`ServerForwarder`] with explicit limits (for config or tests).
+    #[must_use]
+    #[expect(clippy::too_many_arguments)]
+    pub fn with_limits(
+        tenant_id: String,
+        source_instance_id: String,
+        pool: Arc<PeerLinkPool>,
+        holder_lookup: HolderLookupFn,
+        max_inflight: usize,
+        default_timeout: Duration,
+        holder_gap_grace: Duration,
+        holder_gap_poll: Duration,
+    ) -> Self {
+        Self {
+            tenant_id,
+            source_instance_id,
+            pool,
+            holder_lookup,
+            holder_cache: RwLock::new(None),
+            cache_ttl: Duration::from_secs(2),
+            inflight_permits: Arc::new(Semaphore::new(max_inflight.max(1))),
+            default_timeout,
+            holder_gap_grace,
+            holder_gap_poll,
+        }
+    }
+
+    fn invalidate_cache(&self) {
+        *self
+            .holder_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    async fn resolve_holder(&self, bypass_cache: bool) -> Option<PeerTarget> {
+        if !bypass_cache {
+            let cached = self
+                .holder_cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some((target, fetched_at)) = cached {
+                if fetched_at.elapsed() < self.cache_ttl
+                    && target.instance_id != self.source_instance_id
+                {
+                    return Some(target);
+                }
+            }
+        }
+        match (self.holder_lookup)(self.tenant_id.clone()).await {
+            Ok(Some(target)) if target.instance_id != self.source_instance_id => {
+                *self
+                    .holder_cache
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((target.clone(), Instant::now()));
+                Some(target)
+            }
+            Ok(_) | Err(_) => {
+                self.invalidate_cache();
+                None
+            }
+        }
+    }
+
+    async fn resolve_with_grace(
+        &self,
+        grace_deadline: tokio::time::Instant,
+        call_deadline: tokio::time::Instant,
+        bypass_cache_first: bool,
+    ) -> Result<Option<PeerTarget>, ()> {
+        let mut bypass = bypass_cache_first;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= call_deadline {
+                return Err(());
+            }
+            let lookup_deadline = call_deadline.min(grace_deadline);
+            let Ok(resolved) =
+                tokio::time::timeout_at(lookup_deadline, self.resolve_holder(bypass)).await
+            else {
+                return if tokio::time::Instant::now() >= call_deadline {
+                    Err(())
+                } else {
+                    Ok(None)
+                };
+            };
+            if let Some(target) = resolved {
+                return Ok(Some(target));
+            }
+            bypass = true;
+            let now = tokio::time::Instant::now();
+            if now >= call_deadline {
+                return Err(());
+            }
+            if now >= grace_deadline {
+                return Ok(None);
+            }
+            let sleep_until = (now + self.holder_gap_poll)
+                .min(grace_deadline)
+                .min(call_deadline);
+            tokio::time::sleep_until(sleep_until).await;
+        }
+    }
+}
+
+fn build_forwarded_caller(
+    caller: Option<&Caller>,
+    credential: Option<&WireCredential>,
+) -> Option<ForwardedCaller> {
+    let credential = credential?;
+    match credential {
+        WireCredential::Legacy {
+            principal_id,
+            authority,
+        } => {
+            let token_hash = authority.token_hash()?;
+            Some(ForwardedCaller::LegacyOwner {
+                principal_id: principal_id.clone(),
+                token_hash,
+            })
+        }
+        WireCredential::Principal {
+            principal_id,
+            token_hash,
+        } => {
+            let Some(Caller::Wire { host_role, .. }) = caller else {
+                return None;
+            };
+            Some(ForwardedCaller::Principal {
+                principal_id: principal_id.clone(),
+                host_role: *host_role,
+                token_hash: token_hash.clone(),
+            })
+        }
+    }
+}
+
+impl ReplicaForwarder for ServerForwarder {
+    fn forward_unary(&self, req: ForwardUnaryRequest) -> BoxFuture<'_, ForwardUnaryOutcome> {
+        Box::pin(async move {
+            let Some(forwarded_caller) =
+                build_forwarded_caller(req.caller.as_ref(), req.credential.as_ref())
+            else {
+                return ForwardUnaryOutcome::AuthRevoked;
+            };
+
+            let Ok(_permit) = self.inflight_permits.clone().try_acquire_owned() else {
+                return ForwardUnaryOutcome::Response(
+                    req.rpc_id.as_ref().map(server_overloaded_frame),
+                );
+            };
+
+            let started = tokio::time::Instant::now();
+            let call_deadline = started + self.default_timeout;
+            let desktop = req.desktop.map(|d| ForwardedDesktopConnection {
+                client_id: d.client_id.0,
+                principal_id: d.principal_id,
+                connection_epoch: d.connection_epoch,
+            });
+
+            // At most 2 attempts: initial + 1 retry ONLY on pre-dispatch `NotHolder` (§13.3).
+            // Each attempt gets a fresh bounded holder-gap grace window, always clamped
+            // by the overall `call_deadline` so a slow first attempt never starves the
+            // single fresh-lookup retry on `NotHolder`.
+            for attempt in 0..2 {
+                let grace_deadline =
+                    (tokio::time::Instant::now() + self.holder_gap_grace).min(call_deadline);
+                let target = match self
+                    .resolve_with_grace(grace_deadline, call_deadline, attempt > 0)
+                    .await
+                {
+                    Ok(Some(target)) => target,
+                    Ok(None) => {
+                        return ForwardUnaryOutcome::Response(
+                            req.rpc_id.as_ref().map(holder_unavailable_frame),
+                        );
+                    }
+                    Err(()) => {
+                        // Timed out BEFORE sending any frame (`retryable: true`, §13.4).
+                        return ForwardUnaryOutcome::Response(
+                            req.rpc_id
+                                .as_ref()
+                                .map(|id| forward_timeout_frame(id, false)),
+                        );
+                    }
+                };
+
+                let Some(remaining_before_connect) =
+                    call_deadline.checked_duration_since(tokio::time::Instant::now())
+                else {
+                    return ForwardUnaryOutcome::Response(
+                        req.rpc_id
+                            .as_ref()
+                            .map(|id| forward_timeout_frame(id, false)),
+                    );
+                };
+
+                let link = match tokio::time::timeout(
+                    remaining_before_connect,
+                    self.pool.get_or_connect(&target),
+                )
+                .await
+                {
+                    Ok(Ok(link)) => link,
+                    Ok(Err(err)) => {
+                        tracing::debug!(
+                            tenant = %self.tenant_id,
+                            target_instance = %target.instance_id,
+                            error = %err,
+                            "failed to connect to holder before send"
+                        );
+                        self.invalidate_cache();
+                        self.pool.evict(&target);
+                        if attempt == 0 && tokio::time::Instant::now() < grace_deadline {
+                            continue;
+                        }
+                        return ForwardUnaryOutcome::Response(
+                            req.rpc_id.as_ref().map(holder_unavailable_frame),
+                        );
+                    }
+                    Err(_) => {
+                        // Timed out BEFORE send (`retryable: true`, §13.4).
+                        return ForwardUnaryOutcome::Response(
+                            req.rpc_id
+                                .as_ref()
+                                .map(|id| forward_timeout_frame(id, false)),
+                        );
+                    }
+                };
+
+                let stream_id = self.pool.next_stream_id();
+                let remaining_ms = call_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis();
+                let deadline_ms = u64::try_from(remaining_ms).unwrap_or(u64::MAX).max(1);
+
+                let (reply_tx, reply_rx) = oneshot::channel();
+                link.pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        stream_id,
+                        PendingCall {
+                            tenant_id: self.tenant_id.clone(),
+                            parent_conn_id: req.parent_conn_id,
+                            reply_tx,
+                        },
+                    );
+
+                let env = ForwardEnvelope {
+                    tenant_id: self.tenant_id.clone(),
+                    source_instance_id: self.source_instance_id.clone(),
+                    stream_id,
+                    parent_conn_id: req.parent_conn_id,
+                    kind: ForwardKind::Unary,
+                    caller: forwarded_caller.clone(),
+                    client_id: req.client_id.as_ref().map(|c| c.0.clone()),
+                    device_name: None,
+                    is_tcp: req.is_tcp,
+                    desktop: desktop.clone(),
+                    client_ip: req.client_ip,
+                    rpc_id: req.rpc_id.clone(),
+                    method: req.method.clone(),
+                    params: req.params.clone(),
+                    deadline_ms,
+                };
+
+                match tokio::time::timeout_at(call_deadline, link.tx.send(env)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => {
+                        // Peer link died before the envelope could be queued.
+                        link.pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&stream_id);
+                        self.invalidate_cache();
+                        self.pool.evict_if_same(&target, &link);
+                        if attempt == 0 && tokio::time::Instant::now() < grace_deadline {
+                            continue;
+                        }
+                        return ForwardUnaryOutcome::Response(
+                            req.rpc_id.as_ref().map(holder_unavailable_frame),
+                        );
+                    }
+                    Err(_) => {
+                        // Timed out BEFORE the envelope entered the outbound queue
+                        // (`retryable: true`, §13.4).
+                        link.pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&stream_id);
+                        return ForwardUnaryOutcome::Response(
+                            req.rpc_id
+                                .as_ref()
+                                .map(|id| forward_timeout_frame(id, false)),
+                        );
+                    }
+                }
+
+                // From this point on, the envelope has been handed to the peer
+                // link (`sent = true`). Only an explicit pre-dispatch `NotHolder`
+                // reply may trigger the single retry.
+                let awaited = tokio::time::timeout_at(call_deadline, reply_rx).await;
+                match awaited {
+                    Ok(Ok(PendingOutcome::ClientDropped)) => {
+                        // Client WS disconnected while call was in flight; do not
+                        // evict the healthy shared PeerLink or invalidate cache.
+                        return ForwardUnaryOutcome::Response(None);
+                    }
+                    Ok(Ok(PendingOutcome::Reply(ForwardReply::RpcResponse(frame)))) => {
+                        return ForwardUnaryOutcome::Response(frame.map(|v| v.to_string()));
+                    }
+                    Ok(Ok(PendingOutcome::Reply(ForwardReply::AuthRevoked { .. }))) => {
+                        return ForwardUnaryOutcome::AuthRevoked;
+                    }
+                    Ok(Ok(PendingOutcome::Reply(ForwardReply::NotHolder))) => {
+                        self.invalidate_cache();
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return ForwardUnaryOutcome::Response(
+                            req.rpc_id.as_ref().map(holder_unavailable_frame),
+                        );
+                    }
+                    Ok(Ok(PendingOutcome::Reply(ForwardReply::HolderChanged))) => {
+                        // Holder changed after dispatch: NEVER auto-retry; outcome
+                        // is unknown (§13.4). Peer is still alive for other tenants,
+                        // so only invalidate this tenant's holder cache.
+                        self.invalidate_cache();
+                        return ForwardUnaryOutcome::Response(
+                            req.rpc_id.as_ref().map(holder_changed_frame),
+                        );
+                    }
+                    Ok(Err(_)) => {
+                        // Peer link dropped after send: NEVER auto-retry; outcome
+                        // is unknown (§13.4).
+                        self.invalidate_cache();
+                        self.pool.evict_if_same(&target, &link);
+                        return ForwardUnaryOutcome::Response(
+                            req.rpc_id.as_ref().map(holder_changed_frame),
+                        );
+                    }
+                    Err(_) => {
+                        // Timed out AFTER send: cancel on holder, return
+                        // `retryable: false, outcome: "unknown"` (§13.4).
+                        link.pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&stream_id);
+                        let cancel = ForwardEnvelope {
+                            tenant_id: self.tenant_id.clone(),
+                            source_instance_id: self.source_instance_id.clone(),
+                            stream_id,
+                            parent_conn_id: req.parent_conn_id,
+                            kind: ForwardKind::Cancel,
+                            caller: ForwardedCaller::UnauthenticatedInvite,
+                            client_id: None,
+                            device_name: None,
+                            is_tcp: true,
+                            desktop: None,
+                            client_ip: req.client_ip,
+                            rpc_id: None,
+                            method: String::new(),
+                            params: serde_json::Value::Null,
+                            deadline_ms: 0,
+                        };
+                        let _ = link.tx.try_send(cancel);
+                        return ForwardUnaryOutcome::Response(
+                            req.rpc_id
+                                .as_ref()
+                                .map(|id| forward_timeout_frame(id, true)),
+                        );
+                    }
+                }
+            }
+
+            ForwardUnaryOutcome::Response(req.rpc_id.as_ref().map(holder_unavailable_frame))
+        })
+    }
+
+    fn notify_conn_dropped(&self, parent_conn_id: u64) -> BoxFuture<'_, ()> {
+        let tenant_id = self.tenant_id.clone();
+        let pool = self.pool.clone();
+        Box::pin(async move {
+            pool.notify_conn_dropped(&tenant_id, parent_conn_id);
+        })
+    }
+}

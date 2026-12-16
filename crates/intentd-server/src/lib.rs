@@ -55,7 +55,10 @@ pub mod settings;
 #[cfg(feature = "postgres")]
 mod tenant_watch;
 
-pub use forward::{forwarding_from_env, FORWARDING_ENV};
+pub use forward::{
+    forward_max_inflight_from_env, forwarding_from_env, FORWARDING_ENV, FORWARD_MAX_INFLIGHT_ENV,
+    PEER_SERVER_NAME_ENV,
+};
 
 /// The Postgres URL the orchestrator connects to (may carry a password).
 pub const POSTGRES_URL_ENV: &str = "INTENTD_POSTGRES_URL";
