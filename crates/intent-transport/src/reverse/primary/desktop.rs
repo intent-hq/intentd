@@ -169,6 +169,18 @@ pub(super) async fn dispatch(
             })
             .map(|entry| entry.channel.clone())
     };
+    let executing = matches!(
+        params["operation"].as_str(),
+        Some("execute" | "executeCommand")
+    );
+    let timeout = if params["operation"] == "executeCommand" {
+        let ttl_ms = params["ttlMs"]
+            .as_u64()
+            .map_or(10_000, |ms| ms.clamp(1_000, 30_000));
+        Duration::from_millis(ttl_ms)
+    } else {
+        Duration::from_secs(10)
+    };
     if let Some(channel) = local_channel {
         if params["connectionEpoch"].as_str() != Some(connection.connection_epoch.as_str())
             || params["principalId"].as_str() != Some(connection.principal_id.as_str())
@@ -178,9 +190,8 @@ pub(super) async fn dispatch(
                 "Desktop dispatch binding mismatch",
             ));
         }
-        let executing = params["operation"] == "execute";
         return channel
-            .request("desktop.control", params, Duration::from_secs(10))
+            .request("desktop.control", params, timeout)
             .await
             .map_err(|error| map_desktop_reverse_error(error, executing));
     }
@@ -203,9 +214,8 @@ pub(super) async fn dispatch(
                     "Desktop dispatch binding mismatch",
                 ));
             }
-            let executing = params["operation"] == "execute";
             return bridge
-                .dispatch_remote(&target, "desktop.control", params, Duration::from_secs(10))
+                .dispatch_remote(&target, "desktop.control", params, timeout)
                 .await
                 .map_err(|err| match err {
                     RemoteReverseError::TargetGone => {
