@@ -11,6 +11,43 @@ use sqlx::Row;
 
 use crate::{enum_from_db, enum_to_db, tags_from_db, tags_to_db, Store};
 
+/// Result of [`Store::move_note_atomic`].
+#[derive(Debug, Clone)]
+pub enum MoveNoteAtomicOutcome {
+    /// Target `parent_id` already matched the stored row; nothing was written.
+    Unchanged(Note),
+    /// The note's `parent_id` was updated inside the atomic transaction.
+    Moved {
+        note: Note,
+        previous_parent_id: Option<NoteId>,
+        notes_before: Vec<Note>,
+    },
+}
+
+/// Decision returned by the mutation closure passed to
+/// [`Store::update_note_metadata_atomic`].
+#[derive(Debug, Clone)]
+pub enum AtomicMetadataPlan<T> {
+    /// No row change is needed; skip the UPDATE and return `T`.
+    NoChange(T),
+    /// Persist the mutated [`Note`] metadata inside the transaction and return `T`.
+    Write(T),
+}
+
+/// Result of [`Store::update_note_metadata_atomic`].
+#[derive(Debug, Clone)]
+pub struct AtomicMetadataOutcome<T> {
+    /// Target note after the transaction (with bumped `rev` when written).
+    pub note: Note,
+    /// Workspace notes snapshot read inside the serialized transaction,
+    /// updated with `note` when written.
+    pub all_notes: Vec<Note>,
+    /// Whether the metadata UPDATE ran.
+    pub written: bool,
+    /// Payload returned by the mutation closure.
+    pub value: T,
+}
+
 pub(crate) const NOTE_COLUMNS: &str =
     "id, workspace_id, title, content, content_type, tags, is_pinned, \
     is_archived, is_default, parent_id, visibility, task_json, created_at, rev, updated_at";
@@ -283,6 +320,81 @@ impl Store {
         agent_id: &AgentId,
     ) -> Result<Option<i64>> {
         dispatch!(self, backend => backend.update_note_metadata_if_agent_linked(lock, note, expected_version, agent_id).await)
+    }
+
+    /// Atomically read all notes in `workspace_id`, run `validate(note, all_notes)`,
+    /// and update `note_id`'s `parent_id` under a single serialized write transaction
+    /// (`SQLite` `BEGIN IMMEDIATE` or Postgres `tenant_writer FOR UPDATE`).
+    ///
+    /// Prevents concurrent hierarchy mutations (overlapping moves, parent deletions,
+    /// or task relation writes) from observing stale tree snapshots or persisting
+    /// parent cycles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if `note_id` is absent, [`Error::Conflict`]
+    /// if `expected_version` does not match the stored `rev`, any error returned
+    /// by `validate`, or [`Error::Internal`] on database failure.
+    #[expect(clippy::too_many_arguments)]
+    pub async fn move_note_atomic<F>(
+        &self,
+        lock: &crate::NoteWriteLock,
+        workspace_id: &WorkspaceId,
+        note_id: &NoteId,
+        parent_id: Option<&NoteId>,
+        expected_version: Option<i64>,
+        updated_at: &str,
+        validate: F,
+    ) -> Result<MoveNoteAtomicOutcome>
+    where
+        F: FnOnce(&Note, &[Note]) -> Result<()> + Send,
+    {
+        dispatch!(
+            self,
+            backend => backend
+                .move_note_atomic(
+                    lock,
+                    workspace_id,
+                    note_id,
+                    parent_id,
+                    expected_version,
+                    updated_at,
+                    validate,
+                )
+                .await
+        )
+    }
+
+    /// Atomically read all notes in `workspace_id`, run `mutate(&mut note, all_notes)`,
+    /// and persist metadata updates under the same serialized write transaction
+    /// (`SQLite` `BEGIN IMMEDIATE` or Postgres `tenant_writer FOR UPDATE`) used by
+    /// [`Store::move_note_atomic`].
+    ///
+    /// Keeps cross-note metadata invariants (such as task `dependsOn` cycle and
+    /// tree-relative dependency checks) serialized against concurrent `note.move`,
+    /// `task.setRelations`, `task.markAsTask`, and `note.delete` mutations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if `note_id` is absent, any error returned by
+    /// `mutate`, or [`Error::Internal`] on database failure.
+    pub async fn update_note_metadata_atomic<T, F>(
+        &self,
+        lock: &crate::NoteWriteLock,
+        workspace_id: &WorkspaceId,
+        note_id: &NoteId,
+        mutate: F,
+    ) -> Result<AtomicMetadataOutcome<T>>
+    where
+        T: Send,
+        F: FnOnce(&mut Note, &[Note]) -> Result<AtomicMetadataPlan<T>> + Send,
+    {
+        dispatch!(
+            self,
+            backend => backend
+                .update_note_metadata_atomic(lock, workspace_id, note_id, mutate)
+                .await
+        )
     }
 
     /// Delete a note by (workspace, id), unconditional. `NotFound` if absent.
@@ -715,6 +827,161 @@ impl crate::SqliteStore {
         )
         .await;
         conn.finish(result, "commit linked note metadata update")
+            .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub async fn move_note_atomic<F>(
+        &self,
+        lock: &crate::NoteWriteLock,
+        workspace_id: &WorkspaceId,
+        note_id: &NoteId,
+        parent_id: Option<&NoteId>,
+        expected_version: Option<i64>,
+        updated_at: &str,
+        validate: F,
+    ) -> Result<MoveNoteAtomicOutcome>
+    where
+        F: FnOnce(&Note, &[Note]) -> Result<()> + Send,
+    {
+        lock.ensure_store(&self.note_write_lanes)?;
+        if lock.workspace_id() != workspace_id || lock.note_id() != note_id {
+            return Err(Error::Internal(format!(
+                "NoteWriteLock for ({}, {}) does not cover ({workspace_id}, {note_id})",
+                lock.workspace_id(),
+                lock.note_id()
+            )));
+        }
+        self.prepare_task_events(workspace_id).await;
+        let mut conn = crate::note_write_connection::NoteWriteConnection::begin(self).await?;
+        let result: Result<MoveNoteAtomicOutcome> = async {
+            let sql = format!(
+                "SELECT {NOTE_COLUMNS} FROM note WHERE workspace_id = ? ORDER BY created_at"
+            );
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(&workspace_id.0)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|e| Error::Internal(format!("list notes in move tx failed: {e}")))?;
+            let all_notes: Vec<Note> = rows.iter().map(map_note_row).collect::<Result<_>>()?;
+            let Some(existing) = all_notes.iter().find(|n| &n.id == note_id) else {
+                return Err(Error::NotFound(format!(
+                    "Note not found: {}",
+                    note_id.as_str()
+                )));
+            };
+            if expected_version.is_some_and(|v| v != existing.rev) {
+                let current = serde_json::to_value(existing)
+                    .map_err(|e| Error::Internal(format!("encode current note failed: {e}")))?;
+                return Err(Error::Conflict { current });
+            }
+            let target_parent = parent_id.cloned();
+            if existing.parent_id == target_parent {
+                return Ok(MoveNoteAtomicOutcome::Unchanged(existing.clone()));
+            }
+            validate(existing, &all_notes)?;
+            let previous_parent_id = existing.parent_id.clone();
+            let mut updated = existing.clone();
+            updated.parent_id = target_parent;
+            updated.updated_at = updated_at.to_string();
+            let Some(rev) = exec_update_note(
+                &mut conn,
+                &updated,
+                Some(existing.rev),
+                NoteUpdateScope::Metadata,
+            )
+            .await?
+            else {
+                let current = serde_json::to_value(existing)
+                    .map_err(|e| Error::Internal(format!("encode current note failed: {e}")))?;
+                return Err(Error::Conflict { current });
+            };
+            updated.rev = rev;
+            Ok(MoveNoteAtomicOutcome::Moved {
+                note: updated,
+                previous_parent_id,
+                notes_before: all_notes,
+            })
+        }
+        .await;
+        conn.finish(result, "commit atomic note move").await
+    }
+
+    pub async fn update_note_metadata_atomic<T, F>(
+        &self,
+        lock: &crate::NoteWriteLock,
+        workspace_id: &WorkspaceId,
+        note_id: &NoteId,
+        mutate: F,
+    ) -> Result<AtomicMetadataOutcome<T>>
+    where
+        T: Send,
+        F: FnOnce(&mut Note, &[Note]) -> Result<AtomicMetadataPlan<T>> + Send,
+    {
+        lock.ensure_store(&self.note_write_lanes)?;
+        if lock.workspace_id() != workspace_id || lock.note_id() != note_id {
+            return Err(Error::Internal(format!(
+                "NoteWriteLock for ({}, {}) does not cover ({workspace_id}, {note_id})",
+                lock.workspace_id(),
+                lock.note_id()
+            )));
+        }
+        self.prepare_task_events(workspace_id).await;
+        let mut conn = crate::note_write_connection::NoteWriteConnection::begin(self).await?;
+        let result: Result<AtomicMetadataOutcome<T>> = async {
+            let sql = format!(
+                "SELECT {NOTE_COLUMNS} FROM note WHERE workspace_id = ? ORDER BY created_at"
+            );
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(&workspace_id.0)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|e| {
+                    Error::Internal(format!("list notes in atomic metadata tx failed: {e}"))
+                })?;
+            let mut all_notes: Vec<Note> = rows.iter().map(map_note_row).collect::<Result<_>>()?;
+            let Some(idx) = all_notes.iter().position(|n| &n.id == note_id) else {
+                return Err(Error::NotFound(format!(
+                    "Note not found: {}",
+                    note_id.as_str()
+                )));
+            };
+            let existing = all_notes[idx].clone();
+            let mut updated = existing.clone();
+            match mutate(&mut updated, &all_notes)? {
+                AtomicMetadataPlan::NoChange(value) => Ok(AtomicMetadataOutcome {
+                    note: existing,
+                    all_notes,
+                    written: false,
+                    value,
+                }),
+                AtomicMetadataPlan::Write(value) => {
+                    let Some(rev) = exec_update_note(
+                        &mut conn,
+                        &updated,
+                        Some(existing.rev),
+                        NoteUpdateScope::Metadata,
+                    )
+                    .await?
+                    else {
+                        let current = serde_json::to_value(&existing).map_err(|e| {
+                            Error::Internal(format!("encode current note failed: {e}"))
+                        })?;
+                        return Err(Error::Conflict { current });
+                    };
+                    updated.rev = rev;
+                    all_notes[idx].clone_from(&updated);
+                    Ok(AtomicMetadataOutcome {
+                        note: updated,
+                        all_notes,
+                        written: true,
+                        value,
+                    })
+                }
+            }
+        }
+        .await;
+        conn.finish(result, "commit atomic note metadata update")
             .await
     }
 

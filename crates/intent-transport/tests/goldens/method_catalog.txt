@@ -347,6 +347,7 @@ router note.lineAttribution.load
 router note.list
 router note.listTasks
 router note.listVersions
+router note.move
 router note.readAsset
 router note.readAssetChunk
 router note.restoreVersion

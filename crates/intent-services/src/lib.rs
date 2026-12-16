@@ -36,7 +36,7 @@ use intent_core::{
     LineAttributionAuthor, LineAttributionComputeResult, LineAttributionData, LineAttributionInfo,
     Note, NoteAddInput, NoteAddResult, NoteCreate, NoteCreateResult, NoteDeleteResult,
     NoteEditInput, NoteEditLinesInput, NoteEditLinesResult, NoteEditResult, NoteId, NoteMetadata,
-    NoteRestoreVersionResult, NoteSetContentResult, NoteTaskRow, NoteUpdateInput,
+    NoteMoveResult, NoteRestoreVersionResult, NoteSetContentResult, NoteTaskRow, NoteUpdateInput,
     NoteUpdateMetadataResult, NoteVersion, NoteVersionAuthor, NoteVersionSummary, NoteVisibility,
     ProjectType, PullRequestInfo, ReadAssetResult, RepoRef, SaveAssetResult, ScriptCreateParams,
     SessionStats, SetupScript, TaskAgentLink, TaskAssignAgentResult, TaskConvertBlocksResult,
@@ -13645,6 +13645,93 @@ fn ensure_no_tree_relative_dependency(
                 dep.as_str(),
                 source.as_str()
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that reparenting `note_id` under `target_parent` keeps the
+/// workspace note tree acyclic, targets an existing same-workspace note, and
+/// preserves the task `dependsOn` ancestor/descendant invariant across the
+/// entire moved subtree and new ancestor chain.
+fn validate_note_move_invariants(
+    note_id: &NoteId,
+    target_parent: Option<&NoteId>,
+    notes: &[Note],
+) -> Result<()> {
+    let Some(target_id) = target_parent else {
+        return Ok(());
+    };
+    if !notes.iter().any(|n| &n.id == target_id) {
+        return Err(Error::InvalidParams(format!(
+            "Parent note not found: {}",
+            target_id.as_str()
+        )));
+    }
+    let parent_of: HashMap<&str, &str> = notes
+        .iter()
+        .filter_map(|n| n.parent_id.as_ref().map(|p| (n.id.as_str(), p.as_str())))
+        .collect();
+    let mut new_ancestors: HashSet<&str> = HashSet::new();
+    let mut cur = target_id.as_str();
+    while new_ancestors.insert(cur) {
+        if cur == note_id.as_str() {
+            return Err(Error::InvalidParams(format!(
+                "Cannot move note {} under its own descendant {}: would create a cycle",
+                note_id.as_str(),
+                target_id.as_str()
+            )));
+        }
+        let Some(p) = parent_of.get(cur).copied() else {
+            break;
+        };
+        cur = p;
+    }
+
+    let mut children_of: HashMap<&str, Vec<&str>> = HashMap::new();
+    for n in notes {
+        if let Some(p) = n.parent_id.as_ref() {
+            children_of
+                .entry(p.as_str())
+                .or_default()
+                .push(n.id.as_str());
+        }
+    }
+    let mut moved_subtree: HashSet<&str> = HashSet::new();
+    let mut stack = vec![note_id.as_str()];
+    while let Some(id) = stack.pop() {
+        if moved_subtree.insert(id) {
+            if let Some(kids) = children_of.get(id) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+    }
+
+    for n in notes {
+        let Some(task) = n.metadata.task.as_ref() else {
+            continue;
+        };
+        if moved_subtree.contains(n.id.as_str()) {
+            for dep in &task.depends_on {
+                if new_ancestors.contains(dep.as_str()) {
+                    return Err(Error::InvalidParams(format!(
+                        "Cannot move note: task {} dependsOn new ancestor {}",
+                        n.id.as_str(),
+                        dep.as_str()
+                    )));
+                }
+            }
+        }
+        if new_ancestors.contains(n.id.as_str()) {
+            for dep in &task.depends_on {
+                if moved_subtree.contains(dep.as_str()) {
+                    return Err(Error::InvalidParams(format!(
+                        "Cannot move note: ancestor task {} dependsOn moved note {}",
+                        n.id.as_str(),
+                        dep.as_str()
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -29271,6 +29358,112 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn move_note(
+        &self,
+        workspace_id: WorkspaceId,
+        note_id: NoteId,
+        parent_id: Option<NoteId>,
+        expected_version: Option<i64>,
+        _caller_agent_id: Option<AgentId>,
+    ) -> BoxFuture<'_, Result<NoteMoveResult>> {
+        let store = self.store.clone();
+        let bus = self.event_bus.clone();
+        let services = self.clone();
+        Box::pin(async move {
+            let _mutation = self.workspace_mutations.enter(&workspace_id)?;
+            self.require_member(&workspace_id).await?;
+            if note_id.as_str() == "spec" {
+                return Err(Error::InvalidParams(
+                    "The spec note cannot be nested under another note".to_string(),
+                ));
+            }
+            if parent_id
+                .as_ref()
+                .is_some_and(|p| p.as_str().trim().is_empty())
+            {
+                return Err(Error::InvalidParams(
+                    "parentId must be a non-empty note ID or null".to_string(),
+                ));
+            }
+            if parent_id.as_ref() == Some(&note_id) {
+                return Err(Error::InvalidParams(
+                    "A note cannot be nested under itself".to_string(),
+                ));
+            }
+            let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
+            let outcome = store
+                .move_note_atomic(
+                    &write_lane,
+                    &workspace_id,
+                    &note_id,
+                    parent_id.as_ref(),
+                    expected_version,
+                    &now_iso(),
+                    |_note, all_notes| {
+                        validate_note_move_invariants(&note_id, parent_id.as_ref(), all_notes)
+                    },
+                )
+                .await?;
+            drop(write_lane);
+            let (note, previous_parent_id) = match outcome {
+                intent_store::MoveNoteAtomicOutcome::Unchanged(note) => {
+                    let prev = note.parent_id.clone();
+                    (note, prev)
+                }
+                intent_store::MoveNoteAtomicOutcome::Moved {
+                    note,
+                    previous_parent_id,
+                    notes_before,
+                } => {
+                    publish_event(
+                        bus.as_ref(),
+                        note_change_event(
+                            &note.workspace_id,
+                            &note.id,
+                            &note.title,
+                            NOTE_UPDATED,
+                            "update",
+                        ),
+                    )
+                    .await;
+                    if note.metadata.task.is_some() {
+                        let before = compute_ready_task_ids(&notes_before);
+                        let mut notes_after = notes_before;
+                        if let Some(slot) = notes_after.iter_mut().find(|n| n.id == note.id) {
+                            *slot = note.clone();
+                        }
+                        let after = compute_ready_task_ids(&notes_after);
+                        if before != after {
+                            publish_event(
+                                bus.as_ref(),
+                                ready_tasks_changed_reason_event(
+                                    &workspace_id,
+                                    &after,
+                                    &note.id,
+                                    "note-moved",
+                                    &now_iso(),
+                                ),
+                            )
+                            .await;
+                        }
+                        services
+                            .maybe_emit_display_status_changed(&workspace_id)
+                            .await;
+                    }
+                    (note, previous_parent_id)
+                }
+            };
+            Ok(NoteMoveResult {
+                ok: true,
+                note_id: note.id,
+                parent_id: note.parent_id,
+                previous_parent_id,
+                updated_at: note.updated_at,
+                rev: note.rev,
+            })
+        })
+    }
+
     fn delete_note(
         &self,
         workspace_id: WorkspaceId,
@@ -30207,96 +30400,87 @@ impl WorkspaceApi for Services {
             // The lane covers this read through the metadata write; it is
             // released before materialization takes the parents' lanes.
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
-            // Another process's write between this read and the write is
-            // re-read and the whole derivation re-run
-            // (`retry_metadata_conflict`).
-            let mut attempt = 0;
-            let (note, now, previous_status, depends_on_changed) = loop {
-                attempt += 1;
-                let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-                // Relation writes are validated + cycle/tree-checked against the
-                // workspace note set, exactly like `task.setRelations` (ALL notes,
-                // not just tasks — the tree-relative check walks `parent_id`
-                // chains that may cross non-task notes). The fetch only happens
-                // when relations were supplied.
-                let depends_on = depends_on.clone().map(normalize_relation_ids);
-                let conflicts_with = conflicts_with.clone().map(normalize_relation_ids);
-                if depends_on.is_some() || conflicts_with.is_some() {
-                    let all = store.list_notes(&workspace_id).await?;
+            let depends_on = depends_on.map(normalize_relation_ids);
+            let conflicts_with = conflicts_with.map(normalize_relation_ids);
+            self.park_note_metadata_write(1).await;
+            let outcome = store
+                .update_note_metadata_atomic(&write_lane, &workspace_id, &note_id, |note, all| {
+                    // Relation writes are validated + cycle/tree-checked against the
+                    // serialized workspace note snapshot inside the DB write
+                    // transaction (ALL notes, not just tasks — the tree-relative
+                    // check walks `parent_id` chains that may cross non-task notes).
                     if let Some(deps) = &depends_on {
-                        validate_relation_ids(&note.id, deps, &all, "dependsOn")?;
-                        if let Some(cycle) = find_dependency_cycle(&note.id, deps, &all) {
+                        validate_relation_ids(&note.id, deps, all, "dependsOn")?;
+                        if let Some(cycle) = find_dependency_cycle(&note.id, deps, all) {
                             return Err(Error::Internal(format!(
                                 "dependsOn would create a cycle: {}",
                                 cycle.join(" -> ")
                             )));
                         }
-                        ensure_no_tree_relative_dependency(&note.id, deps, &all)?;
+                        ensure_no_tree_relative_dependency(&note.id, deps, all)?;
                     }
                     if let Some(conflicts) = &conflicts_with {
-                        validate_relation_ids(&note.id, conflicts, &all, "conflictsWith")?;
+                        validate_relation_ids(&note.id, conflicts, all, "conflictsWith")?;
                     }
-                }
-                let now = now_iso();
-                let previous_status = note.metadata.task.as_ref().map(|t| t.status);
-                // A re-mark that replaces an existing task's `dependsOn` moves the
-                // readiness predicate exactly like `task.setRelations`; capture
-                // whether it actually changed so the same-status arm below can
-                // recompute (monorepo#1981).
-                let depends_on_changed = match (&note.metadata.task, &depends_on) {
-                    (Some(existing), Some(deps)) => existing.depends_on != *deps,
-                    _ => false,
-                };
-                // Already a task → preserve existing metadata fields whether or
-                // not the status changes; apply explicitly supplied params.
-                if let Some(mut existing) = note.metadata.task.clone() {
-                    if existing.status == new_status {
-                        if !acceptance_criteria.is_empty() {
-                            existing
-                                .acceptance_criteria
-                                .clone_from(&acceptance_criteria);
-                        }
-                        if let Some(est) = &effort {
-                            existing.estimated_effort = Some(est.clone());
-                        }
-                    } else {
-                        apply_status_transition(&mut existing, new_status, &now);
-                    }
-                    if let Some(deps) = depends_on {
-                        existing.depends_on = deps;
-                    }
-                    if let Some(conflicts) = conflicts_with {
-                        existing.conflicts_with = conflicts;
-                    }
-                    note.metadata.task = Some(existing);
-                } else {
-                    // Fresh task → initialize TaskMetadata from params.
-                    let mut task = TaskMetadata {
-                        status: new_status,
-                        acceptance_criteria: acceptance_criteria.clone(),
-                        estimated_effort: effort.clone(),
-                        depends_on: depends_on.unwrap_or_default(),
-                        conflicts_with: conflicts_with.unwrap_or_default(),
-                        ..Default::default()
+                    let now = now_iso();
+                    let previous_status = note.metadata.task.as_ref().map(|t| t.status);
+                    // A re-mark that replaces an existing task's `dependsOn` moves the
+                    // readiness predicate exactly like `task.setRelations`; capture
+                    // whether it actually changed so the same-status arm below can
+                    // recompute (monorepo#1981).
+                    let depends_on_changed = match (&note.metadata.task, &depends_on) {
+                        (Some(existing), Some(deps)) => existing.depends_on != *deps,
+                        _ => false,
                     };
-                    apply_status_transition(&mut task, new_status, &now);
-                    note.metadata.task = Some(task);
-                }
-                note.updated_at = now.clone();
-                self.park_note_metadata_write(attempt).await;
-                match store.update_note_metadata(&write_lane, &note).await {
-                    Ok(_) => break (note, now, previous_status, depends_on_changed),
-                    Err(e)
-                        if retry_metadata_conflict(
-                            &e,
-                            false,
-                            attempt,
-                            "task.markAsTask",
-                            &note_id,
-                        ) => {}
-                    Err(e) => return Err(e),
-                }
-            };
+                    // Already a task → preserve existing metadata fields whether or
+                    // not the status changes; apply explicitly supplied params.
+                    if let Some(mut existing) = note.metadata.task.clone() {
+                        if existing.status == new_status {
+                            if !acceptance_criteria.is_empty() {
+                                existing
+                                    .acceptance_criteria
+                                    .clone_from(&acceptance_criteria);
+                            }
+                            if let Some(est) = &effort {
+                                existing.estimated_effort = Some(est.clone());
+                            }
+                        } else {
+                            apply_status_transition(&mut existing, new_status, &now);
+                        }
+                        if let Some(deps) = depends_on {
+                            existing.depends_on = deps;
+                        }
+                        if let Some(conflicts) = conflicts_with {
+                            existing.conflicts_with = conflicts;
+                        }
+                        note.metadata.task = Some(existing);
+                    } else {
+                        // Fresh task → initialize TaskMetadata from params.
+                        let mut task = TaskMetadata {
+                            status: new_status,
+                            acceptance_criteria,
+                            estimated_effort: effort,
+                            depends_on: depends_on.unwrap_or_default(),
+                            conflicts_with: conflicts_with.unwrap_or_default(),
+                            ..Default::default()
+                        };
+                        apply_status_transition(&mut task, new_status, &now);
+                        note.metadata.task = Some(task);
+                    }
+                    note.updated_at.clone_from(&now);
+                    Ok(intent_store::AtomicMetadataPlan::Write((
+                        now,
+                        previous_status,
+                        depends_on_changed,
+                    )))
+                })
+                .await
+                .map_err(|e| match e {
+                    Error::NotFound(_) => Error::Internal(format!("Note not found: {note_id}")),
+                    other => other,
+                })?;
+            let note = outcome.note;
+            let (now, previous_status, depends_on_changed) = outcome.value;
             drop(write_lane);
             // A markAsTask that crosses the complete boundary records/removes
             // the caller's flipped-completion pair, exactly like
@@ -30435,81 +30619,70 @@ impl WorkspaceApi for Services {
         let services = self.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
-            // The lane covers this read through the metadata write. Another
-            // process's write in between is re-read and the whole derivation
-            // re-run (`retry_metadata_conflict`).
+            // Acquire the per-note lane, then validate and persist inside the
+            // same serialized write transaction used by `note.move` so
+            // concurrent subtree moves and relation updates cannot both pass
+            // against a stale hierarchy snapshot.
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
-            let mut attempt = 0;
-            let (note, result, depends_on_changed) = loop {
-                attempt += 1;
-                let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-                let Some(mut task) = note.metadata.task.clone() else {
-                    return Err(Error::Internal("Note is not a task".to_string()));
-                };
-                let depends_on = depends_on.clone().map(normalize_relation_ids);
-                let conflicts_with = conflicts_with.clone().map(normalize_relation_ids);
-                // Validation + cycle/tree checks read the same workspace snapshot
-                // the write is based on (ALL notes, not just tasks — the
-                // tree-relative check walks `parent_id` chains that may cross
-                // non-task notes). A change to the note's own row since this
-                // read fails the write and re-runs these checks (the retry
-                // above), but other notes' relations can change: concurrent relation writes
-                // are coordinator-driven and rare, and a racing write to another
-                // note that slips a stale cycle past the check degrades readiness
-                // for the tasks involved, not data integrity.
-                let all = store.list_notes(&workspace_id).await?;
-                if let Some(deps) = &depends_on {
-                    validate_relation_ids(&note.id, deps, &all, "dependsOn")?;
-                    if let Some(cycle) = find_dependency_cycle(&note.id, deps, &all) {
-                        return Err(Error::Internal(format!(
-                            "dependsOn would create a cycle: {}",
-                            cycle.join(" -> ")
-                        )));
+            let depends_on = depends_on.map(normalize_relation_ids);
+            let conflicts_with = conflicts_with.map(normalize_relation_ids);
+            self.park_note_metadata_write(1).await;
+            let outcome = store
+                .update_note_metadata_atomic(&write_lane, &workspace_id, &note_id, |note, all| {
+                    let Some(mut task) = note.metadata.task.clone() else {
+                        return Err(Error::Internal("Note is not a task".to_string()));
+                    };
+                    if let Some(deps) = &depends_on {
+                        validate_relation_ids(&note.id, deps, all, "dependsOn")?;
+                        if let Some(cycle) = find_dependency_cycle(&note.id, deps, all) {
+                            return Err(Error::Internal(format!(
+                                "dependsOn would create a cycle: {}",
+                                cycle.join(" -> ")
+                            )));
+                        }
+                        ensure_no_tree_relative_dependency(&note.id, deps, all)?;
                     }
-                    ensure_no_tree_relative_dependency(&note.id, deps, &all)?;
-                }
-                if let Some(conflicts) = &conflicts_with {
-                    validate_relation_ids(&note.id, conflicts, &all, "conflictsWith")?;
-                }
-                let mut changed = false;
-                let mut depends_on_changed = false;
-                if let Some(deps) = depends_on {
-                    depends_on_changed = task.depends_on != deps;
-                    changed |= depends_on_changed;
-                    task.depends_on = deps;
-                }
-                if let Some(conflicts) = conflicts_with {
-                    changed |= task.conflicts_with != conflicts;
-                    task.conflicts_with = conflicts;
-                }
-                let result = TaskSetRelationsResult {
-                    ok: true,
-                    note_id: note.id.clone(),
-                    depends_on: task.depends_on.clone(),
-                    conflicts_with: task.conflicts_with.clone(),
-                };
-                // No-op write (same lists after normalization) → skip the store
-                // write and the `note:updated` emission entirely.
-                if !changed {
-                    return Ok(result);
-                }
-                note.metadata.task = Some(task);
-                note.updated_at = now_iso();
-                self.park_note_metadata_write(attempt).await;
-                match store.update_note_metadata(&write_lane, &note).await {
-                    Ok(_) => break (note, result, depends_on_changed),
-                    Err(e)
-                        if retry_metadata_conflict(
-                            &e,
-                            false,
-                            attempt,
-                            "task.setRelations",
-                            &note_id,
-                        ) => {}
-                    Err(e) => return Err(e),
-                }
-            };
+                    if let Some(conflicts) = &conflicts_with {
+                        validate_relation_ids(&note.id, conflicts, all, "conflictsWith")?;
+                    }
+                    let mut changed = false;
+                    let mut depends_on_changed = false;
+                    if let Some(deps) = depends_on {
+                        depends_on_changed = task.depends_on != deps;
+                        changed |= depends_on_changed;
+                        task.depends_on = deps;
+                    }
+                    if let Some(conflicts) = conflicts_with {
+                        changed |= task.conflicts_with != conflicts;
+                        task.conflicts_with = conflicts;
+                    }
+                    let result = TaskSetRelationsResult {
+                        ok: true,
+                        note_id: note.id.clone(),
+                        depends_on: task.depends_on.clone(),
+                        conflicts_with: task.conflicts_with.clone(),
+                    };
+                    if !changed {
+                        return Ok(intent_store::AtomicMetadataPlan::NoChange((result, false)));
+                    }
+                    note.metadata.task = Some(task);
+                    note.updated_at = now_iso();
+                    Ok(intent_store::AtomicMetadataPlan::Write((
+                        result,
+                        depends_on_changed,
+                    )))
+                })
+                .await
+                .map_err(|e| match e {
+                    Error::NotFound(_) => Error::Internal(format!("Note not found: {note_id}")),
+                    other => other,
+                })?;
             drop(write_lane);
+            let (result, depends_on_changed) = outcome.value;
+            if !outcome.written {
+                return Ok(result);
+            }
+            let note = outcome.note;
             // Metadata changed → subscribers refetch the note (§6.5), same as
             // every other task-metadata write.
             publish_event(
@@ -30529,8 +30702,7 @@ impl WorkspaceApi for Services {
             // `triggeredBy` variant carries `reason: "relations-changed"`
             // instead of status fields.
             if depends_on_changed {
-                let all = store.list_notes(&note.workspace_id).await?;
-                let ready_task_ids = compute_ready_task_ids(&all);
+                let ready_task_ids = compute_ready_task_ids(&outcome.all_notes);
                 publish_event(
                     services.event_bus.as_ref(),
                     ready_tasks_changed_reason_event(

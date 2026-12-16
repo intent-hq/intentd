@@ -330,6 +330,7 @@ note.lineAttribution.load local
 note.list local
 note.listTasks local
 note.listVersions local
+note.move local
 note.presence.subscribe local-unscoped
 note.presence.unsubscribe local-unscoped
 note.presence.update local-unscoped

@@ -202,7 +202,7 @@ pub use model::{
     HookSummary, InitialAgentLaunchFailure, KnownRepo, LineAttributionAuthor,
     LineAttributionComputeResult, LineAttributionData, LineAttributionInfo, Note, NoteAddInput,
     NoteAddResult, NoteCreate, NoteCreateResult, NoteDeleteResult, NoteEditInput,
-    NoteEditLinesInput, NoteEditLinesResult, NoteEditResult, NoteMetadata,
+    NoteEditLinesInput, NoteEditLinesResult, NoteEditResult, NoteMetadata, NoteMoveResult,
     NoteRestoreVersionResult, NoteSetContentResult, NoteTaskRow, NoteUpdateInput,
     NoteUpdateMetadataResult, NoteVersion, NoteVersionAuthor, NoteVersionSummary, NoteVisibility,
     PendingProposal, PrMonitor, PrMonitorState, ProjectType, PullRequestInfo, PullRequestStatus,

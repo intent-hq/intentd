@@ -7,10 +7,10 @@ use intent_core::{
     GitAgentCommitResult, GitBranchStatus, GitBranches, GitFileStatus, GitMergeConflicts,
     GitStatus, Note, NoteAddInput, NoteAddResult, NoteCreate, NoteCreateResult, NoteDeleteResult,
     NoteEditInput, NoteEditLinesInput, NoteEditLinesResult, NoteEditResult, NoteId, NoteMetadata,
-    NoteSetContentResult, NoteTaskRow, NoteUpdateInput, NoteUpdateMetadataResult, NoteVisibility,
-    ReadAssetResult, RepoConfig, Result, ScriptCreateParams, ScriptMode, TaskUpdateResult,
-    Workspace, WorkspaceApi, WorkspaceAttention, WorkspaceCreate, WorkspaceEventSummary,
-    WorkspaceId, WorkspaceStatus, WorkspaceUpdate,
+    NoteMoveResult, NoteSetContentResult, NoteTaskRow, NoteUpdateInput, NoteUpdateMetadataResult,
+    NoteVisibility, ReadAssetResult, RepoConfig, Result, ScriptCreateParams, ScriptMode,
+    TaskUpdateResult, Workspace, WorkspaceApi, WorkspaceAttention, WorkspaceCreate,
+    WorkspaceEventSummary, WorkspaceId, WorkspaceStatus, WorkspaceUpdate,
 };
 use serde_json::Value;
 
@@ -702,6 +702,34 @@ impl WorkspaceApi for FakeApi {
                 skipped: None,
                 reason: None,
                 rev: Some(1),
+            })
+        })
+    }
+
+    fn move_note(
+        &self,
+        workspace_id: WorkspaceId,
+        note_id: NoteId,
+        parent_id: Option<NoteId>,
+        _expected_version: Option<i64>,
+        _caller_agent_id: Option<AgentId>,
+    ) -> BoxFuture<'_, Result<NoteMoveResult>> {
+        Box::pin(async move {
+            if note_id.as_str() == "conflict" {
+                let mut current = sample_note(&workspace_id);
+                current.id = note_id;
+                current.rev = 7;
+                return Err(Error::Conflict {
+                    current: serde_json::to_value(&current).unwrap(),
+                });
+            }
+            Ok(NoteMoveResult {
+                ok: true,
+                note_id,
+                parent_id,
+                previous_parent_id: None,
+                updated_at: "t1".to_string(),
+                rev: 2,
             })
         })
     }
@@ -3042,6 +3070,23 @@ async fn delete_expected_version_conflict_maps_to_minus_32005() {
 }
 
 #[tokio::test]
+async fn move_expected_version_conflict_maps_to_minus_32005() {
+    let v = call(
+        r#"{"jsonrpc":"2.0","id":1,"method":"note.move","params":{"workspaceId":"ws-1","noteId":"conflict","parentId":"p1","expectedVersion":1}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(err_code(&v), -32005);
+    assert_eq!(v["error"]["message"], serde_json::json!("Conflict"));
+    assert_eq!(v["error"]["data"]["code"], serde_json::json!("conflict"));
+    assert_eq!(
+        v["error"]["data"]["current"]["id"],
+        serde_json::json!("conflict")
+    );
+    assert_eq!(v["error"]["data"]["current"]["rev"], serde_json::json!(7));
+}
+
+#[tokio::test]
 async fn workspace_get_returns_workspace_object() {
     let v = call(
         r#"{"jsonrpc":"2.0","id":1,"method":"workspace.get","params":{"workspaceId":"ws-1"}}"#,
@@ -4438,6 +4483,39 @@ async fn list_reads_validate_paging_params() {
 }
 
 #[tokio::test]
+async fn note_move_returns_ok_shape_and_validates_parent_id() {
+    let v = call(
+        r#"{"jsonrpc":"2.0","id":1,"method":"note.move","params":{"workspaceId":"ws-1","noteId":"n1","parentId":"p1"}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(v["result"]["ok"], serde_json::json!(true));
+    assert_eq!(v["result"]["noteId"], serde_json::json!("n1"));
+    assert_eq!(v["result"]["parentId"], serde_json::json!("p1"));
+    assert_eq!(v["result"]["previousParentId"], serde_json::json!(null));
+    assert_eq!(v["result"]["rev"], serde_json::json!(2));
+
+    let v_null = call(
+        r#"{"jsonrpc":"2.0","id":2,"method":"note.move","params":{"workspaceId":"ws-1","noteId":"n1","parentId":null}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(v_null["result"]["ok"], serde_json::json!(true));
+    assert_eq!(v_null["result"]["parentId"], serde_json::json!(null));
+
+    for bad_params in [
+        r#"{"workspaceId":"ws-1","noteId":"n1"}"#,
+        r#"{"workspaceId":"ws-1","noteId":"n1","parentId":""}"#,
+        r#"{"workspaceId":"ws-1","noteId":"n1","parentId":123}"#,
+    ] {
+        let msg =
+            format!(r#"{{"jsonrpc":"2.0","id":3,"method":"note.move","params":{bad_params}}}"#);
+        let err = call(&msg).await.unwrap();
+        assert_eq!(err_code(&err), -32602, "expected -32602 for {bad_params}");
+    }
+}
+
+#[tokio::test]
 async fn note_delete_returns_ok_shape() {
     let v = call(
         r#"{"jsonrpc":"2.0","id":1,"method":"note.delete","params":{"workspaceId":"ws-1","noteId":"n1"}}"#,
@@ -4469,6 +4547,7 @@ async fn note_methods_missing_note_id_is_minus_32602() {
         "note.editLines",
         "note.setContent",
         "note.updateMetadata",
+        "note.move",
         "note.delete",
         "note.listTasks",
     ] {

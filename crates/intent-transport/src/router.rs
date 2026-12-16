@@ -2912,6 +2912,28 @@ async fn note_methods(
                 .map_err(domain_to_rpc)?;
             to_result_value(&result)
         }
+        "note.move" => {
+            let ws = require_ws_note(params)?;
+            let note_id = require_note_id(params)?;
+            let parent_id = match params.get("parentId") {
+                None => {
+                    return Err(invalid_params("Missing required parameter: parentId"));
+                }
+                Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(NoteId::from_string(s)),
+                Some(_) => {
+                    return Err(invalid_params(
+                        "parentId must be a non-empty note ID or null",
+                    ));
+                }
+            };
+            let expected_version = opt_int(params, "expectedVersion");
+            let result = api
+                .move_note(ws, note_id, parent_id, expected_version, None)
+                .await
+                .map_err(domain_to_rpc)?;
+            to_result_value(&result)
+        }
         "note.delete" => {
             let ws = require_ws_note(params)?;
             let note_id = require_note_id(params)?;

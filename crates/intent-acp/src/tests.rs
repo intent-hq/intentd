@@ -9029,7 +9029,7 @@ mod wsapi3_bindings_tests {
         CommentListResult, CommentLocation, CommentRespondResult, CommentRespondThread,
         CommentType, CommentWire, Error, Note, NoteAddInput, NoteAddResult, NoteCreate,
         NoteCreateResult, NoteDeleteResult, NoteEditInput, NoteEditLinesInput, NoteEditLinesResult,
-        NoteEditResult, NoteId, NoteMetadata, NoteSetContentResult, NoteTaskRow,
+        NoteEditResult, NoteId, NoteMetadata, NoteMoveResult, NoteSetContentResult, NoteTaskRow,
         NoteUpdateMetadataResult, ReadAssetResult, Result, SaveAssetResult, TaskAssignAgentResult,
         TaskConvertBlocksResult, TaskCreatePrerequisiteResult, TaskGetMyTaskResult,
         TaskMarkAsTaskResult, TaskMetadata, TaskStatus, TaskUpdateNoteStatusResult,
@@ -9041,8 +9041,15 @@ mod wsapi3_bindings_tests {
 
     // Type aliases keep clippy's `type_complexity` lint quiet for the many
     // per-method argument-tuple recorders below.
-    /// `(title, content, tags, idempotency_key)`.
-    type CreateNoteCall = (String, Option<String>, Option<Vec<String>>, Option<String>);
+    /// `(title, content, tags, idempotency_key, parent_id)`.
+    type CreateNoteCall = (
+        String,
+        Option<String>,
+        Option<Vec<String>>,
+        Option<String>,
+        Option<String>,
+    );
+    type MoveNoteCall = (String, Option<String>);
     type AddCall = (String, String, Option<String>, Option<String>);
     type EditLinesCall = (String, i64, i64, String);
     type UpdateMetadataCall = (String, Option<String>, Option<Vec<String>>);
@@ -9070,6 +9077,7 @@ mod wsapi3_bindings_tests {
         edit_calls: Mutex<Vec<(String, String, String)>>,
         edit_lines_calls: Mutex<Vec<EditLinesCall>>,
         update_metadata_calls: Mutex<Vec<UpdateMetadataCall>>,
+        move_note_calls: Mutex<Vec<MoveNoteCall>>,
         delete_calls: Mutex<Vec<String>>,
         list_notes_calls: Mutex<u32>,
         task_update_status_calls: Mutex<Vec<(String, String, String)>>,
@@ -9181,7 +9189,7 @@ mod wsapi3_bindings_tests {
                         is_pinned: false,
                         is_archived: false,
                         is_default: false,
-                        parent_id: None,
+                        parent_id: Some(NoteId::from_string("n-1")),
                         visibility: intent_core::NoteVisibility::default(),
                         metadata: intent_core::NoteMetadata::default(),
                         created_at: "2026-01-01T00:00:00Z".to_string(),
@@ -9204,6 +9212,7 @@ mod wsapi3_bindings_tests {
                 input.content.clone(),
                 input.tags.clone(),
                 idempotency_key,
+                input.parent_id.clone(),
             ));
             Box::pin(async move {
                 Ok(NoteCreateResult {
@@ -9217,7 +9226,7 @@ mod wsapi3_bindings_tests {
                         is_pinned: false,
                         is_archived: false,
                         is_default: false,
-                        parent_id: None,
+                        parent_id: input.parent_id.map(NoteId::from),
                         visibility: intent_core::NoteVisibility::default(),
                         metadata: intent_core::NoteMetadata::default(),
                         created_at: "2026-01-01T00:00:00Z".to_string(),
@@ -9448,6 +9457,30 @@ mod wsapi3_bindings_tests {
                     skipped: None,
                     reason: None,
                     rev: Some(1),
+                })
+            })
+        }
+
+        fn move_note(
+            &self,
+            _ws: WorkspaceId,
+            note_id: NoteId,
+            parent_id: Option<NoteId>,
+            _expected_version: Option<i64>,
+            _caller_agent_id: Option<AgentId>,
+        ) -> BoxFuture<'_, Result<NoteMoveResult>> {
+            self.move_note_calls.lock().unwrap().push((
+                note_id.as_str().to_string(),
+                parent_id.as_ref().map(|p| p.as_str().to_string()),
+            ));
+            Box::pin(async move {
+                Ok(NoteMoveResult {
+                    ok: true,
+                    note_id,
+                    parent_id,
+                    previous_parent_id: None,
+                    updated_at: "2026-01-01T00:00:00Z".to_string(),
+                    rev: 2,
                 })
             })
         }
@@ -10156,6 +10189,86 @@ mod wsapi3_bindings_tests {
         let arr = arr.as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["id"], json!("n-2"));
+        assert_eq!(arr[0]["parentId"], json!("n-1"));
+    }
+
+    #[tokio::test]
+    async fn note_move_nests_unnests_and_validates_parent_id() {
+        let (srv, api) = server();
+
+        let resp = call(&srv, "return await ws.note.move('n-2', 'n-1');").await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+        let v = body(&resp);
+        assert_eq!(v["ok"], json!(true));
+        assert_eq!(v["noteId"], json!("n-2"));
+        assert_eq!(v["parentId"], json!("n-1"));
+        assert_eq!(v["previousParentId"], json!(null));
+        assert_eq!(v["rev"], json!(2));
+
+        let resp = call(&srv, "return await ws.note.move('n-2', null);").await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+        let v = body(&resp);
+        assert_eq!(v["parentId"], json!(null));
+
+        assert_eq!(
+            *api.move_note_calls.lock().unwrap(),
+            vec![
+                ("n-2".to_string(), Some("n-1".to_string())),
+                ("n-2".to_string(), None),
+            ]
+        );
+
+        for bad in [
+            "return await ws.note.move('n-2');",
+            "return await ws.note.move('n-2', '');",
+            "return await ws.note.move('n-2', '   ');",
+            "return await ws.note.move('n-2', 123);",
+        ] {
+            let resp = call(&srv, bad).await;
+            assert_eq!(
+                resp["result"]["isError"],
+                json!(true),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn note_create_accepts_parent_id_and_read_exposes_parent_id() {
+        let (srv, api) = server();
+
+        let resp = call(
+            &srv,
+            "return await ws.note.create('Child', 'body', ['t1'], { parentId: 'n-1' });",
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+        let v = body(&resp);
+        assert_eq!(v["parentId"], json!("n-1"));
+        assert_eq!(v["tags"], json!(["t1"]));
+
+        let resp = call(
+            &srv,
+            "return await ws.note.create('Child2', 'body', { tags: ['t2'], parentId: 'n-1' });",
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+        let v = body(&resp);
+        assert_eq!(v["parentId"], json!("n-1"));
+        assert_eq!(v["tags"], json!(["t2"]));
+
+        {
+            let calls = api.create_note_calls.lock().unwrap();
+            assert_eq!(calls[0].4.as_deref(), Some("n-1"));
+            assert_eq!(calls[1].4.as_deref(), Some("n-1"));
+        }
+
+        let read_resp = call(&srv, "return await ws.note.read('n-1');").await;
+        let rv = body(&read_resp);
+        assert!(
+            rv.get("parentId").is_some(),
+            "read must include parentId: {rv}"
+        );
     }
 
     #[tokio::test]

@@ -220,6 +220,8 @@ enum Effect {
     NoteContains(NoteId, &'static str),
     /// The note's title is this.
     NoteTitle(NoteId, &'static str),
+    /// The note's `parent_id` is this.
+    NoteParent(NoteId, Option<NoteId>),
     /// The task note's status is this (its wire name).
     TaskStatus(NoteId, &'static str),
     /// The task note depends on that note.
@@ -815,6 +817,15 @@ async fn fixture(method: &str, api: &Services, store: &Store, ws: &WorkspaceId) 
                 effect: Effect::NoteTitle(note, "Meta"),
             }
         }
+        "note.move" => {
+            let parent = seed_note(api, ws, "Parent", "body").await;
+            let child = seed_note(api, ws, "Child", "body").await;
+            Fixture {
+                params: json!({ "workspaceId": ws, "noteId": child, "parentId": parent }),
+                events: &["note:updated"],
+                effect: Effect::NoteParent(child, Some(parent)),
+            }
+        }
         "note.delete" => {
             let note = seed_note(api, ws, "Doomed", "body").await;
             Fixture {
@@ -1252,6 +1263,10 @@ async fn check_effect(
         Effect::NoteTitle(id, title) => {
             let got = note(id).await.map(|n| n.title).unwrap_or_default();
             ensure(got == title, format!("title {got:?}"))
+        }
+        Effect::NoteParent(id, expected) => {
+            let got = note(id).await.ok().and_then(|n| n.parent_id);
+            ensure(got == expected, format!("parentId {got:?}"))
         }
         Effect::TaskStatus(id, status) => {
             let task = note(id).await.ok().and_then(|n| n.metadata.task);

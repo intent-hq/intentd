@@ -19,15 +19,15 @@ use crate::model::{
     GitPullResult, GitStatus, InvitePin, InviteProofClaim, LineAttributionComputeResult,
     LineAttributionData, MessageOrigin, Note, NoteAddInput, NoteAddResult, NoteCreate,
     NoteCreateResult, NoteDeleteResult, NoteEditInput, NoteEditLinesInput, NoteEditLinesResult,
-    NoteEditResult, NoteRestoreVersionResult, NoteSetContentResult, NoteTaskRow, NoteUpdateInput,
-    NoteUpdateMetadataResult, NoteVersion, NoteVersionSummary, ProjectType, PullRequestWorkspace,
-    ReadAssetResult, RepoConfig, SaveAssetResult, ScriptCreateParams, SetupScript, TaskAgentLink,
-    TaskAssignAgentResult, TaskConvertBlocksResult, TaskCreatePrerequisiteResult,
-    TaskGetMyTaskResult, TaskListPage, TaskListResult, TaskMarkAsTaskResult,
-    TaskRemoveAgentFromAllTasksResult, TaskSetRelationsResult, TaskUpdateNoteStatusResult,
-    TaskUpdateResult, TaskUpdateStatusResult, TokenUsage, Workspace, WorkspaceCreate,
-    WorkspaceCreateResult, WorkspaceEventSummary, WorkspaceListFilter, WorkspaceSetupStatus,
-    WorkspaceTask, WorkspaceUpdate,
+    NoteEditResult, NoteMoveResult, NoteRestoreVersionResult, NoteSetContentResult, NoteTaskRow,
+    NoteUpdateInput, NoteUpdateMetadataResult, NoteVersion, NoteVersionSummary, ProjectType,
+    PullRequestWorkspace, ReadAssetResult, RepoConfig, SaveAssetResult, ScriptCreateParams,
+    SetupScript, TaskAgentLink, TaskAssignAgentResult, TaskConvertBlocksResult,
+    TaskCreatePrerequisiteResult, TaskGetMyTaskResult, TaskListPage, TaskListResult,
+    TaskMarkAsTaskResult, TaskRemoveAgentFromAllTasksResult, TaskSetRelationsResult,
+    TaskUpdateNoteStatusResult, TaskUpdateResult, TaskUpdateStatusResult, TokenUsage, Workspace,
+    WorkspaceCreate, WorkspaceCreateResult, WorkspaceEventSummary, WorkspaceListFilter,
+    WorkspaceSetupStatus, WorkspaceTask, WorkspaceUpdate,
 };
 use crate::repo_ref::RepoRef;
 
@@ -1651,6 +1651,31 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::update_note_metadata not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `note.move`: nest a non-spec note under `parent_id`, or move it to the
+    /// top level when `parent_id` is `None` (PROTOCOL §5.2). `expected_version`
+    /// gates the write on the current `rev` when `Some` (§5.6).
+    fn move_note(
+        &self,
+        workspace_id: WorkspaceId,
+        note_id: NoteId,
+        parent_id: Option<NoteId>,
+        expected_version: Option<i64>,
+        caller_agent_id: Option<AgentId>,
+    ) -> BoxFuture<'_, Result<NoteMoveResult>> {
+        let _ = (
+            workspace_id,
+            note_id,
+            parent_id,
+            expected_version,
+            caller_agent_id,
+        );
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::move_note not implemented".to_string(),
             ))
         })
     }

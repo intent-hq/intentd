@@ -320,6 +320,7 @@ note.lineAttribution.load
 note.list
 note.listTasks
 note.listVersions
+note.move
 note.presence.subscribe
 note.presence.unsubscribe
 note.presence.update

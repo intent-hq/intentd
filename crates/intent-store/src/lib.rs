@@ -183,6 +183,7 @@ mod node_repo;
 mod note_line_attribution_repo;
 pub mod note_paging_cleanup;
 mod note_repo;
+pub use note_repo::{AtomicMetadataOutcome, AtomicMetadataPlan, MoveNoteAtomicOutcome};
 mod note_search_repo;
 mod note_version_repo;
 mod note_write_connection;

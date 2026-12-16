@@ -165,6 +165,257 @@ parity_test!(notes_insert_list_get_and_delete, |store, tenant| {
     notes_crud(&store, tenant).await;
 });
 
+parity_test!(notes_move_atomic_serializes_hierarchy, |store, _tenant| {
+    store
+        .insert_note(&note("a", "A", "body", "2026-01-01T00:00:01Z"))
+        .await
+        .unwrap();
+    store
+        .insert_note(&note("b", "B", "body", "2026-01-01T00:00:02Z"))
+        .await
+        .unwrap();
+
+    let lock_a = store.lock_note_content(&ws(), &nid("a")).await;
+    let moved = store
+        .move_note_atomic(
+            &lock_a,
+            &ws(),
+            &nid("a"),
+            Some(&nid("b")),
+            Some(0),
+            "2026-01-01T00:00:03Z",
+            |_note, all| {
+                assert!(all.iter().any(|n| n.id == nid("b")));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    drop(lock_a);
+    match moved {
+        intent_store::MoveNoteAtomicOutcome::Moved {
+            note,
+            previous_parent_id,
+            ..
+        } => {
+            assert_eq!(note.parent_id, Some(nid("b")));
+            assert_eq!(previous_parent_id, None);
+            assert_eq!(note.rev, 1);
+        }
+        other @ intent_store::MoveNoteAtomicOutcome::Unchanged(_) => {
+            panic!("expected Moved, got {other:?}")
+        }
+    }
+
+    // Stale expected_version fails without modifying.
+    let lock_a = store.lock_note_content(&ws(), &nid("a")).await;
+    assert!(matches!(
+        store
+            .move_note_atomic(
+                &lock_a,
+                &ws(),
+                &nid("a"),
+                None,
+                Some(99),
+                "2026-01-01T00:00:04Z",
+                |_, _| Ok(()),
+            )
+            .await,
+        Err(Error::Conflict { .. })
+    ));
+    drop(lock_a);
+
+    // Concurrent opposing moves cannot create a cycle on either backend.
+    let lock_a = store.lock_note_content(&ws(), &nid("a")).await;
+    store
+        .move_note_atomic(
+            &lock_a,
+            &ws(),
+            &nid("a"),
+            None,
+            None,
+            "2026-01-01T00:00:05Z",
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+    drop(lock_a);
+
+    let move_one = |id: &str, target: &str| {
+        let store = store.clone();
+        let id = nid(id);
+        let target = nid(target);
+        async move {
+            let lock = store.lock_note_content(&ws(), &id).await;
+            let res = store
+                .move_note_atomic(
+                    &lock,
+                    &ws(),
+                    &id,
+                    Some(&target),
+                    None,
+                    "2026-01-01T00:00:06Z",
+                    |_, all| {
+                        let mut cur = Some(target.as_str());
+                        while let Some(c) = cur {
+                            if c == id.as_str() {
+                                return Err(Error::InvalidParams("cycle".into()));
+                            }
+                            cur = all
+                                .iter()
+                                .find(|n| n.id.as_str() == c)
+                                .and_then(|n| n.parent_id.as_ref().map(NoteId::as_str));
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
+            drop(lock);
+            res
+        }
+    };
+    let (r1, r2) = tokio::join!(move_one("a", "b"), move_one("b", "a"));
+    assert!(
+        !(r1.is_ok() && r2.is_ok()),
+        "both concurrent opposing moves succeeded: {r1:?} / {r2:?}"
+    );
+    assert!(r1.is_ok() || r2.is_ok());
+});
+
+parity_test!(
+    notes_move_and_metadata_atomic_serialize_tree_and_relations,
+    |store| {
+        // Subtree: root_i -> leaf_i (task), plus separate task target_i.
+        // Racing `move_note_atomic(root_i -> target_i)` against
+        // `update_note_metadata_atomic(target_i.depends_on = [leaf_i])` must never
+        // allow both to commit on either SQLite or Postgres.
+        fn is_ancestor(all: &[Note], ancestor: &NoteId, start: &NoteId) -> bool {
+            if start == ancestor {
+                return true;
+            }
+            let mut cur = all
+                .iter()
+                .find(|n| &n.id == start)
+                .and_then(|n| n.parent_id.as_ref());
+            while let Some(id) = cur {
+                if id == ancestor {
+                    return true;
+                }
+                cur = all
+                    .iter()
+                    .find(|n| &n.id == id)
+                    .and_then(|n| n.parent_id.as_ref());
+            }
+            false
+        }
+
+        for i in 0..8 {
+            let root_id = nid(&format!("mr-root-{i}"));
+            let leaf_id = nid(&format!("mr-leaf-{i}"));
+            let target_id = nid(&format!("mr-target-{i}"));
+
+            let root = note(root_id.as_str(), "Root", "body", "2026-01-01T00:00:01Z");
+            let mut leaf = note(leaf_id.as_str(), "Leaf", "body", "2026-01-01T00:00:02Z");
+            leaf.parent_id = Some(root_id.clone());
+            leaf.metadata.task = Some(TaskMetadata {
+                status: TaskStatus::NotStarted,
+                ..Default::default()
+            });
+            let mut target = note(target_id.as_str(), "Target", "body", "2026-01-01T00:00:03Z");
+            target.metadata.task = Some(TaskMetadata {
+                status: TaskStatus::NotStarted,
+                ..Default::default()
+            });
+
+            store.insert_note(&root).await.unwrap();
+            store.insert_note(&leaf).await.unwrap();
+            store.insert_note(&target).await.unwrap();
+
+            let store_move = store.clone();
+            let (r_id, l_id, t_id) = (root_id.clone(), leaf_id.clone(), target_id.clone());
+            let do_move = async move {
+                let lock = store_move.lock_note_content(&ws(), &r_id).await;
+                let res = store_move
+                    .move_note_atomic(
+                        &lock,
+                        &ws(),
+                        &r_id,
+                        Some(&t_id),
+                        None,
+                        "2026-01-01T00:00:04Z",
+                        |_, all| {
+                            // Reject if target already depends on leaf (which moves into target's subtree).
+                            let target_depends_on_leaf = all
+                                .iter()
+                                .find(|n| n.id == t_id)
+                                .and_then(|n| n.metadata.task.as_ref())
+                                .is_some_and(|t| t.depends_on.contains(&l_id));
+                            if target_depends_on_leaf {
+                                return Err(Error::InvalidParams("tree-relative dependsOn".into()));
+                            }
+                            Ok(())
+                        },
+                    )
+                    .await;
+                drop(lock);
+                res
+            };
+
+            let store_rel = store.clone();
+            let (l_id, t_id) = (leaf_id.clone(), target_id.clone());
+            let do_rel = async move {
+                let lock = store_rel.lock_note_content(&ws(), &t_id).await;
+                let res = store_rel
+                    .update_note_metadata_atomic(&lock, &ws(), &t_id, |target_note, all| {
+                        if is_ancestor(all, &t_id, &l_id) {
+                            return Err(Error::Internal("tree-relative dependsOn".into()));
+                        }
+                        let task = target_note.metadata.task.as_mut().expect("target task");
+                        task.depends_on = vec![l_id.clone()];
+                        target_note.updated_at = "2026-01-01T00:00:05Z".into();
+                        Ok(intent_store::AtomicMetadataPlan::Write(()))
+                    })
+                    .await;
+                drop(lock);
+                res
+            };
+
+            let (move_res, rel_res) = tokio::join!(do_move, do_rel);
+            assert!(
+            !(move_res.is_ok() && rel_res.is_ok()),
+            "round {i}: both subtree move and conflicting relation update succeeded: {move_res:?} / {rel_res:?}"
+        );
+            assert!(
+                move_res.is_ok() || rel_res.is_ok(),
+                "round {i}: at least one operation must succeed: {move_res:?} / {rel_res:?}"
+            );
+
+            let all = store.list_notes(&ws()).await.unwrap();
+            let root_moved = all
+                .iter()
+                .find(|n| n.id == root_id)
+                .unwrap()
+                .parent_id
+                .as_ref()
+                == Some(&target_id);
+            let rel_saved = all
+                .iter()
+                .find(|n| n.id == target_id)
+                .unwrap()
+                .metadata
+                .task
+                .as_ref()
+                .unwrap()
+                .depends_on
+                .contains(&leaf_id);
+            assert!(
+                !(root_moved && rel_saved),
+                "round {i}: persisted both subtree nesting and ancestor->descendant dependsOn"
+            );
+        }
+    }
+);
+
 async fn note_updates(store: &Store, tenant: &str) {
     let base = note("u1", "Title", "v0", "2026-02-01T00:00:00Z");
     store.insert_note(&base).await.unwrap();

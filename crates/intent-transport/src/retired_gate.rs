@@ -102,6 +102,7 @@ pub(crate) const RETIRED_GATED_METHODS: &[&str] = &[
     "note.edit",
     "note.editLines",
     "note.lineAttribution.computeNow",
+    "note.move",
     "note.restoreVersion",
     "note.saveAsset",
     "note.setContent",
