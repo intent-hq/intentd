@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.482] - 2026-12-16
+
+### 🚀 Features
+
+- *(server)* Add resource resolver and machine-link routing (P2) ([#4515](https://github.com/intent-hq/intentd/pull/4515))
+
+
 ## [0.11.481] - 2026-12-16
 
 ### 🐛 Bug Fixes
