@@ -835,6 +835,7 @@ async fn cancel_and_parent_conn_dropped_abort_in_flight_handler() {
             (tenant_id == "alpha").then(|| MountedForwardTarget {
                 ws: self.ws.clone(),
                 fence: None,
+                connections: None,
             })
         }
     }

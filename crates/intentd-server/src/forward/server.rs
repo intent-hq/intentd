@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
+use intent_app::tenant::ClientConnections;
 use intent_core::caller::WireCredential;
 use intent_core::desktop::DesktopConnection;
 use intent_core::tenant_fence::TenantFence;
@@ -38,6 +39,11 @@ pub struct MountedForwardTarget {
     pub ws: Arc<WsApiServer>,
     /// Owned tenant's fence (`None` for replicas or SQLite-backed unit tests).
     pub fence: Option<TenantFence>,
+    /// The tenant's client connections. A graceful stop (a close or a
+    /// hand-off) closes them first, then cuts in-flight work off, and fires
+    /// the fence only after that: a forwarded call that fails while they are
+    /// closed lost its holder, like one that fails once the fence fired.
+    pub connections: Option<ClientConnections>,
 }
 
 /// Lookup abstraction from `tenant_id` to a mounted tenant in this process.
@@ -634,11 +640,18 @@ async fn handle_unary_envelope(
     )
     .await;
 
-    let fenced_after = verified
+    // A stopping holder (drained or fenced) lost the call: whatever it did is
+    // unknown to the replica.
+    let holder_stopping = verified
         .target
         .fence
         .as_ref()
-        .is_some_and(TenantFence::is_fenced);
+        .is_some_and(TenantFence::is_fenced)
+        || verified
+            .target
+            .connections
+            .as_ref()
+            .is_some_and(ClientConnections::is_closed);
     match dispatched {
         Ok((frame, opened_sessions)) => {
             if !opened_sessions.is_empty() {
@@ -653,9 +666,9 @@ async fn handle_unary_envelope(
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok());
             let missing_reply_on_fence =
-                fenced_after && parsed.is_none() && envelope.rpc_id.is_some();
+                holder_stopping && parsed.is_none() && envelope.rpc_id.is_some();
             let error_on_fence =
-                fenced_after && parsed.as_ref().is_some_and(|v| v.get("error").is_some());
+                holder_stopping && parsed.as_ref().is_some_and(|v| v.get("error").is_some());
             if missing_reply_on_fence || error_on_fence {
                 // Loss of holdership after dispatch maps to `HolderChanged`,
                 // NEVER `NotHolder` (§13.3).
@@ -664,7 +677,7 @@ async fn handle_unary_envelope(
             ForwardReply::RpcResponse(parsed)
         }
         Err(_) => {
-            if fenced_after {
+            if holder_stopping {
                 ForwardReply::HolderChanged
             } else {
                 // Let the replica's own post-send timeout handle deadline expiry

@@ -700,11 +700,28 @@ impl LocalEventSubEntry {
     }
 }
 
+/// The capture status a `remoteLinkTraffic.stop` would publish once a
+/// holder loss ended the capture: a never-started capture (`active: false`,
+/// `payloads: true`, no records held), keeping the holder's limits from the
+/// last status the stream relayed.
+fn stopped_traffic_capture(last: Option<&Value>) -> Value {
+    let mut capture = intent_core::link_traffic::LinkTraffic::new().status();
+    if let (Some(last), Some(stopped)) = (last, capture.as_object_mut()) {
+        for limit in ["maxRecords", "maxPayloadBytes"] {
+            if let Some(value) = last.get(limit) {
+                stopped.insert(limit.to_owned(), value.clone());
+            }
+        }
+    }
+    capture
+}
+
 fn synthetic_stream_exit_event(
     kind: crate::forward::ForwardStreamKind,
     resource_id: &str,
     workspace_id: &str,
-) -> Option<intent_core::Event> {
+    last_traffic_capture: Option<&Value>,
+) -> intent_core::Event {
     let (event_type, data) = match kind {
         crate::forward::ForwardStreamKind::HostExecStream => (
             intent_core::events::HOST_EXEC_EXIT,
@@ -723,9 +740,15 @@ fn synthetic_stream_exit_event(
                 "exitReason": "holder-changed",
             }),
         ),
-        crate::forward::ForwardStreamKind::RemoteLinkTraffic => return None,
+        crate::forward::ForwardStreamKind::RemoteLinkTraffic => (
+            intent_core::events::REMOTE_LINK_TRAFFIC_RECORDS,
+            json!({
+                "records": [],
+                "capture": stopped_traffic_capture(last_traffic_capture),
+            }),
+        ),
     };
-    Some(intent_core::Event {
+    intent_core::Event {
         id: format!("synthetic-{}", uuid::Uuid::new_v4().simple()),
         workspace_id: intent_core::WorkspaceId::from_string(workspace_id.to_owned()),
         timestamp: intent_core::now_iso(),
@@ -743,7 +766,7 @@ fn synthetic_stream_exit_event(
         parent_event_id: None,
         metadata: None,
         data,
-    })
+    }
 }
 
 fn is_terminal_stream_event(
@@ -767,7 +790,9 @@ fn is_terminal_stream_event(
 /// Delivers each received [`intent_core::Event`] ONLY to this connection's
 /// matching `events.subscribe` entries (preserving strict tenant/connection
 /// isolation). On holder loss (`HolderChanged` or abnormal peer drop), emits a
-/// synthetic terminal exit event without dropping the client's main WebSocket.
+/// synthetic terminal event without dropping the client's main WebSocket: an
+/// exit for a command or terminal, a stop-shaped `remoteLinkTraffic:records`
+/// (`capture.active: false`) for a traffic capture.
 /// On `AuthRevoked`, closes the client WebSocket with `1008`.
 fn spawn_forwarded_stream_pump(
     handle: crate::forward::ForwardStreamHandle,
@@ -802,6 +827,9 @@ fn spawn_forwarded_stream_pump(
         let _guard = drop_guard;
         let _ledger_guard = ledger_guard_outer;
         let mut saw_terminal_exit = false;
+        // The last capture status a traffic stream relayed: its limits go
+        // into the synthetic stop on holder loss.
+        let mut last_traffic_capture: Option<Value> = None;
         let mut final_reason: Option<crate::forward::ForwardChannelClose> = None;
 
         let deliver_event = |event: &intent_core::Event| -> Vec<String> {
@@ -897,6 +925,13 @@ fn spawn_forwarded_stream_pump(
             if is_terminal_stream_event(kind, &event) {
                 saw_terminal_exit = true;
             }
+            if kind == crate::forward::ForwardStreamKind::RemoteLinkTraffic {
+                if let Some(capture) = event.data.get("capture").filter(|c| c.is_object()) {
+                    // A relayed stop already told the client: no second one.
+                    saw_terminal_exit = capture.get("active") == Some(&Value::Bool(false));
+                    last_traffic_capture = Some(capture.clone());
+                }
+            }
             for frame in deliver_event(&event) {
                 let send_fut = out_tx.send_bulk(frame);
                 tokio::pin!(send_fut);
@@ -948,12 +983,14 @@ fn spawn_forwarded_stream_pump(
                 holder_lost_tx.send_replace(Some("slow client"));
             }
             Some(crate::forward::ForwardChannelClose::HolderChanged) if !saw_terminal_exit => {
-                if let Some(synthetic) =
-                    synthetic_stream_exit_event(kind, &resource_id, &workspace_id)
-                {
-                    for frame in deliver_event(&synthetic) {
-                        let _ = out_tx.send_bulk(frame).await;
-                    }
+                let synthetic = synthetic_stream_exit_event(
+                    kind,
+                    &resource_id,
+                    &workspace_id,
+                    last_traffic_capture.as_ref(),
+                );
+                for frame in deliver_event(&synthetic) {
+                    let _ = out_tx.send_bulk(frame).await;
                 }
             }
             Some(
@@ -4969,6 +5006,43 @@ mod replica_gate_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holder_loss_ends_a_forwarded_traffic_capture_like_a_stop() {
+        let relayed = json!({
+            "active": true, "startedAt": "2026-01-01T00:00:00.000Z", "payloads": false,
+            "maxRecords": 7, "maxPayloadBytes": 9, "retained": 3, "evicted": 1,
+            "dropped": 2, "oversized": 4,
+        });
+        let event = synthetic_stream_exit_event(
+            crate::forward::ForwardStreamKind::RemoteLinkTraffic,
+            "",
+            "",
+            Some(&relayed),
+        );
+        assert_eq!(
+            event.event_type,
+            intent_core::events::REMOTE_LINK_TRAFFIC_RECORDS
+        );
+        assert_eq!(event.data["records"], json!([]));
+        let capture = &event.data["capture"];
+        assert_eq!(capture["active"], json!(false));
+        assert_eq!(capture["payloads"], json!(true));
+        assert!(capture.get("startedAt").is_none());
+        assert_eq!(
+            (
+                capture["maxRecords"].clone(),
+                capture["maxPayloadBytes"].clone()
+            ),
+            (json!(7), json!(9))
+        );
+        for counter in ["retained", "evicted", "dropped", "oversized"] {
+            assert_eq!(capture[counter], json!(0), "{counter}");
+        }
+        // Without a relayed status it still has the stop's full shape.
+        let bare = stopped_traffic_capture(None);
+        assert_eq!(bare, intent_core::link_traffic::LinkTraffic::new().stop());
+    }
 
     #[tokio::test]
     async fn browser_sender_ingress_uses_bound_identity_and_excludes_automatic_front_doors() {
