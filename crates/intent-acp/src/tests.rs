@@ -14772,6 +14772,52 @@ mod wsapi4_bindings_tests {
     }
 
     #[tokio::test]
+    async fn agent_retire_rejects_extra_positional_arguments() {
+        let api = Arc::new(FakeApi::default());
+        let srv = WorkspaceMcpServer::new(api.clone(), WorkspaceId::from_string("amber-forest"))
+            .with_agent_features(peer_agents_features())
+            .with_caller_agent_id(Some(AgentId::from("agent-self-1")));
+
+        for code in [
+            "return await ws.agent.retire('agent-082cf248-ce32-4a6e-aeb8-92513d49ec2c', 'done');",
+            "return await ws.agent.retire('done', 'extra');",
+        ] {
+            let resp = call(&srv, code).await;
+            assert_eq!(resp["result"]["isError"], json!(true), "code: {code}");
+            assert!(
+                text(&resp).contains("ws.agent.retire"),
+                "expected clear error for `{code}`, got: {}",
+                text(&resp)
+            );
+        }
+        assert!(api.agent_retire_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_retire_rejects_agent_id_reason_and_invalid_args_at_binding() {
+        let api = Arc::new(FakeApi::default());
+        let srv = WorkspaceMcpServer::new(api.clone(), WorkspaceId::from_string("amber-forest"))
+            .with_agent_features(peer_agents_features())
+            .with_caller_agent_id(Some(AgentId::from("agent-self-1")));
+
+        for code in [
+            "return await ws.agent.retire('agent-082cf248-ce32-4a6e-aeb8-92513d49ec2c');",
+            "return await ws.agent.retire('  AGENT-082CF248-CE32-4A6E-AEB8-92513D49EC2C  ');",
+            "return await ws.agent.retire('agent-self-1');",
+            "return await ws.agent.retire({ agentId: 'agent-child' });",
+            "return await host({ method: 'agent.retire', args: { agentId: 'agent-child' } });",
+        ] {
+            let resp = call(&srv, code).await;
+            assert_eq!(
+                resp["result"]["isError"],
+                json!(true),
+                "expected rejection for `{code}`, got: {resp}"
+            );
+        }
+        assert!(api.agent_retire_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn retired_caller_is_rejected_at_dispatch() {
         // Same-turn inertness: once the caller's session is marked retired,
         // every subsequent workspace_api host frame from it fails closed —

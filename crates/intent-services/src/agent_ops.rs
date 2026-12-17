@@ -416,6 +416,27 @@ fn is_active_top_level(session: &AgentSession) -> bool {
         && !matches!(session.status, AgentStatus::Deleted)
 }
 
+/// Whether a trimmed `reason` string has the daemon-generated agent ID shape
+/// `agent-<uuid>` (case-insensitive prefix, any valid UUID body).
+fn looks_like_agent_id(trimmed: &str) -> bool {
+    trimmed
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("agent-"))
+        && trimmed
+            .get(6..)
+            .is_some_and(|rest| uuid::Uuid::parse_str(rest).is_ok())
+}
+
+fn retire_agent_id_reason_error(reason: &str) -> String {
+    format!(
+        "cannot retire: reason \"{reason}\" looks like an agent ID. \
+         ws.agent.retire(reason?) only retires the calling agent itself \
+         (its argument is a reason string, not a target agent ID). \
+         To retire one of your sub-agents, use ws.agent.stop(agentId, {{ reason? }}) \
+         or ask the child to self-retire (use ws.agent.delete(agentId) only to remove it)."
+    )
+}
+
 /// Order attention persistence, deferred surfacing and matching clear events
 /// per agent. Weak entries retire when the last mutation finishes.
 #[derive(Clone, Default)]
@@ -9360,6 +9381,18 @@ impl Services {
         workspace_id: Option<WorkspaceId>,
         reason: Option<String>,
     ) -> Result<Value> {
+        let is_agent_caller = matches!(
+            intent_core::current_caller(),
+            Some(intent_core::Caller::Agent { .. })
+        );
+        let trimmed_reason = reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if is_agent_caller {
+            if let Some(trimmed) = trimmed_reason {
+                if looks_like_agent_id(trimmed) || trimmed == agent_id.as_str() {
+                    return Err(Error::InvalidParams(retire_agent_id_reason_error(trimmed)));
+                }
+            }
+        }
         let session = {
             // An idempotent retry also waits for the winning retire's cleanup.
             let gate = self.agent_retirement_gates.for_agent(&agent_id);
@@ -9377,6 +9410,21 @@ impl Services {
             }
             session
         };
+        if is_agent_caller {
+            if let Some(trimmed) = trimmed_reason {
+                match self
+                    .store
+                    .get_agent_session_summary(&AgentId::from(trimmed))
+                    .await
+                {
+                    Ok(other) if other.workspace_id == session.workspace_id => {
+                        return Err(Error::InvalidParams(retire_agent_id_reason_error(trimmed)));
+                    }
+                    Ok(_) | Err(Error::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         if let Some(existing) = session.retired_at.clone() {
             return Ok(json!({ "success": true, "retiredAt": existing, "alreadyRetired": true }));
         }

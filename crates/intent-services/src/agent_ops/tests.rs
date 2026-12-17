@@ -1092,6 +1092,294 @@ async fn agent_self_retire_stays_guarded_after_user_retires() {
     assert_last_top_level_refusal(&err);
 }
 
+async fn self_retire_with_reason(
+    svc: &Services,
+    ws: &WorkspaceId,
+    id: &AgentId,
+    reason: Option<&str>,
+) -> intent_core::Result<serde_json::Value> {
+    intent_core::with_caller(
+        intent_core::Caller::Agent {
+            agent_id: id.clone(),
+        },
+        svc.agent_retire_op(id.clone(), Some(ws.clone()), reason.map(str::to_string)),
+    )
+    .await
+}
+
+fn assert_agent_id_reason_refusal(err: &Error) {
+    assert!(
+        matches!(err, Error::InvalidParams(_)),
+        "expected InvalidParams, got {err:?}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ws.agent.retire"),
+        "error should explain ws.agent.retire semantics, got: {msg}"
+    );
+    assert!(
+        msg.contains("calling agent") || msg.contains("self-retire"),
+        "error should explain self-retire only, got: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn agent_self_retire_rejects_uuid_agent_id_reason() {
+    let (_t, svc, ws, bus) = setup_with_bus().await;
+    let lead = create_agent(&svc, &ws, "Lead").await;
+    let _peer = create_agent(&svc, &ws, "Peer").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    link_child(&svc, &ws, &child, &lead, AgentStatus::RuntimeIdle).await;
+
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        event_types: vec![AGENT_RETIRED.to_string()],
+        ..Default::default()
+    });
+
+    for bad_reason in [
+        child.0.clone(),
+        format!("  {}  ", child.0.to_uppercase()),
+        "agent-082cf248-ce32-4a6e-aeb8-92513d49ec2c".to_string(),
+        lead.0.clone(),
+    ] {
+        let err = self_retire_with_reason(&svc, &ws, &lead, Some(&bad_reason))
+            .await
+            .expect_err("agent-ID reason must be rejected");
+        assert_agent_id_reason_refusal(&err);
+    }
+
+    let lead_session = svc
+        .store()
+        .get_agent_session_summary(&lead)
+        .await
+        .expect("lead session");
+    assert!(
+        lead_session.retired_at.is_none(),
+        "lead must remain active after rejected retire"
+    );
+
+    let no_event = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(200)),
+        sub.recv(),
+    )
+    .await;
+    assert!(
+        no_event.is_err(),
+        "rejected retire must not emit agent:retired"
+    );
+}
+
+#[tokio::test]
+async fn agent_self_retire_rejects_existing_custom_agent_id_reason() {
+    let (_t, svc, ws, bus) = setup_with_bus().await;
+    let lead = create_agent(&svc, &ws, "Lead").await;
+    let _peer = create_agent(&svc, &ws, "Peer").await;
+
+    // Seed custom/non-UUID agent IDs in the same workspace (one active, one retired).
+    let mut template = svc
+        .store()
+        .get_agent_session_with_transcript(&lead)
+        .await
+        .expect("template");
+    let custom_active = AgentId::from("worker-custom-active");
+    template.id = custom_active.clone();
+    template.parent_agent_id = Some(lead.clone());
+    svc.store()
+        .insert_agent_session(&template)
+        .await
+        .expect("insert custom active");
+
+    let custom_retired = AgentId::from("worker-custom-retired");
+    template.id = custom_retired.clone();
+    svc.store()
+        .insert_agent_session(&template)
+        .await
+        .expect("insert custom retired");
+    svc.agent_retire_op(custom_retired.clone(), Some(ws.clone()), None)
+        .await
+        .expect("retire custom child");
+
+    // Seed a custom ID in a DIFFERENT workspace (should not block self-retire here).
+    let other_ws = WorkspaceId::new();
+    svc.store()
+        .insert_workspace(&workspace(&other_ws))
+        .await
+        .expect("other ws");
+    let mut other_session = svc
+        .store()
+        .get_agent_session_with_transcript(&lead)
+        .await
+        .expect("other template");
+    other_session.id = AgentId::from("worker-other-workspace");
+    other_session.workspace_id = other_ws;
+    svc.store()
+        .insert_agent_session(&other_session)
+        .await
+        .expect("insert other ws agent");
+
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        event_types: vec![AGENT_RETIRED.to_string()],
+        ..Default::default()
+    });
+
+    for bad_reason in [
+        custom_active.0.as_str(),
+        "  worker-custom-active  ",
+        custom_retired.0.as_str(),
+    ] {
+        let err = self_retire_with_reason(&svc, &ws, &lead, Some(bad_reason))
+            .await
+            .expect_err("existing workspace agent ID must be rejected as reason");
+        assert_agent_id_reason_refusal(&err);
+    }
+
+    let lead_session = svc
+        .store()
+        .get_agent_session_summary(&lead)
+        .await
+        .expect("lead session");
+    assert!(
+        lead_session.retired_at.is_none(),
+        "lead must remain active after rejected retire"
+    );
+
+    let no_event = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(200)),
+        sub.recv(),
+    )
+    .await;
+    assert!(
+        no_event.is_err(),
+        "rejected retire must not emit agent:retired"
+    );
+
+    // A non-UUID string that only matches an agent in another workspace is allowed.
+    let ok = self_retire_with_reason(&svc, &ws, &lead, Some("worker-other-workspace"))
+        .await
+        .expect("non-UUID string from another workspace is not a same-workspace agent ID");
+    assert_eq!(ok["success"], json!(true));
+}
+
+#[tokio::test]
+async fn agent_self_retire_allows_normal_reasons() {
+    let (_t, svc, ws) = setup().await;
+    let _keeper = create_agent(&svc, &ws, "Keeper").await;
+
+    for reason in [
+        Some("done"),
+        Some("housekeeping"),
+        None,
+        Some("handing off after agent-082cf248-ce32-4a6e-aeb8-92513d49ec2c finished"),
+    ] {
+        let agent = create_agent(&svc, &ws, "Worker").await;
+        let res = self_retire_with_reason(&svc, &ws, &agent, reason)
+            .await
+            .expect("normal self-retire reason must succeed");
+        assert_eq!(res["success"], json!(true));
+    }
+}
+
+#[tokio::test]
+async fn user_retire_allows_agent_id_reason() {
+    let (_t, svc, ws) = setup().await;
+    let first = create_agent(&svc, &ws, "First").await;
+    let second = create_agent(&svc, &ws, "Second").await;
+
+    let res = intent_core::with_caller(
+        intent_core::Caller::Wire {
+            principal_id: intent_core::PrincipalId::new(),
+            host_role: intent_core::HostRole::Owner,
+        },
+        svc.agent_retire_op(first.clone(), Some(ws.clone()), Some(second.0.clone())),
+    )
+    .await
+    .expect("wire user retire must remain unaffected");
+    assert_eq!(res["success"], json!(true));
+
+    let s = svc
+        .store()
+        .get_agent_session_summary(&first)
+        .await
+        .expect("first session");
+    assert!(s.retired_at.is_some());
+}
+
+#[tokio::test]
+async fn ws_agent_retire_mcp_rejects_child_id_and_extra_args_without_retiring_caller() {
+    let (_t, svc, ws) = setup().await;
+    let lead = create_agent(&svc, &ws, "Lead").await;
+    let _peer = create_agent(&svc, &ws, "Peer").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    link_child(&svc, &ws, &child, &lead, AgentStatus::RuntimeIdle).await;
+
+    let mut custom = svc
+        .store()
+        .get_agent_session_with_transcript(&child)
+        .await
+        .expect("child");
+    custom.id = AgentId::from("custom-child-mcp");
+    svc.store()
+        .insert_agent_session(&custom)
+        .await
+        .expect("insert custom child");
+
+    let api: Arc<dyn WorkspaceApi> = Arc::new(svc.clone());
+    let srv = WorkspaceMcpServer::new(api, ws.clone()).with_caller_agent_id(Some(lead.clone()));
+
+    let call_js = |code: String| {
+        let srv = &srv;
+        async move {
+            srv.handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_api",
+                    "arguments": { "code": code, "summary": "test retire guard" }
+                }
+            }))
+            .await
+            .expect("jsonrpc response")
+        }
+    };
+
+    for code in [
+        format!("return await ws.agent.retire('{}');", child.0),
+        format!("return await ws.agent.retire('{}', 'done');", child.0),
+        "return await ws.agent.retire('done', 'extra');".to_string(),
+        "return await ws.agent.retire('custom-child-mcp');".to_string(),
+        format!(
+            "return await ws.agent.retire({{ agentId: '{}' }});",
+            child.0
+        ),
+    ] {
+        let resp = call_js(code.clone()).await;
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(true),
+            "expected error for `{code}`, got: {resp}"
+        );
+    }
+
+    // Caller must still be active and unretired.
+    let lead_session = svc
+        .store()
+        .get_agent_session_summary(&lead)
+        .await
+        .expect("lead session");
+    assert!(lead_session.retired_at.is_none());
+
+    // Normal self-retire succeeds.
+    let ok = call_js("return await ws.agent.retire('done');".to_string()).await;
+    assert_eq!(ok["result"]["isError"], json!(false), "got: {ok}");
+    let lead_session = svc
+        .store()
+        .get_agent_session_summary(&lead)
+        .await
+        .expect("lead session after retire");
+    assert!(lead_session.retired_at.is_some());
+}
+
 /// A user retire of a top-level agent waits on the workspace gate, so it
 /// cannot slip past an agent self-retire that already counted it as the
 /// remaining active top-level agent.

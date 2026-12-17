@@ -238,8 +238,10 @@ pub(crate) const PRELUDE: &str = r"
             host({ method: 'agent.reportBlocker', args: { reason } }),
         resolveBlocker: (reason) =>
             host({ method: 'agent.resolveBlocker', args: { reason } }),
-        retire: (reason) =>
-            host({ method: 'agent.retire', args: { reason } }),
+        retire: (reason, ...extra) =>
+            extra.length > 0
+                ? Promise.reject(new Error('cannot retire: ws.agent.retire(reason?) takes at most one optional reason string and only retires the calling agent itself (not a target agent ID). To retire one of your sub-agents, use ws.agent.stop(agentId, { reason? }) or ask the child to self-retire (use ws.agent.delete(agentId) only to remove it).'))
+                : host({ method: 'agent.retire', args: { reason } }),
     };
 ";
 
@@ -263,7 +265,7 @@ pub(crate) const ATTENTION_PRELUDE_SEGMENT: &str = "        requestDiscussion: (
 /// The `ws.agent.retire` installer lines inside [`PRELUDE`], removed when
 /// `agentFeatures.peerAgents` is explicitly off (a unit test guards that
 /// this segment still matches the prelude verbatim).
-pub(crate) const RETIRE_PRELUDE_SEGMENT: &str = "        retire: (reason) =>\n            host({ method: 'agent.retire', args: { reason } }),\n";
+pub(crate) const RETIRE_PRELUDE_SEGMENT: &str = "        retire: (reason, ...extra) =>\n            extra.length > 0\n                ? Promise.reject(new Error('cannot retire: ws.agent.retire(reason?) takes at most one optional reason string and only retires the calling agent itself (not a target agent ID). To retire one of your sub-agents, use ws.agent.stop(agentId, { reason? }) or ask the child to self-retire (use ws.agent.delete(agentId) only to remove it).'))\n                : host({ method: 'agent.retire', args: { reason } }),\n";
 
 /// Feature-aware `ws.agent` prelude: with `agentFeatures.attentionRequests`
 /// off the attention-request and recovery installers are omitted, and with
@@ -1978,6 +1980,25 @@ async fn request_attention(
     Ok(merge_ok(v))
 }
 
+fn looks_like_agent_id(trimmed: &str) -> bool {
+    trimmed
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("agent-"))
+        && trimmed
+            .get(6..)
+            .is_some_and(|rest| uuid::Uuid::parse_str(rest).is_ok())
+}
+
+fn retire_agent_id_reason_error(reason: &str) -> String {
+    format!(
+        "cannot retire: reason \"{reason}\" looks like an agent ID. \
+         ws.agent.retire(reason?) only retires the calling agent itself \
+         (its argument is a reason string, not a target agent ID). \
+         To retire one of your sub-agents, use ws.agent.stop(agentId, {{ reason? }}) \
+         or ask the child to self-retire (use ws.agent.delete(agentId) only to remove it)."
+    )
+}
+
 /// `ws.agent.retire`: SOFT-retire the CALLER's own agent session (no target
 /// argument; always self-scoped — callers can never retire other agents).
 /// Sets `retiredAt` via the `agent_retire` service op: the session row and
@@ -2007,7 +2028,13 @@ async fn retire(
     args: &Value,
 ) -> Result<Value, String> {
     let caller = caller.ok_or_else(|| "retire requires an agent caller identity".to_string())?;
-    let reason = opt_str(args, "reason");
+    check_options(args, "ws.agent.retire", &["reason"])?;
+    let reason = opt_str_strict(args, "reason")?;
+    if let Some(trimmed) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if looks_like_agent_id(trimmed) || trimmed == caller.as_str() {
+            return Err(retire_agent_id_reason_error(trimmed));
+        }
+    }
     tracing::info!(
         agent = %caller,
         workspace = %ws,
