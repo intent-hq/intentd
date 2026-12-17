@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.496] - 2026-12-17
+
+### 🚀 Features
+
+- *(agents)* Hint sender machine in remote and orchestrator chats ([#4540](https://github.com/intent-hq/intentd/pull/4540))
+
+
 ## [0.11.495] - 2026-12-17
 
 ### 🚀 Features
