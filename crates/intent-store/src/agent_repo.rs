@@ -479,8 +479,8 @@ pub(crate) fn scope_counts_sql() -> &'static str {
 /// `idx_agent_workspace` search as [`scope_counts_sql`] (the join is one
 /// primary-key probe per candidate child row, no extra statement), so
 /// `SUM(total)` over the result always equals `scopeCounts.delegated`.
-pub(crate) fn delegated_counts_sql() -> String {
-    let running = AgentStatus::ALL
+fn running_turn_statuses_sql() -> String {
+    AgentStatus::ALL
         .iter()
         .filter(|s| s.is_running_turn())
         .map(|s| {
@@ -490,7 +490,25 @@ pub(crate) fn delegated_counts_sql() -> String {
             )
         })
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(", ")
+}
+
+/// Outcome of an atomic idle-only retirement compare-and-set
+/// ([`Store::set_agent_session_retired_at_if_idle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetireIfIdleOutcome {
+    /// The session was unretired and not running a turn; `retired_at` was set.
+    Retired,
+    /// The session was already retired (`retired_at IS NOT NULL`).
+    AlreadyRetired,
+    /// The session is currently running a turn (`status` in `AgentStatus::is_running_turn`).
+    RunningTurn,
+    /// No session with that id exists in `workspace_id`.
+    NotFound,
+}
+
+pub(crate) fn delegated_counts_sql() -> String {
+    let running = running_turn_statuses_sql();
     format!(
         "SELECT \
             c.parent_agent_id, \
@@ -3018,6 +3036,23 @@ impl Store {
         updated_at: &str,
     ) -> Result<bool> {
         dispatch!(self, backend => backend.set_agent_session_retired_at(workspace_id, id, retired_at, updated_at).await)
+    }
+
+    /// Atomically set `agent_session.retired_at` ONLY when the row is currently
+    /// unretired (`retired_at IS NULL`) and its persisted `status` is NOT a
+    /// running-turn status ([`AgentStatus::is_running_turn`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn set_agent_session_retired_at_if_idle(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        retired_at: &str,
+        updated_at: &str,
+    ) -> Result<RetireIfIdleOutcome> {
+        dispatch!(self, backend => backend.set_agent_session_retired_at_if_idle(workspace_id, id, retired_at, updated_at).await)
     }
 
     /// Clear `completion_report` + `completion_report_timestamp` when a new turn
@@ -5997,6 +6032,66 @@ impl crate::SqliteStore {
         .rows_affected();
         lifecycle.settle_after_retirement().await?;
         Ok(rows > 0)
+    }
+
+    pub async fn set_agent_session_retired_at_if_idle(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        retired_at: &str,
+        updated_at: &str,
+    ) -> Result<RetireIfIdleOutcome> {
+        let mut lifecycle = self.repository_lifecycle_write().await?;
+        let current: Option<(Option<String>, String)> = sqlx::query_as(
+            "SELECT retired_at, status FROM agent_session WHERE id=? AND workspace_id=?",
+        )
+        .bind(&id.0)
+        .bind(&workspace_id.0)
+        .fetch_optional(self.read_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("read agent retirement state failed: {e}")))?;
+        let Some((current_retired_at, current_status)) = current else {
+            return Ok(RetireIfIdleOutcome::NotFound);
+        };
+        if current_retired_at.is_some() {
+            return Ok(RetireIfIdleOutcome::AlreadyRetired);
+        }
+        let parsed_status: AgentStatus = enum_from_db(&current_status)?;
+        if parsed_status.is_running_turn() {
+            return Ok(RetireIfIdleOutcome::RunningTurn);
+        }
+        lifecycle.begin(&[crate::RepositoryLifecycleKey::Agent(id.clone())])?;
+        let running = running_turn_statuses_sql();
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE agent_session SET retired_at=?, updated_at=? \
+             WHERE id=? AND workspace_id=? AND retired_at IS NULL \
+             AND status NOT IN ({running})"
+        )))
+        .bind(retired_at)
+        .bind(updated_at)
+        .bind(&id.0)
+        .bind(&workspace_id.0)
+        .execute(self.write_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("set agent session retired_at_if_idle failed: {e}")))?
+        .rows_affected();
+        lifecycle.settle_after_retirement().await?;
+        if rows > 0 {
+            return Ok(RetireIfIdleOutcome::Retired);
+        }
+        let after: Option<(Option<String>, String)> = sqlx::query_as(
+            "SELECT retired_at, status FROM agent_session WHERE id=? AND workspace_id=?",
+        )
+        .bind(&id.0)
+        .bind(&workspace_id.0)
+        .fetch_optional(self.read_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("re-read agent retirement state failed: {e}")))?;
+        match after {
+            None => Ok(RetireIfIdleOutcome::NotFound),
+            Some((Some(_), _)) => Ok(RetireIfIdleOutcome::AlreadyRetired),
+            Some((None, _)) => Ok(RetireIfIdleOutcome::RunningTurn),
+        }
     }
 
     pub async fn clear_completion_report(

@@ -35937,6 +35937,20 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn agent_retire_child(
+        &self,
+        workspace_id: WorkspaceId,
+        caller: AgentId,
+        target: AgentId,
+        reason: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_member(&workspace_id).await?;
+            self.agent_retire_child_op(workspace_id, caller, target, reason)
+                .await
+        })
+    }
+
     fn agent_restore(
         &self,
         agent_id: AgentId,

@@ -432,8 +432,9 @@ fn retire_agent_id_reason_error(reason: &str) -> String {
         "cannot retire: reason \"{reason}\" looks like an agent ID. \
          ws.agent.retire(reason?) only retires the calling agent itself \
          (its argument is a reason string, not a target agent ID). \
-         To retire one of your sub-agents, use ws.agent.stop(agentId, {{ reason? }}) \
-         or ask the child to self-retire (use ws.agent.delete(agentId) only to remove it)."
+         To retire a finished/idle sub-agent, use ws.agent.retireChild(agentId, reason?) \
+         (or ws.agent.stop(agentId, {{ reason? }}) to force-stop and retire a running one; \
+         use ws.agent.delete(agentId) only to remove it)."
     )
 }
 
@@ -9381,12 +9382,48 @@ impl Services {
         workspace_id: Option<WorkspaceId>,
         reason: Option<String>,
     ) -> Result<Value> {
-        let is_agent_caller = matches!(
+        self.agent_retire_op_with_mode(agent_id, workspace_id, reason, false)
+            .await
+    }
+
+    /// Whether a non-retired session counts as active for idle-safe child
+    /// retirement (`ws.agent.retireChild`): persisted running turn, live
+    /// runtime busy slot (`agent_is_busy`), or a queued ready-to-send wake on
+    /// a non-terminal session.
+    pub(crate) fn is_active_for_retire_child(&self, session: &AgentSessionSummary) -> bool {
+        if session.retired_at.is_some() {
+            return false;
+        }
+        session.status.is_running_turn()
+            || self.agent_is_busy(session.id.clone())
+            || (!is_terminal_status(session.status) && self.has_ready_to_send(&session.id))
+    }
+
+    pub(crate) fn retire_child_busy_error(target: &AgentId, active: &[String]) -> Error {
+        Error::InvalidParams(format!(
+            "cannot retireChild {}: {} agent(s) still running a turn: {}. \
+             Wait for them to finish, or use ws.agent.stop(\"{}\", {{ reason? }}) \
+             to force-stop and retire a running sub-agent.",
+            target.0,
+            active.len(),
+            active.join(", "),
+            target.0,
+        ))
+    }
+
+    pub(crate) async fn agent_retire_op_with_mode(
+        &self,
+        agent_id: AgentId,
+        workspace_id: Option<WorkspaceId>,
+        reason: Option<String>,
+        require_target_idle: bool,
+    ) -> Result<Value> {
+        let is_self_retire = matches!(
             intent_core::current_caller(),
-            Some(intent_core::Caller::Agent { .. })
+            Some(intent_core::Caller::Agent { agent_id: caller_id }) if caller_id == agent_id
         );
         let trimmed_reason = reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        if is_agent_caller {
+        if is_self_retire {
             if let Some(trimmed) = trimmed_reason {
                 if looks_like_agent_id(trimmed) || trimmed == agent_id.as_str() {
                     return Err(Error::InvalidParams(retire_agent_id_reason_error(trimmed)));
@@ -9410,7 +9447,7 @@ impl Services {
             }
             session
         };
-        if is_agent_caller {
+        if is_self_retire {
             if let Some(trimmed) = trimmed_reason {
                 match self
                     .store
@@ -9492,6 +9529,7 @@ impl Services {
             session,
             reason.as_deref(),
             last_top_level_gate.as_ref(),
+            require_target_idle,
         ));
         match &last_top_level_gate {
             Some(gate) => gate.guard_writes(retire).await,
@@ -9507,6 +9545,7 @@ impl Services {
         session: AgentSessionSummary,
         reason: Option<&str>,
         last_top_level_gate: Option<&crate::RetirementGuard>,
+        require_target_idle: bool,
     ) -> Result<Value> {
         // Guard (confirmed decision): retire fails while any descendant —
         // grandchildren included — is still running a turn
@@ -9517,10 +9556,19 @@ impl Services {
         let descendants = self.collect_retire_descendants(agent_id).await?;
         let active: Vec<String> = descendants
             .iter()
-            .filter(|c| c.retired_at.is_none() && c.status.is_running_turn())
+            .filter(|c| {
+                if require_target_idle {
+                    self.is_active_for_retire_child(c)
+                } else {
+                    c.retired_at.is_none() && c.status.is_running_turn()
+                }
+            })
             .map(|c| format!("{} ({})", c.name, c.id.0))
             .collect();
         if !active.is_empty() {
+            if require_target_idle {
+                return Err(Self::retire_child_busy_error(agent_id, &active));
+            }
             return Err(Error::InvalidParams(format!(
                 "cannot retire: {} active child agent(s) still running a turn: {}. \
                  Stop them or wait for them to finish, then retire again.",
@@ -9533,7 +9581,10 @@ impl Services {
         }
         let mut session = session;
         let now = loop {
-            if let Some(now) = self.retire_one_session(&session, reason).await? {
+            if let Some(now) = self
+                .retire_one_session(&session, reason, require_target_idle)
+                .await?
+            {
                 break now;
             }
             // Lost the CAS to a concurrent retire: re-read. While the
@@ -9568,10 +9619,14 @@ impl Services {
             if fresh.retired_at.is_some()
                 || is_terminal_status(fresh.status)
                 || fresh.status.is_running_turn()
+                || (require_target_idle && self.is_active_for_retire_child(&fresh))
             {
                 continue;
             }
-            if let Err(e) = self.retire_one_session(&fresh, Some(&cascade_reason)).await {
+            if let Err(e) = self
+                .retire_one_session(&fresh, Some(&cascade_reason), require_target_idle)
+                .await
+            {
                 tracing::warn!(
                     parent = %agent_id,
                     child = %fresh.id,
@@ -9630,6 +9685,7 @@ impl Services {
         &self,
         session: &AgentSession,
         reason: Option<&str>,
+        require_target_idle: bool,
     ) -> Result<Option<String>> {
         let gate = self.agent_retirement_gates.for_agent(&session.id);
         let retirement = gate.lock().await?;
@@ -9639,6 +9695,7 @@ impl Services {
                 session,
                 reason,
                 &retirement,
+                require_target_idle,
             )))
             .await
     }
@@ -9651,6 +9708,7 @@ impl Services {
         session: &AgentSession,
         reason: Option<&str>,
         retirement: &crate::RetirementGuard,
+        require_target_idle: bool,
     ) -> Result<Option<String>> {
         let now = now_iso();
         // Unread state observed BEFORE the retire write (derived + stored
@@ -9660,29 +9718,105 @@ impl Services {
         // so a transient probe failure can never publish a spurious
         // `{ none }` through the settle's fallback.
         let before = self.snapshot_workspace_unread(&session.workspace_id).await;
-        self.ports
-            .runtime()
-            .cancel_script_monitors(
-                self,
-                &session.workspace_id,
-                Some(&session.id),
-                "owner-retired",
+        if require_target_idle {
+            crate::lifecycle_fence::park(
+                crate::lifecycle_fence::steps::RETIRE_BEFORE_MARK,
+                session.id.as_str(),
             )
-            .await?;
-        crate::lifecycle_fence::park(
-            crate::lifecycle_fence::steps::RETIRE_BEFORE_MARK,
-            session.id.as_str(),
-        )
-        .await;
-        retirement.check()?;
-        // CAS write: only the request that actually flips NULL → set emits
-        // the event.
-        let transitioned = self
-            .store
-            .set_agent_session_retired_at(&session.workspace_id, &session.id, Some(&now), &now)
-            .await?;
-        if !transitioned {
-            return Ok(None);
+            .await;
+            retirement.check()?;
+            let busy_err = || {
+                Self::retire_child_busy_error(
+                    &session.id,
+                    &[format!("{} ({})", session.name, session.id.0)],
+                )
+            };
+            // Acquire `turn_start_gate` (strictly after `RetirementGate`) and
+            // tentatively fence `manager.retired` ONLY when no turn slot is
+            // active, closing the TOCTOU window with concurrent turn admission.
+            let idle_fence = match self.agent_manager() {
+                Some(manager) => match manager.try_fence_idle_for_retire(&session.id).await {
+                    Some(fence) => Some(fence),
+                    None => return Err(busy_err()),
+                },
+                None => None,
+            };
+            // Re-check live runtime/test busy seam, persisted status, and
+            // ready-to-send queue while fenced against turn admission.
+            if self.agent_is_busy(session.id.clone()) {
+                return Err(busy_err());
+            }
+            let fresh = self.store.get_agent_session_summary(&session.id).await?;
+            if fresh.workspace_id != session.workspace_id {
+                return Err(Error::NotFound(format!("agent session {}", session.id)));
+            }
+            if fresh.retired_at.is_some() {
+                return Ok(None);
+            }
+            if self.is_active_for_retire_child(&fresh) {
+                return Err(busy_err());
+            }
+            match self
+                .store
+                .set_agent_session_retired_at_if_idle(
+                    &session.workspace_id,
+                    &session.id,
+                    &now,
+                    &now,
+                )
+                .await?
+            {
+                intent_store::RetireIfIdleOutcome::Retired => {
+                    if let Some(fence) = idle_fence {
+                        // Release `turn_start_gate` before `manager.retire`
+                        // while keeping `session.id` in `manager.retired`.
+                        fence.commit();
+                    }
+                }
+                intent_store::RetireIfIdleOutcome::AlreadyRetired => {
+                    return Ok(None);
+                }
+                intent_store::RetireIfIdleOutcome::RunningTurn => {
+                    return Err(busy_err());
+                }
+                intent_store::RetireIfIdleOutcome::NotFound => {
+                    return Err(Error::NotFound(format!("agent session {}", session.id)));
+                }
+            }
+            self.ports
+                .runtime()
+                .cancel_script_monitors(
+                    self,
+                    &session.workspace_id,
+                    Some(&session.id),
+                    "owner-retired",
+                )
+                .await?;
+        } else {
+            self.ports
+                .runtime()
+                .cancel_script_monitors(
+                    self,
+                    &session.workspace_id,
+                    Some(&session.id),
+                    "owner-retired",
+                )
+                .await?;
+            crate::lifecycle_fence::park(
+                crate::lifecycle_fence::steps::RETIRE_BEFORE_MARK,
+                session.id.as_str(),
+            )
+            .await;
+            retirement.check()?;
+            // CAS write: only the request that actually flips NULL → set emits
+            // the event.
+            let transitioned = self
+                .store
+                .set_agent_session_retired_at(&session.workspace_id, &session.id, Some(&now), &now)
+                .await?;
+            if !transitioned {
+                return Ok(None);
+            }
         }
         self.desktop_terminate_agent(&session.id).await;
         // A remote agent stops on its machine, which pushes its work one
@@ -9695,14 +9829,17 @@ impl Services {
             )
             .await;
         // The persisted mark closes new requests before teardown. A wire
-        // caller retires another agent, whose current worker must be aborted;
-        // MCP self-retirement instead lets its own response unwind normally.
+        // caller or parent agent (`ws.agent.retireChild`) retires another
+        // agent, whose worker/runtime handle must be retired; MCP
+        // self-retirement instead lets its own response unwind normally.
         // The runtime fence also rejects send/wake work that passed a store
         // check before this transition and reaches worker installation later.
-        if matches!(
-            intent_core::current_caller(),
-            Some(intent_core::Caller::Wire { .. })
-        ) {
+        let retiring_other_agent = match intent_core::current_caller() {
+            Some(intent_core::Caller::Wire { .. }) => true,
+            Some(intent_core::Caller::Agent { agent_id }) => agent_id != session.id,
+            _ => false,
+        };
+        if retiring_other_agent {
             if let Some(manager) = self.agent_manager() {
                 manager.retire(&session.id).await;
             }

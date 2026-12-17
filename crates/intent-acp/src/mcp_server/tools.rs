@@ -293,6 +293,7 @@ API:
   ws.agent.resolveBlocker(reason) → { ok, resolved, reason }  // After confirming recovery, clear your own pending blocker with a nonblank evidence reason. Returns resolved:false for no blocker, a discussion, or repeat recovery. Preserves questions and other agents. Only a still-blocked linked task resumes; complete/cancelled tasks stay terminal. Ordinary automatic wakes do not clear foreground attention; a daemon-raised provider-stall blocker clears after the agent's next successful turn.
   ws.agent.reportBlocker(reason) → { ok, kind, reason, savedAt }  // Report an infrastructure/environment problem you cannot resolve (broken sandbox, failing environment, missing credentials) — call it BEFORE ending your turn. `reason` is required. Available to every agent; if you have a linked task it moves to `blocked`.
   ws.agent.retire(reason?) → { ok, agentId, retired, retiredAt, reason? }  // Soft-retire YOUR OWN agent session; this is TERMINAL for you. The call marks you retired immediately (emits `agent:retired`) and nothing after it runs, so say goodbye / hand off first (report to your parent or coordinator, update your task note). Your conversation history is preserved and stays searchable, but you become inert: excluded from agent lists, unable to receive messages or start turns. Only the user can undo this (`agent.restore`). Self-retire only: no target parameter, other agents can never be retired this way. Refused (also from hooks) while you are the workspace's last active top-level agent. The optional `reason` rides the event and the daemon log.
+  ws.agent.retireChild(agentId, reason?) → { ok, agentId, retired, retiredAt, reason?, alreadyRetired? }  // Soft-retire one of YOUR finished/idle sub-agents and its settled descendants (transcripts kept; user can restore via `agent.restore`). Refused for yourself, non-descendants, or while the target or any descendant is running a turn (wait or use `ws.agent.stop(agentId, { reason? })` to force-stop and retire a running sub-agent). Idempotent if already retired.
 
   ws.git.commit(message, { gitRootId?, files?, userRequested? }) → { ok, hash, files, fileCount, savedTo }  // The commit helper. Auto-stages only your changes and is mainly for explicit user-requested checkpoint commits.
     If workspace auto-commit is disabled, set `userRequested=true` to confirm the user asked for the commit.
@@ -641,6 +642,7 @@ API:
   ws.agent.resolveBlocker(reason) → { ok, resolved, reason }  // After confirming recovery, clear your own pending blocker with a nonblank evidence reason. Returns resolved:false for no blocker, a discussion, or repeat recovery. Preserves questions and other agents. Only a still-blocked linked task resumes; complete/cancelled tasks stay terminal. Ordinary automatic wakes do not clear foreground attention; a daemon-raised provider-stall blocker clears after the agent's next successful turn.
   ws.agent.reportBlocker(reason) → { ok, kind, reason, savedAt }  // Report an infrastructure/environment problem you cannot resolve (broken sandbox, failing environment, missing credentials) — call it BEFORE ending your turn. `reason` is required. Available to every agent; if you have a linked task it moves to `blocked`.
   ws.agent.retire(reason?) → { ok, agentId, retired, retiredAt, reason? }  // Soft-retire YOUR OWN agent session; this is TERMINAL for you. The call marks you retired immediately (emits `agent:retired`) and nothing after it runs, so say goodbye / hand off first (report to your parent or coordinator, update your task note). Your conversation history is preserved and stays searchable, but you become inert: excluded from agent lists, unable to receive messages or start turns. Only the user can undo this (`agent.restore`). Self-retire only: no target parameter, other agents can never be retired this way. Refused (also from hooks) while you are the workspace's last active top-level agent. The optional `reason` rides the event and the daemon log.
+  ws.agent.retireChild(agentId, reason?) → { ok, agentId, retired, retiredAt, reason?, alreadyRetired? }  // Soft-retire one of YOUR finished/idle sub-agents and its settled descendants (transcripts kept; user can restore via `agent.restore`). Refused for yourself, non-descendants, or while the target or any descendant is running a turn (wait or use `ws.agent.stop(agentId, { reason? })` to force-stop and retire a running sub-agent). Idempotent if already retired.
 
   ws.git.commit(message, { gitRootId?, files?, userRequested? }) → { ok, hash, files, fileCount, savedTo }  // The commit helper. Auto-stages only your changes and is mainly for explicit user-requested checkpoint commits.
     If workspace auto-commit is disabled, set `userRequested=true` to confirm the user asked for the commit.
@@ -1028,7 +1030,9 @@ pub fn workspace_api_description(
         return Cow::Borrowed(base);
     }
     let mut out = prune_doc_lines(base, |line| {
-        gated.iter().any(|(prefix, _)| line.starts_with(prefix))
+        gated
+            .iter()
+            .any(|(prefix, _)| doc_line_matches_gate(line, prefix))
     });
     // Method-level scrub for `attentionRequests`: the surviving
     // `ws.agent.reportToParent` doc line cross-references the two pruned
@@ -1091,6 +1095,19 @@ pub fn workspace_api_description(
         }
     }
     Cow::Owned(out)
+}
+
+/// Match a `ws.*` doc line against a [`gated_prefixes`] entry: namespace
+/// entries end with `.` and match the whole namespace; method-level entries
+/// name one full method and require a call/space boundary so `ws.agent.retire`
+/// does not over-prune `ws.agent.retireChild`.
+fn doc_line_matches_gate(line: &str, gate: &str) -> bool {
+    if gate.ends_with('.') {
+        line.starts_with(gate)
+    } else {
+        line.strip_prefix(gate)
+            .is_some_and(|rest| rest.starts_with('(') || rest.starts_with(' '))
+    }
 }
 
 /// Drop every `ws.*` doc line (and its indented continuation lines) whose
@@ -3172,6 +3189,19 @@ fn helper_only(method: &str) {
         assert!(help.contains("requirements: { state,"), "{help}");
     }
 
+    fn text_mentions_gated_prefix(text: &str, prefix: &str) -> bool {
+        if prefix.ends_with('.') {
+            text.contains(prefix)
+        } else {
+            text.match_indices(prefix).any(|(idx, _)| {
+                !text[idx + prefix.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        }
+    }
+
     // `[agentFeatures]` gating composes: a disabled namespace is absent from
     // the condensed text (index entry and method lines both).
     #[test]
@@ -3182,7 +3212,7 @@ fn helper_only(method: &str) {
             let condensed = condensed_workspace_api_description(false, &features, &[]);
             for prefix in prefixes {
                 assert!(
-                    !condensed.contains(prefix),
+                    !text_mentions_gated_prefix(&condensed, prefix),
                     "condensed description still advertises gated `{prefix}`"
                 );
             }
@@ -3740,16 +3770,23 @@ fn helper_only(method: &str) {
                 let pruned = workspace_api_description(is_chief, &features);
                 for prefix in prefixes {
                     assert!(
-                        !pruned
-                            .lines()
-                            .any(|l| l.strip_prefix("  ").is_some_and(|t| t.starts_with(prefix))),
+                        !pruned.lines().any(|l| {
+                            l.strip_prefix("  ")
+                                .is_some_and(|t| super::doc_line_matches_gate(t, prefix))
+                        }),
                         "chief={is_chief}: a `{prefix}` doc line survived disabling its toggle"
                     );
                 }
                 let pruned_methods = extract_ws_methods(&pruned);
                 for (ns, method) in &full_methods {
                     let full_name = format!("ws.{ns}.{method}");
-                    if prefixes.iter().any(|p| full_name.starts_with(p)) {
+                    if prefixes.iter().any(|p| {
+                        if p.ends_with('.') {
+                            full_name.starts_with(p)
+                        } else {
+                            full_name == *p
+                        }
+                    }) {
                         assert!(
                             !pruned_methods.contains(&(ns.clone(), method.clone())),
                             "chief={is_chief}: {full_name} still documented after \
@@ -3797,7 +3834,7 @@ fn helper_only(method: &str) {
             for (prefixes, _) in feature_cases() {
                 for prefix in prefixes {
                     assert!(
-                        !pruned.contains(prefix),
+                        !text_mentions_gated_prefix(&pruned, prefix),
                         "chief={is_chief}: `{prefix}` survived"
                     );
                 }
@@ -3810,6 +3847,7 @@ fn helper_only(method: &str) {
                 "ws.crossWorkspace.listSiblings(",
                 "ws.agent.create(",
                 "ws.agent.reportToParent(",
+                "ws.agent.retireChild(",
                 "ws.event.subscribe(",
                 "ws.pr.snapshot(",
             ] {
