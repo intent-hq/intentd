@@ -776,6 +776,7 @@ async fn non_admin_member_on_replica_cannot_receive_desktop_control_or_unscoped_
             caller: ForwardedCaller::UnauthenticatedInvite,
             client_id: Some(member_client_id.clone()),
             device_name: None,
+            hello: None,
             is_tcp: true,
             desktop: Some(ForwardedDesktopConnection {
                 client_id: member_client_id.clone(),

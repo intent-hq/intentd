@@ -266,6 +266,7 @@ async fn forward_and_get_handler(
         }),
         desktop: None,
         client_id: None,
+        hello: None,
         is_tcp: true,
         client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
@@ -1077,6 +1078,7 @@ async fn fenced_link_holder_through_production_handler_falls_back_to_tenant_hold
         }),
         desktop: None,
         client_id: None,
+        hello: None,
         is_tcp: true,
         client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     };

@@ -1122,6 +1122,7 @@ impl WsApiServer {
             credential,
             desktop,
             client_id,
+            None,
             is_tcp,
         )
         .await
@@ -1132,6 +1133,7 @@ impl WsApiServer {
     /// `app.session.open` session IDs created by this call so the caller
     /// (holder `/internal/forward` peer link) can own their lifetime until
     /// `ParentConnDropped` instead of ending them immediately on return.
+    #[expect(clippy::too_many_arguments)]
     pub async fn dispatch_forwarded_unary_with_sessions(
         &self,
         raw_request: &str,
@@ -1139,6 +1141,7 @@ impl WsApiServer {
         credential: Option<intent_core::caller::WireCredential>,
         desktop: Option<intent_core::desktop::DesktopConnection>,
         mut client_id: Option<intent_core::ClientId>,
+        hello: Option<crate::reverse::ReverseClientIdentity>,
         is_tcp: bool,
     ) -> (Option<String>, Vec<String>) {
         let Some(ready) = self.inner.dispatch.ready() else {
@@ -1166,6 +1169,16 @@ impl WsApiServer {
             intent_core::caller::with_wire_credential(
                 credential,
                 crate::context::with_request_context(is_tcp, Some(caller), async {
+                    if let Some(identity) = hello {
+                        conn::bind_forwarded_hello(
+                            identity,
+                            api.as_ref(),
+                            &reverse,
+                            &reverse_guard,
+                            &mut subs,
+                        )
+                        .await;
+                    }
                     crate::context::with_repository_frame(raw_request, || {
                         conn::process_frame(
                             raw_request,

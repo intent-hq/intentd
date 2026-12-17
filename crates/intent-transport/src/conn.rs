@@ -413,6 +413,7 @@ fn build_forward_req(
     params: Value,
     rpc_id: Option<Value>,
     client_id: Option<ClientId>,
+    hello: Option<&crate::reverse::HelloBinding>,
 ) -> crate::forward::ForwardUnaryRequest {
     crate::forward::ForwardUnaryRequest {
         parent_conn_id: conn_fwd.conn_id,
@@ -424,9 +425,40 @@ fn build_forward_req(
         credential: intent_core::caller::current_wire_credential(),
         desktop: intent_core::desktop::current_connection(),
         client_id,
+        hello: hello.map(|hello| hello.identity().clone()),
         is_tcp: crate::context::is_tcp_connection(),
         client_ip: conn_fwd.client_ip,
     }
+}
+
+/// Re-bind a forwarded call's `client.hello` identity (captured from the
+/// replica connection's own [`crate::reverse::HelloBinding`], never from
+/// params) on the holder's per-call reverse guard, with the same rules a direct
+/// hello applies: the member browser grant is recomputed for the re-verified
+/// caller, and [`PrimaryReverseGuard::bind`] refuses a connection that may not
+/// host tabs (a guest keeps only `subs.hello`, as on a direct connection).
+pub(crate) async fn bind_forwarded_hello(
+    identity: crate::reverse::ReverseClientIdentity,
+    api: &dyn intent_core::WorkspaceApi,
+    reverse: &ReverseChannel,
+    reverse_guard: &PrimaryReverseGuard,
+    subs: &mut ConnSubs,
+) {
+    let crate::reverse::ReverseClientIdentity {
+        client_id,
+        name,
+        capabilities,
+        host,
+    } = identity;
+    let crate::reverse::ClaimedHello::Reserved(hello) = reverse_guard
+        .claim_hello(client_id)
+        .complete(name, capabilities, host)
+    else {
+        return;
+    };
+    reverse.set_browser_member(crate::context::may_manage_workspaces(api).await);
+    reverse_guard.bind(&hello);
+    subs.hello = Some(hello);
 }
 
 fn spawn_forwarded_pump(
@@ -1423,6 +1455,7 @@ pub(crate) async fn process_captured_frame(
                     value.get("params").cloned().unwrap_or(Value::Null),
                     rpc_id.clone(),
                     client_id.clone(),
+                    subs.hello.as_ref(),
                 );
                 match conn_fwd.forwarder.attach_app_session(req).await {
                     crate::forward::ForwardAppAttachOutcome::Attached(handle) => {
@@ -1623,6 +1656,7 @@ pub(crate) async fn process_captured_frame(
                             value.get("params").cloned().unwrap_or(Value::Null),
                             rpc_id.clone(),
                             client_id.clone(),
+                            subs.hello.as_ref(),
                         );
                         match conn_fwd.forwarder.open_channel(req).await {
                             crate::forward::ForwardChannelOutcome::Opened(handle) => {
@@ -1676,6 +1710,7 @@ pub(crate) async fn process_captured_frame(
                             value.get("params").cloned().unwrap_or(Value::Null),
                             rpc_id.clone(),
                             client_id.clone(),
+                            subs.hello.as_ref(),
                         );
                         match conn_fwd.forwarder.open_stream(req).await {
                             crate::forward::ForwardStreamOutcome::Opened(handle) => {
@@ -1735,6 +1770,7 @@ pub(crate) async fn process_captured_frame(
                         value.get("params").cloned().unwrap_or(Value::Null),
                         rpc_id.clone(),
                         client_id.clone(),
+                        subs.hello.as_ref(),
                     );
                     let tasks = conn_fwd.tasks.clone();
                     let handle = tokio::spawn(async move {

@@ -30,6 +30,46 @@ pub struct ForwardEnvelope {
     pub method: String,
     pub params: Value,
     pub deadline_ms: u64,
+    /// The replica connection's own `client.hello` identity, taken from its
+    /// reverse registry binding (never from `params`). The holder re-binds it
+    /// for the call so hello-gated methods behave as on a direct connection.
+    /// Absent from older replicas, which the holder treats as un-hello'd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hello: Option<ForwardedHello>,
+}
+
+/// Hello'd client identity carried on a forwarded unary call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardedHello {
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub capabilities: Value,
+    #[serde(default)]
+    pub host: intent_core::ClientHostInfo,
+}
+
+impl From<intent_transport::ReverseClientIdentity> for ForwardedHello {
+    fn from(identity: intent_transport::ReverseClientIdentity) -> Self {
+        Self {
+            client_id: identity.client_id.0,
+            name: identity.name,
+            capabilities: identity.capabilities,
+            host: identity.host,
+        }
+    }
+}
+
+impl From<ForwardedHello> for intent_transport::ReverseClientIdentity {
+    fn from(hello: ForwardedHello) -> Self {
+        Self {
+            client_id: intent_core::ClientId(hello.client_id),
+            name: hello.name,
+            capabilities: hello.capabilities,
+            host: hello.host,
+        }
+    }
 }
 
 /// Unique isolation key for a forwarded channel or app session on a shared

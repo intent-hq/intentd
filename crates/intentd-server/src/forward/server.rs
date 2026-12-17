@@ -651,6 +651,7 @@ async fn handle_unary_envelope(
             Some(verified.credential),
             verified.desktop,
             client_id,
+            envelope.hello.map(Into::into),
             true,
         ),
     )

@@ -510,6 +510,7 @@ mod pg_bridge {
                     caller: ForwardedCaller::UnauthenticatedInvite,
                     client_id: Some(target.client_id.0.clone()),
                     device_name: target.device_name.clone(),
+                    hello: None,
                     is_tcp: true,
                     desktop: Some(ForwardedDesktopConnection {
                         client_id: target.client_id.0.clone(),

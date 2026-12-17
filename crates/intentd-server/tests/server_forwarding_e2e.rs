@@ -501,6 +501,7 @@ async fn pre_dispatch_not_holder_retries_once_and_post_dispatch_holder_changed_d
         }),
         desktop: None,
         client_id: None,
+        hello: None,
         is_tcp: true,
         client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
@@ -560,6 +561,7 @@ async fn pre_dispatch_not_holder_retries_once_and_post_dispatch_holder_changed_d
         }),
         desktop: None,
         client_id: None,
+        hello: None,
         is_tcp: true,
         client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
@@ -641,6 +643,7 @@ async fn holder_crash_mid_unary_returns_holder_changed_without_retry() {
         }),
         desktop: None,
         client_id: None,
+        hello: None,
         is_tcp: true,
         client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
@@ -882,6 +885,7 @@ async fn forward_timeout_before_send_is_retryable_and_after_send_is_unknown() {
         }),
         desktop: None,
         client_id: None,
+        hello: None,
         is_tcp: true,
         client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
@@ -1346,6 +1350,7 @@ async fn cross_tenant_disconnect_preserves_other_tenant_inflight_and_shared_peer
         }),
         desktop: None,
         client_id: None,
+        hello: None,
         is_tcp: true,
         client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
@@ -1888,5 +1893,351 @@ mod postgres_e2e {
 
         served.fence().fire("test done");
         let _ = served.stopped().await;
+    }
+
+    // -----------------------------------------------------------------------
+    // P6-fix: a replica-connected desktop's connection-bound identity
+    // (`client.hello`) reaches the holder for forwarded calls.
+
+    type ClientWs = WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
+
+    /// A holder + replica pair with one seeded workspace, for the
+    /// forwarded-identity tests.
+    struct TabPair {
+        served: intentd_server::serve::ServedTenant,
+        replica: intentd_server::serve::ServedReplica,
+        holder_listener: MultiTenantListener,
+        replica_listener: MultiTenantListener,
+        holder_keeper: ServerProcessKeeper,
+        replica_keeper: ServerProcessKeeper,
+        _dir: tempfile::TempDir,
+        host: String,
+        token: String,
+        ws: intent_core::WorkspaceId,
+    }
+
+    impl TabPair {
+        async fn start(url: &str, prefix: &str) -> Self {
+            let mtls = generate_mtls_bundle();
+            let tenant = format!(
+                "{prefix}{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            );
+            let (
+                _pool,
+                dir,
+                served,
+                replica,
+                holder_listener,
+                replica_listener,
+                holder_keeper,
+                replica_keeper,
+            ) = setup_holder_and_replica(url, &tenant, &mtls, Duration::from_millis(250)).await;
+            let ws = intent_core::WorkspaceId::new();
+            served
+                .services()
+                .store()
+                .insert_workspace(&intent_services::test_support::fixtures::workspace(&ws))
+                .await
+                .unwrap();
+            let token = owner_token(served.services());
+            Self {
+                served,
+                replica,
+                holder_listener,
+                replica_listener,
+                holder_keeper,
+                replica_keeper,
+                _dir: dir,
+                host: format!("{tenant}.intent.test"),
+                token,
+                ws,
+            }
+        }
+
+        /// A connection to the replica (`forwarded`) or straight to the
+        /// holder, hello'd as `client_id` with browser capabilities
+        /// (`None`: no hello).
+        async fn connect(&self, forwarded: bool, token: &str, client_id: Option<&str>) -> ClientWs {
+            let port = if forwarded {
+                self.replica_listener.ws_port()
+            } else {
+                self.holder_listener.ws_port()
+            };
+            let mut ws = connect_client_wss(port, &self.host, token, &[]).await;
+            if let Some(id) = client_id {
+                let hello = rpc_call(
+                    &mut ws,
+                    900,
+                    "client.hello",
+                    json!({
+                        "clientId": id,
+                        "name": format!("{id} laptop"),
+                        "capabilities": { "browserExec": true, "browserNavigation": true },
+                    }),
+                )
+                .await;
+                assert!(hello.get("error").is_none(), "client.hello: {hello}");
+            }
+            ws
+        }
+
+        fn upsert(&self, tab_id: &str, extra: Value) -> Value {
+            let mut params = json!({
+                "workspaceId": self.ws,
+                "tab": { "tabId": tab_id, "url": "https://example.com/", "title": "P6" },
+            });
+            if let (Some(p), Some(e)) = (params.as_object_mut(), extra.as_object()) {
+                for (k, v) in e {
+                    p.insert(k.clone(), v.clone());
+                }
+            }
+            params
+        }
+
+        /// `hostClientId` of `tab_id` as the holder stores it.
+        async fn stored_host(&self, tab_id: &str) -> Option<String> {
+            self.served
+                .services()
+                .store()
+                .list_browser_tabs(&self.ws)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|t| t.tab_id == tab_id)
+                .map(|t| t.host_client_id.as_str().to_owned())
+        }
+
+        async fn stop(mut self) {
+            let _ = self.holder_keeper.deregister().await;
+            let _ = self.replica_keeper.deregister().await;
+            self.holder_listener.stop().await;
+            self.replica_listener.stop().await;
+            self.replica.shutdown().await;
+            self.served.fence().fire("test done");
+            let _ = self.served.stopped().await;
+        }
+    }
+
+    /// A desktop connected to a replica reports, lists, syncs and removes its
+    /// tabs through forwarding, under its own hello'd `clientId`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replica_desktop_hosts_tabs_through_forwarding() {
+        let Some(url) = postgres_url() else {
+            return;
+        };
+        let pair = TabPair::start(&url, "p6tab").await;
+        let desk = format!("desk-{}", uuid::Uuid::new_v4().simple());
+        let mut ws = pair.connect(true, &pair.token, Some(&desk)).await;
+
+        let up = rpc_call(
+            &mut ws,
+            1,
+            "browser.upsertTab",
+            pair.upsert("tab-1", json!({})),
+        )
+        .await;
+        assert!(up.get("error").is_none(), "forwarded upsertTab: {up}");
+        assert_eq!(
+            pair.stored_host("tab-1").await.as_deref(),
+            Some(desk.as_str())
+        );
+
+        let hosted = rpc_call(&mut ws, 2, "browser.listTabs", json!({ "hosted": true })).await;
+        assert!(
+            hosted.get("error").is_none(),
+            "forwarded listTabs hosted: {hosted}"
+        );
+        assert!(
+            hosted["result"].to_string().contains("tab-1"),
+            "hosted list names the desktop's tab: {hosted}"
+        );
+
+        let synced = rpc_call(
+            &mut ws,
+            3,
+            "browser.syncTabs",
+            json!({ "tabs": [
+                { "tabId": "tab-1", "workspaceId": pair.ws, "url": "https://example.com/a" },
+                { "tabId": "tab-2", "workspaceId": pair.ws, "url": "https://example.com/b" },
+            ] }),
+        )
+        .await;
+        assert!(
+            synced.get("error").is_none(),
+            "forwarded syncTabs: {synced}"
+        );
+        assert_eq!(
+            pair.stored_host("tab-2").await.as_deref(),
+            Some(desk.as_str())
+        );
+
+        let removed = rpc_call(&mut ws, 4, "browser.removeTab", json!({ "tabId": "tab-1" })).await;
+        assert!(
+            removed.get("error").is_none(),
+            "forwarded removeTab: {removed}"
+        );
+        assert_eq!(pair.stored_host("tab-1").await, None);
+
+        // backends.report reads the same connection-bound identity.
+        let report = rpc_call(&mut ws, 5, "backends.report", json!({ "backends": [] })).await;
+        assert!(
+            report.get("error").is_none(),
+            "forwarded backends.report: {report}"
+        );
+
+        drop(ws);
+        pair.stop().await;
+    }
+
+    /// The forwarded tab host is the replica connection's own hello'd
+    /// `clientId`; host ids in the call's params are ignored, and a
+    /// connection that never said hello cannot name one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forwarded_tab_host_ignores_params_supplied_host() {
+        let Some(url) = postgres_url() else {
+            return;
+        };
+        let pair = TabPair::start(&url, "p6prm").await;
+        let desk = format!("desk-{}", uuid::Uuid::new_v4().simple());
+        let mut ws = pair.connect(true, &pair.token, Some(&desk)).await;
+        let spoof = json!({ "clientId": "evil", "hostClientId": "evil", "host": "evil" });
+        let mut params = pair.upsert("tab-p", spoof.clone());
+        params["tab"]["hostClientId"] = json!("evil");
+        let up = rpc_call(&mut ws, 1, "browser.upsertTab", params).await;
+        assert!(up.get("error").is_none(), "forwarded upsertTab: {up}");
+        assert_eq!(
+            pair.stored_host("tab-p").await.as_deref(),
+            Some(desk.as_str()),
+            "the host is the hello'd connection, not a params value"
+        );
+
+        // No hello: refused exactly as on a direct connection, params or not.
+        let mut direct = pair.connect(false, &pair.token, None).await;
+        let mut forwarded = pair.connect(true, &pair.token, None).await;
+        let d = rpc_call(
+            &mut direct,
+            1,
+            "browser.upsertTab",
+            pair.upsert("tab-n", spoof.clone()),
+        )
+        .await;
+        let f = rpc_call(
+            &mut forwarded,
+            1,
+            "browser.upsertTab",
+            pair.upsert("tab-n", spoof),
+        )
+        .await;
+        assert!(
+            d.get("error").is_some(),
+            "direct without hello is refused: {d}"
+        );
+        assert_eq!(f["error"], d["error"], "forwarded refusal matches direct");
+        assert_eq!(pair.stored_host("tab-n").await, None);
+
+        drop((ws, direct, forwarded));
+        pair.stop().await;
+    }
+
+    /// Per-step outcome of one connection's tab-hosting session: each call's
+    /// error (or `null`), the host its tab was stored under (if any), and
+    /// whether `listTabs { hosted: true }` named it.
+    async fn hosting_outcomes(pair: &TabPair, ws: &mut ClientWs, tab: &str) -> Vec<Value> {
+        let up = rpc_call(ws, 1, "browser.upsertTab", pair.upsert(tab, json!({}))).await;
+        let stored = pair.stored_host(tab).await;
+        let hosted = rpc_call(ws, 2, "browser.listTabs", json!({ "hosted": true })).await;
+        let synced = rpc_call(ws, 3, "browser.syncTabs", json!({ "tabs": [] })).await;
+        let removed = rpc_call(ws, 4, "browser.removeTab", json!({ "tabId": tab })).await;
+        let backends = rpc_call(ws, 5, "backends.report", json!({ "backends": [] })).await;
+        vec![
+            up.get("error").cloned().unwrap_or(Value::Null),
+            json!(stored),
+            hosted.get("error").cloned().unwrap_or(Value::Null),
+            json!(hosted["result"].to_string().contains(tab)),
+            synced.get("error").cloned().unwrap_or(Value::Null),
+            removed.get("error").cloned().unwrap_or(Value::Null),
+            backends.get("error").cloned().unwrap_or(Value::Null),
+        ]
+    }
+
+    /// Forwarding grants no hosting a direct connection lacks, and keeps the
+    /// hosting a direct connection has: a host member and a workspace guest
+    /// (who may host tabs in their workspace) and an authenticated principal
+    /// with no access to the workspace (who may not) each get the same
+    /// outcome, step by step, through the replica as straight to the holder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forwarded_tab_hosting_follows_direct_rules() {
+        let Some(url) = postgres_url() else {
+            return;
+        };
+        let pair = TabPair::start(&url, "p6rul").await;
+        let store = pair.served.services().store().clone();
+        let primary_id = pair.served.services().primary_principal_id().await.unwrap();
+        let member_tok = format!("member-{}", uuid::Uuid::new_v4().simple());
+        let _ = add_member_with_token(&store, &primary_id, "Member", &member_tok).await;
+
+        let guest = intent_core::Principal {
+            id: intent_core::PrincipalId::new(),
+            identity: None,
+            github_user_id: None,
+            login: Some("guest".into()),
+            display_name: Some("guest".into()),
+            avatar_url: None,
+            is_primary: false,
+            created_at: intent_core::now_iso(),
+            updated_at: intent_core::now_iso(),
+        };
+        store.upsert_principal(&guest).await.unwrap();
+        store
+            .add_workspace_member(
+                &pair.ws,
+                &guest.id,
+                intent_core::WorkspaceRole::Collaborator,
+            )
+            .await
+            .unwrap();
+        let guest_tok = format!("guest-{}", uuid::Uuid::new_v4().simple());
+        store
+            .insert_principal_credential(&guest.id, &intent_transport::hash_token(&guest_tok))
+            .await
+            .unwrap();
+        let outsider = intent_core::Principal {
+            id: intent_core::PrincipalId::new(),
+            login: Some("outsider".into()),
+            display_name: Some("outsider".into()),
+            ..guest.clone()
+        };
+        store.upsert_principal(&outsider).await.unwrap();
+        let outsider_tok = format!("outsider-{}", uuid::Uuid::new_v4().simple());
+        store
+            .insert_principal_credential(&outsider.id, &intent_transport::hash_token(&outsider_tok))
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        for (role, tok) in [
+            ("member", &member_tok),
+            ("guest", &guest_tok),
+            ("outsider", &outsider_tok),
+        ] {
+            let desk = format!("{role}-desk-{}", uuid::Uuid::new_v4().simple());
+            let mut direct = pair.connect(false, tok, Some(&desk)).await;
+            let d = hosting_outcomes(&pair, &mut direct, &format!("{role}-direct")).await;
+            drop(direct);
+            let mut forwarded = pair.connect(true, tok, Some(&desk)).await;
+            let f = hosting_outcomes(&pair, &mut forwarded, &format!("{role}-fwd")).await;
+            drop(forwarded);
+            assert_eq!(f, d, "{role}: forwarded hosting outcomes match direct");
+            seen.push(d[1].is_string());
+        }
+        // The roles really differ, so the comparison covers both rules.
+        assert_eq!(
+            seen,
+            [true, true, false],
+            "member and guest host, outsider does not"
+        );
+
+        pair.stop().await;
     }
 }
