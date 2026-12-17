@@ -6615,6 +6615,27 @@ async fn work_counts_one_shots_until_cancelled() {
     assert_eq!(runner.work(), crate::executor::RemoteWork::default());
 }
 
+/// Yield until `run_turn` has subscribed to `agent.turn` and parked on its
+/// first pending await (startup `ready.wait_for` while starting, or
+/// `Mark::TurnStarted`'s `switched` ack when already ready and the pump is
+/// blocked).
+async fn wait_for_run_turn_parked(runner: &Runner, id: &AgentId) {
+    let agent = lock(&runner.inner.state)
+        .agents
+        .get(id)
+        .cloned()
+        .expect("agent running");
+    let deadline = tokio::time::Instant::now() + wait();
+    while agent.turn.receiver_count() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run_turn never subscribed to turn state"
+        );
+        tokio::task::yield_now().await;
+    }
+    tokio::task::yield_now().await;
+}
+
 /// Cancelling a turn while the agent is still starting up (before `ready` is
 /// `Some`) must wake `run_turn` immediately, release `busy`, preserve
 /// first-turn `notice` and `skills_catalog`, and let an interrupting prompt
@@ -6664,6 +6685,7 @@ async fn node_runner_cancels_turn_waiting_for_startup_readiness_immediately() {
         .prompt(&id, "t1".into(), text("should-not-run"))
         .await;
     wait_for_work(&h.runner, "t1 claimed busy", |work| work.turns == 1).await;
+    wait_for_run_turn_parked(&h.runner, &id).await;
 
     // Interrupt t1 while startup is still held (`ready` is still `None`).
     h.runner.cancel(&id).await;
@@ -6764,12 +6786,12 @@ async fn node_runner_cancels_turn_waiting_for_pump_ack_immediately() {
         .marks
         .send(Mark::Steering { supported: false })
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     h.runner
         .prompt(&id, "t1".into(), text("blocked-on-pump"))
         .await;
     wait_for_work(&h.runner, "t1 claimed busy", |work| work.turns == 1).await;
+    wait_for_run_turn_parked(&h.runner, &id).await;
 
     h.runner.cancel(&id).await;
     tokio::time::timeout(
@@ -6835,6 +6857,7 @@ async fn node_runner_stacked_interrupts_cancel_intermediate_without_busy_refusal
     let a_start = AgentId::from("a-start");
     h.runner.prompt(&a_start, "s1".into(), text("first")).await;
     wait_for_work(&h.runner, "s1 busy", |work| work.turns == 1).await;
+    wait_for_run_turn_parked(&h.runner, &a_start).await;
     h.runner.cancel(&a_start).await;
     h.runner.prompt(&a_start, "s2".into(), text("second")).await;
     h.runner.cancel(&a_start).await;
