@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.499] - 2026-12-17
+
+### 🚀 Features
+
+- *(transport)* Verify RPC policy tables at compile time ([#4548](https://github.com/intent-hq/intentd/pull/4548))
+
+### 🐛 Bug Fixes
+
+- Bump claude-agent-acp pin to v0.118.1 ([#2740](https://github.com/intent-hq/intentd/pull/2740))
+
+
 ## [0.11.498] - 2026-12-17
 
 ### 🚀 Features
