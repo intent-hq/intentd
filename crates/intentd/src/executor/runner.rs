@@ -438,6 +438,26 @@ impl SteerHandoffs {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TurnState {
+    /// Whether a turn owns the agent's provider slot.
+    busy: bool,
+    /// The running turn was cancelled: an interrupting prompt arriving before
+    /// it ends waits for `!busy` (up to [`CANCEL_SETTLE`]) instead of being
+    /// refused with `node-agent-busy`. Always `false` when `!busy`.
+    cancelled: bool,
+    /// Counts cancels. Any prompt whose `accepted` snapshot differs from this
+    /// counter has been cancelled before reaching the provider.
+    cancels: u64,
+}
+
+enum TurnClaim {
+    Claimed { accepted: u64 },
+    WaitForCancel { accepted: u64 },
+    Cancelled,
+    Busy,
+}
+
 struct SteerHandoffGuard<'a> {
     handoffs: &'a Mutex<SteerHandoffs>,
     token: u64,
@@ -448,7 +468,7 @@ impl<'a> SteerHandoffGuard<'a> {
     /// already arrived since `accepted`.
     fn enter(
         handoffs: &'a Mutex<SteerHandoffs>,
-        cancels: &std::sync::atomic::AtomicU64,
+        turn: &watch::Sender<TurnState>,
         accepted: u64,
     ) -> Option<Self> {
         let mut state = lock(handoffs);
@@ -460,7 +480,7 @@ impl<'a> SteerHandoffGuard<'a> {
             cancel_fence,
         });
         state.queue.clear();
-        if cancels.load(std::sync::atomic::Ordering::SeqCst) != accepted {
+        if turn.borrow().cancels != accepted {
             state.active = None;
             return None;
         }
@@ -966,15 +986,9 @@ struct Agent {
     /// Why the agent exited ([`exit_detail`]), set before `ready` closes so
     /// a turn waiting for the session can say why it never came.
     exit_detail: Mutex<Option<String>>,
-    /// Whether a turn is running; refuses a second one.
-    busy: watch::Sender<bool>,
-    /// The running turn was cancelled: a prompt that arrives before it ends
-    /// waits for it ([`CANCEL_SETTLE`]) instead of being refused.
-    cancelled: std::sync::atomic::AtomicBool,
-    /// Counts cancels. A prompt not yet sent to the provider (waiting for a
-    /// cancelled turn to end, or for the provider to be ready) is dropped
-    /// when a cancel arrives after it was accepted.
-    cancels: std::sync::atomic::AtomicU64,
+    /// Atomic turn lifecycle state (`busy`, `cancelled`, `cancels`) shared by
+    /// `begin_prompt`, `cancel`, `steer`, and `run_turn`.
+    turn: watch::Sender<TurnState>,
     marks: mpsc::UnboundedSender<Mark>,
     activity: ActivityTracker,
     /// The provider's descendants at the latest snapshot.
@@ -1899,10 +1913,11 @@ impl Runner {
         let Some(method) = ready.steer_method else {
             return refuse("the agent's provider does not take a steer".into());
         };
-        if !*agent.busy.borrow() {
+        let turn = *agent.turn.borrow();
+        if !turn.busy {
             return refuse("no turn is running".into());
         }
-        if agent.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+        if turn.cancelled {
             return refuse("the running turn was cancelled".into());
         }
         let Ok(prompt) = steer
@@ -1945,7 +1960,7 @@ impl Runner {
                 // landing behind the cancel.
                 let armed = {
                     let mut handoffs = lock(&agent.steer_handoffs);
-                    if agent.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                    if agent.turn.borrow().cancelled {
                         None
                     } else {
                         handoffs.arm()
@@ -2266,7 +2281,7 @@ impl Runner {
         let mut workers = 0;
         let mut starting = 0;
         for agent in &agents {
-            if *agent.busy.borrow() || !lock(&agent.turn_push).in_flight.is_empty() {
+            if agent.turn.borrow().busy || !lock(&agent.turn_push).in_flight.is_empty() {
                 turns += 1;
             }
             if agent.has_running_workers() {
@@ -2673,9 +2688,7 @@ impl Runner {
             journaled: journaled_rx,
             ready: ready_rx,
             exit_detail: Mutex::new(None),
-            busy: watch::Sender::new(false),
-            cancelled: std::sync::atomic::AtomicBool::new(false),
-            cancels: std::sync::atomic::AtomicU64::new(0),
+            turn: watch::Sender::new(TurnState::default()),
             descendants: Arc::new(Descendants::default()),
             run_marker: intent_core::node_link::LinkId::new_v4().to_string(),
             marks: marks_tx,
@@ -4458,17 +4471,24 @@ impl Runner {
     /// could not run) is journaled as a turn end, a refusal before this
     /// returns.
     pub(super) async fn prompt(&self, agent_id: &AgentId, turn_id: String, prompt: Vec<Value>) {
-        if let Some(refusal) = self.begin_prompt(agent_id, turn_id, prompt, true) {
-            self.append(refusal).await;
+        if let Some(entry) = self.begin_prompt(agent_id, turn_id, prompt, None, true) {
+            self.append(entry).await;
         }
     }
 
-    /// Start a turn, or return the refusal to journal.
+    /// Start a turn, or return a terminal `TurnEnded` entry (refusal or
+    /// cancellation) to journal.
+    ///
+    /// When `waiter` is `Some((expected_agent, accepted))`, this is a retry
+    /// after waiting for a cancelled turn to settle: if the agent was
+    /// replaced or another cancel arrived (`cancels != accepted`), it never
+    /// steals `busy`.
     fn begin_prompt(
         &self,
         agent_id: &AgentId,
         turn_id: String,
         prompt: Vec<Value>,
+        waiter: Option<(&Arc<Agent>, u64)>,
         wait_for_cancel: bool,
     ) -> Option<JournalEntry> {
         let (agent, workspace) = {
@@ -4488,14 +4508,30 @@ impl Runner {
                 error: Some(format!("{code}: {detail}")),
             },
         };
-        let Some(agent) = agent else {
+        let cancelled_entry = |workspace_id: WorkspaceId| JournalEntry {
+            owner: agent_id.clone().into(),
+            workspace_id,
+            turn_id: Some(turn_id.clone()),
+            recorded_at: intent_core::now_iso(),
+            body: JournalBody::TurnEnded {
+                stop_reason: "cancelled".into(),
+                error: None,
+            },
+        };
+        let Some(agent) = agent.filter(|current| {
+            waiter.is_none_or(|(expected_agent, _)| Arc::ptr_eq(current, expected_agent))
+        }) else {
+            if let Some((expected_agent, expected_cancels)) = waiter {
+                if expected_agent.turn.borrow().cancels != expected_cancels {
+                    return Some(cancelled_entry(expected_agent.workspace_id.clone()));
+                }
+            }
             if workspace.is_none() {
                 tracing::warn!(agent = %agent_id, "node: prompt for an unknown agent");
             }
-            let detail = lock(&self.inner.state)
-                .exit_details
-                .get(agent_id)
-                .cloned()
+            let detail = waiter
+                .and_then(|(expected, _)| lock(&expected.exit_detail).clone())
+                .or_else(|| lock(&self.inner.state).exit_details.get(agent_id).cloned())
                 .unwrap_or_else(|| exit_detail(None, None));
             return workspace.map(|workspace| refuse(workspace, codes::NOT_RUNNING, &detail));
         };
@@ -4503,52 +4539,67 @@ impl Runner {
         if let Some(home) = &agent.home {
             self.touch_home_activity(&home.home_id, false);
         }
-        let claimed = agent
-            .busy
-            .send_if_modified(|busy| !std::mem::replace(busy, true));
-        if !claimed {
-            let ordering = std::sync::atomic::Ordering::SeqCst;
-            if !(wait_for_cancel && agent.cancelled.load(ordering)) {
+        let expected_cancels = waiter.map(|(_, accepted)| accepted);
+        let mut outcome = TurnClaim::Busy;
+        agent.turn.send_if_modified(|state| {
+            if let Some(expected) = expected_cancels {
+                if state.cancels != expected {
+                    outcome = TurnClaim::Cancelled;
+                    return false;
+                }
+            }
+            if !state.busy {
+                state.busy = true;
+                state.cancelled = false;
+                outcome = TurnClaim::Claimed {
+                    accepted: state.cancels,
+                };
+                true
+            } else if wait_for_cancel && state.cancelled {
+                outcome = TurnClaim::WaitForCancel {
+                    accepted: state.cancels,
+                };
+                false
+            } else {
+                outcome = TurnClaim::Busy;
+                false
+            }
+        });
+        let accepted = match outcome {
+            TurnClaim::Claimed { accepted } => accepted,
+            TurnClaim::Cancelled => return Some(cancelled_entry(agent.workspace_id.clone())),
+            TurnClaim::Busy => {
                 return Some(refuse(
                     agent.workspace_id.clone(),
                     codes::BUSY,
                     "a turn is already running",
                 ));
             }
-            // An interrupt: the cancelled turn is still ending.
-            let runner = self.clone();
-            let agent_id = agent_id.clone();
-            let mut busy = agent.busy.subscribe();
-            let accepted = agent.cancels.load(std::sync::atomic::Ordering::SeqCst);
-            // caller-binding: allow — node-local wait for a cancelled ACP turn to end
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(CANCEL_SETTLE, busy.wait_for(|busy| !*busy)).await;
-                if agent.cancels.load(std::sync::atomic::Ordering::SeqCst) != accepted {
-                    // Cancelled (a stop, an archive) before it started.
-                    runner
-                        .append(JournalEntry {
-                            owner: agent_id.into(),
-                            workspace_id: agent.workspace_id.clone(),
-                            turn_id: Some(turn_id),
-                            recorded_at: intent_core::now_iso(),
-                            body: JournalBody::TurnEnded {
-                                stop_reason: "cancelled".into(),
-                                error: None,
-                            },
-                        })
-                        .await;
-                    return;
-                }
-                if let Some(refusal) = runner.begin_prompt(&agent_id, turn_id, prompt, false) {
-                    runner.append(refusal).await;
-                }
-            });
-            return None;
-        }
-        agent
-            .cancelled
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        let accepted = agent.cancels.load(std::sync::atomic::Ordering::SeqCst);
+            TurnClaim::WaitForCancel { accepted } => {
+                // An interrupt: the cancelled turn is still ending.
+                let runner = self.clone();
+                let agent_id = agent_id.clone();
+                let mut turn = agent.turn.subscribe();
+                // caller-binding: allow — node-local wait for a cancelled ACP turn to end
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        CANCEL_SETTLE,
+                        turn.wait_for(|state| !state.busy || state.cancels != accepted),
+                    )
+                    .await;
+                    if let Some(entry) = runner.begin_prompt(
+                        &agent_id,
+                        turn_id,
+                        prompt,
+                        Some((&agent, accepted)),
+                        false,
+                    ) {
+                        runner.append(entry).await;
+                    }
+                });
+                return None;
+            }
+        };
         let turn_seq = {
             let mut state = lock(&agent.turn_push);
             state.turn_seq += 1;
@@ -4573,10 +4624,10 @@ impl Runner {
                     error,
                 });
             }
-            agent
-                .cancelled
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            agent.busy.send_replace(false);
+            agent.turn.send_modify(|state| {
+                state.busy = false;
+                state.cancelled = false;
+            });
             // The agent is idle: send its work back.
             runner.push_wip(&agent, Push::TurnEnd(turn_seq)).await;
         });
@@ -5388,14 +5439,12 @@ impl Runner {
     pub(super) async fn cancel(&self, agent_id: &AgentId) {
         let agent = lock(&self.inner.state).agents.get(agent_id).cloned();
         let Some(agent) = agent else { return };
-        agent
-            .cancels
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if *agent.busy.borrow() {
-            agent
-                .cancelled
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
+        agent.turn.send_modify(|state| {
+            state.cancels += 1;
+            if state.busy {
+                state.cancelled = true;
+            }
+        });
         // Revoke the open turn's write fence before queuing `session/cancel`,
         // so any armed concurrent-prompt steer that has not reached stdin yet
         // is withheld instead of starting work after Stop.
@@ -5845,8 +5894,8 @@ async fn settle_replay(notes: &mut mpsc::UnboundedReceiver<IncomingNotification>
 
 /// Wait for the session, then run one ACP prompt and report its stop reason
 /// and any error.
-/// `accepted`: [`Agent::cancels`] when the turn was accepted; a cancel since
-/// then ends it before the provider sees it.
+/// `accepted`: [`TurnState::cancels`] when the turn was accepted; a cancel
+/// since then ends it immediately before the provider sees it.
 async fn run_turn(
     agent: &Agent,
     turn_id: &str,
@@ -5861,16 +5910,27 @@ async fn run_turn(
     else {
         return failed(format!("{}: invalid prompt content", codes::TURN));
     };
-    let mut ready = agent.ready.clone();
-    let session = match ready.wait_for(Option::is_some).await {
-        Ok(session) => session.clone(),
-        Err(_) => None,
-    };
     let not_running = || {
         let detail = lock(&agent.exit_detail)
             .clone()
             .unwrap_or_else(|| exit_detail(None, None));
         failed(format!("{}: {detail}", codes::NOT_RUNNING))
+    };
+    let mut ready = agent.ready.clone();
+    let mut turn = agent.turn.subscribe();
+    let session = tokio::select! {
+        biased;
+        res = turn.wait_for(|state| state.cancels != accepted) => {
+            return if res.is_ok() {
+                ("cancelled".to_owned(), None)
+            } else {
+                not_running()
+            };
+        }
+        res = ready.wait_for(Option::is_some) => match res {
+            Ok(session) => session.clone(),
+            Err(_) => None,
+        }
     };
     let Some(session) = session else {
         return not_running();
@@ -5882,17 +5942,32 @@ async fn run_turn(
         turn_id: turn_id.to_owned(),
         ack,
     };
-    if agent.marks.send(started).is_err() || switched.await.is_err() {
+    if agent.marks.send(started).is_err() {
         return not_running();
+    }
+    tokio::select! {
+        biased;
+        res = turn.wait_for(|state| state.cancels != accepted) => {
+            return if res.is_ok() {
+                ("cancelled".to_owned(), None)
+            } else {
+                not_running()
+            };
+        }
+        res = switched => {
+            if res.is_err() {
+                return not_running();
+            }
+        }
     }
     // A cancel since the turn was accepted (while it waited for the
     // provider or for the pump) ends it before the provider sees it.
-    if agent.cancels.load(std::sync::atomic::Ordering::SeqCst) != accepted {
+    if agent.turn.borrow().cancels != accepted {
         return ("cancelled".to_owned(), None);
     }
     // Set before the agent is ready, so the first turn takes it.
     let catalog = lock(&agent.skills_catalog).take();
-    if let Some(catalog) = catalog {
+    if let Some(catalog) = &catalog {
         match serde_json::from_value(serde_json::json!({ "type": "text", "text": catalog })) {
             Ok(block) => blocks.insert(0, block),
             Err(error) => {
@@ -5915,8 +5990,26 @@ async fn run_turn(
     }
     agent.activity.touch();
     let Some(mut steer_guard) =
-        SteerHandoffGuard::enter(&agent.steer_handoffs, &agent.cancels, accepted)
+        SteerHandoffGuard::enter(&agent.steer_handoffs, &agent.turn, accepted)
     else {
+        if let Some(catalog) = catalog {
+            let mut slot = lock(&agent.skills_catalog);
+            if slot.is_none() {
+                *slot = Some(catalog);
+            }
+        }
+        if let Some(notice_text) = notice {
+            let mut slot = lock(&agent.notice);
+            if slot.is_none() {
+                *slot = Some(notice_text);
+            }
+        }
+        if let Some(ack) = pending_purge_ack {
+            let mut slot = lock(&agent.pending_purge_ack);
+            if slot.is_none() {
+                *slot = Some(ack);
+            }
+        }
         return ("cancelled".to_owned(), None);
     };
     let first = intent_acp::session::prompt(
