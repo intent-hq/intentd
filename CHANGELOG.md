@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.497] - 2026-12-17
+
+### ⚙️ Miscellaneous Tasks
+
+- Update Cargo.toml dependencies
+- Update Cargo.lock dependencies
+
+
 ## [0.11.496] - 2026-12-17
 
 ### 🚀 Features
