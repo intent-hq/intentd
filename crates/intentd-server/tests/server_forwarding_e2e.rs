@@ -759,6 +759,7 @@ async fn clean_hand_off_mid_unary_returns_holder_changed() {
         "host.exec",
         json!({
             "command": "sh",
+            // timing-guard: the holder command must still run when the drain cuts it off
             "args": ["-c", "touch \"$1\"; sleep 30", "sh", started.to_str().unwrap()],
             "timeoutMs": 60_000,
         }),
@@ -770,6 +771,7 @@ async fn clean_hand_off_mid_unary_returns_holder_changed() {
     let guard = intentd_test_support::test_timeout(Duration::from_secs(20));
     tokio::time::timeout(guard, async {
         while !started.exists() {
+            // timing-guard: poll interval for the command's start marker, under the hang guard
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
