@@ -218,6 +218,9 @@ impl AgentManager {
             return None;
         }
         let submission_ids = turn_human_submission_ids(options);
+        if submission_ids.is_empty() {
+            return None;
+        }
         let client_id = match self
             .services
             .store
@@ -225,13 +228,7 @@ impl AgentManager {
             .await
         {
             Ok(Some(found)) => found,
-            Ok(None) => self
-                .services
-                .store
-                .latest_browser_sender(agent_id)
-                .await
-                .ok()
-                .flatten(),
+            Ok(None) => None,
             Err(error) => {
                 tracing::warn!(
                     agent = %agent_id,
@@ -263,6 +260,11 @@ impl AgentManager {
         if !turn_has_human_message(options) {
             return None;
         }
+        let sender_recreated = self
+            .sender_hint_recreated
+            .lock()
+            .unwrap()
+            .contains(agent_id);
         if let Some(ingress) = intent_core::browser_message::current_ingress() {
             let client_id = ingress.client_id.as_ref()?;
             return self
@@ -270,11 +272,11 @@ impl AgentManager {
                     agent_id,
                     client_id,
                     ingress.is_remote_transport,
-                    false,
+                    sender_recreated,
                 )
                 .await;
         }
-        self.prepare_sender_machine_hint(agent_id, options, false)
+        self.prepare_sender_machine_hint(agent_id, options, sender_recreated)
             .await
     }
 
@@ -335,27 +337,44 @@ impl AgentManager {
         agent_id: &AgentId,
         record: &HintedSenderMachine,
     ) {
-        let Ok(encoded) = serde_json::to_string(record) else {
-            return;
-        };
-        if let Err(error) = self
-            .services
-            .store
-            .set_agent_session_metadata_key_json(
-                workspace_id,
-                agent_id,
-                intent_core::LAST_SENDER_MACHINE_HINT_KEY,
-                &encoded,
-                &now_iso(),
-            )
-            .await
-        {
-            tracing::warn!(
-                agent = %agent_id,
-                %error,
-                "sender machine hint: failed to persist last hinted device"
-            );
-        }
+        persist_sender_machine_hint(
+            &self.services,
+            &self.sender_hint_recreated,
+            workspace_id,
+            agent_id,
+            record,
+        )
+        .await;
+    }
+}
+
+pub(super) async fn persist_sender_machine_hint(
+    services: &crate::Services,
+    sender_hint_recreated: &std::sync::Mutex<std::collections::HashSet<AgentId>>,
+    workspace_id: &WorkspaceId,
+    agent_id: &AgentId,
+    record: &HintedSenderMachine,
+) {
+    sender_hint_recreated.lock().unwrap().remove(agent_id);
+    let Ok(encoded) = serde_json::to_string(record) else {
+        return;
+    };
+    if let Err(error) = services
+        .store
+        .set_agent_session_metadata_key_json(
+            workspace_id,
+            agent_id,
+            intent_core::LAST_SENDER_MACHINE_HINT_KEY,
+            &encoded,
+            &now_iso(),
+        )
+        .await
+    {
+        tracing::warn!(
+            agent = %agent_id,
+            %error,
+            "sender machine hint: failed to persist last hinted device"
+        );
     }
 }
 

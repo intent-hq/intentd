@@ -343,6 +343,7 @@ impl AgentManager {
             image_blocks: entry.image_blocks.clone(),
             file_blocks: entry.file_blocks.clone(),
             message_metadata: entry.message_metadata.clone(),
+            queued_submission_ids: entry.submission_ids(),
             origin: intent_core::MessageOrigin::User,
             ..TurnOptions::default()
         };
@@ -458,6 +459,11 @@ impl AgentManager {
                 };
                 armed.activity.touch();
                 let session = live.session_id.clone();
+                let services = self.services.clone();
+                let sender_hint_recreated = Arc::clone(&self.sender_hint_recreated);
+                let hint_workspace_id = workspace_id.clone();
+                let hint_agent_id = agent_id.clone();
+                let hint_record = sender_hint.map(|hint| hint.record);
                 #[cfg(test)]
                 let (write_pause, outcomes) = (
                     self.concurrent_steer_write_pause.lock().unwrap().clone(),
@@ -476,6 +482,21 @@ impl AgentManager {
                         armed.cancel_fence,
                     )
                     .await;
+                    if matches!(
+                        &result,
+                        Ok(outcome) if outcome.stop_reason != intent_acp::session::StopReason::Cancelled
+                    ) {
+                        if let Some(record) = hint_record.as_ref() {
+                            super::sender_machine::persist_sender_machine_hint(
+                                &services,
+                                &sender_hint_recreated,
+                                &hint_workspace_id,
+                                &hint_agent_id,
+                                record,
+                            )
+                            .await;
+                        }
+                    }
                     #[cfg(test)]
                     if let Some(tx) = outcomes {
                         let summary = match &result {
@@ -490,10 +511,6 @@ impl AgentManager {
                     }
                     let _ = armed.sender.send(result);
                 });
-                if let Some(hint) = sender_hint.as_ref() {
-                    self.commit_sender_machine_hint(workspace_id, agent_id, &hint.record)
-                        .await;
-                }
                 Ok(Steered::Delivered)
             }
         }

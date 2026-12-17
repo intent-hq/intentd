@@ -2436,6 +2436,22 @@ fn browser_message_ingress(
             )
         });
     }
+    if method == "agent.compact" {
+        let then_message = frame["params"]["thenMessage"].as_object()?;
+        let mut metadata = then_message
+            .get("messageMetadata")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        if let Some(metadata) = metadata.as_object_mut() {
+            metadata.remove(intent_core::FROM_PRINCIPAL_ID_KEY);
+        }
+        return intent_core::is_human_authored_metadata(Some(&metadata)).then(|| {
+            intent_core::browser_message::BrowserMessageIngress::with_remote_transport(
+                client_id,
+                is_remote_transport,
+            )
+        });
+    }
     if !matches!(
         method,
         "agent.sendMessage" | "agent.queueMessage" | "agent.sendToTask" | "agent.editAndRegenerate"
@@ -4996,6 +5012,26 @@ mod tests {
             })
             .await;
         }
+        assert!(browser_message_ingress(
+            &serde_json::json!({"method":"agent.compact","params":{"agentId":"a1"}}),
+            Some(phone.clone()),
+            true
+        )
+        .is_none());
+        let compact_ingress = browser_message_ingress(
+            &serde_json::json!({"method":"agent.compact","params":{"agentId":"a1","thenMessage":{"content":"continue"}}}),
+            Some(phone.clone()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(compact_ingress.client_id, Some(phone.clone()));
+        assert!(compact_ingress.is_remote_transport);
+        assert!(browser_message_ingress(
+            &serde_json::json!({"method":"agent.compact","params":{"agentId":"a1","thenMessage":{"content":"wake","messageMetadata":{"type":"hook_fired"}}}}),
+            Some(phone.clone()),
+            true,
+        )
+        .is_none());
         for method in [
             "agent.appendMessage",
             "agent.retry",

@@ -3415,6 +3415,10 @@ pub struct AgentManager {
     /// `<supervisor>` XML so the fresh session has context, then clears the flag
     /// (parity: TS `sessionWasRecreated`).
     recreated: Arc<Mutex<HashSet<AgentId>>>,
+    /// Agents whose ACP session was recreated and still owe an initial
+    /// sender-machine hint on their next human turn (independent of
+    /// `recreated`, which a non-human wake may consume first).
+    sender_hint_recreated: Arc<Mutex<HashSet<AgentId>>>,
     /// Whether each remote agent's live run launched on its machine's own
     /// sign-in. A turn that reuses the run keeps that account, whatever the
     /// settings say now (intent-hq/intent#9100).
@@ -4006,6 +4010,7 @@ impl AgentManager {
             agent_ws: Arc::new(Mutex::new(HashMap::new())),
             finishing_workers: Mutex::new(Vec::new()),
             recreated: Arc::new(Mutex::new(HashSet::new())),
+            sender_hint_recreated: Arc::new(Mutex::new(HashSet::new())),
             remote_machine_sign_in: Arc::new(Mutex::new(HashMap::new())),
             setup_failure_notified: Arc::new(Mutex::new(HashSet::new())),
             prepend_pending: Arc::new(Mutex::new(HashSet::new())),
@@ -5894,6 +5899,10 @@ impl AgentManager {
             };
             self.force_recreate.lock().unwrap().remove(agent_id);
             self.recreated.lock().unwrap().insert(agent_id.clone());
+            self.sender_hint_recreated
+                .lock()
+                .unwrap()
+                .insert(agent_id.clone());
             self.arm_first_turn_prepend(agent_id, provider);
             boxed_await(|| self.clear_antigravity_workspace_api_ref_pending(agent_id)).await;
             boxed_await(|| {
@@ -7202,8 +7211,24 @@ impl AgentManager {
         // Ephemeral sender-machine hint: sent once at chat start and whenever
         // the user switches devices in remote/orchestrator mode (including
         // mobile). Committed only once the prompt clears pre-delivery checks.
+        // Keep resend armed across non-human wakes that consume `recreated`.
+        let sender_recreated =
+            if history_covers_prepend && !sender_machine::turn_has_human_message(options) {
+                self.sender_hint_recreated
+                    .lock()
+                    .unwrap()
+                    .insert(agent_id.clone());
+                false
+            } else {
+                history_covers_prepend
+                    || self
+                        .sender_hint_recreated
+                        .lock()
+                        .unwrap()
+                        .contains(agent_id)
+            };
         let sender_hint = self
-            .prepare_sender_machine_hint(agent_id, options, history_covers_prepend)
+            .prepare_sender_machine_hint(agent_id, options, sender_recreated)
             .await;
         // FirstTurnPrepend fallback (§18.1): for providers with no (usable)
         // native system-prompt mechanism (codex, cortex, pi, grok, mock), the
@@ -8030,6 +8055,7 @@ impl AgentManager {
         // (the spawn-window user stop), which is installed here so it is
         // visible before `end_turn` frees the busy slot.
         self.recreated.lock().unwrap().remove(agent_id);
+        self.sender_hint_recreated.lock().unwrap().remove(agent_id);
         self.active_delivery_groups.lock().unwrap().remove(agent_id);
         self.prepend_pending.lock().unwrap().remove(agent_id);
         self.workspace_api_ref_catchup
@@ -11640,6 +11666,10 @@ impl AgentManager {
         // Arm `recreated` AFTER `stop` (which clears it): it makes the next
         // turn prepend the truncated history as `<supervisor>` XML.
         self.recreated.lock().unwrap().insert(agent_id.clone());
+        self.sender_hint_recreated
+            .lock()
+            .unwrap()
+            .insert(agent_id.clone());
         // Drop any pending zero-output stop redelivery
         // (intent-hq/monorepo#1757): the truncation may have removed the
         // captured message, and the history replay above covers survivors.
@@ -14324,6 +14354,10 @@ impl AgentManager {
         }
         if switched || failover {
             self.recreated.lock().unwrap().insert(agent_id.clone());
+            self.sender_hint_recreated
+                .lock()
+                .unwrap()
+                .insert(agent_id.clone());
         }
         Ok(StartedSession {
             session_id,
@@ -17480,7 +17514,7 @@ async fn run_message_worker(
                         )
                         .await?;
                     let prompt = crate::provider_images::PreparedPrompt::new(prompt).await?;
-                    Ok::<_, Error>((prompt, sender_hint))
+                    Ok::<_, Error>((prompt, sender_hint.map(Box::new)))
                 })
                 .await;
                 let (prompt, sender_hint) = match prepared {
@@ -23003,12 +23037,59 @@ mod role_reminder_tests {
             "{turn_android}"
         );
 
-        // Recreated ACP session re-sends the initial hint for the current device.
+        // Unreceipted system-injected turns with `None` metadata (e.g. idle
+        // warnings or metadata-less wakes) must not prematurely announce a
+        // queued device switch from `latest_browser_sender`.
+        store
+            .record_browser_sender(&orch_agent, "sub-queued-mbp", "0005", Some(&mbp))
+            .await
+            .unwrap();
+        let unreceipted_turn = prompt_text(
+            &orch_mgr
+                .build_turn_prompt(
+                    &orch_agent,
+                    &ws,
+                    "idle warning without submission receipt",
+                    &TurnOptions::default(),
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(
+            !unreceipted_turn.contains("[System: The user"),
+            "unreceipted turn must not hint: {unreceipted_turn}"
+        );
+
+        // Recreated ACP session: a non-human wake consumes `recreated` for
+        // history prepend, yet the following human turn from the same device
+        // must still re-send the initial sender-machine hint.
         orch_mgr
             .recreated
             .lock()
             .unwrap()
             .insert(orch_agent.clone());
+        let wake_after_recreate = prompt_text(
+            &orch_mgr
+                .build_turn_prompt(
+                    &orch_agent,
+                    &ws,
+                    "background wake after recreate",
+                    &TurnOptions {
+                        message_metadata: Some(json!({ "type": "hook_fired" })),
+                        ..TurnOptions::default()
+                    },
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(
+            !wake_after_recreate.contains("[System: The user"),
+            "wake after recreate must not hint: {wake_after_recreate}"
+        );
+        assert!(
+            !orch_mgr.recreated.lock().unwrap().contains(&orch_agent),
+            "wake consumed recreated flag"
+        );
         let turn_recreated = prompt_text(
             &orch_mgr
                 .build_turn_prompt(

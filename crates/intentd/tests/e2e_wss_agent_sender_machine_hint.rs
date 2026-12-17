@@ -592,9 +592,22 @@ async fn sender_machine_hint_tracks_remote_desktop_mobile_and_local_uds_switches
             .is_none(),
         "internal hint key must not leak onto AgentLite: {got}"
     );
-    let conv = wss_rpc(
+    let session = wss_rpc(
         &mut remote_mbp,
         11,
+        "agent.getSession",
+        json!({ "workspaceId": ws_a, "agentId": agent_a }),
+    )
+    .await;
+    assert!(
+        session["result"]["session"]["metadata"]
+            .get("lastSenderMachineHint")
+            .is_none(),
+        "internal hint key must not leak onto agent.getSession: {session}"
+    );
+    let conv = wss_rpc(
+        &mut remote_mbp,
+        12,
         "agent.getConversation",
         json!({ "workspaceId": ws_a, "agentId": agent_a }),
     )
