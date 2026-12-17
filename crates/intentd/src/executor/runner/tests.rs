@@ -475,8 +475,13 @@ async fn node_runner_stop_wait_has_no_outcome_when_the_exit_record_is_not_journa
 async fn a_stop_wait_succeeds_only_on_a_journaled_exit() {
     use intent_core::node_link::StopOutcome;
     let pending = |journaled| StopWait::Pending {
+        agent_id: AgentId::from("a1"),
         outcome: StopOutcome::Stopped,
         journaled,
+        stop_phases: Arc::new(Mutex::new(StopPhases::default())),
+        started_at: tokio::time::Instant::now(),
+        slow_warn: SLOW_STOP_WARN_THRESHOLD,
+        final_stop: None,
     };
     let (tx, rx) = watch::channel(ExitRecord::Pending);
     let wait = tokio::spawn(pending(rx).wait());
@@ -527,9 +532,11 @@ async fn a_pump_ending_without_an_exit_record_settles_it_as_lost() {
     });
     let id = AgentId::from("a1");
     let (journaled, settled) = watch::channel(ExitRecord::Pending);
+    let (_exit_queued_tx, exit_queued_rx) = watch::channel(None);
+    let stop_phases = Arc::new(Mutex::new(StopPhases::default()));
     lock(&runner.inner.state)
         .exiting
-        .insert(id.clone(), settled.clone());
+        .insert(id.clone(), (settled.clone(), stop_phases.clone()));
     let (notes_tx, notes) = mpsc::unbounded_channel();
     let (marks_tx, marks) = mpsc::unbounded_channel();
     drop((notes_tx, marks_tx));
@@ -538,9 +545,8 @@ async fn a_pump_ending_without_an_exit_record_settles_it_as_lost() {
         .pump(
             (id.clone(), WorkspaceId::from("ws-1")),
             (ActivityTracker::new(), Arc::new(Redactor::default())),
-            notes,
-            marks,
-            journaled,
+            (notes, marks),
+            (journaled, exit_queued_rx, stop_phases),
         )
         .await;
     assert_eq!(*settled.borrow(), ExitRecord::Lost);
@@ -1044,7 +1050,7 @@ async fn node_runner_refuses_a_second_turn_and_cancels_the_first() {
     assert_eq!(stop_reason, "refusal");
     assert!(error.unwrap().starts_with(codes::BUSY), "{error:?}");
 
-    h.runner.cancel(&AgentId::from("a1")).await;
+    h.runner.cancel(&AgentId::from("a1"));
     let all = wait_for(&h.runner, "cancelled turn", turn_ended("a1", "t1")).await;
     assert_eq!(
         turn_end(find(&all, turn_ended("a1", "t1"))),
@@ -1080,7 +1086,7 @@ async fn node_fixture_directives_trigger_only_on_the_whole_prompt() {
         r.turn_id.as_deref() == Some("first") && matches!(r.body, JournalBody::Notification { .. })
     })
     .await;
-    h.runner.cancel(&AgentId::from("a1")).await;
+    h.runner.cancel(&AgentId::from("a1"));
     let all = wait_for(&h.runner, "cancelled turn", turn_ended("a1", "first")).await;
     assert_eq!(
         turn_end(find(&all, turn_ended("a1", "first"))),
@@ -6143,7 +6149,7 @@ async fn antigravity_runner_cancel_during_steer_ends_cancelled() {
     })
     .await;
 
-    h.runner.cancel(&agent_id).await;
+    h.runner.cancel(&agent_id);
     let after_cancel = h
         .runner
         .steer(SteerRequest {
@@ -6212,7 +6218,7 @@ async fn antigravity_runner_cancel_before_concurrent_prompt_write_withholds_stee
     pause.wait_reached().await;
 
     // Cancel while the spawned steer task is parked before writing `session/prompt`.
-    h.runner.cancel(&agent_id).await;
+    h.runner.cancel(&agent_id);
     pause.release();
 
     let done = wait_for(&h.runner, "cancelled end", turn_ended(&agent_id.0, "t1")).await;
@@ -6688,7 +6694,7 @@ async fn node_runner_cancels_turn_waiting_for_startup_readiness_immediately() {
     wait_for_run_turn_parked(&h.runner, &id).await;
 
     // Interrupt t1 while startup is still held (`ready` is still `None`).
-    h.runner.cancel(&id).await;
+    h.runner.cancel(&id);
     h.runner.prompt(&id, "t2".into(), text("echo-raw")).await;
 
     // t1 must cancel right away without waiting for startup or CANCEL_SETTLE.
@@ -6793,7 +6799,7 @@ async fn node_runner_cancels_turn_waiting_for_pump_ack_immediately() {
     wait_for_work(&h.runner, "t1 claimed busy", |work| work.turns == 1).await;
     wait_for_run_turn_parked(&h.runner, &id).await;
 
-    h.runner.cancel(&id).await;
+    h.runner.cancel(&id);
     tokio::time::timeout(
         intentd_test_support::test_timeout(Duration::from_secs(2)),
         wait_for_work(&h.runner, "t1 released busy while pump blocked", |work| {
@@ -6858,9 +6864,9 @@ async fn node_runner_stacked_interrupts_cancel_intermediate_without_busy_refusal
     h.runner.prompt(&a_start, "s1".into(), text("first")).await;
     wait_for_work(&h.runner, "s1 busy", |work| work.turns == 1).await;
     wait_for_run_turn_parked(&h.runner, &a_start).await;
-    h.runner.cancel(&a_start).await;
+    h.runner.cancel(&a_start);
     h.runner.prompt(&a_start, "s2".into(), text("second")).await;
-    h.runner.cancel(&a_start).await;
+    h.runner.cancel(&a_start);
     h.runner.prompt(&a_start, "s3".into(), text("third")).await;
 
     let all = tokio::time::timeout(
@@ -6904,11 +6910,11 @@ async fn node_runner_stacked_interrupts_cancel_intermediate_without_busy_refusal
     })
     .await;
 
-    h.runner.cancel(&a_run).await;
+    h.runner.cancel(&a_run);
     h.runner
         .prompt(&a_run, "r2".into(), text("intermediate"))
         .await;
-    h.runner.cancel(&a_run).await;
+    h.runner.cancel(&a_run);
     h.runner.prompt(&a_run, "r3".into(), text("final")).await;
 
     // r2 must cancel right away while r1 is still in its 1.5s slow cancel.
@@ -6979,9 +6985,9 @@ async fn node_runner_waiter_retry_after_new_cancel_does_not_steal_busy() {
 
     // Simulate Turn 1 cancelled (cancels = 1) and finished (busy = false),
     // then Cancel 2 arriving (cancels = 2) before Waiter 2 runs its retry.
-    h.runner.cancel(&id).await;
+    h.runner.cancel(&id);
     let waiter_accepted = agent.turn.borrow().cancels;
-    h.runner.cancel(&id).await;
+    h.runner.cancel(&id);
     assert_eq!(agent.turn.borrow().cancels, waiter_accepted + 1);
 
     let entry = h
@@ -7013,5 +7019,379 @@ async fn node_runner_waiter_retry_after_new_cancel_does_not_steal_busy() {
         turn_end(find(&all, turn_ended("a1", "t3"))),
         ("end_turn", None)
     );
+    h.runner.shutdown().await;
+}
+
+/// Regression (#11649): a flooded `notes` channel must not starve `Mark::Exited`
+/// behind `pump()`'s `biased;` select and stall `StopAck` past `stop_wait`.
+#[tokio::test]
+async fn node_runner_pump_exit_not_starved_by_flooded_notes_queue() {
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("flood-exit");
+    let ws = WorkspaceId::from("ws-1");
+    let (notes_tx, notes_rx) = mpsc::unbounded_channel();
+    let (marks_tx, marks_rx) = mpsc::unbounded_channel();
+    let (journaled_tx, mut journaled_rx) = watch::channel(ExitRecord::Pending);
+    let (exit_queued_tx, exit_queued_rx) = watch::channel(None);
+    let stop_phases = Arc::new(Mutex::new(StopPhases::default()));
+
+    // Continuously flood `notes` so `notes.recv()` is always ready (simulating
+    // a runaway notification backlog or a leaked child holding stdout open).
+    let flooder = tokio::spawn(async move {
+        let mut i: u64 = 0;
+        loop {
+            let note = IncomingNotification {
+                method: "session/update".into(),
+                params: json!({
+                    "sessionId": "s1",
+                    "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": format!("chunk-{i}") } }
+                }),
+            };
+            if notes_tx.send(note).is_err() {
+                break;
+            }
+            i += 1;
+            if i.is_multiple_of(32) {
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+
+    let pump = tokio::spawn(h.runner.clone().pump(
+        (id.clone(), ws),
+        (ActivityTracker::new(), Arc::new(Redactor::new(None))),
+        (notes_rx, marks_rx),
+        (journaled_tx, exit_queued_rx, stop_phases.clone()),
+    ));
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let now = tokio::time::Instant::now();
+    lock(&stop_phases).exit_queued_at = Some(now);
+    exit_queued_tx.send_replace(Some(now + Duration::from_millis(100)));
+    marks_tx
+        .send(Mark::Exited {
+            exit_code: None,
+            error: None,
+        })
+        .unwrap();
+
+    let settled = tokio::time::timeout(
+        wait(),
+        journaled_rx.wait_for(|state| *state != ExitRecord::Pending),
+    )
+    .await;
+    flooder.abort();
+    drop(marks_tx);
+    let _ = tokio::time::timeout(wait(), pump).await;
+
+    let state = settled
+        .expect("Mark::Exited was starved behind flooded notes queue")
+        .expect("journaled channel closed unexpectedly");
+    assert_eq!(*state, ExitRecord::Journaled);
+}
+
+/// Regression (#11649): a stuck setup retry (`run.done` never resolves) must
+/// not block `Runner::stop().wait()` unboundedly.
+#[tokio::test]
+async fn node_runner_plain_stop_bounded_when_setup_retry_stalls() {
+    use intent_core::node_link::StopOutcome;
+    let Some(h) = harness(1, &[]) else { return };
+    lock(&h.runner.inner.stop_bounds).setup_close = Duration::from_millis(150);
+    let id = AgentId::from("stuck-setup-retry");
+    h.runner.launch(launch(&id.0)).await;
+    wait_for(&h.runner, "started", started(&id.0)).await;
+
+    // Install a setup retry whose `done` watch never flips to `true` even after
+    // its stop oneshot fires (simulating a hung setup retry teardown).
+    let (retry_stop_tx, mut retry_stop_rx) = oneshot::channel();
+    let (_retry_finished_tx, retry_done_rx) = watch::channel(false);
+    {
+        let agent = lock(&h.runner.inner.state)
+            .agents
+            .get(&id)
+            .expect("agent running")
+            .clone();
+        agent
+            .setup_view
+            .begin_retry(setup::RetryRun {
+                started_at: intent_core::now_iso(),
+                output: SetupOutput::new(id.clone(), h.runner.inner.head.clone()),
+                stop: Some(retry_stop_tx),
+                done: retry_done_rx,
+            })
+            .expect("begin_retry");
+    }
+
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&id).wait())
+        .await
+        .expect("plain stop stalled unboundedly waiting for hung setup retry");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+    assert!(
+        retry_stop_rx.try_recv().is_ok(),
+        "stop signal must still be delivered to the setup retry"
+    );
+}
+
+/// Regression (#11649): `kill_tree` must kill and reap a child even if it is
+/// not in process group `pid` (so `killpg(pid, SIGKILL)` misses it), rather
+/// than hanging forever in `child.wait().await`.
+#[tokio::test]
+async fn node_runner_kill_tree_kills_child_outside_its_process_group() {
+    let mut cmd = tokio::process::Command::new("sleep");
+    cmd.arg("60")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // Deliberately no `process_group(0)`: child's pgid != child's pid, so
+    // `killpg(child_pid, SIGKILL)` returns ESRCH and cannot kill it.
+    let child = cmd.spawn().expect("spawn sleep");
+    let pid = child.id().expect("child pid");
+
+    let killed = tokio::time::timeout(
+        wait(),
+        kill_tree_with(
+            child,
+            Some(pid),
+            &[],
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+        ),
+    )
+    .await;
+    if killed.is_err() {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid.cast_signed()),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        panic!("kill_tree hung waiting on child outside its process group");
+    }
+    assert_gone(pid.cast_signed()).await;
+}
+
+/// Regression (#11649): `push_wip(Push::Exit)` on a plain stop must enforce
+/// `PLAIN_EXIT_PUSH_TIMEOUT` externally even if the underlying push hangs past
+/// its requested timeout.
+#[tokio::test]
+async fn node_runner_plain_stop_enforces_exit_push_deadline() {
+    use intent_core::node_link::StopOutcome;
+    let Some(h) = harness(1, &[]) else { return };
+    lock(&h.runner.inner.stop_bounds).plain_exit_push = Duration::from_millis(150);
+    let id = AgentId::from("hung-exit-push");
+    h.runner.launch(launch(&id.0)).await;
+    wait_for(&h.runner, "started", started(&id.0)).await;
+
+    // Hold the exit push indefinitely (PlainCheckouts ignores its `timeout`
+    // arg until `release` fires).
+    let (entered_tx, entered) = oneshot::channel();
+    let (_release_tx, release_rx) = oneshot::channel();
+    *h.checkouts.hold_push.lock().unwrap() = Some((entered_tx, release_rx));
+
+    let stop_wait = h.runner.stop(&id);
+    tokio::time::timeout(wait(), entered)
+        .await
+        .expect("exit push did not start")
+        .unwrap();
+
+    let outcome = tokio::time::timeout(wait(), stop_wait.wait())
+        .await
+        .expect("plain stop hung past exit push bound");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+}
+
+/// Regression (#11649): `Runner::cancel` must not block `serve_link` /
+/// `link_gate` when the provider's stdin pipe and writer queue are wedged full,
+/// otherwise a subsequent `LinkFrame::Stop` can never be processed.
+#[tokio::test]
+async fn node_runner_cancel_with_wedged_provider_stdin_does_not_block_stop_ack() {
+    use intent_core::node_link::StopOutcome;
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    struct KillOnDrop(Option<u32>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                let _ = kill(Pid::from_raw(pid.cast_signed()), Signal::SIGKILL);
+            }
+        }
+    }
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("wedged-stdin-cancel");
+    h.runner.launch(launch(&id.0)).await;
+    wait_for(&h.runner, "started", started(&id.0)).await;
+
+    let (pid, ready) = {
+        let agent = lock(&h.runner.inner.state)
+            .agents
+            .get(&id)
+            .expect("agent running")
+            .clone();
+        let pid = lock(&agent.root_pid).expect("provider pid");
+        let ready = agent.ready.borrow().clone().expect("provider ready");
+        (pid, ready)
+    };
+    let mut cleanup = KillOnDrop(Some(pid));
+
+    // Freeze the provider process so its stdin pipe fills and backs up the
+    // bounded `writer_tx` channel in `Connection`.
+    kill(Pid::from_raw(pid.cast_signed()), Signal::SIGSTOP).expect("SIGSTOP provider");
+    let pad = json!({ "pad": "x".repeat(16384) });
+    let mut wedged = false;
+    for _ in 0..1024 {
+        match ready.connection.try_notify_if_room("test/pad", &pad) {
+            Ok(true) => {}
+            Ok(false) => {
+                wedged = true;
+                break;
+            }
+            Err(error) => panic!("unexpected notify error while wedging stdin: {error}"),
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(wedged, "failed to wedge provider stdin writer queue");
+
+    // Cancel returns immediately without blocking on the full writer queue, so
+    // `Stop` runs right after and kills the frozen provider to settle `StopAck`.
+    h.runner.cancel(&id);
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&id).wait())
+        .await
+        .expect("StopWait timed out after cancel on wedged provider");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+    cleanup.0 = None;
+}
+
+/// Regression (#11649 / PR #4539 review): the detached async `session/cancel`
+/// fallback when `writer_tx` is full must not fire when the agent is idle or
+/// after `busy` transitions (including a fast `true -> false -> true` flip to
+/// a new turn), while still delivering `session/cancel` if the same turn stays
+/// busy when stdin drains.
+#[tokio::test]
+async fn node_runner_cancel_fallback_is_scoped_to_active_turn() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    async fn wedge(conn: &Connection) {
+        let pad = json!({ "pad": "x".repeat(256) });
+        for _ in 0..1024 {
+            match conn.try_notify_if_room("test/pad", &pad) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => panic!("unexpected notify error while wedging duplex stdin: {error}"),
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("failed to wedge duplex writer queue");
+    }
+
+    async fn drain_until(
+        lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+        conn: &Arc<Connection>,
+        sentinel: &str,
+    ) -> Vec<String> {
+        let send_conn = Arc::clone(conn);
+        let sentinel_method = sentinel.to_owned();
+        let sender = tokio::spawn(async move {
+            send_conn
+                .notify(&sentinel_method, json!({}))
+                .await
+                .expect("send sentinel");
+        });
+        let mut seen = Vec::new();
+        tokio::time::timeout(wait(), async {
+            while let Some(line) = lines.next_line().await.expect("read duplex line") {
+                let is_sentinel = line.contains(sentinel);
+                seen.push(line);
+                if is_sentinel {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out draining duplex stdin to sentinel");
+        sender.await.expect("sentinel task");
+        seen
+    }
+
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("cancel-turn-scope");
+    h.runner.launch(launch(&id.0)).await;
+    wait_for(&h.runner, "started", started(&id.0)).await;
+
+    let agent = lock(&h.runner.inner.state)
+        .agents
+        .get(&id)
+        .expect("agent running")
+        .clone();
+
+    let (stdin_client, stdin_server) = tokio::io::duplex(64);
+    let (_stdout_server, stdout_client) = tokio::io::duplex(64);
+    let conn = Arc::new(Connection::new(
+        stdin_client,
+        stdout_client,
+        None,
+        ConnectionHooks::default(),
+    ));
+    *lock(&agent.cancel_ready_override) = Some(Arc::new(Ready {
+        connection: Arc::clone(&conn),
+        session_id: "sess-test".to_owned(),
+        steer_method: None,
+    }));
+    let mut lines = BufReader::new(stdin_server).lines();
+
+    // 1. Agent is idle (`busy == false`): full writer queue skips detached cancel.
+    wedge(&conn).await;
+    h.runner.cancel(&id);
+    let seen = drain_until(&mut lines, &conn, "test/sentinel-idle").await;
+    assert!(
+        !seen.iter().any(|line| line.contains("session/cancel")),
+        "idle cancel must not queue detached session/cancel"
+    );
+
+    // 2. Agent is busy during cancel, then transitions `true -> false -> true`
+    //    (turn ends and a new turn begins) before stdin drains: detached cancel
+    //    must abort and not cancel the new turn.
+    wedge(&conn).await;
+    agent.turn.send_modify(|state| {
+        state.busy = true;
+        state.cancelled = false;
+    });
+    h.runner.cancel(&id);
+    agent.turn.send_modify(|state| {
+        state.busy = false;
+        state.cancelled = false;
+    });
+    agent.turn.send_modify(|state| {
+        state.busy = true;
+        state.cancelled = false;
+    });
+    tokio::task::yield_now().await;
+    let seen = drain_until(&mut lines, &conn, "test/sentinel-flipped").await;
+    assert!(
+        !seen.iter().any(|line| line.contains("session/cancel")),
+        "stale detached cancel must abort when turn state transitions"
+    );
+
+    // 3. Agent stays busy while stdin drains: detached cancel IS delivered.
+    wedge(&conn).await;
+    h.runner.cancel(&id);
+    let delivered = tokio::time::timeout(wait(), async {
+        while let Some(line) = lines.next_line().await.expect("read duplex line") {
+            if line.contains("session/cancel") {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("timed out waiting for active-turn detached session/cancel");
+    assert!(
+        delivered,
+        "active-turn detached cancel must be delivered once stdin drains"
+    );
+
+    agent.turn.send_modify(|state| {
+        state.busy = false;
+        state.cancelled = false;
+    });
+    *lock(&agent.cancel_ready_override) = None;
+    drop(agent);
     h.runner.shutdown().await;
 }

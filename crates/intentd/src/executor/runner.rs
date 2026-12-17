@@ -87,6 +87,23 @@ const CANCEL_SETTLE: Duration = Duration::from_secs(30);
 
 /// How long a stopped provider gets to exit after SIGTERM before SIGKILL.
 const TERM_GRACE: Duration = Duration::from_secs(2);
+/// How long `kill_tree` waits for a direct child to be reaped after SIGKILL
+/// (guards against D-state / unreapable processes wedging `StopAck`).
+const KILL_WAIT: Duration = Duration::from_secs(5);
+/// How long the Linux `/proc/*/environ` scan in `marked_processes` may run
+/// before yielding to teardown (matches `PS_SNAPSHOT_TIMEOUT`).
+const MARKED_SCAN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a detached `session/cancel` delivery waits when a wedged provider's
+/// stdin writer queue is full.
+const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long `run_agent` waits for an active setup retry to finish after
+/// signalling it to stop.
+const SETUP_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum time `pump()` spends draining buffered `notes` ahead of a queued
+/// `Mark::Exited` before prioritizing `Mark::Exited` so `StopAck` cannot stall.
+const EXIT_JOURNAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Threshold above which a plain stop emits structured per-phase timing logs.
+const SLOW_STOP_WARN_THRESHOLD: Duration = Duration::from_secs(5);
 /// How often a running provider's descendants are snapshotted, so helpers
 /// that left its process group can still be found after it exits (its
 /// children are reparented the moment it exits).
@@ -126,6 +143,27 @@ const _: () = assert!(
 );
 const _: () = assert!(
     SHUTDOWN_WAIT.as_secs() + 10 <= intentd_sitter::supervisor::DEFAULT_KILL_TIMEOUT.as_secs()
+);
+// Worst-case sequential phases of a plain `Stop -> StopAck` stay well below
+// head's 90s `Tuning::stop_wait` budget (intent-hq/intent#11649): both when
+// stopping a running provider and when stopping during initial setup.
+const _: () = assert!(
+    MARKED_SCAN_TIMEOUT.as_secs()
+        + 2 // intent_acp::descendant_sweep PS_SNAPSHOT_TIMEOUT
+        + TERM_GRACE.as_secs()
+        + KILL_WAIT.as_secs()
+        + 1 // intent_acp::descendant_sweep SWEEP_TERM_GRACE (500ms rounded up)
+        + SETUP_CLOSE_TIMEOUT.as_secs()
+        + PLAIN_EXIT_PUSH_TIMEOUT.as_secs()
+        + EXIT_JOURNAL_DRAIN_TIMEOUT.as_secs()
+        < 60
+);
+const _: () = assert!(
+    super::scripts::REAP_WAIT.as_secs()
+        + super::setup::STOP_UNTRACKED_TIMEOUT.as_secs()
+        + PLAIN_EXIT_PUSH_TIMEOUT.as_secs()
+        + EXIT_JOURNAL_DRAIN_TIMEOUT.as_secs()
+        < 60
 );
 
 /// How this machine launches a provider: its registry entry, the executable
@@ -567,6 +605,9 @@ struct Inner {
     pulls: Arc<intent_services::checkout_transfer::PieceSource>,
     /// How long a provider may take to answer `initialize`.
     start_timeouts: Mutex<StartTimeouts>,
+    /// Phase bounds for the plain `Stop -> StopAck` critical path (overridable
+    /// in tests).
+    stop_bounds: Mutex<StopBounds>,
     /// The bound backend's workspace homes (nodeProtocol 19).
     homes: Mutex<homes::Homes>,
     /// Home opens run one at a time.
@@ -619,6 +660,43 @@ impl Default for StartTimeouts {
     }
 }
 
+/// See [`Inner::stop_bounds`].
+#[derive(Clone, Copy)]
+struct StopBounds {
+    marked_scan: Duration,
+    term_grace: Duration,
+    kill_wait: Duration,
+    setup_close: Duration,
+    plain_exit_push: Duration,
+    exit_journal_drain: Duration,
+    slow_stop_warn: Duration,
+}
+
+impl Default for StopBounds {
+    fn default() -> Self {
+        Self {
+            marked_scan: MARKED_SCAN_TIMEOUT,
+            term_grace: TERM_GRACE,
+            kill_wait: KILL_WAIT,
+            setup_close: SETUP_CLOSE_TIMEOUT,
+            plain_exit_push: PLAIN_EXIT_PUSH_TIMEOUT,
+            exit_journal_drain: EXIT_JOURNAL_DRAIN_TIMEOUT,
+            slow_stop_warn: SLOW_STOP_WARN_THRESHOLD,
+        }
+    }
+}
+
+/// Per-phase durations recorded during an agent's teardown for slow-stop
+/// diagnostics.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct StopPhases {
+    kill_tree_ms: u64,
+    setup_close_ms: u64,
+    push_wip_ms: u64,
+    exit_queued_at: Option<tokio::time::Instant>,
+    exit_journal_ms: u64,
+}
+
 /// See [`Inner::head_session`].
 #[derive(Default)]
 struct HeadSession {
@@ -641,7 +719,7 @@ struct State {
     /// Agents that left `agents` (their process tree is gone and their slot
     /// free) whose exit record is not journaled yet, so a stop arriving in
     /// that window still waits for the record.
-    exiting: HashMap<AgentId, watch::Receiver<ExitRecord>>,
+    exiting: HashMap<AgentId, (watch::Receiver<ExitRecord>, Arc<Mutex<StopPhases>>)>,
     /// Why each agent that left `agents` exited ([`exit_detail`]), for a
     /// prompt that arrives after it; cleared by its next launch or when it
     /// ends here for good.
@@ -776,8 +854,13 @@ pub(super) enum StopWait {
     NotRunning,
     /// Resolves with `outcome` once the agent's exit record is journaled.
     Pending {
+        agent_id: AgentId,
         outcome: StopOutcome,
         journaled: watch::Receiver<ExitRecord>,
+        stop_phases: Arc<Mutex<StopPhases>>,
+        started_at: tokio::time::Instant,
+        slow_warn: Duration,
+        final_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     },
 }
 
@@ -791,18 +874,42 @@ impl StopWait {
         match self {
             Self::NotRunning => Some(StopOutcome::NotRunning),
             Self::Pending {
+                agent_id,
                 outcome,
                 mut journaled,
-            } => match journaled
-                .wait_for(|state| *state != ExitRecord::Pending)
-                .await
-                .map(|state| *state)
-            {
-                Ok(ExitRecord::Journaled) => Some(outcome),
-                // A closed channel without a settled state: the pump is
-                // gone and never journaled the exit.
-                Ok(ExitRecord::Pending | ExitRecord::Lost) | Err(_) => None,
-            },
+                stop_phases,
+                started_at,
+                slow_warn,
+                final_stop,
+            } => {
+                let settled = journaled
+                    .wait_for(|state| *state != ExitRecord::Pending)
+                    .await
+                    .map(|state| *state);
+                let is_final = final_stop
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
+                let elapsed = started_at.elapsed();
+                if !is_final && elapsed >= slow_warn {
+                    let phases = *lock(&stop_phases);
+                    tracing::warn!(
+                        agent = %agent_id,
+                        outcome = ?outcome,
+                        total_ms = duration_ms(elapsed),
+                        kill_tree_ms = phases.kill_tree_ms,
+                        setup_close_ms = phases.setup_close_ms,
+                        push_wip_ms = phases.push_wip_ms,
+                        exit_journal_ms = phases.exit_journal_ms,
+                        "node: slow plain stop before StopAck"
+                    );
+                }
+                match settled {
+                    Ok(ExitRecord::Journaled) => Some(outcome),
+                    // A closed channel without a settled state: the pump is
+                    // gone and never journaled the exit.
+                    Ok(ExitRecord::Pending | ExitRecord::Lost) | Err(_) => None,
+                }
+            }
         }
     }
 }
@@ -974,8 +1081,10 @@ struct Agent {
     turn_push: Mutex<TurnPushState>,
     /// A final stop ends the agent: its exit push is bounded by
     /// [`FINAL_PUSH_TIMEOUT`] and reported in `final_push`.
-    final_stop: std::sync::atomic::AtomicBool,
+    final_stop: Arc<std::sync::atomic::AtomicBool>,
     final_push: Mutex<Option<FinalPush>>,
+    /// Per-phase teardown timings for slow plain-stop diagnostics.
+    stop_phases: Arc<Mutex<StopPhases>>,
     /// Stopped by node daemon shutdown (not a head-requested stop): journals
     /// `node-shutting-down` so the head can resume the agent on reconnect.
     shutdown_stop: std::sync::atomic::AtomicBool,
@@ -1014,6 +1123,8 @@ struct Agent {
     steer_handoffs: Mutex<SteerHandoffs>,
     #[cfg(test)]
     steer_write_pause: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
+    #[cfg(test)]
+    cancel_ready_override: Mutex<Option<Arc<Ready>>>,
 }
 
 #[derive(Clone)]
@@ -1649,6 +1760,7 @@ impl Runner {
                 head_session: Mutex::new(HeadSession::default()),
                 pulls,
                 start_timeouts: Mutex::new(StartTimeouts::default()),
+                stop_bounds: Mutex::new(StopBounds::default()),
                 homes: Mutex::new(homes::Homes::default()),
                 home_opens: Arc::new(tokio::sync::Mutex::new(())),
                 home_ops_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -2628,8 +2740,10 @@ impl Runner {
         let (stop_tx, stop_rx) = oneshot::channel();
         let (ready_tx, ready_rx) = watch::channel(None);
         let (journaled_tx, journaled_rx) = watch::channel(ExitRecord::Pending);
+        let (exit_queued_tx, exit_queued_rx) = watch::channel(None);
         let (marks_tx, marks_rx) = mpsc::unbounded_channel();
         let (notes_tx, notes_rx) = mpsc::unbounded_channel();
+        let stop_phases = Arc::new(Mutex::new(StopPhases::default()));
         let had_record = self.inner.checkouts.has_agent_record(&agent_id);
         let resuming = should_load_recorded || had_record;
         if checkout_of.is_none() && home.is_none() {
@@ -2681,8 +2795,9 @@ impl Runner {
             turn_push: Mutex::new(TurnPushState::default()),
             checkout_of: checkout_of.clone(),
             home,
-            final_stop: std::sync::atomic::AtomicBool::new(false),
+            final_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             final_push: Mutex::new(None),
+            stop_phases: stop_phases.clone(),
             shutdown_stop: std::sync::atomic::AtomicBool::new(false),
             stop: Mutex::new(Some(stop_tx)),
             journaled: journaled_rx,
@@ -2702,6 +2817,8 @@ impl Runner {
             steer_handoffs: Mutex::new(SteerHandoffs::default()),
             #[cfg(test)]
             steer_write_pause: Mutex::new(None),
+            #[cfg(test)]
+            cancel_ready_override: Mutex::new(None),
             forge_setup: Mutex::new(ForgeSetup::default()),
             forge,
             forge_fetch,
@@ -2732,9 +2849,8 @@ impl Runner {
         let pump = tokio::spawn(self.clone().pump(
             (agent.id.clone(), agent.workspace_id.clone()),
             (agent.activity.clone(), agent.redactor.clone()),
-            notes_rx,
-            marks_rx,
-            journaled_tx,
+            (notes_rx, marks_rx),
+            (journaled_tx, exit_queued_rx, stop_phases),
         ));
         {
             let mut pumps = lock(&self.inner.pumps);
@@ -2748,7 +2864,7 @@ impl Runner {
             model,
             notes_tx,
             ready_tx,
-            stop_rx,
+            (stop_rx, exit_queued_tx),
         ));
         None
     }
@@ -2765,16 +2881,64 @@ impl Runner {
         self,
         (agent_id, workspace_id): (AgentId, WorkspaceId),
         (activity, redactor): (ActivityTracker, Arc<Redactor>),
-        mut notes: mpsc::UnboundedReceiver<IncomingNotification>,
-        mut marks: mpsc::UnboundedReceiver<Mark>,
-        journaled: watch::Sender<ExitRecord>,
+        (mut notes, mut marks): (
+            mpsc::UnboundedReceiver<IncomingNotification>,
+            mpsc::UnboundedReceiver<Mark>,
+        ),
+        (journaled, exit_queued, stop_phases): (
+            watch::Sender<ExitRecord>,
+            watch::Receiver<Option<tokio::time::Instant>>,
+            Arc<Mutex<StopPhases>>,
+        ),
     ) {
+        enum PumpInput {
+            Note(IncomingNotification),
+            Mark(Mark),
+            Deadline,
+            Done,
+        }
         let mut turn: Option<String> = None;
         let mut replaying = false;
+        let mut exited = false;
+        let mut dropped_notes: u64 = 0;
         loop {
-            let (turn_id, body) = tokio::select! {
-                biased;
-                Some(note) = notes.recv() => {
+            let exit_deadline = *exit_queued.borrow();
+            let drain_expired =
+                exit_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+            let input = if exited {
+                // Once `Exited` is journaled, ignore any leftover notifications
+                // (for example, from a leaked child holding stdout open) while
+                // still draining any late `Mark::TurnEnded`.
+                marks.recv().await.map_or(PumpInput::Done, PumpInput::Mark)
+            } else if drain_expired {
+                // Exit drain budget elapsed: close `notes` so no further items
+                // can be queued, free what is already buffered, and move
+                // straight to `marks` so `Mark::Exited` cannot starve.
+                notes.close();
+                while notes.try_recv().is_ok() {
+                    dropped_notes += 1;
+                }
+                marks.recv().await.map_or(PumpInput::Done, PumpInput::Mark)
+            } else if let Some(deadline) = exit_deadline {
+                tokio::select! {
+                    biased;
+                    Some(note) = notes.recv() => PumpInput::Note(note),
+                    Some(mark) = marks.recv() => PumpInput::Mark(mark),
+                    () = tokio::time::sleep_until(deadline) => PumpInput::Deadline,
+                    else => PumpInput::Done,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    Some(note) = notes.recv() => PumpInput::Note(note),
+                    Some(mark) = marks.recv() => PumpInput::Mark(mark),
+                    else => PumpInput::Done,
+                }
+            };
+            let (turn_id, body) = match input {
+                PumpInput::Done => break,
+                PumpInput::Deadline => continue,
+                PumpInput::Note(note) => {
                     activity.touch();
                     if replaying || note.method != "session/update" {
                         continue;
@@ -2783,10 +2947,8 @@ impl Runner {
                     redactor.notification(&mut notification);
                     (turn.clone(), JournalBody::Notification { notification })
                 }
-                Some(mark) = marks.recv() => match mark {
-                    Mark::Started { base_commit } => {
-                        (None, JournalBody::Started { base_commit })
-                    }
+                PumpInput::Mark(mark) => match mark {
+                    Mark::Started { base_commit } => (None, JournalBody::Started { base_commit }),
                     Mark::TurnStarted { turn_id, ack } => {
                         turn = Some(turn_id);
                         let _ = ack.send(());
@@ -2805,7 +2967,11 @@ impl Runner {
                         }
                         continue;
                     }
-                    Mark::TurnEnded { turn_id, stop_reason, error } => {
+                    Mark::TurnEnded {
+                        turn_id,
+                        stop_reason,
+                        error,
+                    } => {
                         turn = None;
                         let error = error.map(|error| redactor.text(error));
                         (Some(turn_id), JournalBody::TurnEnded { stop_reason, error })
@@ -2850,14 +3016,16 @@ impl Runner {
                     }
                     Mark::Exited { exit_code, error } => {
                         let error = error.map(|error| redactor.text(error));
-                        (None, JournalBody::Exited {
-                            exit_code,
-                            error,
-                            failure: None,
-                        })
+                        (
+                            None,
+                            JournalBody::Exited {
+                                exit_code,
+                                error,
+                                failure: None,
+                            },
+                        )
                     }
                 },
-                else => break,
             };
             let exit = matches!(body, JournalBody::Exited { .. });
             let appended = self
@@ -2871,6 +3039,22 @@ impl Runner {
                 .await
                 .is_some();
             if exit {
+                exited = true;
+                notes.close();
+                let exit_journal_ms = {
+                    let mut phases = lock(&stop_phases);
+                    let ms = phases.exit_queued_at.map_or(0, elapsed_ms);
+                    phases.exit_journal_ms = ms;
+                    ms
+                };
+                if dropped_notes > 0 {
+                    tracing::warn!(
+                        agent = %agent_id,
+                        dropped_notes,
+                        exit_journal_ms,
+                        "node: dropped buffered notifications after exit drain bound so Exited could settle"
+                    );
+                }
                 let state = if appended {
                     ExitRecord::Journaled
                 } else {
@@ -2899,7 +3083,7 @@ impl Runner {
         if state
             .exiting
             .get(agent_id)
-            .is_some_and(|waiting| waiting.same_channel(&journaled.subscribe()))
+            .is_some_and(|(waiting, _)| waiting.same_channel(&journaled.subscribe()))
         {
             state.exiting.remove(agent_id);
         }
@@ -2974,7 +3158,10 @@ impl Runner {
         model: Option<String>,
         notes: mpsc::UnboundedSender<IncomingNotification>,
         ready: watch::Sender<Option<Arc<Ready>>>,
-        mut stop: oneshot::Receiver<()>,
+        (mut stop, exit_queued): (
+            oneshot::Receiver<()>,
+            watch::Sender<Option<tokio::time::Instant>>,
+        ),
     ) {
         let launch_started = tokio::time::Instant::now();
         let output = agent.prepared.then(|| {
@@ -3109,7 +3296,10 @@ impl Runner {
                     *lock(&agent.forge_setup) = setup;
                     Ok::<(), anyhow::Error>(())
                 };
-                Some(configured.await.map(|()| ready))
+                tokio::select! {
+                    result = configured => Some(result.map(|()| ready)),
+                    _ = &mut stop => None,
+                }
             }
             other => other,
         };
@@ -3152,7 +3342,12 @@ impl Runner {
                     None => Settled::default(),
                 };
                 if output.is_some() && !settled.stopped {
-                    unsent_submodules(&mut settled, &cwd).await;
+                    tokio::select! {
+                        () = unsent_submodules(&mut settled, &cwd) => {}
+                        _ = &mut stop => {
+                            settled.stopped = true;
+                        }
+                    }
                 }
                 tracing::info!(
                     agent = %agent.id,
@@ -3211,22 +3406,29 @@ impl Runner {
                         helper_env.extend(Self::forge_fetch_env(&agent, socket));
                     }
                     let ws_api_started = tokio::time::Instant::now();
-                    self.find_skills(&agent, &cwd).await;
-                    match workspace_api::serve(
-                        &agent.id,
-                        &agent.workspace_id,
-                        &cwd,
-                        (&agent.gates, agent.setup_view.clone()),
-                        (self.inner.head.clone(), self.push_now_for(&agent.id)),
-                        &self.inner.mcp_bridge_exe,
-                    )
-                    .await
-                    {
-                        Err(error) => Err(Some(format!(
+                    let serve_api = async {
+                        self.find_skills(&agent, &cwd).await;
+                        workspace_api::serve(
+                            &agent.id,
+                            &agent.workspace_id,
+                            &cwd,
+                            (&agent.gates, agent.setup_view.clone()),
+                            (self.inner.head.clone(), self.push_now_for(&agent.id)),
+                            &self.inner.mcp_bridge_exe,
+                        )
+                        .await
+                    };
+                    let served = tokio::select! {
+                        res = serve_api => Some(res),
+                        _ = &mut stop => None,
+                    };
+                    match served {
+                        None => Err(None),
+                        Some(Err(error)) => Err(Some(format!(
                             "{}: the workspace API server did not start: {error}",
                             codes::START
                         ))),
-                        Ok((bridge, mcp)) => {
+                        Some(Ok((bridge, mcp))) => {
                             tracing::info!(
                                 agent = %agent.id,
                                 provider = %agent.provider,
@@ -3297,7 +3499,7 @@ impl Runner {
                     // One more start for a provider that did not come up in
                     // time or exited before it was ready: a machine that has
                     // just woken is often still slow to start one.
-                    if !retried && outcome.start_may_recover() {
+                    if !retried && outcome.start_may_recover() && stop.try_recv().is_err() {
                         retried = true;
                         // Not the outcome itself: its error can echo a credential.
                         let timed_out = matches!(outcome, Outcome::StartFailed(..));
@@ -3341,16 +3543,31 @@ impl Runner {
         *lock(&agent.exit_detail) = Some(detail.clone());
         // Turns still waiting for the session see it is gone.
         drop(ready);
+        let bounds = *lock(&self.inner.stop_bounds);
         // A setup retry ends with its agent: its result is journaled before
-        // the exit record.
+        // the exit record, bounded so a hung setup retry teardown cannot stall
+        // `StopAck` past head's `stop_wait`.
+        let setup_close_started = tokio::time::Instant::now();
         if let Some(mut run) = agent.setup_view.close() {
             if let Some(stop) = run.stop.take() {
                 let _ = stop.send(());
             }
-            let _ = run.done.wait_for(|done| *done).await;
+            if tokio::time::timeout(bounds.setup_close, run.done.wait_for(|done| *done))
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    agent = %agent.id,
+                    timeout_ms = duration_ms(bounds.setup_close),
+                    "node: setup retry did not finish within stop bound; continuing exit"
+                );
+            }
         }
+        lock(&agent.stop_phases).setup_close_ms = elapsed_ms(setup_close_started);
         // Whatever the agent did is sent back before head hears it exited.
+        let push_wip_started = tokio::time::Instant::now();
         self.push_wip(&agent, Push::Exit).await;
+        lock(&agent.stop_phases).push_wip_ms = elapsed_ms(push_wip_started);
         // Start the idle clock from when the agent finishes.
         self.touch_agent_activity(agent.checkout_owner(), true);
         if let Some(home) = &agent.home {
@@ -3368,11 +3585,15 @@ impl Runner {
                 self.inner.admission.release(&agent.id);
                 // Its process is gone: its token no longer needs masking.
                 *lock(&agent.forge_lease) = None;
-                state
-                    .exiting
-                    .insert(agent.id.clone(), agent.journaled.clone());
+                state.exiting.insert(
+                    agent.id.clone(),
+                    (agent.journaled.clone(), agent.stop_phases.clone()),
+                );
             }
         }
+        let exit_queued_at = tokio::time::Instant::now();
+        lock(&agent.stop_phases).exit_queued_at = Some(exit_queued_at);
+        exit_queued.send_replace(Some(exit_queued_at + bounds.exit_journal_drain));
         let _ = agent.marks.send(Mark::Exited { exit_code, error });
     }
 
@@ -3659,7 +3880,15 @@ impl Runner {
                 Some(status) if status.state == setup::Recorded::Running => {
                     // A retry adds no excludes; the agent's files are its own.
                     if !status.retry {
-                        setup::exclude_interrupted(cwd, &agent.submodules).await;
+                        tokio::select! {
+                            () = setup::exclude_interrupted(cwd, &agent.submodules) => {}
+                            _ = &mut *stop => {
+                                return Settled {
+                                    stopped: true,
+                                    ..Settled::default()
+                                };
+                            }
+                        }
                     }
                     status.interrupted()
                 }
@@ -4098,9 +4327,12 @@ impl Runner {
         // itself: its process group, the helpers last seen as its
         // descendants (and theirs), and on Linux every process still
         // carrying this run's marker.
+        let kill_started = tokio::time::Instant::now();
+        let bounds = *lock(&self.inner.stop_bounds);
         let mut known = agent.descendants.pids();
-        known.extend(marked_processes(&agent.run_marker).await);
-        kill_tree(child, pid, &known).await;
+        known.extend(marked_processes_within(&agent.run_marker, bounds.marked_scan).await);
+        kill_tree_with(child, pid, &known, bounds.term_grace, bounds.kill_wait).await;
+        lock(&agent.stop_phases).kill_tree_ms = elapsed_ms(kill_started);
         *lock(&agent.root_pid) = None;
         outcome
     }
@@ -4757,12 +4989,13 @@ impl Runner {
         if kind == Push::Exit && self.skip_plain_exit_push(agent, final_stop, closing) {
             return;
         }
+        let plain_exit_push = lock(&self.inner.stop_bounds).plain_exit_push;
         // Once the daemon is stopping, only the agent's exit push runs: a
         // turn-end push, queued or under way, gives way to it, and the exit
         // push sends everything it would have within the shutdown budget.
         let mut shutting_down = self.inner.closing_signal.subscribe();
         let plain_deadline = (kind == Push::Exit && !final_stop && !closing)
-            .then(|| tokio::time::Instant::now() + PLAIN_EXIT_PUSH_TIMEOUT);
+            .then(|| tokio::time::Instant::now() + plain_exit_push);
         let Some((_serial, waited_for_lock)) = self
             .acquire_wip_lock(agent, kind, plain_deadline, &mut shutting_down)
             .await
@@ -4808,7 +5041,7 @@ impl Runner {
             // Head's ref update is atomic: its refs are left old or whole.
             let timeout = match kind {
                 Push::Exit if waited_for_lock => {
-                    let left = plain_deadline.map_or(PLAIN_EXIT_PUSH_TIMEOUT, |deadline| {
+                    let left = plain_deadline.map_or(plain_exit_push, |deadline| {
                         deadline.saturating_duration_since(tokio::time::Instant::now())
                     });
                     if left.is_zero() {
@@ -4817,12 +5050,25 @@ impl Runner {
                     }
                     left
                 }
-                Push::Exit => PLAIN_EXIT_PUSH_TIMEOUT,
+                Push::Exit => plain_exit_push,
                 Push::TurnEnd(_) if final_stop => FINAL_PUSH_TIMEOUT,
                 Push::TurnEnd(_) => WIP_PUSH_TIMEOUT,
             };
+            let bounded_push = async {
+                if let Some(deadline) = plain_deadline {
+                    match tokio::time::timeout_at(deadline, push(timeout)).await {
+                        Ok(result) => result,
+                        Err(_) => Err(anyhow::anyhow!(
+                            "plain exit WIP push exceeded {}ms bound",
+                            duration_ms(plain_exit_push)
+                        )),
+                    }
+                } else {
+                    push(timeout).await
+                }
+            };
             let raced = tokio::select! {
-                pushed = push(timeout) => Some(pushed),
+                pushed = bounded_push => Some(pushed),
                 Ok(_) = shutting_down.wait_for(|closing| *closing) => None,
             };
             match (raced, kind) {
@@ -5435,27 +5681,94 @@ impl Runner {
         report
     }
 
-    /// Ask the agent's provider to cancel its running turn.
-    pub(super) async fn cancel(&self, agent_id: &AgentId) {
+    /// Ask the agent's provider to cancel its running turn without blocking
+    /// the link session loop if the provider's stdin pipe is wedged.
+    pub(super) fn cancel(&self, agent_id: &AgentId) {
         let agent = lock(&self.inner.state).agents.get(agent_id).cloned();
         let Some(agent) = agent else { return };
+        let mut was_busy = false;
+        let mut cancel_seq = 0;
         agent.turn.send_modify(|state| {
             state.cancels += 1;
+            cancel_seq = state.cancels;
+            was_busy = state.busy;
             if state.busy {
                 state.cancelled = true;
             }
         });
+        let mut turn = agent.turn.subscribe();
+        let current = *turn.borrow_and_update();
+        let still_this_turn =
+            was_busy && current.busy && current.cancelled && current.cancels == cancel_seq;
         // Revoke the open turn's write fence before queuing `session/cancel`,
         // so any armed concurrent-prompt steer that has not reached stdin yet
         // is withheld instead of starting work after Stop.
         lock(&agent.steer_handoffs).revoke_cancel_fence();
+        #[cfg(test)]
+        let ready = lock(&agent.cancel_ready_override)
+            .clone()
+            .or_else(|| agent.ready.borrow().clone());
+        #[cfg(not(test))]
         let ready = agent.ready.borrow().clone();
         if let Some(ready) = ready {
-            if let Err(error) =
-                intent_acp::session::cancel(&ready.connection, &ready.session_id).await
-            {
-                let error = agent.redactor.text(error.to_string());
-                tracing::info!(agent = %agent_id, %error, "node: cancel was not delivered");
+            match intent_acp::session::try_cancel(&ready.connection, &ready.session_id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if !still_this_turn {
+                        tracing::debug!(
+                            agent = %agent_id,
+                            "node: provider stdin queue full during idle cancel; skipping async cancel"
+                        );
+                        return;
+                    }
+                    // The provider's bounded stdin writer queue is full (for
+                    // example, a wedged provider stopped reading stdin). Never
+                    // hold `link_gate` or stall `serve_link` waiting for room,
+                    // or a subsequent `LinkFrame::Stop` cannot be admitted to
+                    // kill the wedged process. Bound the fallback to this turn:
+                    // any `turn` transition (turn end, a new turn starting, or
+                    // a newer cancel) aborts delivery so a stale session-scoped
+                    // cancel cannot hit a subsequent turn.
+                    let agent_id = agent_id.clone();
+                    let redactor = agent.redactor.clone();
+                    tracing::warn!(
+                        agent = %agent_id,
+                        "node: provider stdin queue full during cancel; delivering asynchronously"
+                    );
+                    // caller-binding: allow — bounded async cancel delivery when provider stdin queue is full
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            biased;
+                            _ = turn.changed() => {
+                                tracing::debug!(
+                                    agent = %agent_id,
+                                    "node: turn state changed before async cancel could be queued; dropping stale cancel"
+                                );
+                            }
+                            result = tokio::time::timeout(
+                                CANCEL_NOTIFY_TIMEOUT,
+                                intent_acp::session::cancel(&ready.connection, &ready.session_id),
+                            ) => match result {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    let error = redactor.text(error.to_string());
+                                    tracing::info!(agent = %agent_id, %error, "node: async cancel was not delivered");
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        agent = %agent_id,
+                                        timeout_ms = duration_ms(CANCEL_NOTIFY_TIMEOUT),
+                                        "node: timed out delivering cancel to wedged provider stdin"
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }
+                Err(error) => {
+                    let error = agent.redactor.text(error.to_string());
+                    tracing::info!(agent = %agent_id, %error, "node: cancel was not delivered");
+                }
             }
         }
     }
@@ -5483,6 +5796,8 @@ impl Runner {
     /// backend's idle reap or an eviction, and a run's exit wakes the agent
     /// again. A final stop, a sharer stop and shutdown end them first.
     pub(super) fn stop(&self, agent_id: &AgentId) -> StopWait {
+        let started_at = tokio::time::Instant::now();
+        let slow_warn = lock(&self.inner.stop_bounds).slow_stop_warn;
         let state = lock(&self.inner.state);
         if let Some(agent) = state.agents.get(agent_id).cloned() {
             drop(state);
@@ -5491,14 +5806,24 @@ impl Runner {
                 let _ = stop.send(());
             }
             return StopWait::Pending {
+                agent_id: agent_id.clone(),
                 outcome: StopOutcome::Stopped,
                 journaled: agent.journaled.clone(),
+                stop_phases: agent.stop_phases.clone(),
+                started_at,
+                slow_warn,
+                final_stop: Some(agent.final_stop.clone()),
             };
         }
         match state.exiting.get(agent_id) {
-            Some(journaled) => StopWait::Pending {
+            Some((journaled, stop_phases)) => StopWait::Pending {
+                agent_id: agent_id.clone(),
                 outcome: StopOutcome::NotRunning,
                 journaled: journaled.clone(),
+                stop_phases: stop_phases.clone(),
+                started_at,
+                slow_warn,
+                final_stop: None,
             },
             None => StopWait::NotRunning,
         }
@@ -6075,35 +6400,57 @@ async fn run_turn(
     }
 }
 
-/// The pids of processes whose environment carries `RUN_MARKER_ENV=marker`.
-/// Linux only (`/proc/<pid>/environ`, readable for the node's own user's
-/// processes); elsewhere, and for a helper that clears its environment,
-/// only the descendant snapshots find escaped helpers. A recycled pid
-/// cannot carry the marker of an earlier run.
+/// The pids of processes whose environment carries `RUN_MARKER_ENV=marker`,
+/// bounded by `timeout` so a stalled `/proc/<pid>/environ` read on another
+/// process cannot wedge teardown. Linux only (`/proc/<pid>/environ`, readable
+/// for the node's own user's processes); elsewhere, and for a helper that
+/// clears its environment, only the descendant snapshots find escaped helpers.
+/// A recycled pid cannot carry the marker of an earlier run.
 #[cfg_attr(not(target_os = "linux"), expect(clippy::unused_async))] // only the linux arm awaits
-async fn marked_processes(marker: &str) -> Vec<i32> {
+async fn marked_processes_within(marker: &str, timeout: Duration) -> Vec<i32> {
     #[cfg(target_os = "linux")]
     {
         let needle = format!("{RUN_MARKER_ENV}={marker}").into_bytes();
-        tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + timeout;
+        let scan = tokio::task::spawn_blocking(move || {
             let Ok(entries) = std::fs::read_dir("/proc") else {
                 return Vec::new();
             };
-            entries
-                .filter_map(Result::ok)
-                .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
-                .filter(|pid| {
-                    std::fs::read(format!("/proc/{pid}/environ"))
-                        .is_ok_and(|env| env.split(|b| *b == 0).any(|var| var == needle))
-                })
-                .collect()
-        })
-        .await
-        .unwrap_or_default()
+            let mut found = Vec::new();
+            for entry in entries.filter_map(Result::ok) {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<i32>().ok())
+                else {
+                    continue;
+                };
+                if std::fs::read(format!("/proc/{pid}/environ"))
+                    .is_ok_and(|env| env.split(|b| *b == 0).any(|var| var == needle))
+                {
+                    found.push(pid);
+                }
+            }
+            found
+        });
+        match tokio::time::timeout(timeout, scan).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(_)) => Vec::new(),
+            Err(_) => {
+                tracing::warn!(
+                    timeout_ms = duration_ms(timeout),
+                    "node: /proc run-marker scan timed out during teardown; continuing"
+                );
+                Vec::new()
+            }
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = marker;
+        let _ = (marker, timeout);
         Vec::new()
     }
 }
@@ -6137,12 +6484,23 @@ async fn marked_processes(marker: &str) -> Vec<i32> {
 /// worse than leaving a helper behind. Like every pid-based sweep, a pid
 /// reused in the instant between a snapshot and the signal could also be
 /// signalled; the sweep skips the node's own process group.
-async fn kill_tree(mut child: Child, spawn_pid: Option<u32>, known: &[i32]) {
+async fn kill_tree_with(
+    mut child: Child,
+    spawn_pid: Option<u32>,
+    known: &[i32],
+    term_grace: Duration,
+    kill_wait: Duration,
+) {
     use nix::sys::signal::{killpg, Signal};
     use nix::unistd::Pid;
     let Some(pid) = child.id().or(spawn_pid) else {
         let _ = child.start_kill();
-        let _ = child.wait().await;
+        if tokio::time::timeout(kill_wait, child.wait()).await.is_err() {
+            tracing::warn!(
+                kill_wait_ms = duration_ms(kill_wait),
+                "node: provider child did not exit after SIGKILL; continuing teardown"
+            );
+        }
         intent_acp::sweep_escaped_descendants(known).await;
         return;
     };
@@ -6154,9 +6512,25 @@ async fn kill_tree(mut child: Child, spawn_pid: Option<u32>, known: &[i32]) {
     descendants.dedup();
     let group = Pid::from_raw(pid.cast_signed());
     let _ = killpg(group, Signal::SIGTERM);
-    let _ = tokio::time::timeout(TERM_GRACE, child.wait()).await;
-    let _ = killpg(group, Signal::SIGKILL);
-    let _ = child.wait().await;
+    if tokio::time::timeout(term_grace, child.wait())
+        .await
+        .is_err()
+    {
+        let _ = killpg(group, Signal::SIGKILL);
+        // Also signal the direct child pid in case it left its initial process
+        // group (e.g. via setsid/setpgid), where killpg(group) returns ESRCH.
+        let _ = child.start_kill();
+        if tokio::time::timeout(kill_wait, child.wait()).await.is_err() {
+            tracing::warn!(
+                pid,
+                kill_wait_ms = duration_ms(kill_wait),
+                "node: provider child did not exit after SIGKILL; continuing teardown"
+            );
+        }
+    } else {
+        // Child exited during SIGTERM grace; still SIGKILL any stragglers in its group.
+        let _ = killpg(group, Signal::SIGKILL);
+    }
     intent_acp::sweep_escaped_descendants(&descendants).await;
 }
 
