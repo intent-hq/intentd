@@ -760,7 +760,11 @@ async fn browser_client_target_names_an_offline_claimed_tab_host_over_wss() {
         json!({ "browserClient": {
             "source": "default",
             "resolved": null,
-            "target": { "clientId": "desktop-a", "via": "tabs" }
+            "target": {
+                "clientId": "desktop-a",
+                "via": "tabs",
+                "name": "Intent Desktop @ desktop-a"
+            }
         } }),
         "{res}"
     );
@@ -776,6 +780,7 @@ async fn browser_client_target_names_an_offline_claimed_tab_host_over_wss() {
         res["result"],
         json!({ "browserClient": {
             "clientId": "desktop-b",
+            "name": "Intent Desktop @ desktop-b",
             "source": "workspace",
             "resolved": { "clientId": "desktop-b", "name": "Intent Desktop @ desktop-b" }
         } }),
@@ -794,7 +799,11 @@ async fn browser_client_target_names_an_offline_claimed_tab_host_over_wss() {
         json!({ "browserClient": {
             "source": "default",
             "resolved": { "clientId": "desktop-b", "name": "Intent Desktop @ desktop-b" },
-            "target": { "clientId": "desktop-b", "via": "tabs" }
+            "target": {
+                "clientId": "desktop-b",
+                "via": "tabs",
+                "name": "Intent Desktop @ desktop-b"
+            }
         } }),
         "a clear reports the re-homed claimed-tab route: {res}"
     );

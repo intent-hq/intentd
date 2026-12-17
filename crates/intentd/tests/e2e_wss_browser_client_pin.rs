@@ -477,7 +477,13 @@ async fn workspace_browser_client_pin_rpcs_over_secure_wss() {
         got["result"],
         json!({ "browserClient": {
             "source": "default",
-            "resolved": { "clientId": "desktop-a", "name": "Intent Desktop @ desktop-a" }
+            "resolved": {
+                "clientId": "desktop-a",
+                "name": "Intent Desktop @ desktop-a",
+                "hostname": "desktop-a.local",
+                "prettyHostname": "desktop-a (pretty)",
+                "deviceKind": "laptop"
+            }
         } }),
         "{got}"
     );
@@ -502,8 +508,18 @@ async fn workspace_browser_client_pin_rpcs_over_secure_wss() {
     .await;
     let pinned_state = json!({
         "clientId": "desktop-b",
+        "name": "Intent Desktop @ desktop-b",
+        "hostname": "desktop-b.local",
+        "prettyHostname": "desktop-b (pretty)",
+        "deviceKind": "laptop",
         "source": "workspace",
-        "resolved": { "clientId": "desktop-b", "name": "Intent Desktop @ desktop-b" }
+        "resolved": {
+            "clientId": "desktop-b",
+            "name": "Intent Desktop @ desktop-b",
+            "hostname": "desktop-b.local",
+            "prettyHostname": "desktop-b (pretty)",
+            "deviceKind": "laptop"
+        }
     });
     assert_eq!(
         set["result"],
@@ -665,7 +681,15 @@ async fn workspace_browser_client_pin_rpcs_over_secure_wss() {
     .await;
     assert_eq!(
         got["result"]["browserClient"],
-        json!({ "clientId": "desktop-b", "source": "workspace", "resolved": null }),
+        json!({
+            "clientId": "desktop-b",
+            "name": "Intent Desktop @ desktop-b",
+            "hostname": "desktop-b.local",
+            "prettyHostname": "desktop-b (pretty)",
+            "deviceKind": "laptop",
+            "source": "workspace",
+            "resolved": null
+        }),
         "{got}"
     );
     let listed = wss_rpc(&mut a, 18, "client.list", json!({})).await;
@@ -689,7 +713,13 @@ async fn workspace_browser_client_pin_rpcs_over_secure_wss() {
         cleared["result"],
         json!({ "browserClient": {
             "source": "default",
-            "resolved": { "clientId": "desktop-a", "name": "Intent Desktop @ desktop-a" }
+            "resolved": {
+                "clientId": "desktop-a",
+                "name": "Intent Desktop @ desktop-a",
+                "hostname": "desktop-a.local",
+                "prettyHostname": "desktop-a (pretty)",
+                "deviceKind": "laptop"
+            }
         } }),
         "{cleared}"
     );

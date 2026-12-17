@@ -6668,10 +6668,17 @@ impl Services {
             self.store.workspace_browser_client(id).await?;
         }
         let (target, via) = self.browser_client_route(id).await?;
-        let resolved = self
+        let mut resolved = self
             .reverse_dispatch
             .as_ref()
             .and_then(|d| d.resolve(&target).ok());
+        if let Some(r) = resolved.as_mut() {
+            if r.host.is_empty() {
+                if let Ok(Some(persisted)) = self.store.get_client(&r.client_id).await {
+                    r.host = persisted.host;
+                }
+            }
+        }
         // The focus preference names its client only once it resolves to
         // one of the focused clients (not the first-connected fallback).
         let focused = match (&target, &resolved) {
@@ -6682,7 +6689,23 @@ impl Services {
             }
             _ => None,
         };
-        let resolved = resolved.map_or(serde_json::Value::Null, |r| {
+        let insert_identity = |map: &mut serde_json::Map<String, serde_json::Value>,
+                               name: Option<&str>,
+                               host: &intent_core::ClientHostInfo| {
+            if let Some(name) = name {
+                map.insert("name".into(), name.into());
+            }
+            if let Some(hostname) = host.hostname.as_deref() {
+                map.insert("hostname".into(), hostname.into());
+            }
+            if let Some(pretty) = host.pretty_hostname.as_deref() {
+                map.insert("prettyHostname".into(), pretty.into());
+            }
+            if let Some(kind) = host.device_kind.as_deref() {
+                map.insert("deviceKind".into(), kind.into());
+            }
+        };
+        let resolved_json = resolved.as_ref().map_or(serde_json::Value::Null, |r| {
             serde_json::to_value(r).unwrap_or(serde_json::Value::Null)
         });
         let mut out = serde_json::Map::new();
@@ -6690,22 +6713,32 @@ impl Services {
             intent_core::ReverseTarget::Pinned(client_id) => {
                 out.insert("clientId".into(), client_id.as_str().into());
                 out.insert("source".into(), "workspace".into());
+                if let Some(r) = resolved.as_ref().filter(|r| &r.client_id == client_id) {
+                    insert_identity(&mut out, r.name.as_deref(), &r.host);
+                } else if let Ok(Some(persisted)) = self.store.get_client(client_id).await {
+                    insert_identity(&mut out, persisted.name.as_deref(), &persisted.host);
+                }
             }
             _ => {
                 out.insert("source".into(), "default".into());
             }
         }
-        out.insert("resolved".into(), resolved);
+        out.insert("resolved".into(), resolved_json);
         // Every specific-client rule other than the pin reports its client.
         let routed = match &target {
             intent_core::ReverseTarget::Client(client_id) => Some(client_id.clone()),
             _ => focused,
         };
         if let Some(client_id) = routed {
-            out.insert(
-                "target".into(),
-                serde_json::json!({ "clientId": client_id.as_str(), "via": via }),
-            );
+            let mut target_obj = serde_json::Map::new();
+            target_obj.insert("clientId".into(), client_id.as_str().into());
+            target_obj.insert("via".into(), via.into());
+            if let Some(r) = resolved.as_ref().filter(|r| r.client_id == client_id) {
+                insert_identity(&mut target_obj, r.name.as_deref(), &r.host);
+            } else if let Ok(Some(persisted)) = self.store.get_client(&client_id).await {
+                insert_identity(&mut target_obj, persisted.name.as_deref(), &persisted.host);
+            }
+            out.insert("target".into(), serde_json::Value::Object(target_obj));
         }
         Ok(serde_json::Value::Object(out))
     }

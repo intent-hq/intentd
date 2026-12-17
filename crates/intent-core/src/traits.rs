@@ -11056,6 +11056,8 @@ pub struct ResolvedClient {
     pub client_id: ClientId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(flatten, default)]
+    pub host: ClientHostInfo,
 }
 
 /// One logical client as reported by `client.list` (REV-2): every live
