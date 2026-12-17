@@ -196,6 +196,7 @@ pub fn ls_remote_objects_blocking(url: &str, token: Option<&str>) -> Result<Vec<
 /// deadline kill.
 fn run_ls_remote(args: &[&str], token: Option<&str>) -> Result<String> {
     let mut cmd = Command::new("git");
+    crate::apply_enhanced_git_path(&mut cmd);
     // Offer the resolved token as an extra github.com-scoped credential
     // helper, appended after any configured helpers (see `crate::auth`). The
     // helper reads the secret from the environment — argv carries no token.

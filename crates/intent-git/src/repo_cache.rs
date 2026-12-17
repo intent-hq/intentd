@@ -1782,6 +1782,7 @@ fn run_git_os(
 /// attribution read git's English text, so messages are never localized.
 fn cache_git_command(dir: &Path, token: Option<&str>) -> Command {
     let mut cmd = Command::new("git");
+    crate::apply_enhanced_git_path(&mut cmd);
     cmd.arg("-C").arg(dir).env("LC_ALL", "C");
     // Offer the resolved token as an extra github.com-scoped credential
     // helper, appended after any configured helpers (see `crate::auth`). The
@@ -2036,6 +2037,19 @@ mod tests {
             .find(|(k, _)| k.to_str() == Some("LC_ALL"))
             .and_then(|(_, v)| v);
         assert_eq!(lc_all, Some(std::ffi::OsStr::new("C")));
+    }
+
+    /// Repo-cache clones and refreshes must see helpers such as `git-lfs`
+    /// installed in Homebrew or login-shell directories even when `intentd`
+    /// inherits a minimal GUI/service `PATH`.
+    #[test]
+    fn cache_git_command_enriches_path() {
+        let cmd = cache_git_command(Path::new("cache-dir"), None);
+        let path = cmd
+            .get_envs()
+            .find(|(k, _)| k.to_str() == Some("PATH"))
+            .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string));
+        assert_eq!(path, crate::enhanced_git_path());
     }
 
     /// Fixture superproject with one submodule at `sub/` (child committed at

@@ -300,6 +300,7 @@ struct GitRead<'a> {
 impl GitRead<'_> {
     fn run(&self, args: &[&str], allow_absent: bool) -> Result<String> {
         let mut command = Command::new("git");
+        intent_git::apply_enhanced_git_path(&mut command);
         command.arg("-C").arg(self.path).args(args);
         // A caller's cwd/GIT_DIR must never redirect an admitted root read.
         for key in [

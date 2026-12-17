@@ -443,6 +443,7 @@ impl GitService {
 /// services on protocol v0, where upload-pack serves only advertised tips.
 fn sanitized_git() -> Command {
     let mut command = Command::new("git");
+    crate::apply_enhanced_git_path_tokio(&mut command);
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
             command.env_remove(key);
@@ -1225,11 +1226,12 @@ impl NodeGit {
 
     fn command(&self, dir: &Path) -> Command {
         let mut command = sanitized_git();
-        let existing = std::env::var_os("PATH").unwrap_or_default();
-        let path = std::env::join_paths(
-            std::iter::once(self.helper_dir.clone()).chain(std::env::split_paths(&existing)),
+        let path = crate::join_enhanced_path(
+            std::iter::once(self.helper_dir.clone())
+                .chain(intent_core::path_utils::enhanced_path_dirs())
+                .collect(),
         )
-        .unwrap_or_else(|_| OsString::from(self.helper_dir.as_os_str()));
+        .unwrap_or_else(|| OsString::from(self.helper_dir.as_os_str()));
         command
             .env("PATH", path)
             .env(SOCKET_ENV, &self.socket)
