@@ -1269,6 +1269,7 @@ fn golden_setup_notice_bytes_and_envelope_slot() {
         stdin_context: Some("ctx"),
         naming_nudge: None,
         lineage_note: None,
+        sender_machine_hint: None,
         role_reminder: None,
         conversation_goal: None,
         body: "hello",

@@ -188,17 +188,41 @@ impl Harness for V3_17 {
         ))
     }
 
+    fn sender_machine_hint(
+        &self,
+        current_device: &str,
+        previous_device: Option<&str>,
+    ) -> Option<String> {
+        let current = super::v1::single_line_name(Some(current_device))?;
+        let previous = previous_device.and_then(|prev| super::v1::single_line_name(Some(prev)));
+        Some(match previous {
+            Some(prev) => format!(
+                "[System: The user switched devices and is now messaging from {current} \
+                 (previously {prev}).]"
+            ),
+            None => format!("[System: The user is messaging from {current}.]"),
+        })
+    }
+
     fn compose_turn_prompt(&self, params: &TurnEnvelopeParams<'_>) -> String {
-        // The lineage note sits with the naming nudge, outside the goal and
-        // role reminder.
-        if let Some(note) = params.lineage_note {
-            let merged = match params.naming_nudge {
-                Some(nudge) => format!("{note}\n\n{nudge}"),
-                None => note.to_string(),
-            };
+        // The lineage note and sender-machine hint sit with the naming nudge,
+        // outside the goal and role reminder.
+        if params.lineage_note.is_some() || params.sender_machine_hint.is_some() {
+            let mut parts = Vec::with_capacity(3);
+            if let Some(note) = params.lineage_note {
+                parts.push(note);
+            }
+            if let Some(hint) = params.sender_machine_hint {
+                parts.push(hint);
+            }
+            if let Some(nudge) = params.naming_nudge {
+                parts.push(nudge);
+            }
+            let merged = parts.join("\n\n");
             return self.compose_turn_prompt(&TurnEnvelopeParams {
                 naming_nudge: Some(&merged),
                 lineage_note: None,
+                sender_machine_hint: None,
                 ..*params
             });
         }
@@ -502,6 +526,7 @@ mod tests {
             stdin_context: Some("ctx"),
             naming_nudge: Some("[NUDGE]"),
             lineage_note: None,
+            sender_machine_hint: None,
             role_reminder,
             conversation_goal,
             body,
@@ -536,6 +561,43 @@ mod tests {
         );
         p.naming_nudge = None;
         assert!(V3_17.compose_turn_prompt(&p).contains("[LINEAGE]"));
+    }
+
+    #[test]
+    fn sender_machine_hint_formats_initial_and_switched_devices_on_one_line() {
+        let initial = V3_17
+            .sender_machine_hint("Clement's MacBook Pro (laptop)", None)
+            .expect("initial hint");
+        assert_eq!(
+            initial,
+            "[System: The user is messaging from Clement's MacBook Pro (laptop).]"
+        );
+        let switched = V3_17
+            .sender_machine_hint("a mobile phone", Some("Clement's MacBook Pro (laptop)"))
+            .expect("switched hint");
+        assert_eq!(
+            switched,
+            "[System: The user switched devices and is now messaging from a mobile phone \
+             (previously Clement's MacBook Pro (laptop)).]"
+        );
+        assert!(V3_17.sender_machine_hint("  \n\t ", None).is_none());
+    }
+
+    #[test]
+    fn sender_machine_hint_sits_with_envelope_notes_before_body() {
+        let mut p = params(Some("[ROLE]"), None, "BODY");
+        p.lineage_note = Some("[LINEAGE]");
+        p.sender_machine_hint = Some("[SENDER]");
+        let out = V3_17.compose_turn_prompt(&p);
+        let lineage = out.find("[LINEAGE]").expect("lineage");
+        let sender = out.find("[SENDER]").expect("sender");
+        let nudge = out.find("[NUDGE]").expect("nudge");
+        let role = out.find("[ROLE]").expect("role");
+        let body = out.find("BODY").expect("body");
+        assert!(
+            lineage < sender && sender < nudge && nudge < role && role < body,
+            "{out}"
+        );
     }
 
     #[test]

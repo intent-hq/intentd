@@ -121,6 +121,11 @@ pub(crate) struct TurnEnvelopeParams<'a> {
     /// rendered by [`Harness::lineage_note`]: names the parent on the
     /// agent's first turn. Composed next to the naming nudge.
     pub lineage_note: Option<&'a str>,
+    /// Ephemeral sender-machine hint rendered by
+    /// [`Harness::sender_machine_hint`]: names the machine or mobile device
+    /// the user is messaging from in remote/orchestrator mode. Sent once at
+    /// chat start and whenever the user switches devices.
+    pub sender_machine_hint: Option<&'a str>,
     /// Per-turn `[Role Reminder: …]` prefix (specialist agents only).
     pub role_reminder: Option<&'a str>,
     /// Per-turn conversation goal block (PROTOCOL §5.5 "Conversation
@@ -244,6 +249,19 @@ pub(crate) trait Harness: Send + Sync {
     /// [`latest`], so pinned sessions still receive it.
     fn lineage_note(&self, parent_id: &str, parent_title: &str) -> Option<String> {
         let _ = (parent_id, parent_title);
+        None
+    }
+    /// Ephemeral turn-envelope hint naming the machine or mobile device the
+    /// user is messaging from in remote/orchestrator mode. Sent once when the
+    /// chat starts (`previous_device: None`) and again whenever the user
+    /// switches devices (`previous_device: Some(...)`). `None` on harnesses
+    /// older than 3.17; the turn envelope renders it with [`latest`].
+    fn sender_machine_hint(
+        &self,
+        current_device: &str,
+        previous_device: Option<&str>,
+    ) -> Option<String> {
+        let _ = (current_device, previous_device);
         None
     }
     /// Reminder turn for a delegated agent that ended its turn while

@@ -137,6 +137,34 @@ async fn browser_sender_queue_acceptance_is_durable_ordered_and_retry_safe() {
             .await
             .unwrap();
             assert_eq!(svc.store.latest_browser_sender(&agent).await.unwrap(), None);
+            assert_eq!(
+                svc.store
+                    .browser_sender_for_submissions(&agent, &["unknown".into()])
+                    .await
+                    .unwrap(),
+                Some(None)
+            );
+            assert_eq!(
+                svc.store
+                    .browser_sender_for_submissions(&agent, &["old".into()])
+                    .await
+                    .unwrap(),
+                Some(Some(ClientId::from("desktop")))
+            );
+            assert_eq!(
+                svc.store
+                    .browser_sender_for_submissions(&agent, &["old".into(), "new".into()])
+                    .await
+                    .unwrap(),
+                Some(Some(ClientId::from("phone")))
+            );
+            assert_eq!(
+                svc.store
+                    .browser_sender_for_submissions(&agent, &["missing".into()])
+                    .await
+                    .unwrap(),
+                None
+            );
         },
     )
     .await;

@@ -23194,10 +23194,33 @@ impl Services {
         Ok(count)
     }
 
+    pub(crate) fn record_client_remote_transport(
+        &self,
+        client_id: &intent_core::ClientId,
+        is_remote: bool,
+    ) {
+        if let Ok(mut map) = self.client_remote_transport.lock() {
+            map.insert(client_id.clone(), is_remote);
+        }
+    }
+
+    pub(crate) fn is_client_remote_transport(&self, client_id: &intent_core::ClientId) -> bool {
+        self.client_remote_transport
+            .lock()
+            .ok()
+            .and_then(|map| map.get(client_id).copied())
+            .unwrap_or(false)
+    }
+
     pub(crate) async fn persist_browser_sender(&self, agent_id: &AgentId) {
         if let Some((submission, received_order, client)) =
             intent_core::browser_message::accepted_browser_message(agent_id)
         {
+            if let Some(client_id) = client.as_ref() {
+                let is_remote = intent_core::browser_message::current_ingress()
+                    .is_some_and(|ingress| ingress.is_remote_transport);
+                self.record_client_remote_transport(client_id, is_remote);
+            }
             if let Err(error) = self
                 .store
                 .record_browser_sender(agent_id, &submission, &received_order, client.as_ref())

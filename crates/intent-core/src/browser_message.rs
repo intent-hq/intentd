@@ -13,6 +13,7 @@ use crate::{AgentId, Caller, ClientId};
 
 pub struct BrowserMessageIngress {
     pub client_id: Option<ClientId>,
+    pub is_remote_transport: bool,
     pub received_order: String,
     accepted: Mutex<HashMap<AgentId, String>>,
 }
@@ -20,8 +21,14 @@ pub struct BrowserMessageIngress {
 impl BrowserMessageIngress {
     #[must_use]
     pub fn new(client_id: Option<ClientId>) -> Self {
+        Self::with_remote_transport(client_id, false)
+    }
+
+    #[must_use]
+    pub fn with_remote_transport(client_id: Option<ClientId>, is_remote_transport: bool) -> Self {
         Self {
             client_id,
+            is_remote_transport,
             received_order: uuid::Uuid::now_v7().to_string(),
             accepted: Mutex::new(HashMap::new()),
         }

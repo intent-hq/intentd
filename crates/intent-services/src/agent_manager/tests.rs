@@ -33811,4 +33811,222 @@ async fn local_antigravity_attempt_error_revokes_cancel_fence_before_retry_and_f
     );
 }
 
+/// Regression: if a concurrent-prompt steer from a switched device is withheld
+/// by the turn's cancel fence before writing `session/prompt`, the prior
+/// `lastSenderMachineHint` must remain intact so the next ordinary message
+/// from that same device still emits the device-switch hint.
+#[tokio::test]
+async fn withheld_concurrent_steer_preserves_sender_machine_hint_for_next_turn() {
+    use intent_core::browser_message::{with_browser_message_ingress, BrowserMessageIngress};
+    use intent_core::{ClientHostInfo, ClientId};
+
+    let (_tmp, mgr, bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
+    let script = mock_agent_script();
+    let _env = EnvGuard::set_all(&[("MOCK_AGENT_SCRIPT_PATH", script.as_str())]);
+    let (ws, id) = (
+        WorkspaceId::from("ws-local-agy-hint-fence"),
+        AgentId::from("a-local-agy-hint-fence"),
+    );
+    let (_mock, mut prompts, mut cancels, _fail_parked) =
+        setup_local_antigravity_agent(&mgr, &ws, &id, "acp-local-agy-hint-fence").await;
+
+    let desktop = ClientId::from("desktop-mbp");
+    let phone = ClientId::from("ios-phone");
+    mgr.services
+        .store
+        .upsert_client(
+            &desktop,
+            Some("Intent Desktop"),
+            None,
+            &ClientHostInfo {
+                hostname: Some("mbp.local".into()),
+                pretty_hostname: Some("Clement's MacBook Pro".into()),
+                device_kind: Some("laptop".into()),
+            },
+        )
+        .await
+        .unwrap();
+    mgr.services
+        .store
+        .upsert_client(
+            &phone,
+            Some("Intent"),
+            None,
+            &ClientHostInfo {
+                pretty_hostname: Some("Clement's iPhone".into()),
+                device_kind: Some("phone".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut sub = bus.subscribe(SubscriptionFilter::default());
+    let first = intent_core::with_caller(
+        intent_core::Caller::Wire {
+            principal_id: intent_core::PrincipalId::from("owner"),
+            host_role: intent_core::HostRole::Owner,
+        },
+        with_browser_message_ingress(
+            Some(BrowserMessageIngress::with_remote_transport(
+                Some(desktop.clone()),
+                true,
+            )),
+            mgr.send_message(
+                id.clone(),
+                ws.clone(),
+                "BLOCK first from desktop".into(),
+                None,
+                super::TurnOptions::default(),
+            ),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first["queued"], json!(false), "{first}");
+
+    let first_prompt = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        prompts.recv(),
+    )
+    .await
+    .expect("first prompt arrived")
+    .expect("prompt channel open");
+    assert!(
+        first_prompt.contains(
+            "[System: The user is messaging from Clement's MacBook Pro (laptop, hostname: mbp.local).]"
+        ),
+        "first prompt should announce desktop: {first_prompt}"
+    );
+
+    let mut saw_activity = false;
+    while !saw_activity {
+        let batch = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            sub.recv(),
+        )
+        .await
+        .expect("activity event arrived")
+        .expect("bus open");
+        saw_activity = batch.iter().any(|e| {
+            e.event_type == intent_core::events::AGENT_STREAM_ACTIVITY
+                && e.data["agentId"] == json!(id.0)
+        });
+    }
+
+    // Pause the concurrent steer task from the phone, then interrupt so the
+    // cancel fence withholds the prompt before delivery.
+    let (pause, mut outcomes) = mgr.arm_concurrent_steer_write_pause();
+    let steered = intent_core::with_caller(
+        intent_core::Caller::Wire {
+            principal_id: intent_core::PrincipalId::from("owner"),
+            host_role: intent_core::HostRole::Owner,
+        },
+        with_browser_message_ingress(
+            Some(BrowserMessageIngress::with_remote_transport(
+                Some(phone.clone()),
+                true,
+            )),
+            mgr.steer_send_message(
+                id.clone(),
+                ws.clone(),
+                "MUST_NOT_RUN_FROM_PHONE".into(),
+                None,
+                super::TurnOptions::default(),
+            ),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(steered["queued"], json!(false), "{steered}");
+    pause.wait_reached().await;
+
+    assert!(mgr.interrupt(&id).await);
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        cancels.recv(),
+    )
+    .await
+    .expect("session/cancel arrived")
+    .expect("cancel channel open");
+
+    pause.release();
+    let steer_outcome = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        outcomes.recv(),
+    )
+    .await
+    .expect("withheld steer task completed")
+    .expect("outcomes channel open")
+    .expect("withheld prompt resolves Ok(Cancelled)");
+    assert_eq!(
+        steer_outcome.stop_reason,
+        intent_acp::session::StopReason::Cancelled
+    );
+    assert!(
+        prompts.try_recv().is_err(),
+        "withheld steer must never send a session/prompt to the provider"
+    );
+    mgr.clear_concurrent_steer_write_pause();
+
+    // The persisted lastSenderMachineHint must still point to the desktop.
+    let summary = mgr
+        .services
+        .store
+        .get_agent_session_summary(&id)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get(intent_core::LAST_SENDER_MACHINE_HINT_KEY))
+            .and_then(|v| v.get("clientId"))
+            .and_then(Value::as_str),
+        Some(desktop.as_str()),
+        "withheld steer must not overwrite lastSenderMachineHint: {:?}",
+        summary.metadata
+    );
+
+    // An ordinary follow-up message from the same phone must still emit the
+    // switch hint from desktop -> phone.
+    let follow_up = intent_core::with_caller(
+        intent_core::Caller::Wire {
+            principal_id: intent_core::PrincipalId::from("owner"),
+            host_role: intent_core::HostRole::Owner,
+        },
+        with_browser_message_ingress(
+            Some(BrowserMessageIngress::with_remote_transport(
+                Some(phone.clone()),
+                true,
+            )),
+            mgr.send_message(
+                id.clone(),
+                ws.clone(),
+                "ordinary message from phone".into(),
+                None,
+                super::TurnOptions::default(),
+            ),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(follow_up["queued"], json!(false), "{follow_up}");
+    let next_prompt = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        prompts.recv(),
+    )
+    .await
+    .expect("follow-up prompt arrived")
+    .expect("prompt channel open");
+    assert!(
+        next_prompt.contains(
+            "[System: The user switched devices and is now messaging from Clement's iPhone \
+             (mobile phone) (previously Clement's MacBook Pro (laptop, hostname: mbp.local)).]"
+        ),
+        "follow-up from phone must still announce device switch: {next_prompt}"
+    );
+}
+
 mod pending_delete_sweep;
