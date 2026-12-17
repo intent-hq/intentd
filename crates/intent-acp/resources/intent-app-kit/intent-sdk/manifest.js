@@ -90,7 +90,7 @@ function bundlePath(v, field, ext, extName, files) {
         throw new Invalid(field, `no file "${p}" in the bundle`);
     return p;
 }
-function normalize(doc, files, privileged) {
+function normalize(doc, files, privileged, workspaceRead) {
     if (!isObject(doc))
         throw new Invalid("", "manifest must be a JSON object");
     checkKeys(doc, TOP_KEYS, []);
@@ -154,6 +154,9 @@ function normalize(doc, files, privileged) {
     }
     features.forEach((f, i) => {
         const field = pointer("permissions", "features", i);
+        if (!workspaceRead && f === "workspaceRead") {
+            throw new Invalid(field, `feature "${f}" needs a daemon with intentAppsWorkspaceRead`);
+        }
         if (!privileged && PRIVILEGED_FEATURES.includes(f)) {
             throw new Invalid(field, `feature "${f}" needs a daemon with intentAppsPrivileged`);
         }
@@ -273,7 +276,7 @@ export function validateManifest(input, opts = {}) {
     const files = opts.files === undefined ? null : new Set(opts.files);
     let manifest;
     try {
-        manifest = normalize(doc, files, opts.privileged ?? true);
+        manifest = normalize(doc, files, opts.privileged ?? true, opts.workspaceRead ?? true);
     }
     catch (e) {
         if (e instanceof Invalid) {
