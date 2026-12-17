@@ -110,6 +110,7 @@ pub(crate) fn strip_internal_metadata(session: &mut AgentSession) {
         metadata.remove(intent_store::MANUAL_CHOICE_METADATA_KEY);
         metadata.remove(intent_store::CREATED_BY_PRINCIPAL_METADATA_KEY);
         metadata.remove(intent_store::ANTIGRAVITY_WORKSPACE_API_REF_PENDING_METADATA_KEY);
+        metadata.remove(intent_core::LAST_SENDER_MACHINE_HINT_KEY);
     }
 }
 

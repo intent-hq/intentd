@@ -157,6 +157,7 @@ pub use model::MessageOrigin;
 pub use model::CURRENT_HARNESS_VERSION;
 pub use model::DISMISSED_QUESTIONS_MESSAGE_ID_KEY;
 pub use model::LAST_SEEN_MESSAGE_ID_KEY;
+pub use model::LAST_SENDER_MACHINE_HINT_KEY;
 pub use model::MAX_DELEGATION_DEPTH;
 pub use model::PENDING_ARCHIVE_SCRIPT_NOTICE_KEY;
 pub use model::PENDING_HOME_MOVED_NOTICE_KEY;

@@ -1057,7 +1057,7 @@ pub const ANTIGRAVITY_WORKSPACE_API_REF_PENDING_METADATA_KEY: &str =
 /// the writers keep it only while their `keep_choice` condition holds.
 /// `tests/daemon_owned_metadata_key_lint.rs` fails when a key written with
 /// [`Store::set_agent_session_metadata_key_json`] is missing here.
-pub const DAEMON_OWNED_METADATA_KEYS: [&str; 9] = [
+pub const DAEMON_OWNED_METADATA_KEYS: [&str; 10] = [
     MANUAL_CHOICE_METADATA_KEY,
     PROVIDER_RETURN_METADATA_KEY,
     intent_core::remote_launch::REMOTE_PLACEMENT_METADATA_KEY,
@@ -1067,6 +1067,7 @@ pub const DAEMON_OWNED_METADATA_KEYS: [&str; 9] = [
     intent_core::PENDING_PROPOSALS_KEY,
     intent_core::PROPOSAL_RESOLUTIONS_KEY,
     intent_core::PROPOSAL_CREATED_WORKSPACES_KEY,
+    intent_core::LAST_SENDER_MACHINE_HINT_KEY,
 ];
 
 /// The two binds a whole-document `metadata` write needs (see

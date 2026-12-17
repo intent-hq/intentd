@@ -34,6 +34,7 @@ mod e2e_wss_agent_midturn_failure;
 mod e2e_wss_agent_provider_pin;
 mod e2e_wss_agent_quota_failure;
 mod e2e_wss_agent_rehydration;
+mod e2e_wss_agent_sender_machine_hint;
 mod e2e_wss_agent_set_model;
 mod e2e_wss_agent_spawn_retry;
 mod e2e_wss_agent_state_snapshot;

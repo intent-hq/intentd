@@ -26,6 +26,24 @@ impl Store {
         dispatch!(self, backend => backend.latest_browser_sender(agent_id).await)
     }
 
+    /// Return the latest accepted human sender among `submission_ids`:
+    /// `Ok(None)` when none of the ids have a recorded receipt, `Ok(Some(None))`
+    /// when the latest matched receipt had no hello'd client, and
+    /// `Ok(Some(Some(client_id)))` when it did.
+    ///
+    /// # Errors
+    /// Returns an error if the database read fails.
+    pub async fn browser_sender_for_submissions(
+        &self,
+        agent_id: &AgentId,
+        submission_ids: &[String],
+    ) -> Result<Option<Option<ClientId>>> {
+        if submission_ids.is_empty() {
+            return Ok(None);
+        }
+        dispatch!(self, backend => backend.browser_sender_for_submissions(agent_id, submission_ids).await)
+    }
+
     /// Resolve the nearest human receipt on this conversation or its delegation
     /// parents. Unknown devices stop inheritance. Sponsor links are not parents.
     /// Reads at most 16 same-workspace rows, stopping on cycles or missing agents.
@@ -69,6 +87,32 @@ impl crate::SqliteStore {
         .fetch_optional(&self.read_pool)
         .await.map_err(|error| Error::Internal(format!("browser sender persistence: {error}")))?;
         Ok(client.flatten().map(ClientId::from))
+    }
+
+    pub async fn browser_sender_for_submissions(
+        &self,
+        agent_id: &AgentId,
+        submission_ids: &[String],
+    ) -> Result<Option<Option<ClientId>>> {
+        if submission_ids.is_empty() {
+            return Ok(None);
+        }
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT client_id FROM agent_browser_sender WHERE agent_id = ",
+        );
+        qb.push_bind(agent_id.as_str());
+        qb.push(" AND submission_id IN (");
+        let mut separated = qb.separated(", ");
+        for id in submission_ids {
+            separated.push_bind(id.as_str());
+        }
+        separated.push_unseparated(") ORDER BY received_order DESC LIMIT 1");
+        let row: Option<Option<String>> = qb
+            .build_query_scalar()
+            .fetch_optional(&self.read_pool)
+            .await
+            .map_err(|error| Error::Internal(format!("browser sender persistence: {error}")))?;
+        Ok(row.map(|client| client.map(ClientId::from)))
     }
 
     pub async fn preferred_browser_sender(

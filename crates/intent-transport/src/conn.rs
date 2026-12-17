@@ -2324,9 +2324,10 @@ pub(crate) async fn process_captured_frame(
     };
     // Only real user-message front doors carry device provenance. Never trust
     // clientId/messageMetadata fields as the sender, nor inherit it on wakes.
-    let browser_ingress = parsed
-        .as_ref()
-        .and_then(|frame| browser_message_ingress(frame, reverse_guard.bound_client_id()));
+    let is_remote_transport = crate::context::is_tcp_connection();
+    let browser_ingress = parsed.as_ref().and_then(|frame| {
+        browser_message_ingress(frame, reverse_guard.bound_client_id(), is_remote_transport)
+    });
     let api = api.clone();
     let raw = raw.to_string();
     let context = context.clone();
@@ -2422,9 +2423,37 @@ async fn dispatch_app_frame(
 fn browser_message_ingress(
     frame: &serde_json::Value,
     client_id: Option<intent_core::ClientId>,
+    is_remote_transport: bool,
 ) -> Option<intent_core::browser_message::BrowserMessageIngress> {
+    let method = frame["method"].as_str()?;
+    if method == "workspace.create" {
+        let has_initial_agent = frame["params"]["initialAgent"].is_object()
+            || frame["params"]["importSession"].is_object();
+        return has_initial_agent.then(|| {
+            intent_core::browser_message::BrowserMessageIngress::with_remote_transport(
+                client_id,
+                is_remote_transport,
+            )
+        });
+    }
+    if method == "agent.compact" {
+        let then_message = frame["params"]["thenMessage"].as_object()?;
+        let mut metadata = then_message
+            .get("messageMetadata")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        if let Some(metadata) = metadata.as_object_mut() {
+            metadata.remove(intent_core::FROM_PRINCIPAL_ID_KEY);
+        }
+        return intent_core::is_human_authored_metadata(Some(&metadata)).then(|| {
+            intent_core::browser_message::BrowserMessageIngress::with_remote_transport(
+                client_id,
+                is_remote_transport,
+            )
+        });
+    }
     if !matches!(
-        frame["method"].as_str()?,
+        method,
         "agent.sendMessage" | "agent.queueMessage" | "agent.sendToTask" | "agent.editAndRegenerate"
     ) {
         return None;
@@ -2433,8 +2462,12 @@ fn browser_message_ingress(
     if let Some(metadata) = metadata.as_object_mut() {
         metadata.remove(intent_core::FROM_PRINCIPAL_ID_KEY);
     }
-    intent_core::is_human_authored_metadata(Some(&metadata))
-        .then(|| intent_core::browser_message::BrowserMessageIngress::new(client_id))
+    intent_core::is_human_authored_metadata(Some(&metadata)).then(|| {
+        intent_core::browser_message::BrowserMessageIngress::with_remote_transport(
+            client_id,
+            is_remote_transport,
+        )
+    })
 }
 
 /// Finish one detached slow-path RPC: await the guarded `handler`, release
@@ -4950,9 +4983,10 @@ mod tests {
             "agent.editAndRegenerate",
         ] {
             let frame = serde_json::json!({"method":method,"params":{"clientId":"spoofed", "messageMetadata":{"clientId":"spoofed","browserClientId":"spoofed"}}});
-            let ingress = browser_message_ingress(&frame, Some(phone.clone())).unwrap();
+            let ingress = browser_message_ingress(&frame, Some(phone.clone()), true).unwrap();
             assert_eq!(ingress.client_id, Some(phone.clone()));
-            assert!(browser_message_ingress(&frame, None)
+            assert!(ingress.is_remote_transport);
+            assert!(browser_message_ingress(&frame, None, false)
                 .unwrap()
                 .client_id
                 .is_none());
@@ -4978,6 +5012,26 @@ mod tests {
             })
             .await;
         }
+        assert!(browser_message_ingress(
+            &serde_json::json!({"method":"agent.compact","params":{"agentId":"a1"}}),
+            Some(phone.clone()),
+            true
+        )
+        .is_none());
+        let compact_ingress = browser_message_ingress(
+            &serde_json::json!({"method":"agent.compact","params":{"agentId":"a1","thenMessage":{"content":"continue"}}}),
+            Some(phone.clone()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(compact_ingress.client_id, Some(phone.clone()));
+        assert!(compact_ingress.is_remote_transport);
+        assert!(browser_message_ingress(
+            &serde_json::json!({"method":"agent.compact","params":{"agentId":"a1","thenMessage":{"content":"wake","messageMetadata":{"type":"hook_fired"}}}}),
+            Some(phone.clone()),
+            true,
+        )
+        .is_none());
         for method in [
             "agent.appendMessage",
             "agent.retry",
@@ -4987,9 +5041,26 @@ mod tests {
         ] {
             assert!(browser_message_ingress(
                 &serde_json::json!({"method":method}),
-                Some(phone.clone())
+                Some(phone.clone()),
+                true,
             )
             .is_none());
+        }
+        assert!(browser_message_ingress(
+            &serde_json::json!({"method":"workspace.create","params":{"title":"plain"}}),
+            Some(phone.clone()),
+            true,
+        )
+        .is_none());
+        for key in ["initialAgent", "importSession"] {
+            let ingress = browser_message_ingress(
+                &serde_json::json!({"method":"workspace.create","params":{key:{"prompt":"hi"}}}),
+                Some(phone.clone()),
+                true,
+            )
+            .unwrap();
+            assert_eq!(ingress.client_id, Some(phone.clone()));
+            assert!(ingress.is_remote_transport);
         }
         for metadata in [
             serde_json::json!({"source":"system"}),
@@ -4997,7 +5068,7 @@ mod tests {
             serde_json::json!({"fromAgentId":"subagent"}),
             serde_json::json!({"source":"system", "fromPrincipalId":"spoofed"}),
         ] {
-            assert!(browser_message_ingress(&serde_json::json!({"method":"agent.sendMessage","params":{"messageMetadata":metadata}}), Some(phone.clone())).is_none());
+            assert!(browser_message_ingress(&serde_json::json!({"method":"agent.sendMessage","params":{"messageMetadata":metadata}}), Some(phone.clone()), true).is_none());
         }
     }
 

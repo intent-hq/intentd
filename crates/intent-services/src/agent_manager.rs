@@ -110,6 +110,7 @@ pub(crate) mod auto_compact;
 pub(crate) mod compaction;
 mod monitor_wake;
 mod repository_origin;
+mod sender_machine;
 mod steer;
 mod turn_lifecycle;
 #[cfg(test)]
@@ -3414,6 +3415,10 @@ pub struct AgentManager {
     /// `<supervisor>` XML so the fresh session has context, then clears the flag
     /// (parity: TS `sessionWasRecreated`).
     recreated: Arc<Mutex<HashSet<AgentId>>>,
+    /// Agents whose ACP session was recreated and still owe an initial
+    /// sender-machine hint on their next human turn (independent of
+    /// `recreated`, which a non-human wake may consume first).
+    sender_hint_recreated: Arc<Mutex<HashSet<AgentId>>>,
     /// Whether each remote agent's live run launched on its machine's own
     /// sign-in. A turn that reuses the run keeps that account, whatever the
     /// settings say now (intent-hq/intent#9100).
@@ -4005,6 +4010,7 @@ impl AgentManager {
             agent_ws: Arc::new(Mutex::new(HashMap::new())),
             finishing_workers: Mutex::new(Vec::new()),
             recreated: Arc::new(Mutex::new(HashSet::new())),
+            sender_hint_recreated: Arc::new(Mutex::new(HashSet::new())),
             remote_machine_sign_in: Arc::new(Mutex::new(HashMap::new())),
             setup_failure_notified: Arc::new(Mutex::new(HashSet::new())),
             prepend_pending: Arc::new(Mutex::new(HashSet::new())),
@@ -5893,6 +5899,10 @@ impl AgentManager {
             };
             self.force_recreate.lock().unwrap().remove(agent_id);
             self.recreated.lock().unwrap().insert(agent_id.clone());
+            self.sender_hint_recreated
+                .lock()
+                .unwrap()
+                .insert(agent_id.clone());
             self.arm_first_turn_prepend(agent_id, provider);
             boxed_await(|| self.clear_antigravity_workspace_api_ref_pending(agent_id)).await;
             boxed_await(|| {
@@ -6967,6 +6977,7 @@ impl AgentManager {
         blocks
     }
 
+    #[cfg(test)]
     async fn build_turn_prompt(
         &self,
         agent_id: &AgentId,
@@ -6974,6 +6985,26 @@ impl AgentManager {
         content: &str,
         options: &TurnOptions,
     ) -> Result<Vec<ContentBlock>> {
+        let (blocks, pending_hint) = self
+            .build_turn_prompt_with_sender_hint(agent_id, workspace_id, content, options)
+            .await?;
+        if let Some(record) = pending_hint {
+            self.commit_sender_machine_hint(workspace_id, agent_id, &record)
+                .await;
+        }
+        Ok(blocks)
+    }
+
+    async fn build_turn_prompt_with_sender_hint(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        content: &str,
+        options: &TurnOptions,
+    ) -> Result<(
+        Vec<ContentBlock>,
+        Option<sender_machine::HintedSenderMachine>,
+    )> {
         // A compaction is the bare command (intent-hq/intent#10787): CLIs run
         // `/compact` only when it leads the prompt, so no envelope layer
         // (role reminder, goal, context, snapshot, setup notice, first-turn
@@ -6981,7 +7012,7 @@ impl AgentManager {
         // is consumed — the next real turn still delivers them.
         if options.compaction.is_some() {
             self.active_delivery_groups.lock().unwrap().remove(agent_id);
-            return Ok(text_prompt(content));
+            return Ok((text_prompt(content), None));
         }
         // Combined interrupt delivery (monorepo#1014): the preempted
         // message's text precedes the interrupt message's own content.
@@ -7177,6 +7208,28 @@ impl AgentManager {
         // Hidden workspace-lineage note (§5.1): fire-once on the agent's
         // first turn in a workspace started from another one.
         let lineage_note = self.build_lineage_note(agent_id, workspace_id).await;
+        // Ephemeral sender-machine hint: sent once at chat start and whenever
+        // the user switches devices in remote/orchestrator mode (including
+        // mobile). Committed only once the prompt clears pre-delivery checks.
+        // Keep resend armed across non-human wakes that consume `recreated`.
+        let sender_recreated =
+            if history_covers_prepend && !sender_machine::turn_has_human_message(options) {
+                self.sender_hint_recreated
+                    .lock()
+                    .unwrap()
+                    .insert(agent_id.clone());
+                false
+            } else {
+                history_covers_prepend
+                    || self
+                        .sender_hint_recreated
+                        .lock()
+                        .unwrap()
+                        .contains(agent_id)
+            };
+        let sender_hint = self
+            .prepare_sender_machine_hint(agent_id, options, sender_recreated)
+            .await;
         // FirstTurnPrepend fallback (§18.1): for providers with no (usable)
         // native system-prompt mechanism (codex, cortex, pi, grok, mock), the
         // assembled system prompt is delivered as the OUTERMOST `<system>`
@@ -7205,6 +7258,7 @@ impl AgentManager {
                 stdin_context,
                 naming_nudge: naming.as_deref(),
                 lineage_note: lineage_note.as_deref(),
+                sender_machine_hint: sender_hint.as_ref().map(|hint| hint.text.as_str()),
                 role_reminder: reminder.as_deref(),
                 conversation_goal: goal_block.as_deref(),
                 body: &body,
@@ -7350,7 +7404,7 @@ impl AgentManager {
         {
             blocks.extend(text_prompt(&text));
         }
-        Ok(blocks)
+        Ok((blocks, sender_hint.map(|hint| hint.record)))
     }
 
     /// Resolve references within their message group, before emitting the next text.
@@ -8001,6 +8055,7 @@ impl AgentManager {
         // (the spawn-window user stop), which is installed here so it is
         // visible before `end_turn` frees the busy slot.
         self.recreated.lock().unwrap().remove(agent_id);
+        self.sender_hint_recreated.lock().unwrap().remove(agent_id);
         self.active_delivery_groups.lock().unwrap().remove(agent_id);
         self.prepend_pending.lock().unwrap().remove(agent_id);
         self.workspace_api_ref_catchup
@@ -11611,6 +11666,10 @@ impl AgentManager {
         // Arm `recreated` AFTER `stop` (which clears it): it makes the next
         // turn prepend the truncated history as `<supervisor>` XML.
         self.recreated.lock().unwrap().insert(agent_id.clone());
+        self.sender_hint_recreated
+            .lock()
+            .unwrap()
+            .insert(agent_id.clone());
         // Drop any pending zero-output stop redelivery
         // (intent-hq/monorepo#1757): the truncation may have removed the
         // captured message, and the history replay above covers survivors.
@@ -14295,6 +14354,10 @@ impl AgentManager {
         }
         if switched || failover {
             self.recreated.lock().unwrap().insert(agent_id.clone());
+            self.sender_hint_recreated
+                .lock()
+                .unwrap()
+                .insert(agent_id.clone());
         }
         Ok(StartedSession {
             session_id,
@@ -17442,14 +17505,20 @@ async fn run_message_worker(
                     }
                 };
                 let prepared = boxed_await(|| async {
-                    let prompt = mgr
-                        .build_turn_prompt(&agent_id, &workspace_id, &content, &options)
+                    let (prompt, sender_hint) = mgr
+                        .build_turn_prompt_with_sender_hint(
+                            &agent_id,
+                            &workspace_id,
+                            &content,
+                            &options,
+                        )
                         .await?;
-                    crate::provider_images::PreparedPrompt::new(prompt).await
+                    let prompt = crate::provider_images::PreparedPrompt::new(prompt).await?;
+                    Ok::<_, Error>((prompt, sender_hint.map(Box::new)))
                 })
                 .await;
-                let prompt = match prepared {
-                    Ok(prompt) => prompt,
+                let (prompt, sender_hint) = match prepared {
+                    Ok(prepared) => prepared,
                     Err(e) => {
                         // Restore only on pre-delivery failure, never on an ACP
                         // error after the provider may have seen the context.
@@ -17500,6 +17569,12 @@ async fn run_message_worker(
                     boxed_await(|| mgr.finish_monitor_worker(&agent_id, &workspace_id, admission))
                         .await;
                     return;
+                }
+                if let Some(record) = sender_hint {
+                    boxed_await(|| {
+                        mgr.commit_sender_machine_hint(&workspace_id, &agent_id, &record)
+                    })
+                    .await;
                 }
                 // A fresh stale-cancel mark (the daemon wrote `session/cancel`
                 // just before this attempt) lets an output-free `cancelled`
@@ -22633,6 +22708,407 @@ mod role_reminder_tests {
             .unwrap(),
         );
         assert!(!text.contains("workspace lineage"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn sender_machine_hint_covers_orchestrator_remote_mobile_wakes_recreate_and_compact() {
+        use intent_core::{ClientHostInfo, ClientId};
+
+        let (mgr, agent_id, _db) = manager_with(None, None).await;
+        let ws = WorkspaceId::from("ws-1");
+        let store = mgr.services.store.clone();
+        let mbp = ClientId::from("client-mbp");
+        let studio = ClientId::from("client-studio");
+        let iphone = ClientId::from("client-iphone");
+        let android = ClientId::from("client-android");
+        let anon = ClientId::from("client-anon");
+        store
+            .upsert_client(
+                &mbp,
+                Some("Intent Desktop"),
+                None,
+                &ClientHostInfo {
+                    hostname: Some("clements-mbp.local".into()),
+                    pretty_hostname: Some("Clement's MacBook Pro".into()),
+                    device_kind: Some("laptop".into()),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_client(
+                &studio,
+                Some("Intent Desktop"),
+                None,
+                &ClientHostInfo {
+                    hostname: Some("studio.local".into()),
+                    pretty_hostname: Some("Clement's Mac Studio".into()),
+                    device_kind: Some("macStudio".into()),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_client(
+                &iphone,
+                Some("Intent"),
+                None,
+                &ClientHostInfo {
+                    hostname: None,
+                    pretty_hostname: None,
+                    device_kind: Some("phone".into()),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_client(
+                &android,
+                Some("Intent Android"),
+                None,
+                &ClientHostInfo {
+                    hostname: None,
+                    pretty_hostname: None,
+                    device_kind: Some("phone".into()),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_client(&anon, Some("Intent"), None, &ClientHostInfo::default())
+            .await
+            .unwrap();
+
+        // 1. Purely local regular mode (local UDS desktop, local agent): no hint.
+        mgr.services.record_client_remote_transport(&studio, false);
+        store
+            .record_browser_sender(&agent_id, "sub-local-1", "0001", Some(&studio))
+            .await
+            .unwrap();
+        let local_text = prompt_text(
+            &mgr.build_turn_prompt(
+                &agent_id,
+                &ws,
+                "local msg",
+                &TurnOptions {
+                    queued_submission_ids: vec!["sub-local-1".into()],
+                    ..TurnOptions::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(
+            !local_text.contains("[System: The user"),
+            "local mode must not hint: {local_text}"
+        );
+
+        // 2. Remote agent placement on a regular daemon hints even for local UDS.
+        let remote_agent = AgentId::from("agent-remote-placed");
+        store
+            .insert_agent_session(&session(&remote_agent, &ws, None))
+            .await
+            .unwrap();
+        let placement = intent_core::remote_launch::RemotePlacementView {
+            node_id: "node-1".into(),
+            lease_id: "lease-1".into(),
+            node_name: "Build Box".into(),
+            placement: intent_core::placement::AgentPlacement::default(),
+            effective_isolation: intent_core::remote_launch::EffectiveIsolation::Pending,
+            placement_error: None,
+            base_commit: "base".into(),
+            submodules: None,
+            setup: None,
+            setup_script: None,
+            skills: None,
+            shared_checkout_of: None,
+            parent_work: None,
+            launched_on: None,
+            launched_machine_sign_in: None,
+            cloud_start: None,
+            home_checkout: None,
+        };
+        store
+            .set_agent_session_metadata_key_json(
+                &ws,
+                &remote_agent,
+                intent_core::remote_launch::REMOTE_PLACEMENT_METADATA_KEY,
+                &serde_json::to_string(&placement).unwrap(),
+                &now_iso(),
+            )
+            .await
+            .unwrap();
+        store
+            .record_browser_sender(&remote_agent, "sub-rem-1", "0001", Some(&studio))
+            .await
+            .unwrap();
+        let remote_first = prompt_text(
+            &mgr.build_turn_prompt(
+                &remote_agent,
+                &ws,
+                "grab file on desktop",
+                &TurnOptions {
+                    queued_submission_ids: vec!["sub-rem-1".into()],
+                    ..TurnOptions::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(
+            remote_first.contains(
+                "[System: The user is messaging from Clement's Mac Studio (hostname: studio.local).]"
+            ),
+            "{remote_first}"
+        );
+        // Same device on turn 2: suppressed.
+        store
+            .record_browser_sender(&remote_agent, "sub-rem-2", "0002", Some(&studio))
+            .await
+            .unwrap();
+        let remote_second = prompt_text(
+            &mgr.build_turn_prompt(
+                &remote_agent,
+                &ws,
+                "follow up",
+                &TurnOptions {
+                    queued_submission_ids: vec!["sub-rem-2".into()],
+                    ..TurnOptions::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(
+            !remote_second.contains("[System: The user"),
+            "{remote_second}"
+        );
+
+        // 3. Orchestrator mode: start on MacBook Pro, suppress repeats & wakes,
+        //    switch to iOS phone, Android phone, handle submission-scoped lookup,
+        //    anonymous client, recreate, and compact.
+        let orch_services = mgr.services.clone().with_orchestrator_mode(true);
+        let orch_mgr = AgentManager::new(
+            orch_services,
+            Arc::new(BusEventSink::new(EventBus::new(store.clone()))),
+            4,
+        );
+        let orch_agent = AgentId::from("agent-orch");
+        store
+            .insert_agent_session(&session(&orch_agent, &ws, None))
+            .await
+            .unwrap();
+
+        // Queued submissions from two devices: older sub-1 (MBP) resolves MBP
+        // even when newer sub-2 (iPhone) is already recorded.
+        store
+            .record_browser_sender(&orch_agent, "sub-1", "0001", Some(&mbp))
+            .await
+            .unwrap();
+        store
+            .record_browser_sender(&orch_agent, "sub-2", "0002", Some(&iphone))
+            .await
+            .unwrap();
+        let turn1 = prompt_text(
+            &orch_mgr
+                .build_turn_prompt(
+                    &orch_agent,
+                    &ws,
+                    "open desktop file",
+                    &TurnOptions {
+                        queued_submission_ids: vec!["sub-1".into()],
+                        ..TurnOptions::default()
+                    },
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(
+            turn1.contains(
+                "[System: The user is messaging from Clement's MacBook Pro (laptop, hostname: clements-mbp.local).]"
+            ),
+            "{turn1}"
+        );
+
+        // Non-human wake never emits a hint or alters the hinted device.
+        let wake = prompt_text(
+            &orch_mgr
+                .build_turn_prompt(
+                    &orch_agent,
+                    &ws,
+                    "wake",
+                    &TurnOptions {
+                        message_metadata: Some(serde_json::json!({"source": "system"})),
+                        ..TurnOptions::default()
+                    },
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(!wake.contains("[System: The user"), "{wake}");
+
+        // Compaction stays bare `/compact` and does not alter hint state.
+        let compact = prompt_text(
+            &orch_mgr
+                .build_turn_prompt(
+                    &orch_agent,
+                    &ws,
+                    "/compact",
+                    &TurnOptions {
+                        compaction: Some(Arc::new(compaction::CompactionTurn {
+                            id: "cmp-1".into(),
+                        })),
+                        ..TurnOptions::default()
+                    },
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(compact, "/compact");
+
+        // Now deliver sub-2 (iPhone): switched device hint fires.
+        let turn2 = prompt_text(
+            &orch_mgr
+                .build_turn_prompt(
+                    &orch_agent,
+                    &ws,
+                    "from phone",
+                    &TurnOptions {
+                        queued_submission_ids: vec!["sub-2".into()],
+                        ..TurnOptions::default()
+                    },
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(
+            turn2.contains(
+                "[System: The user switched devices and is now messaging from a mobile phone \
+                 (previously Clement's MacBook Pro (laptop, hostname: clements-mbp.local)).]"
+            ),
+            "{turn2}"
+        );
+
+        // Anonymous/unidentified client emits no hint.
+        store
+            .record_browser_sender(&orch_agent, "sub-anon", "0003", Some(&anon))
+            .await
+            .unwrap();
+        let turn_anon = prompt_text(
+            &orch_mgr
+                .build_turn_prompt(
+                    &orch_agent,
+                    &ws,
+                    "anon msg",
+                    &TurnOptions {
+                        queued_submission_ids: vec!["sub-anon".into()],
+                        ..TurnOptions::default()
+                    },
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(!turn_anon.contains("[System: The user"), "{turn_anon}");
+
+        // Switch to Android phone.
+        store
+            .record_browser_sender(&orch_agent, "sub-android", "0004", Some(&android))
+            .await
+            .unwrap();
+        let turn_android = prompt_text(
+            &orch_mgr
+                .build_turn_prompt(
+                    &orch_agent,
+                    &ws,
+                    "from android",
+                    &TurnOptions {
+                        queued_submission_ids: vec!["sub-android".into()],
+                        ..TurnOptions::default()
+                    },
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(
+            turn_android.contains(
+                "[System: The user switched devices and is now messaging from an Android mobile \
+                 phone (previously a mobile phone).]"
+            ),
+            "{turn_android}"
+        );
+
+        // Unreceipted system-injected turns with `None` metadata (e.g. idle
+        // warnings or metadata-less wakes) must not prematurely announce a
+        // queued device switch from `latest_browser_sender`.
+        store
+            .record_browser_sender(&orch_agent, "sub-queued-mbp", "0005", Some(&mbp))
+            .await
+            .unwrap();
+        let unreceipted_turn = prompt_text(
+            &orch_mgr
+                .build_turn_prompt(
+                    &orch_agent,
+                    &ws,
+                    "idle warning without submission receipt",
+                    &TurnOptions::default(),
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(
+            !unreceipted_turn.contains("[System: The user"),
+            "unreceipted turn must not hint: {unreceipted_turn}"
+        );
+
+        // Recreated ACP session: a non-human wake consumes `recreated` for
+        // history prepend, yet the following human turn from the same device
+        // must still re-send the initial sender-machine hint.
+        orch_mgr
+            .recreated
+            .lock()
+            .unwrap()
+            .insert(orch_agent.clone());
+        let wake_after_recreate = prompt_text(
+            &orch_mgr
+                .build_turn_prompt(
+                    &orch_agent,
+                    &ws,
+                    "background wake after recreate",
+                    &TurnOptions {
+                        message_metadata: Some(json!({ "type": "hook_fired" })),
+                        ..TurnOptions::default()
+                    },
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(
+            !wake_after_recreate.contains("[System: The user"),
+            "wake after recreate must not hint: {wake_after_recreate}"
+        );
+        assert!(
+            !orch_mgr.recreated.lock().unwrap().contains(&orch_agent),
+            "wake consumed recreated flag"
+        );
+        let turn_recreated = prompt_text(
+            &orch_mgr
+                .build_turn_prompt(
+                    &orch_agent,
+                    &ws,
+                    "after recreate",
+                    &TurnOptions {
+                        queued_submission_ids: vec!["sub-android".into()],
+                        ..TurnOptions::default()
+                    },
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(
+            turn_recreated
+                .contains("[System: The user is messaging from an Android mobile phone.]"),
+            "{turn_recreated}"
+        );
     }
 
     #[tokio::test]

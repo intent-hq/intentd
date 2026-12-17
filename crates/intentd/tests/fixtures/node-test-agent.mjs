@@ -274,7 +274,10 @@ function promptText(params) {
     .trim()
     // A message from another agent (a sub-agent's first prompt) carries a
     // header naming the sender; the behavior is the text after it.
-    .replace(/^\[MESSAGE FROM AGENT [^\]]*\]\s*/, '');
+    .replace(/^\[MESSAGE FROM AGENT [^\]]*\]\s*/, '')
+    // Turn-envelope sender-machine hint (remote/orchestrator/mobile turns):
+    // strip from command parsing while `echo-raw` still returns the full `raw` prompt.
+    .replace(/^\[System: The user [^\n]*\]\s*/, '');
 }
 
 readline.createInterface({ input: process.stdin }).on('line', async (line) => {
