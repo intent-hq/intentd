@@ -3,9 +3,9 @@
 //!
 //! Every method refused on a replica ([`crate::replica_gate::method_decision`] ==
 //! [`crate::replica_gate::ReplicaDecision::Refuse`]) maps statically to one
-//! [`ResourceClass`] and parameter key extractor, frozen in
-//! `tests/goldens/replica_resource_classes.txt`. Adding a new refused method
-//! without a mapping fails CI.
+//! [`ResourceClass`] and parameter key extractor, enforced at compile time and
+//! frozen in `tests/goldens/replica_resource_classes.txt`. Adding a new refused
+//! method without a mapping fails `cargo check` immediately.
 //!
 //! This module is pure data and JSON param inspection (no Postgres, no server
 //! links, no runtime state) so `intent-transport` stays free of server-only
@@ -649,6 +649,59 @@ pub const REPLICA_RESOURCE_CLASSES: &[(&str, ResourceClass)] = &[
     ("workspace.transfer.plan", ML_WS),
     ("workspace.unarchive", TENANT),
 ];
+
+const fn all_refused_in_slice_are_mapped(methods: &[&str]) -> bool {
+    let mut i = 0;
+    while i < methods.len() {
+        let method = methods[i];
+        if matches!(
+            crate::replica_gate::const_method_decision(method),
+            crate::replica_gate::ReplicaDecision::Refuse
+        ) && crate::policy_assert::find_sorted_pair(REPLICA_RESOURCE_CLASSES, method).is_none()
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn all_mapped_entries_are_cataloged_and_refused() -> bool {
+    let mut i = 0;
+    while i < REPLICA_RESOURCE_CLASSES.len() {
+        let method = REPLICA_RESOURCE_CLASSES[i].0;
+        if !crate::catalog::is_client_callable(method)
+            || !matches!(
+                crate::replica_gate::const_method_decision(method),
+                crate::replica_gate::ReplicaDecision::Refuse
+            )
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = {
+    use crate::catalog::{FASTPATH_METHODS, ROUTER_METHODS, SUBSCRIPTION_CHANNEL_METHODS};
+    use crate::policy_assert::is_strictly_sorted_pairs;
+
+    assert!(
+        is_strictly_sorted_pairs(REPLICA_RESOURCE_CLASSES),
+        "replica_resource.rs: REPLICA_RESOURCE_CLASSES must be strictly sorted with no duplicates"
+    );
+    assert!(
+        all_mapped_entries_are_cataloged_and_refused(),
+        "replica_resource.rs: every REPLICA_RESOURCE_CLASSES entry must be a replica-refused client-callable method"
+    );
+    assert!(
+        all_refused_in_slice_are_mapped(ROUTER_METHODS)
+            && all_refused_in_slice_are_mapped(FASTPATH_METHODS)
+            && all_refused_in_slice_are_mapped(SUBSCRIPTION_CHANNEL_METHODS),
+        "replica_resource.rs: every replica-refused method must be mapped in REPLICA_RESOURCE_CLASSES"
+    );
+};
 
 /// Look up the static [`ResourceClass`] for `method` (canonicalised).
 ///

@@ -3,10 +3,10 @@
 //! vs request writes".
 //!
 //! Every router method has exactly one [`RequestLabel`] in
-//! [`REQUEST_WRITE_LABELS`] (enforced by the golden test below, like the
-//! retired-workspace gate), so a new method is owner-only until someone
-//! labels it. When the switch is on ([`enable_request_write_scope`], set
-//! once at orchestrator start from `INTENTD_SERVER_REQUEST_WRITES`),
+//! [`REQUEST_WRITE_LABELS`] (enforced at compile time and by the test below,
+//! like the retired-workspace gate), so a new method is owner-only until
+//! someone labels it. When the switch is on ([`enable_request_write_scope`],
+//! set once at orchestrator start from `INTENTD_SERVER_REQUEST_WRITES`),
 //! the router dispatches a [`RequestLabel::RequestSafe`] method inside a
 //! request-write scope (`intent_core::request_scope`): its store writes
 //! take the request fence and owner-only store work refuses it. Off (the
@@ -600,6 +600,15 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("workspace.updateUiContext", RequestSafe),
 ];
 
+/// `method`'s label in `const` contexts; `None` for a name the router does not serve.
+#[must_use]
+pub(crate) const fn const_label(method: &str) -> Option<RequestLabel> {
+    match crate::policy_assert::find_sorted_pair(REQUEST_WRITE_LABELS, method) {
+        Some(at) => Some(REQUEST_WRITE_LABELS[at].1),
+        None => None,
+    }
+}
+
 /// `method`'s label; `None` for a name the router does not serve.
 #[must_use]
 pub fn label(method: &str) -> Option<RequestLabel> {
@@ -692,6 +701,103 @@ pub(crate) fn request_write_scope(
     (request_write_scope_enabled() && request_safe_call(method, params)).then(ScopeLog::default)
 }
 
+/// Request-safe reads the retired gate leaves open: each writes only to self-heal.
+const UNGATED_SELF_HEALING_READS: &[&str] = &[
+    // Seeds the default spec when it is missing.
+    "note.list",
+];
+
+/// Request-safe writes of rows no workspace owns, which the retired gate
+/// therefore leaves open: a host invite, an app's own storage.
+const DAEMON_GLOBAL_WRITES: &[&str] = &[
+    "app.storage.delete",
+    "app.storage.set",
+    "host.invite.revoke",
+];
+
+const fn all_router_methods_labelled() -> bool {
+    let mut i = 0;
+    while i < crate::catalog::ROUTER_METHODS.len() {
+        if const_label(crate::catalog::ROUTER_METHODS[i]).is_none() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn labels_agree_with_retired_gate() -> bool {
+    use crate::policy_assert::contains_sorted;
+    use crate::retired_gate::{RETIRED_EXEMPT_METHODS, RETIRED_GATED_METHODS};
+
+    let mut i = 0;
+    while i < REQUEST_WRITE_LABELS.len() {
+        let (method, label) = REQUEST_WRITE_LABELS[i];
+        match label {
+            ReadOnly => {
+                if contains_sorted(RETIRED_GATED_METHODS, method) {
+                    return false;
+                }
+            }
+            RequestSafe => {
+                if !contains_sorted(RETIRED_GATED_METHODS, method)
+                    && !contains_sorted(RETIRED_EXEMPT_METHODS, method)
+                    && !contains_sorted(UNGATED_SELF_HEALING_READS, method)
+                    && !contains_sorted(DAEMON_GLOBAL_WRITES, method)
+                {
+                    return false;
+                }
+            }
+            OwnerOnly => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = {
+    use crate::catalog::{FASTPATH_METHODS, ROUTER_METHODS};
+    use crate::policy_assert::{
+        all_pairs_in_sorted, is_strictly_sorted, is_strictly_sorted_pairs, is_subset_sorted,
+        pairs_match_sorted,
+    };
+
+    assert!(
+        is_strictly_sorted_pairs(REQUEST_WRITE_LABELS),
+        "request_role.rs: REQUEST_WRITE_LABELS must be strictly sorted with no duplicates"
+    );
+    assert!(
+        all_router_methods_labelled(),
+        "request_role.rs: every catalog::ROUTER_METHODS entry must have a label in REQUEST_WRITE_LABELS"
+    );
+    assert!(
+        all_pairs_in_sorted(REQUEST_WRITE_LABELS, ROUTER_METHODS),
+        "request_role.rs: REQUEST_WRITE_LABELS contains a stale method not in catalog::ROUTER_METHODS"
+    );
+    assert!(
+        pairs_match_sorted(REQUEST_WRITE_LABELS, ROUTER_METHODS),
+        "request_role.rs: REQUEST_WRITE_LABELS must match catalog::ROUTER_METHODS in exact order"
+    );
+    assert!(
+        is_strictly_sorted(UNGATED_SELF_HEALING_READS)
+            && is_strictly_sorted(DAEMON_GLOBAL_WRITES)
+            && is_subset_sorted(
+                DAEMON_GLOBAL_WRITES,
+                crate::retired_gate::RETIRED_UNGATED_METHODS,
+            ),
+        "request_role.rs: DAEMON_GLOBAL_WRITES must be sorted and ungated in retired_gate.rs"
+    );
+    assert!(
+        labels_agree_with_retired_gate(),
+        "request_role.rs: ReadOnly/RequestSafe labels disagree with retired_gate.rs"
+    );
+    assert!(
+        is_strictly_sorted(REQUEST_SAFE_FAST_PATHS)
+            && is_subset_sorted(REQUEST_SAFE_FAST_PATHS, FASTPATH_METHODS),
+        "request_role.rs: REQUEST_SAFE_FAST_PATHS must be strictly sorted and in catalog::FASTPATH_METHODS"
+    );
+};
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -731,19 +837,6 @@ mod tests {
     /// workspace write the gate knows (gated, or exempt bookkeeping).
     #[test]
     fn request_labels_agree_with_the_retired_gate() {
-        // Request-safe reads the retired gate leaves open: each writes only
-        // to self-heal.
-        const UNGATED_SELF_HEALING_READS: &[&str] = &[
-            // Seeds the default spec when it is missing.
-            "note.list",
-        ];
-        // Request-safe writes of rows no workspace owns, which the retired
-        // gate therefore leaves open: a host invite, an app's own storage.
-        const DAEMON_GLOBAL_WRITES: &[&str] = &[
-            "app.storage.delete",
-            "app.storage.set",
-            "host.invite.revoke",
-        ];
         for m in DAEMON_GLOBAL_WRITES {
             assert!(
                 crate::retired_gate::RETIRED_UNGATED_METHODS.contains(m),

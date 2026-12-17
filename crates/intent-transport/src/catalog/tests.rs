@@ -15,7 +15,8 @@
 use super::{
     canonical_method, collaborator_may_call, PayloadClass, COLLABORATOR_METHODS, FASTPATH_METHODS,
     METHOD_ALIASES, NOTIFICATIONS, PAYLOAD_CLASSES, READ_PAYLOAD_BUDGET_BYTES, REVERSE_METHODS,
-    ROUTER_METHODS, SNAPSHOT_CHANNELS,
+    ROUTER_METHODS, SNAPSHOT_CHANNELS, SNAPSHOT_FREE_SUBSCRIBE_METHODS,
+    SUBSCRIPTION_CHANNEL_METHODS,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -765,6 +766,19 @@ pub(crate) fn client_callable_universe() -> BTreeSet<String> {
 }
 
 #[test]
+fn subscription_channel_methods_match_actual_source() {
+    let actual: BTreeSet<String> = extract_subscription_channel_methods().into_iter().collect();
+    let catalog: BTreeSet<String> = SUBSCRIPTION_CHANNEL_METHODS
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect();
+    assert_eq!(
+        actual, catalog,
+        "SUBSCRIPTION_CHANNEL_METHODS in catalog.rs drifted from subscriptions.rs"
+    );
+}
+
+#[test]
 fn collaborator_methods_are_sorted_unique_and_vetted() {
     let mut sorted: Vec<&str> = COLLABORATOR_METHODS.iter().map(|(m, _)| *m).collect();
     let listed = sorted.clone();
@@ -1295,13 +1309,6 @@ fn bulk_transfer_caps_match_handlers() {
         "agent.getMessageBlock pages each block under the read budget; keep it BoundedRead so the payload sweep covers it"
     );
 }
-
-/// `*.subscribe` methods whose subscribe sends **no** seq-0 snapshot. Every
-/// other subscribe method must be in [`SNAPSHOT_CHANNELS`].
-const SNAPSHOT_FREE_SUBSCRIBE_METHODS: &[&str] = &[
-    // The event stream only tails live events; there is no initial state.
-    "events.subscribe",
-];
 
 #[test]
 fn snapshot_channels_list_every_snapshot_subscribe_method() {

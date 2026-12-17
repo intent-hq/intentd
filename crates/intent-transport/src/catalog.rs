@@ -584,7 +584,6 @@ pub(crate) fn canonical_method(method: &str) -> &str {
 /// envelope validation but are dispatched earlier in the connection task for
 /// performance or to access per-connection state (e.g., `client_id` binding for
 /// drafts and the host-only `browser.*Tab*` registry reports).
-#[cfg(test)]
 pub(crate) const FASTPATH_METHODS: &[&str] = &[
     "agent.workers.subscribe",
     "app.session.attach",
@@ -644,6 +643,28 @@ pub(crate) const FASTPATH_METHODS: &[&str] = &[
     "workspace.invite.create",
 ];
 
+/// Subscription-channel fast-path methods handled by `subscriptions::classify`.
+///
+/// Verified against `subscriptions.rs` by `catalog::tests::subscription_channel_methods_match_actual_source`.
+pub(crate) const SUBSCRIPTION_CHANNEL_METHODS: &[&str] = &[
+    "agent.subscribe",
+    "agent.unsubscribe",
+    "chat.subscribe",
+    "chat.unsubscribe",
+    "comment.subscribe",
+    "comment.unsubscribe",
+    "note.presence.subscribe",
+    "note.presence.unsubscribe",
+    "note.subscribe",
+    "note.unsubscribe",
+    "presence.focus.subscribe",
+    "presence.focus.unsubscribe",
+    "task.subscribe",
+    "task.unsubscribe",
+    "workspace.subscribe",
+    "workspace.unsubscribe",
+];
+
 /// Server→client notifications.
 ///
 /// These are unsolicited notifications sent from the daemon to connected clients
@@ -665,7 +686,6 @@ pub(crate) const NOTIFICATIONS: &[&str] = &[
 /// connected frontend. The daemon validates the envelope, then dispatches a
 /// reverse RPC back to the client with a synthetic `rev-<n>` request id and
 /// echoes the client's result back to the original caller.
-#[cfg(test)]
 pub(crate) const REVERSE_METHODS: &[&str] = &[
     "backends.relayCall",
     "browser.exec",
@@ -2346,3 +2366,408 @@ pub const SNAPSHOT_CHANNELS: &[(&str, &str)] = &[
         "Workspace rows visible to the caller.",
     ),
 ];
+
+/// `*.subscribe` methods whose subscribe sends **no** seq-0 snapshot. Every
+/// other subscribe method must be in [`SNAPSHOT_CHANNELS`].
+pub(crate) const SNAPSHOT_FREE_SUBSCRIBE_METHODS: &[&str] = &[
+    // The event stream only tails live events; there is no initial state.
+    "events.subscribe",
+];
+
+/// Whether `method` is in [`ROUTER_METHODS`] or [`FASTPATH_METHODS`].
+#[must_use]
+pub(crate) const fn is_router_or_fastpath(method: &str) -> bool {
+    crate::policy_assert::contains_sorted(ROUTER_METHODS, method)
+        || crate::policy_assert::contains_sorted(FASTPATH_METHODS, method)
+}
+
+/// Whether `method` is in the client-callable universe (router, fast path, or
+/// subscription channel).
+#[must_use]
+pub(crate) const fn is_client_callable(method: &str) -> bool {
+    is_router_or_fastpath(method)
+        || crate::policy_assert::contains_sorted(SUBSCRIPTION_CHANNEL_METHODS, method)
+}
+
+/// Binary search for `method` in [`PAYLOAD_CLASSES`].
+#[must_use]
+pub(crate) const fn find_payload_class(method: &str) -> Option<usize> {
+    let mut lo = 0;
+    let mut hi = PAYLOAD_CLASSES.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match crate::policy_assert::cmp_str(PAYLOAD_CLASSES[mid].method, method) {
+            core::cmp::Ordering::Less => lo = mid + 1,
+            core::cmp::Ordering::Greater => hi = mid,
+            core::cmp::Ordering::Equal => return Some(mid),
+        }
+    }
+    None
+}
+
+const fn is_alias(method: &str) -> bool {
+    let mut i = 0;
+    while i < METHOD_ALIASES.len() {
+        if crate::policy_assert::str_eq(METHOD_ALIASES[i].0, method) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+const fn aliases_are_valid() -> bool {
+    let mut i = 0;
+    while i < METHOD_ALIASES.len() {
+        let (alias, canonical) = METHOD_ALIASES[i];
+        if !crate::policy_assert::contains_sorted(ROUTER_METHODS, canonical)
+            || is_router_or_fastpath(alias)
+        {
+            return false;
+        }
+        let mut j = i + 1;
+        while j < METHOD_ALIASES.len() {
+            if crate::policy_assert::str_eq(alias, METHOD_ALIASES[j].0) {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn payload_classes_strictly_sorted_and_explained() -> bool {
+    let mut i = 0;
+    while i < PAYLOAD_CLASSES.len() {
+        if crate::policy_assert::str_is_blank(PAYLOAD_CLASSES[i].reason) {
+            return false;
+        }
+        if i > 0
+            && !matches!(
+                crate::policy_assert::cmp_str(
+                    PAYLOAD_CLASSES[i - 1].method,
+                    PAYLOAD_CLASSES[i].method,
+                ),
+                core::cmp::Ordering::Less
+            )
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn all_in_payload_classes(methods: &[&str]) -> bool {
+    let mut i = 0;
+    while i < methods.len() {
+        if find_payload_class(methods[i]).is_none() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn payload_classes_only_cataloged() -> bool {
+    let mut i = 0;
+    while i < PAYLOAD_CLASSES.len() {
+        if !is_router_or_fastpath(PAYLOAD_CLASSES[i].method) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn payload_class_params_valid() -> bool {
+    let mut i = 0;
+    while i < PAYLOAD_CLASSES.len() {
+        let row = PAYLOAD_CLASSES[i];
+        match row.class {
+            PayloadClass::BulkTransfer {
+                cap_param,
+                max_bytes,
+            } => {
+                if max_bytes <= READ_PAYLOAD_BUDGET_BYTES
+                    || max_bytes > crate::MAX_OUTBOUND_MESSAGE_BYTES
+                {
+                    return false;
+                }
+                if let Some(param) = cap_param {
+                    if crate::policy_assert::str_is_blank(param) {
+                        return false;
+                    }
+                }
+            }
+            PayloadClass::ExternalProxy { page_param } => {
+                let valid_ns = crate::policy_assert::str_starts_with(row.method, "github.")
+                    || crate::policy_assert::str_starts_with(row.method, "linear.")
+                    || crate::policy_assert::str_starts_with(row.method, "sentry.")
+                    || crate::policy_assert::str_starts_with(row.method, "sourceControl.");
+                if !valid_ns {
+                    return false;
+                }
+                if let Some(param) = page_param {
+                    if crate::policy_assert::str_is_blank(param) {
+                        return false;
+                    }
+                }
+            }
+            PayloadClass::BoundedRead | PayloadClass::Subscription | PayloadClass::Mutation => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn all_pairs_client_callable_and_canonical(items: &[(&str, &str)]) -> bool {
+    let mut i = 0;
+    while i < items.len() {
+        let method = items[i].0;
+        if !is_client_callable(method) || is_alias(method) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn all_router_or_fastpath(items: &[&str]) -> bool {
+    let mut i = 0;
+    while i < items.len() {
+        if !is_router_or_fastpath(items[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn all_pairs_in_payload_classes(items: &[(&str, &str)]) -> bool {
+    let mut i = 0;
+    while i < items.len() {
+        if find_payload_class(items[i].0).is_none() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn no_app_session_methods(items: &[&str]) -> bool {
+    let mut i = 0;
+    while i < items.len() {
+        if crate::policy_assert::str_starts_with(items[i], "app.session.") {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn all_subscribe_methods_classified(items: &[&str]) -> bool {
+    let mut i = 0;
+    while i < items.len() {
+        let method = items[i];
+        if crate::policy_assert::str_ends_with(method, ".subscribe")
+            && crate::policy_assert::find_sorted_pair(SNAPSHOT_CHANNELS, method).is_none()
+            && !crate::policy_assert::contains_sorted(SNAPSHOT_FREE_SUBSCRIBE_METHODS, method)
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn snapshot_entries_valid() -> bool {
+    let mut i = 0;
+    while i < SNAPSHOT_CHANNELS.len() {
+        let method = SNAPSHOT_CHANNELS[i].0;
+        if !is_client_callable(method) || !crate::policy_assert::str_ends_with(method, ".subscribe")
+        {
+            return false;
+        }
+        if let Some(idx) = find_payload_class(method) {
+            if !matches!(PAYLOAD_CLASSES[idx].class, PayloadClass::Subscription) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < SNAPSHOT_FREE_SUBSCRIBE_METHODS.len() {
+        let method = SNAPSHOT_FREE_SUBSCRIBE_METHODS[j];
+        if !is_client_callable(method) || !crate::policy_assert::str_ends_with(method, ".subscribe")
+        {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+const _: () = {
+    use crate::policy_assert::{
+        all_notes_non_blank, are_disjoint_sorted, is_strictly_sorted, is_strictly_sorted_pairs,
+        is_subset_sorted, pairs_disjoint_from_sorted, pairs_disjoint_sorted,
+    };
+
+    assert!(
+        is_strictly_sorted(ROUTER_METHODS),
+        "catalog.rs: ROUTER_METHODS must be strictly sorted with no duplicates"
+    );
+    assert!(
+        is_strictly_sorted(FASTPATH_METHODS),
+        "catalog.rs: FASTPATH_METHODS must be strictly sorted with no duplicates"
+    );
+    assert!(
+        is_strictly_sorted(SUBSCRIPTION_CHANNEL_METHODS),
+        "catalog.rs: SUBSCRIPTION_CHANNEL_METHODS must be strictly sorted with no duplicates"
+    );
+    assert!(
+        is_strictly_sorted(REVERSE_METHODS),
+        "catalog.rs: REVERSE_METHODS must be strictly sorted with no duplicates"
+    );
+    assert!(
+        are_disjoint_sorted(ROUTER_METHODS, FASTPATH_METHODS),
+        "catalog.rs: ROUTER_METHODS and FASTPATH_METHODS must not overlap"
+    );
+    assert!(
+        are_disjoint_sorted(FASTPATH_METHODS, SUBSCRIPTION_CHANNEL_METHODS),
+        "catalog.rs: FASTPATH_METHODS and SUBSCRIPTION_CHANNEL_METHODS must not overlap"
+    );
+    assert!(
+        aliases_are_valid(),
+        "catalog.rs: METHOD_ALIASES must have unique aliases pointing to ROUTER_METHODS"
+    );
+
+    assert!(
+        payload_classes_strictly_sorted_and_explained(),
+        "catalog.rs: PAYLOAD_CLASSES must be strictly sorted with no duplicates and non-blank reasons"
+    );
+    assert!(
+        all_in_payload_classes(ROUTER_METHODS),
+        "catalog.rs: every ROUTER_METHODS entry must be classified in PAYLOAD_CLASSES"
+    );
+    assert!(
+        all_in_payload_classes(FASTPATH_METHODS),
+        "catalog.rs: every FASTPATH_METHODS entry must be classified in PAYLOAD_CLASSES"
+    );
+    assert!(
+        payload_classes_only_cataloged(),
+        "catalog.rs: PAYLOAD_CLASSES contains a stale method not in ROUTER_METHODS or FASTPATH_METHODS"
+    );
+    assert!(
+        payload_class_params_valid(),
+        "catalog.rs: PAYLOAD_CLASSES BulkTransfer/ExternalProxy parameters are invalid"
+    );
+
+    assert!(
+        is_strictly_sorted_pairs(COLLABORATOR_METHODS) && all_notes_non_blank(COLLABORATOR_METHODS),
+        "catalog.rs: COLLABORATOR_METHODS must be strictly sorted with no duplicates and non-blank vetting notes"
+    );
+    assert!(
+        all_pairs_client_callable_and_canonical(COLLABORATOR_METHODS),
+        "catalog.rs: every COLLABORATOR_METHODS entry must be a canonical client-callable method"
+    );
+    assert!(
+        pairs_disjoint_from_sorted(COLLABORATOR_METHODS, REVERSE_METHODS),
+        "catalog.rs: COLLABORATOR_METHODS must not list any REVERSE_METHODS entry"
+    );
+
+    assert!(
+        is_strictly_sorted(MEMBER_METHODS),
+        "catalog.rs: MEMBER_METHODS must be strictly sorted with no duplicates"
+    );
+    assert!(
+        all_router_or_fastpath(MEMBER_METHODS),
+        "catalog.rs: every MEMBER_METHODS entry must be in ROUTER_METHODS or FASTPATH_METHODS"
+    );
+    assert!(
+        pairs_disjoint_from_sorted(COLLABORATOR_METHODS, MEMBER_METHODS),
+        "catalog.rs: MEMBER_METHODS must be disjoint from COLLABORATOR_METHODS"
+    );
+
+    assert!(
+        is_strictly_sorted(APP_LEVEL1_METHODS)
+            && is_strictly_sorted(APP_LEVEL2_METHODS)
+            && is_strictly_sorted(APP_LEVEL3_METHODS),
+        "catalog.rs: APP_LEVEL1/2/3_METHODS must be strictly sorted with no duplicates"
+    );
+    assert!(
+        is_subset_sorted(APP_LEVEL1_METHODS, ROUTER_METHODS)
+            && is_subset_sorted(APP_LEVEL2_METHODS, ROUTER_METHODS)
+            && is_subset_sorted(APP_LEVEL3_METHODS, ROUTER_METHODS),
+        "catalog.rs: every APP_LEVEL1/2/3_METHODS entry must be in ROUTER_METHODS"
+    );
+    assert!(
+        no_app_session_methods(APP_LEVEL1_METHODS)
+            && no_app_session_methods(APP_LEVEL2_METHODS)
+            && no_app_session_methods(APP_LEVEL3_METHODS),
+        "catalog.rs: app allowlists must not contain app.session.* methods"
+    );
+    assert!(
+        is_subset_sorted(APP_LEVEL1_METHODS, APP_LEVEL2_METHODS)
+            && is_subset_sorted(APP_LEVEL2_METHODS, APP_LEVEL3_METHODS),
+        "catalog.rs: APP_LEVEL1_METHODS <= APP_LEVEL2_METHODS <= APP_LEVEL3_METHODS must hold"
+    );
+
+    assert!(
+        is_strictly_sorted_pairs(AGENT_FORBIDDEN_METHODS)
+            && all_notes_non_blank(AGENT_FORBIDDEN_METHODS),
+        "catalog.rs: AGENT_FORBIDDEN_METHODS must be strictly sorted with no duplicates and non-blank reasons"
+    );
+    assert!(
+        is_strictly_sorted_pairs(AGENT_UNSUPPORTED_METHODS)
+            && all_notes_non_blank(AGENT_UNSUPPORTED_METHODS),
+        "catalog.rs: AGENT_UNSUPPORTED_METHODS must be strictly sorted with no duplicates and non-blank reasons"
+    );
+    assert!(
+        all_pairs_in_payload_classes(AGENT_FORBIDDEN_METHODS)
+            && all_pairs_in_payload_classes(AGENT_UNSUPPORTED_METHODS),
+        "catalog.rs: every AGENT_FORBIDDEN_METHODS / AGENT_UNSUPPORTED_METHODS entry must be in PAYLOAD_CLASSES"
+    );
+    assert!(
+        pairs_disjoint_sorted(AGENT_FORBIDDEN_METHODS, AGENT_UNSUPPORTED_METHODS),
+        "catalog.rs: AGENT_FORBIDDEN_METHODS and AGENT_UNSUPPORTED_METHODS must not overlap"
+    );
+
+    assert!(
+        is_strictly_sorted_pairs(NODE_MODE_METHODS) && all_notes_non_blank(NODE_MODE_METHODS),
+        "catalog.rs: NODE_MODE_METHODS must be strictly sorted with no duplicates and non-blank notes"
+    );
+    assert!(
+        all_pairs_client_callable_and_canonical(NODE_MODE_METHODS),
+        "catalog.rs: every NODE_MODE_METHODS entry must be a canonical client-callable method"
+    );
+    assert!(
+        pairs_disjoint_from_sorted(NODE_MODE_METHODS, REVERSE_METHODS),
+        "catalog.rs: NODE_MODE_METHODS must not list any REVERSE_METHODS entry"
+    );
+
+    assert!(
+        is_strictly_sorted_pairs(SNAPSHOT_CHANNELS) && all_notes_non_blank(SNAPSHOT_CHANNELS),
+        "catalog.rs: SNAPSHOT_CHANNELS must be strictly sorted with no duplicates and non-blank notes"
+    );
+    assert!(
+        is_strictly_sorted(SNAPSHOT_FREE_SUBSCRIBE_METHODS),
+        "catalog.rs: SNAPSHOT_FREE_SUBSCRIBE_METHODS must be strictly sorted with no duplicates"
+    );
+    assert!(
+        pairs_disjoint_from_sorted(SNAPSHOT_CHANNELS, SNAPSHOT_FREE_SUBSCRIBE_METHODS),
+        "catalog.rs: SNAPSHOT_CHANNELS and SNAPSHOT_FREE_SUBSCRIBE_METHODS must not overlap"
+    );
+    assert!(
+        snapshot_entries_valid(),
+        "catalog.rs: every SNAPSHOT_CHANNELS / SNAPSHOT_FREE_SUBSCRIBE_METHODS entry must be a client-callable *.subscribe method"
+    );
+    assert!(
+        all_subscribe_methods_classified(ROUTER_METHODS)
+            && all_subscribe_methods_classified(FASTPATH_METHODS)
+            && all_subscribe_methods_classified(SUBSCRIPTION_CHANNEL_METHODS),
+        "catalog.rs: every *.subscribe method must be listed in SNAPSHOT_CHANNELS or SNAPSHOT_FREE_SUBSCRIBE_METHODS"
+    );
+};

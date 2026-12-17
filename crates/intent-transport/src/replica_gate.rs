@@ -498,5 +498,131 @@ pub(crate) async fn credential_current(api: &dyn intent_core::WorkspaceApi) -> b
     credential_valid(api, credential.as_ref(), caller.as_ref()).await
 }
 
+/// The decision for `method` in `const` contexts (matching [`method_decision`]:
+/// empty params, non-channel, forwarding disabled).
+#[must_use]
+pub(crate) const fn const_method_decision(method: &str) -> ReplicaDecision {
+    if let Some(label) = request_role::const_label(method) {
+        return match label {
+            RequestLabel::RequestSafe
+                if crate::policy_assert::find_sorted_pair(REPLICA_REFUSED_REQUEST_SAFE, method)
+                    .is_none() =>
+            {
+                ReplicaDecision::Local
+            }
+            RequestLabel::ReadOnly
+                if crate::policy_assert::find_sorted_pair(REPLICA_READS, method).is_some() =>
+            {
+                ReplicaDecision::Local
+            }
+            RequestLabel::ReadOnly
+                if crate::policy_assert::find_sorted_pair(REPLICA_PROCESS_READS, method)
+                    .is_some() =>
+            {
+                ReplicaDecision::LocalUnscoped
+            }
+            _ => ReplicaDecision::Refuse,
+        };
+    }
+    match crate::policy_assert::find_sorted_triple(REPLICA_OUTSIDE_ROUTER, method) {
+        Some(idx) => REPLICA_OUTSIDE_ROUTER[idx].1,
+        None => ReplicaDecision::Refuse,
+    }
+}
+
+const fn pairs_have_request_label(list: &[(&str, &str)], expected: RequestLabel) -> bool {
+    let mut i = 0;
+    while i < list.len() {
+        let matched = matches!(
+            (request_role::const_label(list[i].0), expected),
+            (Some(RequestLabel::RequestSafe), RequestLabel::RequestSafe)
+                | (Some(RequestLabel::OwnerOnly), RequestLabel::OwnerOnly)
+                | (Some(RequestLabel::ReadOnly), RequestLabel::ReadOnly)
+        );
+        if !matched {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn outside_router_entries_valid() -> bool {
+    let mut i = 0;
+    while i < REPLICA_OUTSIDE_ROUTER.len() {
+        let (method, decision, _) = REPLICA_OUTSIDE_ROUTER[i];
+        if !crate::catalog::is_client_callable(method)
+            || request_role::const_label(method).is_some()
+            || matches!(decision, ReplicaDecision::Refuse)
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn non_unary_refused_valid() -> bool {
+    let mut i = 0;
+    while i < REPLICA_NON_UNARY_REFUSED.len() {
+        if !crate::catalog::is_client_callable(REPLICA_NON_UNARY_REFUSED[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = {
+    use crate::policy_assert::{
+        all_notes_non_blank, all_triple_notes_non_blank, is_strictly_sorted,
+        is_strictly_sorted_pairs, is_strictly_sorted_triples, pairs_disjoint_sorted,
+    };
+
+    assert!(
+        is_strictly_sorted_pairs(REPLICA_REFUSED_REQUEST_SAFE)
+            && all_notes_non_blank(REPLICA_REFUSED_REQUEST_SAFE),
+        "replica_gate.rs: REPLICA_REFUSED_REQUEST_SAFE must be strictly sorted with non-blank reasons"
+    );
+    assert!(
+        pairs_have_request_label(REPLICA_REFUSED_REQUEST_SAFE, RequestLabel::RequestSafe),
+        "replica_gate.rs: every REPLICA_REFUSED_REQUEST_SAFE entry must be labelled RequestSafe"
+    );
+    assert!(
+        is_strictly_sorted_pairs(REPLICA_READS) && all_notes_non_blank(REPLICA_READS),
+        "replica_gate.rs: REPLICA_READS must be strictly sorted with non-blank reasons"
+    );
+    assert!(
+        pairs_have_request_label(REPLICA_READS, RequestLabel::ReadOnly),
+        "replica_gate.rs: every REPLICA_READS entry must be labelled ReadOnly"
+    );
+    assert!(
+        is_strictly_sorted_pairs(REPLICA_PROCESS_READS)
+            && all_notes_non_blank(REPLICA_PROCESS_READS),
+        "replica_gate.rs: REPLICA_PROCESS_READS must be strictly sorted with non-blank reasons"
+    );
+    assert!(
+        pairs_have_request_label(REPLICA_PROCESS_READS, RequestLabel::ReadOnly),
+        "replica_gate.rs: every REPLICA_PROCESS_READS entry must be labelled ReadOnly"
+    );
+    assert!(
+        pairs_disjoint_sorted(REPLICA_READS, REPLICA_PROCESS_READS),
+        "replica_gate.rs: REPLICA_READS and REPLICA_PROCESS_READS must not overlap"
+    );
+    assert!(
+        is_strictly_sorted_triples(REPLICA_OUTSIDE_ROUTER)
+            && all_triple_notes_non_blank(REPLICA_OUTSIDE_ROUTER),
+        "replica_gate.rs: REPLICA_OUTSIDE_ROUTER must be strictly sorted with non-blank reasons"
+    );
+    assert!(
+        outside_router_entries_valid(),
+        "replica_gate.rs: REPLICA_OUTSIDE_ROUTER must only list non-router client-callable served methods"
+    );
+    assert!(
+        is_strictly_sorted(REPLICA_NON_UNARY_REFUSED) && non_unary_refused_valid(),
+        "replica_gate.rs: REPLICA_NON_UNARY_REFUSED must be strictly sorted client-callable methods"
+    );
+};
+
 #[cfg(test)]
 mod tests;
