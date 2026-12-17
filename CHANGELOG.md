@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.492] - 2026-12-17
+
+### 🐛 Bug Fixes
+
+- *(executor)* Wake remote run_turn immediately on cancel during startup ([#4537](https://github.com/intent-hq/intentd/pull/4537))
+
+
 ## [0.11.491] - 2026-12-17
 
 ### 🐛 Bug Fixes
