@@ -2288,3 +2288,316 @@ async fn fast_executor_uses_single_rtt_execute_command_inline_jpeg_batch_and_ax_
     assert_eq!(exec_cmds[1]["ttlMs"], 30000);
     assert_eq!(exec_cmds[1]["action"]["captureOptions"]["format"], "jpeg");
 }
+
+#[tokio::test]
+async fn push_frame_serves_zero_rtt_screenshot_and_fences_stale_pre_input_frames() {
+    let h = Harness::new().await;
+    *h.executor.prepare_capabilities.lock().unwrap() = Some(json!({
+        "executeCommand": true,
+        "inlineScreenshot": true,
+        "frameDiff": true,
+        "frameStream": true
+    }));
+    h.remember().await;
+    let active = h.agent("startControl", json!({})).await.unwrap();
+    let session_id = active["sessionId"].as_str().unwrap().to_string();
+    {
+        let calls = h.executor.calls.lock().unwrap();
+        let start_call = calls
+            .iter()
+            .find(|c| c["operation"] == "startControl")
+            .unwrap();
+        assert_eq!(start_call["frameStream"], true);
+    }
+
+    let push_res = h
+        .client(
+            "pushFrame",
+            json!({
+                "sessionId": session_id,
+                "frame": {
+                    "afterSequence": 0,
+                    "capturedAt": "2026-12-17T00:00:00Z",
+                    "layoutId": "l1",
+                    "displays": [{
+                        "displayId": "screen",
+                        "width": 3456,
+                        "height": 2234,
+                        "originX": 0,
+                        "originY": 0,
+                        "scaleFactor": 2.0,
+                        "imageWidth": 1280,
+                        "imageHeight": 827,
+                        "mimeType": "image/jpeg",
+                        "data": "ZmFrZWpwZWc=",
+                        "frameId": "frm-1",
+                        "changedRect": { "x": 10, "y": 10, "width": 64, "height": 64 },
+                        "changedRatio": 0.05
+                    }],
+                    "windows": []
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(push_res, json!({ "accepted": true }));
+
+    // 0-RTT cache hit with explicit displayId works before single-display is confirmed,
+    // and strips unobserved-delta changedRect/changedRatio on non-diff full hits.
+    let shot1 = h
+        .agent("screenshot", json!({ "displayId": "screen" }))
+        .await
+        .unwrap();
+    assert_eq!(shot1["displays"][0]["frameId"], "frm-1");
+    assert_eq!(shot1["displays"][0]["data"], "ZmFrZWpwZWc=");
+    assert!(shot1["displays"][0].get("changedRect").is_none());
+    assert!(shot1["displays"][0].get("changedRatio").is_none());
+    assert_eq!(shot1["telemetry"]["rpcMs"], 0.0);
+    assert!(
+        !h.executor
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c["operation"] == "executeCommand"),
+        "cached stream frame must be served in 0 RTT"
+    );
+
+    // Confirm single-display layout via listDisplay (seq 1) so omitted displayId can hit cache.
+    *h.executor.result.lock().unwrap() = Some(json!({
+        "layoutId": "l1",
+        "displays": [{
+            "displayId": "screen",
+            "width": 3456,
+            "height": 2234,
+            "originX": 0,
+            "originY": 0,
+            "scaleFactor": 2.0
+        }]
+    }));
+    h.agent("listDisplay", json!({})).await.unwrap();
+
+    // 0-RTT unchanged hit when diffFrom="latest" matches the observed frameId.
+    let unchanged = h
+        .agent("screenshot", json!({ "diffFrom": "latest" }))
+        .await
+        .unwrap();
+    assert_eq!(unchanged["displays"][0]["unchanged"], true);
+    assert_eq!(unchanged["displays"][0]["diffOf"], "frm-1");
+    assert!(unchanged["displays"][0].get("data").is_none());
+    assert!(unchanged["displays"][0].get("mimeType").is_none());
+    assert_eq!(unchanged["telemetry"]["rpcMs"], 0.0);
+
+    // Live miss (seq 2) with diffFrom:"latest" + maxAgeMs:0 rewrites diffFrom to "frm-1" and strips maxAgeMs.
+    *h.executor.result.lock().unwrap() = Some(json!({
+        "capturedAt": "2026-12-17T00:00:00Z",
+        "layoutId": "l1",
+        "displays": [{
+            "displayId": "screen",
+            "width": 3456,
+            "height": 2234,
+            "originX": 0,
+            "originY": 0,
+            "scaleFactor": 2.0,
+            "imageWidth": 1280,
+            "imageHeight": 827,
+            "mimeType": "image/jpeg",
+            "data": "ZGlmZmpwZWc=",
+            "frameId": "frm-1b"
+        }],
+        "windows": []
+    }));
+    let _ = h
+        .agent("screenshot", json!({ "diffFrom": "latest", "maxAgeMs": 0 }))
+        .await
+        .unwrap();
+    {
+        let calls = h.executor.calls.lock().unwrap();
+        let last_exec = calls
+            .iter()
+            .rev()
+            .find(|c| c["operation"] == "executeCommand")
+            .unwrap();
+        assert_eq!(last_exec["action"]["diffFrom"], "frm-1");
+        assert!(last_exec["action"].get("maxAgeMs").is_none());
+    }
+
+    // Mutating command advances last_mutating_sequence to 3, fencing afterSequence=0.
+    *h.executor.result.lock().unwrap() = Some(json!({ "ok": true }));
+    h.agent("type", json!({ "text": "hello" })).await.unwrap();
+
+    let live_shot = json!({
+        "capturedAt": "2026-12-17T00:00:01Z",
+        "layoutId": "l1",
+        "displays": [{
+            "displayId": "screen",
+            "width": 3456,
+            "height": 2234,
+            "originX": 0,
+            "originY": 0,
+            "scaleFactor": 2.0,
+            "imageWidth": 1280,
+            "imageHeight": 827,
+            "mimeType": "image/jpeg",
+            "data": "bGl2ZWpwZWc=",
+            "frameId": "frm-live"
+        }],
+        "windows": []
+    });
+    *h.executor.result.lock().unwrap() = Some(live_shot.clone());
+    let shot2 = h.agent("screenshot", json!({})).await.unwrap();
+    assert_eq!(shot2["displays"][0]["frameId"], "frm-live");
+    assert_eq!(shot2["displays"][0]["data"], "bGl2ZWpwZWc=");
+
+    // Pushing a fresh post-input frame (afterSequence=3) enables 0-RTT hits again.
+    let push2 = h
+        .client(
+            "pushFrame",
+            json!({
+                "sessionId": session_id,
+                "frame": {
+                    "afterSequence": 3,
+                    "capturedAt": "2026-12-17T00:00:02Z",
+                    "layoutId": "l1",
+                    "displays": [{
+                        "displayId": "screen",
+                        "width": 3456,
+                        "height": 2234,
+                        "originX": 0,
+                        "originY": 0,
+                        "scaleFactor": 2.0,
+                        "imageWidth": 1280,
+                        "imageHeight": 827,
+                        "mimeType": "image/jpeg",
+                        "data": "ZnJlc2g=",
+                        "frameId": "frm-2"
+                    }],
+                    "windows": []
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(push2, json!({ "accepted": true }));
+    let shot3 = h.agent("screenshot", json!({})).await.unwrap();
+    assert_eq!(shot3["displays"][0]["frameId"], "frm-2");
+    assert_eq!(shot3["telemetry"]["rpcMs"], 0.0);
+
+    // maxAgeMs: 0 forces a live capture even with a fresh cached frame.
+    let before_execs = h
+        .executor
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c["operation"] == "executeCommand")
+        .count();
+    let forced = h
+        .agent("screenshot", json!({ "maxAgeMs": 0 }))
+        .await
+        .unwrap();
+    assert_eq!(forced["displays"][0]["frameId"], "frm-live");
+    let after_execs = h
+        .executor
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c["operation"] == "executeCommand")
+        .count();
+    assert_eq!(after_execs, before_execs + 1);
+
+    // Ending control rejects subsequent pushes cleanly.
+    // endControl clears volatile frame cache immediately via desktop_end_live.
+    h.agent("endControl", json!({})).await.unwrap();
+    assert!(h.services.desktop.cached_stream_frame(&h.agent).is_none());
+    assert!(h.services.desktop.observed_frame(&h.agent).is_none());
+    let after_end = h
+        .client(
+            "pushFrame",
+            json!({
+                "sessionId": session_id,
+                "frame": {
+                    "afterSequence": 4,
+                    "capturedAt": "2026-12-17T00:00:03Z",
+                    "layoutId": "l1",
+                    "displays": [{
+                        "displayId": "screen",
+                        "width": 3456,
+                        "height": 2234,
+                        "originX": 0,
+                        "originY": 0,
+                        "scaleFactor": 2.0,
+                        "mimeType": "image/jpeg",
+                        "data": "ZnJlc2g=",
+                        "frameId": "frm-3"
+                    }],
+                    "windows": []
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_end, json!({ "accepted": false }));
+}
+
+#[tokio::test]
+async fn diff_from_is_gated_when_client_lacks_frame_diff_capability() {
+    let h = Harness::new().await;
+    *h.executor.prepare_capabilities.lock().unwrap() = Some(json!({
+        "executeCommand": true,
+        "inlineScreenshot": true
+    }));
+    h.remember().await;
+    h.agent("startControl", json!({})).await.unwrap();
+    {
+        let calls = h.executor.calls.lock().unwrap();
+        let start_call = calls
+            .iter()
+            .find(|c| c["operation"] == "startControl")
+            .unwrap();
+        assert!(start_call.get("frameStream").is_none());
+    }
+
+    let err = h
+        .agent("screenshot", json!({ "diffFrom": "frm-1" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "desktop-unsupported-operation");
+    assert_eq!(err.execution.as_deref(), Some("not_started"));
+
+    // Batch captureOptions and batch screenshot steps also enforce the frameDiff capability gate.
+    let h2 = Harness::new().await;
+    *h2.executor.prepare_capabilities.lock().unwrap() = Some(json!({
+        "executeCommand": true,
+        "batch": true,
+        "inlineScreenshot": true
+    }));
+    h2.remember().await;
+    h2.agent("startControl", json!({})).await.unwrap();
+    let batch_opts_err = h2
+        .agent(
+            "batch",
+            json!({
+                "steps": [{ "kind": "wait", "ms": 50 }],
+                "captureAfter": true,
+                "captureOptions": { "diffFrom": "latest" }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(batch_opts_err.code, "desktop-unsupported-operation");
+    assert_eq!(batch_opts_err.execution.as_deref(), Some("not_started"));
+
+    let batch_step_err = h2
+        .agent(
+            "batch",
+            json!({
+                "steps": [{ "kind": "screenshot", "diffMode": "crop" }]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(batch_step_err.code, "desktop-unsupported-operation");
+    assert_eq!(batch_step_err.execution.as_deref(), Some("not_started"));
+}

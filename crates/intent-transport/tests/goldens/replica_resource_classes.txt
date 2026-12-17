@@ -128,6 +128,7 @@ crossWorkspace.listSiblings tenant
 crossWorkspace.readNote machine-link/targetWorkspaceId
 debug.sampleStacks connection-affine
 desktop.getState connection-affine
+desktop.pushFrame connection-affine
 desktop.respondPermission connection-affine
 desktop.revoke connection-affine
 desktop.setPermission connection-affine

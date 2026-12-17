@@ -18,9 +18,27 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+const MAX_PUSHED_FRAME_DATA_BYTES: usize = 524_288;
+const MAX_PUSHED_FRAME_JSON_BYTES: usize = 700_000;
+const DEFAULT_STREAM_MAX_AGE_MS: u64 = 500;
+
+#[derive(Clone)]
+struct CachedStreamFrame {
+    session_id: String,
+    after_sequence: u64,
+    layout_id: String,
+    display_id: String,
+    frame_id: Option<String>,
+    received_at: Instant,
+    result: Value,
+}
+
 #[derive(Default)]
 pub struct Runtime {
     live: Mutex<HashMap<AgentId, Live>>,
+    frame_cache: Mutex<HashMap<AgentId, CachedStreamFrame>>,
+    last_observed_frame: Mutex<HashMap<AgentId, String>>,
+    single_display_layout: Mutex<HashMap<AgentId, String>>,
     candidates: Mutex<HashMap<String, Vec<Binding>>>,
     original_candidates: Mutex<HashMap<String, Vec<Binding>>>,
     assignment_generations: Mutex<HashMap<WorkspaceId, String>>,
@@ -67,6 +85,7 @@ enum Phase {
     Active {
         session_id: String,
         sequence: u64,
+        last_mutating_sequence: u64,
     },
 }
 impl Live {
@@ -251,7 +270,7 @@ impl Runtime {
     }
     /// Reserve only on the current session. Stop can remove authority while
     /// the caller awaits validation; a cloned Live must never restore it.
-    fn reserve_command(&self, observed: &Live) -> DesktopResult<(String, u64)> {
+    fn reserve_command(&self, observed: &Live, mutating: bool) -> DesktopResult<(String, u64)> {
         let inactive = || error("desktop-not-active", "Desktop control is not active");
         let Phase::Active {
             session_id: expected,
@@ -275,6 +294,7 @@ impl Runtime {
         let Phase::Active {
             session_id,
             sequence,
+            last_mutating_sequence,
         } = &mut current.phase
         else {
             return Err(inactive());
@@ -289,7 +309,132 @@ impl Runtime {
             ));
         }
         *sequence += 1;
+        if mutating {
+            *last_mutating_sequence = *sequence;
+        }
         Ok((session_id.clone(), *sequence))
+    }
+    fn active_fencing(&self, observed: &Live) -> DesktopResult<(String, u64)> {
+        let inactive = || error("desktop-not-active", "Desktop control is not active");
+        let Phase::Active {
+            session_id: expected,
+            ..
+        } = &observed.phase
+        else {
+            return Err(inactive());
+        };
+        let revoked = self.revoked.lock().expect("desktop revocations");
+        if revoked.contains(expected) {
+            return Err(inactive());
+        }
+        let states = self.live.lock().expect("desktop state");
+        let current = states
+            .get(&observed.binding.agent_id)
+            .ok_or_else(inactive)?;
+        if current.binding.connection != observed.binding.connection {
+            return Err(inactive());
+        }
+        match &current.phase {
+            Phase::Active {
+                session_id,
+                last_mutating_sequence,
+                ..
+            } if session_id == expected => Ok((session_id.clone(), *last_mutating_sequence)),
+            _ => Err(inactive()),
+        }
+    }
+    fn clear_frame_cache(&self, agent: &AgentId) {
+        self.frame_cache
+            .lock()
+            .expect("desktop frame cache")
+            .remove(agent);
+        self.last_observed_frame
+            .lock()
+            .expect("desktop observed frames")
+            .remove(agent);
+        self.single_display_layout
+            .lock()
+            .expect("desktop single display layout")
+            .remove(agent);
+    }
+    fn set_single_display_layout(&self, agent: &AgentId, layout_id: Option<String>) {
+        let mut map = self
+            .single_display_layout
+            .lock()
+            .expect("desktop single display layout");
+        if let Some(id) = layout_id {
+            map.insert(agent.clone(), id);
+        } else {
+            map.remove(agent);
+        }
+    }
+    fn single_display_layout(&self, agent: &AgentId) -> Option<String> {
+        self.single_display_layout
+            .lock()
+            .expect("desktop single display layout")
+            .get(agent)
+            .cloned()
+    }
+    fn record_observed_frame(&self, agent: &AgentId, frame_id: &str) {
+        self.last_observed_frame
+            .lock()
+            .expect("desktop observed frames")
+            .insert(agent.clone(), frame_id.to_string());
+    }
+    fn observed_frame(&self, agent: &AgentId) -> Option<String> {
+        self.last_observed_frame
+            .lock()
+            .expect("desktop observed frames")
+            .get(agent)
+            .cloned()
+    }
+    /// Atomically verifies the session is still active on the expected connection
+    /// and stores the frame under the strict lock order `revoked -> live -> frame_cache`.
+    fn store_stream_frame_if_active(&self, observed: &Live, frame: CachedStreamFrame) -> bool {
+        let Phase::Active {
+            session_id: expected,
+            ..
+        } = &observed.phase
+        else {
+            return false;
+        };
+        let revoked = self.revoked.lock().expect("desktop revocations");
+        if revoked.contains(expected) {
+            return false;
+        }
+        let states = self.live.lock().expect("desktop state");
+        let Some(current) = states.get(&observed.binding.agent_id) else {
+            return false;
+        };
+        if current.binding.connection != observed.binding.connection {
+            return false;
+        }
+        let active_matches = matches!(
+            &current.phase,
+            Phase::Active { session_id, .. } if session_id == expected
+        );
+        if !active_matches {
+            return false;
+        }
+        let mut cache = self.frame_cache.lock().expect("desktop frame cache");
+        if cache
+            .get(&observed.binding.agent_id)
+            .is_some_and(|existing| {
+                existing.session_id == frame.session_id
+                    && frame.after_sequence < existing.after_sequence
+            })
+        {
+            return false;
+        }
+        cache.insert(observed.binding.agent_id.clone(), frame);
+        true
+    }
+    fn cached_stream_frame(&self, agent: &AgentId) -> Option<CachedStreamFrame> {
+        self.frame_cache
+            .lock()
+            .expect("desktop frame cache")
+            .get(agent)
+            .cloned()
     }
     /// Test seam: record an active desktop session of `workspace` running on
     /// `client`, the state `driving_client_target` reads for its desktop step.
@@ -313,6 +458,7 @@ impl Runtime {
             phase: Phase::Active {
                 session_id: id(),
                 sequence: 0,
+                last_mutating_sequence: 0,
             },
         });
     }
@@ -326,13 +472,18 @@ impl Runtime {
         if matches!(live.phase, Phase::Active { .. }) {
             self.assignment_changed(&live.binding.workspace_id);
         }
-        self.live
-            .lock()
-            .expect("desktop state")
-            .insert(live.binding.agent_id.clone(), live);
+        let agent = live.binding.agent_id.clone();
+        let mut states = self.live.lock().expect("desktop state");
+        states.insert(agent.clone(), live);
+        self.clear_frame_cache(&agent);
     }
     fn remove(&self, agent: &AgentId) -> Option<Live> {
-        let live = self.live.lock().expect("desktop state").remove(agent);
+        let live = {
+            let mut states = self.live.lock().expect("desktop state");
+            let removed = states.remove(agent);
+            self.clear_frame_cache(agent);
+            removed
+        };
         if let Some(live) = &live {
             if matches!(live.phase, Phase::Active { .. }) {
                 self.assignment_changed(&live.binding.workspace_id);
@@ -871,6 +1022,9 @@ impl Services {
         params["agentName"] = binding.agent_name.clone().into();
         params["leaseMs"] = 15000.into();
         params["stopReportToken"] = token.into();
+        if binding.capabilities.frame_stream {
+            params["frameStream"] = true.into();
+        }
         let ready = self.desktop_reverse(&binding, params).await;
         let result = match ready {
             Ok(ready)
@@ -904,6 +1058,7 @@ impl Services {
             phase: Phase::Active {
                 session_id: session_id.clone(),
                 sequence: 0,
+                last_mutating_sequence: 0,
             },
         };
         {
@@ -987,12 +1142,89 @@ impl Services {
             }
             _ => {}
         }
+        let uses_frame_diff = |obj: &serde_json::Map<String, Value>| {
+            obj.contains_key("diffFrom") || obj.contains_key("diffMode")
+        };
+        let action_uses_frame_diff = match action["kind"].as_str() {
+            Some("screenshot") => action.as_object().is_some_and(uses_frame_diff),
+            Some("batch") => {
+                action
+                    .get("captureOptions")
+                    .and_then(Value::as_object)
+                    .is_some_and(uses_frame_diff)
+                    || action
+                        .get("steps")
+                        .and_then(Value::as_array)
+                        .is_some_and(|steps| {
+                            steps.iter().any(|step| {
+                                step["kind"] == "screenshot"
+                                    && step.as_object().is_some_and(uses_frame_diff)
+                            })
+                        })
+            }
+            _ => false,
+        };
+        if !caps.frame_diff && action_uses_frame_diff {
+            return Err(unsupported(
+                "Diff-only screenshots are unavailable on this client",
+            ));
+        }
+        if action["kind"] == "screenshot" && caps.frame_stream {
+            if let Some(cached) =
+                self.try_serve_cached_screenshot(&live, agent, &action, validate_ms)?
+            {
+                return Ok(cached);
+            }
+        }
+        // Strip daemon-only maxAgeMs before dispatch (older executors reject unknown keys)
+        // and resolve diffFrom:"latest" to the agent's actually observed frameId so
+        // background stream ticks cannot mask unobserved screen changes.
+        let observed_for_diff = self.desktop.observed_frame(agent);
+        let rewrite_shot_opts = |obj: &mut serde_json::Map<String, Value>| {
+            obj.remove("maxAgeMs");
+            if let Some(obs) = observed_for_diff
+                .as_deref()
+                .filter(|_| obj.get("diffFrom").and_then(Value::as_str) == Some("latest"))
+            {
+                obj.insert("diffFrom".into(), Value::String(obs.to_string()));
+            }
+        };
+        match action["kind"].as_str() {
+            Some("screenshot") => {
+                if let Some(obj) = action.as_object_mut() {
+                    rewrite_shot_opts(obj);
+                }
+            }
+            Some("batch") => {
+                if let Some(opts) = action
+                    .get_mut("captureOptions")
+                    .and_then(Value::as_object_mut)
+                {
+                    rewrite_shot_opts(opts);
+                }
+                if let Some(steps) = action.get_mut("steps").and_then(Value::as_array_mut) {
+                    for step in steps {
+                        if let Some(obj) = step
+                            .as_object_mut()
+                            .filter(|o| o.get("kind").and_then(Value::as_str) == Some("screenshot"))
+                        {
+                            rewrite_shot_opts(obj);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         if caps.inline_screenshot {
             apply_fast_screenshot_defaults(&mut action);
         }
         let is_batch = action["kind"] == "batch";
+        let is_mutating = !matches!(
+            action["kind"].as_str(),
+            Some("listDisplay" | "screenshot" | "uiTree")
+        );
         let ttl_ms: u64 = if is_batch { 30_000 } else { 10_000 };
-        let (session_id, sequence) = self.desktop.reserve_command(&live)?;
+        let (session_id, sequence) = self.desktop.reserve_command(&live, is_mutating)?;
         let start = tokio::time::Instant::now();
         let deadline = start + Duration::from_millis(ttl_ms);
         let command_id = id();
@@ -1136,7 +1368,177 @@ impl Services {
             e.execution = Some("unknown".into());
             return Err(e);
         }
+        if let Ok(ref value) = result {
+            if result_action["kind"] == "listDisplay" {
+                let single_layout = value["displays"]
+                    .as_array()
+                    .filter(|d| d.len() == 1)
+                    .and_then(|_| value["layoutId"].as_str())
+                    .map(str::to_string);
+                self.desktop.set_single_display_layout(agent, single_layout);
+            } else if let Some(lid) = value["layoutId"].as_str().filter(|_| {
+                result_action["kind"] == "screenshot" && result_action.get("displayId").is_none()
+            }) {
+                self.desktop
+                    .set_single_display_layout(agent, Some(lid.to_string()));
+            }
+            let shot = if is_batch {
+                value.get("screenshot")
+            } else if result_action["kind"] == "screenshot" {
+                Some(value)
+            } else {
+                None
+            };
+            if let Some(frame_id) = shot
+                .and_then(|s| s["displays"].as_array())
+                .and_then(|d| d.first())
+                .and_then(|d| d["frameId"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                self.desktop.record_observed_frame(agent, frame_id);
+            }
+        }
         result
+    }
+    fn try_serve_cached_screenshot(
+        &self,
+        live: &Live,
+        agent: &AgentId,
+        action: &Value,
+        validate_ms: f64,
+    ) -> DesktopResult<Option<Value>> {
+        let (session_id, last_mutating_sequence) = self.desktop.active_fencing(live)?;
+        let max_age_ms = action
+            .get("maxAgeMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_STREAM_MAX_AGE_MS);
+        if max_age_ms == 0 {
+            return Ok(None);
+        }
+        let default_profile = action.get("saveAsset").and_then(Value::as_bool) != Some(true)
+            && action.get("inline").and_then(Value::as_bool) != Some(false)
+            && action
+                .get("format")
+                .and_then(Value::as_str)
+                .is_none_or(|f| f == "jpeg")
+            && action.get("cropWindowId").is_none()
+            && action.get("region").is_none()
+            && action
+                .get("maxEdge")
+                .and_then(Value::as_u64)
+                .is_none_or(|n| n == 1280)
+            && action
+                .get("quality")
+                .and_then(Value::as_u64)
+                .is_none_or(|n| n == 78);
+        if !default_profile {
+            return Ok(None);
+        }
+        let Some(cached) = self.desktop.cached_stream_frame(agent) else {
+            return Ok(None);
+        };
+        if cached.session_id != session_id
+            || cached.after_sequence < last_mutating_sequence
+            || cached.received_at.elapsed() > Duration::from_millis(max_age_ms)
+        {
+            return Ok(None);
+        }
+        if action
+            .get("layoutId")
+            .and_then(Value::as_str)
+            .is_some_and(|l| l != cached.layout_id)
+        {
+            return Ok(None);
+        }
+        if let Some(req_display_id) = action.get("displayId").and_then(Value::as_str) {
+            if req_display_id != cached.display_id {
+                return Ok(None);
+            }
+        } else if self.desktop.single_display_layout(agent).as_deref()
+            != Some(cached.layout_id.as_str())
+        {
+            return Ok(None);
+        }
+        let diff_from = action.get("diffFrom").and_then(Value::as_str);
+        if let Some(requested_base) = diff_from {
+            let observed = self.desktop.observed_frame(agent);
+            let effective_base = if requested_base == "latest" {
+                observed.as_deref()
+            } else {
+                Some(requested_base)
+            };
+            if let Some(base) = effective_base.filter(|&b| cached.frame_id.as_deref() == Some(b)) {
+                let mut out = cached.result.clone();
+                if let Some(dobj) = out["displays"]
+                    .as_array_mut()
+                    .and_then(|a| a.first_mut())
+                    .and_then(Value::as_object_mut)
+                {
+                    for k in [
+                        "data",
+                        "mimeType",
+                        "assetId",
+                        "url",
+                        "imageWidth",
+                        "imageHeight",
+                        "cropOffset",
+                        "cropWidth",
+                        "cropHeight",
+                        "changedRect",
+                        "changedRatio",
+                        "diffFallback",
+                    ] {
+                        dobj.remove(k);
+                    }
+                    dobj.insert("unchanged".into(), Value::Bool(true));
+                    dobj.insert("diffOf".into(), Value::String(base.to_string()));
+                    dobj.insert("changedRatio".into(), json!(0.0));
+                }
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert(
+                        "telemetry".into(),
+                        json!({
+                            "totalMs": 0,
+                            "validateMs": validate_ms.round(),
+                            "rpcMs": 0,
+                        }),
+                    );
+                }
+                return Ok(Some(out));
+            }
+            return Ok(None);
+        }
+        let is_full_image = cached.result["displays"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_object)
+            .is_some_and(|d| d.contains_key("data") && !d.contains_key("cropOffset"));
+        if !is_full_image {
+            return Ok(None);
+        }
+        if let Some(frame_id) = cached.frame_id.as_deref() {
+            self.desktop.record_observed_frame(agent, frame_id);
+        }
+        let mut out = cached.result;
+        if let Some(dobj) = out["displays"]
+            .as_array_mut()
+            .and_then(|a| a.first_mut())
+            .and_then(Value::as_object_mut)
+        {
+            dobj.remove("changedRect");
+            dobj.remove("changedRatio");
+        }
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "telemetry".into(),
+                json!({
+                    "totalMs": 0,
+                    "validateMs": validate_ms.round(),
+                    "rpcMs": 0,
+                }),
+            );
+        }
+        Ok(Some(out))
     }
     async fn desktop_outcome(
         &self,
@@ -1219,6 +1621,7 @@ impl Services {
                 return Ok(json!({"ended":false,"withdrawn":false}));
             }
             states.remove(agent);
+            self.desktop.clear_frame_cache(agent);
         }
         if matches!(live.phase, Phase::Active { .. }) {
             self.desktop.assignment_changed(&live.binding.workspace_id);
@@ -1301,6 +1704,7 @@ impl Services {
             "setPermission" => &["workspaceId", "agentId", "computerId", "allowed"],
             "respondPermission" => &["workspaceId", "requestId", "decision"],
             "revoke" => &["workspaceId", "sessionId", "reason", "stopReport"],
+            "pushFrame" => &["workspaceId", "sessionId", "frame"],
             _ => return Err(error("invalid-params", "Unknown desktop control method")),
         };
         if args
@@ -1311,6 +1715,11 @@ impl Services {
         }
         if method == "revoke" {
             return self.desktop_revoke(&workspace, &args, &connection).await;
+        }
+        if method == "pushFrame" {
+            return self
+                .desktop_push_frame(&workspace, &args, &connection)
+                .await;
         }
         let target = self.driving_client_target(&workspace).await?;
         let unassigned = matches!(target, intent_core::ReverseTarget::Default);
@@ -1563,6 +1972,100 @@ impl Services {
         }
         Ok(result)
     }
+    async fn desktop_push_frame(
+        &self,
+        workspace: &WorkspaceId,
+        args: &Value,
+        connection: &DesktopConnection,
+    ) -> DesktopResult<Value> {
+        let session = string(args, "sessionId")?;
+        let Some(mut frame_obj) = args.get("frame").and_then(Value::as_object).cloned() else {
+            return Err(error("invalid-params", "Invalid desktop frame"));
+        };
+        let after_sequence = frame_obj
+            .remove("afterSequence")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| error("invalid-params", "Missing afterSequence"))?;
+        let live = {
+            let states = self.desktop.live.lock().expect("desktop state");
+            states
+                .values()
+                .find(|l| {
+                    &l.binding.workspace_id == workspace
+                        && matches!(&l.phase, Phase::Active { session_id, .. } if session_id == session)
+                })
+                .cloned()
+        };
+        let Some(live) = live else {
+            return Ok(json!({ "accepted": false }));
+        };
+        if live.binding.connection != *connection || !live.binding.capabilities.frame_stream {
+            return Ok(json!({ "accepted": false }));
+        }
+        if self.desktop_validate(&live.binding).await.is_err() {
+            return Ok(json!({ "accepted": false }));
+        }
+        let frame_value = Value::Object(frame_obj);
+        if frame_value.to_string().len() > MAX_PUSHED_FRAME_JSON_BYTES {
+            return Err(error("invalid-params", "Desktop frame exceeds size limit"));
+        }
+        let Some(first_display) = frame_value["displays"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_object)
+        else {
+            return Err(error("invalid-params", "Invalid desktop frame"));
+        };
+        if first_display.get("unchanged") == Some(&Value::Bool(true))
+            || first_display.contains_key("cropOffset")
+            || first_display.get("mimeType").and_then(Value::as_str) != Some("image/jpeg")
+        {
+            return Err(error(
+                "invalid-params",
+                "Streamed desktop frames must be full uncropped JPEG images",
+            ));
+        }
+        let Some(data_str) = first_display.get("data").and_then(Value::as_str) else {
+            return Err(error("invalid-params", "Desktop frame missing image data"));
+        };
+        if data_str.is_empty() || data_str.len() > MAX_PUSHED_FRAME_DATA_BYTES {
+            return Err(error(
+                "invalid-params",
+                "Desktop frame image exceeds 512 KiB limit",
+            ));
+        }
+        let dummy_action = json!({ "kind": "screenshot", "inline": true, "saveAsset": false });
+        if validate_screenshot_result(&frame_value, &dummy_action, workspace).is_err() {
+            return Err(error("invalid-params", "Invalid desktop frame"));
+        }
+        let layout_id = frame_value["layoutId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let display_id = frame_value["displays"][0]["displayId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let frame_id = frame_value["displays"][0]
+            .get("frameId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        // Atomically re-check session activity under revoked -> live -> frame_cache
+        // so concurrent Stop/endControl cannot leave a stale frame in volatile memory.
+        let accepted = self.desktop.store_stream_frame_if_active(
+            &live,
+            CachedStreamFrame {
+                session_id: session.to_string(),
+                after_sequence,
+                layout_id,
+                display_id,
+                frame_id,
+                received_at: Instant::now(),
+                result: frame_value,
+            },
+        );
+        Ok(json!({ "accepted": accepted }))
+    }
     async fn desktop_revoke(
         &self,
         workspace: &WorkspaceId,
@@ -1641,6 +2144,7 @@ impl Services {
             );
             if active {
                 states.remove(&binding.agent_id);
+                self.desktop.clear_frame_cache(&binding.agent_id);
             }
             active
         };
@@ -2190,7 +2694,18 @@ fn validate_screenshot_result(
         "cropOffset",
         "cropWidth",
         "cropHeight",
+        "frameId",
+        "unchanged",
+        "diffOf",
+        "changedRect",
+        "changedRatio",
+        "diffFallback",
     ];
+    let unchanged = dobj
+        .get("unchanged")
+        .map(|v| v.as_bool().ok_or(()))
+        .transpose()?
+        .unwrap_or(false);
     if dobj.keys().any(|k| !allowed_display.contains(&k.as_str()))
         || string(display, "displayId").is_err()
         || !["width", "height"]
@@ -2202,17 +2717,56 @@ fn validate_screenshot_result(
         || !display["scaleFactor"]
             .as_f64()
             .is_some_and(|n| n.is_finite() && n > 0.0)
-        || !matches!(
-            display["mimeType"].as_str(),
-            Some("image/png" | "image/jpeg")
-        )
+        || dobj
+            .get("frameId")
+            .is_some_and(|v| v.as_str().is_none_or(str::is_empty))
+        || dobj
+            .get("diffOf")
+            .is_some_and(|v| v.as_str().is_none_or(str::is_empty))
+        || dobj.get("changedRatio").is_some_and(|v| {
+            !v.as_f64()
+                .is_some_and(|n| n.is_finite() && (0.0..=1.0).contains(&n))
+        })
+        || dobj
+            .get("diffFallback")
+            .is_some_and(|v| !matches!(v.as_str(), Some("full" | "stale_base" | "area_threshold")))
     {
         return Err(());
     }
     let has_asset = dobj.contains_key("assetId") || dobj.contains_key("url");
     let has_data = dobj.contains_key("data");
-    if !has_asset && !has_data {
+    if unchanged {
+        if has_asset || has_data || dobj.contains_key("mimeType") {
+            return Err(());
+        }
+    } else if !matches!(
+        display["mimeType"].as_str(),
+        Some("image/png" | "image/jpeg")
+    ) || (!has_asset && !has_data)
+    {
         return Err(());
+    }
+    if let Some(rect) = dobj.get("changedRect") {
+        let Some(rmap) = rect.as_object() else {
+            return Err(());
+        };
+        let dw = display["width"].as_u64().ok_or(())?;
+        let dh = display["height"].as_u64().ok_or(())?;
+        let rx = rmap.get("x").and_then(Value::as_u64).ok_or(())?;
+        let ry = rmap.get("y").and_then(Value::as_u64).ok_or(())?;
+        let rw = rmap
+            .get("width")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .ok_or(())?;
+        let rh = rmap
+            .get("height")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .ok_or(())?;
+        if rmap.len() != 4 || rx.saturating_add(rw) > dw || ry.saturating_add(rh) > dh {
+            return Err(());
+        }
     }
     if has_asset {
         let asset = string(display, "assetId").map_err(|_| ())?;

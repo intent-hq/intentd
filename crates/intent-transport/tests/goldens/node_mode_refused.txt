@@ -137,6 +137,7 @@ crossWorkspace.listSiblings
 crossWorkspace.readNote
 debug.sampleStacks
 desktop.getState
+desktop.pushFrame
 desktop.respondPermission
 desktop.revoke
 desktop.setPermission

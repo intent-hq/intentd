@@ -280,6 +280,10 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
             json!({ "workspaceId": ws, "agentId": "a1" }),
         ),
         (
+            "desktop.pushFrame",
+            json!({ "workspaceId": ws, "sessionId": "s1", "frame": {} }),
+        ),
+        (
             "desktop.respondPermission",
             json!({ "workspaceId": ws, "requestId": "r1", "decision": "allow_once" }),
         ),

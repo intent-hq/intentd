@@ -284,6 +284,7 @@ pub const REPLICA_RESOURCE_CLASSES: &[(&str, ResourceClass)] = &[
     ("crossWorkspace.readNote", ML_TARGET_WS),
     ("debug.sampleStacks", CONN_AFFINE),
     ("desktop.getState", CONN_AFFINE),
+    ("desktop.pushFrame", CONN_AFFINE),
     ("desktop.respondPermission", CONN_AFFINE),
     ("desktop.revoke", CONN_AFFINE),
     ("desktop.setPermission", CONN_AFFINE),

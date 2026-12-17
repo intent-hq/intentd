@@ -125,6 +125,8 @@ pub struct DesktopExecutorCapabilities {
     pub ui_tree: bool,
     pub semantic_actions: bool,
     pub warm_capture: bool,
+    pub frame_diff: bool,
+    pub frame_stream: bool,
 }
 
 /// An opaque incarnation, bound to admission and the latest hello. Never inferred
@@ -227,6 +229,9 @@ fn validate_action_inner(
             "saveAsset",
             "cropWindowId",
             "region",
+            "diffFrom",
+            "diffMode",
+            "maxAgeMs",
         ],
         "move" => &[
             "displayId",
@@ -376,6 +381,24 @@ fn validate_action_inner(
                 {
                     return Err(invalid());
                 }
+            }
+            if object
+                .get("diffFrom")
+                .is_some_and(|v| !v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128))
+            {
+                return Err(invalid());
+            }
+            if object
+                .get("diffMode")
+                .is_some_and(|v| !matches!(v.as_str(), Some("auto" | "crop" | "skip")))
+            {
+                return Err(invalid());
+            }
+            if object
+                .get("maxAgeMs")
+                .is_some_and(|v| v.as_u64().is_none_or(|n| n > 10_000))
+            {
+                return Err(invalid());
             }
         }
         "click" => {
@@ -864,6 +887,14 @@ mod tests {
         assert!(validate_action("setValue", &json!({"elementId":"el-1","value":"hi"})).is_ok());
         assert!(validate_action("pressMenu", &json!({"path":["File","Export"]})).is_ok());
         assert!(validate_action("pressMenu", &json!({"path":[]})).is_err());
+        assert!(validate_action(
+            "screenshot",
+            &json!({"diffFrom":"frm-1","diffMode":"auto","maxAgeMs":500})
+        )
+        .is_ok());
+        assert!(validate_action("screenshot", &json!({"diffFrom":""})).is_err());
+        assert!(validate_action("screenshot", &json!({"diffMode":"invalid"})).is_err());
+        assert!(validate_action("screenshot", &json!({"maxAgeMs":10001})).is_err());
     }
 }
 

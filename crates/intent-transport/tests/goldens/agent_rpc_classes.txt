@@ -135,6 +135,7 @@ read crossWorkspace.listSiblings
 read crossWorkspace.readNote
 read debug.sampleStacks
 forbidden-to-agent desktop.getState
+forbidden-to-agent desktop.pushFrame
 forbidden-to-agent desktop.respondPermission
 forbidden-to-agent desktop.revoke
 forbidden-to-agent desktop.setPermission

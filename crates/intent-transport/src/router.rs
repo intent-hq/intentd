@@ -2757,6 +2757,7 @@ async fn desktop_methods(
 ) -> Result<Value, RpcErr> {
     match method {
         "desktop.getState" => dispatch_desktop(api, "desktop.getState", params).await,
+        "desktop.pushFrame" => dispatch_desktop(api, "desktop.pushFrame", params).await,
         "desktop.respondPermission" => {
             dispatch_desktop(api, "desktop.respondPermission", params).await
         }
