@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.495] - 2026-12-17
+
+### 🚀 Features
+
+- *(server)* Record NATS health and forwarding in server_process (P5a) ([#4542](https://github.com/intent-hq/intentd/pull/4542))
+
+
 ## [0.11.494] - 2026-12-17
 
 ### 🐛 Bug Fixes
