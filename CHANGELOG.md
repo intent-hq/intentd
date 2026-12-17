@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.490] - 2026-12-17
+
+### 🐛 Bug Fixes
+
+- *(desktop)* Document batch step kind discriminator in ws.desktop.batch help ([#4533](https://github.com/intent-hq/intentd/pull/4533))
+- *(mcp)* Scope bound_methods scanner to dispatch function ([#4534](https://github.com/intent-hq/intentd/pull/4534))
+
+
 ## [0.11.489] - 2026-12-17
 
 ### 🐛 Bug Fixes
