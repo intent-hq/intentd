@@ -96,12 +96,17 @@ fn same_process(entry: &ProcessEntry, instance_id: &str, internal_addr: &str) ->
 /// The holder comes first and is always a candidate. When the holder reports
 /// NATS down (directly or through a cluster-wide outage), the tenant falls
 /// back to holder-sticky. Otherwise every other live process that forwards
-/// and reports NATS healthy is a candidate. `excluded` (negative cache and
-/// already-tried processes) is removed last.
+/// and reports NATS healthy is a candidate.
+///
+/// `negative` (the negative cache) removes replicas only: the holder lookup
+/// is the source of truth for the holder, so a cached failure never cuts a
+/// tenant off from it. `tried` (processes this upgrade already dialled)
+/// removes any candidate, the holder included.
 pub(crate) fn spread_candidates(
     holder: &HolderTarget,
     directory: &Directory,
-    excluded: &HashSet<String>,
+    negative: &HashSet<RouteKey>,
+    tried: &HashSet<RouteKey>,
 ) -> Vec<HolderTarget> {
     // A holder not (yet) in the directory snapshot is treated as healthy:
     // the holder lookup just proved its row live.
@@ -119,8 +124,21 @@ pub(crate) fn spread_candidates(
         replicas.sort_by(|a, b| a.target.instance_id.cmp(&b.target.instance_id));
         out.extend(replicas.into_iter().map(|e| e.target.clone()));
     }
-    out.retain(|t| !excluded.contains(&t.instance_id));
+    out.retain(|t| {
+        let key = route_key(t);
+        let is_holder =
+            t.instance_id == holder.instance_id && t.internal_addr == holder.internal_addr;
+        !tried.contains(&key) && (is_holder || !negative.contains(&key))
+    });
     out
+}
+
+/// A process as dialled: `(instance_id, internal_addr)`, so a process that
+/// restarts at a new address is not skipped for its old one.
+pub(crate) type RouteKey = (String, String);
+
+pub(crate) fn route_key(target: &HolderTarget) -> RouteKey {
+    (target.instance_id.clone(), target.internal_addr.clone())
 }
 
 /// Pick the candidate with the fewest connections (`load`), breaking ties
@@ -274,21 +292,21 @@ impl ProcessDirectory {
 /// dial, so the next upgrades try another candidate.
 #[derive(Default)]
 pub(crate) struct NegativeRoutes {
-    entries: Mutex<HashMap<(String, String), Instant>>,
+    entries: Mutex<HashMap<(String, RouteKey), Instant>>,
 }
 
 impl NegativeRoutes {
-    pub fn insert(&self, tenant: &str, instance_id: &str, ttl: Duration) {
+    pub fn insert(&self, tenant: &str, target: &HolderTarget, ttl: Duration) {
         let mut map = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         map.retain(|_, until| *until > now);
-        map.insert((tenant.to_owned(), instance_id.to_owned()), now + ttl);
+        map.insert((tenant.to_owned(), route_key(target)), now + ttl);
     }
 
-    pub fn excluded(&self, tenant: &str) -> HashSet<String> {
+    pub fn excluded(&self, tenant: &str) -> HashSet<RouteKey> {
         let map = self
             .entries
             .lock()
@@ -296,7 +314,7 @@ impl NegativeRoutes {
         let now = Instant::now();
         map.iter()
             .filter(|((t, _), until)| t == tenant && **until > now)
-            .map(|((_, id), _)| id.clone())
+            .map(|((_, key), _)| key.clone())
             .collect()
     }
 }
@@ -404,7 +422,7 @@ mod tests {
             ],
             now,
         );
-        let got = spread_candidates(&target("h"), &d, &HashSet::new());
+        let got = spread_candidates(&target("h"), &d, &HashSet::new(), &HashSet::new());
         assert_eq!(ids(&got), ["h", "r1"]);
     }
 
@@ -413,12 +431,22 @@ mod tests {
         let now = Instant::now();
         let d = dir(&[("h", false, true), ("r1", true, true)], now);
         assert_eq!(
-            ids(&spread_candidates(&target("h"), &d, &HashSet::new())),
+            ids(&spread_candidates(
+                &target("h"),
+                &d,
+                &HashSet::new(),
+                &HashSet::new()
+            )),
             ["h"]
         );
         let all_down = dir(&[("h", false, true), ("r1", false, true)], now);
         assert_eq!(
-            ids(&spread_candidates(&target("h"), &all_down, &HashSet::new())),
+            ids(&spread_candidates(
+                &target("h"),
+                &all_down,
+                &HashSet::new(),
+                &HashSet::new()
+            )),
             ["h"]
         );
     }
@@ -430,8 +458,8 @@ mod tests {
             &[("h", true, true), ("r1", true, true), ("r2", true, true)],
             now,
         );
-        let excluded: HashSet<String> = ["r2".to_owned()].into();
-        let got = spread_candidates(&target("h"), &d, &excluded);
+        let negative: HashSet<RouteKey> = [route_key(&target("r2"))].into();
+        let got = spread_candidates(&target("h"), &d, &negative, &HashSet::new());
         assert_eq!(ids(&got), ["h", "r1"]);
         let load: HashMap<String, usize> = [("h".to_owned(), 2), ("r1".to_owned(), 1)].into();
         assert_eq!(least_loaded(&got, &load, 7).unwrap().instance_id, "r1");
@@ -439,6 +467,51 @@ mod tests {
         assert_eq!(least_loaded(&got, &tied, 0).unwrap().instance_id, "h");
         assert_eq!(least_loaded(&got, &tied, 1).unwrap().instance_id, "r1");
         assert!(least_loaded(&[], &tied, 0).is_none());
+    }
+
+    #[test]
+    fn the_negative_cache_never_removes_the_holder() {
+        let now = Instant::now();
+        let none = HashSet::new();
+        let negative: HashSet<RouteKey> = [route_key(&target("h"))].into();
+        // Holder-only fallback (holder NATS down) and no forwarding replica:
+        // a cached failure of the holder must not leave zero candidates.
+        let fallback = dir(&[("h", false, true), ("r1", true, true)], now);
+        assert_eq!(
+            ids(&spread_candidates(
+                &target("h"),
+                &fallback,
+                &negative,
+                &none
+            )),
+            ["h"]
+        );
+        let no_forwarders = dir(&[("h", true, false), ("r1", true, false)], now);
+        assert_eq!(
+            ids(&spread_candidates(
+                &target("h"),
+                &no_forwarders,
+                &negative,
+                &none
+            )),
+            ["h"]
+        );
+        // Only this upgrade's own failed dial skips the holder.
+        let d = dir(&[("h", true, true), ("r1", true, true)], now);
+        let tried: HashSet<RouteKey> = [route_key(&target("h"))].into();
+        assert_eq!(
+            ids(&spread_candidates(&target("h"), &d, &none, &tried)),
+            ["r1"]
+        );
+        // A replica is keyed by address: its cached failure at an old
+        // address does not skip it at a new one.
+        let mut moved = target("r1");
+        moved.internal_addr = "r1:2".to_owned();
+        let stale: HashSet<RouteKey> = [route_key(&moved)].into();
+        assert_eq!(
+            ids(&spread_candidates(&target("h"), &d, &stale, &none)),
+            ["h", "r1"]
+        );
     }
 
     #[test]

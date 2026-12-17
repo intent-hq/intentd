@@ -39,8 +39,8 @@ use crate::certs::{parse_server_name, TenantCertManager};
 use crate::config::{is_loopback_target, InternalHopTls, RouterConfig, RouterMode};
 use crate::holder::{check_startup_compatibility, HolderLookup, HolderResolver, HolderTarget};
 use crate::spread::{
-    least_loaded, random_tie_break, spread_candidates, spread_drain, NegativeRoutes, PendingPick,
-    PendingPicks, ProcessDirectory, SpreadDrain,
+    least_loaded, random_tie_break, route_key, spread_candidates, spread_drain, NegativeRoutes,
+    PendingPick, PendingPicks, ProcessDirectory, RouteKey, SpreadDrain,
 };
 
 /// Paths accepted by the public router listener (all others, including
@@ -1138,25 +1138,18 @@ async fn spread_dial(
     head: &ParsedUpgradeHead,
     raw_head: &[u8],
 ) -> SpreadDial {
-    let holder = match state.holders.lookup(tenant).await {
-        HolderLookup::Live(target) => target,
-        HolderLookup::NoHolder | HolderLookup::IncompatibleProtocol { .. } => {
-            return SpreadDial::Unavailable { retry_after: 1 };
-        }
-        HolderLookup::StoreUnavailable(err) => {
-            tracing::warn!(tenant, %err, "holder lookup failed");
-            return SpreadDial::Unavailable { retry_after: 2 };
-        }
+    let mut holder = match spread_holder(state.holders.lookup(tenant).await, tenant) {
+        Ok(holder) => holder,
+        Err(retry_after) => return SpreadDial::Unavailable { retry_after },
     };
     let Some(directory) = &state.directory else {
         return SpreadDial::Unavailable { retry_after: 1 };
     };
     let processes = directory.snapshot(state.config.route_cache_ttl).await;
-    let mut tried: HashSet<String> = HashSet::new();
+    let mut tried: HashSet<RouteKey> = HashSet::new();
     for _attempt in 0..2 {
-        let mut excluded = state.negative_routes.excluded(tenant);
-        excluded.extend(tried.iter().cloned());
-        let candidates = spread_candidates(&holder, &processes, &excluded);
+        let negative = state.negative_routes.excluded(tenant);
+        let candidates = spread_candidates(&holder, &processes, &negative, &tried);
         let mut load = state.active.counts_by_instance();
         for (id, n) in state.pending_picks.snapshot() {
             *load.entry(id).or_default() += n;
@@ -1184,19 +1177,41 @@ async fn spread_dial(
                     instance = %target.instance_id,
                     "spread candidate refused the upgrade; trying the next one"
                 );
-                if target.instance_id == holder.instance_id {
-                    state.holders.invalidate(tenant);
+                tried.insert(route_key(&target));
+                let was_holder = target.instance_id == holder.instance_id
+                    && target.internal_addr == holder.internal_addr;
+                if !was_holder {
+                    state
+                        .negative_routes
+                        .insert(tenant, &target, state.config.negative_route_ttl);
+                    continue;
                 }
-                state.negative_routes.insert(
-                    tenant,
-                    &target.instance_id,
-                    state.config.negative_route_ttl,
-                );
-                tried.insert(target.instance_id);
+                // The holder refused (a hand-off, or a stale route): look it
+                // up again, as holder-sticky does, and retry around the new
+                // holder. The holder is never negative-cached; the lookup is
+                // its source of truth.
+                state.holders.invalidate(tenant);
+                holder = match spread_holder(state.holders.lookup_fresh(tenant).await, tenant) {
+                    Ok(holder) => holder,
+                    Err(retry_after) => return SpreadDial::Unavailable { retry_after },
+                };
             }
         }
     }
     SpreadDial::Unavailable { retry_after: 1 }
+}
+
+/// The tenant holder for a spread upgrade, or the `Retry-After` seconds of
+/// the `503` holder-sticky mode answers when there is none.
+fn spread_holder(lookup: HolderLookup, tenant: &str) -> std::result::Result<HolderTarget, u64> {
+    match lookup {
+        HolderLookup::Live(target) => Ok(target),
+        HolderLookup::NoHolder | HolderLookup::IncompatibleProtocol { .. } => Err(1),
+        HolderLookup::StoreUnavailable(err) => {
+            tracing::warn!(tenant, %err, "holder lookup failed");
+            Err(2)
+        }
+    }
 }
 
 type BoxedStream = Box<dyn AsyncReadWrite>;

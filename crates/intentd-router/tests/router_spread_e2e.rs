@@ -918,3 +918,54 @@ async fn spread_mode_sends_invite_and_tunnel_to_the_holder() {
     }
     db.drop_schema().await;
 }
+
+/// When the cached holder refuses a spread upgrade (here: it is gone after
+/// a hand-off, and no process forwards), the router looks the holder up
+/// again and dials the new one, as holder-sticky mode does, instead of
+/// answering 503.
+#[tokio::test]
+async fn spread_mode_retries_the_new_holder_when_the_cached_holder_fails() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let bundle = generate_mtls_bundle();
+    let a = MockServer::start("a", &bundle, false).await;
+    let b = MockServer::start("b", &bundle, false).await;
+    let (store_a, lease_a) = claim_tenant(&db.pool, "alpha", "a").await;
+    // Nothing forwards, so the holder is the only candidate.
+    register(&db.pool, "a", &a.addr, LONG_TTL, false).await;
+    register(&db.pool, "b", &b.addr, LONG_TTL, false).await;
+    let mut cfg = spread_config(&bundle, FAST_GRACE);
+    // The route cache keeps naming `a` after the hand-off.
+    cfg.route_cache_ttl = Duration::from_secs(600);
+    let router = Router::start(db.pool.clone(), keyring(), cfg)
+        .await
+        .expect("start router");
+    let handle = router.handle();
+
+    let (mut ws, server) = connect(router.port()).await;
+    assert_eq!(server, "a");
+    let _ = ws.close(None).await;
+    // With no live connection the poll loop never refreshes `alpha`'s route.
+    tokio::time::timeout(test_timeout(Duration::from_secs(10)), async {
+        while !handle.connections_by_instance().is_empty() {
+            // timing-guard: poll interval while the closed connection unregisters
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the first client unregisters");
+
+    store_a.tenant_fence().expect("fence").fire("handoff");
+    assert!(store_a.release_tenant_lease(lease_a.epoch).await.unwrap());
+    let (_store_b, _lease_b) = claim_tenant(&db.pool, "alpha", "b").await;
+    a.stop().await;
+
+    let (mut ws, server) = connect(router.port()).await;
+    assert_eq!(server, "b", "the upgrade follows the new holder");
+    let _ = ws.close(None).await;
+
+    router.stop().await;
+    b.stop().await;
+    db.drop_schema().await;
+}
