@@ -5087,16 +5087,19 @@ mod tests {
         }
 
         let mut stops = 0;
-        let drained = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while let Some(frame) = bulk_rx.recv().await {
-                let Ok(v) = serde_json::from_str::<Value>(&frame) else {
-                    continue;
-                };
-                if v["params"]["event"]["data"]["capture"]["active"] == json!(false) {
-                    stops += 1;
+        let drained = tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+            async {
+                while let Some(frame) = bulk_rx.recv().await {
+                    let Ok(v) = serde_json::from_str::<Value>(&frame) else {
+                        continue;
+                    };
+                    if v["params"]["event"]["data"]["capture"]["active"] == json!(false) {
+                        stops += 1;
+                    }
                 }
-            }
-        })
+            },
+        )
         .await;
         assert!(drained.is_ok(), "the pump ends after the holder loss");
         pump.await.unwrap();
