@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.498] - 2026-12-17
+
+### 🚀 Features
+
+- *(agent)* Guard ws.agent.retire against agent-ID reasons and add ws.agent.retireChild ([#4545](https://github.com/intent-hq/intentd/pull/4545))
+
+### ⚙️ Miscellaneous Tasks
+
+- Sync the intent-app kit from intent-apps@d247264e18ff ([#3965](https://github.com/intent-hq/intentd/pull/3965))
+- Bump the cargo-minor-patch group across 1 directory with 14 updates ([#4490](https://github.com/intent-hq/intentd/pull/4490))
+
+
 ## [0.11.497] - 2026-12-17
 
 ### ⚙️ Miscellaneous Tasks
