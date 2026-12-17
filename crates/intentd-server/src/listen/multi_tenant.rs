@@ -436,6 +436,8 @@ struct SharedRouterState {
     tenants: RwLock<HashMap<String, MountedTenant>>,
     last_client_ip: Mutex<Option<IpAddr>>,
     peer_instance_validator: RwLock<Option<PeerInstanceValidator>>,
+    /// NATS-aware readiness (`None` when the process runs without NATS).
+    nats_readiness: RwLock<Option<crate::nats_ready::NatsReadiness>>,
 }
 
 impl ForwardTargetLookup for SharedRouterState {
@@ -502,6 +504,24 @@ impl SharedRouterState {
         let clients: usize = map.values().map(|t| t.ws.client_count()).sum();
         let guests: usize = map.values().map(|t| t.ws.guest_connections()).sum();
         (tenant_count, clients, guests)
+    }
+
+    /// Whether a mounted tenant is owned by this process (mounted with its
+    /// lease's fence) and its fence has not fired: this process holds that
+    /// tenant's lease.
+    fn holds_tenant_lease(&self) -> bool {
+        self.tenants
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|t| t.fence.as_ref().is_some_and(|f| !f.is_fenced()))
+    }
+
+    fn nats_readiness(&self) -> Option<crate::nats_ready::NatsReadiness> {
+        self.nats_readiness
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn lookup_ws(&self, tenant: &str) -> Option<Arc<WsApiServer>> {
@@ -600,6 +620,7 @@ impl MultiTenantListener {
             tenants: RwLock::new(HashMap::new()),
             last_client_ip: Mutex::new(None),
             peer_instance_validator: RwLock::new(None),
+            nats_readiness: RwLock::new(None),
         });
 
         let handles = Arc::new(tokio::sync::Mutex::new(ListenerHandles::default()));
@@ -685,6 +706,17 @@ impl MultiTenantListener {
             .peer_instance_validator
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(validator);
+    }
+
+    /// Report the NATS link in `GET /health` and fail `GET /ready` while it
+    /// has been down for the grace and another process reports NATS healthy
+    /// ([`crate::nats_ready::NatsReadiness`]).
+    pub fn set_nats_readiness(&self, readiness: crate::nats_ready::NatsReadiness) {
+        *self
+            .shared
+            .nats_readiness
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(readiness);
     }
 
     /// Mount (or replace) `mount.tenant` on this listener.
@@ -1315,7 +1347,12 @@ async fn write_health<W: AsyncWrite + Unpin>(
     shared: &SharedRouterState,
 ) -> std::io::Result<()> {
     let (_, clients, guests) = shared.health_counts();
-    let body = format!("{{\"status\":\"ok\",\"clients\":{clients},\"guestConnections\":{guests}}}");
+    let nats = shared
+        .nats_readiness()
+        .map_or("not_used", |r| r.state().as_str());
+    let body = format!(
+        "{{\"status\":\"ok\",\"clients\":{clients},\"guestConnections\":{guests},\"nats\":\"{nats}\"}}"
+    );
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -1331,7 +1368,24 @@ async fn write_ready<W: AsyncWrite + Unpin>(
     shared: &SharedRouterState,
 ) -> std::io::Result<()> {
     let (tenants, _, _) = shared.health_counts();
-    let (status, body) = if tenants > 0 {
+    // A process holding a tenant lease is never made unready for NATS: it
+    // serves its own tenants' events without NATS, and taking the holder out
+    // of rotation would blackhole them (today's holder-sticky routing sends
+    // every client there).
+    let nats_unready = if shared.holds_tenant_lease() {
+        false
+    } else {
+        match shared.nats_readiness() {
+            Some(readiness) => readiness.unready().await,
+            None => false,
+        }
+    };
+    let (status, body) = if tenants > 0 && nats_unready {
+        (
+            "503 Service Unavailable",
+            "{\"status\":\"degraded\",\"nats\":\"disconnected\"}",
+        )
+    } else if tenants > 0 {
         ("200 OK", "{\"status\":\"ready\"}")
     } else {
         ("503 Service Unavailable", "{\"status\":\"starting\"}")
@@ -1372,6 +1426,7 @@ mod tests {
             tenants: RwLock::new(HashMap::new()),
             last_client_ip: Mutex::new(None),
             peer_instance_validator: RwLock::new(None),
+            nats_readiness: RwLock::new(None),
         };
 
         // Mount snapshots `initial` (loopback only) and builds its headless server.

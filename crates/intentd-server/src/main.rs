@@ -282,6 +282,8 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
     // One NATS connection for every tenant bus, before any tenant opens.
     // NATS down at start is not fatal: the buses run degraded and the
     // client keeps retrying.
+    // The link's connected state, for server_process.nats_healthy and /ready.
+    let mut nats_state: Option<tokio::sync::watch::Receiver<bool>> = None;
     if let Some(nats) = nats {
         let link = tokio::select! {
             link = NatsLink::connect(&nats, &instance) => {
@@ -296,6 +298,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
             origin = link.origin(),
             "{NATS_URL_ENV} is set: tenant events go through NATS"
         );
+        nats_state = Some(link.connection_state());
         install_nats(link)?;
     }
 
@@ -445,6 +448,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
             forwarding,
             forward_max_inflight,
             peer_server_name.clone(),
+            nats_state.clone(),
         )
         .await
         {
@@ -460,7 +464,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
     // routers never dial a process before it is ready to accept connections.
     let mut process_keeper = if let Some(addr) = internal_addr {
         let build_commit = intent_transport::build_commit().unwrap_or("");
-        let mut registering = Box::pin(ServerProcessKeeper::register_and_spawn(
+        let mut registering = Box::pin(ServerProcessKeeper::register_and_spawn_with_health(
             pool.clone(),
             &instance,
             &addr,
@@ -468,6 +472,8 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
             build_commit,
             PROCESS_HEARTBEAT_TTL,
             PROCESS_HEARTBEAT_INTERVAL,
+            forwarding,
+            nats_state.clone(),
         ));
         let registered = tokio::select! {
             res = &mut registering => Some(res),
@@ -824,6 +830,7 @@ async fn start_multi_tenant_listener(
     forwarding: bool,
     forward_max_inflight: usize,
     peer_server_name: Option<String>,
+    nats_state: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<
     (
         intentd_server::listen::MultiTenantListener,
@@ -862,6 +869,28 @@ async fn start_multi_tenant_listener(
         None
     };
     let listener = intentd_server::listen::MultiTenantListener::start(config).await?;
+    if let Some(link) = nats_state {
+        let probe_pool = pool.clone();
+        let probe_instance = instance.to_owned();
+        listener.set_nats_readiness(intentd_server::nats_ready::NatsReadiness::new(
+            link,
+            intentd_server::nats_ready::NATS_UNREADY_GRACE,
+            Arc::new(move || {
+                let pool = probe_pool.clone();
+                let instance = probe_instance.clone();
+                Box::pin(async move {
+                    // A failed read keeps the process ready: never blackhole.
+                    intent_store::postgres::other_nats_healthy_process_exists(
+                        &pool,
+                        &instance,
+                        ROUTER_PROTOCOL_VERSION,
+                    )
+                    .await
+                    .unwrap_or(false)
+                })
+            }),
+        ));
+    }
     let validator_pool = pool.clone();
     listener.set_peer_instance_validator(Arc::new(move |peer_instance| {
         let pool = validator_pool.clone();

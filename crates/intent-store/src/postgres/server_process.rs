@@ -10,6 +10,13 @@
 //!
 //! A stopped (deregistered), expired (`expires_at <= clock_timestamp()`), or
 //! superseded process is never returned.
+//!
+//! Each row also carries the process's NATS link state (`nats_healthy`),
+//! written on every heartbeat and at once on each transition
+//! ([`ServerProcessKeeper::register_and_spawn_with_health`]).
+//! `intentd-router`'s spread mode lists every live row
+//! ([`live_server_processes`]) to pick a process and to drain one that lost
+//! NATS.
 
 use std::time::Duration;
 
@@ -37,15 +44,18 @@ const MAX_BUILD_COMMIT_LEN: usize = 128;
 /// `started_at` strictly monotonically on conflict so a superseded process
 /// with the same `instance_id` can never renew or delete its successor.
 const REGISTER_SQL: &str = "INSERT INTO server_process ( \
-        instance_id, internal_addr, router_protocol_version, build_commit, started_at, expires_at \
+        instance_id, internal_addr, router_protocol_version, build_commit, started_at, expires_at, \
+        nats_healthy, forwarding \
     ) VALUES ( \
         $1, $2, $3, $4, clock_timestamp(), \
-        clock_timestamp() + $5::bigint * interval '1 millisecond' \
+        clock_timestamp() + $5::bigint * interval '1 millisecond', $6, $7 \
     ) \
     ON CONFLICT (instance_id) DO UPDATE SET \
         internal_addr = EXCLUDED.internal_addr, \
         router_protocol_version = EXCLUDED.router_protocol_version, \
         build_commit = EXCLUDED.build_commit, \
+        nats_healthy = EXCLUDED.nats_healthy, \
+        forwarding = EXCLUDED.forwarding, \
         started_at = GREATEST( \
             clock_timestamp(), \
             server_process.started_at + interval '1 microsecond' \
@@ -59,6 +69,36 @@ const RENEW_SQL: &str = "UPDATE server_process \
     SET expires_at = clock_timestamp() + $4::bigint * interval '1 millisecond' \
     WHERE instance_id = $1 AND internal_addr = $2 AND started_at = $3::timestamptz \
     RETURNING (extract(epoch FROM expires_at) * 1000)::bigint";
+
+/// As [`RENEW_SQL`], also recording the current NATS link state.
+const RENEW_WITH_HEALTH_SQL: &str = "UPDATE server_process \
+    SET expires_at = clock_timestamp() + $4::bigint * interval '1 millisecond', \
+        nats_healthy = $5 \
+    WHERE instance_id = $1 AND internal_addr = $2 AND started_at = $3::timestamptz \
+    RETURNING (extract(epoch FROM expires_at) * 1000)::bigint";
+
+/// Records a NATS link transition at once, while the row still matches this
+/// exact registration and has not expired.
+const SET_NATS_HEALTHY_SQL: &str = "UPDATE server_process \
+    SET nats_healthy = $4 \
+    WHERE instance_id = $1 AND internal_addr = $2 AND started_at = $3::timestamptz \
+      AND expires_at > clock_timestamp()";
+
+/// Lists every live row speaking router protocol `$1`, with its NATS and
+/// forwarding state.
+const LIVE_PROCESSES_SQL: &str = "SELECT instance_id, internal_addr, router_protocol_version, \
+        build_commit, nats_healthy, forwarding \
+    FROM server_process \
+    WHERE expires_at > clock_timestamp() AND router_protocol_version = $1 \
+    ORDER BY instance_id";
+
+/// Whether a live process other than `$1` speaking router protocol `$2`
+/// reports a healthy NATS link.
+const OTHER_NATS_HEALTHY_SQL: &str = "SELECT EXISTS ( \
+        SELECT 1 FROM server_process \
+        WHERE instance_id <> $1 AND router_protocol_version = $2 AND nats_healthy \
+          AND expires_at > clock_timestamp() \
+    )";
 
 /// Removes the row on clean shutdown while it still matches this exact
 /// registration (`instance_id`, `internal_addr`, `started_at`).
@@ -86,6 +126,39 @@ pub struct ServerProcessInfo {
     pub internal_addr: String,
     pub router_protocol_version: u32,
     pub build_commit: String,
+}
+
+/// A live, protocol-compatible process as `intentd-router`'s spread mode sees
+/// it ([`live_server_processes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerProcessCandidate {
+    pub info: ServerProcessInfo,
+    /// The process's last reported NATS link state (`true` when it runs
+    /// without NATS).
+    pub nats_healthy: bool,
+    /// Whether the process forwards owner-only calls to the holder
+    /// (`INTENTD_SERVER_FORWARDING=1`); `false` for a row registered without
+    /// it.
+    pub forwarding: bool,
+}
+
+/// What a process advertises in its `server_process` row beyond its address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerProcessAdvert {
+    /// Initial NATS link state (`true` when the process runs without NATS).
+    pub nats_healthy: bool,
+    /// Whether the process forwards owner-only calls to the holder.
+    pub forwarding: bool,
+}
+
+impl Default for ServerProcessAdvert {
+    /// What [`register_server_process`] records: NATS healthy, no forwarding.
+    fn default() -> Self {
+        Self {
+            nats_healthy: true,
+            forwarding: false,
+        }
+    }
 }
 
 /// Handle representing one active registration in `server_process`.
@@ -178,6 +251,32 @@ pub async fn register_server_process(
     build_commit: &str,
     ttl: Duration,
 ) -> Result<ServerProcessRegistration> {
+    register_server_process_advertising(
+        pool,
+        instance_id,
+        internal_addr,
+        router_protocol_version,
+        build_commit,
+        ttl,
+        ServerProcessAdvert::default(),
+    )
+    .await
+}
+
+/// As [`register_server_process`], recording `advert` (initial NATS link
+/// state and forwarding).
+///
+/// # Errors
+/// As [`register_server_process`].
+pub async fn register_server_process_advertising(
+    pool: &PgPool,
+    instance_id: &str,
+    internal_addr: &str,
+    router_protocol_version: u32,
+    build_commit: &str,
+    ttl: Duration,
+    advert: ServerProcessAdvert,
+) -> Result<ServerProcessRegistration> {
     check_instance_id(instance_id)?;
     check_internal_addr(internal_addr)?;
     check_build_commit(build_commit)?;
@@ -190,6 +289,8 @@ pub async fn register_server_process(
         .bind(protocol_version)
         .bind(build_commit)
         .bind(ttl_ms)
+        .bind(advert.nats_healthy)
+        .bind(advert.forwarding)
         .fetch_one(pool)
         .await
         .map_err(|e| pool_err(pool, e))?;
@@ -228,6 +329,118 @@ pub async fn renew_server_process(
         .await
         .map_err(|e| pool_err(pool, e))?;
     renewed.map(timestamp).transpose()
+}
+
+/// As [`renew_server_process`], also recording the current NATS link state.
+///
+/// # Errors
+/// As [`renew_server_process`].
+pub async fn renew_server_process_with_health(
+    pool: &PgPool,
+    registration: &ServerProcessRegistration,
+    ttl: Duration,
+    nats_healthy: bool,
+) -> Result<Option<OffsetDateTime>> {
+    let ttl_ms = ttl_millis(ttl)?;
+    let renewed: Option<i64> = sqlx::query_scalar(RENEW_WITH_HEALTH_SQL)
+        .bind(&registration.instance_id)
+        .bind(&registration.internal_addr)
+        .bind(&registration.started_at_token)
+        .bind(ttl_ms)
+        .bind(nats_healthy)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| pool_err(pool, e))?;
+    renewed.map(timestamp).transpose()
+}
+
+/// Record a NATS link transition for this registration at once.
+///
+/// Returns `Ok(false)` when the row was deregistered, superseded, or has
+/// expired (its next heartbeat, if any, records the state).
+///
+/// # Errors
+/// `Error::StoreBusy` when no pool connection comes free; `Error::Internal` on
+/// database error.
+pub async fn set_server_process_nats_healthy(
+    pool: &PgPool,
+    registration: &ServerProcessRegistration,
+    nats_healthy: bool,
+) -> Result<bool> {
+    let affected = sqlx::query(SET_NATS_HEALTHY_SQL)
+        .bind(&registration.instance_id)
+        .bind(&registration.internal_addr)
+        .bind(&registration.started_at_token)
+        .bind(nats_healthy)
+        .execute(pool)
+        .await
+        .map_err(|e| pool_err(pool, e))?
+        .rows_affected();
+    Ok(affected > 0)
+}
+
+/// Every live (`expires_at > clock_timestamp()`) process speaking
+/// `router_protocol_version`, ordered by `instance_id`, with its NATS state.
+///
+/// A stopped, expired, or crashed process (whose heartbeat stopped) is never
+/// returned, whatever its last `nats_healthy`.
+///
+/// # Errors
+/// `Error::InvalidParams` when `router_protocol_version` is invalid;
+/// `Error::StoreBusy` when no pool connection comes free; `Error::Internal` on
+/// database error.
+pub async fn live_server_processes(
+    pool: &PgPool,
+    router_protocol_version: u32,
+) -> Result<Vec<ServerProcessCandidate>> {
+    let version = check_protocol_version(router_protocol_version)?;
+    let rows: Vec<(String, String, i32, String, bool, bool)> = sqlx::query_as(LIVE_PROCESSES_SQL)
+        .bind(version)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| pool_err(pool, e))?;
+    rows.into_iter()
+        .map(
+            |(instance_id, internal_addr, version, build_commit, nats_healthy, forwarding)| {
+                let router_protocol_version = u32::try_from(version).map_err(|_| {
+                    Error::Internal(format!(
+                        "postgres: negative router_protocol_version {version} for {instance_id}"
+                    ))
+                })?;
+                Ok(ServerProcessCandidate {
+                    info: ServerProcessInfo {
+                        instance_id,
+                        internal_addr,
+                        router_protocol_version,
+                        build_commit,
+                    },
+                    nats_healthy,
+                    forwarding,
+                })
+            },
+        )
+        .collect()
+}
+
+/// Whether a live process other than `instance_id`, speaking
+/// `router_protocol_version`, reports a healthy NATS link. A process that
+/// lost NATS fails `GET /ready` only while this holds, so a cluster-wide NATS
+/// outage never takes every process out of rotation.
+///
+/// # Errors
+/// As [`live_server_processes`].
+pub async fn other_nats_healthy_process_exists(
+    pool: &PgPool,
+    instance_id: &str,
+    router_protocol_version: u32,
+) -> Result<bool> {
+    let version = check_protocol_version(router_protocol_version)?;
+    sqlx::query_scalar(OTHER_NATS_HEALTHY_SQL)
+        .bind(instance_id)
+        .bind(version)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| pool_err(pool, e))
 }
 
 /// Delete this registration on clean shutdown.
@@ -409,18 +622,63 @@ impl ServerProcessKeeper {
         ttl: Duration,
         interval: Duration,
     ) -> Result<Self> {
+        Self::register_and_spawn_with_health(
+            pool,
+            instance_id,
+            internal_addr,
+            router_protocol_version,
+            build_commit,
+            ttl,
+            interval,
+            false,
+            None,
+        )
+        .await
+    }
+
+    /// As [`Self::register_and_spawn`], also advertising `forwarding` and
+    /// publishing `nats_healthy` from `nats` (the process's NATS link state;
+    /// `None` when it runs without NATS, recorded as healthy). Every
+    /// heartbeat records the current state, and each change is recorded at
+    /// once.
+    ///
+    /// # Errors
+    /// As [`Self::register_and_spawn`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors register_and_spawn plus forwarding and the health signal"
+    )]
+    pub async fn register_and_spawn_with_health(
+        pool: PgPool,
+        instance_id: &str,
+        internal_addr: &str,
+        router_protocol_version: u32,
+        build_commit: &str,
+        ttl: Duration,
+        interval: Duration,
+        forwarding: bool,
+        nats: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<Self> {
         if interval.is_zero() || interval >= ttl {
             return Err(Error::InvalidParams(
                 "server_process heartbeat interval must be > 0 and < ttl".to_owned(),
             ));
         }
-        let registration = register_server_process(
+        let mut nats = nats;
+        let healthy_now = |nats: &Option<tokio::sync::watch::Receiver<bool>>| {
+            nats.as_ref().is_none_or(|rx| *rx.borrow())
+        };
+        let registration = register_server_process_advertising(
             &pool,
             instance_id,
             internal_addr,
             router_protocol_version,
             build_commit,
             ttl,
+            ServerProcessAdvert {
+                nats_healthy: healthy_now(&nats),
+                forwarding,
+            },
         )
         .await?;
         let renew_pool = pool.clone();
@@ -431,8 +689,38 @@ impl ServerProcessKeeper {
                 tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
-                match renew_server_process(&renew_pool, &renew_reg, ttl).await {
+                let transition = async {
+                    match nats.as_mut() {
+                        Some(rx) => rx.changed().await.is_ok(),
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    alive = transition => {
+                        if !alive {
+                            // The link is gone (process stopping): its last
+                            // state stands until the next heartbeat.
+                            nats = None;
+                            continue;
+                        }
+                        let healthy = healthy_now(&nats);
+                        if let Err(error) =
+                            set_server_process_nats_healthy(&renew_pool, &renew_reg, healthy).await
+                        {
+                            tracing::warn!(
+                                instance = %renew_reg.instance_id,
+                                healthy,
+                                %error,
+                                "recording the NATS link state failed; the next heartbeat records it"
+                            );
+                        }
+                        continue;
+                    }
+                }
+                let healthy = healthy_now(&nats);
+                match renew_server_process_with_health(&renew_pool, &renew_reg, ttl, healthy).await
+                {
                     Ok(Some(_)) => {}
                     Ok(None) => {
                         tracing::warn!(
