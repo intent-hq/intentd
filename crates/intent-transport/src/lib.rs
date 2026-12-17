@@ -131,6 +131,7 @@ pub mod node_link;
 pub mod pairing;
 mod panic_guard;
 mod plain_folder_gate;
+pub(crate) mod policy_assert;
 mod presence;
 mod private_output;
 pub mod request_role;

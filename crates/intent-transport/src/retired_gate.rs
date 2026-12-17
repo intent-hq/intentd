@@ -10,8 +10,8 @@
 //! agent's workspace). Only methods in [`RETIRED_GATED_METHODS`] pay the one
 //! store lookup; reads, daemon-global methods and the documented exceptions
 //! ([`RETIRED_EXEMPT_METHODS`]) never do. Every router method must be
-//! classified in exactly one list (enforced by the golden test below), so a
-//! new method cannot silently bypass the gate.
+//! classified in exactly one list (enforced at compile time and by the test
+//! below), so a new method cannot silently bypass the gate.
 
 use intent_core::{AgentId, Error, WorkspaceApi, WorkspaceId};
 use serde_json::{Map, Value};
@@ -180,7 +180,6 @@ pub(crate) const RETIRED_GATED_METHODS: &[&str] = &[
 /// message via `agent.sendMessage`), the idempotent `workspace.retire`,
 /// `desktop.revoke` (ending desktop control must always work), and
 /// per-viewer bookkeeping that changes no workspace content.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) const RETIRED_EXEMPT_METHODS: &[&str] = &[
     "agent.markSeen",
     "agent.sendMessage",
@@ -195,8 +194,7 @@ pub(crate) const RETIRED_EXEMPT_METHODS: &[&str] = &[
 ];
 
 /// Reads and daemon-global methods (no workspace content to protect): never
-/// gated. Listed so the classification golden test covers every method.
-#[cfg_attr(not(test), expect(dead_code))]
+/// gated. Listed so compile-time and test classification checks cover every method.
 pub(crate) const RETIRED_UNGATED_METHODS: &[&str] = &[
     "accept-changes.getStatus",
     "agent.completeOnce",
@@ -209,11 +207,11 @@ pub(crate) const RETIRED_UNGATED_METHODS: &[&str] = &[
     "agent.getCreationPreferences",
     "agent.getMessageBlock",
     "agent.getModels",
-    "agent.importableSessions.list",
     "agent.getQueue",
     "agent.getSession",
     "agent.getSessionStats",
     "agent.getSubscriptions",
+    "agent.importableSessions.list",
     "agent.list",
     "agent.listActive",
     "agent.listInterrupted",
@@ -547,6 +545,47 @@ pub(crate) const RETIRED_UNGATED_METHODS: &[&str] = &[
     "workspace.repositorySelection.capture",
     "workspace.transfer.plan",
 ];
+
+const _: () = {
+    use crate::catalog::ROUTER_METHODS;
+    use crate::policy_assert::{
+        are_disjoint_sorted, is_strictly_sorted, is_subset_of_three_sorted, is_subset_sorted,
+    };
+
+    assert!(
+        is_strictly_sorted(RETIRED_GATED_METHODS),
+        "retired_gate.rs: RETIRED_GATED_METHODS must be strictly sorted with no duplicates"
+    );
+    assert!(
+        is_strictly_sorted(RETIRED_EXEMPT_METHODS),
+        "retired_gate.rs: RETIRED_EXEMPT_METHODS must be strictly sorted with no duplicates"
+    );
+    assert!(
+        is_strictly_sorted(RETIRED_UNGATED_METHODS),
+        "retired_gate.rs: RETIRED_UNGATED_METHODS must be strictly sorted with no duplicates"
+    );
+    assert!(
+        are_disjoint_sorted(RETIRED_GATED_METHODS, RETIRED_EXEMPT_METHODS)
+            && are_disjoint_sorted(RETIRED_GATED_METHODS, RETIRED_UNGATED_METHODS)
+            && are_disjoint_sorted(RETIRED_EXEMPT_METHODS, RETIRED_UNGATED_METHODS),
+        "retired_gate.rs: a router method is classified in more than one of RETIRED_GATED_METHODS, RETIRED_EXEMPT_METHODS, and RETIRED_UNGATED_METHODS"
+    );
+    assert!(
+        is_subset_of_three_sorted(
+            ROUTER_METHODS,
+            RETIRED_GATED_METHODS,
+            RETIRED_EXEMPT_METHODS,
+            RETIRED_UNGATED_METHODS,
+        ),
+        "retired_gate.rs: every catalog::ROUTER_METHODS entry must be classified in RETIRED_GATED_METHODS, RETIRED_EXEMPT_METHODS, or RETIRED_UNGATED_METHODS"
+    );
+    assert!(
+        is_subset_sorted(RETIRED_GATED_METHODS, ROUTER_METHODS)
+            && is_subset_sorted(RETIRED_EXEMPT_METHODS, ROUTER_METHODS)
+            && is_subset_sorted(RETIRED_UNGATED_METHODS, ROUTER_METHODS),
+        "retired_gate.rs: RETIRED_GATED_METHODS / RETIRED_EXEMPT_METHODS / RETIRED_UNGATED_METHODS contains a stale method not in catalog::ROUTER_METHODS"
+    );
+};
 
 /// Refuse `method` when it is a gated mutation scoped to a retired
 /// workspace. Lookup failures fail open: the handler's own lookup reports

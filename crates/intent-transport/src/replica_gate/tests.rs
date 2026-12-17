@@ -244,3 +244,18 @@ fn the_refusal_names_the_method_and_the_lease_holder() {
     );
     assert_eq!(data["leaseHolder"], Value::Null);
 }
+
+#[test]
+fn const_method_decision_matches_runtime_decision_for_every_method() {
+    for method in client_callable_universe() {
+        assert_eq!(
+            const_method_decision(&method),
+            method_decision(&method),
+            "const_method_decision diverged from method_decision for {method}"
+        );
+    }
+    assert_eq!(
+        const_method_decision("no.such.method"),
+        method_decision("no.such.method")
+    );
+}

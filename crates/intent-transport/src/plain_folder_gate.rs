@@ -40,6 +40,26 @@ pub(crate) const PLAIN_FOLDER_GATED_METHODS: &[&str] = &[
     "pr.refresh",
 ];
 
+const _: () = {
+    use crate::policy_assert::{is_strictly_sorted, is_subset_sorted};
+
+    assert!(
+        is_strictly_sorted(PLAIN_FOLDER_GATED_METHODS),
+        "plain_folder_gate.rs: PLAIN_FOLDER_GATED_METHODS must be strictly sorted with no duplicates"
+    );
+    assert!(
+        is_subset_sorted(PLAIN_FOLDER_GATED_METHODS, crate::catalog::ROUTER_METHODS),
+        "plain_folder_gate.rs: every PLAIN_FOLDER_GATED_METHODS entry must be in catalog::ROUTER_METHODS"
+    );
+    assert!(
+        is_subset_sorted(
+            PLAIN_FOLDER_GATED_METHODS,
+            crate::retired_gate::RETIRED_GATED_METHODS,
+        ),
+        "plain_folder_gate.rs: every PLAIN_FOLDER_GATED_METHODS entry must also be in retired_gate::RETIRED_GATED_METHODS"
+    );
+};
+
 /// Refuse `method` when it is a gated git or forge mutation scoped to a
 /// plain-folder workspace.
 pub(crate) async fn check(
