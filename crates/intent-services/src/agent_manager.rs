@@ -7897,7 +7897,7 @@ impl AgentManager {
         self.retired.lock().unwrap().remove(agent_id);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn is_retired_fenced(&self, agent_id: &AgentId) -> bool {
         self.retired.lock().unwrap().contains(agent_id)
     }

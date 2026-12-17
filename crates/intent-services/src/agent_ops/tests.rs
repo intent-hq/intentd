@@ -2003,6 +2003,92 @@ async fn agent_retire_child_refuses_target_that_starts_between_initial_read_and_
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_retire_child_already_retired_retry_refuses_if_restored_and_active_before_gate() {
+    let (_t, svc, ws, bus) = setup_with_bus().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    link_child(&svc, &ws, &child, &parent, AgentStatus::RuntimeIdle).await;
+
+    // Retire the child first so the next retireChild sees `retired_at.is_some()`
+    // on its initial unlocked snapshot.
+    let first = retire_child_as(&svc, &ws, &parent, &child, Some("initial"))
+        .await
+        .expect("initial retireChild must succeed");
+    let first_retired_at = first["retiredAt"].as_str().expect("retiredAt").to_string();
+
+    // Still-retired retry stays idempotent.
+    let idem = retire_child_as(&svc, &ws, &parent, &child, Some("still retired"))
+        .await
+        .expect("idempotent retry while still retired must succeed");
+    assert_eq!(idem["success"], json!(true));
+    assert_eq!(idem["alreadyRetired"], json!(true));
+    assert_eq!(idem["retiredAt"].as_str(), Some(first_retired_at.as_str()));
+
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        event_types: vec![AGENT_RETIRED.to_string()],
+        ..Default::default()
+    });
+
+    // Hold the child's retirement gate so a concurrent retireChild reads the
+    // stale retired snapshot, enters the already-retired branch, and blocks
+    // waiting to acquire the retirement gate.
+    let gate = svc.agent_retirement_gates.for_agent(&child);
+    let held = gate.lock().await.unwrap();
+    let pending = {
+        let (svc, ws, parent, child) = (svc.clone(), ws.clone(), parent.clone(), child.clone());
+        tokio::spawn(async move {
+            retire_child_as(&svc, &ws, &parent, &child, Some("stale retry")).await
+        })
+    };
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            while gate.handle_count() < 2 {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await
+    .expect("retireChild retry should queue behind the retirement gate");
+
+    // Simulate a user restoring the child and starting a turn before the
+    // queued retireChild retry acquires the gate.
+    let restored_ts = now_iso();
+    svc.store()
+        .set_agent_session_retired_at(&ws, &child, None, &restored_ts)
+        .await
+        .expect("restore child in store");
+    link_child(&svc, &ws, &child, &parent, AgentStatus::Active).await;
+    drop(held);
+
+    let res = pending.await.expect("pending retireChild join");
+    assert!(
+        matches!(res, Err(Error::InvalidParams(ref msg)) if msg.contains(&child.0) && msg.contains("ws.agent.stop")),
+        "expected idle-only refusal after restore + active turn, got: {res:?}"
+    );
+
+    let after = svc
+        .store()
+        .get_agent_session_summary(&child)
+        .await
+        .expect("child after");
+    assert!(
+        after.retired_at.is_none(),
+        "restored active child must remain unretired"
+    );
+    assert_eq!(after.status, AgentStatus::Active);
+    assert!(
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(80)),
+            sub.recv()
+        )
+        .await
+        .is_err(),
+        "no agent:retired event should fire when restored active child is refused"
+    );
+}
+
 /// A user retire of a top-level agent waits on the workspace gate, so it
 /// cannot slip past an agent self-retire that already counted it as the
 /// remaining active top-level agent.

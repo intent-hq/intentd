@@ -54,7 +54,7 @@ impl Services {
         }
         if session.retired_at.is_some() {
             return self
-                .agent_retire_op(target, Some(workspace_id), reason)
+                .agent_retire_op_with_mode(target, Some(workspace_id), reason, true)
                 .await;
         }
         let descendants = self.collect_retire_descendants(&target).await?;
