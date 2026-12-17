@@ -46,6 +46,22 @@ pub struct MountedForwardTarget {
     pub connections: Option<ClientConnections>,
 }
 
+impl MountedForwardTarget {
+    /// Whether this process stops serving the tenant: its fence fired, or a
+    /// graceful stop began (its client connections closed). Before dispatch
+    /// that refuses a call with `NotHolder` (nothing ran, the replica
+    /// re-resolves); after dispatch it turns a lost call into
+    /// `HolderChanged`.
+    #[must_use]
+    pub fn holder_stopping(&self) -> bool {
+        self.fence.as_ref().is_some_and(TenantFence::is_fenced)
+            || self
+                .connections
+                .as_ref()
+                .is_some_and(ClientConnections::is_closed)
+    }
+}
+
 /// Lookup abstraction from `tenant_id` to a mounted tenant in this process.
 pub trait ForwardTargetLookup: Send + Sync + 'static {
     fn lookup_forward_target(&self, tenant_id: &str) -> Option<MountedForwardTarget>;
@@ -487,13 +503,13 @@ pub(crate) async fn verify_forwarded_caller(
     if api.is_replica() {
         return Err(ForwardReply::NotHolder);
     }
-    if target.fence.as_ref().is_some_and(TenantFence::is_fenced) {
+    if target.holder_stopping() {
         return Err(ForwardReply::NotHolder);
     }
 
     // 2. Re-verify caller credential & membership against the holder's store on
-    //    every call (P0 §2.3). If the tenant fence fired during the store read,
-    //    return `NotHolder` (pre-dispatch) instead of kicking the client with
+    //    every call (P0 §2.3). If the holder began stopping during the store
+    //    read, return `NotHolder` (pre-dispatch) instead of kicking the client with
     //    `AuthRevoked`.
     let (caller, credential, verified_principal) = match &envelope.caller {
         ForwardedCaller::Principal {
@@ -506,7 +522,7 @@ pub(crate) async fn verify_forwarded_caller(
                 .await;
             match current {
                 Ok(true) => {}
-                Err(_) if target.fence.as_ref().is_some_and(TenantFence::is_fenced) => {
+                Err(_) if target.holder_stopping() => {
                     return Err(ForwardReply::NotHolder);
                 }
                 Ok(false) | Err(_) => {
@@ -535,7 +551,7 @@ pub(crate) async fn verify_forwarded_caller(
                 });
             };
             let Some(stored) = token_store.load_token().await else {
-                if target.fence.as_ref().is_some_and(TenantFence::is_fenced) {
+                if target.holder_stopping() {
                     return Err(ForwardReply::NotHolder);
                 }
                 return Err(ForwardReply::AuthRevoked {
@@ -549,7 +565,7 @@ pub(crate) async fn verify_forwarded_caller(
             }
             match api.primary_principal_id().await {
                 Ok(primary) if primary == *principal_id => {}
-                Err(_) if target.fence.as_ref().is_some_and(TenantFence::is_fenced) => {
+                Err(_) if target.holder_stopping() => {
                     return Err(ForwardReply::NotHolder);
                 }
                 Ok(_) | Err(_) => {
@@ -594,7 +610,7 @@ pub(crate) async fn verify_forwarded_caller(
 
     // 3. Final pre-dispatch fence check (in case the fence fired while
     //    re-verifying the credential in Postgres). Still zero side effects.
-    if target.fence.as_ref().is_some_and(TenantFence::is_fenced) {
+    if target.holder_stopping() {
         return Err(ForwardReply::NotHolder);
     }
 
@@ -642,16 +658,7 @@ async fn handle_unary_envelope(
 
     // A stopping holder (drained or fenced) lost the call: whatever it did is
     // unknown to the replica.
-    let holder_stopping = verified
-        .target
-        .fence
-        .as_ref()
-        .is_some_and(TenantFence::is_fenced)
-        || verified
-            .target
-            .connections
-            .as_ref()
-            .is_some_and(ClientConnections::is_closed);
+    let holder_stopping = verified.target.holder_stopping();
     match dispatched {
         Ok((frame, opened_sessions)) => {
             if !opened_sessions.is_empty() {

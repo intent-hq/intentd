@@ -792,7 +792,9 @@ fn is_terminal_stream_event(
 /// isolation). On holder loss (`HolderChanged` or abnormal peer drop), emits a
 /// synthetic terminal event without dropping the client's main WebSocket: an
 /// exit for a command or terminal, a stop-shaped `remoteLinkTraffic:records`
-/// (`capture.active: false`) for a traffic capture.
+/// (`capture.active: false`) for a traffic capture. A dropped replica-holder
+/// link counts as a loss even if the holder kept the tenant (its capture may
+/// still be on): the client restarts the capture, as it reruns a command.
 /// On `AuthRevoked`, closes the client WebSocket with `1008`.
 fn spawn_forwarded_stream_pump(
     handle: crate::forward::ForwardStreamHandle,
@@ -803,7 +805,7 @@ fn spawn_forwarded_stream_pump(
     holder_lost_tx: Arc<tokio::sync::watch::Sender<Option<&'static str>>>,
 ) -> JoinHandle<()> {
     let crate::forward::ForwardStreamHandle {
-        ack: _,
+        ack,
         kind,
         resource_id,
         workspace_id,
@@ -829,7 +831,17 @@ fn spawn_forwarded_stream_pump(
         let mut saw_terminal_exit = false;
         // The last capture status a traffic stream relayed: its limits go
         // into the synthetic stop on holder loss.
-        let mut last_traffic_capture: Option<Value> = None;
+        // Seeded from the start reply's status, in case no status batch is
+        // relayed before the loss.
+        let mut last_traffic_capture: Option<Value> =
+            if kind == crate::forward::ForwardStreamKind::RemoteLinkTraffic {
+                serde_json::from_str::<Value>(&ack)
+                    .ok()
+                    .and_then(|reply| reply.pointer("/result/capture").cloned())
+                    .filter(Value::is_object)
+            } else {
+                None
+            };
         let mut final_reason: Option<crate::forward::ForwardChannelClose> = None;
 
         let deliver_event = |event: &intent_core::Event| -> Vec<String> {
@@ -922,13 +934,15 @@ fn spawn_forwarded_stream_pump(
             let Ok(event) = serde_json::from_str::<intent_core::Event>(&raw) else {
                 continue;
             };
-            if is_terminal_stream_event(kind, &event) {
-                saw_terminal_exit = true;
-            }
+            // Whether this event ends the stream for the client: counted only
+            // once it is queued, so a holder loss that interrupts its send
+            // still gets the synthetic one.
+            let mut ends_stream = is_terminal_stream_event(kind, &event).then_some(true);
             if kind == crate::forward::ForwardStreamKind::RemoteLinkTraffic {
                 if let Some(capture) = event.data.get("capture").filter(|c| c.is_object()) {
-                    // A relayed stop already told the client: no second one.
-                    saw_terminal_exit = capture.get("active") == Some(&Value::Bool(false));
+                    // A relayed stop tells the client (no second one); a
+                    // relayed start re-arms the synthetic stop.
+                    ends_stream = Some(capture.get("active") == Some(&Value::Bool(false)));
                     last_traffic_capture = Some(capture.clone());
                 }
             }
@@ -972,6 +986,9 @@ fn spawn_forwarded_stream_pump(
             }
             if final_reason.is_some() {
                 break;
+            }
+            if let Some(ends_stream) = ends_stream {
+                saw_terminal_exit = ends_stream;
             }
         }
 
@@ -5006,6 +5023,85 @@ mod replica_gate_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A holder loss that interrupts the relay of a real `stop` (the client's
+    /// bulk lane is full) still ends the capture for the client: the pump
+    /// sends the synthetic stop instead of assuming the real one arrived.
+    #[tokio::test]
+    async fn holder_loss_during_a_blocked_traffic_stop_still_sends_a_stop() {
+        let (priority, _priority_rx) = mpsc::channel(4);
+        let (bulk, mut bulk_rx) = mpsc::channel(1);
+        bulk.send("filler".to_owned().into()).await.unwrap();
+        let out_tx = OutboundSender {
+            priority,
+            bulk,
+            shutdown: None,
+            recovery: recovery::Output::default(),
+        };
+        let (frames_tx, frames) = mpsc::channel(4);
+        let (closed_tx, closed) = tokio::sync::watch::channel(None);
+        let subs = Arc::new(std::sync::Mutex::new(vec![LocalEventSubEntry {
+            subscription_id: "sub-traffic".to_owned(),
+            event_types: vec![intent_core::events::REMOTE_LINK_TRAFFIC_RECORDS.to_owned()],
+            workspace_id: None,
+        }]));
+        let pump = spawn_forwarded_stream_pump(
+            crate::forward::ForwardStreamHandle {
+                ack: String::new(),
+                kind: crate::forward::ForwardStreamKind::RemoteLinkTraffic,
+                resource_id: String::new(),
+                workspace_id: String::new(),
+                frames,
+                closed,
+                drop_guard: crate::forward::ForwardChannelDropGuard::new(|| {}),
+            },
+            subs,
+            &Arc::new(std::sync::Mutex::new(StreamForwardLedger::default())),
+            out_tx,
+            Arc::new(tokio::sync::watch::channel(false).0),
+            Arc::new(tokio::sync::watch::channel(None).0),
+        );
+
+        // The holder relays a real stop; the full bulk lane blocks its send.
+        let real_stop = synthetic_stream_exit_event(
+            crate::forward::ForwardStreamKind::RemoteLinkTraffic,
+            "",
+            "",
+            None,
+        );
+        frames_tx
+            .send(serde_json::to_string(&real_stop).unwrap())
+            .await
+            .unwrap();
+        while frames_tx.capacity() < frames_tx.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        closed_tx.send_replace(Some(crate::forward::ForwardChannelClose::HolderChanged));
+        // Let the pump see the loss while its send is still blocked, before
+        // the lane drains.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        let mut stops = 0;
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(frame) = bulk_rx.recv().await {
+                let Ok(v) = serde_json::from_str::<Value>(&frame) else {
+                    continue;
+                };
+                if v["params"]["event"]["data"]["capture"]["active"] == json!(false) {
+                    stops += 1;
+                }
+            }
+        })
+        .await;
+        assert!(drained.is_ok(), "the pump ends after the holder loss");
+        pump.await.unwrap();
+        assert_eq!(stops, 1, "the client gets exactly one stop");
+    }
 
     #[test]
     fn holder_loss_ends_a_forwarded_traffic_capture_like_a_stop() {

@@ -666,7 +666,8 @@ async fn holder_crash_mid_unary_returns_holder_changed_without_retry() {
 /// §13.4: a forwarded call in flight when the holder hands the tenant off
 /// (its drain cuts the call off before the fence fires) is a post-send loss:
 /// `holder-changed`, `outcome: "unknown"`, never a bare "daemon shutting
-/// down". A call the drain did not touch still returns its own reply.
+/// down". A call the drain did not touch still returns its own reply, and one
+/// arriving after the drain began is refused before dispatch.
 #[tokio::test]
 async fn clean_hand_off_mid_unary_returns_holder_changed() {
     let mtls = generate_mtls_bundle();
@@ -802,6 +803,36 @@ async fn clean_hand_off_mid_unary_returns_holder_changed() {
         }
         other => panic!("expected holder-changed, got {other:?}"),
     }
+
+    // A call that reaches the holder after the drain began is refused before
+    // dispatch (`NotHolder`): nothing runs, and the replica answers with the
+    // retryable `holder-unavailable` once no other holder appears.
+    let late = dir.path().join("late");
+    let refused = intent_transport::ReplicaForwarder::forward_unary(
+        &*forwarder,
+        make_req(
+            3,
+            "host.exec",
+            json!({ "command": "touch", "args": [late.to_str().unwrap()] }),
+        ),
+    )
+    .await;
+    match refused {
+        intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+            let v: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(
+                v["error"]["data"]["code"],
+                json!("holder-unavailable"),
+                "{frame}"
+            );
+            assert_eq!(v["error"]["data"]["retryable"], json!(true), "{frame}");
+        }
+        other => panic!("expected holder-unavailable, got {other:?}"),
+    }
+    assert!(
+        !late.exists(),
+        "a call refused before dispatch has no side effects"
+    );
 
     holder.stop().await;
 }

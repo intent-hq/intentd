@@ -844,6 +844,14 @@ async fn forwarded_remote_link_traffic_start_snapshot_stop_and_holder_crash_keep
     )
     .await;
     assert!(caps["result"].is_object(), "main WS stayed open: {caps}");
+    let second_stops = notifs
+        .iter()
+        .filter(|f| {
+            f["params"]["event"]["type"] == "remoteLinkTraffic:records"
+                && f["params"]["event"]["data"]["capture"]["active"] == json!(false)
+        })
+        .count();
+    assert_eq!(second_stops, 0, "exactly one synthetic stop: {notifs:?}");
 
     h.stop().await;
 }
