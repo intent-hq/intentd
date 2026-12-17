@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.494] - 2026-12-17
+
+### 🐛 Bug Fixes
+
+- *(executor)* Bound remote plain Stop -> StopAck critical path ([#4539](https://github.com/intent-hq/intentd/pull/4539))
+
+
 ## [0.11.493] - 2026-12-17
 
 ### 🚀 Features
