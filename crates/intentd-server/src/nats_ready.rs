@@ -22,6 +22,10 @@ use tokio::time::Instant;
 /// Matches `intentd-router`'s default drain grace.
 pub const NATS_UNREADY_GRACE: Duration = Duration::from_secs(5);
 
+/// Longest `GET /ready` waits for [`OtherHealthyProbe`]; past it the process
+/// stays ready (a slow database must not fail readiness probes).
+pub const OTHER_HEALTHY_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Whether another live process reports a healthy NATS link.
 pub type OtherHealthyProbe = Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
 
@@ -113,7 +117,13 @@ impl NatsReadiness {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_or_insert_with(Instant::now);
-        since.elapsed() >= self.grace && (self.other_healthy)().await
+        if since.elapsed() < self.grace {
+            return false;
+        }
+        // A slow or failed probe keeps the process ready: never blackhole.
+        tokio::time::timeout(OTHER_HEALTHY_PROBE_TIMEOUT, (self.other_healthy)())
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -167,6 +177,15 @@ mod tests {
         other.store(true, Ordering::SeqCst);
         tx.send_replace(true);
         settle().await;
+        assert!(!ready.unready().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_that_never_answers_keeps_the_process_ready() {
+        let (_tx, rx) = watch::channel(false);
+        let hung: OtherHealthyProbe = Arc::new(|| Box::pin(std::future::pending()));
+        let ready = NatsReadiness::new(rx, Duration::ZERO, hung);
+        // Paused clock: the timeout fires as soon as the probe parks.
         assert!(!ready.unready().await);
     }
 

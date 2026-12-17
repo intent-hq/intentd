@@ -613,3 +613,67 @@ async fn keeper_records_nats_transitions_at_once() {
     }
     assert!(keeper.deregister().await.unwrap());
 }
+
+/// P5: once the NATS link is gone (its sender dropped), heartbeats keep
+/// recording its last state instead of reporting it healthy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeper_keeps_the_last_nats_state_after_the_link_closes() {
+    use intent_store::postgres::live_server_processes;
+
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    let (tx, rx) = tokio::sync::watch::channel(true);
+    let keeper = ServerProcessKeeper::register_and_spawn_with_health(
+        db.app.clone(),
+        "srv-closed",
+        "10.0.0.10:1",
+        ROUTER_PROTOCOL_VERSION,
+        "c",
+        LONG,
+        Duration::from_millis(100),
+        false,
+        Some(rx),
+    )
+    .await
+    .unwrap();
+    let healthy = || async {
+        live_server_processes(&db.app, ROUTER_PROTOCOL_VERSION)
+            .await
+            .unwrap()[0]
+            .nats_healthy
+    };
+    let expires_ms = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (extract(epoch FROM expires_at) * 1000)::bigint FROM server_process \
+             WHERE instance_id = 'srv-closed'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap()
+    };
+    tx.send_replace(false);
+    tokio::time::timeout(test_timeout(Duration::from_secs(10)), async {
+        while healthy().await {
+            // timing-guard: poll interval while the keeper records the transition
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("keeper records the disconnect");
+    drop(tx);
+    // Two heartbeats after the link closed.
+    for _ in 0..2 {
+        let before = expires_ms().await;
+        tokio::time::timeout(test_timeout(Duration::from_secs(10)), async {
+            while expires_ms().await <= before {
+                // timing-guard: poll interval while the heartbeat renews the row
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("heartbeat renews the row");
+    }
+    assert!(!healthy().await, "a closed link keeps its last state");
+    assert!(keeper.deregister().await.unwrap());
+}

@@ -665,9 +665,9 @@ impl ServerProcessKeeper {
             ));
         }
         let mut nats = nats;
-        let healthy_now = |nats: &Option<tokio::sync::watch::Receiver<bool>>| {
-            nats.as_ref().is_none_or(|rx| *rx.borrow())
-        };
+        // The state every write records: the link's current value, or its
+        // last one once the link is gone (true without NATS).
+        let mut healthy = nats.as_ref().is_none_or(|rx| *rx.borrow());
         let registration = register_server_process_advertising(
             &pool,
             instance_id,
@@ -676,7 +676,7 @@ impl ServerProcessKeeper {
             build_commit,
             ttl,
             ServerProcessAdvert {
-                nats_healthy: healthy_now(&nats),
+                nats_healthy: healthy,
                 forwarding,
             },
         )
@@ -699,12 +699,14 @@ impl ServerProcessKeeper {
                     _ = tick.tick() => {}
                     alive = transition => {
                         if !alive {
-                            // The link is gone (process stopping): its last
-                            // state stands until the next heartbeat.
+                            // The link is gone (process stopping): keep
+                            // recording its last state, never a made-up one.
                             nats = None;
                             continue;
                         }
-                        let healthy = healthy_now(&nats);
+                        if let Some(rx) = nats.as_mut() {
+                            healthy = *rx.borrow_and_update();
+                        }
                         if let Err(error) =
                             set_server_process_nats_healthy(&renew_pool, &renew_reg, healthy).await
                         {
@@ -718,7 +720,6 @@ impl ServerProcessKeeper {
                         continue;
                     }
                 }
-                let healthy = healthy_now(&nats);
                 match renew_server_process_with_health(&renew_pool, &renew_reg, ttl, healthy).await
                 {
                     Ok(Some(_)) => {}
