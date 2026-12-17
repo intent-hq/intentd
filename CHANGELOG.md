@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.491] - 2026-12-17
+
+### 🐛 Bug Fixes
+
+- Include persisted client host identity in workspace.getBrowserClient ([#4538](https://github.com/intent-hq/intentd/pull/4538))
+
+
 ## [0.11.490] - 2026-12-17
 
 ### 🐛 Bug Fixes
