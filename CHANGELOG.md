@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.500] - 2026-12-17
+
+### 📚 Documentation
+
+- Explain installing and switching multiple custom views ([#4557](https://github.com/intent-hq/intentd/pull/4557))
+
+
 ## [0.11.499] - 2026-12-17
 
 ### 🚀 Features
