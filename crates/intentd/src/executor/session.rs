@@ -597,7 +597,7 @@ async fn apply_admitted(
             FencedOutcome::Done
         }
         FencedFrame::Cancel { agent_id } => {
-            admitted.runner().cancel(&agent_id).await;
+            admitted.runner().cancel(&agent_id);
             FencedOutcome::Done
         }
         FencedFrame::Stop {

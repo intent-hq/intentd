@@ -555,6 +555,10 @@ pub(super) enum Ran {
     Stopped,
 }
 
+/// Bound on listing untracked paths after a setup run was stopped, so a slow
+/// `git ls-files` scan cannot stall `StopAck`.
+const STOP_UNTRACKED_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Run the setup script in the agent's checkout, in its own process group,
 /// bounded by its timeout. `started_at` is the journaled `setupStarted`.
 pub(super) async fn run(
@@ -573,7 +577,10 @@ pub(super) async fn run(
         None
     } else {
         let _ = std::fs::remove_dir_all(&excludes);
-        let before = untracked(run.worktree, run.pins).await;
+        let before = tokio::select! {
+            listed = untracked(run.worktree, run.pins) => listed,
+            _ = &mut *stop => return Ran::Stopped,
+        };
         match serde_json::to_vec(&before) {
             Ok(body) => {
                 if let Err(error) = std::fs::write(dir.join(BEFORE_FILE), body) {
@@ -596,8 +603,24 @@ pub(super) async fn run(
     let _ = std::fs::remove_file(&script);
     output.finish();
     if let Some(before) = before {
-        let after = untracked(run.worktree, run.pins).await;
-        write_excludes(run.worktree, &excludes, &before, after);
+        let after = if matches!(ran, Ran::Stopped) {
+            if let Ok(after) =
+                tokio::time::timeout(STOP_UNTRACKED_TIMEOUT, untracked(run.worktree, run.pins))
+                    .await
+            {
+                Some(after)
+            } else {
+                tracing::warn!(
+                    "node: untracked scan after stopped setup timed out; skipping excludes"
+                );
+                None
+            }
+        } else {
+            Some(untracked(run.worktree, run.pins).await)
+        };
+        if let Some(after) = after {
+            write_excludes(run.worktree, &excludes, &before, after);
+        }
     }
     output.close_log(&dir.join(LOG_FILE));
     ran
@@ -904,6 +927,7 @@ async fn untracked(worktree: &Path, pins: &[SubmodulePin]) -> Vec<(Option<usize>
             .env_remove("GIT_INDEX_FILE")
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .output()
             .await;
         let paths = match out {

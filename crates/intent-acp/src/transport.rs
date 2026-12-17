@@ -1294,6 +1294,26 @@ impl Connection {
         })
     }
 
+    /// Non-blocking [`Self::notify`]: returns `Ok(true)` if queued on the
+    /// writer channel immediately, `Ok(false)` if the bounded writer queue is
+    /// full (for example, a wedged provider stdin pipe), or `Err` on encoding
+    /// failure or a closed writer task.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AcpError::Json`] if serialization fails or
+    /// [`AcpError::Transport`] if the writer task has closed.
+    pub fn try_notify_if_room(&self, method: &str, params: &Value) -> AcpResult<bool> {
+        let line = encode_message(None, method, params)?;
+        match self.writer_tx.try_send(line) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(AcpError::Transport("writer task closed".to_string()))
+            }
+        }
+    }
+
     /// The request body shared by the `request_timeout*` entry points. The
     /// pending slot for `id` is dropped with the guard on return, so a caller
     /// that names the request to the peer afterwards does so with no slot

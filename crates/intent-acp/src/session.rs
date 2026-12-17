@@ -598,6 +598,21 @@ pub async fn cancel(conn: &Connection, session_id: &str) -> AcpResult<()> {
     conn.notify("session/cancel", params).await
 }
 
+/// Non-blocking variant of [`cancel`]: returns `Ok(true)` if `session/cancel`
+/// was queued on the connection's writer channel immediately, `Ok(false)` if
+/// the bounded writer queue is full, or `Err` if encoding fails or the writer
+/// task has closed.
+///
+/// # Errors
+///
+/// Returns [`AcpError::Json`] if serialization fails or
+/// [`AcpError::Transport`] if the connection is closed.
+pub fn try_cancel(conn: &Connection, session_id: &str) -> AcpResult<bool> {
+    let notification = CancelNotification::new(SessionId::new(session_id));
+    let params = serde_json::to_value(&notification)?;
+    conn.try_notify_if_room("session/cancel", &params)
+}
+
 /// Whether the agent advertised the `loadSession` capability in its handshake.
 #[must_use]
 pub fn supports_load_session(init: &InitializeResponse) -> bool {
