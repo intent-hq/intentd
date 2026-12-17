@@ -273,6 +273,7 @@ pub(crate) const RETIRED_UNGATED_METHODS: &[&str] = &[
     "crossWorkspace.readNote",
     "debug.sampleStacks",
     "desktop.getState",
+    "desktop.pushFrame",
     "discussion.conversations",
     "discussion.list",
     "discussion.recipients",
