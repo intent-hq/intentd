@@ -408,6 +408,10 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
             let roots = rustls::RootCertStore {
                 roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
             };
+            #[expect(
+                deprecated,
+                reason = "ring is pinned because aws-lc-sys needs NASM and breaks Windows GNU cross lint"
+            )]
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             Arc::new(
                 rustls::ClientConfig::builder_with_provider(provider)

@@ -384,10 +384,6 @@ impl FakeNorthflank {
     /// The command-exec WebSocket: one command per connection.
     async fn exec(&self, stream: tokio::net::TcpStream) {
         let mut service_id = String::new();
-        #[expect(
-            clippy::result_large_err,
-            reason = "tungstenite's handshake callback type"
-        )]
         let ws = tokio_tungstenite::accept_hdr_async(
             stream,
             |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {

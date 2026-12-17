@@ -129,6 +129,21 @@ pub fn parse_key_pem(pem: &str) -> Result<PrivateKeyDer<'static>> {
         .ok_or_else(|| Error::Internal("no private key found in PEM".to_string()))
 }
 
+/// Return the workspace's `ring`-backed rustls [`rustls::crypto::CryptoProvider`].
+///
+/// `rustls` 0.23.48 deprecated `rustls::crypto::ring::default_provider` because
+/// `ring` lacks post-quantum key exchange, while `aws-lc-rs` (`aws-lc-sys`)
+/// needs NASM and breaks the `x86_64-pc-windows-gnu` cross lint. Centralize the
+/// `ring` provider here so callers do not repeat per-site suppressions.
+#[must_use]
+#[expect(
+    deprecated,
+    reason = "ring is pinned because aws-lc-sys needs NASM and breaks Windows GNU cross lint"
+)]
+pub fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Build a rustls [`rustls::ServerConfig`] from a self-signed certificate/key
 /// pair without client authentication, pinning the ring crypto provider.
 ///
@@ -138,14 +153,12 @@ pub fn parse_key_pem(pem: &str) -> Result<PrivateKeyDer<'static>> {
 pub fn build_server_tls_config(tls: &TlsCertificate) -> Result<Arc<rustls::ServerConfig>> {
     let certs = parse_certs_pem(&tls.cert)?;
     let key = parse_key_pem(&tls.key)?;
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| Error::Internal(format!("tls protocol versions: {e}")))?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .map_err(|e| Error::Internal(format!("tls certificate: {e}")))?;
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Internal(format!("tls protocol versions: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| Error::Internal(format!("tls certificate: {e}")))?;
     Ok(Arc::new(config))
 }
 
@@ -349,7 +362,7 @@ pub fn build_mtls_server_tls_config_with_peer_ca(
 ) -> Result<Arc<rustls::ServerConfig>> {
     let certs = parse_certs_pem(server_cert_pem)?;
     let key = parse_key_pem(server_key_pem)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_crypto_provider());
     let router_verifier = build_webpki_client_verifier(router_ca_pem, provider.clone())?;
     let server_verifier = match peer_ca_pem {
         Some(ca) => build_webpki_client_verifier(ca, provider.clone())?,
@@ -389,7 +402,7 @@ pub fn build_internal_client_tls_config(
             .add(cert)
             .map_err(|e| Error::Internal(format!("server CA certificate: {e}")))?;
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_crypto_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::Internal(format!("tls protocol versions: {e}")))?

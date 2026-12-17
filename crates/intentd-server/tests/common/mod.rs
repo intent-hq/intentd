@@ -99,7 +99,7 @@ pub async fn wss(
     fingerprint: &str,
     token: Option<&str>,
 ) -> Result<Wss, tokio_tungstenite::tungstenite::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(intent_transport::ring_crypto_provider());
     let config = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .unwrap()

@@ -198,7 +198,7 @@ impl ServerCertVerifier for PinnedVerifier {
 /// A pinning [`ClientConfig`] built on the ring provider (the only provider
 /// compiled in — see the workspace `rustls` feature set).
 fn client_config(fingerprint: &str) -> Arc<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(intent_transport::ring_crypto_provider());
     let config = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .unwrap()

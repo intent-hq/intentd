@@ -59,8 +59,8 @@ pub use tls::{
     build_mtls_server_tls_config_with_peer_ca, build_server_tls_config,
     classify_internal_peer_cert, classify_internal_peer_cert_pem, ensure_tls_certificate,
     fingerprint_from_der, generate_certificate, inspect_cert, load_or_generate_cert,
-    parse_certs_pem, parse_key_pem, parse_tls_certificate, CertStatus, InternalPeerRole,
-    TlsCertificate, PEER_ROLE_ROUTER_URI, PEER_ROLE_SERVER_URI,
+    parse_certs_pem, parse_key_pem, parse_tls_certificate, ring_crypto_provider, CertStatus,
+    InternalPeerRole, TlsCertificate, PEER_ROLE_ROUTER_URI, PEER_ROLE_SERVER_URI,
 };
 pub use ws::{
     ForwardedAppOutbound, ForwardedAppStart, ForwardedChannelStart, ForwardedStreamStart,

@@ -112,6 +112,10 @@ impl ServerCertVerifier for PinVerifier {
 /// When the TLS configuration cannot be built.
 #[doc(hidden)]
 pub fn client_config(pin: CertificatePin) -> Result<rustls::ClientConfig> {
+    #[expect(
+        deprecated,
+        reason = "ring is pinned because aws-lc-sys needs NASM and breaks Windows GNU cross lint"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     Ok(
         rustls::ClientConfig::builder_with_provider(provider.clone())

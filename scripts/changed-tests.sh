@@ -41,15 +41,16 @@
 # `make test-changed` / `coverage-changed` FEATURES=...) joins each plan whose
 # crates it names: `<c>/<f>` the plans with -p <c>, a bare `<f>` the plans with
 # a crate declaring <f> under [features]. It appears in the printed plan as
-# `--features a/b,c/d`; an item no plan takes is noted. A plan whose only
-# targets are --test targets that all build empty without a feature
-# (`#![cfg(feature = "f")]` or `#![cfg(all(feature = "f", ...))]` on the root
-# file) that is off -- not in LIST, and not named by the crate's own manifest
-# (default, another feature, a dev-dependency on itself) -- would fail in
-# nextest as "no tests to run";
-# the script fails it first (exit 2, before any test runs, DRY_RUN too) naming
-# the FEATURES value to rerun with. --instrumented, like its --no-tests=warn,
-# notes it and runs on.
+# `--features a/b,c/d`; an item no plan takes is noted. A `--test` target whose
+# `[[test]]` table declares `required-features` that are off is dropped from
+# its plan with a note (Cargo rejects `--test <t>` without its required
+# features even under `--no-tests=warn`). A plan whose only targets are
+# `--test` targets that are all gated off -- via `[[test]] required-features`
+# or via `#![cfg(feature = "f")]` / `#![cfg(all(feature = "f", ...))]` on the
+# root file -- fails early (exit 2, before any test runs, DRY_RUN too) naming
+# the FEATURES value to rerun with. Under `--instrumented`, `#![cfg]`-only
+# plans note it and run on (`--no-tests=warn`), while `required-features`-only
+# plans note it and are omitted so Cargo does not fail compiling them.
 #
 # The changed set is `git diff --name-only $(git merge-base HEAD BASE)`
 # (committed, staged and unstaged edits) plus the untracked files from
@@ -1761,11 +1762,190 @@ if [[ -z "$crates" ]]; then
   exit 0
 fi
 
-# Sets crate_filter to the target flags for one crate ("" = every test target).
-# Suite modules add their suite as a --test target and one -E naming the
-# changed modules; standalone targets of the same plan are ORed into that -E.
+# The --features items, one per line (commas and spaces both separate them).
+feature_items=""
+IFS=', ' read -r -a feature_words <<<"$features" || true
+for item in ${feature_words[@]+"${feature_words[@]}"}; do
+  [[ -z "$item" || "$feature_items" == *$'\n'"$item"$'\n'* || "$feature_items" == "$item"$'\n'* ]] ||
+    feature_items+="$item"$'\n'
+done
+
+# Whether feature $2 of crate $1 is on via --features.
+feature_on() {
+  [[ $'\n'"$feature_items" == *$'\n'"$1/$2"$'\n'* || $'\n'"$feature_items" == *$'\n'"$2"$'\n'* ]]
+}
+
+# Sets required_features to the features declared by `required-features = [...]`
+# on the `[[test]]` section named $2 in crates/$1/Cargo.toml (single- or
+# multi-line arrays, with `name` and `required-features` in either order).
+target_required_features() {
+  local manifest="crates/$1/Cargo.toml" line section="" cur_name="" cur_req="" in_req=""
+  local re='"([^"]*)"' chunk
+  required_features=""
+  [[ -f "$manifest" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line%%#*}
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    [[ -n "$line" ]] || continue
+    if [[ "$line" == '['* ]]; then
+      if [[ "$section" == '[[test]]'* && "$cur_name" == "$2" ]]; then
+        required_features=$cur_req
+        return 0
+      fi
+      section=$line
+      cur_name=""
+      cur_req=""
+      in_req=""
+      continue
+    fi
+    [[ "$section" == '[[test]]'* ]] || continue
+    if [[ -n "$in_req" ]]; then
+      chunk=$line
+      while [[ "$chunk" =~ $re ]]; do
+        cur_req+="${cur_req:+ }${BASH_REMATCH[1]}"
+        chunk=${chunk#*"${BASH_REMATCH[0]}"}
+      done
+      [[ "$line" == *']'* ]] && in_req=""
+      continue
+    fi
+    case "$line" in
+      name*=*\"*\"*)
+        chunk=${line#*\"}
+        cur_name=${chunk%%\"*}
+        ;;
+      required-features*=*)
+        chunk=${line#*=}
+        while [[ "$chunk" =~ $re ]]; do
+          cur_req+="${cur_req:+ }${BASH_REMATCH[1]}"
+          chunk=${chunk#*"${BASH_REMATCH[0]}"}
+        done
+        [[ "$line" == *']'* ]] || in_req=1
+        ;;
+    esac
+  done <"$manifest"
+  if [[ "$section" == '[[test]]'* && "$cur_name" == "$2" ]]; then
+    required_features=$cur_req
+  fi
+  return 0
+}
+
+# Sets enabled_features to the newline-delimited features of crate $1 enabled by
+# default, by --features, or by a self dev-dependency, expanded transitively
+# through [features] in crates/$1/Cargo.toml.
+crate_enabled_features() {
+  local crate=$1 manifest="crates/$1/Cargo.toml" line section="" key chunk rhs
+  local in_arr="" arr_key="" arr_vals="" rules="" seed=""
+  local re='"([^"]*)"'
+  enabled_features=""
+  [[ -f "$manifest" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line%%#*}
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    [[ -n "$line" ]] || continue
+    if [[ "$line" == '['* ]]; then
+      if [[ -n "$in_arr" ]]; then
+        rules+="$arr_key"$'\t'"$arr_vals"$'\n'
+        in_arr=""
+        arr_key=""
+        arr_vals=""
+      fi
+      section=$line
+      continue
+    fi
+    if [[ "$section" == '[features]'* ]]; then
+      if [[ -n "$in_arr" ]]; then
+        chunk=$line
+        while [[ "$chunk" =~ $re ]]; do
+          arr_vals+="${arr_vals:+ }${BASH_REMATCH[1]}"
+          chunk=${chunk#*"${BASH_REMATCH[0]}"}
+        done
+        if [[ "$line" == *']'* ]]; then
+          rules+="$arr_key"$'\t'"$arr_vals"$'\n'
+          in_arr=""
+          arr_key=""
+          arr_vals=""
+        fi
+        continue
+      fi
+      if [[ "$line" == *=* ]]; then
+        key=${line%%=*}
+        key=${key%"${key##*[![:space:]]}"}
+        key=${key//\"/}
+        rhs=${line#*=}
+        arr_vals=""
+        chunk=$rhs
+        while [[ "$chunk" =~ $re ]]; do
+          arr_vals+="${arr_vals:+ }${BASH_REMATCH[1]}"
+          chunk=${chunk#*"${BASH_REMATCH[0]}"}
+        done
+        if [[ "$rhs" == *'['* && "$rhs" != *']'* ]]; then
+          in_arr=1
+          arr_key=$key
+        else
+          rules+="$key"$'\t'"$arr_vals"$'\n'
+        fi
+        [[ "$key" == default ]] && seed+=" default "
+        feature_on "$crate" "$key" && seed+=" $key "
+      fi
+    elif [[ "$section" == '[dev-dependencies]'* || "$section" == '[target.'*'.dev-dependencies]'* ]]; then
+      key=${line%%=*}
+      key=${key%"${key##*[![:space:]]}"}
+      key=${key//\"/}
+      if [[ ("$key" == "$crate" || "$line" == *'path'*'='*'"."'* || "$line" == *'path'*'='*'"./"'*) && "$line" == *features*=* ]]; then
+        chunk=${line#*features}
+        chunk=${chunk#*=}
+        chunk=${chunk%%]*}
+        while [[ "$chunk" =~ $re ]]; do
+          seed+=" ${BASH_REMATCH[1]} "
+          chunk=${chunk#*"${BASH_REMATCH[0]}"}
+        done
+      fi
+    fi
+  done <"$manifest"
+  if [[ -n "$in_arr" ]]; then
+    rules+="$arr_key"$'\t'"$arr_vals"$'\n'
+  fi
+  while IFS= read -r chunk; do
+    [[ -n "$chunk" ]] || continue
+    case "$chunk" in
+      "$crate"/*) seed+=" ${chunk#"$crate"/} " ;;
+      */*) ;;
+      *) seed+=" $chunk " ;;
+    esac
+  done <<<"$feature_items"
+  local frontier="" found=$'\n' next feat deps dep
+  for feat in $seed; do
+    [[ "$found" != *$'\n'"$feat"$'\n'* ]] || continue
+    found+="$feat"$'\n'
+    frontier+="$feat"$'\n'
+  done
+  frontier=${frontier%$'\n'}
+  while [[ -n "$frontier" ]]; do
+    next=""
+    while IFS=$'\t' read -r key deps; do
+      [[ -n "$key" && $'\n'"$frontier"$'\n' == *$'\n'"$key"$'\n'* ]] || continue
+      for dep in $deps; do
+        case "$dep" in */* | dep:*) continue ;; esac
+        [[ "$found" != *$'\n'"$dep"$'\n'* ]] || continue
+        found+="$dep"$'\n'
+        next+="$dep"$'\n'
+      done
+    done <<<"$rules"
+    frontier=${next%$'\n'}
+  done
+  enabled_features=$found
+}
+
+# Sets crate_filter to the target flags for one crate ("" = every test target),
+# or crate_dropped=1 when every selected --test target requires features that
+# are off. Suite modules add their suite as a --test target and one -E naming
+# the changed modules; standalone targets of the same plan are ORed into that -E.
+req_gated_off=""
 crate_selection() {
   local crate=$1 best=test tests="" modules="" lib="" lib_modules="" c kind test
+  crate_dropped=""
   while IFS=$'\t' read -r c kind test; do
     [[ "$c" == "$crate" ]] || continue
     case "$kind" in
@@ -1825,9 +2005,24 @@ crate_selection() {
           narrowed=1
         fi
       fi
+      crate_enabled_features "$crate"
+      local req_skipped="" req_skipped_names="" req_needed="" req_notes="" kept_tests="" missing f note
       tests=$(printf '%s' "$tests" | sort -u)
       while IFS= read -r test; do
         [[ -n "$test" ]] || continue
+        target_required_features "$crate" "$test"
+        missing=""
+        for f in $required_features; do
+          [[ "$enabled_features" == *$'\n'"$f"$'\n'* ]] || missing+="${missing:+,}$crate/$f"
+        done
+        if [[ -n "$missing" ]]; then
+          req_skipped+="${req_skipped:+ }--test $test"
+          req_skipped_names+="$test"$'\n'
+          req_notes+="--test $test of $crate requires FEATURES=$missing; this run leaves it out"$'\n'
+          [[ ",$req_needed," == *",$missing,"* ]] || req_needed+="${req_needed:+,}$missing"
+          continue
+        fi
+        kept_tests+="$test"$'\n'
         crate_filter+="${crate_filter:+ }--test $test"
         expr+="${expr:+|}binary_id(=$crate::$test)"
       done <<<"$tests"
@@ -1836,7 +2031,7 @@ crate_selection() {
       # named once.
       local kept=""
       while IFS= read -r module; do
-        [[ -n "$module" && $'\n'"$tests"$'\n' != *$'\n'"${module%%:*}"$'\n'* ]] || continue
+        [[ -n "$module" && $'\n'"$kept_tests"$'\n' != *$'\n'"${module%%:*}"$'\n'* && $'\n'"$req_skipped_names"$'\n' != *$'\n'"${module%%:*}"$'\n'* ]] || continue
         kept+="$module"$'\n'
       done <<<"$modules"
       modules=$kept
@@ -1844,14 +2039,35 @@ crate_selection() {
         modules=$(printf '%s' "$modules" | sort -u)
         while IFS= read -r suite; do
           [[ -n "$suite" ]] || continue
+          target_required_features "$crate" "$suite"
+          missing=""
+          for f in $required_features; do
+            [[ "$enabled_features" == *$'\n'"$f"$'\n'* ]] || missing+="${missing:+,}$crate/$f"
+          done
+          if [[ -n "$missing" ]]; then
+            req_skipped+="${req_skipped:+ }--test $suite"
+            req_notes+="--test $suite of $crate requires FEATURES=$missing; this run leaves it out"$'\n'
+            [[ ",$req_needed," == *",$missing,"* ]] || req_needed+="${req_needed:+,}$missing"
+            continue
+          fi
           names=""
           while IFS=: read -r c module; do
             [[ "$c" == "$suite" ]] && names+="${names:+|}$module"
           done <<<"$modules"
           crate_filter+="${crate_filter:+ }--test $suite"
           expr+="${expr:+|}(binary_id(=$crate::$suite)&test(/^($names)::/))"
+          narrowed=1
         done <<<"$(while IFS= read -r module; do printf '%s\n' "${module%%:*}"; done <<<"$modules" | sort -u)"
-        narrowed=1
+      fi
+      if [[ -z "$crate_filter" && -n "$req_skipped" ]]; then
+        crate_dropped=1
+        req_gated_off+="-p $crate $req_skipped runs no tests: its targets require FEATURES=$req_needed; rerun with it"$'\n'
+        return 0
+      fi
+      if [[ -n "$req_notes" ]]; then
+        while IFS= read -r note; do
+          [[ -z "$note" ]] || log "note: $note"
+        done <<<"$req_notes"
       fi
       # Target flags alone select whole binaries; a narrowed module needs the
       # filterset, which then names every selected binary.
@@ -1863,7 +2079,7 @@ crate_selection() {
 selections=""
 while IFS= read -r crate; do
   crate_selection "$crate"
-  selections+="$crate"$'\t'"$crate_filter"$'\n'
+  [[ -n "$crate_dropped" ]] || selections+="$crate"$'\t'"$crate_filter"$'\n'
 done <<<"$crates"
 
 # One invocation per distinct filter, in first-crate order: cargo applies
@@ -1956,25 +2172,12 @@ manifest_enables() {
   grep -F "\"$2\"" "crates/$1/Cargo.toml" | grep -qv '^[[:space:]]*required-features'
 }
 
-# The --features items, one per line (commas and spaces both separate them).
-feature_items=""
-IFS=', ' read -r -a feature_words <<<"$features" || true
-for item in ${feature_words[@]+"${feature_words[@]}"}; do
-  [[ -z "$item" || "$feature_items" == *$'\n'"$item"$'\n'* || "$feature_items" == "$item"$'\n'* ]] ||
-    feature_items+="$item"$'\n'
-done
-
-# Whether feature $2 of crate $1 is on.
-feature_on() {
-  [[ $'\n'"$feature_items" == *$'\n'"$1/$2"$'\n'* || $'\n'"$feature_items" == *$'\n'"$2"$'\n'* ]]
-}
-
 # Each plan takes the --features items its crates have, and a plan whose
 # every target builds empty without a feature that is off fails here, before
 # nextest reports "no tests to run" (see the header).
 featured=""
 applied=""
-gated_off=""
+gated_off=$req_gated_off
 while IFS= read -r plan; do
   [[ -n "$plan" ]] || continue
   plan=${plan% }

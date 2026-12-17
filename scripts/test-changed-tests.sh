@@ -2138,6 +2138,87 @@ run_script --base HEAD --instrumented
 expect_cov "-p orch --test gated"
 [[ "$stdout" == *"[coverage-changed] note: -p orch --test gated runs no tests: its targets build only with FEATURES=orch/postgres"* ]] || fail "$case_name: no note: $stdout"
 
+required_features_fixture() {
+  write crates/reqcrate/Cargo.toml $'[package]\nname = "reqcrate"\nautotests = false\n\n[features]\ndefault = ["by_default_root"]\nby_default_root = ["by_default"]\nby_default = []\nfixtures = []\nfull = ["fixtures"]\nextra = []\n\n[dev-dependencies]\n# Another crate enabling the same feature name must NOT satisfy reqcrate\'s own required-features.\nalpha = { path = "../alpha", features = ["fixtures"] }\n\n[[test]]\nname = "suite_a"\n\n[[test]]\nname = "plain"\n\n[[test]]\nname = "req_one"\nrequired-features = ["fixtures"]\n\n[[test]]\nrequired-features = [\n    "fixtures", # comment\n    "extra",\n]\nname = "req_multi"\n\n[[test]]\nname = "req_default"\nrequired-features = ["by_default"]'
+  write crates/reqcrate/src/lib.rs
+  write crates/reqcrate/tests/suite_a.rs $'mod m1;\nmod m2;'
+  write crates/reqcrate/tests/m1.rs
+  write crates/reqcrate/tests/m2.rs
+  write crates/reqcrate/tests/plain.rs
+  write crates/reqcrate/tests/req_one.rs
+  write crates/reqcrate/tests/req_multi.rs
+  write crates/reqcrate/tests/req_default.rs
+  commit_all "required-features fixture"
+}
+
+case_name="[[test]] required-features alone fails early when off and runs when enabled"
+reset_repo
+required_features_fixture
+edit crates/reqcrate/tests/req_one.rs
+DRY_RUN=1 run_script --base HEAD
+[[ "$status" -eq 2 ]] || fail "$case_name exited $status (expected 2): $stderr"
+[[ "$stderr" == *"[test-changed] -p reqcrate --test req_one runs no tests: its targets require FEATURES=reqcrate/fixtures; rerun with it"* ]] || fail "$case_name stderr: $stderr"
+clear_logs
+run_script --base HEAD
+[[ "$status" -eq 2 && -z "$cargo_log" ]] || fail "$case_name invoked cargo or wrong status ($status): $cargo_log"
+clear_logs
+run_script --base HEAD --features fixtures
+expect_ok
+expect_cargo "-p reqcrate --test req_one --features fixtures"
+clear_logs
+run_script --base HEAD --features reqcrate/full
+expect_ok
+expect_cargo "-p reqcrate --test req_one --features reqcrate/full"
+
+case_name="[[test]] required-features alone under --instrumented omits the unbuildable plan"
+reset_repo
+required_features_fixture
+edit crates/reqcrate/tests/req_one.rs
+plan_file="$temp_dir/req-only-plan.json"
+run_script --base HEAD --instrumented --plan-json "$plan_file"
+expect_ok
+[[ -z "$cargo_log" ]] || fail "$case_name invoked cargo for unbuildable target: $cargo_log"
+[[ "$stdout" == *"[coverage-changed] note: -p reqcrate --test req_one runs no tests: its targets require FEATURES=reqcrate/fixtures; rerun with it"* ]] || fail "$case_name: no note: $stdout"
+python3 -I -B -S - "$plan_file" <<'PYTHON' || fail "$case_name: plan json not empty"
+import json, pathlib, sys
+assert json.loads(pathlib.Path(sys.argv[1]).read_text())["plans"] == []
+PYTHON
+clear_logs
+run_script --base HEAD --instrumented --features fixtures
+expect_ok
+expect_cov "-p reqcrate --test req_one --features fixtures"
+
+case_name="[[test]] required-features mixed with runnable targets omits only the unbuildable target"
+reset_repo
+required_features_fixture
+edit crates/reqcrate/tests/req_one.rs
+edit crates/reqcrate/tests/req_multi.rs
+edit crates/reqcrate/tests/plain.rs
+edit crates/reqcrate/tests/m1.rs
+run_script --base HEAD
+expect_ok
+expect_cargo "-p reqcrate --test plain --test suite_a -E binary_id(=reqcrate::plain)|(binary_id(=reqcrate::suite_a)&test(/^(m1)::/))"
+[[ "$stdout" == *"[test-changed] note: --test req_one of reqcrate requires FEATURES=reqcrate/fixtures; this run leaves it out"* ]] || fail "$case_name: missing req_one note: $stdout"
+[[ "$stdout" == *"[test-changed] note: --test req_multi of reqcrate requires FEATURES=reqcrate/fixtures,reqcrate/extra; this run leaves it out"* ]] || fail "$case_name: missing req_multi note: $stdout"
+clear_logs
+run_script --base HEAD --instrumented
+expect_ok
+[[ "$cargo_log" == "$repo: INTENTD_TEST_TIMEOUT_MULTIPLIER=3 llvm-cov --no-report nextest -p reqcrate --test plain --test suite_a --no-tests=warn -E (binary_id(=reqcrate::plain)|(binary_id(=reqcrate::suite_a)&test(/^(m1)::/))) and (not test(/^auggie_context_e2e::/))" ]] ||
+  fail "$case_name (instrumented): unexpected cargo argv:"$'\n'"$cargo_log"
+clear_logs
+run_script --base HEAD --features reqcrate/fixtures
+expect_ok
+expect_cargo "-p reqcrate --test plain --test req_one --test suite_a --features reqcrate/fixtures -E binary_id(=reqcrate::plain)|binary_id(=reqcrate::req_one)|(binary_id(=reqcrate::suite_a)&test(/^(m1)::/))"
+[[ "$stdout" == *"[test-changed] note: --test req_multi of reqcrate requires FEATURES=reqcrate/extra; this run leaves it out"* ]] || fail "$case_name: missing partial req_multi note: $stdout"
+
+case_name="[[test]] required-features satisfied transitively by default feature runs normally"
+reset_repo
+required_features_fixture
+edit crates/reqcrate/tests/req_default.rs
+run_script --base HEAD
+expect_ok
+expect_cargo "-p reqcrate --test req_default"
+
 case_name="renaming a crate directory skips the removed crate in instrumented mode"
 reset_repo
 write crates/old-bin/Cargo.toml $'[package]\nname = "old-bin"'

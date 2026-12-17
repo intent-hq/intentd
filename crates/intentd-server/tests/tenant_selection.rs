@@ -243,7 +243,7 @@ async fn wss_public(
     token: Option<&str>,
     extra_headers: &[(&str, &str)],
 ) -> Result<Wss, tokio_tungstenite::tungstenite::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(intent_transport::ring_crypto_provider());
     let config = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -1207,7 +1207,7 @@ async fn default_single_tenant_setup_keeps_working_unchanged() {
     assert_eq!(result(&pairing)["token"], json!(tok));
 
     // GET /health returns 200 OK with aggregated client counts.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(intent_transport::ring_crypto_provider());
     let cfg = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -1234,7 +1234,7 @@ async fn default_single_tenant_setup_keeps_working_unchanged() {
 
 /// GET `path` on the listener's public port and return (status line, body).
 async fn https_get(port: u16, path: &str) -> (String, Value) {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(intent_transport::ring_crypto_provider());
     let cfg = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .unwrap()
