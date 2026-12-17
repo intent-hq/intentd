@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.489] - 2026-12-17
+
+### 🐛 Bug Fixes
+
+- *(node-connections)* Avoid hydrating transcripts in HeadLease::lease_agents ([#4522](https://github.com/intent-hq/intentd/pull/4522))
+- *(git)* Enrich PATH for git commands and fix LFS clone error classification ([#4523](https://github.com/intent-hq/intentd/pull/4523))
+
+
 ## [0.11.488] - 2026-12-16
 
 ### 📚 Documentation
