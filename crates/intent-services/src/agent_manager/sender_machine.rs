@@ -91,14 +91,11 @@ fn with_indefinite_article(phrase: &str) -> String {
     }
 }
 
-fn is_generic_client_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("intent") || name.eq_ignore_ascii_case("intent desktop")
-}
-
 /// Format a human-readable description of the sender's machine or mobile device
 /// from its persisted `client.hello` record. Returns `None` when the client
-/// supplied no identifiable machine/device metadata (never falls back to a raw
-/// `clientId`).
+/// supplied no identifiable machine/device metadata (`prettyHostname`,
+/// `hostname`, or `deviceKind`) — never falls back to a bare app name or raw
+/// `clientId`.
 pub(super) fn describe_client_machine(client: &Client) -> Option<String> {
     let pretty = clean_single_line(client.host.pretty_hostname.as_deref());
     let hostname = clean_single_line(client.host.hostname.as_deref());
@@ -165,7 +162,7 @@ pub(super) fn describe_client_machine(client: &Client) -> Option<String> {
         return Some(with_indefinite_article(&phrase));
     }
 
-    app_name.filter(|name| !is_generic_client_name(name))
+    None
 }
 
 pub(super) fn read_last_hint(metadata: Option<&Value>) -> Option<HintedSenderMachine> {
@@ -483,6 +480,10 @@ mod tests {
         );
         assert_eq!(
             describe_client_machine(&client("anon3", None, None, None, None)),
+            None
+        );
+        assert_eq!(
+            describe_client_machine(&client("e2e", Some("Remote E2E"), None, None, None)),
             None
         );
     }
