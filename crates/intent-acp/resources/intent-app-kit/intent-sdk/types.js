@@ -11,10 +11,11 @@ export const SIGNATURE_FILE = "intent-app.sig";
 export const SIGNATURE_VERSION = 1;
 /** Content-Security-Policy on every `intent-app://` response. */
 export const APP_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'self'; base-uri 'none'; form-action 'none'";
-/** Level 2 features. The last three are M3 (`intentAppsPrivileged: 1`). */
+/** Level 2 features. `workspaceRead` is M2 (`intentAppsWorkspaceRead: 1`); the last three are M3 (`intentAppsPrivileged: 1`). */
 export const LEVEL2_FEATURES = [
     "notifications",
     "models",
+    "workspaceRead",
     "globalShortcuts",
     "alwaysOnTop",
     "clipboardWrite",
@@ -35,7 +36,7 @@ export const PRIVILEGED_FEATURES = [
 /** Features that need an explicit scope in the manifest. */
 export const SCOPED_FEATURES = ["network", "exec", "fsRead", "fsWrite", "secrets"];
 /** Names reserved for M2: `invalid-manifest` until a docs change defines them. */
-export const RESERVED_FEATURES = ["mcp", "workspaceRead", "agentTasks"];
+export const RESERVED_FEATURES = ["mcp", "agentTasks"];
 export const LIMITS = {
     maxFiles: 2000,
     maxFileBytes: 16 * 1024 * 1024,
@@ -69,6 +70,13 @@ export const LIMITS = {
     },
     shortcuts: {
         maxPerApp: 10,
+    },
+    workspaces: {
+        listDefaultLimit: 50,
+        listMaxLimit: 200,
+        maxInFlight: 4,
+        perWindow: 60,
+        windowMs: 60_000,
     },
     scopes: {
         maxOrigins: 64,
@@ -171,6 +179,8 @@ export const BRIDGE_CALLS = [
     "notifications.show",
     "models.list",
     "models.complete",
+    "workspaces.list",
+    "workspaces.get",
     "window.setAlwaysOnTop",
     "window.close",
     "shortcuts.register",

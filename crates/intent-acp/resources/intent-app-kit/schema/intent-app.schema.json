@@ -84,6 +84,7 @@
             "enum": [
               "notifications",
               "models",
+              "workspaceRead",
               "globalShortcuts",
               "alwaysOnTop",
               "clipboardWrite",
@@ -134,6 +135,7 @@
                   "enum": [
                     "notifications",
                     "models",
+                    "workspaceRead",
                     "globalShortcuts",
                     "alwaysOnTop",
                     "clipboardWrite",

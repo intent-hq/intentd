@@ -2,7 +2,7 @@
 export * from "./types.js";
 export * from "./errors.js";
 export { connect, hasBridge, resetConnection, wrapBridge, } from "./client.js";
-export { createMockBridge, MOCK_PROVIDERS, } from "./mock.js";
+export { createMockBridge, MOCK_PROVIDERS, MOCK_WORKSPACES, } from "./mock.js";
 export { isBlockedAddress, } from "./mock-privileged.js";
 export { commandProblem, effectiveBinding, fsEntryProblem, normalizeScopes, originMatches, originProblem, PROGRAM_NAME_RE, SECRET_NAME_RE, } from "./scopes.js";
 export { computeRisk, defaultExecutionPolicy, isBroadWritePath, isSensitivePath, riskFlags, SENSITIVE_HOME_PATHS, SENSITIVE_HOME_PATHS_MAC, } from "./risk.js";

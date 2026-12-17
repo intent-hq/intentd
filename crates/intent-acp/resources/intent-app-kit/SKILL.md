@@ -66,12 +66,14 @@ Rules (an install fails with `invalid-manifest` and a JSON pointer otherwise):
 | 2 | Level 1 plus the features you list | Apps that call models, notify, copy text, open links |
 | 3 | Level 2 plus network, processes, files, clipboard read and secrets, each limited by a scope | Tools that must reach an API, run a CLI or read files |
 
-Level 2 features: `models` (model calls), `notifications`, `globalShortcuts`,
-`alwaysOnTop`, `clipboardWrite`, `openExternal` (open https links in the browser),
-`tray` (a menu bar or tray item). Level 3 features: `network`, `exec`, `fsRead`,
-`fsWrite`, `clipboardRead`, `secrets`. `clipboardWrite` and the features after it need
-an Intent with privileged apps (`intentAppsPrivileged`); an older Intent refuses them
-with `invalid-manifest`, and a level 3 manifest with `level-unavailable`.
+Level 2 features: `models` (model calls), `notifications`, `workspaceRead` (read-only
+live workspace metadata), `globalShortcuts`, `alwaysOnTop`, `clipboardWrite`,
+`openExternal` (open https links in the browser), `tray` (a menu bar or tray item).
+Level 3 features: `network`, `exec`, `fsRead`, `fsWrite`, `clipboardRead`, `secrets`.
+`workspaceRead` needs an Intent with `intentAppsWorkspaceRead: 1`; `clipboardWrite` and
+the features after it need an Intent with privileged apps (`intentAppsPrivileged`); an
+older Intent refuses them with `invalid-manifest`, and a level 3 manifest with
+`level-unavailable`.
 
 Request only what the app uses. Use level 3 only when level 2 cannot do the job. The
 user can decline every feature and narrow every scope, so the app must work, or explain
@@ -155,6 +157,13 @@ const { text, provider, model } = await intent.models.complete({
   prompt: "Summarize: ...",
   system: "Answer in one paragraph.", // optional; also provider, model, reasoningEffort, timeoutMs
 });
+// Web search and web fetch (no other tools) on providers with webTools: true in models.list.
+// The result then also has tools (["web"], or [] without support) and toolUses ({ name, title }[]).
+const { text: answer, toolUses } = await intent.models.complete({ prompt: "Latest Node LTS?", tools: ["web"] });
+
+// Level 2 (workspaceRead): live read-only workspace metadata (does not grant fsRead or exec)
+const { workspaces, nextCursor: wsCursor } = await intent.workspaces.list({ includeArchived: false });
+const workspace = await intent.workspaces.get(workspaces[0].id);
 
 intent.on("session-ended", ({ reason }) => { /* save state; the window closes */ });
 

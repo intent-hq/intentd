@@ -18,6 +18,7 @@ export const MOCK_PROVIDERS = {
                 { id: "mock-echo", displayName: "Mock echo" },
                 { id: "mock-upper", displayName: "Mock upper case" },
             ],
+            webTools: true,
         },
         {
             providerId: "mock-offline",
@@ -30,6 +31,96 @@ export const MOCK_PROVIDERS = {
     ],
 };
 const EMPTY_BUNDLE_HASH = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+export const MOCK_WORKSPACES = [
+    {
+        id: "mock-ws-active",
+        title: "Build hunk diff intent app",
+        hasTitle: true,
+        status: "Active",
+        archived: false,
+        statusMessage: "Ready for review.",
+        branch: "feat/hunk-diff",
+        repositoryName: "intent",
+        worktreePath: "/home/mock/intent/workspaces/mock-ws-active/intent",
+        createdAt: "2026-12-01T10:00:00.000Z",
+        updatedAt: "2026-12-02T12:00:00.000Z",
+        lastActivity: "2026-12-02T12:00:00.000Z",
+        tags: ["apps"],
+    },
+    {
+        id: "mock-ws-untitled",
+        title: "mock-ws-untitled",
+        hasTitle: false,
+        status: "Active",
+        archived: false,
+        statusMessage: null,
+        branch: "mock-ws-untitled",
+        repositoryName: "intent",
+        worktreePath: "/home/mock/intent/workspaces/mock-ws-untitled/intent",
+        createdAt: "2026-12-02T08:00:00.000Z",
+        updatedAt: "2026-12-02T08:00:00.000Z",
+        lastActivity: null,
+        tags: [],
+    },
+    {
+        id: "mock-ws-archived",
+        title: "Archived feature work",
+        hasTitle: true,
+        status: "Archived",
+        archived: true,
+        statusMessage: "Shipped in v0.1.0.",
+        branch: "feat/old-feature",
+        repositoryName: "intent",
+        worktreePath: "/home/mock/intent/workspaces/mock-ws-archived/intent",
+        createdAt: "2026-11-15T09:00:00.000Z",
+        updatedAt: "2026-11-20T15:30:00.000Z",
+        lastActivity: "2026-11-20T15:30:00.000Z",
+        tags: ["shipped"],
+    },
+    {
+        id: "mock-ws-retired",
+        title: "Retired workspace",
+        hasTitle: true,
+        status: "Retired",
+        archived: true,
+        statusMessage: null,
+        branch: "feat/retired",
+        repositoryName: "intent",
+        worktreePath: null,
+        createdAt: "2026-10-01T07:00:00.000Z",
+        updatedAt: "2026-10-10T11:00:00.000Z",
+        lastActivity: "2026-10-10T11:00:00.000Z",
+        tags: [],
+    },
+];
+function encodeWorkspaceCursor(includeArchived, includeRetired, createdAt, id) {
+    const payload = JSON.stringify([includeArchived, includeRetired, createdAt, id]);
+    let bin = "";
+    for (const b of new TextEncoder().encode(payload))
+        bin += String.fromCharCode(b);
+    return "ws1." + btoa(bin);
+}
+function decodeWorkspaceCursor(cursor, includeArchived, includeRetired) {
+    if (!cursor.startsWith("ws1."))
+        return null;
+    try {
+        const bin = atob(cursor.slice(4));
+        const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+        const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+        if (!Array.isArray(parsed) ||
+            parsed.length !== 4 ||
+            parsed[0] !== includeArchived ||
+            parsed[1] !== includeRetired ||
+            typeof parsed[2] !== "string" ||
+            typeof parsed[3] !== "string") {
+            return null;
+        }
+        return { createdAt: parsed[2], id: parsed[3] };
+    }
+    catch {
+        return null;
+    }
+}
 /** Grant every requested scope: expand `~/`, drop `$USER_PICK` (picks are session grants). */
 function grantAll(requested, home) {
     const g = structuredClone(requested);
@@ -149,10 +240,12 @@ export function createMockBridge(options = {}) {
     const backend = options.storage === undefined || options.storage === "memory" ? new MemoryBackend() : options.storage;
     const prefix = `intent-app-mock:${info.appId}:`;
     const models = options.models ?? MOCK_PROVIDERS;
+    let workspaces = structuredClone(options.workspaces ?? [...MOCK_WORKSPACES]);
     const now = options.now ?? (() => Date.now());
     const taken = new Set(options.takenShortcuts ?? []);
     const notifications = [];
     const notifyTimes = [];
+    const workspaceTimes = [];
     const shortcuts = new Set();
     const listeners = {
         shortcut: new Set(),
@@ -384,6 +477,9 @@ export function createMockBridge(options = {}) {
                     throw invalidParams("provider must be a string");
                 if (req.model !== undefined && typeof req.model !== "string")
                     throw invalidParams("model must be a string");
+                if (req.tools !== undefined && (!Array.isArray(req.tools) || !req.tools.every((t) => t === "web"))) {
+                    throw invalidParams('tools must be an array of tool names ("web")');
+                }
                 const providerId = req.provider ?? models.defaultProvider;
                 if (providerId === null) {
                     throw new IntentError("unavailable", "No model provider is available");
@@ -418,14 +514,98 @@ export function createMockBridge(options = {}) {
                     const out = await Promise.race([call, timeout]);
                     if (ended !== null)
                         throw new IntentError("disconnected", "The app session ended");
-                    if (typeof out !== "string")
+                    if (typeof out !== "string" && "available" in out) {
                         throw new IntentError("unavailable", out.reason);
-                    return { text: out, provider: providerId, model: modelId };
+                    }
+                    const result = {
+                        text: typeof out === "string" ? out : out.text,
+                        provider: providerId,
+                        model: modelId,
+                    };
+                    if (req.tools !== undefined) {
+                        result.tools = req.tools.includes("web") && provider.webTools === true ? ["web"] : [];
+                        result.toolUses = typeof out === "string" ? [] : out.toolUses ?? [];
+                    }
+                    return result;
                 }
                 finally {
                     clearTimeout(timer);
                     inFlight.delete(ac);
                 }
+            },
+        },
+        workspaces: {
+            async list(opts) {
+                daemon(2, "workspaceRead");
+                if (opts !== undefined && !isPlainOptions(opts))
+                    throw invalidParams("options must be an object");
+                const includeArchived = opts?.includeArchived ?? false;
+                const includeRetired = opts?.includeRetired ?? false;
+                if (typeof includeArchived !== "boolean")
+                    throw invalidParams("includeArchived must be a boolean");
+                if (typeof includeRetired !== "boolean")
+                    throw invalidParams("includeRetired must be a boolean");
+                const limit = opts?.limit ?? LIMITS.workspaces.listDefaultLimit;
+                if (!Number.isInteger(limit) || limit < 1 || limit > LIMITS.workspaces.listMaxLimit) {
+                    throw invalidParams(`limit must be an integer 1–${LIMITS.workspaces.listMaxLimit}`);
+                }
+                let after = null;
+                if (opts?.cursor !== undefined && opts.cursor !== null) {
+                    if (typeof opts.cursor !== "string")
+                        throw invalidParams("cursor must be a string");
+                    after = decodeWorkspaceCursor(opts.cursor, includeArchived, includeRetired);
+                    if (after === null)
+                        throw invalidParams("invalid cursor");
+                }
+                const t = now();
+                while (workspaceTimes.length > 0 && workspaceTimes[0] <= t - LIMITS.workspaces.windowMs)
+                    workspaceTimes.shift();
+                if (workspaceTimes.length >= LIMITS.workspaces.perWindow) {
+                    const retryAfterMs = Math.max(1, workspaceTimes[0] + LIMITS.workspaces.windowMs - t);
+                    throw new IntentError("rate-limited", "Too many workspace read calls", { retryAfterMs });
+                }
+                workspaceTimes.push(t);
+                const rows = workspaces
+                    .filter((w) => {
+                    if (w.id === "__chief__" || w.id.startsWith("__home__:"))
+                        return false;
+                    if (w.status === "Retired")
+                        return includeRetired;
+                    if (w.archived || w.status === "Archived")
+                        return includeArchived;
+                    return true;
+                })
+                    .sort((a, b) => compareUtf8(a.createdAt, b.createdAt) || compareUtf8(a.id, b.id))
+                    .filter((w) => after === null ||
+                    compareUtf8(w.createdAt, after.createdAt) > 0 ||
+                    (w.createdAt === after.createdAt && compareUtf8(w.id, after.id) > 0));
+                const page = rows.slice(0, limit);
+                const last = page[page.length - 1];
+                const nextCursor = rows.length > limit && last !== undefined
+                    ? encodeWorkspaceCursor(includeArchived, includeRetired, last.createdAt, last.id)
+                    : null;
+                return { workspaces: structuredClone(page), nextCursor };
+            },
+            async get(workspaceId) {
+                daemon(2, "workspaceRead");
+                if (typeof workspaceId !== "string" || workspaceId.length === 0) {
+                    throw invalidParams("workspaceId must be a non-empty string");
+                }
+                const t = now();
+                while (workspaceTimes.length > 0 && workspaceTimes[0] <= t - LIMITS.workspaces.windowMs)
+                    workspaceTimes.shift();
+                if (workspaceTimes.length >= LIMITS.workspaces.perWindow) {
+                    const retryAfterMs = Math.max(1, workspaceTimes[0] + LIMITS.workspaces.windowMs - t);
+                    throw new IntentError("rate-limited", "Too many workspace read calls", { retryAfterMs });
+                }
+                workspaceTimes.push(t);
+                if (workspaceId === "__chief__" || workspaceId.startsWith("__home__:")) {
+                    throw new IntentError("not-found", `Workspace not found: ${workspaceId}`);
+                }
+                const ws = workspaces.find((w) => w.id === workspaceId);
+                if (ws === undefined)
+                    throw new IntentError("not-found", `Workspace not found: ${workspaceId}`);
+                return structuredClone(ws);
             },
         },
         window: {
@@ -520,6 +700,9 @@ export function createMockBridge(options = {}) {
             return ended;
         },
         usedBytes,
+        setWorkspaces(next) {
+            workspaces = structuredClone(next);
+        },
     };
     // Keep the getters of both parts (a spread would read them once).
     const controls = Object.defineProperties({}, { ...Object.getOwnPropertyDescriptors(privileged.controls), ...Object.getOwnPropertyDescriptors(base) });
@@ -549,6 +732,7 @@ function toRawBridge(b) {
         storage: group(b.storage),
         notifications: group(b.notifications),
         models: group(b.models),
+        workspaces: group(b.workspaces),
         window: group(b.window),
         shortcuts: group(b.shortcuts),
         network: group(b.network),
