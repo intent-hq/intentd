@@ -5928,17 +5928,16 @@ async fn a_resent_steer_gets_the_first_answer_without_running_again() {
 #[test]
 fn steer_handoffs_arm_and_close_atomically() {
     let handoffs = Mutex::new(SteerHandoffs::default());
-    let cancels = std::sync::atomic::AtomicU64::new(0);
+    let turn = watch::Sender::new(TurnState::default());
     // Idle: arming fails.
     assert!(lock(&handoffs).arm().is_none());
 
     // Already cancelled before enter: enter refuses to open the turn.
-    cancels.store(1, std::sync::atomic::Ordering::SeqCst);
-    assert!(SteerHandoffGuard::enter(&handoffs, &cancels, 0).is_none());
+    turn.send_modify(|state| state.cancels = 1);
+    assert!(SteerHandoffGuard::enter(&handoffs, &turn, 0).is_none());
     assert!(lock(&handoffs).active.is_none());
 
-    let mut guard =
-        SteerHandoffGuard::enter(&handoffs, &cancels, 1).expect("uncancelled turn opens");
+    let mut guard = SteerHandoffGuard::enter(&handoffs, &turn, 1).expect("uncancelled turn opens");
     let (tx1, fence1) = lock(&handoffs).arm().expect("open turn accepts handoff 1");
     let (tx2, fence2) = lock(&handoffs).arm().expect("open turn accepts handoff 2");
     assert!(!fence1.load(std::sync::atomic::Ordering::SeqCst));
@@ -5965,7 +5964,7 @@ fn steer_handoffs_arm_and_close_atomically() {
 
     // Dropping a guard mid-turn clears active and drains unread handoffs.
     {
-        let _guard2 = SteerHandoffGuard::enter(&handoffs, &cancels, 1).expect("second turn opens");
+        let _guard2 = SteerHandoffGuard::enter(&handoffs, &turn, 1).expect("second turn opens");
         let (_tx, _) = lock(&handoffs).arm().expect("second turn accepts handoff");
         assert_eq!(lock(&handoffs).queue.len(), 1);
     }
@@ -6438,7 +6437,7 @@ async fn work_counts_turn_end_wip_push_after_busy_clears() {
         .get(&agent_id)
         .expect("agent live")
         .clone();
-    assert!(!*agent.busy.borrow());
+    assert!(!agent.turn.borrow().busy);
 
     let guard = super::TurnPushGuard::enter(&agent, 1);
     let during = h.runner.work();
@@ -6614,4 +6613,405 @@ async fn work_counts_one_shots_until_cancelled() {
     runner.cancel_binding_one_shots(NodeCounter(1));
     assert_eq!(second.await.unwrap().outcome, OneShotOutcome::Cancelled);
     assert_eq!(runner.work(), crate::executor::RemoteWork::default());
+}
+
+/// Yield until `run_turn` has subscribed to `agent.turn` and parked on its
+/// first pending await (startup `ready.wait_for` while starting, or
+/// `Mark::TurnStarted`'s `switched` ack when already ready and the pump is
+/// blocked).
+async fn wait_for_run_turn_parked(runner: &Runner, id: &AgentId) {
+    let agent = lock(&runner.inner.state)
+        .agents
+        .get(id)
+        .cloned()
+        .expect("agent running");
+    let deadline = tokio::time::Instant::now() + wait();
+    while agent.turn.receiver_count() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run_turn never subscribed to turn state"
+        );
+        tokio::task::yield_now().await;
+    }
+    tokio::task::yield_now().await;
+}
+
+/// Cancelling a turn while the agent is still starting up (before `ready` is
+/// `Some`) must wake `run_turn` immediately, release `busy`, preserve
+/// first-turn `notice` and `skills_catalog`, and let an interrupting prompt
+/// take over without hitting `CANCEL_SETTLE` / `node-agent-busy`
+/// (intent-hq/intent#11648).
+#[tokio::test]
+async fn node_runner_cancels_turn_waiting_for_startup_readiness_immediately() {
+    let Some(h) = harness(1, &[]) else { return };
+    let skill_dir = h.home.join(".claude/skills/startup-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: startup-skill\ndescription: preserved across cancelled startup turn\n---\nBody.\n",
+    )
+    .unwrap();
+    *h.checkouts.notice.lock().unwrap() = Some("wip-not-restored.".into());
+
+    let gate_dir = tempfile::tempdir().unwrap();
+    let started_file = gate_dir.path().join("setup-started");
+    let release_file = gate_dir.path().join("setup-release");
+    let mut cmd = launch("a1");
+    cmd.checkout = Some(intent_core::node_link::PreparedCheckout {
+        submodules: Vec::new(),
+        setup: Some(intent_core::node_link::SetupCommand {
+            script: format!(
+                "touch '{}' && while [ ! -f '{}' ]; do sleep 0.05; done",
+                started_file.display(),
+                release_file.display()
+            ),
+            timeout_secs: Some(30),
+            branch_name: "main".into(),
+            source_branch: "main".into(),
+        }),
+    });
+    h.runner.launch(cmd).await;
+    let gate_deadline = tokio::time::Instant::now() + wait();
+    while !started_file.exists() {
+        assert!(
+            tokio::time::Instant::now() < gate_deadline,
+            "setup script never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let id = AgentId::from("a1");
+    h.runner
+        .prompt(&id, "t1".into(), text("should-not-run"))
+        .await;
+    wait_for_work(&h.runner, "t1 claimed busy", |work| work.turns == 1).await;
+    wait_for_run_turn_parked(&h.runner, &id).await;
+
+    // Interrupt t1 while startup is still held (`ready` is still `None`).
+    h.runner.cancel(&id).await;
+    h.runner.prompt(&id, "t2".into(), text("echo-raw")).await;
+
+    // t1 must cancel right away without waiting for startup or CANCEL_SETTLE.
+    let all = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        wait_for(
+            &h.runner,
+            "t1 cancelled during startup",
+            turn_ended("a1", "t1"),
+        ),
+    )
+    .await
+    .expect("t1 did not cancel promptly while waiting for startup readiness");
+    assert_eq!(
+        turn_end(find(&all, turn_ended("a1", "t1"))),
+        ("cancelled", None)
+    );
+    assert!(
+        !all.iter().any(turn_ended("a1", "t2")),
+        "t2 must wait for startup rather than failing early: {all:#?}"
+    );
+    wait_for_work(&h.runner, "t2 claimed busy while starting", |work| {
+        work.turns == 1
+    })
+    .await;
+
+    // Release startup and verify t2 runs with first-turn notice and skills catalog intact.
+    std::fs::write(&release_file, b"ok").unwrap();
+    let all = wait_for(&h.runner, "t2 completed", turn_ended("a1", "t2")).await;
+    assert_eq!(
+        turn_end(find(&all, turn_ended("a1", "t2"))),
+        ("end_turn", None)
+    );
+    assert!(
+        !all.iter().any(|r| {
+            r.turn_id.as_deref() == Some("t1") && matches!(r.body, JournalBody::Notification { .. })
+        }),
+        "cancelled startup turn t1 must never reach the provider: {all:#?}"
+    );
+    let t2_output: String = all
+        .iter()
+        .filter(|r| r.turn_id.as_deref() == Some("t2"))
+        .filter_map(|r| match &r.body {
+            JournalBody::Notification { notification } => notification["update"]["content"]["text"]
+                .as_str()
+                .map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+    let sent: Value = serde_json::from_str(
+        t2_output
+            .strip_prefix("raw: ")
+            .unwrap_or_else(|| panic!("expected echo-raw output, got: {t2_output:?}")),
+    )
+    .unwrap();
+    let raw = sent["raw"].as_str().unwrap();
+    assert!(
+        raw.contains("wip-not-restored."),
+        "t2 must receive preserved checkout notice: {raw}"
+    );
+    assert!(
+        raw.contains("startup-skill"),
+        "t2 must receive preserved skills catalog: {raw}"
+    );
+    h.runner.shutdown().await;
+}
+
+/// Cancelling a turn while `run_turn` is awaiting `Mark::TurnStarted`'s pump
+/// ack must wake immediately and release `busy` without waiting for the pump
+/// to drain (intent-hq/intent#11648).
+#[tokio::test]
+async fn node_runner_cancels_turn_waiting_for_pump_ack_immediately() {
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+
+    // Hold the journal mutex on a dedicated thread and push a mark so `pump`
+    // blocks in `self.append` before it can ack `Mark::TurnStarted`.
+    let journal = h.runner.inner.journal.clone();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let blocker = std::thread::spawn(move || {
+        let _guard = lock(&journal);
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv().unwrap();
+    let agent = lock(&h.runner.inner.state)
+        .agents
+        .get(&id)
+        .cloned()
+        .expect("agent running");
+    agent
+        .marks
+        .send(Mark::Steering { supported: false })
+        .unwrap();
+
+    h.runner
+        .prompt(&id, "t1".into(), text("blocked-on-pump"))
+        .await;
+    wait_for_work(&h.runner, "t1 claimed busy", |work| work.turns == 1).await;
+    wait_for_run_turn_parked(&h.runner, &id).await;
+
+    h.runner.cancel(&id).await;
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        wait_for_work(&h.runner, "t1 released busy while pump blocked", |work| {
+            work.turns == 0
+        }),
+    )
+    .await
+    .expect("t1 did not release busy promptly while waiting for pump TurnStarted ack");
+
+    let _ = release_tx.send(());
+    blocker.join().unwrap();
+    let all = wait_for(&h.runner, "t1 cancelled", turn_ended("a1", "t1")).await;
+    assert_eq!(
+        turn_end(find(&all, turn_ended("a1", "t1"))),
+        ("cancelled", None)
+    );
+    assert!(
+        !all.iter().any(|r| {
+            r.turn_id.as_deref() == Some("t1") && matches!(r.body, JournalBody::Notification { .. })
+        }),
+        "t1 cancelled before pump ack must never reach the provider: {all:#?}"
+    );
+    h.runner.shutdown().await;
+}
+
+/// Rapidly stacking back-to-back interrupts (Cancel 1 + Prompt 2 -> Cancel 2 +
+/// Prompt 3) while Turn 1 is still settling must cancel Prompt 2 cleanly and
+/// let Prompt 3 run once Turn 1 finishes without `node-agent-busy`, both when
+/// Turn 1 is waiting on startup and when Turn 1 is running in the provider.
+#[tokio::test]
+async fn node_runner_stacked_interrupts_cancel_intermediate_without_busy_refusal() {
+    let Some(h) = harness(2, &[]) else { return };
+
+    // Case 1: Stacked interrupts while Turn 1 is still waiting for startup readiness.
+    let gate_dir = tempfile::tempdir().unwrap();
+    let started_file = gate_dir.path().join("setup-started");
+    let release_file = gate_dir.path().join("setup-release");
+    let mut cmd = launch("a-start");
+    cmd.checkout = Some(intent_core::node_link::PreparedCheckout {
+        submodules: Vec::new(),
+        setup: Some(intent_core::node_link::SetupCommand {
+            script: format!(
+                "touch '{}' && while [ ! -f '{}' ]; do sleep 0.05; done",
+                started_file.display(),
+                release_file.display()
+            ),
+            timeout_secs: Some(30),
+            branch_name: "main".into(),
+            source_branch: "main".into(),
+        }),
+    });
+    h.runner.launch(cmd).await;
+    let gate_deadline = tokio::time::Instant::now() + wait();
+    while !started_file.exists() {
+        assert!(
+            tokio::time::Instant::now() < gate_deadline,
+            "setup script never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let a_start = AgentId::from("a-start");
+    h.runner.prompt(&a_start, "s1".into(), text("first")).await;
+    wait_for_work(&h.runner, "s1 busy", |work| work.turns == 1).await;
+    wait_for_run_turn_parked(&h.runner, &a_start).await;
+    h.runner.cancel(&a_start).await;
+    h.runner.prompt(&a_start, "s2".into(), text("second")).await;
+    h.runner.cancel(&a_start).await;
+    h.runner.prompt(&a_start, "s3".into(), text("third")).await;
+
+    let all = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        wait_for(&h.runner, "s1 cancelled", turn_ended("a-start", "s1")),
+    )
+    .await
+    .expect("s1 did not cancel promptly");
+    assert_eq!(
+        turn_end(find(&all, turn_ended("a-start", "s1"))),
+        ("cancelled", None)
+    );
+    let all = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        wait_for(&h.runner, "s2 cancelled", turn_ended("a-start", "s2")),
+    )
+    .await
+    .expect("s2 did not cancel promptly");
+    assert_eq!(
+        turn_end(find(&all, turn_ended("a-start", "s2"))),
+        ("cancelled", None)
+    );
+    std::fs::write(&release_file, b"ok").unwrap();
+    let all = wait_for(&h.runner, "s3 completed", turn_ended("a-start", "s3")).await;
+    assert_eq!(
+        turn_end(find(&all, turn_ended("a-start", "s3"))),
+        ("end_turn", None)
+    );
+
+    // Case 2: Stacked interrupts while Turn 1 is actively cancelling in the provider.
+    let a_run = AgentId::from("a-run");
+    h.runner.launch(launch("a-run")).await;
+    wait_for(&h.runner, "a-run started", started("a-run")).await;
+    h.runner
+        .prompt(&a_run, "r1".into(), text("@block-slow-cancel"))
+        .await;
+    wait_for(&h.runner, "r1 active", |r| {
+        r.agent_id().is_some_and(|a| a.0 == "a-run")
+            && r.turn_id.as_deref() == Some("r1")
+            && matches!(r.body, JournalBody::Notification { .. })
+    })
+    .await;
+
+    h.runner.cancel(&a_run).await;
+    h.runner
+        .prompt(&a_run, "r2".into(), text("intermediate"))
+        .await;
+    h.runner.cancel(&a_run).await;
+    h.runner.prompt(&a_run, "r3".into(), text("final")).await;
+
+    // r2 must cancel right away while r1 is still in its 1.5s slow cancel.
+    let all = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        wait_for(
+            &h.runner,
+            "r2 cancelled immediately",
+            turn_ended("a-run", "r2"),
+        ),
+    )
+    .await
+    .expect("r2 did not cancel promptly while r1 was still settling");
+    assert_eq!(
+        turn_end(find(&all, turn_ended("a-run", "r2"))),
+        ("cancelled", None)
+    );
+
+    let all = wait_for(&h.runner, "r1 cancelled", turn_ended("a-run", "r1")).await;
+    assert_eq!(
+        turn_end(find(&all, turn_ended("a-run", "r1"))),
+        ("cancelled", None)
+    );
+    let all = wait_for(&h.runner, "r3 completed", turn_ended("a-run", "r3")).await;
+    assert_eq!(
+        turn_end(find(&all, turn_ended("a-run", "r3"))),
+        ("end_turn", None)
+    );
+    assert!(
+        !all.iter().any(|r| {
+            r.agent_id().is_some_and(|a| a.0 == "a-run")
+                && r.turn_id.as_deref() == Some("r2")
+                && matches!(r.body, JournalBody::Notification { .. })
+        }),
+        "r2 must never run on the provider: {all:#?}"
+    );
+    let r3_output: String = all
+        .iter()
+        .filter(|r| {
+            r.agent_id().is_some_and(|a| a.0 == "a-run") && r.turn_id.as_deref() == Some("r3")
+        })
+        .filter_map(|r| match &r.body {
+            JournalBody::Notification { notification } => notification["update"]["content"]["text"]
+                .as_str()
+                .map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+    assert!(r3_output.contains("echo: final"), "{r3_output:?}");
+
+    h.runner.shutdown().await;
+}
+
+/// If a newer cancel arrives between a `CANCEL_SETTLE` waiter waking up and
+/// its `begin_prompt` retry, the retry must return `cancelled` without
+/// claiming `busy` or swallowing the cancel meant for it.
+#[tokio::test]
+async fn node_runner_waiter_retry_after_new_cancel_does_not_steal_busy() {
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+    let agent = lock(&h.runner.inner.state)
+        .agents
+        .get(&id)
+        .cloned()
+        .expect("agent running");
+
+    // Simulate Turn 1 cancelled (cancels = 1) and finished (busy = false),
+    // then Cancel 2 arriving (cancels = 2) before Waiter 2 runs its retry.
+    h.runner.cancel(&id).await;
+    let waiter_accepted = agent.turn.borrow().cancels;
+    h.runner.cancel(&id).await;
+    assert_eq!(agent.turn.borrow().cancels, waiter_accepted + 1);
+
+    let entry = h
+        .runner
+        .begin_prompt(
+            &id,
+            "stale-t2".into(),
+            text("should-not-steal-busy"),
+            Some((&agent, waiter_accepted)),
+            false,
+        )
+        .expect("stale waiter retry must immediately return cancelled");
+    assert_eq!(
+        entry.body,
+        JournalBody::TurnEnded {
+            stop_reason: "cancelled".into(),
+            error: None,
+        }
+    );
+    assert!(
+        !agent.turn.borrow().busy,
+        "stale waiter must not claim busy"
+    );
+
+    // Prompt 3 can immediately claim busy and run cleanly.
+    h.runner.prompt(&id, "t3".into(), text("fresh")).await;
+    let all = wait_for(&h.runner, "t3 completed", turn_ended("a1", "t3")).await;
+    assert_eq!(
+        turn_end(find(&all, turn_ended("a1", "t3"))),
+        ("end_turn", None)
+    );
+    h.runner.shutdown().await;
 }
