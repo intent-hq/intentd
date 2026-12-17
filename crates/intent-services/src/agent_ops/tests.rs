@@ -2032,9 +2032,13 @@ async fn agent_retire_child_already_retired_retry_refuses_if_restored_and_active
 
     // Hold the child's retirement gate so a concurrent retireChild reads the
     // stale retired snapshot, enters the already-retired branch, and blocks
-    // waiting to acquire the retirement gate.
+    // waiting to acquire the retirement gate. Capture the baseline strong count
+    // after acquiring `held` (`gate` + `held`'s owned guard Arc) so waiting for
+    // `handle_count() > baseline` proves `pending` has already passed the
+    // initial retired-snapshot branch and reached `agent_retire_op_with_mode`.
     let gate = svc.agent_retirement_gates.for_agent(&child);
     let held = gate.lock().await.unwrap();
+    let baseline = gate.handle_count();
     let pending = {
         let (svc, ws, parent, child) = (svc.clone(), ws.clone(), parent.clone(), child.clone());
         tokio::spawn(async move {
@@ -2044,7 +2048,7 @@ async fn agent_retire_child_already_retired_retry_refuses_if_restored_and_active
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(10)),
         async {
-            while gate.handle_count() < 2 {
+            while gate.handle_count() <= baseline {
                 tokio::task::yield_now().await;
             }
         },
