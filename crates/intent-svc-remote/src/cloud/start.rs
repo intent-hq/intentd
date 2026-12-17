@@ -1424,3 +1424,17 @@ pub(super) async fn placed_agents(
 fn is_key_rejected(error: &Error) -> bool {
     matches!(error, Error::RemoteMachine(failure) if failure.data["reason"] == "key-rejected")
 }
+
+#[cfg(test)]
+mod forward_deadline_tests {
+    /// `cloudMachines.remove` waits up to [`super::START_WAIT`] for in-flight
+    /// starts; a replica forwarding it must not give up first.
+    #[test]
+    fn cloud_machines_remove_forward_deadline_covers_start_wait() {
+        assert!(
+            super::START_WAIT <= intent_transport::forward_deadline::CLOUD_START_WAIT,
+            "raise forward_deadline::CLOUD_START_WAIT to at least {:?}",
+            super::START_WAIT
+        );
+    }
+}

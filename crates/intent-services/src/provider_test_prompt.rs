@@ -45,7 +45,7 @@ const TEST_PROMPT: &str = "say hello";
 /// the one-shot contract). Sized to absorb a first-run npx package download
 /// on top of a slow first reply; setup (`initialize` + `session/new`) keeps
 /// the launch's own npx-aware staged budgets.
-const TEST_PROMPT_TIMEOUT: Duration = Duration::from_secs(90);
+pub(crate) const TEST_PROMPT_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// The machine-readable failure `reason` for a one-shot error, per the wire
 /// contract above. Pure — the verdict-cache side effects key off the

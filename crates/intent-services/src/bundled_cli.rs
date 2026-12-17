@@ -18,7 +18,7 @@ use intent_providers::adapter_cli::BundledCli;
 use intent_providers::installed_cli::{InstalledCli, InstalledCliRuntime};
 use tokio::sync::Mutex;
 
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 const READY: &str = ".intent-bundled-ready";
 const STDERR_TAIL: usize = 600;
 
@@ -239,7 +239,7 @@ pub async fn ensure_in(
     blocking(move || activate(staging, &destination, cli, &pin)).await
 }
 
-const VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn verify_version(
     executable: &Path,

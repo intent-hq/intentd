@@ -13,7 +13,7 @@ use super::{
     PluginSourceKind, RegistryEntry,
 };
 
-const CLONE_TIMEOUT: Duration = Duration::from_secs(180);
+pub(crate) const CLONE_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_COPY_ENTRIES: usize = 20_000;
 
 static MUTATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

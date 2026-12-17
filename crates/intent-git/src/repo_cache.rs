@@ -45,7 +45,7 @@ use crate::map_git_err;
 
 /// Default wall-clock bound for the cache clone, matching the service-layer
 /// clone budget (`intent-services` `CLONE_TIMEOUT`).
-const CACHE_CLONE_TIMEOUT_DEFAULT: Duration = Duration::from_secs(300);
+pub const CACHE_CLONE_TIMEOUT_DEFAULT: Duration = Duration::from_secs(300);
 
 /// Env var overriding the clone bound, in whole seconds. Unset, unparseable,
 /// or zero falls back to [`CACHE_CLONE_TIMEOUT_DEFAULT`].
@@ -53,7 +53,7 @@ const CACHE_CLONE_TIMEOUT_ENV: &str = "INTENTD_CACHE_CLONE_TIMEOUT_SECS";
 
 /// Default wall-clock bound for the refresh fetch, matching
 /// [`crate::fetch`]'s `SHELL_FETCH_TIMEOUT`.
-const CACHE_FETCH_TIMEOUT_DEFAULT: Duration = Duration::from_secs(100);
+pub const CACHE_FETCH_TIMEOUT_DEFAULT: Duration = Duration::from_secs(100);
 
 /// Env var overriding the fetch bound, in whole seconds. Unset, unparseable,
 /// or zero falls back to [`CACHE_FETCH_TIMEOUT_DEFAULT`].

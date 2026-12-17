@@ -59,8 +59,11 @@ pub const PEER_SERVER_NAME_ENV: &str = "INTENTD_SERVER_PEER_SERVER_NAME";
 /// Default per-replica cap on concurrent in-flight forwarded calls (P0 §9).
 pub const DEFAULT_FORWARD_MAX_INFLIGHT: usize = 256;
 
-/// Default per-call deadline for forwarded unary RPCs (P0 §9).
-pub const DEFAULT_FORWARD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default per-call deadline for forwarded unary RPCs (P0 §9). A method
+/// whose holder-side budget is longer gets that budget plus a margin
+/// (`intent_transport::forward_deadline`).
+pub const DEFAULT_FORWARD_TIMEOUT: Duration =
+    intent_transport::forward_deadline::DEFAULT_FORWARD_DEADLINE;
 
 /// Default holder-gap grace window before returning `holder-unavailable` (P0 §4.2 / §9).
 pub const DEFAULT_HOLDER_GAP_GRACE: Duration = Duration::from_secs(2);

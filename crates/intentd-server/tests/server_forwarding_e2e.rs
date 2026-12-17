@@ -1230,6 +1230,115 @@ async fn holder_auth_revoked_closes_client_ws_with_1008_policy() {
     replica_listener.stop().await;
 }
 
+/// The replica gives each forwarded unary call the deadline of its method: a
+/// method whose holder-side work can outlast the default (`git.fetch`'s
+/// 100 s shell fetch) gets its holder budget plus the margin in
+/// `deadline_ms`, while other methods keep the configured default.
+#[tokio::test]
+async fn forwarded_deadline_follows_the_holder_budget_of_the_method() {
+    use intent_transport::forward_deadline::{holder_budget, FORWARD_DEADLINE_MARGIN};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let (svc, _, _) = sqlite_tenant(dir.path(), "alpha").await;
+    let token_store = intent_transport::AsyncTokenStore::new(Arc::new(SecretTokenStore::new(
+        svc.secret_source(),
+    )));
+    let token = intent_transport::get_or_create_token(&token_store)
+        .await
+        .unwrap();
+    let primary_id = svc.primary_principal_id().await.unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::<ForwardEnvelope>::new()));
+    let (peer_port, peer_task) = spawn_scripted_peer(
+        &mtls,
+        Arc::new(|env| {
+            MockPeerAction::Reply(ForwardReply::RpcResponse(Some(json!({
+                "jsonrpc": "2.0",
+                "id": env.rpc_id,
+                "result": {},
+            }))))
+        }),
+        seen.clone(),
+    )
+    .await;
+    let lookup: HolderLookupFn = Arc::new(move |_| {
+        Box::pin(async move {
+            Ok(Some(PeerTarget {
+                instance_id: "holder-1".to_owned(),
+                internal_addr: format!("127.0.0.1:{peer_port}"),
+            }))
+        })
+    });
+    let default = Duration::from_secs(10);
+    let forwarder = ServerForwarder::with_limits(
+        "alpha".to_owned(),
+        "replica-1".to_owned(),
+        make_peer_pool("replica-1", &mtls),
+        lookup,
+        16,
+        default,
+        Duration::from_secs(2),
+        Duration::from_millis(20),
+    );
+    let call = |id: u64, method: &str| intent_transport::ForwardUnaryRequest {
+        parent_conn_id: 1,
+        raw_request: String::new(),
+        method: method.to_owned(),
+        params: json!({}),
+        rpc_id: Some(json!(id)),
+        caller: Some(intent_core::Caller::Wire {
+            principal_id: primary_id.clone(),
+            host_role: intent_core::HostRole::Owner,
+        }),
+        credential: Some(intent_core::caller::WireCredential::Legacy {
+            principal_id: primary_id.clone(),
+            authority: token_store.legacy_authority(token.clone()),
+        }),
+        desktop: None,
+        client_id: None,
+        is_tcp: true,
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+    for (id, method) in [(1, "agent.list"), (2, "git.fetch"), (3, "host.exec")] {
+        match intent_transport::ReplicaForwarder::forward_unary(&forwarder, call(id, method)).await
+        {
+            intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+                let v: Value = serde_json::from_str(&frame).unwrap();
+                assert!(v.get("result").is_some(), "{method}: {v}");
+            }
+            other => panic!("{method}: expected a reply, got {other:?}"),
+        }
+    }
+
+    let deadline_of = |method: &str| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.kind == ForwardKind::Unary && e.method == method)
+            .map_or_else(
+                || panic!("{method} reached the holder"),
+                |e| Duration::from_millis(e.deadline_ms),
+            )
+    };
+    assert!(
+        deadline_of("agent.list") <= default,
+        "a method with no longer holder budget keeps the default"
+    );
+    for method in ["git.fetch", "host.exec"] {
+        let budget = holder_budget(method).unwrap().duration();
+        // `deadline_ms` is what remains at send time, so allow the time the
+        // call spent resolving and connecting (bounded by the default).
+        assert!(
+            deadline_of(method) + default > budget + FORWARD_DEADLINE_MARGIN,
+            "{method}: deadline_ms {:?} must cover the holder budget {budget:?} plus the margin",
+            deadline_of(method)
+        );
+        assert!(deadline_of(method) > budget, "{method}");
+    }
+    peer_task.abort();
+}
+
 /// Disconnecting a client on tenant A must NOT cancel tenant B's in-flight
 /// forwarded call on the same shared `PeerLinkPool` (even if `parent_conn_id`
 /// values match) and must NOT evict the healthy shared `PeerLink`.

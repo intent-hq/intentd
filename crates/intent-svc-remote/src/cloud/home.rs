@@ -809,3 +809,13 @@ mod tests {
         assert!(!needs_start(&home(HomeState::Attached, Some("m"), false)));
     }
 }
+
+#[cfg(test)]
+mod forward_deadline_tests {
+    /// A routed call can wait for a move to a cloud home and then for its
+    /// start, each up to [`super::START_WAIT`].
+    #[test]
+    fn forward_deadline_covers_two_start_waits() {
+        assert!(super::START_WAIT * 2 <= intent_transport::forward_deadline::HOME_READY_WAIT);
+    }
+}

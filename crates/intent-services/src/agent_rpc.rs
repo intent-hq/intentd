@@ -37,7 +37,7 @@ const MAX_ITEM_RESULT_BYTES: usize = 2_000;
 const APPROVED_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// Wall-clock bound on one approval run; calls past it are skipped. Clients
 /// wait a little longer than this for `agent.resolveRpcProposal`.
-const APPROVAL_RUN_BUDGET: Duration = Duration::from_secs(600);
+pub(crate) const APPROVAL_RUN_BUDGET: Duration = Duration::from_secs(600);
 /// Headroom left in the eval budget for encoding the tool result.
 const BUDGET_MARGIN: Duration = Duration::from_millis(1_500);
 

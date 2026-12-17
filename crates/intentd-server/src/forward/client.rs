@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt as _, StreamExt as _};
 use intent_core::caller::WireCredential;
 use intent_core::{BoxFuture, Caller};
+use intent_transport::forward_deadline::{holder_budget, FORWARD_DEADLINE_MARGIN};
 use intent_transport::http_head::{strip_host_port, HEADER_PEER_INSTANCE, HEADER_PEER_PROTOCOL};
 use intent_transport::replica_resource::{extract_resource_key, ResourceKey};
 use intent_transport::{
@@ -677,6 +678,19 @@ pub struct ServerForwarder {
 }
 
 impl ServerForwarder {
+    /// Deadline of a forwarded unary `method`: its holder-side budget plus
+    /// [`FORWARD_DEADLINE_MARGIN`] when the holder may take longer than the
+    /// configured default, otherwise the default
+    /// (`intent_transport::forward_deadline`).
+    fn unary_deadline(&self, method: &str) -> Duration {
+        holder_budget(method).map_or(self.default_timeout, |budget| {
+            budget
+                .duration()
+                .saturating_add(FORWARD_DEADLINE_MARGIN)
+                .max(self.default_timeout)
+        })
+    }
+
     fn clear_stale_stream_pin(&self, pin: Option<&StreamBindingKey>, instance_id: &str) {
         let Some(pin) = pin else {
             return;
@@ -914,7 +928,7 @@ impl ReplicaForwarder for ServerForwarder {
             };
 
             let started = tokio::time::Instant::now();
-            let call_deadline = started + self.default_timeout;
+            let call_deadline = started + self.unary_deadline(&req.method);
             let resource_key = extract_resource_key(&req.method, &req.params);
             let stream_pin_key = stream_followup_key(req.parent_conn_id, &req.method, &req.params);
             let pinned_target = stream_pin_key.as_ref().and_then(|k| {

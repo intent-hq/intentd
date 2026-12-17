@@ -169,6 +169,7 @@ pub mod feature_api;
 mod feature_ports;
 mod file_ops;
 mod forge_budget;
+pub mod forward_budgets;
 mod git_diff_singleflight;
 mod git_ops;
 pub mod git_root_maintenance;
@@ -16838,7 +16839,7 @@ pub(crate) fn git_root_unregistered_event(
 /// short-circuits with a structured failure. Matches the TS handler's
 /// `timeout: 120_000` on `git pull --rebase` (`git.ipc.ts` `PULL_BRANCH`), so
 /// FE behaviour on a hung remote is unchanged.
-const GIT_PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+pub(crate) const GIT_PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Run a blocking `git.pull`-style closure off the async runtime with an
 /// operation timeout, returning the structured `GitPullResult { ok: false,

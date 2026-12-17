@@ -772,9 +772,11 @@ async fn holder_rechecks_credential_and_rejects_mismatched_desktop_principal() {
     listener.stop().await;
 }
 
-/// `ForwardKind::Cancel`, `ForwardKind::ParentConnDropped`, and peer disconnect
-/// must abort the spawned RPC handler task itself (not just the outer wait) and
-/// release its `RpcLimiter` permit promptly.
+/// For a read-only method, `ForwardKind::Cancel`, `ForwardKind::ParentConnDropped`,
+/// and peer disconnect abort the spawned RPC handler task itself (not just the
+/// outer wait) and release its `RpcLimiter` permit promptly: a read leaves no
+/// partial state. (Other methods run to completion:
+/// `forwarded_write_outlives_each_trigger`.)
 #[tokio::test]
 async fn cancel_and_parent_conn_dropped_abort_in_flight_handler() {
     use intent_core::{HostRole, WorkspaceApi};
@@ -1052,6 +1054,415 @@ async fn cancel_and_parent_conn_dropped_abort_in_flight_handler() {
     }
 
     server_task.abort();
+}
+
+fn control_envelope(
+    kind: ForwardKind,
+    tenant: &str,
+    stream_id: u64,
+    parent: u64,
+) -> ForwardEnvelope {
+    ForwardEnvelope {
+        kind,
+        stream_id,
+        parent_conn_id: parent,
+        tenant_id: tenant.to_owned(),
+        source_instance_id: "peer-a".to_owned(),
+        caller: ForwardedCaller::UnauthenticatedInvite,
+        client_id: None,
+        device_name: None,
+        is_tcp: true,
+        desktop: None,
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        rpc_id: None,
+        method: String::new(),
+        params: Value::Null,
+        deadline_ms: 0,
+    }
+}
+
+async fn send_only<S>(ws: &mut WebSocketStream<S>, env: &ForwardEnvelope)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    ws.send(Message::Text(serde_json::to_string(env).unwrap().into()))
+        .await
+        .unwrap();
+}
+
+/// The next reply frame for `stream_id`, skipping other frames.
+async fn reply_for<S>(ws: &mut WebSocketStream<S>, stream_id: u64, what: &str) -> ForwardReply
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(20)),
+        async {
+            loop {
+                match ws.next().await.expect("ws frame").unwrap() {
+                    Message::Text(text) => {
+                        let frame: ForwardReplyFrame = serde_json::from_str(&text).unwrap();
+                        if frame.stream_id == stream_id {
+                            return frame.outcome;
+                        }
+                    }
+                    Message::Ping(p) => ws.send(Message::Pong(p)).await.unwrap(),
+                    _ => {}
+                }
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|_| panic!("no reply for {what}"))
+}
+
+/// Close the peer link and wait until the holder has dropped it: its read
+/// loop has ended (and handled every in-flight call) once our stream ends.
+async fn close_peer_link<S>(mut ws: WebSocketStream<S>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let _ = ws.close(None).await;
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(20)),
+        async { while let Some(Ok(_)) = ws.next().await {} },
+    )
+    .await
+    .expect("holder closed the peer link");
+}
+
+/// How a forwarded call loses its client in [`forwarded_write_outlives_each_trigger`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    /// The replica's deadline fired: `ForwardKind::Cancel`.
+    Cancel,
+    /// The client left the replica: `ForwardKind::ParentConnDropped`.
+    ParentConnDropped,
+    /// The envelope's `deadline_ms` passed on the holder with no Cancel.
+    HolderDeadline,
+    /// The replica's peer link dropped.
+    PeerLinkLost,
+}
+
+const TRIGGERS: [Trigger; 4] = [
+    Trigger::Cancel,
+    Trigger::ParentConnDropped,
+    Trigger::HolderDeadline,
+    Trigger::PeerLinkLost,
+];
+
+/// A short holder `deadline_ms` for [`Trigger::HolderDeadline`], and how long
+/// the test lets pass before releasing the call (time itself is the trigger).
+const SHORT_DEADLINE_MS: u64 = 100;
+
+/// Fire `trigger` for the in-flight call `(stream_id, parent)` and make sure
+/// the holder has handled it before returning. Returns the link back unless
+/// the trigger dropped it.
+async fn fire<S>(
+    trigger: Trigger,
+    mut ws: WebSocketStream<S>,
+    stream_id: u64,
+    parent: u64,
+    probe: ForwardEnvelope,
+) -> Option<WebSocketStream<S>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    match trigger {
+        Trigger::Cancel | Trigger::ParentConnDropped => {
+            let control = if trigger == Trigger::Cancel {
+                control_envelope(ForwardKind::Cancel, "alpha", stream_id, parent)
+            } else {
+                control_envelope(ForwardKind::ParentConnDropped, "alpha", 0, parent)
+            };
+            send_only(&mut ws, &control).await;
+            // The holder handles a link's frames in order: once this probe's
+            // reply is back, the trigger has been processed.
+            send_only(&mut ws, &probe).await;
+            reply_for(&mut ws, probe.stream_id, "probe").await;
+            Some(ws)
+        }
+        Trigger::HolderDeadline => {
+            // timing-guard: negative path: the holder deadline must pass before release
+            tokio::time::sleep(std::time::Duration::from_millis(SHORT_DEADLINE_MS * 3)).await;
+            Some(ws)
+        }
+        Trigger::PeerLinkLost => {
+            close_peer_link(ws).await;
+            None
+        }
+    }
+}
+
+/// Each way a forwarded write can lose its client behaves like a direct
+/// connection whose client disconnected: the handler keeps running to
+/// completion on the holder (a direct connection detaches it; no client RPC
+/// cancels a unary call there), and its reply is still produced, though the
+/// replica discards it. Before, the holder aborted the handler mid-await on
+/// every trigger.
+#[tokio::test]
+async fn forwarded_write_outlives_each_trigger() {
+    use intent_core::{HostRole, WorkspaceApi};
+    use intent_transport::{RpcLimiter, WsApiServer, WsOptions};
+    use intentd_server::forward::server::drive_forward_peer;
+    use intentd_server::forward::{ForwardTargetLookup, MountedForwardTarget};
+    use intentd_test_support::PausePoint;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    struct HeldApi {
+        held: Arc<PausePoint>,
+        finished: mpsc::UnboundedSender<&'static str>,
+    }
+    impl WorkspaceApi for HeldApi {
+        fn replica_credential_current(
+            &self,
+            _: intent_core::PrincipalId,
+            _: String,
+            _: HostRole,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn list_workspaces(
+            &self,
+            _: intent_core::WorkspaceListFilter,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<Vec<intent_core::Workspace>>> {
+            // The probe read answers at once.
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn dismiss_attention(
+            &self,
+            id: intent_core::WorkspaceId,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<intent_core::Workspace>> {
+            Box::pin(async move {
+                self.held.pause().await;
+                let _ = self.finished.send("workspace.dismissAttention");
+                Ok(intent_core::Workspace {
+                    id,
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    struct SingleTarget {
+        ws: Arc<WsApiServer>,
+    }
+    impl ForwardTargetLookup for SingleTarget {
+        fn lookup_forward_target(&self, tenant_id: &str) -> Option<MountedForwardTarget> {
+            (tenant_id == "alpha").then(|| MountedForwardTarget {
+                ws: self.ws.clone(),
+                fence: None,
+                connections: None,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = intent_store::Store::open(&dir.path().join("store.db"))
+        .await
+        .unwrap();
+    let held = PausePoint::new("forwarded handler");
+    let (finished_tx, mut finished_rx) = mpsc::unbounded_channel();
+    let ws_server = WsApiServer::new_insecure(
+        Arc::new(HeldApi {
+            held: held.clone(),
+            finished: finished_tx,
+        }),
+        EventBus::new(store),
+        WsOptions {
+            rpc_limiter: RpcLimiter::new(16),
+            ..WsOptions::default()
+        },
+        None,
+    );
+    let targets: Arc<dyn ForwardTargetLookup> = Arc::new(SingleTarget {
+        ws: Arc::new(ws_server),
+    });
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = tcp.accept().await {
+            let targets = targets.clone();
+            tokio::spawn(async move {
+                if let Ok(ws) = tokio_tungstenite::accept_async(stream).await {
+                    drive_forward_peer(ws, "peer-test".to_owned(), targets).await;
+                }
+            });
+        }
+    });
+    let caller = || ForwardedCaller::Principal {
+        principal_id: intent_core::PrincipalId::from("p-test"),
+        token_hash: hash_token("tok"),
+        host_role: HostRole::Owner,
+    };
+    let connect = || async {
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+            .await
+            .unwrap()
+            .0
+    };
+
+    let calls = [(
+        "workspace.dismissAttention",
+        json!({ "workspaceId": "ws-1" }),
+    )];
+    let mut stream_id = 0;
+    for (method, params) in calls {
+        for trigger in TRIGGERS {
+            stream_id += 2;
+            let parent = stream_id * 10;
+            let mut ws = connect().await;
+            let mut call =
+                unary_envelope("alpha", stream_id, parent, caller(), method, params.clone());
+            if trigger == Trigger::HolderDeadline {
+                call.deadline_ms = SHORT_DEADLINE_MS;
+            }
+            send_only(&mut ws, &call).await;
+            held.wait_reached().await;
+            let probe = unary_envelope(
+                "alpha",
+                stream_id + 1,
+                999,
+                caller(),
+                "workspace.list",
+                json!({}),
+            );
+            let ws = fire(trigger, ws, stream_id, parent, probe).await;
+            held.release();
+            let done = tokio::time::timeout(
+                intentd_test_support::test_timeout(Duration::from_secs(10)),
+                finished_rx.recv(),
+            )
+            .await;
+            assert_eq!(
+                done.ok().flatten(),
+                Some(method),
+                "{method} / {trigger:?}: the holder must run the call to completion, \
+                 as a direct connection does when its client disconnects"
+            );
+            if let Some(mut ws) = ws {
+                match reply_for(&mut ws, stream_id, method).await {
+                    ForwardReply::RpcResponse(Some(v)) => assert!(
+                        v.get("result").is_some(),
+                        "{method} / {trigger:?}: the completed call's own reply, \
+                         not a holder-side timeout: {v}"
+                    ),
+                    other => panic!("{method} / {trigger:?}: expected its reply, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    server_task.abort();
+}
+
+/// Same for `host.exec`: its command keeps running after each trigger and
+/// finishes normally, as on a direct connection whose client disconnected
+/// (`HostExecRuntime` owns the command; nothing cancels it there).
+#[tokio::test]
+async fn forwarded_host_exec_outlives_each_trigger() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let listener = MultiTenantListener::start(listen_config(dir.path(), &mtls, None, true))
+        .await
+        .unwrap();
+    let int_port = listener.internal_port().unwrap();
+    let (svc, bus, rev) = sqlite_tenant(dir.path(), "alpha").await;
+    let conn = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "alpha",
+            services: &svc,
+            bus: &bus,
+            reverse: rev,
+            connections: &conn,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+    let token = owner_token(&svc);
+    let primary_id = svc.primary_principal_id().await.unwrap();
+    let caller = || ForwardedCaller::LegacyOwner {
+        principal_id: primary_id.clone(),
+        token_hash: hash_token(&token),
+    };
+
+    let mut stream_id = 0;
+    for trigger in TRIGGERS {
+        stream_id += 2;
+        let parent = stream_id * 10;
+        let started = dir.path().join(format!("{trigger:?}.started"));
+        let release = dir.path().join(format!("{trigger:?}.release"));
+        let done = dir.path().join(format!("{trigger:?}.done"));
+        let mut call = unary_envelope(
+            "alpha",
+            stream_id,
+            parent,
+            caller(),
+            "host.exec",
+            json!({
+                "command": "sh",
+                "args": [
+                    "-c",
+                    // timing-guard: the child polls for the release file the test writes; sh has no portable file wait.
+                    "touch \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.02; done; echo finished > \"$3\"; echo finished",
+                    "sh", started, release, done,
+                ],
+                "timeoutMs": 120_000,
+            }),
+        );
+        if trigger == Trigger::HolderDeadline {
+            call.deadline_ms = SHORT_DEADLINE_MS;
+        }
+        let mut ws = connect_forward_ws(int_port, &mtls, "peer-a").await;
+        send_only(&mut ws, &call).await;
+        wait_for_file(&started, "the command started").await;
+        let probe = unary_envelope(
+            "alpha",
+            stream_id + 1,
+            999,
+            caller(),
+            "workspace.list",
+            json!({}),
+        );
+        let ws = fire(trigger, ws, stream_id, parent, probe).await;
+        std::fs::write(&release, b"").unwrap();
+        wait_for_file(
+            &done,
+            &format!("{trigger:?}: the command ran to completion"),
+        )
+        .await;
+        if let Some(mut ws) = ws {
+            match reply_for(&mut ws, stream_id, "host.exec").await {
+                ForwardReply::RpcResponse(Some(v)) => assert_eq!(
+                    v["result"]["stdout"],
+                    json!("finished\n"),
+                    "{trigger:?}: the completed command's own reply: {v}"
+                ),
+                other => panic!("{trigger:?}: expected the host.exec reply, got {other:?}"),
+            }
+        }
+    }
+
+    listener.stop().await;
+}
+
+/// Poll until `path` exists.
+async fn wait_for_file(path: &Path, what: &str) {
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(20)),
+        async {
+            while !path.exists() {
+                // timing-guard: poll interval while the holder runs the command
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
 /// Prove desktop `intentd` never links `intentd-server` or `intentd-router`.
