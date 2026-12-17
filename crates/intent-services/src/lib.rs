@@ -906,6 +906,9 @@ pub struct Services {
     /// started at create time can observe it. In-memory only — a workspace
     /// absent from the map reads `unknown` — shared across clones.
     workspace_setup_states: ProcessLocal<WorkspaceSetupStates>,
+    /// Whether each logical `ClientId` last sent a human message over a remote
+    /// transport (WSS/TCP vs local UDS). In-memory only, shared across clones.
+    client_remote_transport: ProcessLocal<Arc<Mutex<HashMap<ClientId, bool>>>>,
     /// How far each workspace home's opening has got on its machine
     /// (nodes.md "Opening the home"). In-memory only, shared across clones.
     home_setups: ProcessLocal<home_setup::HomeSetups>,
@@ -2162,6 +2165,10 @@ impl Services {
             workspace_setup_states: ProcessLocal::new(
                 "workspace_setup_states",
                 WorkspaceSetupStates::default(),
+            ),
+            client_remote_transport: ProcessLocal::new(
+                "client_remote_transport",
+                Arc::new(Mutex::new(HashMap::new())),
             ),
             home_setups: ProcessLocal::new("home_setups", home_setup::HomeSetups::default()),
             attached_attachment_invalidations: ProcessLocal::new(

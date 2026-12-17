@@ -139,6 +139,7 @@ const COMPARED_SURFACES: &[&str] = &[
     "role_reminder_prefix",
     "conversation_goal_block",
     "lineage_note",
+    "sender_machine_hint",
     "background_job_reminder",
     "setup_in_progress_notice",
     "setup_failed_notice",
@@ -298,6 +299,8 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
     same!(role_reminder_prefix("Implementor", "Stay in scope."));
     same!(conversation_goal_block("Ship it.\nDone when green."));
     same!(lineage_note("ws-p", "Parent"));
+    same!(sender_machine_hint("MacBook Pro", None));
+    same!(sender_machine_hint("a mobile phone", Some("MacBook Pro")));
     same!(background_job_reminder(&[("bg-1", Some("npm test"))]));
     same!(setup_in_progress_notice("Setup Script"));
     same!(setup_failed_notice(Some(3), "Setup Script"));
@@ -309,6 +312,7 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
         stdin_context: Some("ctx"),
         naming_nudge: Some("<system>name it</system>"),
         lineage_note: None,
+        sender_machine_hint: None,
         role_reminder: Some("[Role Reminder: x]"),
         conversation_goal: None,
         body: "hello",
@@ -320,6 +324,7 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
         stdin_context: None,
         naming_nudge: None,
         lineage_note: None,
+        sender_machine_hint: None,
         role_reminder: None,
         conversation_goal: None,
         body: "hello",

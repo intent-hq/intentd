@@ -44,6 +44,7 @@ pub(super) fn steer_prompt(
     workspace_id: &WorkspaceId,
     content: &str,
     options: &TurnOptions,
+    sender_machine_hint: Option<&str>,
 ) -> Vec<ContentBlock> {
     let stdin_context = turn_stdin_context(workspace_id, options, false);
     let text = crate::harness::latest().compose_turn_prompt(&crate::harness::TurnEnvelopeParams {
@@ -53,6 +54,7 @@ pub(super) fn steer_prompt(
         stdin_context: stdin_context.as_deref(),
         naming_nudge: None,
         lineage_note: None,
+        sender_machine_hint,
         role_reminder: None,
         conversation_goal: None,
         body: content,
@@ -393,7 +395,15 @@ impl AgentManager {
         content: &str,
         options: &TurnOptions,
     ) -> Result<Steered> {
-        let mut prompt: Vec<ContentBlock> = steer_prompt(workspace_id, content, options);
+        let sender_hint = self
+            .prepare_steer_sender_machine_hint(agent_id, options)
+            .await;
+        let mut prompt: Vec<ContentBlock> = steer_prompt(
+            workspace_id,
+            content,
+            options,
+            sender_hint.as_ref().map(|hint| hint.text.as_str()),
+        );
         self.append_resolved_attachments(
             workspace_id,
             &mut prompt,
@@ -414,6 +424,10 @@ impl AgentManager {
                 let running = self.services.agent_workers().running_worker_ids(agent_id);
                 match live.runtime.steer(&live.session_id, prompt).await {
                     Ok(true) => {
+                        if let Some(hint) = sender_hint.as_ref() {
+                            self.commit_sender_machine_hint(workspace_id, agent_id, &hint.record)
+                                .await;
+                        }
                         self.services.agent_steer().mark_steered(agent_id, running);
                         Ok(Steered::Delivered)
                     }
@@ -476,6 +490,10 @@ impl AgentManager {
                     }
                     let _ = armed.sender.send(result);
                 });
+                if let Some(hint) = sender_hint.as_ref() {
+                    self.commit_sender_machine_hint(workspace_id, agent_id, &hint.record)
+                        .await;
+                }
                 Ok(Steered::Delivered)
             }
         }
@@ -560,21 +578,31 @@ mod tests {
     #[test]
     fn steer_prompt_carries_supplied_context() {
         let ws = WorkspaceId::from_string("ws-1");
-        let plain = steer_prompt(&ws, "steer me", &TurnOptions::default());
+        let plain = steer_prompt(&ws, "steer me", &TurnOptions::default(), None);
         assert_eq!(prompt_text(&plain), "steer me");
         let options = TurnOptions {
             stdin_context: Some("selected lines".into()),
             ..TurnOptions::default()
         };
-        let text = prompt_text(&steer_prompt(&ws, "steer me", &options));
+        let text = prompt_text(&steer_prompt(&ws, "steer me", &options, None));
         assert!(text.contains("selected lines"), "{text}");
         assert!(text.ends_with("steer me"), "{text}");
         let options = TurnOptions {
             context_references: Some(json!([{ "type": "file", "path": "src/a.rs" }])),
             ..TurnOptions::default()
         };
-        let text = prompt_text(&steer_prompt(&ws, "steer me", &options));
+        let text = prompt_text(&steer_prompt(&ws, "steer me", &options, None));
         assert!(text.contains("src/a.rs"), "{text}");
+        let hinted = prompt_text(&steer_prompt(
+            &ws,
+            "steer me",
+            &TurnOptions::default(),
+            Some("[System: The user switched devices and is now messaging from a mobile phone.]"),
+        ));
+        assert_eq!(
+            hinted,
+            "[System: The user switched devices and is now messaging from a mobile phone.]\n\nsteer me"
+        );
     }
 
     #[test]

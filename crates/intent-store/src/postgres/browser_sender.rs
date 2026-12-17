@@ -43,6 +43,30 @@ impl PgStore {
         Ok(client.flatten().map(ClientId::from))
     }
 
+    pub async fn browser_sender_for_submissions(
+        &self,
+        agent_id: &AgentId,
+        submission_ids: &[String],
+    ) -> Result<Option<Option<ClientId>>> {
+        if submission_ids.is_empty() {
+            return Ok(None);
+        }
+        let mut tx = self.begin().await?;
+        let row: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT client_id FROM agent_browser_sender
+             WHERE tenant_id = $1 AND agent_id = $2 AND submission_id = ANY($3)
+             ORDER BY received_order COLLATE \"C\" DESC LIMIT 1",
+        )
+        .bind(self.tenant())
+        .bind(agent_id.as_str())
+        .bind(submission_ids)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(row.map(|client| client.map(ClientId::from)))
+    }
+
     pub async fn preferred_browser_sender(
         &self,
         agent_id: &AgentId,

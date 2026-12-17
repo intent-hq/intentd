@@ -4673,6 +4673,13 @@ pub const SECRET_REQUEST_RESOLUTIONS_KEY: &str = "secretRequestResolutions";
 /// [`AgentSession::last_seen_message_id`].
 pub const LAST_SEEN_MESSAGE_ID_KEY: &str = "lastSeenMessageId";
 
+/// Metadata key under which the last sender-machine hint delivered to an agent
+/// is persisted on `agent_session.metadata`: `{ clientId, label }`. Used to
+/// emit the hint once at chat start and again whenever the user switches
+/// machines or mobile devices in remote/orchestrator mode, without repeating
+/// on subsequent turns from the same device. Never projected onto `AgentLite`.
+pub const LAST_SENDER_MACHINE_HINT_KEY: &str = "lastSenderMachineHint";
+
 /// Metadata key under which a one-time "workspace folder purged" prompt
 /// notice waits on `agent_session.metadata` (PROTOCOL §5.1 Revive): written
 /// for the workspace's agents when a retired workspace is revived, and taken
