@@ -1126,13 +1126,12 @@ async fn connect_wss(port: u16, certificate: &crate::TlsCertificate, token: &str
     for cert in rustls_pemfile::certs(&mut certificate.cert.as_bytes()) {
         roots.add(cert.unwrap()).unwrap();
     }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     let socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();

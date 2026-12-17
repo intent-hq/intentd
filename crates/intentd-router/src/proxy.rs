@@ -804,10 +804,6 @@ where
 
     let ws_config = ws_proxy_config();
     let prepended = PrependStream::new(raw_head, stream);
-    #[expect(
-        clippy::result_large_err,
-        reason = "tokio-tungstenite accept_hdr_async_with_config callback signature fixes ErrorResponse"
-    )]
     let header_cb =
         move |_req: &Request, mut resp: Response| -> std::result::Result<Response, ErrorResponse> {
             if let Some(proto) = &selected_protocol {

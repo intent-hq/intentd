@@ -152,7 +152,7 @@ impl ServerCertVerifier for PinnedVerifier {
 }
 
 fn client_config(fingerprint: &str) -> ClientConfig {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(intent_transport::ring_crypto_provider());
     ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .expect("safe defaults")

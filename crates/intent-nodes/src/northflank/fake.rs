@@ -200,10 +200,6 @@ impl FakeServer {
         let _ = stream.shutdown().await;
     }
 
-    #[expect(
-        clippy::result_large_err,
-        reason = "the handshake callback signature is tungstenite's"
-    )]
     async fn serve_ws(&self, mut stream: TcpStream) {
         let session = self.sessions.lock().unwrap().pop_front();
         let steps = match session {

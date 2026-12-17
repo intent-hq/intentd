@@ -105,6 +105,10 @@ fn server_config(san: &str, issuer: &Issuer<'_, KeyPair>) -> Arc<rustls::ServerC
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
     let key = KeyPair::generate().unwrap();
     let cert = params.signed_by(&key, issuer).unwrap();
+    #[expect(
+        deprecated,
+        reason = "ring is pinned because aws-lc-sys needs NASM and breaks Windows GNU cross lint"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     Arc::new(
         rustls::ServerConfig::builder_with_provider(provider)

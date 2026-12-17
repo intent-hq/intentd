@@ -88,7 +88,7 @@ fn tls(root: &Path) -> Arc<rustls::ServerConfig> {
     run_tool(key);
     Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            intent_transport::ring_crypto_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

@@ -148,6 +148,14 @@ impl FingerprintCapturingVerifier {
     }
 }
 
+#[expect(
+    deprecated,
+    reason = "ring is pinned because aws-lc-sys needs NASM and breaks Windows GNU cross lint"
+)]
+fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 impl ServerCertVerifier for FingerprintCapturingVerifier {
     fn verify_server_cert(
         &self,
@@ -180,7 +188,7 @@ impl ServerCertVerifier for FingerprintCapturingVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ring_crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -232,14 +240,12 @@ pub async fn try_connect_tls_client_on_stream(
 ) -> std::io::Result<(tokio_rustls::client::TlsStream<TcpStream>, String)> {
     let seen = Arc::new(Mutex::new(None));
     let verifier = Arc::new(FingerprintCapturingVerifier::new(seen.clone()));
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("default TLS protocol versions")
-    .dangerous()
-    .with_custom_certificate_verifier(verifier)
-    .with_no_client_auth();
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("default TLS protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(cfg));
     let server_name = ServerName::try_from(sni.to_owned())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
