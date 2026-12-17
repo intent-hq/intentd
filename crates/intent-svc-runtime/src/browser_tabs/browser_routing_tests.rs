@@ -126,7 +126,7 @@ async fn claimed_tab_host_is_the_driving_client_when_unpinned() {
         json!({
             "source": "default",
             "resolved": { "clientId": "desktop-b", "name": "Desktop B" },
-            "target": { "clientId": "desktop-b", "via": "tabs" }
+            "target": { "clientId": "desktop-b", "via": "tabs", "name": "Desktop B" }
         })
     );
     let out = svc
@@ -189,6 +189,7 @@ async fn target_is_omitted_for_user_tabs_and_pins() {
         pinned,
         json!({
             "clientId": "desktop-a",
+            "name": "Desktop A",
             "source": "workspace",
             "resolved": { "clientId": "desktop-a", "name": "Desktop A" }
         }),
@@ -212,7 +213,7 @@ async fn active_desktop_session_is_reported_as_target() {
         json!({
             "source": "default",
             "resolved": { "clientId": "desktop-b", "name": "Desktop B" },
-            "target": { "clientId": "desktop-b", "via": "desktop" }
+            "target": { "clientId": "desktop-b", "via": "desktop", "name": "Desktop B" }
         })
     );
 }
@@ -565,6 +566,7 @@ async fn claim_reply_with_tab_id_migrates_through_browser_exec() {
                     ReverseTarget::Client(c) | ReverseTarget::Pinned(c) => c.clone(),
                 },
                 name: None,
+                host: intent_core::ClientHostInfo::default(),
             })
         }
         fn dispatch<'a>(
@@ -680,6 +682,7 @@ async fn claim_completing_after_a_pin_switch_commits_to_the_new_driving_client()
                     ReverseTarget::Client(c) | ReverseTarget::Pinned(c) => c.clone(),
                 },
                 name: None,
+                host: intent_core::ClientHostInfo::default(),
             })
         }
         fn dispatch<'a>(

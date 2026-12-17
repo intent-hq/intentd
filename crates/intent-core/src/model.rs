@@ -7350,6 +7350,13 @@ pub struct ClientHostInfo {
     pub device_kind: Option<String>,
 }
 
+impl ClientHostInfo {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.hostname.is_none() && self.pretty_hostname.is_none() && self.device_kind.is_none()
+    }
+}
+
 /// Logical client record (§9.2, §16). The stable, client-supplied identity that
 /// survives reconnects; persisted to the `client` table with `name`,
 /// `capabilities`, the [`ClientHostInfo`] triple, `first_seen`, and

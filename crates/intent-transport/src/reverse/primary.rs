@@ -1000,6 +1000,7 @@ impl PrimaryReverseRegistry {
                         return Ok(ResolvedClient {
                             client_id: identity.client_id.clone(),
                             name: identity.name.clone(),
+                            host: identity.host.clone(),
                         });
                     }
                     if let Some(entry) = select_remote_candidates(
@@ -1013,6 +1014,7 @@ impl PrimaryReverseRegistry {
                         return Ok(ResolvedClient {
                             client_id: entry.client_id,
                             name: entry.device_name,
+                            host: ClientHostInfo::default(),
                         });
                     }
                 }
@@ -1030,6 +1032,7 @@ impl PrimaryReverseRegistry {
                 ResolvedClient {
                     client_id: identity.client_id.clone(),
                     name: identity.name.clone(),
+                    host: identity.host.clone(),
                 }
             })
         };
@@ -1049,6 +1052,7 @@ impl PrimaryReverseRegistry {
                 return Ok(ResolvedClient {
                     client_id: entry.client_id,
                     name: entry.device_name,
+                    host: ClientHostInfo::default(),
                 });
             }
         }
@@ -1459,6 +1463,7 @@ impl AgentReverseDispatch for PrimaryReverseRegistry {
                         return Ok(ResolvedClient {
                             client_id: identity.client_id.clone(),
                             name: identity.name.clone(),
+                            host: identity.host.clone(),
                         });
                     }
                     if let Some(entry) = select_remote_navigation_candidates(
@@ -1472,6 +1477,7 @@ impl AgentReverseDispatch for PrimaryReverseRegistry {
                         return Ok(ResolvedClient {
                             client_id: entry.client_id,
                             name: entry.device_name,
+                            host: ClientHostInfo::default(),
                         });
                     }
                 }
@@ -1486,6 +1492,7 @@ impl AgentReverseDispatch for PrimaryReverseRegistry {
                 ResolvedClient {
                     client_id: identity.client_id.clone(),
                     name: identity.name.clone(),
+                    host: identity.host.clone(),
                 }
             })
         };
@@ -1501,6 +1508,7 @@ impl AgentReverseDispatch for PrimaryReverseRegistry {
                 return Ok(ResolvedClient {
                     client_id: entry.client_id,
                     name: entry.device_name,
+                    host: ClientHostInfo::default(),
                 });
             }
         }

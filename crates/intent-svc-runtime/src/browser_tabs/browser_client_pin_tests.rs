@@ -65,6 +65,7 @@ impl AgentReverseDispatch for FakeRegistry {
             (Some(c), _) => Ok(ResolvedClient {
                 client_id: c.0.clone(),
                 name: c.1.clone(),
+                host: ClientHostInfo::default(),
             }),
             (None, ReverseTarget::Default | ReverseTarget::Preferred(_)) => {
                 Err(ReverseDispatchError::NoClient)
@@ -244,6 +245,7 @@ async fn pinned_live_client_is_reported_and_dispatched_to() {
         .expect("pin");
     let expected = json!({
         "clientId": "desktop-b",
+        "name": "Desktop B",
         "source": "workspace",
         "resolved": { "clientId": "desktop-b", "name": "Desktop B" }
     });
@@ -402,7 +404,7 @@ async fn pinned_offline_client_is_a_hard_error_not_a_fallback() {
         .expect("an offline-but-known client can be pinned");
     assert_eq!(
         echoed,
-        json!({ "clientId": "desktop-b", "source": "workspace", "resolved": null })
+        json!({ "clientId": "desktop-b", "name": "Desktop B", "source": "workspace", "resolved": null })
     );
     let err = svc
         .browser_exec(ws, actions(), None, None)
@@ -613,4 +615,105 @@ async fn a_pin_delta_arrives_once_after_its_pin_commits() {
         .await
         .unwrap();
     assert_eq!(durable.len(), 1, "the delta is stored once");
+}
+
+#[intent_test_macros::daemon_test]
+async fn offline_pin_and_target_include_persisted_host_identity() {
+    let reg = FakeRegistry::new(&[("desktop-a", Some("Desktop A"), true)]);
+    let (_t, _r, svc, _bus, ws) = setup(reg).await;
+
+    let studio = ClientId::from_string("desktop-studio");
+    svc.store()
+        .upsert_client(
+            &studio,
+            Some("Intent Desktop"),
+            Some(&json!({ "browserExec": true })),
+            &ClientHostInfo {
+                hostname: Some("studio.local".to_string()),
+                pretty_hostname: Some("Clement's Mac Studio".to_string()),
+                device_kind: Some("desktop".to_string()),
+            },
+        )
+        .await
+        .expect("upsert studio");
+
+    let nameless = ClientId::from_string("nameless-host");
+    svc.store()
+        .upsert_client(
+            &nameless,
+            None,
+            Some(&json!({ "browserExec": true })),
+            &ClientHostInfo::default(),
+        )
+        .await
+        .expect("upsert nameless");
+
+    let pinned = svc
+        .set_workspace_browser_client(ws.clone(), Some(studio.clone()))
+        .await
+        .expect("pin offline studio");
+    let expected_pinned = json!({
+        "clientId": "desktop-studio",
+        "name": "Intent Desktop",
+        "hostname": "studio.local",
+        "prettyHostname": "Clement's Mac Studio",
+        "deviceKind": "desktop",
+        "source": "workspace",
+        "resolved": null
+    });
+    assert_eq!(pinned, expected_pinned);
+    assert_eq!(
+        svc.get_workspace_browser_client(ws.clone()).await.unwrap(),
+        expected_pinned
+    );
+
+    let pinned_nameless = svc
+        .set_workspace_browser_client(ws.clone(), Some(nameless))
+        .await
+        .expect("pin nameless");
+    assert_eq!(
+        pinned_nameless,
+        json!({
+            "clientId": "nameless-host",
+            "source": "workspace",
+            "resolved": null
+        }),
+        "absent identity fields are omitted rather than null"
+    );
+
+    svc.set_workspace_browser_client(ws.clone(), None)
+        .await
+        .expect("clear pin");
+    svc.browser_upsert_tab(
+        studio,
+        serde_json::from_value(json!({
+            "tabId": "tab-studio",
+            "workspaceId": ws.0,
+            "url": "https://example.test/",
+            "title": "Example",
+            "ownerAgentId": "agent-1",
+            "visibility": "visible",
+            "displayed": true
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("upsert claimed tab");
+
+    let routed = svc.get_workspace_browser_client(ws).await.unwrap();
+    assert_eq!(
+        routed,
+        json!({
+            "source": "default",
+            "resolved": null,
+            "target": {
+                "clientId": "desktop-studio",
+                "via": "tabs",
+                "name": "Intent Desktop",
+                "hostname": "studio.local",
+                "prettyHostname": "Clement's Mac Studio",
+                "deviceKind": "desktop"
+            }
+        })
+    );
 }
