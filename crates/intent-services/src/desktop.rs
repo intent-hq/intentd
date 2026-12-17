@@ -38,6 +38,7 @@ pub struct Runtime {
     live: Mutex<HashMap<AgentId, Live>>,
     frame_cache: Mutex<HashMap<AgentId, CachedStreamFrame>>,
     last_observed_frame: Mutex<HashMap<AgentId, String>>,
+    single_display_layout: Mutex<HashMap<AgentId, String>>,
     candidates: Mutex<HashMap<String, Vec<Binding>>>,
     original_candidates: Mutex<HashMap<String, Vec<Binding>>>,
     assignment_generations: Mutex<HashMap<WorkspaceId, String>>,
@@ -351,6 +352,28 @@ impl Runtime {
             .lock()
             .expect("desktop observed frames")
             .remove(agent);
+        self.single_display_layout
+            .lock()
+            .expect("desktop single display layout")
+            .remove(agent);
+    }
+    fn set_single_display_layout(&self, agent: &AgentId, layout_id: Option<String>) {
+        let mut map = self
+            .single_display_layout
+            .lock()
+            .expect("desktop single display layout");
+        if let Some(id) = layout_id {
+            map.insert(agent.clone(), id);
+        } else {
+            map.remove(agent);
+        }
+    }
+    fn single_display_layout(&self, agent: &AgentId) -> Option<String> {
+        self.single_display_layout
+            .lock()
+            .expect("desktop single display layout")
+            .get(agent)
+            .cloned()
     }
     fn record_observed_frame(&self, agent: &AgentId, frame_id: &str) {
         self.last_observed_frame
@@ -365,15 +388,45 @@ impl Runtime {
             .get(agent)
             .cloned()
     }
-    fn store_stream_frame(&self, agent: &AgentId, frame: CachedStreamFrame) -> bool {
-        let mut cache = self.frame_cache.lock().expect("desktop frame cache");
-        if cache.get(agent).is_some_and(|existing| {
-            existing.session_id == frame.session_id
-                && frame.after_sequence < existing.after_sequence
-        }) {
+    /// Atomically verifies the session is still active on the expected connection
+    /// and stores the frame under the strict lock order `revoked -> live -> frame_cache`.
+    fn store_stream_frame_if_active(&self, observed: &Live, frame: CachedStreamFrame) -> bool {
+        let Phase::Active {
+            session_id: expected,
+            ..
+        } = &observed.phase
+        else {
+            return false;
+        };
+        let revoked = self.revoked.lock().expect("desktop revocations");
+        if revoked.contains(expected) {
             return false;
         }
-        cache.insert(agent.clone(), frame);
+        let states = self.live.lock().expect("desktop state");
+        let Some(current) = states.get(&observed.binding.agent_id) else {
+            return false;
+        };
+        if current.binding.connection != observed.binding.connection {
+            return false;
+        }
+        let active_matches = matches!(
+            &current.phase,
+            Phase::Active { session_id, .. } if session_id == expected
+        );
+        if !active_matches {
+            return false;
+        }
+        let mut cache = self.frame_cache.lock().expect("desktop frame cache");
+        if cache
+            .get(&observed.binding.agent_id)
+            .is_some_and(|existing| {
+                existing.session_id == frame.session_id
+                    && frame.after_sequence < existing.after_sequence
+            })
+        {
+            return false;
+        }
+        cache.insert(observed.binding.agent_id.clone(), frame);
         true
     }
     fn cached_stream_frame(&self, agent: &AgentId) -> Option<CachedStreamFrame> {
@@ -416,18 +469,21 @@ impl Runtime {
         self.remove(&AgentId::from_string("routing-fixture-agent"));
     }
     fn put(&self, live: Live) {
-        self.clear_frame_cache(&live.binding.agent_id);
         if matches!(live.phase, Phase::Active { .. }) {
             self.assignment_changed(&live.binding.workspace_id);
         }
-        self.live
-            .lock()
-            .expect("desktop state")
-            .insert(live.binding.agent_id.clone(), live);
+        let agent = live.binding.agent_id.clone();
+        let mut states = self.live.lock().expect("desktop state");
+        states.insert(agent.clone(), live);
+        self.clear_frame_cache(&agent);
     }
     fn remove(&self, agent: &AgentId) -> Option<Live> {
-        self.clear_frame_cache(agent);
-        let live = self.live.lock().expect("desktop state").remove(agent);
+        let live = {
+            let mut states = self.live.lock().expect("desktop state");
+            let removed = states.remove(agent);
+            self.clear_frame_cache(agent);
+            removed
+        };
         if let Some(live) = &live {
             if matches!(live.phase, Phase::Active { .. }) {
                 self.assignment_changed(&live.binding.workspace_id);
@@ -1086,12 +1142,29 @@ impl Services {
             }
             _ => {}
         }
-        if action["kind"] == "screenshot"
-            && !caps.frame_diff
-            && action
-                .as_object()
-                .is_some_and(|o| o.contains_key("diffFrom") || o.contains_key("diffMode"))
-        {
+        let uses_frame_diff = |obj: &serde_json::Map<String, Value>| {
+            obj.contains_key("diffFrom") || obj.contains_key("diffMode")
+        };
+        let action_uses_frame_diff = match action["kind"].as_str() {
+            Some("screenshot") => action.as_object().is_some_and(uses_frame_diff),
+            Some("batch") => {
+                action
+                    .get("captureOptions")
+                    .and_then(Value::as_object)
+                    .is_some_and(uses_frame_diff)
+                    || action
+                        .get("steps")
+                        .and_then(Value::as_array)
+                        .is_some_and(|steps| {
+                            steps.iter().any(|step| {
+                                step["kind"] == "screenshot"
+                                    && step.as_object().is_some_and(uses_frame_diff)
+                            })
+                        })
+            }
+            _ => false,
+        };
+        if !caps.frame_diff && action_uses_frame_diff {
             return Err(unsupported(
                 "Diff-only screenshots are unavailable on this client",
             ));
@@ -1102,6 +1175,45 @@ impl Services {
             {
                 return Ok(cached);
             }
+        }
+        // Strip daemon-only maxAgeMs before dispatch (older executors reject unknown keys)
+        // and resolve diffFrom:"latest" to the agent's actually observed frameId so
+        // background stream ticks cannot mask unobserved screen changes.
+        let observed_for_diff = self.desktop.observed_frame(agent);
+        let rewrite_shot_opts = |obj: &mut serde_json::Map<String, Value>| {
+            obj.remove("maxAgeMs");
+            if let Some(obs) = observed_for_diff
+                .as_deref()
+                .filter(|_| obj.get("diffFrom").and_then(Value::as_str) == Some("latest"))
+            {
+                obj.insert("diffFrom".into(), Value::String(obs.to_string()));
+            }
+        };
+        match action["kind"].as_str() {
+            Some("screenshot") => {
+                if let Some(obj) = action.as_object_mut() {
+                    rewrite_shot_opts(obj);
+                }
+            }
+            Some("batch") => {
+                if let Some(opts) = action
+                    .get_mut("captureOptions")
+                    .and_then(Value::as_object_mut)
+                {
+                    rewrite_shot_opts(opts);
+                }
+                if let Some(steps) = action.get_mut("steps").and_then(Value::as_array_mut) {
+                    for step in steps {
+                        if let Some(obj) = step
+                            .as_object_mut()
+                            .filter(|o| o.get("kind").and_then(Value::as_str) == Some("screenshot"))
+                        {
+                            rewrite_shot_opts(obj);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
         if caps.inline_screenshot {
             apply_fast_screenshot_defaults(&mut action);
@@ -1257,6 +1369,19 @@ impl Services {
             return Err(e);
         }
         if let Ok(ref value) = result {
+            if result_action["kind"] == "listDisplay" {
+                let single_layout = value["displays"]
+                    .as_array()
+                    .filter(|d| d.len() == 1)
+                    .and_then(|_| value["layoutId"].as_str())
+                    .map(str::to_string);
+                self.desktop.set_single_display_layout(agent, single_layout);
+            } else if let Some(lid) = value["layoutId"].as_str().filter(|_| {
+                result_action["kind"] == "screenshot" && result_action.get("displayId").is_none()
+            }) {
+                self.desktop
+                    .set_single_display_layout(agent, Some(lid.to_string()));
+            }
             let shot = if is_batch {
                 value.get("screenshot")
             } else if result_action["kind"] == "screenshot" {
@@ -1325,10 +1450,12 @@ impl Services {
         {
             return Ok(None);
         }
-        if action
-            .get("displayId")
-            .and_then(Value::as_str)
-            .is_some_and(|d| d != cached.display_id)
+        if let Some(req_display_id) = action.get("displayId").and_then(Value::as_str) {
+            if req_display_id != cached.display_id {
+                return Ok(None);
+            }
+        } else if self.desktop.single_display_layout(agent).as_deref()
+            != Some(cached.layout_id.as_str())
         {
             return Ok(None);
         }
@@ -1393,6 +1520,14 @@ impl Services {
             self.desktop.record_observed_frame(agent, frame_id);
         }
         let mut out = cached.result;
+        if let Some(dobj) = out["displays"]
+            .as_array_mut()
+            .and_then(|a| a.first_mut())
+            .and_then(Value::as_object_mut)
+        {
+            dobj.remove("changedRect");
+            dobj.remove("changedRatio");
+        }
         if let Some(obj) = out.as_object_mut() {
             obj.insert(
                 "telemetry".into(),
@@ -1486,6 +1621,7 @@ impl Services {
                 return Ok(json!({"ended":false,"withdrawn":false}));
             }
             states.remove(agent);
+            self.desktop.clear_frame_cache(agent);
         }
         if matches!(live.phase, Phase::Active { .. }) {
             self.desktop.assignment_changed(&live.binding.workspace_id);
@@ -1902,11 +2038,6 @@ impl Services {
         if validate_screenshot_result(&frame_value, &dummy_action, workspace).is_err() {
             return Err(error("invalid-params", "Invalid desktop frame"));
         }
-        // Re-check session activity after awaiting validation so a concurrent Stop
-        // or endControl cannot leave a stale frame behind in the volatile cache.
-        if self.desktop.active_fencing(&live).is_err() {
-            return Ok(json!({ "accepted": false }));
-        }
         let layout_id = frame_value["layoutId"]
             .as_str()
             .unwrap_or_default()
@@ -1919,8 +2050,10 @@ impl Services {
             .get("frameId")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let accepted = self.desktop.store_stream_frame(
-            &live.binding.agent_id,
+        // Atomically re-check session activity under revoked -> live -> frame_cache
+        // so concurrent Stop/endControl cannot leave a stale frame in volatile memory.
+        let accepted = self.desktop.store_stream_frame_if_active(
+            &live,
             CachedStreamFrame {
                 session_id: session.to_string(),
                 after_sequence,
@@ -2011,12 +2144,10 @@ impl Services {
             );
             if active {
                 states.remove(&binding.agent_id);
+                self.desktop.clear_frame_cache(&binding.agent_id);
             }
             active
         };
-        if active {
-            self.desktop.clear_frame_cache(&binding.agent_id);
-        }
         let successor = matches!(self.desktop.state(&binding.agent_id),DesktopState::Active { session_id: ref current,.. } if current != session);
         let message = if report.is_some() {
             if successor {
