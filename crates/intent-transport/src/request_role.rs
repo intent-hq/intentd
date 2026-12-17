@@ -175,6 +175,7 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("crossWorkspace.readNote", ReadOnly),
     ("debug.sampleStacks", OwnerOnly),
     ("desktop.getState", OwnerOnly),
+    ("desktop.pushFrame", OwnerOnly),
     ("desktop.respondPermission", OwnerOnly),
     ("desktop.revoke", OwnerOnly),
     ("desktop.setPermission", OwnerOnly),

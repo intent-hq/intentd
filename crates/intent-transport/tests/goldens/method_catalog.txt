@@ -191,6 +191,7 @@ router crossWorkspace.listSiblings
 router crossWorkspace.readNote
 router debug.sampleStacks
 router desktop.getState
+router desktop.pushFrame
 router desktop.respondPermission
 router desktop.revoke
 router desktop.setPermission

@@ -73,6 +73,9 @@ fn extract_display_image(shot: &mut Value) -> Option<(String, String)> {
         .and_then(Value::as_array_mut)?
         .first_mut()?
         .as_object_mut()?;
+    if display.get("unchanged").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
     let mime = match display.get("mimeType").and_then(Value::as_str)? {
         "image/jpeg" => "image/jpeg",
         "image/png" => "image/png",
@@ -159,5 +162,23 @@ mod tests {
         let batch_items = batch_attached["__mcpContentItems"].as_array().unwrap();
         assert_eq!(batch_items[1]["type"], "image");
         assert_eq!(batch_items[1]["data"], "ZmFrZWpwZWc=");
+
+        let unchanged = json!({
+            "capturedAt": "2026-12-17T00:00:00Z",
+            "layoutId": "l1",
+            "displays": [{
+                "displayId": "d1",
+                "width": 2560,
+                "height": 1600,
+                "originX": 0,
+                "originY": 0,
+                "scaleFactor": 2.0,
+                "frameId": "frm-1",
+                "unchanged": true
+            }],
+            "windows": []
+        });
+        let unchanged_attached = attach_inline_mcp_image("screenshot", unchanged);
+        assert!(unchanged_attached.get("__mcpContentItems").is_none());
     }
 }

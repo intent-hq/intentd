@@ -140,6 +140,7 @@ crossWorkspace.listSiblings guest=allowed member=allowed chat=none
 crossWorkspace.readNote guest=allowed member=allowed chat=none
 debug.sampleStacks guest=refused member=refused chat=none
 desktop.getState guest=refused member=allowed chat=none
+desktop.pushFrame guest=refused member=allowed chat=none
 desktop.respondPermission guest=refused member=allowed chat=none
 desktop.revoke guest=allowed member=allowed chat=none
 desktop.setPermission guest=refused member=allowed chat=none

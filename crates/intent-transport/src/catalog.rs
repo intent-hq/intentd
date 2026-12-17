@@ -165,6 +165,7 @@ pub const ROUTER_METHODS: &[&str] = &[
     "crossWorkspace.readNote",
     "debug.sampleStacks",
     "desktop.getState",
+    "desktop.pushFrame",
     "desktop.respondPermission",
     "desktop.revoke",
     "desktop.setPermission",
@@ -1079,6 +1080,7 @@ pub(crate) const MEMBER_METHODS: &[&str] = &[
     "cloudMachines.list",
     "cloudMachines.pause",
     "desktop.getState",
+    "desktop.pushFrame",
     "desktop.respondPermission",
     "desktop.setPermission",
     "file-tracking.getAgentLocks",
@@ -1276,6 +1278,10 @@ pub const AGENT_FORBIDDEN_METHODS: &[(&str, &str)] = &[
     ("cloudMachines.configure", "Stores a provider API key."),
     (
         "desktop.getState",
+        "Owner desktop-control surface; agents use ws.desktop.",
+    ),
+    (
+        "desktop.pushFrame",
         "Owner desktop-control surface; agents use ws.desktop.",
     ),
     (
@@ -1861,6 +1867,7 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     bounded("crossWorkspace.readNote", "One note of a sibling workspace."),
     bounded("debug.sampleStacks", "Point-in-time sample of daemon thread stacks."),
     bounded("desktop.getState", "Desktop control state."),
+    mutation("desktop.pushFrame", "Pushes a live desktop frame into volatile session cache."),
     mutation("desktop.respondPermission", "Answers a desktop-control consent prompt."),
     mutation("desktop.revoke", "Revokes desktop control."),
     mutation("desktop.setPermission", "Sets desktop-control permission."),
