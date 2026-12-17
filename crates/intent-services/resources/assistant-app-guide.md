@@ -24,12 +24,14 @@ and keep headings unique and descriptive. -->
 
 ## Experimental downloadable desktop views
 
-On Intent Web, open Settings → Advanced → Labs. If the Bench installer appears, paste https://github.com/intent-hq/intent-bench or choose a trusted intent-view.zip. ZIP contents stay in this browser. Verify the source before approving full app access. GitHub installs check for updates when Labs opens. Changed code needs approval. Save work and reload after changes. Removing a browser install reveals any site-provided build. Older versions may differ.
+Keep several full-access views installed and approve each separately. On desktop, switch windows’ views from the View menu. Older versions may differ.
+
+On Intent Web, open Settings → Advanced → Labs. Paste a public GitHub repository URL such as https://github.com/intent-hq/intent-bench or choose a trusted intent-view.zip. Review the source and code digest inline before granting full app access. Browser installations stay in this browser on this site. Choose Use view after reload to switch views. Save work and reload after changes. Use Check for updates for GitHub installs. Changed code needs approval. Removing an imported Bench reveals any site-provided build.
 
 On desktops with Settings → Labs → Show custom views, if a repository field
 is present, paste a trusted public GitHub repository URL, review the release
 and permissions, then install. Choose the view in View and open Home.
-For development, choose Install from local directory and select the folder containing intent-view.zip. Remove a same-ID GitHub install first. Trusting a local Bench folder gives every future build full app access. Rebuilds refresh automatically while Labs is enabled. Re-select the folder to review added permissions.
+For development, choose Install from local directory and select the folder containing intent-view.zip. Remove a same-ID GitHub install first. Trusting a local full-access view folder gives every future build full app access. Rebuilds refresh automatically while Labs is enabled. Re-select the folder to review added permissions.
 Most installed views replace Home for the selected machine and keep standard
 workspace screens. Labs lets you check for updates, disable automatic updates,
 restore the previous version (pauses automatic updates), or remove a view.
