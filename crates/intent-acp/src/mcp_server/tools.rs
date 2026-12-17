@@ -1953,17 +1953,59 @@ mod tests {
         out
     }
 
+    fn is_dispatch_signature(line: &str) -> bool {
+        let mut rest = line.trim_start();
+        if let Some(after_pub) = rest.strip_prefix("pub") {
+            let after_vis = if let Some(in_parens) = after_pub.strip_prefix('(') {
+                let Some((_, after_close)) = in_parens.split_once(')') else {
+                    return false;
+                };
+                after_close
+            } else {
+                after_pub
+            };
+            if !after_vis.starts_with(char::is_whitespace) {
+                return false;
+            }
+            rest = after_vis.trim_start();
+        }
+        if let Some(after_async) = rest.strip_prefix("async") {
+            if !after_async.starts_with(char::is_whitespace) {
+                return false;
+            }
+            rest = after_async.trim_start();
+        }
+        rest.strip_prefix("fn dispatch")
+            .is_some_and(|after| after.trim_start().starts_with(['(', '<']))
+    }
+
+    fn find_dispatch_fn(src: &str) -> Option<usize> {
+        let mut offset = 0;
+        for raw_line in src.split_inclusive('\n') {
+            if is_dispatch_signature(raw_line) {
+                return Some(offset);
+            }
+            offset += raw_line.len();
+        }
+        None
+    }
+
     // Parse the top-level `match method { ... }` block of a bindings file's
     // `dispatch` function and return the set of quoted method names bound in
-    // it. Stops at the wildcard `other =>` (or `_ =>`) arm so nested match
-    // blocks in helper functions further down the file (e.g. `browser::docs`
-    // topic matching, `script::create` mode matching) are not counted.
+    // it. Starts scanning at the `dispatch` signature so helpers placed above
+    // `dispatch` that match on `method` do not shadow it, and stops at the
+    // wildcard `other =>` (or `_ =>`) arm so nested match blocks further down
+    // the file are not counted.
     fn bound_methods(src: &str) -> HashSet<String> {
         let mut out = HashSet::new();
-        let Some(match_idx) = src.find("match method {") else {
+        let Some(dispatch_idx) = find_dispatch_fn(src) else {
             return out;
         };
-        let body = &src[match_idx + "match method {".len()..];
+        let after_dispatch = &src[dispatch_idx..];
+        let Some(match_idx) = after_dispatch.find("match method {") else {
+            return out;
+        };
+        let body = &after_dispatch[match_idx + "match method {".len()..];
         for raw_line in body.lines() {
             let line = raw_line.trim_start();
             if line.starts_with("other =>") || line.starts_with("_ =>") {
@@ -1982,6 +2024,110 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn bound_methods_ignores_helper_match_above_dispatch() {
+        let src = r#"
+// Mentions pub(crate) async fn dispatch( in a comment.
+fn attach_inline_mcp_image(method: &str) -> Option<&'static str> {
+    match method {
+        "screenshot" => Some("shot"),
+        "batch" => Some("batch"),
+        _ => None,
+    }
+}
+
+fn dispatch_helper(method: &str) -> bool {
+    match method {
+        "helperOnly" => true,
+        _ => false,
+    }
+}
+
+pub(crate) async fn dispatch(method: &str) -> Result<(), String> {
+    let method = match method {
+        "startControl" => "startControl",
+        "screenshot" => "screenshot",
+        "click" => "click",
+        other => return Err(format!("Unknown method: {other}")),
+    };
+    let _ = attach_inline_mcp_image(method);
+    Ok(())
+}
+
+fn trailing_helper(method: &str) -> bool {
+    match method {
+        "trailingOnly" => true,
+        _ => false,
+    }
+}
+"#;
+        let expected: HashSet<String> = ["startControl", "screenshot", "click"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(bound_methods(src), expected);
+    }
+
+    #[test]
+    fn bound_methods_handles_dispatch_variants_and_missing_dispatch() {
+        let pub_async = r#"
+fn pre_helper(method: &str) { match method { "ignored" => (), _ => () } }
+pub async fn dispatch(method: &str) {
+    match method {
+        "run" => (),
+        "stop" => (),
+        _ => (),
+    }
+}
+"#;
+        assert_eq!(
+            bound_methods(pub_async),
+            ["run", "stop"].into_iter().map(String::from).collect()
+        );
+
+        let sync_crate = r#"
+fn pre_helper(method: &str) { match method { "ignored" => (), _ => () } }
+pub(crate) fn dispatch(method: &str) {
+    match method {
+        "show" => (),
+        other => (),
+    }
+}
+"#;
+        assert_eq!(
+            bound_methods(sync_crate),
+            ["show"].into_iter().map(String::from).collect()
+        );
+
+        let delegated_inner = r#"
+fn pre_helper(method: &str) { match method { "ignored" => (), _ => () } }
+pub(crate) async fn dispatch(method: &str) {
+    dispatch_inner(method).await
+}
+async fn dispatch_inner(method: &str) {
+    match method {
+        "create" => (),
+        "list" => (),
+        other => (),
+    }
+}
+"#;
+        assert_eq!(
+            bound_methods(delegated_inner),
+            ["create", "list"].into_iter().map(String::from).collect()
+        );
+
+        let no_dispatch = r#"
+fn helper_only(method: &str) {
+    match method {
+        "orphan" => (),
+        _ => (),
+    }
+}
+"#;
+        assert!(bound_methods(no_dispatch).is_empty());
     }
 
     // The un-gated `ws.app.question.ask` doc line appears verbatim in BOTH
