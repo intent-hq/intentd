@@ -55,6 +55,9 @@ pub const INTERNAL_CA_ENV: &str = "INTENTD_ROUTER_INTERNAL_CA";
 /// `internal_addr`).
 pub const INTERNAL_SERVER_NAME_ENV: &str = "INTENTD_ROUTER_INTERNAL_SERVER_NAME";
 
+/// Router upgrade policy: `holder-sticky` (default) or `spread`.
+pub const MODE_ENV: &str = "INTENTD_ROUTER_MODE";
+
 /// Keyring environment variables (same contract as `intentd-server`).
 pub const KEYS_FILE_ENV: &str = "INTENTD_SECRETS_KEYS_FILE";
 pub const ACTIVE_KEY_ENV: &str = "INTENTD_SECRETS_ACTIVE_KEY";
@@ -72,6 +75,55 @@ pub const DEFAULT_ROUTE_CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// Default timeout for `/ready` DB health probes.
 pub const DEFAULT_DB_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default grace before spread mode drains a process that lost NATS: the
+/// process must report `nats_healthy = false` continuously for this long
+/// (as observed by the router's poll), so a brief NATS blip disconnects
+/// nobody. New upgrades skip the process at once.
+pub const DEFAULT_NATS_UNHEALTHY_GRACE: Duration = Duration::from_secs(5);
+
+/// Default lifetime of a spread-mode negative route entry for
+/// `(tenant, instance_id)` after a `421` or failed dial.
+pub const DEFAULT_NEGATIVE_ROUTE_TTL: Duration = Duration::from_secs(5);
+
+/// How the router picks an upstream process for a new upgrade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RouterMode {
+    /// Every client of a tenant goes to the tenant's lease holder, and is
+    /// closed with `1001` when the holder changes (Phase 1).
+    #[default]
+    HolderSticky,
+    /// Clients spread over the holder and every live, NATS-healthy replica
+    /// that forwards to the holder, by least connections. Falls back to
+    /// holder-sticky for a tenant whose holder lost NATS (and so during a
+    /// cluster-wide NATS outage).
+    Spread,
+}
+
+impl RouterMode {
+    /// Parse an `INTENTD_ROUTER_MODE` value (unset or empty: holder-sticky).
+    ///
+    /// # Errors
+    /// On any other value than `holder-sticky` or `spread`.
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim) {
+            None | Some("" | "holder-sticky") => Ok(Self::HolderSticky),
+            Some("spread") => Ok(Self::Spread),
+            Some(other) => Err(format!(
+                "{MODE_ENV}={other:?}: expected holder-sticky or spread"
+            )),
+        }
+    }
+
+    /// The setting's value as written in `INTENTD_ROUTER_MODE`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HolderSticky => "holder-sticky",
+            Self::Spread => "spread",
+        }
+    }
+}
 
 /// Internal router → `intentd-server` transport security.
 #[derive(Clone, PartialEq, Eq)]
@@ -119,6 +171,9 @@ pub struct RouterConfig {
     pub route_cache_ttl: Duration,
     pub db_probe_timeout: Duration,
     pub build_commit: Option<String>,
+    pub mode: RouterMode,
+    pub nats_unhealthy_grace: Duration,
+    pub negative_route_ttl: Duration,
 }
 
 impl RouterConfig {
@@ -142,6 +197,9 @@ impl RouterConfig {
             route_cache_ttl: DEFAULT_ROUTE_CACHE_TTL,
             db_probe_timeout: DEFAULT_DB_PROBE_TIMEOUT,
             build_commit: None,
+            mode: RouterMode::HolderSticky,
+            nats_unhealthy_grace: DEFAULT_NATS_UNHEALTHY_GRACE,
+            negative_route_ttl: DEFAULT_NEGATIVE_ROUTE_TTL,
         }
     }
 
@@ -208,6 +266,8 @@ impl RouterConfig {
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty())
         };
+
+        let mode = RouterMode::parse(get(MODE_ENV).as_deref())?;
 
         let bind_addresses = match non_empty(BIND_ENV) {
             Some(raw) => parse_bind(&raw, BIND_ENV)?,
@@ -281,6 +341,9 @@ impl RouterConfig {
             route_cache_ttl: DEFAULT_ROUTE_CACHE_TTL,
             db_probe_timeout: DEFAULT_DB_PROBE_TIMEOUT,
             build_commit: option_env!("INTENTD_EMBEDDED_BUILD_COMMIT").map(str::to_owned),
+            mode,
+            nats_unhealthy_grace: DEFAULT_NATS_UNHEALTHY_GRACE,
+            negative_route_ttl: DEFAULT_NEGATIVE_ROUTE_TTL,
         };
         config.validate()?;
         Ok(config)
@@ -404,6 +467,28 @@ mod tests {
         let cfg = RouterConfig::from_env(|_| None, true).unwrap();
         assert_eq!(cfg.internal_tls, InternalHopTls::Insecure);
         assert_eq!(cfg.port, DEFAULT_PORT);
+    }
+
+    #[test]
+    fn router_mode_defaults_to_holder_sticky_and_rejects_unknown_values() {
+        let cfg = RouterConfig::from_env(|_| None, true).unwrap();
+        assert_eq!(cfg.mode, RouterMode::HolderSticky);
+        for (raw, want) in [
+            ("", RouterMode::HolderSticky),
+            ("holder-sticky", RouterMode::HolderSticky),
+            (" spread ", RouterMode::Spread),
+        ] {
+            let cfg =
+                RouterConfig::from_env(|name| (name == MODE_ENV).then(|| raw.to_owned()), true)
+                    .unwrap();
+            assert_eq!(cfg.mode, want, "{raw:?}");
+        }
+        for bad in ["Spread", "round-robin", "sticky", "1"] {
+            let err =
+                RouterConfig::from_env(|name| (name == MODE_ENV).then(|| bad.to_owned()), true)
+                    .unwrap_err();
+            assert!(err.contains(MODE_ENV), "{bad:?}: {err}");
+        }
     }
 
     #[test]
