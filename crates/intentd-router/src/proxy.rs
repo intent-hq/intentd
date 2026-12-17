@@ -36,12 +36,20 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::certs::{parse_server_name, TenantCertManager};
-use crate::config::{is_loopback_target, InternalHopTls, RouterConfig};
+use crate::config::{is_loopback_target, InternalHopTls, RouterConfig, RouterMode};
 use crate::holder::{check_startup_compatibility, HolderLookup, HolderResolver, HolderTarget};
+use crate::spread::{
+    least_loaded, random_tie_break, route_key, spread_candidates, spread_drain, NegativeRoutes,
+    PendingPick, PendingPicks, ProcessDirectory, RouteKey, SpreadDrain,
+};
 
 /// Paths accepted by the public router listener (all others, including
 /// `/node/*`, return `404 Not Found`).
 const ALLOWED_WS_PATHS: [&str; 3] = ["/ws", "/tunnel", "/invite"];
+/// The only upgrade path spread mode spreads. `/invite` (a replica answers
+/// it with -32003, owner required) and `/tunnel` always go to the tenant
+/// holder, as in holder-sticky mode.
+const SPREAD_PATH: &str = "/ws";
 
 /// WebSocket close reason sent with `1001 Going Away` when a tenant's holder
 /// changes or disappears.
@@ -49,6 +57,14 @@ pub const CLOSE_REASON_HOLDER_CHANGED: &str = "tenant holder changed";
 
 /// WebSocket close reason sent with `1001 Going Away` when the router stops.
 pub const CLOSE_REASON_ROUTER_SHUTDOWN: &str = "router shutting down";
+
+/// Spread mode: `1001 Going Away` reason when a non-holder process lost NATS
+/// (or the tenant's holder did) for the grace, or cannot forward.
+pub const CLOSE_REASON_REPLICA_DEGRADED: &str = "replica degraded";
+
+/// Spread mode: `1001 Going Away` reason when the bound process's
+/// `server_process` row is gone, expired, or replaced.
+pub const CLOSE_REASON_PROCESS_GONE: &str = "server process gone";
 
 /// Maximum time allowed for client TLS + HTTP upgrade handshake.
 const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -100,6 +116,8 @@ impl NatsHealth {
 enum CloseReason {
     HolderChanged,
     RouterShutdown,
+    ReplicaDegraded,
+    ProcessGone,
 }
 
 impl CloseReason {
@@ -107,6 +125,8 @@ impl CloseReason {
         match self {
             Self::HolderChanged => CLOSE_REASON_HOLDER_CHANGED,
             Self::RouterShutdown => CLOSE_REASON_ROUTER_SHUTDOWN,
+            Self::ReplicaDegraded => CLOSE_REASON_REPLICA_DEGRADED,
+            Self::ProcessGone => CLOSE_REASON_PROCESS_GONE,
         }
     }
 }
@@ -115,6 +135,10 @@ struct ActiveConn {
     id: u64,
     holder_instance_id: String,
     holder_internal_addr: String,
+    /// Routed to the tenant holder (every connection in holder-sticky mode;
+    /// `/invite` and `/tunnel` in spread mode): closes when the holder
+    /// changes.
+    holder_bound: bool,
     close_tx: Option<oneshot::Sender<CloseReason>>,
 }
 
@@ -130,6 +154,7 @@ impl ActiveRegistry {
         tenant: &str,
         holder_instance_id: String,
         holder_internal_addr: String,
+        holder_bound: bool,
     ) -> (u64, oneshot::Receiver<CloseReason>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -141,6 +166,7 @@ impl ActiveRegistry {
             id,
             holder_instance_id,
             holder_internal_addr,
+            holder_bound,
             close_tx: Some(tx),
         });
         (id, rx)
@@ -202,6 +228,54 @@ impl ActiveRegistry {
         closed
     }
 
+    /// Proxied connections per bound `instance_id` (spread mode's
+    /// least-connections load).
+    fn counts_by_instance(&self) -> HashMap<String, usize> {
+        let map = self
+            .by_tenant
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out: HashMap<String, usize> = HashMap::new();
+        for conn in map.values().flatten() {
+            *out.entry(conn.holder_instance_id.clone()).or_default() += 1;
+        }
+        out
+    }
+
+    /// Close every active connection of `tenant` for which `decide` (given
+    /// its bound `instance_id`, `internal_addr` and whether it is
+    /// holder-bound) returns a reason.
+    fn close_where(
+        &self,
+        tenant: &str,
+        mut decide: impl FnMut(&str, &str, bool) -> Option<CloseReason>,
+    ) -> usize {
+        let mut map = self
+            .by_tenant
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(list) = map.get_mut(tenant) else {
+            return 0;
+        };
+        let mut closed = 0usize;
+        for conn in list.iter_mut() {
+            if conn.close_tx.is_none() {
+                continue;
+            }
+            if let Some(reason) = decide(
+                &conn.holder_instance_id,
+                &conn.holder_internal_addr,
+                conn.holder_bound,
+            ) {
+                if let Some(tx) = conn.close_tx.take() {
+                    let _ = tx.send(reason);
+                    closed += 1;
+                }
+            }
+        }
+        closed
+    }
+
     fn close_all(&self, reason: CloseReason) {
         let mut map = self
             .by_tenant
@@ -250,6 +324,11 @@ struct RouterState {
     known_tenants: RwLock<HashSet<String>>,
     draining: AtomicBool,
     nats_health: AtomicU8,
+    /// Spread mode only (`None` in holder-sticky mode, which never reads
+    /// `server_process` beyond the holder's row).
+    directory: Option<ProcessDirectory>,
+    negative_routes: NegativeRoutes,
+    pending_picks: Arc<PendingPicks>,
 }
 
 impl RouterState {
@@ -307,6 +386,25 @@ impl RouterHandle {
     #[must_use]
     pub fn active_connections(&self) -> usize {
         self.state.active.counts().1
+    }
+
+    /// Proxied connections per bound upstream `instance_id`.
+    #[must_use]
+    pub fn connections_by_instance(&self) -> HashMap<String, usize> {
+        self.state.active.counts_by_instance()
+    }
+
+    /// Spread mode: whether the router's last process-directory poll saw
+    /// `instance_id` report NATS down (`None` when it was not listed, or in
+    /// holder-sticky mode).
+    #[must_use]
+    pub fn observed_nats_unhealthy(&self, instance_id: &str) -> Option<bool> {
+        self.state
+            .directory
+            .as_ref()?
+            .last()
+            .get(instance_id)
+            .map(|e| !e.nats_healthy)
     }
 
     /// Access the router's [`TenantCertManager`].
@@ -402,6 +500,9 @@ impl Router {
             .map_err(|e| Error::Internal(format!("router bind failed: {e}")))?;
 
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let directory = (config.mode == RouterMode::Spread)
+            .then(|| ProcessDirectory::new(pool.clone(), expected_protocol));
+        tracing::info!(mode = config.mode.as_str(), "router upgrade policy");
         let state = Arc::new(RouterState {
             pool,
             config,
@@ -415,6 +516,9 @@ impl Router {
             known_tenants: RwLock::new(HashSet::new()),
             draining: AtomicBool::new(false),
             nats_health: AtomicU8::new(NatsHealth::NotUsed as u8),
+            directory,
+            negative_routes: NegativeRoutes::default(),
+            pending_picks: Arc::new(PendingPicks::default()),
         });
 
         let mut shutdown_txs = Vec::with_capacity(bound_listeners.len());
@@ -502,6 +606,12 @@ async fn holder_poll_loop(state: Arc<RouterState>, mut shutdown: oneshot::Receiv
         tokio::select! {
             _ = &mut shutdown => break,
             _ = tick.tick() => {
+                if state.directory.is_some() {
+                    if spread_poll_tick(&state, &mut shutdown).await {
+                        return;
+                    }
+                    continue;
+                }
                 // Poll ONLY tenants that currently have live proxied connections (R0 §9.5).
                 let tenants = state.active.active_tenants();
                 for tenant in tenants {
@@ -548,6 +658,80 @@ async fn holder_poll_loop(state: Arc<RouterState>, mut shutdown: oneshot::Receiv
             }
         }
     }
+}
+
+/// One spread-mode poll: refresh the process directory (every tick, so
+/// unhealthy runs are timed even with no connections), then close each
+/// active tenant's connections that [`spread_drain`] rejects. Returns `true`
+/// when shutdown fired.
+async fn spread_poll_tick(state: &RouterState, shutdown: &mut oneshot::Receiver<()>) -> bool {
+    let Some(directory) = &state.directory else {
+        return false;
+    };
+    let processes = tokio::select! {
+        _ = &mut *shutdown => return true,
+        res = directory.refresh() => match res {
+            Ok(processes) => processes,
+            Err(err) => {
+                // R0 §3: keep existing proxied connections open when Postgres is slow/down.
+                tracing::warn!(%err, "process directory poll failed; keeping existing connections open");
+                return false;
+            }
+        },
+    };
+    let grace = state.config.nats_unhealthy_grace;
+    for tenant in state.active.active_tenants() {
+        let lookup = tokio::select! {
+            _ = &mut *shutdown => return true,
+            res = state.holders.lookup_fresh(&tenant) => res,
+        };
+        let holder = match lookup {
+            HolderLookup::Live(target) => Some(target),
+            HolderLookup::NoHolder | HolderLookup::IncompatibleProtocol { .. } => None,
+            HolderLookup::StoreUnavailable(err) => {
+                tracing::warn!(
+                    tenant,
+                    %err,
+                    "holder poll failed due to Postgres error; keeping existing connections open"
+                );
+                continue;
+            }
+        };
+        let now = std::time::Instant::now();
+        let closed =
+            state
+                .active
+                .close_where(&tenant, |instance_id, internal_addr, holder_bound| {
+                    if holder_bound {
+                        // `/invite` and `/tunnel`: the holder-sticky rule.
+                        let current = holder.as_ref().is_some_and(|h| {
+                            h.instance_id == instance_id && h.internal_addr == internal_addr
+                        });
+                        return (!current).then_some(CloseReason::HolderChanged);
+                    }
+                    spread_drain(
+                        instance_id,
+                        internal_addr,
+                        holder.as_ref(),
+                        &processes,
+                        now,
+                        grace,
+                    )
+                    .map(|drain| match drain {
+                        SpreadDrain::ProcessGone => CloseReason::ProcessGone,
+                        SpreadDrain::ReplicaDegraded => CloseReason::ReplicaDegraded,
+                    })
+                });
+        if closed > 0 {
+            tracing::info!(
+                tenant,
+                holder = holder.as_ref().map(|h| h.instance_id.as_str()),
+                closed,
+                "spread mode closed proxied connections with 1001"
+            );
+        }
+    }
+    false
 }
 
 async fn accept_loop(
@@ -735,6 +919,42 @@ where
         }
     }
 
+    if state.directory.is_some() && head.path == SPREAD_PATH {
+        let (upstream_ws, selected_protocol, bound, pick) =
+            match spread_dial(&state, &tenant, peer_ip, &head, &raw_head).await {
+                SpreadDial::Upgraded {
+                    ws,
+                    protocol,
+                    target,
+                    pick,
+                } => (ws, protocol, target, pick),
+                SpreadDial::BadRequest => return reject(&mut stream, 400, "Bad Request").await,
+                SpreadDial::HttpRejection(resp) => {
+                    return forward_http_rejection(&mut stream, *resp).await;
+                }
+                SpreadDial::Unavailable { retry_after } => {
+                    return reject_retry_after(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        retry_after,
+                    )
+                    .await;
+                }
+            };
+        return proxy_upgraded(
+            stream,
+            raw_head,
+            upstream_ws,
+            selected_protocol,
+            bound,
+            tenant,
+            state,
+            Some(pick),
+        )
+        .await;
+    }
+
     let target = match state.holders.lookup(&tenant).await {
         HolderLookup::Live(target) => target,
         HolderLookup::NoHolder | HolderLookup::IncompatibleProtocol { .. } => {
@@ -748,7 +968,7 @@ where
 
     // Dial upstream; on 421 Misdirected Request, invalidate cached route and
     // retry once if a different live holder or address exists.
-    let (mut upstream_ws, selected_protocol, bound_holder) =
+    let (upstream_ws, selected_protocol, bound_holder) =
         match dial_upstream(&state, &target, &tenant, peer_ip, &head, &raw_head).await {
             UpstreamDialResult::Upgraded { ws, protocol } => (ws, protocol, target),
             UpstreamDialResult::BadRequest => {
@@ -802,6 +1022,39 @@ where
             }
         };
 
+    proxy_upgraded(
+        stream,
+        raw_head,
+        upstream_ws,
+        selected_protocol,
+        bound_holder,
+        tenant,
+        state,
+        None,
+    )
+    .await
+}
+
+/// Accept the client's WebSocket upgrade once the upstream one succeeded,
+/// register the connection, and relay until either side closes or the
+/// router closes it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the upgrade's parts, moved here from handle_client_stream"
+)]
+async fn proxy_upgraded<S>(
+    stream: S,
+    raw_head: Vec<u8>,
+    mut upstream_ws: Box<tokio_tungstenite::WebSocketStream<Pin<BoxedStream>>>,
+    selected_protocol: Option<String>,
+    bound_holder: HolderTarget,
+    tenant: String,
+    state: Arc<RouterState>,
+    pending_pick: Option<PendingPick>,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let ws_config = ws_proxy_config();
     let prepended = PrependStream::new(raw_head, stream);
     let header_cb =
@@ -822,16 +1075,22 @@ where
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "client WS accept timed out"))?
     .map_err(|e| std::io::Error::other(format!("client WS accept failed: {e}")))?;
 
+    // Only the spread path carries a pick; everything else was routed to
+    // the tenant holder.
+    let holder_bound = pending_pick.is_none();
     let (conn_id, close_rx) = state.active.register(
         &tenant,
         bound_holder.instance_id.clone(),
         bound_holder.internal_addr.clone(),
+        holder_bound,
     );
     let _guard = ActiveConnGuard {
         registry: state.active.clone(),
         tenant: tenant.clone(),
         id: conn_id,
     };
+    // Registered: the connection now counts in the active registry.
+    drop(pending_pick);
 
     // Re-check draining after registration so a connection racing with
     // `Router::stop()` never stays open past shutdown.
@@ -847,6 +1106,108 @@ where
 
     relay_websockets(client_ws, *upstream_ws, close_rx, &state.holders, &tenant).await;
     Ok(())
+}
+
+/// Outcome of a spread-mode upgrade's selection and dial.
+enum SpreadDial {
+    Upgraded {
+        ws: Box<tokio_tungstenite::WebSocketStream<Pin<BoxedStream>>>,
+        protocol: Option<String>,
+        target: HolderTarget,
+        pick: PendingPick,
+    },
+    BadRequest,
+    HttpRejection(Box<http::Response<Option<Vec<u8>>>>),
+    Unavailable {
+        retry_after: u64,
+    },
+}
+
+/// Spread mode: pick the least-loaded candidate ([`spread_candidates`]) and
+/// dial it. A `421`, an incompatible protocol, or a failed dial puts
+/// `(tenant, instance_id)` in the negative cache and retries the next
+/// candidate once.
+async fn spread_dial(
+    state: &RouterState,
+    tenant: &str,
+    peer_ip: IpAddr,
+    head: &ParsedUpgradeHead,
+    raw_head: &[u8],
+) -> SpreadDial {
+    let mut holder = match spread_holder(state.holders.lookup(tenant).await, tenant) {
+        Ok(holder) => holder,
+        Err(retry_after) => return SpreadDial::Unavailable { retry_after },
+    };
+    let Some(directory) = &state.directory else {
+        return SpreadDial::Unavailable { retry_after: 1 };
+    };
+    let processes = directory.snapshot(state.config.route_cache_ttl).await;
+    let mut tried: HashSet<RouteKey> = HashSet::new();
+    for _attempt in 0..2 {
+        let negative = state.negative_routes.excluded(tenant);
+        let candidates = spread_candidates(&holder, &processes, &negative, &tried);
+        let mut load = state.active.counts_by_instance();
+        for (id, n) in state.pending_picks.snapshot() {
+            *load.entry(id).or_default() += n;
+        }
+        let Some(target) = least_loaded(&candidates, &load, random_tie_break()) else {
+            break;
+        };
+        let pick = state.pending_picks.reserve(&target.instance_id);
+        match dial_upstream(state, &target, tenant, peer_ip, head, raw_head).await {
+            UpstreamDialResult::Upgraded { ws, protocol } => {
+                return SpreadDial::Upgraded {
+                    ws,
+                    protocol,
+                    target,
+                    pick,
+                };
+            }
+            UpstreamDialResult::BadRequest => return SpreadDial::BadRequest,
+            UpstreamDialResult::HttpRejection(resp) => return SpreadDial::HttpRejection(resp),
+            UpstreamDialResult::Misdirected
+            | UpstreamDialResult::IncompatibleProtocol
+            | UpstreamDialResult::ConnectFailed => {
+                tracing::info!(
+                    tenant,
+                    instance = %target.instance_id,
+                    "spread candidate refused the upgrade; trying the next one"
+                );
+                tried.insert(route_key(&target));
+                let was_holder = target.instance_id == holder.instance_id
+                    && target.internal_addr == holder.internal_addr;
+                if !was_holder {
+                    state
+                        .negative_routes
+                        .insert(tenant, &target, state.config.negative_route_ttl);
+                    continue;
+                }
+                // The holder refused (a hand-off, or a stale route): look it
+                // up again, as holder-sticky does, and retry around the new
+                // holder. The holder is never negative-cached; the lookup is
+                // its source of truth.
+                state.holders.invalidate(tenant);
+                holder = match spread_holder(state.holders.lookup_fresh(tenant).await, tenant) {
+                    Ok(holder) => holder,
+                    Err(retry_after) => return SpreadDial::Unavailable { retry_after },
+                };
+            }
+        }
+    }
+    SpreadDial::Unavailable { retry_after: 1 }
+}
+
+/// The tenant holder for a spread upgrade, or the `Retry-After` seconds of
+/// the `503` holder-sticky mode answers when there is none.
+fn spread_holder(lookup: HolderLookup, tenant: &str) -> std::result::Result<HolderTarget, u64> {
+    match lookup {
+        HolderLookup::Live(target) => Ok(target),
+        HolderLookup::NoHolder | HolderLookup::IncompatibleProtocol { .. } => Err(1),
+        HolderLookup::StoreUnavailable(err) => {
+            tracing::warn!(tenant, %err, "holder lookup failed");
+            Err(2)
+        }
+    }
 }
 
 type BoxedStream = Box<dyn AsyncReadWrite>;

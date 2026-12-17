@@ -30,15 +30,18 @@ pub mod config;
 pub mod holder;
 #[cfg(feature = "postgres")]
 pub mod proxy;
+#[cfg(feature = "postgres")]
+mod spread;
 
 #[cfg(feature = "postgres")]
 pub use certs::TenantCertManager;
 #[cfg(feature = "postgres")]
 pub use config::{
-    harden_process, keyring_from_env, InternalHopTls, RouterConfig, ACTIVE_KEY_ENV, BIND_ENV,
-    DEFAULT_TENANT_ENV, INSECURE_ENV, INSECURE_INTERNAL_ENV, INTERNAL_CA_ENV, INTERNAL_CERT_ENV,
-    INTERNAL_KEY_ENV, INTERNAL_SERVER_NAME_ENV, KEYS_FILE_ENV, KEY_ENV, KEY_ID_ENV, PORT_ENV,
-    POSTGRES_URL_ENV, PUBLIC_DOMAIN_ENV, PUBLIC_HOSTS_ENV, TLS_DIR_ENV,
+    harden_process, keyring_from_env, InternalHopTls, RouterConfig, RouterMode, ACTIVE_KEY_ENV,
+    BIND_ENV, DEFAULT_TENANT_ENV, INSECURE_ENV, INSECURE_INTERNAL_ENV, INTERNAL_CA_ENV,
+    INTERNAL_CERT_ENV, INTERNAL_KEY_ENV, INTERNAL_SERVER_NAME_ENV, KEYS_FILE_ENV, KEY_ENV,
+    KEY_ID_ENV, MODE_ENV, PORT_ENV, POSTGRES_URL_ENV, PUBLIC_DOMAIN_ENV, PUBLIC_HOSTS_ENV,
+    TLS_DIR_ENV,
 };
 #[cfg(feature = "postgres")]
 pub use holder::{check_startup_compatibility, HolderLookup, HolderResolver, HolderTarget};
