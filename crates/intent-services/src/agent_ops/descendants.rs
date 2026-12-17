@@ -5,7 +5,7 @@
 //! runs: a local provider is killed, a remote agent gets its final stop on
 //! its machine, and a cloud sandbox started for the agent is deleted.
 
-use intent_core::{AgentId, Error, Result};
+use intent_core::{AgentId, Error, Result, WorkspaceId};
 use intent_store::AgentSessionSummary;
 use serde_json::{json, Value};
 
@@ -16,6 +16,64 @@ use crate::Services;
 const MAX_ANCESTRY_HOPS: usize = 64;
 
 impl Services {
+    /// Soft-retire a finished/idle sub-agent (`ws.agent.retireChild`) and its
+    /// settled descendants for `caller`, which must be a strict ancestor of
+    /// `target`. Refuses self, non-descendants, and any target or descendant
+    /// currently running a turn (naming them and pointing to `ws.agent.stop`).
+    /// Idempotent when `target` is already retired.
+    pub(crate) async fn agent_retire_child_op(
+        &self,
+        workspace_id: WorkspaceId,
+        caller: AgentId,
+        target: AgentId,
+        reason: Option<String>,
+    ) -> Result<Value> {
+        if caller == target {
+            return Err(Error::InvalidParams(
+                "cannot retireChild on yourself: ws.agent.retireChild(agentId, reason?) acts on \
+                 your sub-agents; use ws.agent.retire(reason?) to retire yourself."
+                    .to_string(),
+            ));
+        }
+        let session = self
+            .store
+            .get_agent_session_summary(&target)
+            .await
+            .map_err(|e| match e {
+                Error::NotFound(_) => Error::NotFound(format!("agent session {target}")),
+                other => other,
+            })?;
+        if session.workspace_id != workspace_id {
+            return Err(Error::NotFound(format!("agent session {target}")));
+        }
+        if !self.is_ancestor(&caller, &session).await? {
+            return Err(Error::InvalidParams(format!(
+                "cannot retireChild {target}: it is not one of your sub-agents. \
+                 You can retire only agents you created (and their sub-agents)."
+            )));
+        }
+        if session.retired_at.is_some() {
+            return self
+                .agent_retire_op_with_mode(target, Some(workspace_id), reason, true)
+                .await;
+        }
+        let descendants = self.collect_retire_descendants(&target).await?;
+        let mut active = Vec::new();
+        if self.is_active_for_retire_child(&session) {
+            active.push(format!("{} ({})", session.name, session.id.0));
+        }
+        for desc in &descendants {
+            if self.is_active_for_retire_child(desc) {
+                active.push(format!("{} ({})", desc.name, desc.id.0));
+            }
+        }
+        if !active.is_empty() {
+            return Err(Self::retire_child_busy_error(&target, &active));
+        }
+        self.agent_retire_op_with_mode(target, Some(workspace_id), reason, true)
+            .await
+    }
+
     /// End `target` and its descendants for `caller`, which must be a
     /// strict ancestor of `target`. Agents already retired (for `stop`) or
     /// already gone are skipped. Per-agent failures are reported in
@@ -111,7 +169,7 @@ impl Services {
         if fresh.retired_at.is_some() {
             return Ok(false);
         }
-        let transitioned = self.retire_one_session(&fresh, Some(reason)).await?;
+        let transitioned = self.retire_one_session(&fresh, Some(reason), false).await?;
         // The retire mark fences new turns; this ends the running one
         // (`retire_one_session` aborts the worker only for wire callers).
         if let Some(manager) = self.agent_manager() {

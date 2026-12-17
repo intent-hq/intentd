@@ -2776,6 +2776,52 @@ impl PgStore {
         Ok(rows > 0)
     }
 
+    pub async fn set_agent_session_retired_at_if_idle(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        retired_at: &str,
+        updated_at: &str,
+    ) -> Result<crate::RetireIfIdleOutcome> {
+        let running = running_statuses()?;
+        let mut tx = self.begin_write().await?;
+        let rows = sqlx::query(
+            "UPDATE agent_session SET retired_at = $4, updated_at = $5 \
+             WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3 \
+             AND retired_at IS NULL AND NOT (status = ANY($6))",
+        )
+        .bind(self.tenant())
+        .bind(&id.0)
+        .bind(&workspace_id.0)
+        .bind(retired_at)
+        .bind(updated_at)
+        .bind(&running)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected();
+        if rows > 0 {
+            tx.commit().await.map_err(db)?;
+            return Ok(crate::RetireIfIdleOutcome::Retired);
+        }
+        let after: Option<(Option<String>, String)> = sqlx::query_as(
+            "SELECT retired_at, status FROM agent_session \
+             WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3",
+        )
+        .bind(self.tenant())
+        .bind(&id.0)
+        .bind(&workspace_id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        match after {
+            None => Ok(crate::RetireIfIdleOutcome::NotFound),
+            Some((Some(_), _)) => Ok(crate::RetireIfIdleOutcome::AlreadyRetired),
+            Some((None, _)) => Ok(crate::RetireIfIdleOutcome::RunningTurn),
+        }
+    }
+
     pub async fn clear_completion_report(
         &self,
         workspace_id: &WorkspaceId,

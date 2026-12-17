@@ -8873,19 +8873,24 @@ mod workspace_api_tool_tests {
             .unwrap();
         let desc = resp["result"]["tools"][0]["description"].as_str().unwrap();
         assert!(
-            !desc.contains("ws.agent.retire"),
+            !desc.contains("ws.agent.retire("),
             "opted-out description must not advertise ws.agent.retire"
         );
+        assert!(
+            desc.contains("ws.agent.retireChild("),
+            "opted-out description must keep ws.agent.retireChild"
+        );
         // Layer (b): the installer is not in the prelude; sibling ws.agent.*
-        // methods survive.
+        // methods (including retireChild) survive.
         let resp = call_workspace_api(
             &srv,
-            "return { r: typeof ws.agent.retire, rb: typeof ws.agent.reportBlocker };",
+            "return { r: typeof ws.agent.retire, rc: typeof ws.agent.retireChild, rb: typeof ws.agent.reportBlocker };",
         )
         .await;
         assert_eq!(resp["result"]["isError"], json!(false));
         let body: Value = serde_json::from_str(tool_text(&resp)).unwrap();
         assert_eq!(body["r"], json!("undefined"));
+        assert_eq!(body["rc"], json!("function"));
         assert_eq!(body["rb"], json!("function"));
         // Layer (c): the raw frame is denied with the settings error.
         let resp = call_workspace_api(
@@ -11720,6 +11725,8 @@ mod wsapi4_bindings_tests {
 
     /// `(caller, target, delete, reason)` of one `agent_end_descendant`.
     type EndDescendantCall = (String, String, bool, Option<String>);
+    /// `(caller, target, reason)` of one `agent_retire_child`.
+    type RetireChildCall = (String, String, Option<String>);
 
     #[derive(Default)]
     struct FakeApi {
@@ -11838,6 +11845,8 @@ mod wsapi4_bindings_tests {
         unbound_placed_agents: Mutex<Vec<(String, Value)>>,
         /// `(caller, target, delete, reason)` of every `agent_end_descendant`.
         end_descendant_calls: Mutex<Vec<EndDescendantCall>>,
+        /// `(caller, target, reason)` of every `agent_retire_child`.
+        retire_child_calls: Mutex<Vec<RetireChildCall>>,
     }
 
     fn stub_agent(id: &str, ws: &WorkspaceId) -> AgentLite {
@@ -12502,6 +12511,23 @@ mod wsapi4_bindings_tests {
                     json!({ "ok": true, "agentId": target.as_str(), key: [target.as_str()], "failed": [] }),
                 )
             })
+        }
+
+        fn agent_retire_child(
+            &self,
+            _ws: WorkspaceId,
+            caller: AgentId,
+            target: AgentId,
+            reason: Option<String>,
+        ) -> BoxFuture<'_, Result<Value>> {
+            self.retire_child_calls.lock().unwrap().push((
+                caller.as_str().to_string(),
+                target.as_str().to_string(),
+                reason,
+            ));
+            Box::pin(
+                async move { Ok(json!({ "success": true, "retiredAt": "2026-01-01T00:00:00Z" })) },
+            )
         }
 
         fn agent_is_retired(&self, agent_id: AgentId) -> BoxFuture<'_, bool> {
@@ -14769,6 +14795,123 @@ mod wsapi4_bindings_tests {
         assert_eq!(resp["result"]["isError"], json!(true));
         assert!(text(&resp).contains("retire requires an agent caller identity"));
         assert!(api.agent_retire_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_retire_rejects_extra_positional_arguments() {
+        let api = Arc::new(FakeApi::default());
+        let srv = WorkspaceMcpServer::new(api.clone(), WorkspaceId::from_string("amber-forest"))
+            .with_agent_features(peer_agents_features())
+            .with_caller_agent_id(Some(AgentId::from("agent-self-1")));
+
+        for code in [
+            "return await ws.agent.retire('agent-082cf248-ce32-4a6e-aeb8-92513d49ec2c', 'done');",
+            "return await ws.agent.retire('done', 'extra');",
+        ] {
+            let resp = call(&srv, code).await;
+            assert_eq!(resp["result"]["isError"], json!(true), "code: {code}");
+            assert!(
+                text(&resp).contains("ws.agent.retire"),
+                "expected clear error for `{code}`, got: {}",
+                text(&resp)
+            );
+        }
+        assert!(api.agent_retire_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_retire_rejects_agent_id_reason_and_invalid_args_at_binding() {
+        let api = Arc::new(FakeApi::default());
+        let srv = WorkspaceMcpServer::new(api.clone(), WorkspaceId::from_string("amber-forest"))
+            .with_agent_features(peer_agents_features())
+            .with_caller_agent_id(Some(AgentId::from("agent-self-1")));
+
+        for code in [
+            "return await ws.agent.retire('agent-082cf248-ce32-4a6e-aeb8-92513d49ec2c');",
+            "return await ws.agent.retire('  AGENT-082CF248-CE32-4A6E-AEB8-92513D49EC2C  ');",
+            "return await ws.agent.retire('agent-self-1');",
+            "return await ws.agent.retire({ agentId: 'agent-child' });",
+            "return await host({ method: 'agent.retire', args: { agentId: 'agent-child' } });",
+        ] {
+            let resp = call(&srv, code).await;
+            assert_eq!(
+                resp["result"]["isError"],
+                json!(true),
+                "expected rejection for `{code}`, got: {resp}"
+            );
+        }
+        assert!(api.agent_retire_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_retire_child_routes_and_validates_args() {
+        let api = Arc::new(FakeApi::default());
+        let srv = WorkspaceMcpServer::new(api.clone(), WorkspaceId::from_string("amber-forest"))
+            .with_agent_features(intent_core::settings_file::AgentFeaturesSettings {
+                peer_agents: false,
+                ..Default::default()
+            })
+            .with_caller_agent_id(Some(AgentId::from("agent-parent")));
+
+        let resp = call(
+            &srv,
+            "return await ws.agent.retireChild('agent-c', 'done');",
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(false), "got: {resp}");
+        let v = body(&resp);
+        assert_eq!(v["ok"], json!(true));
+        assert_eq!(v["agentId"], json!("agent-c"));
+        assert_eq!(v["retired"], json!(true));
+        assert_eq!(v["retiredAt"], json!("2026-01-01T00:00:00Z"));
+        assert_eq!(v["reason"], json!("done"));
+
+        let resp = call(&srv, "return await ws.agent.retireChild('agent-d');").await;
+        assert_eq!(resp["result"]["isError"], json!(false), "got: {resp}");
+        let v = body(&resp);
+        assert_eq!(v["agentId"], json!("agent-d"));
+        assert!(v.get("reason").is_none());
+
+        assert_eq!(
+            *api.retire_child_calls.lock().unwrap(),
+            vec![
+                (
+                    "agent-parent".to_string(),
+                    "agent-c".to_string(),
+                    Some("done".to_string()),
+                ),
+                ("agent-parent".to_string(), "agent-d".to_string(), None),
+            ]
+        );
+
+        for bad in [
+            "return await ws.agent.retireChild();",
+            "return await ws.agent.retireChild('   ');",
+            "return await ws.agent.retireChild(123);",
+            "return await ws.agent.retireChild('agent-c', 123);",
+            "return await ws.agent.retireChild('agent-c', 'done', 'extra');",
+            "return await host({ method: 'agent.retireChild', args: { agentId: 'agent-c', force: true } });",
+        ] {
+            let resp = call(&srv, bad).await;
+            assert_eq!(
+                resp["result"]["isError"],
+                json!(true),
+                "expected rejection for `{bad}`, got: {resp}"
+            );
+        }
+        assert_eq!(api.retire_child_calls.lock().unwrap().len(), 2);
+
+        // Without caller identity, agent.retireChild is rejected.
+        let no_caller =
+            WorkspaceMcpServer::new(api.clone(), WorkspaceId::from_string("amber-forest"));
+        let resp = call(
+            &no_caller,
+            "return await host({ method: 'agent.retireChild', args: { agentId: 'agent-c' } });",
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(true));
+        assert!(text(&resp).contains("agent.retireChild is only available to agents"));
+        assert_eq!(api.retire_child_calls.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

@@ -3646,6 +3646,25 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// Soft-retire one of the caller's finished/idle sub-agents (`ws.agent.retireChild`):
+    /// refuses self, non-descendants, and any target or descendant currently running a
+    /// turn. Otherwise soft-retires `target` and its settled descendants, preserving
+    /// transcripts and emitting `agent:retired`. Idempotent if already retired.
+    fn agent_retire_child(
+        &self,
+        workspace_id: WorkspaceId,
+        caller: AgentId,
+        target: AgentId,
+        reason: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, caller, target, reason);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_retire_child not implemented".to_string(),
+            ))
+        })
+    }
+
     /// Soft retire (`ws.agent.retire`): set `retiredAt` on the session,
     /// keeping the row and its full conversation intact. The retired session
     /// is inert until `agent.restore` clears the mark. Emits `agent:retired`;

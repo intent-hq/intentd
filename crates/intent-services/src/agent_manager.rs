@@ -3337,6 +3337,38 @@ enum SlotClaimLoss<E> {
     Refused(E),
 }
 
+/// RAII guard for idle-only retirement (`ws.agent.retireChild`): holds the
+/// per-agent `turn_start_gate` (strictly after `RetirementGate` per
+/// [`crate::lock_order`]) and records `agent_id` in `AgentManager::retired`
+/// only after confirming the agent owns no active turn slot.
+///
+/// Calling [`IdleRetireFence::commit`] releases `turn_start_gate` while
+/// keeping `agent_id` in `retired` so a subsequent `manager.retire` call does
+/// not deadlock on `turn_start_gate` and no concurrent wake can admit a turn.
+/// Dropping without committing rolls back `retired` (only when this fence
+/// inserted it) and releases `turn_start_gate`.
+pub(crate) struct IdleRetireFence {
+    _turn_start_guard: crate::lock_order::OrderedGuard,
+    retired: Arc<Mutex<HashSet<AgentId>>>,
+    agent_id: AgentId,
+    inserted: bool,
+    committed: bool,
+}
+
+impl IdleRetireFence {
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for IdleRetireFence {
+    fn drop(&mut self) {
+        if !self.committed && self.inserted {
+            self.retired.lock().unwrap().remove(&self.agent_id);
+        }
+    }
+}
+
 /// Central multiplexer over the ACP client + process registry (§6.8). Owns a
 /// [`HashMap<AgentId, AgentHandle>`], the [`ProcessRegistry`], and the shared
 /// [`EventSink`]/permission state the per-agent client handlers use.
@@ -7886,8 +7918,42 @@ impl AgentManager {
         self.stop(agent_id).await;
     }
 
+    /// Atomically verify `agent_id` owns no active turn slot and fence new
+    /// turn admissions under `turn_start_gate` while the caller validates and
+    /// commits an idle-only retirement (`ws.agent.retireChild`).
+    ///
+    /// Lock order: caller holds `RetirementGate`; this acquires
+    /// `TurnStartGate`, then `retired` → `slots` (matching `claim_slot_sync`).
+    pub(crate) async fn try_fence_idle_for_retire(
+        &self,
+        agent_id: &AgentId,
+    ) -> Option<IdleRetireFence> {
+        let gate = self.turn_start_gates.for_agent(agent_id);
+        let turn_start_guard = gate.lock().await;
+        let inserted = {
+            let mut retired = self.retired.lock().unwrap();
+            let busy = self.slots.lock();
+            if busy.contains(agent_id) {
+                return None;
+            }
+            retired.insert(agent_id.clone())
+        };
+        Some(IdleRetireFence {
+            _turn_start_guard: turn_start_guard,
+            retired: Arc::clone(&self.retired),
+            agent_id: agent_id.clone(),
+            inserted,
+            committed: false,
+        })
+    }
+
     pub(crate) fn restore_retired(&self, agent_id: &AgentId) {
         self.retired.lock().unwrap().remove(agent_id);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn is_retired_fenced(&self, agent_id: &AgentId) -> bool {
+        self.retired.lock().unwrap().contains(agent_id)
     }
 
     /// Stop MANY agents under ONE shared grace window: detach each agent with
@@ -26159,6 +26225,140 @@ mod transcript_free_turn_start_tests {
         assert!(
             matches!(retired, Err(Error::InvalidParams(ref m)) if m.contains("retired")),
             "{retired:?}"
+        );
+    }
+
+    /// Deterministic race regression for `ws.agent.retireChild` against a real
+    /// `AgentManager`: if a turn claims the child's slot between `retireChild`'s
+    /// initial read and the retirement mark, `retireChild` refuses without
+    /// force-stopping the active turn or leaking `manager.retired`; once the
+    /// turn finishes and `retireChild` succeeds, subsequent turn admissions on
+    /// the child are fenced off (`ReapClaimed`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_retire_child_atomic_with_agent_manager_turn_admission() {
+        let (mgr, child, _db) = manager_with(None, None).await;
+        let mgr = Arc::new(mgr);
+        mgr.services.attach_agent_manager(&mgr);
+        let ws = mgr
+            .services
+            .store
+            .get_agent_session_summary(&child)
+            .await
+            .unwrap()
+            .workspace_id
+            .clone();
+        let mut child_session = mgr
+            .services
+            .store
+            .get_agent_session_with_transcript(&child)
+            .await
+            .unwrap();
+        let parent = AgentId::from("agent-parent-retire-child");
+        let mut parent_session = child_session.clone();
+        parent_session.id = parent.clone();
+        parent_session.name = "Parent".to_string();
+        parent_session.parent_agent_id = None;
+        parent_session.status = AgentStatus::RuntimeIdle;
+        mgr.services
+            .store
+            .insert_agent_session(&parent_session)
+            .await
+            .expect("insert parent session");
+        child_session.parent_agent_id = Some(parent.clone());
+        child_session.status = AgentStatus::RuntimeIdle;
+        mgr.services
+            .store
+            .update_agent_session(&ws, &child_session)
+            .await
+            .unwrap();
+
+        let park = crate::lifecycle_fence::park_lifecycle_step_for_test(
+            crate::lifecycle_fence::steps::RETIRE_BEFORE_MARK,
+            child.as_str(),
+        );
+        let retire_task = {
+            let (svc, ws, parent, child) = (
+                mgr.services.clone(),
+                ws.clone(),
+                parent.clone(),
+                child.clone(),
+            );
+            tokio::spawn(async move {
+                intent_core::with_caller(
+                    intent_core::Caller::Agent {
+                        agent_id: parent.clone(),
+                    },
+                    svc.agent_retire_child_op(ws, parent, child, Some("cleanup".to_string())),
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            park.wait_reached(),
+        )
+        .await
+        .expect("retireChild should reach RETIRE_BEFORE_MARK");
+
+        // A real turn claims the child's slot before the retirement mark lands.
+        let claim = match mgr.try_begin_outcome(&child, &ws, false).await {
+            TryBeginOutcome::Started(claim) => claim,
+            other => panic!("expected Started claim, got {other:?}"),
+        };
+        assert!(mgr.is_busy(&child));
+
+        park.release();
+        let refused = retire_task.await.expect("retire_task join");
+        assert!(
+            matches!(refused, Err(Error::InvalidParams(ref m)) if m.contains(&child.0) && m.contains("ws.agent.stop")),
+            "expected busy refusal rather than force-stopping active turn, got: {refused:?}"
+        );
+        assert!(
+            mgr.is_busy(&child),
+            "active turn slot must remain intact (not force-stopped)"
+        );
+        assert!(
+            !mgr.is_retired_fenced(&child),
+            "refused retireChild must not leak manager.retired fence"
+        );
+        assert!(
+            mgr.services
+                .store
+                .get_agent_session_summary(&child)
+                .await
+                .unwrap()
+                .retired_at
+                .is_none(),
+            "refused retireChild must leave child unretired"
+        );
+
+        // Release the turn and return the child to RuntimeIdle: retireChild now
+        // succeeds and fences future turn admissions cleanly.
+        let admission = claim.hand_off();
+        mgr.finish_admission(&child, admission, true).await;
+        assert!(!mgr.is_busy(&child));
+
+        let retired = intent_core::with_caller(
+            intent_core::Caller::Agent {
+                agent_id: parent.clone(),
+            },
+            mgr.services.agent_retire_child_op(
+                ws.clone(),
+                parent.clone(),
+                child.clone(),
+                Some("cleanup".to_string()),
+            ),
+        )
+        .await
+        .expect("retireChild after turn finished must succeed");
+        assert_eq!(retired["success"], serde_json::json!(true));
+        assert!(mgr.is_retired_fenced(&child));
+        assert!(
+            matches!(
+                mgr.try_begin_outcome(&child, &ws, false).await,
+                TryBeginOutcome::ReapClaimed
+            ),
+            "retired child must refuse subsequent turn admissions"
         );
     }
 

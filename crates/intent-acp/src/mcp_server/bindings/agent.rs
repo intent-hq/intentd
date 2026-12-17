@@ -238,8 +238,14 @@ pub(crate) const PRELUDE: &str = r"
             host({ method: 'agent.reportBlocker', args: { reason } }),
         resolveBlocker: (reason) =>
             host({ method: 'agent.resolveBlocker', args: { reason } }),
-        retire: (reason) =>
-            host({ method: 'agent.retire', args: { reason } }),
+        retire: (reason, ...extra) =>
+            extra.length > 0
+                ? Promise.reject(new Error('cannot retire: ws.agent.retire(reason?) takes at most one optional reason string and only retires the calling agent itself (not a target agent ID). To retire a finished/idle sub-agent, use ws.agent.retireChild(agentId, reason?) (or ws.agent.stop(agentId, { reason? }) to force-stop and retire a running one; use ws.agent.delete(agentId) only to remove it).'))
+                : host({ method: 'agent.retire', args: { reason } }),
+        retireChild: (agentId, reason, ...extra) =>
+            extra.length > 0
+                ? Promise.reject(new Error('cannot retireChild: ws.agent.retireChild(agentId, reason?) takes at most two arguments (agentId and an optional reason string).'))
+                : host({ method: 'agent.retireChild', args: { agentId, reason } }),
     };
 ";
 
@@ -263,7 +269,7 @@ pub(crate) const ATTENTION_PRELUDE_SEGMENT: &str = "        requestDiscussion: (
 /// The `ws.agent.retire` installer lines inside [`PRELUDE`], removed when
 /// `agentFeatures.peerAgents` is explicitly off (a unit test guards that
 /// this segment still matches the prelude verbatim).
-pub(crate) const RETIRE_PRELUDE_SEGMENT: &str = "        retire: (reason) =>\n            host({ method: 'agent.retire', args: { reason } }),\n";
+pub(crate) const RETIRE_PRELUDE_SEGMENT: &str = "        retire: (reason, ...extra) =>\n            extra.length > 0\n                ? Promise.reject(new Error('cannot retire: ws.agent.retire(reason?) takes at most one optional reason string and only retires the calling agent itself (not a target agent ID). To retire a finished/idle sub-agent, use ws.agent.retireChild(agentId, reason?) (or ws.agent.stop(agentId, { reason? }) to force-stop and retire a running one; use ws.agent.delete(agentId) only to remove it).'))\n                : host({ method: 'agent.retire', args: { reason } }),\n";
 
 /// Feature-aware `ws.agent` prelude: with `agentFeatures.attentionRequests`
 /// off the attention-request and recovery installers are omitted, and with
@@ -346,6 +352,7 @@ async fn dispatch_inner(
             Ok(merge_ok(v))
         }
         "retire" => retire(api, ws, caller, args).await,
+        "retireChild" => retire_child(api, ws, caller, args).await,
         "stop" => end_descendant(api, ws, caller, args, false).await,
         "delete" => end_descendant(api, ws, caller, args, true).await,
         other => Err(format!("host: unknown method `agent.{other}`")),
@@ -1978,6 +1985,26 @@ async fn request_attention(
     Ok(merge_ok(v))
 }
 
+fn looks_like_agent_id(trimmed: &str) -> bool {
+    trimmed
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("agent-"))
+        && trimmed
+            .get(6..)
+            .is_some_and(|rest| uuid::Uuid::parse_str(rest).is_ok())
+}
+
+fn retire_agent_id_reason_error(reason: &str) -> String {
+    format!(
+        "cannot retire: reason \"{reason}\" looks like an agent ID. \
+         ws.agent.retire(reason?) only retires the calling agent itself \
+         (its argument is a reason string, not a target agent ID). \
+         To retire a finished/idle sub-agent, use ws.agent.retireChild(agentId, reason?) \
+         (or ws.agent.stop(agentId, {{ reason? }}) to force-stop and retire a running one; \
+         use ws.agent.delete(agentId) only to remove it)."
+    )
+}
+
 /// `ws.agent.retire`: SOFT-retire the CALLER's own agent session (no target
 /// argument; always self-scoped — callers can never retire other agents).
 /// Sets `retiredAt` via the `agent_retire` service op: the session row and
@@ -2007,7 +2034,13 @@ async fn retire(
     args: &Value,
 ) -> Result<Value, String> {
     let caller = caller.ok_or_else(|| "retire requires an agent caller identity".to_string())?;
-    let reason = opt_str(args, "reason");
+    check_options(args, "ws.agent.retire", &["reason"])?;
+    let reason = opt_str_strict(args, "reason")?;
+    if let Some(trimmed) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if looks_like_agent_id(trimmed) || trimmed == caller.as_str() {
+            return Err(retire_agent_id_reason_error(trimmed));
+        }
+    }
     tracing::info!(
         agent = %caller,
         workspace = %ws,
@@ -2024,6 +2057,46 @@ async fn retire(
     let mut out = merge_ok(v);
     if let Some(obj) = out.as_object_mut() {
         obj.insert("agentId".to_string(), json!(caller.as_str()));
+        obj.insert("retired".to_string(), json!(true));
+        if let Some(r) = reason {
+            obj.insert("reason".to_string(), json!(r));
+        }
+    }
+    Ok(out)
+}
+
+/// `ws.agent.retireChild(agentId, reason?)`: SOFT-retire one of the caller's
+/// finished/idle sub-agents (direct or deeper) and its settled descendants,
+/// preserving transcripts. Refused for self, non-descendants, or while the
+/// target or any descendant is currently running a turn (points to
+/// `ws.agent.stop` for running sub-agents). Available regardless of
+/// `agentFeatures.peerAgents`.
+async fn retire_child(
+    api: &Arc<dyn WorkspaceApi>,
+    ws: &WorkspaceId,
+    caller: Option<&AgentId>,
+    args: &Value,
+) -> Result<Value, String> {
+    let caller =
+        caller.ok_or_else(|| "agent.retireChild is only available to agents".to_string())?;
+    check_options(args, "ws.agent.retireChild", &["agentId", "reason"])?;
+    let target = req_str(args, "agentId").map_err(|_| "agentId is required".to_string())?;
+    if target.trim().is_empty() {
+        return Err("agentId is required".to_string());
+    }
+    let reason = opt_str_strict(args, "reason")?;
+    let v = api
+        .agent_retire_child(
+            ws.clone(),
+            caller.clone(),
+            AgentId::from(target.as_str()),
+            reason.clone(),
+        )
+        .await
+        .map_err(map_err)?;
+    let mut out = merge_ok(v);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("agentId".to_string(), json!(target));
         obj.insert("retired".to_string(), json!(true));
         if let Some(r) = reason {
             obj.insert("reason".to_string(), json!(r));

@@ -1092,6 +1092,1007 @@ async fn agent_self_retire_stays_guarded_after_user_retires() {
     assert_last_top_level_refusal(&err);
 }
 
+async fn self_retire_with_reason(
+    svc: &Services,
+    ws: &WorkspaceId,
+    id: &AgentId,
+    reason: Option<&str>,
+) -> intent_core::Result<serde_json::Value> {
+    intent_core::with_caller(
+        intent_core::Caller::Agent {
+            agent_id: id.clone(),
+        },
+        svc.agent_retire_op(id.clone(), Some(ws.clone()), reason.map(str::to_string)),
+    )
+    .await
+}
+
+#[track_caller]
+fn assert_agent_id_reason_refusal(err: &Error) {
+    assert!(
+        matches!(err, Error::InvalidParams(_)),
+        "expected InvalidParams, got {err:?}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ws.agent.retire"),
+        "error should explain ws.agent.retire semantics, got: {msg}"
+    );
+    assert!(
+        msg.contains("ws.agent.retireChild"),
+        "error should recommend ws.agent.retireChild, got: {msg}"
+    );
+    assert!(
+        msg.contains("calling agent") || msg.contains("self-retire"),
+        "error should explain self-retire only, got: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn agent_self_retire_rejects_uuid_agent_id_reason() {
+    let (_t, svc, ws, bus) = setup_with_bus().await;
+    let lead = create_agent(&svc, &ws, "Lead").await;
+    let _peer = create_agent(&svc, &ws, "Peer").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    link_child(&svc, &ws, &child, &lead, AgentStatus::RuntimeIdle).await;
+
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        event_types: vec![AGENT_RETIRED.to_string()],
+        ..Default::default()
+    });
+
+    for bad_reason in [
+        child.0.clone(),
+        format!("  {}  ", child.0.to_uppercase()),
+        "agent-082cf248-ce32-4a6e-aeb8-92513d49ec2c".to_string(),
+        lead.0.clone(),
+    ] {
+        let err = self_retire_with_reason(&svc, &ws, &lead, Some(&bad_reason))
+            .await
+            .expect_err("agent-ID reason must be rejected");
+        assert_agent_id_reason_refusal(&err);
+    }
+
+    let lead_session = svc
+        .store()
+        .get_agent_session_summary(&lead)
+        .await
+        .expect("lead session");
+    assert!(
+        lead_session.retired_at.is_none(),
+        "lead must remain active after rejected retire"
+    );
+
+    let no_event = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(200)),
+        sub.recv(),
+    )
+    .await;
+    assert!(
+        no_event.is_err(),
+        "rejected retire must not emit agent:retired"
+    );
+}
+
+#[tokio::test]
+async fn agent_self_retire_rejects_existing_custom_agent_id_reason() {
+    let (_t, svc, ws, bus) = setup_with_bus().await;
+    let lead = create_agent(&svc, &ws, "Lead").await;
+    let _peer = create_agent(&svc, &ws, "Peer").await;
+
+    // Seed custom/non-UUID agent IDs in the same workspace (one active, one retired).
+    let mut template = svc
+        .store()
+        .get_agent_session_with_transcript(&lead)
+        .await
+        .expect("template");
+    let custom_active = AgentId::from("worker-custom-active");
+    template.id = custom_active.clone();
+    template.parent_agent_id = Some(lead.clone());
+    svc.store()
+        .insert_agent_session(&template)
+        .await
+        .expect("insert custom active");
+
+    let custom_retired = AgentId::from("worker-custom-retired");
+    template.id = custom_retired.clone();
+    svc.store()
+        .insert_agent_session(&template)
+        .await
+        .expect("insert custom retired");
+    svc.agent_retire_op(custom_retired.clone(), Some(ws.clone()), None)
+        .await
+        .expect("retire custom child");
+
+    // Seed a custom ID in a DIFFERENT workspace (should not block self-retire here).
+    let other_ws = WorkspaceId::new();
+    svc.store()
+        .insert_workspace(&workspace(&other_ws))
+        .await
+        .expect("other ws");
+    let mut other_session = svc
+        .store()
+        .get_agent_session_with_transcript(&lead)
+        .await
+        .expect("other template");
+    other_session.id = AgentId::from("worker-other-workspace");
+    other_session.workspace_id = other_ws;
+    svc.store()
+        .insert_agent_session(&other_session)
+        .await
+        .expect("insert other ws agent");
+
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        event_types: vec![AGENT_RETIRED.to_string()],
+        ..Default::default()
+    });
+
+    for bad_reason in [
+        custom_active.0.as_str(),
+        "  worker-custom-active  ",
+        custom_retired.0.as_str(),
+    ] {
+        let err = self_retire_with_reason(&svc, &ws, &lead, Some(bad_reason))
+            .await
+            .expect_err("existing workspace agent ID must be rejected as reason");
+        assert_agent_id_reason_refusal(&err);
+    }
+
+    let lead_session = svc
+        .store()
+        .get_agent_session_summary(&lead)
+        .await
+        .expect("lead session");
+    assert!(
+        lead_session.retired_at.is_none(),
+        "lead must remain active after rejected retire"
+    );
+
+    let no_event = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(200)),
+        sub.recv(),
+    )
+    .await;
+    assert!(
+        no_event.is_err(),
+        "rejected retire must not emit agent:retired"
+    );
+
+    // A non-UUID string that only matches an agent in another workspace is allowed.
+    let ok = self_retire_with_reason(&svc, &ws, &lead, Some("worker-other-workspace"))
+        .await
+        .expect("non-UUID string from another workspace is not a same-workspace agent ID");
+    assert_eq!(ok["success"], json!(true));
+}
+
+#[tokio::test]
+async fn agent_self_retire_allows_normal_reasons() {
+    let (_t, svc, ws) = setup().await;
+    let _keeper = create_agent(&svc, &ws, "Keeper").await;
+
+    for reason in [
+        Some("done"),
+        Some("housekeeping"),
+        None,
+        Some("handing off after agent-082cf248-ce32-4a6e-aeb8-92513d49ec2c finished"),
+    ] {
+        let agent = create_agent(&svc, &ws, "Worker").await;
+        let res = self_retire_with_reason(&svc, &ws, &agent, reason)
+            .await
+            .expect("normal self-retire reason must succeed");
+        assert_eq!(res["success"], json!(true));
+    }
+}
+
+#[tokio::test]
+async fn user_retire_allows_agent_id_reason() {
+    let (_t, svc, ws) = setup().await;
+    let first = create_agent(&svc, &ws, "First").await;
+    let second = create_agent(&svc, &ws, "Second").await;
+
+    let res = intent_core::with_caller(
+        intent_core::Caller::Wire {
+            principal_id: intent_core::PrincipalId::new(),
+            host_role: intent_core::HostRole::Owner,
+        },
+        svc.agent_retire_op(first.clone(), Some(ws.clone()), Some(second.0.clone())),
+    )
+    .await
+    .expect("wire user retire must remain unaffected");
+    assert_eq!(res["success"], json!(true));
+
+    let s = svc
+        .store()
+        .get_agent_session_summary(&first)
+        .await
+        .expect("first session");
+    assert!(s.retired_at.is_some());
+}
+
+#[tokio::test]
+async fn ws_agent_retire_mcp_rejects_child_id_and_extra_args_without_retiring_caller() {
+    let (_t, svc, ws) = setup().await;
+    let lead = create_agent(&svc, &ws, "Lead").await;
+    let _peer = create_agent(&svc, &ws, "Peer").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    link_child(&svc, &ws, &child, &lead, AgentStatus::RuntimeIdle).await;
+
+    let mut custom = svc
+        .store()
+        .get_agent_session_with_transcript(&child)
+        .await
+        .expect("child");
+    custom.id = AgentId::from("custom-child-mcp");
+    svc.store()
+        .insert_agent_session(&custom)
+        .await
+        .expect("insert custom child");
+
+    let api: Arc<dyn WorkspaceApi> = Arc::new(svc.clone());
+    let srv = WorkspaceMcpServer::new(api, ws.clone()).with_caller_agent_id(Some(lead.clone()));
+
+    let call_js = |code: String| {
+        let srv = &srv;
+        async move {
+            srv.handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_api",
+                    "arguments": { "code": code, "summary": "test retire guard" }
+                }
+            }))
+            .await
+            .expect("jsonrpc response")
+        }
+    };
+
+    for code in [
+        format!("return await ws.agent.retire('{}');", child.0),
+        format!("return await ws.agent.retire('{}', 'done');", child.0),
+        "return await ws.agent.retire('done', 'extra');".to_string(),
+        "return await ws.agent.retire('custom-child-mcp');".to_string(),
+        format!(
+            "return await ws.agent.retire({{ agentId: '{}' }});",
+            child.0
+        ),
+    ] {
+        let resp = call_js(code.clone()).await;
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(true),
+            "expected error for `{code}`, got: {resp}"
+        );
+    }
+
+    // Caller must still be active and unretired.
+    let lead_session = svc
+        .store()
+        .get_agent_session_summary(&lead)
+        .await
+        .expect("lead session");
+    assert!(lead_session.retired_at.is_none());
+
+    // Normal self-retire succeeds.
+    let ok = call_js("return await ws.agent.retire('done');".to_string()).await;
+    assert_eq!(ok["result"]["isError"], json!(false), "got: {ok}");
+    let lead_session = svc
+        .store()
+        .get_agent_session_summary(&lead)
+        .await
+        .expect("lead session after retire");
+    assert!(lead_session.retired_at.is_some());
+}
+
+async fn retire_child_as(
+    svc: &Services,
+    ws: &WorkspaceId,
+    caller: &AgentId,
+    target: &AgentId,
+    reason: Option<&str>,
+) -> intent_core::Result<serde_json::Value> {
+    intent_core::with_caller(
+        intent_core::Caller::Agent {
+            agent_id: caller.clone(),
+        },
+        svc.agent_retire_child_op(
+            ws.clone(),
+            caller.clone(),
+            target.clone(),
+            reason.map(str::to_string),
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn agent_retire_child_retires_idle_direct_child_and_is_idempotent() {
+    let (_t, svc, ws, bus) = setup_with_bus().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    link_child(&svc, &ws, &child, &parent, AgentStatus::RuntimeIdle).await;
+
+    // Seed a transcript message on child to verify transcripts survive retirement.
+    let transcript_content = json!([{ "type": "text", "text": "child finished cleanly" }]);
+    svc.store()
+        .append_agent_message(&child, "assistant", &transcript_content, &now_iso())
+        .await
+        .expect("append child transcript");
+
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        event_types: vec![AGENT_RETIRED.to_string()],
+        ..Default::default()
+    });
+
+    let res = retire_child_as(&svc, &ws, &parent, &child, Some("finished cleanup"))
+        .await
+        .expect("retiring idle direct child must succeed");
+    assert_eq!(res["success"], json!(true));
+    let retired_at = res["retiredAt"].as_str().expect("retiredAt").to_string();
+
+    let batch = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        sub.recv(),
+    )
+    .await
+    .expect("recv timed out")
+    .expect("subscription closed");
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].event_type, AGENT_RETIRED);
+    assert_eq!(batch[0].data["agentId"].as_str(), Some(child.0.as_str()));
+    assert_eq!(batch[0].data["reason"].as_str(), Some("finished cleanup"));
+
+    // Parent stays active; child is retired with transcript intact.
+    let parent_after = svc
+        .store()
+        .get_agent_session_summary(&parent)
+        .await
+        .expect("parent");
+    assert!(parent_after.retired_at.is_none());
+    let child_after = svc
+        .store()
+        .get_agent_session_with_transcript(&child)
+        .await
+        .expect("child after");
+    assert_eq!(child_after.retired_at.as_deref(), Some(retired_at.as_str()));
+    assert_eq!(child_after.messages.len(), 1);
+    assert_eq!(
+        child_after.messages[0].content[0]["text"],
+        json!("child finished cleanly")
+    );
+
+    // Re-retiring an already-retired child is idempotent.
+    let again = retire_child_as(&svc, &ws, &parent, &child, Some("duplicate"))
+        .await
+        .expect("idempotent re-retire must succeed");
+    assert_eq!(again["success"], json!(true));
+    assert_eq!(again["alreadyRetired"], json!(true));
+    assert_eq!(again["retiredAt"].as_str(), Some(retired_at.as_str()));
+}
+
+#[tokio::test]
+async fn agent_retire_child_retires_idle_deeper_descendant_and_cascades_settled_subtree() {
+    let (_t, svc, ws) = setup().await;
+    let root = create_agent(&svc, &ws, "Root").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    let grandchild_a = create_agent(&svc, &ws, "GrandchildA").await;
+    let grandchild_b = create_agent(&svc, &ws, "GrandchildB").await;
+    link_child(&svc, &ws, &child, &root, AgentStatus::RuntimeIdle).await;
+    link_child(&svc, &ws, &grandchild_a, &child, AgentStatus::RuntimeIdle).await;
+    link_child(&svc, &ws, &grandchild_b, &child, AgentStatus::RuntimeIdle).await;
+
+    // Root can retire an idle deeper descendant directly without retiring its parent.
+    let res = retire_child_as(&svc, &ws, &root, &grandchild_a, Some("done"))
+        .await
+        .expect("retiring idle grandchild must succeed");
+    assert_eq!(res["success"], json!(true));
+    assert!(svc
+        .store()
+        .get_agent_session_summary(&grandchild_a)
+        .await
+        .unwrap()
+        .retired_at
+        .is_some());
+    assert!(svc
+        .store()
+        .get_agent_session_summary(&child)
+        .await
+        .unwrap()
+        .retired_at
+        .is_none());
+
+    // Retiring child cascades to its settled remaining descendant (grandchild_b).
+    let res = retire_child_as(&svc, &ws, &root, &child, Some("subtree done"))
+        .await
+        .expect("retiring idle child with settled grandchild must succeed");
+    assert_eq!(res["success"], json!(true));
+    assert!(svc
+        .store()
+        .get_agent_session_summary(&child)
+        .await
+        .unwrap()
+        .retired_at
+        .is_some());
+    assert!(svc
+        .store()
+        .get_agent_session_summary(&grandchild_b)
+        .await
+        .unwrap()
+        .retired_at
+        .is_some());
+    assert!(svc
+        .store()
+        .get_agent_session_summary(&root)
+        .await
+        .unwrap()
+        .retired_at
+        .is_none());
+}
+
+#[tokio::test]
+async fn agent_retire_child_refuses_running_child_and_running_grandchild() {
+    let (_t, svc, ws, bus) = setup_with_bus().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let running_child = create_agent(&svc, &ws, "RunningChild").await;
+    link_child(&svc, &ws, &running_child, &parent, AgentStatus::Active).await;
+
+    let idle_child = create_agent(&svc, &ws, "IdleChild").await;
+    let running_grandchild = create_agent(&svc, &ws, "RunningGrandchild").await;
+    link_child(&svc, &ws, &idle_child, &parent, AgentStatus::RuntimeIdle).await;
+    link_child(
+        &svc,
+        &ws,
+        &running_grandchild,
+        &idle_child,
+        AgentStatus::Pending,
+    )
+    .await;
+
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        event_types: vec![AGENT_RETIRED.to_string()],
+        ..Default::default()
+    });
+
+    // Running child itself is refused.
+    let err = retire_child_as(&svc, &ws, &parent, &running_child, Some("too early"))
+        .await
+        .expect_err("running child must be refused");
+    assert!(matches!(err, Error::InvalidParams(_)), "got {err:?}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("RunningChild") && msg.contains(&running_child.0),
+        "must name running child: {msg}"
+    );
+    assert!(
+        msg.contains("ws.agent.stop"),
+        "must point to ws.agent.stop: {msg}"
+    );
+
+    // Idle child with a running grandchild is refused; neither is retired.
+    let err = retire_child_as(&svc, &ws, &parent, &idle_child, Some("too early"))
+        .await
+        .expect_err("child with running grandchild must be refused");
+    assert!(matches!(err, Error::InvalidParams(_)), "got {err:?}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("RunningGrandchild") && msg.contains(&running_grandchild.0),
+        "must name running grandchild: {msg}"
+    );
+    assert!(
+        msg.contains("ws.agent.stop"),
+        "must point to ws.agent.stop: {msg}"
+    );
+
+    for id in [&parent, &running_child, &idle_child, &running_grandchild] {
+        assert!(
+            svc.store()
+                .get_agent_session_summary(id)
+                .await
+                .unwrap()
+                .retired_at
+                .is_none(),
+            "{id} must not be retired on refusal"
+        );
+    }
+    let no_event = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(200)),
+        sub.recv(),
+    )
+    .await;
+    assert!(no_event.is_err(), "refused retireChild must not emit");
+}
+
+#[tokio::test]
+async fn agent_retire_child_refuses_self_sibling_parent_and_unrelated_agents() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let peer = create_agent(&svc, &ws, "Peer").await;
+    let child_a = create_agent(&svc, &ws, "ChildA").await;
+    let child_b = create_agent(&svc, &ws, "ChildB").await;
+    link_child(&svc, &ws, &child_a, &parent, AgentStatus::RuntimeIdle).await;
+    link_child(&svc, &ws, &child_b, &parent, AgentStatus::RuntimeIdle).await;
+
+    // Self
+    let err = retire_child_as(&svc, &ws, &parent, &parent, None)
+        .await
+        .expect_err("self retireChild must be refused");
+    assert!(matches!(err, Error::InvalidParams(_)), "got {err:?}");
+    assert!(err.to_string().contains("ws.agent.retire"));
+
+    // Sibling
+    let err = retire_child_as(&svc, &ws, &child_a, &child_b, None)
+        .await
+        .expect_err("sibling retireChild must be refused");
+    assert!(matches!(err, Error::InvalidParams(_)), "got {err:?}");
+    assert!(err.to_string().contains("not one of your sub-agents"));
+
+    // Parent
+    let err = retire_child_as(&svc, &ws, &child_a, &parent, None)
+        .await
+        .expect_err("retiring own parent must be refused");
+    assert!(matches!(err, Error::InvalidParams(_)), "got {err:?}");
+    assert!(err.to_string().contains("not one of your sub-agents"));
+
+    // Unrelated peer
+    let err = retire_child_as(&svc, &ws, &parent, &peer, None)
+        .await
+        .expect_err("retiring unrelated peer must be refused");
+    assert!(matches!(err, Error::InvalidParams(_)), "got {err:?}");
+    assert!(err.to_string().contains("not one of your sub-agents"));
+
+    // Missing agent
+    let err = retire_child_as(
+        &svc,
+        &ws,
+        &parent,
+        &AgentId::from("agent-00000000-0000-0000-0000-00000missing"),
+        None,
+    )
+    .await
+    .expect_err("missing target must be NotFound");
+    assert!(matches!(err, Error::NotFound(_)), "got {err:?}");
+
+    for id in [&parent, &peer, &child_a, &child_b] {
+        assert!(svc
+            .store()
+            .get_agent_session_summary(id)
+            .await
+            .unwrap()
+            .retired_at
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn ws_agent_retire_child_mcp_works_even_with_peer_agents_off() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    link_child(&svc, &ws, &child, &parent, AgentStatus::RuntimeIdle).await;
+
+    let api: Arc<dyn WorkspaceApi> = Arc::new(svc.clone());
+    let srv = WorkspaceMcpServer::new(api, ws.clone())
+        .with_agent_features(intent_core::settings_file::AgentFeaturesSettings {
+            peer_agents: false,
+            ..Default::default()
+        })
+        .with_caller_agent_id(Some(parent.clone()));
+
+    let call_js = |code: String| {
+        let srv = &srv;
+        async move {
+            srv.handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_api",
+                    "arguments": { "code": code, "summary": "test retireChild" }
+                }
+            }))
+            .await
+            .expect("jsonrpc response")
+        }
+    };
+
+    // With peerAgents = false, ws.agent.retire is absent but ws.agent.retireChild is installed.
+    let probe = call_js(
+        "return { retire: typeof ws.agent.retire, retireChild: typeof ws.agent.retireChild };"
+            .to_string(),
+    )
+    .await;
+    assert_eq!(probe["result"]["isError"], json!(false), "probe: {probe}");
+    let probe_text = probe["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        probe_text.contains("retire: undefined") && probe_text.contains("retireChild: function"),
+        "expected retire undefined and retireChild function, got: {probe_text}"
+    );
+
+    // Extra positional argument (>2) is rejected.
+    let extra = call_js(format!(
+        "return await ws.agent.retireChild('{}', 'done', 'extra');",
+        child.0
+    ))
+    .await;
+    assert_eq!(extra["result"]["isError"], json!(true), "extra: {extra}");
+
+    // Valid call soft-retires the idle child and leaves parent active.
+    let ok = call_js(format!(
+        "return await ws.agent.retireChild('{}', 'cleanup');",
+        child.0
+    ))
+    .await;
+    assert_eq!(ok["result"]["isError"], json!(false), "ok: {ok}");
+    let ok_text = ok["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(ok_text.contains(&child.0), "got: {ok_text}");
+    assert!(ok_text.contains("retired: true"), "got: {ok_text}");
+    assert!(ok_text.contains("reason: cleanup"), "got: {ok_text}");
+
+    assert!(svc
+        .store()
+        .get_agent_session_summary(&child)
+        .await
+        .unwrap()
+        .retired_at
+        .is_some());
+    assert!(svc
+        .store()
+        .get_agent_session_summary(&parent)
+        .await
+        .unwrap()
+        .retired_at
+        .is_none());
+
+    // Idempotent second call reports alreadyRetired: true.
+    let again = call_js(format!("return await ws.agent.retireChild('{}');", child.0)).await;
+    assert_eq!(again["result"]["isError"], json!(false), "again: {again}");
+    let again_text = again["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        again_text.contains("alreadyRetired: true"),
+        "got: {again_text}"
+    );
+}
+
+#[tokio::test]
+async fn agent_retire_child_refuses_live_busy_or_queued_ready_child_and_descendant() {
+    let (_t, svc, ws, bus) = setup_with_bus().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let busy_child = create_agent(&svc, &ws, "BusyChild").await;
+    let idle_child = create_agent(&svc, &ws, "IdleChild").await;
+    let busy_grandchild = create_agent(&svc, &ws, "BusyGrandchild").await;
+    let queued_child = create_agent(&svc, &ws, "QueuedChild").await;
+    let completed_child = create_agent(&svc, &ws, "CompletedChild").await;
+
+    link_child(&svc, &ws, &busy_child, &parent, AgentStatus::RuntimeIdle).await;
+    link_child(&svc, &ws, &idle_child, &parent, AgentStatus::RuntimeIdle).await;
+    link_child(
+        &svc,
+        &ws,
+        &busy_grandchild,
+        &idle_child,
+        AgentStatus::RuntimeIdle,
+    )
+    .await;
+    link_child(&svc, &ws, &queued_child, &parent, AgentStatus::RuntimeIdle).await;
+    link_child(&svc, &ws, &completed_child, &parent, AgentStatus::Completed).await;
+
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        event_types: vec![AGENT_RETIRED.to_string()],
+        ..Default::default()
+    });
+
+    // Live runtime busy even when persisted status is RuntimeIdle must be refused.
+    svc.set_test_busy(&busy_child, true);
+    let err = retire_child_as(&svc, &ws, &parent, &busy_child, Some("cleanup"))
+        .await
+        .expect_err("live busy RuntimeIdle child must be refused");
+    assert!(
+        matches!(err, Error::InvalidParams(ref msg) if msg.contains(&busy_child.0) && msg.contains("ws.agent.stop")),
+        "expected InvalidParams pointing to ws.agent.stop, got: {err:?}"
+    );
+    assert!(svc
+        .store()
+        .get_agent_session_summary(&busy_child)
+        .await
+        .unwrap()
+        .retired_at
+        .is_none());
+
+    // Live runtime busy descendant under an idle child must also refuse.
+    svc.set_test_busy(&busy_grandchild, true);
+    let err = retire_child_as(&svc, &ws, &parent, &idle_child, Some("cleanup"))
+        .await
+        .expect_err("idle child with live busy grandchild must be refused");
+    assert!(
+        matches!(err, Error::InvalidParams(ref msg) if msg.contains(&busy_grandchild.0) && msg.contains("ws.agent.stop")),
+        "expected InvalidParams naming busy grandchild, got: {err:?}"
+    );
+    assert!(svc
+        .store()
+        .get_agent_session_summary(&idle_child)
+        .await
+        .unwrap()
+        .retired_at
+        .is_none());
+    assert!(svc
+        .store()
+        .get_agent_session_summary(&busy_grandchild)
+        .await
+        .unwrap()
+        .retired_at
+        .is_none());
+
+    // Queued ready-to-send message on a non-terminal RuntimeIdle child must refuse.
+    svc.enqueue_message_with_id(
+        &queued_child,
+        None,
+        "wake up".to_string(),
+        None,
+        None,
+        None,
+        None,
+        false,
+        intent_core::MessageOrigin::Automatic,
+    );
+    assert!(svc.has_ready_to_send(&queued_child));
+    let err = retire_child_as(&svc, &ws, &parent, &queued_child, Some("cleanup"))
+        .await
+        .expect_err("RuntimeIdle child with queued ready-to-send wake must be refused");
+    assert!(
+        matches!(err, Error::InvalidParams(ref msg) if msg.contains(&queued_child.0) && msg.contains("ws.agent.stop")),
+        "expected InvalidParams for queued ready child, got: {err:?}"
+    );
+    assert!(svc
+        .store()
+        .get_agent_session_summary(&queued_child)
+        .await
+        .unwrap()
+        .retired_at
+        .is_none());
+
+    // No retirement event was emitted for any refused call.
+    assert!(
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(80)),
+            sub.recv()
+        )
+        .await
+        .is_err(),
+        "no agent:retired event should fire on refused retireChild calls"
+    );
+
+    // Terminal Completed child with a leftover queued message and no active
+    // runtime is not spuriously blocked.
+    svc.enqueue_message_with_id(
+        &completed_child,
+        None,
+        "stale wake".to_string(),
+        None,
+        None,
+        None,
+        None,
+        false,
+        intent_core::MessageOrigin::Automatic,
+    );
+    let ok = retire_child_as(&svc, &ws, &parent, &completed_child, Some("done"))
+        .await
+        .expect("terminal Completed child with no active runtime must retire cleanly");
+    assert_eq!(ok["success"], json!(true));
+    assert!(svc
+        .store()
+        .get_agent_session_summary(&completed_child)
+        .await
+        .unwrap()
+        .retired_at
+        .is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_retire_child_refuses_target_that_starts_between_initial_read_and_retire_mark() {
+    let (_t, svc, ws, bus) = setup_with_bus().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child_store_race = create_agent(&svc, &ws, "ChildStoreRace").await;
+    let child_busy_race = create_agent(&svc, &ws, "ChildBusyRace").await;
+    link_child(
+        &svc,
+        &ws,
+        &child_store_race,
+        &parent,
+        AgentStatus::RuntimeIdle,
+    )
+    .await;
+    link_child(
+        &svc,
+        &ws,
+        &child_busy_race,
+        &parent,
+        AgentStatus::RuntimeIdle,
+    )
+    .await;
+
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        event_types: vec![AGENT_RETIRED.to_string()],
+        ..Default::default()
+    });
+
+    // Race A: target transitions to Active in the store AFTER retireChild's
+    // initial read and ancestry/descendant checks, right before the mark write.
+    let park_a = crate::lifecycle_fence::park_lifecycle_step_for_test(
+        crate::lifecycle_fence::steps::RETIRE_BEFORE_MARK,
+        child_store_race.as_str(),
+    );
+    let task_a = {
+        let (svc, ws, parent, child) = (
+            svc.clone(),
+            ws.clone(),
+            parent.clone(),
+            child_store_race.clone(),
+        );
+        tokio::spawn(
+            async move { retire_child_as(&svc, &ws, &parent, &child, Some("cleanup")).await },
+        )
+    };
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        park_a.wait_reached(),
+    )
+    .await
+    .expect("retireChild should reach RETIRE_BEFORE_MARK");
+    link_child(&svc, &ws, &child_store_race, &parent, AgentStatus::Active).await;
+    park_a.release();
+    let res_a = task_a.await.expect("task_a join");
+    assert!(
+        matches!(res_a, Err(Error::InvalidParams(ref msg)) if msg.contains(&child_store_race.0) && msg.contains("ws.agent.stop")),
+        "expected refusal when target became Active mid-retire, got: {res_a:?}"
+    );
+    let after_a = svc
+        .store()
+        .get_agent_session_summary(&child_store_race)
+        .await
+        .unwrap();
+    assert!(after_a.retired_at.is_none());
+    assert_eq!(after_a.status, AgentStatus::Active);
+
+    // Race B: target becomes live-busy (persisted status still RuntimeIdle)
+    // while retireChild is parked right before the mark write.
+    let park_b = crate::lifecycle_fence::park_lifecycle_step_for_test(
+        crate::lifecycle_fence::steps::RETIRE_BEFORE_MARK,
+        child_busy_race.as_str(),
+    );
+    let task_b = {
+        let (svc, ws, parent, child) = (
+            svc.clone(),
+            ws.clone(),
+            parent.clone(),
+            child_busy_race.clone(),
+        );
+        tokio::spawn(
+            async move { retire_child_as(&svc, &ws, &parent, &child, Some("cleanup")).await },
+        )
+    };
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        park_b.wait_reached(),
+    )
+    .await
+    .expect("retireChild should reach RETIRE_BEFORE_MARK for busy race");
+    svc.set_test_busy(&child_busy_race, true);
+    park_b.release();
+    let res_b = task_b.await.expect("task_b join");
+    assert!(
+        matches!(res_b, Err(Error::InvalidParams(ref msg)) if msg.contains(&child_busy_race.0) && msg.contains("ws.agent.stop")),
+        "expected refusal when target became live-busy mid-retire, got: {res_b:?}"
+    );
+    assert!(svc
+        .store()
+        .get_agent_session_summary(&child_busy_race)
+        .await
+        .unwrap()
+        .retired_at
+        .is_none());
+
+    assert!(
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(80)),
+            sub.recv()
+        )
+        .await
+        .is_err(),
+        "no agent:retired event should fire when mid-retire race refuses"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_retire_child_already_retired_retry_refuses_if_restored_and_active_before_gate() {
+    let (_t, svc, ws, bus) = setup_with_bus().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    link_child(&svc, &ws, &child, &parent, AgentStatus::RuntimeIdle).await;
+
+    // Retire the child first so the next retireChild sees `retired_at.is_some()`
+    // on its initial unlocked snapshot.
+    let first = retire_child_as(&svc, &ws, &parent, &child, Some("initial"))
+        .await
+        .expect("initial retireChild must succeed");
+    let first_retired_at = first["retiredAt"].as_str().expect("retiredAt").to_string();
+
+    // Still-retired retry stays idempotent.
+    let idem = retire_child_as(&svc, &ws, &parent, &child, Some("still retired"))
+        .await
+        .expect("idempotent retry while still retired must succeed");
+    assert_eq!(idem["success"], json!(true));
+    assert_eq!(idem["alreadyRetired"], json!(true));
+    assert_eq!(idem["retiredAt"].as_str(), Some(first_retired_at.as_str()));
+
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        event_types: vec![AGENT_RETIRED.to_string()],
+        ..Default::default()
+    });
+
+    // Hold the child's retirement gate so a concurrent retireChild reads the
+    // stale retired snapshot, enters the already-retired branch, and blocks
+    // waiting to acquire the retirement gate. Capture the baseline strong count
+    // after acquiring `held` (`gate` + `held`'s owned guard Arc) so waiting for
+    // `handle_count() > baseline` proves `pending` has already passed the
+    // initial retired-snapshot branch and reached `agent_retire_op_with_mode`.
+    let gate = svc.agent_retirement_gates.for_agent(&child);
+    let held = gate.lock().await.unwrap();
+    let baseline = gate.handle_count();
+    let pending = {
+        let (svc, ws, parent, child) = (svc.clone(), ws.clone(), parent.clone(), child.clone());
+        tokio::spawn(async move {
+            retire_child_as(&svc, &ws, &parent, &child, Some("stale retry")).await
+        })
+    };
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            while gate.handle_count() <= baseline {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await
+    .expect("retireChild retry should queue behind the retirement gate");
+
+    // Simulate a user restoring the child and starting a turn before the
+    // queued retireChild retry acquires the gate.
+    let restored_ts = now_iso();
+    svc.store()
+        .set_agent_session_retired_at(&ws, &child, None, &restored_ts)
+        .await
+        .expect("restore child in store");
+    link_child(&svc, &ws, &child, &parent, AgentStatus::Active).await;
+    drop(held);
+
+    let res = pending.await.expect("pending retireChild join");
+    assert!(
+        matches!(res, Err(Error::InvalidParams(ref msg)) if msg.contains(&child.0) && msg.contains("ws.agent.stop")),
+        "expected idle-only refusal after restore + active turn, got: {res:?}"
+    );
+
+    let after = svc
+        .store()
+        .get_agent_session_summary(&child)
+        .await
+        .expect("child after");
+    assert!(
+        after.retired_at.is_none(),
+        "restored active child must remain unretired"
+    );
+    assert_eq!(after.status, AgentStatus::Active);
+    assert!(
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(80)),
+            sub.recv()
+        )
+        .await
+        .is_err(),
+        "no agent:retired event should fire when restored active child is refused"
+    );
+}
+
 /// A user retire of a top-level agent waits on the workspace gate, so it
 /// cannot slip past an agent self-retire that already counted it as the
 /// remaining active top-level agent.
