@@ -148,7 +148,7 @@ mod tests {
         settle().await;
         assert_eq!(ready.state(), NatsState::Disconnected);
         // A blip shorter than the grace keeps the process ready.
-        tokio::time::advance(NATS_UNREADY_GRACE - Duration::from_millis(1)).await;
+        tokio::time::advance(NATS_UNREADY_GRACE.saturating_sub(Duration::from_millis(1))).await;
         assert!(!ready.unready().await);
         tx.send_replace(true);
         settle().await;
