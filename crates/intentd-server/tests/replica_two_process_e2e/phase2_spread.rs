@@ -29,8 +29,8 @@
 //!   NATS outage, and recovery, against real servers.
 //! - (5) `p6_e_invite_and_tunnel_reach_the_holder`: `/invite` and `/tunnel`
 //!   go to the tenant holder in spread mode, before and after a hand-off.
-//! - `p6_f_forwarded_call_past_the_60s_deadline`: records what a client sees
-//!   when a forwarded call runs longer than the fixed 60 s deadline.
+//! - `p6_f_forwarded_call_past_the_60s_deadline`: records (does not assert)
+//!   what a client sees when a forwarded call runs longer than 60 s.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -60,7 +60,6 @@ const NOTE_EVENTS: &[&str] = &["note:*"];
 /// the call was sent (P0 §13.4).
 const HOLDER_CHANGED: &str = "holder-changed";
 const HOLDER_UNAVAILABLE: &str = "holder-unavailable";
-const FORWARD_TIMEOUT: &str = "forward-timeout";
 /// The replica closes a channel client with `1001` `"holder changed"`; the
 /// router relays every upstream `1001` with its own reason.
 const ROUTED_HOLDER_CHANGED: &str = "tenant holder changed";
@@ -1547,7 +1546,8 @@ async fn p6_e_invite_and_tunnel_reach_the_holder() {
 }
 
 // ---------------------------------------------------------------------------
-// Record: a forwarded call past the fixed 60 s deadline.
+// Record: a forwarded call running past the fixed 60 s forward deadline
+// (finding; per-method deadlines are P6-fix2). Asserts no timeout.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p6_f_forwarded_call_past_the_60s_deadline() {
@@ -1578,15 +1578,12 @@ async fn p6_f_forwarded_call_past_the_60s_deadline() {
     .await
     .expect("the socket stays open past the deadline");
     let after = started.elapsed();
-    let data = error_data(&reply, "host.exec past 60 s").clone();
-    assert_eq!(data["code"], FORWARD_TIMEOUT, "{reply}");
-    assert_eq!(
-        data["outcome"], "unknown",
-        "sent, so the outcome is unknown: {reply}"
-    );
+    // Record only (coordinator decision): what the client gets is reported,
+    // not asserted, so this passes before and after per-method deadlines.
+    // Today: `-32603 { code: "forward-timeout", outcome: "unknown" }` at 60 s.
     assert!(
-        after >= Duration::from_secs(59),
-        "deadline is 60 s: {after:?}"
+        reply.get("result").is_some() || reply.get("error").is_some(),
+        "a JSON-RPC reply: {reply}"
     );
     // Does the holder still finish the command the client gave up on?
     let deadline = StdInstant::now() + Duration::from_secs(20);
@@ -1595,8 +1592,9 @@ async fn p6_f_forwarded_call_past_the_60s_deadline() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let holder_finished = marker_lines(&done) > 0;
-    // The socket still works.
+    // The socket still works, and the command ran once.
     client.ok("settings.update", json!({ "changes": [] })).await;
+    assert_eq!(marker_lines(&marker), 1, "the long call ran exactly once");
     report(
         "p6_f_forwarded_call_past_the_60s_deadline",
         &json!({
