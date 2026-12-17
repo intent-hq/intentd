@@ -7206,10 +7206,12 @@ async fn node_runner_cancel_with_wedged_provider_stdin_does_not_block_stop_ack()
     use intent_core::node_link::StopOutcome;
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
-    struct KillOnDrop(u32);
+    struct KillOnDrop(Option<u32>);
     impl Drop for KillOnDrop {
         fn drop(&mut self) {
-            let _ = kill(Pid::from_raw(self.0.cast_signed()), Signal::SIGKILL);
+            if let Some(pid) = self.0 {
+                let _ = kill(Pid::from_raw(pid.cast_signed()), Signal::SIGKILL);
+            }
         }
     }
     let Some(h) = harness(1, &[]) else { return };
@@ -7227,7 +7229,7 @@ async fn node_runner_cancel_with_wedged_provider_stdin_does_not_block_stop_ack()
         let ready = agent.ready.borrow().clone().expect("provider ready");
         (pid, ready)
     };
-    let _cleanup = KillOnDrop(pid);
+    let mut cleanup = KillOnDrop(Some(pid));
 
     // Freeze the provider process so its stdin pipe fills and backs up the
     // bounded `writer_tx` channel in `Connection`.
@@ -7254,4 +7256,142 @@ async fn node_runner_cancel_with_wedged_provider_stdin_does_not_block_stop_ack()
         .await
         .expect("StopWait timed out after cancel on wedged provider");
     assert_eq!(outcome, Some(StopOutcome::Stopped));
+    cleanup.0 = None;
+}
+
+/// Regression (#11649 / PR #4539 review): the detached async `session/cancel`
+/// fallback when `writer_tx` is full must not fire when the agent is idle or
+/// after `busy` transitions (including a fast `true -> false -> true` flip to
+/// a new turn), while still delivering `session/cancel` if the same turn stays
+/// busy when stdin drains.
+#[tokio::test]
+async fn node_runner_cancel_fallback_is_scoped_to_active_turn() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    async fn wedge(conn: &Connection) {
+        let pad = json!({ "pad": "x".repeat(256) });
+        for _ in 0..1024 {
+            match conn.try_notify_if_room("test/pad", &pad) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => panic!("unexpected notify error while wedging duplex stdin: {error}"),
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("failed to wedge duplex writer queue");
+    }
+
+    async fn drain_until(
+        lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+        conn: &Arc<Connection>,
+        sentinel: &str,
+    ) -> Vec<String> {
+        let send_conn = Arc::clone(conn);
+        let sentinel_method = sentinel.to_owned();
+        let sender = tokio::spawn(async move {
+            send_conn
+                .notify(&sentinel_method, json!({}))
+                .await
+                .expect("send sentinel");
+        });
+        let mut seen = Vec::new();
+        tokio::time::timeout(wait(), async {
+            while let Some(line) = lines.next_line().await.expect("read duplex line") {
+                let is_sentinel = line.contains(sentinel);
+                seen.push(line);
+                if is_sentinel {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out draining duplex stdin to sentinel");
+        sender.await.expect("sentinel task");
+        seen
+    }
+
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("cancel-turn-scope");
+    h.runner.launch(launch(&id.0)).await;
+    wait_for(&h.runner, "started", started(&id.0)).await;
+
+    let agent = lock(&h.runner.inner.state)
+        .agents
+        .get(&id)
+        .expect("agent running")
+        .clone();
+
+    let (stdin_client, stdin_server) = tokio::io::duplex(64);
+    let (_stdout_server, stdout_client) = tokio::io::duplex(64);
+    let conn = Arc::new(Connection::new(
+        stdin_client,
+        stdout_client,
+        None,
+        ConnectionHooks::default(),
+    ));
+    *lock(&agent.cancel_ready_override) = Some(Arc::new(Ready {
+        connection: Arc::clone(&conn),
+        session_id: "sess-test".to_owned(),
+        steer_method: None,
+    }));
+    let mut lines = BufReader::new(stdin_server).lines();
+
+    // 1. Agent is idle (`busy == false`): full writer queue skips detached cancel.
+    wedge(&conn).await;
+    h.runner.cancel(&id);
+    let seen = drain_until(&mut lines, &conn, "test/sentinel-idle").await;
+    assert!(
+        !seen.iter().any(|line| line.contains("session/cancel")),
+        "idle cancel must not queue detached session/cancel"
+    );
+
+    // 2. Agent is busy during cancel, then transitions `true -> false -> true`
+    //    (turn ends and a new turn begins) before stdin drains: detached cancel
+    //    must abort and not cancel the new turn.
+    wedge(&conn).await;
+    agent.turn.send_modify(|state| {
+        state.busy = true;
+        state.cancelled = false;
+    });
+    h.runner.cancel(&id);
+    agent.turn.send_modify(|state| {
+        state.busy = false;
+        state.cancelled = false;
+    });
+    agent.turn.send_modify(|state| {
+        state.busy = true;
+        state.cancelled = false;
+    });
+    tokio::task::yield_now().await;
+    let seen = drain_until(&mut lines, &conn, "test/sentinel-flipped").await;
+    assert!(
+        !seen.iter().any(|line| line.contains("session/cancel")),
+        "stale detached cancel must abort when turn state transitions"
+    );
+
+    // 3. Agent stays busy while stdin drains: detached cancel IS delivered.
+    wedge(&conn).await;
+    h.runner.cancel(&id);
+    let delivered = tokio::time::timeout(wait(), async {
+        while let Some(line) = lines.next_line().await.expect("read duplex line") {
+            if line.contains("session/cancel") {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("timed out waiting for active-turn detached session/cancel");
+    assert!(
+        delivered,
+        "active-turn detached cancel must be delivered once stdin drains"
+    );
+
+    agent.turn.send_modify(|state| {
+        state.busy = false;
+        state.cancelled = false;
+    });
+    *lock(&agent.cancel_ready_override) = None;
+    drop(agent);
+    h.runner.shutdown().await;
 }

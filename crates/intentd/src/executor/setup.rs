@@ -557,7 +557,28 @@ pub(super) enum Ran {
 
 /// Bound on listing untracked paths after a setup run was stopped, so a slow
 /// `git ls-files` scan cannot stall `StopAck`.
-const STOP_UNTRACKED_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time the post-setup `untracked` scan may run once `stop` has
+/// arrived before being aborted so plain `Stop -> StopAck` stays bounded.
+pub(super) const STOP_UNTRACKED_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn bounded_untracked<F>(
+    scan: F,
+    timeout: Duration,
+    context: &str,
+) -> Option<Vec<(Option<usize>, Vec<String>)>>
+where
+    F: std::future::Future<Output = Vec<(Option<usize>, Vec<String>)>>,
+{
+    if let Ok(after) = tokio::time::timeout(timeout, scan).await {
+        Some(after)
+    } else {
+        tracing::warn!(
+            context,
+            "node: untracked scan during stop timed out; skipping excludes"
+        );
+        None
+    }
+}
 
 /// Run the setup script in the agent's checkout, in its own process group,
 /// bounded by its timeout. `started_at` is the journaled `setupStarted`.
@@ -568,6 +589,33 @@ pub(super) async fn run(
     started_at: String,
     stop: &mut oneshot::Receiver<()>,
 ) -> Ran {
+    run_with(
+        pty,
+        run,
+        output,
+        started_at,
+        stop,
+        STOP_UNTRACKED_TIMEOUT,
+        |worktree, pins| Box::pin(async move { untracked(&worktree, &pins).await }),
+    )
+    .await
+}
+
+async fn run_with<F>(
+    pty: &PtyHost,
+    run: SetupRun<'_>,
+    output: &Arc<SetupOutput>,
+    started_at: String,
+    stop: &mut oneshot::Receiver<()>,
+    stop_untracked_timeout: Duration,
+    mut scan_untracked: F,
+) -> Ran
+where
+    F: FnMut(
+        PathBuf,
+        Vec<SubmodulePin>,
+    ) -> intent_core::BoxFuture<'static, Vec<(Option<usize>, Vec<String>)>>,
+{
     let dir = agent_dir(run.worktree);
     let excludes = excludes_dir(run.worktree);
     // A retry runs while the agent works: a file it creates meanwhile is
@@ -578,7 +626,7 @@ pub(super) async fn run(
     } else {
         let _ = std::fs::remove_dir_all(&excludes);
         let before = tokio::select! {
-            listed = untracked(run.worktree, run.pins) => listed,
+            listed = scan_untracked(run.worktree.to_path_buf(), run.pins.to_vec()) => listed,
             _ = &mut *stop => return Ran::Stopped,
         };
         match serde_json::to_vec(&before) {
@@ -599,24 +647,28 @@ pub(super) async fn run(
         "setup-{}.sh",
         intent_core::node_link::LinkId::new_v4()
     ));
-    let ran = spawn_and_wait(pty, &run, &script, output, started_at, stop).await;
+    let mut ran = spawn_and_wait(pty, &run, &script, output, started_at, stop).await;
     let _ = std::fs::remove_file(&script);
     output.finish();
     if let Some(before) = before {
         let after = if matches!(ran, Ran::Stopped) {
-            if let Ok(after) =
-                tokio::time::timeout(STOP_UNTRACKED_TIMEOUT, untracked(run.worktree, run.pins))
-                    .await
-            {
-                Some(after)
-            } else {
-                tracing::warn!(
-                    "node: untracked scan after stopped setup timed out; skipping excludes"
-                );
-                None
-            }
+            bounded_untracked(
+                scan_untracked(run.worktree.to_path_buf(), run.pins.to_vec()),
+                stop_untracked_timeout,
+                "after stopped setup",
+            )
+            .await
         } else {
-            Some(untracked(run.worktree, run.pins).await)
+            let scan = scan_untracked(run.worktree.to_path_buf(), run.pins.to_vec());
+            tokio::pin!(scan);
+            tokio::select! {
+                biased;
+                _ = &mut *stop => {
+                    ran = Ran::Stopped;
+                    bounded_untracked(scan, stop_untracked_timeout, "interrupted by stop").await
+                }
+                after = &mut scan => Some(after),
+            }
         };
         if let Some(after) = after {
             write_excludes(run.worktree, &excludes, &before, after);
@@ -1221,5 +1273,109 @@ mod tests {
         assert_eq!(escape_pattern("a*b?[c]"), "a\\*b\\?\\[c]");
         assert_eq!(escape_pattern("#x!"), "\\#x\\!");
         assert_eq!(escape_pattern("trail  "), "trail\\ \\ ");
+    }
+
+    /// Regression (#11649): `Stop` arriving after the setup process finishes
+    /// normally must still interrupt and bound the post-setup `untracked` scan,
+    /// dropping the scan future (which kills `git ls-files`) and returning
+    /// `Ran::Stopped` promptly.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_during_post_setup_untracked_scan_aborts_and_returns_stopped() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let work = repo(root.path());
+        let tmp = root.path().join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let command = SetupCommand {
+            script: "exit 0\n".to_owned(),
+            branch_name: "b".to_owned(),
+            source_branch: "main".to_owned(),
+            timeout_secs: Some(5),
+        };
+        let pty = PtyHost::new();
+        let output = SetupOutput::new(intent_core::AgentId::from("a1"), HeadLink::default());
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let (post_scan_tx, post_scan_rx) = oneshot::channel();
+        let post_scan_tx = Arc::new(Mutex::new(Some(post_scan_tx)));
+        let scan_dropped = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let setup_fut = run_with(
+            &pty,
+            SetupRun {
+                command: &command,
+                worktree: &work,
+                tmp: &tmp,
+                main_checkout: &work,
+                pins: &[],
+                retry: false,
+            },
+            &output,
+            intent_core::now_iso(),
+            &mut stop_rx,
+            Duration::from_millis(50),
+            {
+                let post_scan_tx = Arc::clone(&post_scan_tx);
+                let scan_dropped = Arc::clone(&scan_dropped);
+                let calls = Arc::clone(&calls);
+                move |_worktree, _pins| {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        Box::pin(async { Vec::new() })
+                    } else {
+                        let post_scan_tx = Arc::clone(&post_scan_tx);
+                        let scan_dropped = Arc::clone(&scan_dropped);
+                        Box::pin(async move {
+                            let _drop_guard = DropFlag(scan_dropped);
+                            let tx = lock(&post_scan_tx).take();
+                            if let Some(tx) = tx {
+                                let _ = tx.send(());
+                            }
+                            std::future::pending().await
+                        })
+                    }
+                }
+            },
+        );
+        tokio::pin!(setup_fut);
+
+        // Wait until the setup script exited normally and the post-setup scan started.
+        let mut post_scan_rx = post_scan_rx;
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            async {
+                tokio::select! {
+                    _ = &mut setup_fut => panic!("setup finished before post-setup scan started"),
+                    res = &mut post_scan_rx => res.expect("post-setup scan signal dropped"),
+                }
+            },
+        )
+        .await
+        .expect("timed out waiting for post-setup untracked scan");
+
+        // Send Stop while the post-setup scan is hung; run_with must bound and
+        // abort it rather than stalling indefinitely.
+        let _ = stop_tx.send(());
+        let ran = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            &mut setup_fut,
+        )
+        .await
+        .expect("setup::run hung past stop_untracked_timeout after Stop");
+        assert!(matches!(ran, Ran::Stopped), "expected Ran::Stopped");
+        assert!(
+            scan_dropped.load(Ordering::SeqCst),
+            "post-setup untracked scan future was not dropped on timeout"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

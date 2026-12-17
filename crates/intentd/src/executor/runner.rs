@@ -145,7 +145,8 @@ const _: () = assert!(
     SHUTDOWN_WAIT.as_secs() + 10 <= intentd_sitter::supervisor::DEFAULT_KILL_TIMEOUT.as_secs()
 );
 // Worst-case sequential phases of a plain `Stop -> StopAck` stay well below
-// head's 90s `Tuning::stop_wait` budget (intent-hq/intent#11649).
+// head's 90s `Tuning::stop_wait` budget (intent-hq/intent#11649): both when
+// stopping a running provider and when stopping during initial setup.
 const _: () = assert!(
     MARKED_SCAN_TIMEOUT.as_secs()
         + 2 // intent_acp::descendant_sweep PS_SNAPSHOT_TIMEOUT
@@ -153,6 +154,13 @@ const _: () = assert!(
         + KILL_WAIT.as_secs()
         + 1 // intent_acp::descendant_sweep SWEEP_TERM_GRACE (500ms rounded up)
         + SETUP_CLOSE_TIMEOUT.as_secs()
+        + PLAIN_EXIT_PUSH_TIMEOUT.as_secs()
+        + EXIT_JOURNAL_DRAIN_TIMEOUT.as_secs()
+        < 60
+);
+const _: () = assert!(
+    super::scripts::REAP_WAIT.as_secs()
+        + super::setup::STOP_UNTRACKED_TIMEOUT.as_secs()
         + PLAIN_EXIT_PUSH_TIMEOUT.as_secs()
         + EXIT_JOURNAL_DRAIN_TIMEOUT.as_secs()
         < 60
@@ -1115,6 +1123,8 @@ struct Agent {
     steer_handoffs: Mutex<SteerHandoffs>,
     #[cfg(test)]
     steer_write_pause: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
+    #[cfg(test)]
+    cancel_ready_override: Mutex<Option<Arc<Ready>>>,
 }
 
 #[derive(Clone)]
@@ -2807,6 +2817,8 @@ impl Runner {
             steer_handoffs: Mutex::new(SteerHandoffs::default()),
             #[cfg(test)]
             steer_write_pause: Mutex::new(None),
+            #[cfg(test)]
+            cancel_ready_override: Mutex::new(None),
             forge_setup: Mutex::new(ForgeSetup::default()),
             forge,
             forge_fetch,
@@ -3868,7 +3880,15 @@ impl Runner {
                 Some(status) if status.state == setup::Recorded::Running => {
                     // A retry adds no excludes; the agent's files are its own.
                     if !status.retry {
-                        setup::exclude_interrupted(cwd, &agent.submodules).await;
+                        tokio::select! {
+                            () = setup::exclude_interrupted(cwd, &agent.submodules) => {}
+                            _ = &mut *stop => {
+                                return Settled {
+                                    stopped: true,
+                                    ..Settled::default()
+                                };
+                            }
+                        }
                     }
                     status.interrupted()
                 }
@@ -5666,26 +5686,49 @@ impl Runner {
     pub(super) fn cancel(&self, agent_id: &AgentId) {
         let agent = lock(&self.inner.state).agents.get(agent_id).cloned();
         let Some(agent) = agent else { return };
+        let mut was_busy = false;
+        let mut cancel_seq = 0;
         agent.turn.send_modify(|state| {
             state.cancels += 1;
+            cancel_seq = state.cancels;
+            was_busy = state.busy;
             if state.busy {
                 state.cancelled = true;
             }
         });
+        let mut turn = agent.turn.subscribe();
+        let current = *turn.borrow_and_update();
+        let still_this_turn =
+            was_busy && current.busy && current.cancelled && current.cancels == cancel_seq;
         // Revoke the open turn's write fence before queuing `session/cancel`,
         // so any armed concurrent-prompt steer that has not reached stdin yet
         // is withheld instead of starting work after Stop.
         lock(&agent.steer_handoffs).revoke_cancel_fence();
+        #[cfg(test)]
+        let ready = lock(&agent.cancel_ready_override)
+            .clone()
+            .or_else(|| agent.ready.borrow().clone());
+        #[cfg(not(test))]
         let ready = agent.ready.borrow().clone();
         if let Some(ready) = ready {
             match intent_acp::session::try_cancel(&ready.connection, &ready.session_id) {
                 Ok(true) => {}
                 Ok(false) => {
+                    if !still_this_turn {
+                        tracing::debug!(
+                            agent = %agent_id,
+                            "node: provider stdin queue full during idle cancel; skipping async cancel"
+                        );
+                        return;
+                    }
                     // The provider's bounded stdin writer queue is full (for
                     // example, a wedged provider stopped reading stdin). Never
                     // hold `link_gate` or stall `serve_link` waiting for room,
                     // or a subsequent `LinkFrame::Stop` cannot be admitted to
-                    // kill the wedged process.
+                    // kill the wedged process. Bound the fallback to this turn:
+                    // any `turn` transition (turn end, a new turn starting, or
+                    // a newer cancel) aborts delivery so a stale session-scoped
+                    // cancel cannot hit a subsequent turn.
                     let agent_id = agent_id.clone();
                     let redactor = agent.redactor.clone();
                     tracing::warn!(
@@ -5694,23 +5737,30 @@ impl Runner {
                     );
                     // caller-binding: allow — bounded async cancel delivery when provider stdin queue is full
                     tokio::spawn(async move {
-                        match tokio::time::timeout(
-                            CANCEL_NOTIFY_TIMEOUT,
-                            intent_acp::session::cancel(&ready.connection, &ready.session_id),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {}
-                            Ok(Err(error)) => {
-                                let error = redactor.text(error.to_string());
-                                tracing::info!(agent = %agent_id, %error, "node: async cancel was not delivered");
-                            }
-                            Err(_) => {
-                                tracing::warn!(
+                        tokio::select! {
+                            biased;
+                            _ = turn.changed() => {
+                                tracing::debug!(
                                     agent = %agent_id,
-                                    timeout_ms = duration_ms(CANCEL_NOTIFY_TIMEOUT),
-                                    "node: timed out delivering cancel to wedged provider stdin"
+                                    "node: turn state changed before async cancel could be queued; dropping stale cancel"
                                 );
+                            }
+                            result = tokio::time::timeout(
+                                CANCEL_NOTIFY_TIMEOUT,
+                                intent_acp::session::cancel(&ready.connection, &ready.session_id),
+                            ) => match result {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    let error = redactor.text(error.to_string());
+                                    tracing::info!(agent = %agent_id, %error, "node: async cancel was not delivered");
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        agent = %agent_id,
+                                        timeout_ms = duration_ms(CANCEL_NOTIFY_TIMEOUT),
+                                        "node: timed out delivering cancel to wedged provider stdin"
+                                    );
+                                }
                             }
                         }
                     });
