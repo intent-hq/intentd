@@ -444,3 +444,236 @@ async fn register_rejects_invalid_inputs() {
         Err(Error::InvalidParams(_))
     ));
 }
+
+/// P5: spread mode lists every live, protocol-compatible process with its
+/// NATS and forwarding state; an expired row (a crashed process's stale
+/// `nats_healthy = true`) and an incompatible one are never listed, and the
+/// `/ready` predicate only counts other live, healthy processes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_server_processes_report_nats_and_forwarding_and_skip_expired_rows() {
+    use intent_store::postgres::{
+        live_server_processes, other_nats_healthy_process_exists,
+        register_server_process_advertising, set_server_process_nats_healthy, ServerProcessAdvert,
+    };
+
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    let advert = |nats_healthy, forwarding| ServerProcessAdvert {
+        nats_healthy,
+        forwarding,
+    };
+    let reg_a = register_server_process_advertising(
+        &db.app,
+        "srv-a",
+        "10.0.0.1:1",
+        ROUTER_PROTOCOL_VERSION,
+        "c",
+        LONG,
+        advert(true, true),
+    )
+    .await
+    .unwrap();
+    // Older code: the column defaults (healthy, no forwarding).
+    register_server_process(
+        &db.app,
+        "srv-b",
+        "10.0.0.2:1",
+        ROUTER_PROTOCOL_VERSION,
+        "c",
+        LONG,
+    )
+    .await
+    .unwrap();
+    register_server_process_advertising(
+        &db.app,
+        "srv-v2",
+        "10.0.0.3:1",
+        ROUTER_PROTOCOL_VERSION + 1,
+        "c",
+        LONG,
+        advert(true, true),
+    )
+    .await
+    .unwrap();
+    register_server_process_advertising(
+        &db.app,
+        "srv-crashed",
+        "10.0.0.4:1",
+        ROUTER_PROTOCOL_VERSION,
+        "c",
+        SHORT_TTL,
+        advert(true, true),
+    )
+    .await
+    .unwrap();
+    wait_for_process_expiry(&db.admin, "srv-crashed").await;
+
+    let listed = live_server_processes(&db.app, ROUTER_PROTOCOL_VERSION)
+        .await
+        .unwrap();
+    let summary: Vec<(&str, bool, bool)> = listed
+        .iter()
+        .map(|c| (c.info.instance_id.as_str(), c.nats_healthy, c.forwarding))
+        .collect();
+    assert_eq!(summary, [("srv-a", true, true), ("srv-b", true, false)]);
+
+    // srv-a loses NATS: listed unhealthy; srv-a's /ready predicate sees
+    // healthy srv-b, srv-b's sees no other healthy process.
+    assert!(set_server_process_nats_healthy(&db.app, &reg_a, false)
+        .await
+        .unwrap());
+    let listed = live_server_processes(&db.app, ROUTER_PROTOCOL_VERSION)
+        .await
+        .unwrap();
+    assert!(!listed[0].nats_healthy);
+    assert!(
+        other_nats_healthy_process_exists(&db.app, "srv-a", ROUTER_PROTOCOL_VERSION)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !other_nats_healthy_process_exists(&db.app, "srv-b", ROUTER_PROTOCOL_VERSION)
+            .await
+            .unwrap(),
+        "an unhealthy, an incompatible and an expired process do not count"
+    );
+
+    // A re-registration replaces both flags.
+    register_server_process(
+        &db.app,
+        "srv-a",
+        "10.0.0.1:1",
+        ROUTER_PROTOCOL_VERSION,
+        "c",
+        LONG,
+    )
+    .await
+    .unwrap();
+    let listed = live_server_processes(&db.app, ROUTER_PROTOCOL_VERSION)
+        .await
+        .unwrap();
+    assert_eq!(
+        (listed[0].nats_healthy, listed[0].forwarding),
+        (true, false)
+    );
+    assert!(
+        !set_server_process_nats_healthy(&db.app, &reg_a, false)
+            .await
+            .unwrap(),
+        "a superseded registration cannot write the new row's state"
+    );
+}
+
+/// P5: the keeper records each NATS transition at once (not only on the
+/// next heartbeat) and advertises forwarding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeper_records_nats_transitions_at_once() {
+    use intent_store::postgres::live_server_processes;
+
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let keeper = ServerProcessKeeper::register_and_spawn_with_health(
+        db.app.clone(),
+        "srv-k",
+        "10.0.0.9:1",
+        ROUTER_PROTOCOL_VERSION,
+        "c",
+        LONG,
+        // A heartbeat far beyond the test: only transitions write.
+        Duration::from_secs(300),
+        true,
+        Some(rx),
+    )
+    .await
+    .unwrap();
+    let state = || async {
+        let listed = live_server_processes(&db.app, ROUTER_PROTOCOL_VERSION)
+            .await
+            .unwrap();
+        (listed[0].nats_healthy, listed[0].forwarding)
+    };
+    assert_eq!(
+        state().await,
+        (false, true),
+        "registered with the link's state"
+    );
+    for want in [true, false, true] {
+        tx.send_replace(want);
+        tokio::time::timeout(test_timeout(Duration::from_secs(10)), async {
+            while state().await.0 != want {
+                // timing-guard: poll interval while the keeper records the transition
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("keeper records nats_healthy={want}"));
+    }
+    assert!(keeper.deregister().await.unwrap());
+}
+
+/// P5: once the NATS link is gone (its sender dropped), heartbeats keep
+/// recording its last state instead of reporting it healthy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeper_keeps_the_last_nats_state_after_the_link_closes() {
+    use intent_store::postgres::live_server_processes;
+
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    let (tx, rx) = tokio::sync::watch::channel(true);
+    let keeper = ServerProcessKeeper::register_and_spawn_with_health(
+        db.app.clone(),
+        "srv-closed",
+        "10.0.0.10:1",
+        ROUTER_PROTOCOL_VERSION,
+        "c",
+        LONG,
+        Duration::from_millis(100),
+        false,
+        Some(rx),
+    )
+    .await
+    .unwrap();
+    let healthy = || async {
+        live_server_processes(&db.app, ROUTER_PROTOCOL_VERSION)
+            .await
+            .unwrap()[0]
+            .nats_healthy
+    };
+    let expires_ms = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (extract(epoch FROM expires_at) * 1000)::bigint FROM server_process \
+             WHERE instance_id = 'srv-closed'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap()
+    };
+    tx.send_replace(false);
+    tokio::time::timeout(test_timeout(Duration::from_secs(10)), async {
+        while healthy().await {
+            // timing-guard: poll interval while the keeper records the transition
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("keeper records the disconnect");
+    drop(tx);
+    // Two heartbeats after the link closed.
+    for _ in 0..2 {
+        let before = expires_ms().await;
+        tokio::time::timeout(test_timeout(Duration::from_secs(10)), async {
+            while expires_ms().await <= before {
+                // timing-guard: poll interval while the heartbeat renews the row
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("heartbeat renews the row");
+    }
+    assert!(!healthy().await, "a closed link keeps its last state");
+    assert!(keeper.deregister().await.unwrap());
+}

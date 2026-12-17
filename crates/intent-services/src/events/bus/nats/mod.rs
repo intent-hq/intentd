@@ -304,6 +304,13 @@ impl NatsLink {
     fn is_connected(&self) -> bool {
         *self.connected.borrow()
     }
+
+    /// The link's connection state, updated on every connect and disconnect
+    /// (for `server_process.nats_healthy` and `GET /ready`).
+    #[must_use]
+    pub fn connection_state(&self) -> watch::Receiver<bool> {
+        self.connected.clone()
+    }
 }
 
 fn on_event(event: &async_nats::Event, fabrics: &Arc<Fabrics>, state: &watch::Sender<bool>) {

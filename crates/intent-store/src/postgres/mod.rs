@@ -70,9 +70,12 @@ pub(crate) use notes::PgNoteWriteTx;
 pub use secrets::{SecretKeyring, TenantSecretStore, SECRET_KEY_LEN};
 pub use server_process::{
     deregister_server_process, incompatible_server_processes, live_lease_holder_process,
-    live_server_process, live_tenant_holder_process, ping_pool, register_server_process,
-    renew_server_process, ServerProcessInfo, ServerProcessKeeper, ServerProcessRegistration,
-    PROCESS_HEARTBEAT_INTERVAL, PROCESS_HEARTBEAT_TTL, ROUTER_PROTOCOL_VERSION,
+    live_server_process, live_server_processes, live_tenant_holder_process,
+    other_nats_healthy_process_exists, ping_pool, register_server_process,
+    register_server_process_advertising, renew_server_process, renew_server_process_with_health,
+    set_server_process_nats_healthy, ServerProcessAdvert, ServerProcessCandidate,
+    ServerProcessInfo, ServerProcessKeeper, ServerProcessRegistration, PROCESS_HEARTBEAT_INTERVAL,
+    PROCESS_HEARTBEAT_TTL, ROUTER_PROTOCOL_VERSION,
 };
 pub use tenant_config::{ConfigWrite, StoredConfig, TenantConfigStore};
 pub use tenant_tls_cert::{

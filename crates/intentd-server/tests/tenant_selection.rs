@@ -1232,6 +1232,195 @@ async fn default_single_tenant_setup_keeps_working_unchanged() {
     listener.stop().await;
 }
 
+/// GET `path` on the listener's public port and return (status line, body).
+async fn https_get(port: u16, path: &str) -> (String, Value) {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert { provider }))
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    tls.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    tls.read_to_string(&mut resp).await.unwrap();
+    let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+    (
+        head.lines().next().unwrap().to_owned(),
+        serde_json::from_str(body).unwrap(),
+    )
+}
+
+/// P5 §7.2: a process (here a replica: no tenant lease) whose NATS link has
+/// been down for the grace fails `GET /ready` only while another process
+/// reports NATS healthy; during a
+/// cluster-wide outage it stays ready (never blackholes). `GET /health`
+/// reports the link at once.
+#[tokio::test]
+async fn nats_loss_fails_ready_only_while_another_process_is_nats_healthy() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use intentd_server::nats_ready::{NatsReadiness, OtherHealthyProbe};
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = MultiTenantListener::start(multi_config(
+        dir.path(),
+        None,
+        None,
+        Some(DEFAULT_TENANT),
+        None,
+    ))
+    .await
+    .unwrap();
+    let (svc, bus, rev) = sqlite_tenant(dir.path(), DEFAULT_TENANT).await;
+    let conn = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: DEFAULT_TENANT,
+            services: &svc,
+            bus: &bus,
+            reverse: rev,
+            connections: &conn,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+    let port = listener.ws_port();
+
+    // Without NATS: ready, and /health says so.
+    let (status, body) = https_get(port, "/health").await;
+    assert!(status.contains("200"), "{status}");
+    assert_eq!(body["nats"], json!("not_used"));
+
+    let (link_tx, link_rx) = tokio::sync::watch::channel(true);
+    let other_healthy = Arc::new(AtomicBool::new(true));
+    let probe: OtherHealthyProbe = {
+        let flag = other_healthy.clone();
+        Arc::new(move || {
+            let v = flag.load(Ordering::SeqCst);
+            Box::pin(async move { v })
+        })
+    };
+    // A zero grace: the debounce itself is unit-tested in nats_ready.
+    listener.set_nats_readiness(NatsReadiness::new(
+        link_rx,
+        std::time::Duration::ZERO,
+        probe,
+    ));
+    let (status, body) = https_get(port, "/ready").await;
+    assert!(status.contains("200"), "{status}");
+    assert_eq!(body["status"], json!("ready"));
+    assert_eq!(
+        https_get(port, "/health").await.1["nats"],
+        json!("connected")
+    );
+
+    // NATS lost on this process while another is healthy: 503.
+    link_tx.send_replace(false);
+    let (status, body) = https_get(port, "/ready").await;
+    assert!(status.contains("503"), "{status}");
+    assert_eq!(
+        body,
+        json!({ "status": "degraded", "nats": "disconnected" })
+    );
+    assert_eq!(
+        https_get(port, "/health").await.1["nats"],
+        json!("disconnected")
+    );
+
+    // Cluster-wide outage: stays ready, /health still reports the loss.
+    other_healthy.store(false, Ordering::SeqCst);
+    assert!(https_get(port, "/ready").await.0.contains("200"));
+    assert_eq!(
+        https_get(port, "/health").await.1["nats"],
+        json!("disconnected")
+    );
+
+    // Recovery.
+    other_healthy.store(true, Ordering::SeqCst);
+    link_tx.send_replace(true);
+    assert!(https_get(port, "/ready").await.0.contains("200"));
+
+    listener.stop().await;
+}
+
+/// P5 §7.2: the NATS `/ready` 503 never applies to a process holding a
+/// tenant lease (the holder serves its tenants without NATS; today's
+/// holder-sticky routing sends every client there). Once the lease is lost
+/// (fence fired), the rule applies again.
+#[tokio::test]
+async fn nats_loss_never_makes_a_tenant_lease_holder_unready() {
+    use intent_core::tenant_fence::TenantFence;
+    use intentd_server::nats_ready::{NatsReadiness, OtherHealthyProbe};
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = MultiTenantListener::start(multi_config(
+        dir.path(),
+        None,
+        None,
+        Some(DEFAULT_TENANT),
+        None,
+    ))
+    .await
+    .unwrap();
+    let (svc, bus, rev) = sqlite_tenant(dir.path(), DEFAULT_TENANT).await;
+    let conn = ClientConnections::default();
+    let fence = TenantFence::new();
+    listener
+        .mount_tenant_with_fence(
+            TenantMount {
+                tenant: DEFAULT_TENANT,
+                services: &svc,
+                bus: &bus,
+                reverse: rev,
+                connections: &conn,
+                router_fingerprint: None,
+            },
+            Some(fence.clone()),
+        )
+        .await
+        .unwrap();
+    let port = listener.ws_port();
+
+    // NATS down past the grace while another process reports it healthy.
+    let (_link_tx, link_rx) = tokio::sync::watch::channel(false);
+    let probe: OtherHealthyProbe = Arc::new(|| Box::pin(async { true }));
+    listener.set_nats_readiness(NatsReadiness::new(
+        link_rx,
+        std::time::Duration::ZERO,
+        probe,
+    ));
+
+    let (status, body) = https_get(port, "/ready").await;
+    assert!(
+        status.contains("200"),
+        "the lease holder stays ready: {status}"
+    );
+    assert_eq!(body["status"], json!("ready"));
+    assert_eq!(
+        https_get(port, "/health").await.1["nats"],
+        json!("disconnected")
+    );
+
+    // Lease lost: the process is no longer a holder, so the rule applies.
+    assert!(fence.fire("lease lost"));
+    let (status, body) = https_get(port, "/ready").await;
+    assert!(status.contains("503"), "{status}");
+    assert_eq!(
+        body,
+        json!({ "status": "degraded", "nats": "disconnected" })
+    );
+
+    listener.stop().await;
+}
+
 /// Regression test for standalone `INTENTD_SERVER_PUBLIC_HOSTS` without
 /// `INTENTD_SERVER_PUBLIC_DOMAIN`: dialing the advertised public hostname
 /// routes to the default tenant instead of returning 421.

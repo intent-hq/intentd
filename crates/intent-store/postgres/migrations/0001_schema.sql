@@ -1874,6 +1874,18 @@ CREATE TABLE IF NOT EXISTS tenant_config (
 -- the tenant shard and `instance_id -> server_process` here in two separate
 -- single-shard queries (never a cross-shard JOIN). Heartbeat expiry uses the
 -- database clock (`expires_at > clock_timestamp()`).
+--
+-- nats_healthy is the process's NATS link state, written on every heartbeat
+-- and at once on each connect/disconnect transition (true when NATS is not
+-- configured). intentd-router's spread mode reads it to stop routing to, and
+-- drain, a process that lost NATS. A crashed process's stale true row is
+-- excluded by its expiry like any other column.
+--
+-- forwarding records whether the process forwards owner-only calls to the
+-- tenant's holder (INTENTD_SERVER_FORWARDING=1). Spread mode sends a client to
+-- a non-holder process only when it is true; the default false fails safe, so
+-- a process that never set it (older code) is never a spread target.
+-- Holder-sticky routing never reads it.
 CREATE TABLE IF NOT EXISTS server_process (
     instance_id             text PRIMARY KEY,
     internal_addr           text NOT NULL,
@@ -1881,6 +1893,8 @@ CREATE TABLE IF NOT EXISTS server_process (
     build_commit            text NOT NULL,
     started_at              timestamptz NOT NULL DEFAULT now(),
     expires_at              timestamptz NOT NULL,
+    nats_healthy            boolean NOT NULL DEFAULT true,
+    forwarding              boolean NOT NULL DEFAULT false,
     CHECK (router_protocol_version >= 1)
 );
 
