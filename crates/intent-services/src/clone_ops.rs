@@ -35,7 +35,7 @@ use crate::system_actor;
 
 /// Hard cap on a clone: the FE has always allowed 5 minutes; keep that budget
 /// so a stalled child never wedges the daemon.
-const CLONE_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const CLONE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Grace period between SIGTERM and SIGKILL when reaping a timed-out clone,
 /// mirroring `host_exec`'s `TERM_GRACE` so the whole process group (git-remote-

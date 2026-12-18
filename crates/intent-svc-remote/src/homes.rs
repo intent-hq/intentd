@@ -1166,3 +1166,17 @@ mod tests {
         assert!(!auto_start_due(&store, "node-a", "lease-1", &next).await);
     }
 }
+
+#[cfg(test)]
+mod forward_deadline_tests {
+    /// A replica forwarding a home-routed call budgets one home re-open; raise
+    /// `intent_transport::forward_deadline::HOME_OPEN_WAIT` with this wait.
+    #[test]
+    fn forward_deadline_covers_open_wait() {
+        assert!(
+            super::OPEN_WAIT <= intent_transport::forward_deadline::HOME_OPEN_WAIT,
+            "raise forward_deadline::HOME_OPEN_WAIT to at least {:?}",
+            super::OPEN_WAIT
+        );
+    }
+}

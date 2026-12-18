@@ -1,0 +1,497 @@
+# Golden list of every forwarded unary method's deadline on a replica. Past it the
+# client gets forward-timeout (outcome unknown). on-client-gone is what the holder
+# does on Cancel, ParentConnDropped, its own deadline or peer-link loss: finish (run
+# to completion, as for a direct client that disconnected) or drop (read-only only).
+# budget=bounded:<s> is the holder's own bound, budget=capped:<s> a cap for unbounded
+# work; home-routed: the call goes to the workspace's home when it has one, and the
+# budget covers that. Generated from crates/intent-transport/src/forward_deadline.rs;
+# do not hand-edit. Regenerate:
+#   INTENTD_UPDATE_GOLDENS=1 cargo test -p intent-transport --lib forward_deadline::tests::every_forwarded_method_has_a_deadline
+accept-changes.addRemote deadline=60s on-client-gone=finish
+accept-changes.execute deadline=330s on-client-gone=finish budget=capped:300s
+accept-changes.getStatus deadline=60s on-client-gone=drop
+accept-changes.mergePR deadline=330s on-client-gone=finish budget=capped:300s
+accept-changes.prepare deadline=60s on-client-gone=finish
+accept-changes.reconcile deadline=60s on-client-gone=finish
+accept-changes.release deadline=60s on-client-gone=finish
+agent.appendMessage deadline=60s on-client-gone=finish
+agent.cancelDelete deadline=60s on-client-gone=finish
+agent.cancelSubscriptions deadline=60s on-client-gone=finish
+agent.compact deadline=60s on-client-gone=finish
+agent.completeOnce deadline=60s on-client-gone=finish
+agent.create deadline=60s on-client-gone=finish
+agent.delegate deadline=60s on-client-gone=finish
+agent.delete deadline=60s on-client-gone=finish
+agent.diagnostics deadline=60s on-client-gone=drop
+agent.dismissQuestions deadline=60s on-client-gone=finish
+agent.editAndRegenerate deadline=60s on-client-gone=finish
+agent.editQueuedMessage deadline=60s on-client-gone=finish
+agent.enhancePrompt deadline=60s on-client-gone=finish
+agent.get deadline=60s on-client-gone=drop
+agent.getCondensedGroup deadline=60s on-client-gone=drop
+agent.getCondensedTimeline deadline=60s on-client-gone=drop
+agent.getConversation deadline=60s on-client-gone=drop
+agent.getCreationPreferences deadline=60s on-client-gone=drop
+agent.getMessageBlock deadline=60s on-client-gone=drop
+agent.getModels deadline=60s on-client-gone=finish
+agent.getQueue deadline=60s on-client-gone=finish
+agent.getSession deadline=60s on-client-gone=drop
+agent.getSessionStats deadline=60s on-client-gone=drop
+agent.getSubscriptions deadline=60s on-client-gone=drop
+agent.handOff deadline=60s on-client-gone=finish
+agent.importSession deadline=60s on-client-gone=finish
+agent.importableSessions.list deadline=60s on-client-gone=drop
+agent.list deadline=60s on-client-gone=drop
+agent.listActive deadline=60s on-client-gone=drop
+agent.listInterrupted deadline=60s on-client-gone=drop
+agent.listUserMessages deadline=60s on-client-gone=drop
+agent.memoryUsage deadline=60s on-client-gone=drop
+agent.pendingPermissions deadline=60s on-client-gone=drop
+agent.queueMessage deadline=60s on-client-gone=finish
+agent.removeQueuedMessage deadline=60s on-client-gone=finish
+agent.rename deadline=60s on-client-gone=finish
+agent.replaceMessages deadline=60s on-client-gone=finish
+agent.reportToParent deadline=60s on-client-gone=finish
+agent.resolveInterrupted deadline=60s on-client-gone=finish
+agent.resolveProposal deadline=60s on-client-gone=finish
+agent.resolveRpcProposal deadline=630s on-client-gone=finish budget=bounded:600s
+agent.respondPermission deadline=60s on-client-gone=finish
+agent.restore deadline=60s on-client-gone=finish
+agent.retire deadline=60s on-client-gone=finish
+agent.retry deadline=60s on-client-gone=finish
+agent.retrySetup deadline=60s on-client-gone=finish
+agent.rpcMethods deadline=60s on-client-gone=drop
+agent.sendMessage deadline=60s on-client-gone=finish
+agent.sendQueuedMessageNow deadline=60s on-client-gone=finish
+agent.sendQueuedMessagesNow deadline=60s on-client-gone=finish
+agent.sendToTask deadline=60s on-client-gone=finish
+agent.setGoal deadline=60s on-client-gone=finish
+agent.setModel deadline=60s on-client-gone=finish
+agent.stop deadline=60s on-client-gone=finish
+agent.subscribe deadline=60s on-client-gone=finish
+agent.summary deadline=60s on-client-gone=drop
+agent.unsubscribe deadline=60s on-client-gone=finish
+agent.update deadline=60s on-client-gone=finish
+agent.wakeOrCreate deadline=60s on-client-gone=finish
+agent.workers.list deadline=60s on-client-gone=drop
+agent.workers.stop deadline=60s on-client-gone=finish
+agent.workers.subscribe deadline=60s on-client-gone=finish
+app.approve deadline=60s on-client-gone=finish
+app.complete deadline=60s on-client-gone=finish
+app.exec.run deadline=60s on-client-gone=finish
+app.fs.delete deadline=60s on-client-gone=finish
+app.fs.list deadline=60s on-client-gone=finish
+app.fs.mkdir deadline=60s on-client-gone=finish
+app.fs.read deadline=60s on-client-gone=finish
+app.fs.stat deadline=60s on-client-gone=finish
+app.fs.write deadline=60s on-client-gone=finish
+app.get deadline=60s on-client-gone=drop
+app.install deadline=60s on-client-gone=finish
+app.list deadline=60s on-client-gone=drop
+app.models.list deadline=60s on-client-gone=finish
+app.network.fetch deadline=60s on-client-gone=finish
+app.notify deadline=60s on-client-gone=finish
+app.pendingPermissions deadline=60s on-client-gone=drop
+app.readBundle deadline=60s on-client-gone=finish
+app.respondPermission deadline=60s on-client-gone=finish
+app.revoke deadline=60s on-client-gone=finish
+app.secrets.dismiss deadline=60s on-client-gone=finish
+app.secrets.forget deadline=60s on-client-gone=finish
+app.secrets.list deadline=60s on-client-gone=finish
+app.secrets.provide deadline=60s on-client-gone=finish
+app.secrets.request deadline=60s on-client-gone=finish
+app.session.attach deadline=60s on-client-gone=finish
+app.session.close deadline=60s on-client-gone=finish
+app.session.grantPath deadline=60s on-client-gone=finish
+app.session.open deadline=60s on-client-gone=finish
+app.storage.delete deadline=60s on-client-gone=finish
+app.storage.get deadline=60s on-client-gone=drop
+app.storage.list deadline=60s on-client-gone=drop
+app.storage.set deadline=60s on-client-gone=finish
+app.uninstall deadline=60s on-client-gone=finish
+app.workspaces.get deadline=60s on-client-gone=finish
+app.workspaces.list deadline=60s on-client-gone=finish
+backends.report deadline=60s on-client-gone=finish
+browser.closeTab deadline=60s on-client-gone=finish
+browser.exec deadline=60s on-client-gone=finish
+browser.listTabs deadline=60s on-client-gone=finish
+browser.navigateTab deadline=60s on-client-gone=finish
+browser.removeTab deadline=60s on-client-gone=finish
+browser.syncTabs deadline=60s on-client-gone=finish
+browser.upsertTab deadline=60s on-client-gone=finish
+chat.subscribe deadline=60s on-client-gone=finish
+client.list deadline=60s on-client-gone=drop
+cloudMachines.configure deadline=330s on-client-gone=finish budget=capped:300s
+cloudMachines.kill deadline=330s on-client-gone=finish budget=capped:300s
+cloudMachines.list deadline=330s on-client-gone=drop budget=capped:300s
+cloudMachines.pause deadline=330s on-client-gone=finish budget=capped:300s
+cloudMachines.remove deadline=630s on-client-gone=finish budget=bounded:600s
+crossWorkspace.listNotes deadline=60s on-client-gone=drop
+crossWorkspace.listSiblings deadline=60s on-client-gone=drop
+crossWorkspace.readNote deadline=60s on-client-gone=drop
+debug.sampleStacks deadline=60s on-client-gone=finish
+desktop.getState deadline=60s on-client-gone=finish
+desktop.pushFrame deadline=60s on-client-gone=finish
+desktop.respondPermission deadline=60s on-client-gone=finish
+desktop.revoke deadline=60s on-client-gone=finish
+desktop.setPermission deadline=60s on-client-gone=finish
+discussion.retryAgent deadline=60s on-client-gone=finish
+discussion.send deadline=60s on-client-gone=finish
+discussion.stopAgent deadline=60s on-client-gone=finish
+event.agentActivity deadline=60s on-client-gone=drop
+executor.invite.create deadline=60s on-client-gone=finish
+executor.list deadline=60s on-client-gone=drop
+executor.mint deadline=60s on-client-gone=finish
+executor.revoke deadline=60s on-client-gone=finish
+file-tracking.getAgentLocks deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+file-tracking.getChanges deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+file-tracking.loadCommits deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+file-tracking.stage deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+file-tracking.unstage deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+file.attachmentUpload.abort deadline=60s on-client-gone=finish
+file.attachmentUpload.begin deadline=60s on-client-gone=finish
+file.attachmentUpload.chunk deadline=60s on-client-gone=finish
+file.attachmentUpload.commit deadline=60s on-client-gone=finish
+file.delete deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+file.exists deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+file.getAttachmentInfo deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+file.list deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+file.mkdir deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+file.placeAttachment deadline=60s on-client-gone=finish
+file.read deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+file.readChunk deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+file.rename deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+file.stat deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+file.tree deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+file.write deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+git.agentCommit deadline=630s on-client-gone=finish budget=bounded:600s home-routed
+git.branchDiff deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+git.branchStatus deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+git.changes deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+git.checkMergeConflicts deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+git.checkoutBranch deadline=630s on-client-gone=finish budget=bounded:600s home-routed
+git.clone deadline=330s on-client-gone=finish budget=bounded:300s
+git.commitDetails deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+git.commits deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+git.createBranch deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+git.diffs deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+git.discard deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+git.fetch deadline=630s on-client-gone=finish budget=bounded:600s home-routed
+git.getBranches deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+git.getConfig deadline=60s on-client-gone=drop
+git.getRemoteUrl deadline=60s on-client-gone=drop
+git.numstat deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+git.pull deadline=650s on-client-gone=finish budget=bounded:620s home-routed
+git.push deadline=470s on-client-gone=finish budget=capped:440s home-routed
+git.removeLockFile deadline=60s on-client-gone=finish
+git.renameBranch deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+git.showFile deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+git.showFileChunk deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+git.stage deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+git.stageHunk deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+git.status deadline=510s on-client-gone=drop budget=bounded:480s home-routed
+git.unstage deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+git.unstageHunk deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+gitRoot.list deadline=60s on-client-gone=drop
+github.authStatus deadline=60s on-client-gone=drop
+github.branches.list deadline=60s on-client-gone=finish
+github.branches.listCached deadline=60s on-client-gone=drop
+github.cancelAuth deadline=60s on-client-gone=finish
+github.connect deadline=60s on-client-gone=finish
+github.getReviewThreads deadline=60s on-client-gone=drop
+github.getUser deadline=60s on-client-gone=drop
+github.identityProof.create deadline=60s on-client-gone=finish
+github.identityProof.delete deadline=60s on-client-gone=finish
+github.issues.get deadline=60s on-client-gone=drop
+github.issues.list deadline=60s on-client-gone=drop
+github.issues.search deadline=60s on-client-gone=drop
+github.listReviewComments deadline=60s on-client-gone=drop
+github.pulls.checks deadline=60s on-client-gone=drop
+github.pulls.create deadline=60s on-client-gone=finish
+github.pulls.files deadline=60s on-client-gone=drop
+github.pulls.get deadline=60s on-client-gone=drop
+github.pulls.list deadline=60s on-client-gone=drop
+github.pulls.merge deadline=60s on-client-gone=finish
+github.pulls.reviews deadline=60s on-client-gone=drop
+github.pulls.search deadline=60s on-client-gone=drop
+github.pulls.updateBranch deadline=60s on-client-gone=finish
+github.relatedRepos.list deadline=60s on-client-gone=drop
+github.replyReviewComment deadline=60s on-client-gone=finish
+github.repoConfig.get deadline=60s on-client-gone=drop
+github.repos.create deadline=60s on-client-gone=finish
+github.repos.get deadline=60s on-client-gone=drop
+github.repos.list deadline=60s on-client-gone=drop
+github.repos.owners deadline=60s on-client-gone=drop
+github.repos.search deadline=60s on-client-gone=drop
+github.resolveThread deadline=60s on-client-gone=finish
+github.revoke deadline=60s on-client-gone=finish
+github.unresolveThread deadline=60s on-client-gone=finish
+github.users.search deadline=60s on-client-gone=drop
+hook.cancel deadline=60s on-client-gone=finish
+hook.list deadline=60s on-client-gone=drop
+hook.runNow deadline=90s on-client-gone=finish budget=bounded:60s
+host.checkAuggie deadline=60s on-client-gone=finish
+host.checkGh deadline=60s on-client-gone=finish
+host.checkGit deadline=60s on-client-gone=finish
+host.checkNode deadline=60s on-client-gone=finish
+host.createDirectory deadline=60s on-client-gone=finish
+host.directoryStatus deadline=60s on-client-gone=finish
+host.env deadline=60s on-client-gone=finish
+host.exec deadline=1610s on-client-gone=finish budget=capped:1580s home-routed
+host.execStream deadline=60s on-client-gone=finish
+host.execStream.cancel deadline=60s on-client-gone=finish
+host.execStream.write deadline=60s on-client-gone=finish
+host.executionContext deadline=60s on-client-gone=drop
+host.findApp deadline=60s on-client-gone=finish
+host.findBinary deadline=60s on-client-gone=finish
+host.invite.create deadline=60s on-client-gone=finish
+host.invite.searchAccounts deadline=60s on-client-gone=drop
+host.listDirectory deadline=60s on-client-gone=finish
+host.listInstalledEditors deadline=60s on-client-gone=finish
+host.members.remove deadline=60s on-client-gone=finish
+host.openInEditor deadline=60s on-client-gone=finish
+host.prepareProviderAdapters deadline=60s on-client-gone=finish
+host.providerAuthStatus deadline=60s on-client-gone=finish
+host.providerDiscovery deadline=60s on-client-gone=finish
+host.providerTestPrompt deadline=120s on-client-gone=finish budget=bounded:90s
+host.status deadline=60s on-client-gone=finish
+host.toolAvailability deadline=60s on-client-gone=finish
+identity.authStatus deadline=60s on-client-gone=drop
+identity.cancelAuth deadline=60s on-client-gone=finish
+identity.connect deadline=60s on-client-gone=finish
+identity.getUser deadline=60s on-client-gone=drop
+identity.revoke deadline=60s on-client-gone=finish
+identity.select deadline=60s on-client-gone=finish
+input.autocomplete deadline=60s on-client-gone=finish
+invite.accept deadline=60s on-client-gone=finish
+invite.challenge deadline=60s on-client-gone=finish
+invite.inspect deadline=60s on-client-gone=finish
+invite.prove deadline=60s on-client-gone=finish
+linear.authStatus deadline=60s on-client-gone=drop
+linear.createIssue deadline=60s on-client-gone=finish
+linear.getIssue deadline=60s on-client-gone=drop
+linear.listIssues deadline=60s on-client-gone=drop
+linear.listLabels deadline=60s on-client-gone=drop
+linear.listProjects deadline=60s on-client-gone=drop
+linear.listTeams deadline=60s on-client-gone=drop
+linear.listWorkflowStates deadline=60s on-client-gone=drop
+linear.searchIssues deadline=60s on-client-gone=drop
+linear.updateIssue deadline=60s on-client-gone=finish
+linear.viewer deadline=60s on-client-gone=drop
+mcp.oauth.delete deadline=60s on-client-gone=finish
+mcp.oauth.get deadline=60s on-client-gone=drop
+mcp.oauth.list deadline=60s on-client-gone=drop
+mcp.oauth.set deadline=60s on-client-gone=finish
+mcp.servers.create deadline=60s on-client-gone=finish
+mcp.servers.delete deadline=60s on-client-gone=finish
+mcp.servers.getStatus deadline=60s on-client-gone=drop
+mcp.servers.list deadline=60s on-client-gone=drop
+mcp.servers.restart deadline=60s on-client-gone=finish
+mcp.servers.toggle deadline=60s on-client-gone=finish
+mcp.servers.update deadline=60s on-client-gone=finish
+mcp.testConnection deadline=60s on-client-gone=finish
+metrics.getAgentStats deadline=60s on-client-gone=drop
+models.list deadline=60s on-client-gone=finish
+note.readAsset deadline=60s on-client-gone=drop
+note.readAssetChunk deadline=60s on-client-gone=drop
+note.saveAsset deadline=60s on-client-gone=finish
+pairing.getInfo deadline=60s on-client-gone=finish
+pairing.getSelfInfo deadline=60s on-client-gone=finish
+plugin.install deadline=210s on-client-gone=finish budget=bounded:180s
+plugin.list deadline=60s on-client-gone=drop
+plugin.toggle deadline=60s on-client-gone=finish
+plugin.uninstall deadline=60s on-client-gone=finish
+plugin.update deadline=210s on-client-gone=finish budget=bounded:180s
+pr.refresh deadline=60s on-client-gone=finish
+prMonitor.cancel deadline=60s on-client-gone=finish
+prMonitor.flush deadline=60s on-client-gone=finish
+principal.list deadline=60s on-client-gone=drop
+principal.me deadline=60s on-client-gone=drop
+principal.revokeSelf deadline=60s on-client-gone=finish
+providers.authFlow.cancel deadline=60s on-client-gone=finish
+providers.authFlow.deliverCallback deadline=60s on-client-gone=finish
+providers.authFlow.start deadline=690s on-client-gone=finish budget=bounded:660s
+providers.authFlow.status deadline=60s on-client-gone=drop
+providers.authFlow.submitCode deadline=60s on-client-gone=finish
+providers.catalog deadline=60s on-client-gone=drop
+providers.profiles.create deadline=60s on-client-gone=finish
+providers.profiles.delete deadline=60s on-client-gone=finish
+providers.profiles.list deadline=60s on-client-gone=drop
+providers.profiles.reorder deadline=60s on-client-gone=finish
+providers.profiles.update deadline=60s on-client-gone=finish
+providers.profiles.updateDefault deadline=60s on-client-gone=finish
+push.createLink deadline=60s on-client-gone=finish
+push.revokeLink deadline=60s on-client-gone=finish
+push.status deadline=60s on-client-gone=drop
+remoteLinkTraffic.snapshot deadline=60s on-client-gone=drop
+remoteLinkTraffic.start deadline=60s on-client-gone=finish
+remoteLinkTraffic.stop deadline=60s on-client-gone=finish
+remoteMachines.add deadline=330s on-client-gone=finish budget=capped:300s
+remoteMachines.backendInfo deadline=330s on-client-gone=drop budget=capped:300s
+remoteMachines.claim deadline=330s on-client-gone=finish budget=capped:300s
+remoteMachines.list deadline=330s on-client-gone=drop budget=capped:300s
+remoteMachines.models deadline=330s on-client-gone=finish budget=capped:300s
+remoteMachines.order deadline=330s on-client-gone=finish budget=capped:300s
+remoteMachines.refresh deadline=330s on-client-gone=finish budget=capped:300s
+remoteMachines.remove deadline=330s on-client-gone=finish budget=capped:300s
+remoteMachines.setOrder deadline=330s on-client-gone=finish budget=capped:300s
+remoteMachines.setRole deadline=330s on-client-gone=finish budget=capped:300s
+remoteMachines.setStrategy deadline=330s on-client-gone=finish budget=capped:300s
+remoteMachines.transferExport deadline=630s on-client-gone=finish budget=capped:600s
+remoteMachines.transferImport deadline=630s on-client-gone=finish budget=capped:600s
+repo.list deadline=60s on-client-gone=drop
+repo.remove deadline=60s on-client-gone=finish
+repo.warmCache deadline=60s on-client-gone=finish
+repoConfig.ensureDir deadline=60s on-client-gone=finish
+repoConfig.get deadline=60s on-client-gone=drop
+repoConfig.has deadline=60s on-client-gone=drop
+repoConfig.save deadline=60s on-client-gone=finish
+rules.get deadline=60s on-client-gone=drop
+rules.list deadline=60s on-client-gone=drop
+rules.update deadline=60s on-client-gone=finish
+savedHosts.exportSecrets deadline=60s on-client-gone=finish
+savedHosts.list deadline=60s on-client-gone=finish
+savedHosts.remove deadline=60s on-client-gone=finish
+savedHosts.upsert deadline=60s on-client-gone=finish
+script.archive deadline=60s on-client-gone=finish
+script.create deadline=60s on-client-gone=finish
+script.get deadline=60s on-client-gone=drop
+script.list deadline=60s on-client-gone=drop
+script.output deadline=60s on-client-gone=drop
+script.remove deadline=60s on-client-gone=finish
+script.restart deadline=60s on-client-gone=finish
+script.restore deadline=60s on-client-gone=finish
+script.run deadline=630s on-client-gone=finish budget=capped:600s
+script.start deadline=60s on-client-gone=finish
+script.status deadline=60s on-client-gone=drop
+script.stop deadline=60s on-client-gone=finish
+scriptMonitor.cancel deadline=60s on-client-gone=finish
+scriptMonitor.cancelRun deadline=60s on-client-gone=finish
+scriptMonitor.get deadline=60s on-client-gone=drop
+scriptMonitor.list deadline=60s on-client-gone=drop
+search.cancel deadline=60s on-client-gone=finish
+search.codebase deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+search.events deadline=60s on-client-gone=finish
+search.fileNames deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+search.inFiles deadline=510s on-client-gone=finish budget=bounded:480s home-routed
+search.messages deadline=60s on-client-gone=finish
+search.notes deadline=60s on-client-gone=finish
+secret.dismiss deadline=60s on-client-gone=finish
+secret.forget deadline=60s on-client-gone=finish
+secret.list deadline=60s on-client-gone=drop
+secret.provide deadline=60s on-client-gone=finish
+sentry.assignIssue deadline=60s on-client-gone=finish
+sentry.authStatus deadline=60s on-client-gone=drop
+sentry.getIssue deadline=60s on-client-gone=drop
+sentry.ignoreIssue deadline=60s on-client-gone=finish
+sentry.listIssues deadline=60s on-client-gone=drop
+sentry.listProjects deadline=60s on-client-gone=drop
+sentry.resolveIssue deadline=60s on-client-gone=finish
+sentry.searchIssues deadline=60s on-client-gone=drop
+server.pairingInfo deadline=60s on-client-gone=finish
+server.rotateToken deadline=60s on-client-gone=finish
+settings.get deadline=60s on-client-gone=drop
+settings.list deadline=60s on-client-gone=drop
+settings.reset deadline=60s on-client-gone=finish
+settings.update deadline=60s on-client-gone=finish
+skill.list deadline=60s on-client-gone=drop
+skill.read deadline=60s on-client-gone=drop
+sourceControl.authStatus deadline=60s on-client-gone=drop
+sourceControl.cancelAuth deadline=60s on-client-gone=finish
+sourceControl.checkout.branches deadline=60s on-client-gone=finish
+sourceControl.checkout.capture deadline=60s on-client-gone=finish
+sourceControl.checkout.createProject deadline=430s on-client-gone=finish budget=bounded:400s
+sourceControl.checkout.namespaces deadline=60s on-client-gone=finish
+sourceControl.checkout.project deadline=60s on-client-gone=finish
+sourceControl.checkout.projects deadline=60s on-client-gone=finish
+sourceControl.checkout.release deadline=60s on-client-gone=finish
+sourceControl.checkout.repoConfig deadline=60s on-client-gone=finish
+sourceControl.checkout.warm deadline=60s on-client-gone=finish
+sourceControl.connect deadline=60s on-client-gone=finish
+sourceControl.getUser deadline=60s on-client-gone=drop
+sourceControl.gitlab.childGit.get deadline=60s on-client-gone=drop
+sourceControl.gitlab.childGit.set deadline=60s on-client-gone=finish
+sourceControl.identityProof.create deadline=60s on-client-gone=finish
+sourceControl.identityProof.delete deadline=60s on-client-gone=finish
+sourceControl.read.capture deadline=60s on-client-gone=finish
+sourceControl.read.captureScoped deadline=60s on-client-gone=finish
+sourceControl.read.detail deadline=60s on-client-gone=finish
+sourceControl.read.detailScoped deadline=60s on-client-gone=finish
+sourceControl.read.discussions deadline=60s on-client-gone=finish
+sourceControl.read.list deadline=60s on-client-gone=drop
+sourceControl.read.release deadline=60s on-client-gone=finish
+sourceControl.read.releaseScoped deadline=60s on-client-gone=finish
+sourceControl.read.resolveKnownRepository deadline=60s on-client-gone=finish
+sourceControl.revoke deadline=60s on-client-gone=finish
+specialist.create deadline=60s on-client-gone=finish
+specialist.delete deadline=60s on-client-gone=finish
+specialist.edit deadline=60s on-client-gone=finish
+specialist.get deadline=60s on-client-gone=drop
+specialist.list deadline=60s on-client-gone=drop
+stats.getRateHistory deadline=60s on-client-gone=drop
+stats.getUsage deadline=60s on-client-gone=drop
+storage.delete deadline=60s on-client-gone=finish
+storage.runCleanup deadline=60s on-client-gone=finish
+storage.scan deadline=60s on-client-gone=finish
+storage.status deadline=60s on-client-gone=drop
+system.gitCredential deadline=60s on-client-gone=finish
+system.requestUpdate deadline=60s on-client-gone=finish
+terminal.create deadline=60s on-client-gone=finish
+terminal.getBuffer deadline=60s on-client-gone=drop
+terminal.kill deadline=60s on-client-gone=finish
+terminal.list deadline=60s on-client-gone=drop
+terminal.readOutput deadline=60s on-client-gone=drop
+terminal.resize deadline=60s on-client-gone=finish
+terminal.write deadline=60s on-client-gone=finish
+unsloth.status deadline=60s on-client-gone=drop
+unsloth.stop deadline=60s on-client-gone=finish
+voice.getWorkspaceVocabulary deadline=60s on-client-gone=drop
+voice.transcribe deadline=60s on-client-gone=finish
+voice.whisperModels.delete deadline=60s on-client-gone=finish
+voice.whisperModels.download deadline=60s on-client-gone=finish
+voice.whisperModels.list deadline=60s on-client-gone=finish
+workspace.archive deadline=60s on-client-gone=finish
+workspace.cancelDelete deadline=60s on-client-gone=finish
+workspace.cleanup deadline=60s on-client-gone=finish
+workspace.create deadline=430s on-client-gone=finish budget=bounded:400s
+workspace.delete deadline=60s on-client-gone=finish
+workspace.detectProjectType deadline=60s on-client-gone=drop
+workspace.diskUsage deadline=60s on-client-gone=drop
+workspace.export.abort deadline=60s on-client-gone=finish
+workspace.export.finalize deadline=630s on-client-gone=finish budget=capped:600s
+workspace.export.read deadline=60s on-client-gone=drop
+workspace.export.start deadline=630s on-client-gone=finish budget=capped:600s
+workspace.findRepositories deadline=60s on-client-gone=finish
+workspace.generateSetupScript deadline=60s on-client-gone=finish
+workspace.get deadline=60s on-client-gone=drop
+workspace.getAutoCommit deadline=60s on-client-gone=drop
+workspace.getBrowserClient deadline=60s on-client-gone=finish
+workspace.getSetupScript deadline=60s on-client-gone=drop
+workspace.getTokenUsage deadline=60s on-client-gone=finish
+workspace.import.abort deadline=60s on-client-gone=finish
+workspace.import.begin deadline=60s on-client-gone=finish
+workspace.import.chunk deadline=60s on-client-gone=finish
+workspace.import.commit deadline=630s on-client-gone=finish budget=capped:600s
+workspace.initializeRepository deadline=60s on-client-gone=finish
+workspace.invite.create deadline=60s on-client-gone=finish
+workspace.list deadline=60s on-client-gone=drop
+workspace.localChanges deadline=60s on-client-gone=drop
+workspace.members.leave deadline=60s on-client-gone=finish
+workspace.members.list deadline=60s on-client-gone=drop
+workspace.members.remove deadline=60s on-client-gone=finish
+workspace.repositoryContext deadline=60s on-client-gone=finish
+workspace.repositoryContext.capture deadline=60s on-client-gone=finish
+workspace.repositoryContext.release deadline=60s on-client-gone=finish
+workspace.repositorySelection.capture deadline=60s on-client-gone=finish
+workspace.repositorySelection.reconcile deadline=60s on-client-gone=finish
+workspace.repositorySelection.release deadline=60s on-client-gone=finish
+workspace.repositorySelection.reset deadline=60s on-client-gone=finish
+workspace.repositorySelection.save deadline=60s on-client-gone=finish
+workspace.restore deadline=60s on-client-gone=finish
+workspace.retire deadline=60s on-client-gone=finish
+workspace.saveSetupScript deadline=60s on-client-gone=finish
+workspace.setBrowserClient deadline=60s on-client-gone=finish
+workspace.setHome deadline=60s on-client-gone=finish
+workspace.subscribe deadline=60s on-client-gone=finish
+workspace.transfer.plan deadline=60s on-client-gone=drop
+workspace.unarchive deadline=60s on-client-gone=finish

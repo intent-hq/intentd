@@ -28,7 +28,7 @@ use intent_core::{Error, Result};
 /// service-layer `GIT_PULL_TIMEOUT` (120s) so the fetch child is killed cleanly
 /// by this helper before the outer `spawn_blocking + timeout` wrapper fires and
 /// leaves the process orphaned.
-const SHELL_FETCH_TIMEOUT: Duration = Duration::from_secs(100);
+pub const SHELL_FETCH_TIMEOUT: Duration = Duration::from_secs(100);
 
 /// Poll interval used while waiting for the fetch child to exit. Small enough
 /// that a completed fetch returns near-instantly, large enough that idle CPU

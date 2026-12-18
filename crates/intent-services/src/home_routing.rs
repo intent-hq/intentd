@@ -113,7 +113,7 @@ fn cancelled_search(method: &str, request_id: &str) -> Value {
 }
 
 /// How long a routed call may run on the home.
-fn call_timeout(method: &str, params: &Map<String, Value>) -> Duration {
+pub(crate) fn call_timeout(method: &str, params: &Map<String, Value>) -> Duration {
     match method {
         "host.exec" => {
             params

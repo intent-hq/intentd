@@ -1122,10 +1122,12 @@ pub(crate) struct ConnSubs {
     pub(crate) app: crate::app_conn::AppConn,
     /// When `Some`, every slow-path RPC task spawned by [`process_frame`] is
     /// owned by this `ConnSubs` and aborted on drop. Used by
-    /// [`crate::WsApiServer::dispatch_forwarded_unary`] so cancelling a
-    /// forwarded call (`Cancel`, `ParentConnDropped`, peer disconnect, or
-    /// holder timeout) aborts the in-flight RPC handler and releases its
-    /// [`RpcLimiter`] permit instead of leaving a detached task running.
+    /// [`crate::WsApiServer::dispatch_forwarded_unary`] so that when the
+    /// holder drops a forwarded read-only call (`Cancel`,
+    /// `ParentConnDropped`, peer disconnect, or holder timeout) the in-flight
+    /// RPC handler is aborted and its [`RpcLimiter`] permit released. The
+    /// holder never drops other forwarded calls: they run to completion, as
+    /// on a direct disconnect (`forward_deadline::dropped_when_client_leaves`).
     /// Ordinary WS/UDS connections leave this `None`.
     owned_rpc_tasks: Option<Vec<JoinHandle<()>>>,
 }

@@ -227,3 +227,27 @@ async fn push_once(svc: &Services, home: &WorkspaceHome, workspace_id: &Workspac
         )),
     }
 }
+
+#[cfg(test)]
+mod forward_deadline_tests {
+    /// A replica forwarding a home-routed call budgets the reply grace; raise
+    /// `intent_transport::forward_deadline::HOME_REPLY_GRACE` with this wait.
+    #[test]
+    fn forward_deadline_covers_reply_grace() {
+        assert!(
+            super::REPLY_GRACE <= intent_transport::forward_deadline::HOME_REPLY_GRACE,
+            "raise forward_deadline::HOME_REPLY_GRACE to at least {:?}",
+            super::REPLY_GRACE
+        );
+    }
+}
+
+#[cfg(test)]
+mod forward_push_deadline_tests {
+    /// A forwarded `git.push` on a workspace with a home budgets the home's
+    /// push first.
+    #[test]
+    fn forward_deadline_covers_push_wait() {
+        assert!(super::PUSH_WAIT <= intent_transport::forward_deadline::HOME_PUSH_WAIT);
+    }
+}

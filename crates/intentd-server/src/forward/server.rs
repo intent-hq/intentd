@@ -14,6 +14,7 @@ use intent_core::caller::WireCredential;
 use intent_core::desktop::DesktopConnection;
 use intent_core::tenant_fence::TenantFence;
 use intent_core::{Caller, ClientId, HostRole, PrincipalId, WorkspaceApi};
+use intent_transport::forward_deadline::dropped_when_client_leaves;
 use intent_transport::http_head::{reject, ParsedUpgradeHead};
 use intent_transport::{constant_time_str_eq, hash_token, WsApiServer};
 use serde_json::{json, Value};
@@ -71,6 +72,33 @@ struct InflightEntry {
     tenant_id: String,
     parent_conn_id: u64,
     abort: AbortHandle,
+    /// Detach instead of aborting on `Cancel`, `ParentConnDropped` or
+    /// peer-link loss: a forwarded unary call of a method that is not
+    /// read-only (`forward_deadline::dropped_when_client_leaves`).
+    detach: bool,
+}
+
+impl InflightEntry {
+    fn new(tenant_id: String, parent_conn_id: u64, abort: AbortHandle) -> Self {
+        Self {
+            tenant_id,
+            parent_conn_id,
+            abort,
+            detach: false,
+        }
+    }
+
+    /// Stop tracking the forwarded work. A detached unary call runs to
+    /// completion with its reply discarded, as a direct connection's handler
+    /// does when its client disconnects (no client RPC cancels a unary call
+    /// there): dropping it mid-await could leave a half-done write a direct
+    /// disconnect never would. A read-only call and other kinds (channel,
+    /// stream and app-session opens, reverse calls) are aborted.
+    fn cancel(self) {
+        if !self.detach {
+            self.abort.abort();
+        }
+    }
 }
 
 /// Complete the HTTP/1.1 WebSocket upgrade on `/internal/forward` and drive the
@@ -198,6 +226,7 @@ pub async fn drive_forward_peer<S>(
                                 stream_id,
                             };
                             channels.begin_pending(key.clone());
+                            let detach = !dropped_when_client_leaves(&envelope.method);
                             // Hold the lock across spawn + insert so a fast-completing
                             // task cannot remove before insert and leak the entry;
                             // abort any superseded task on duplicate stream_id.
@@ -223,12 +252,15 @@ pub async fn drive_forward_peer<S>(
                             if let Some(prev) = guard.insert(
                                 stream_id,
                                 InflightEntry {
-                                    tenant_id,
-                                    parent_conn_id,
-                                    abort: handle.abort_handle(),
+                                    detach,
+                                    ..InflightEntry::new(
+                                        tenant_id,
+                                        parent_conn_id,
+                                        handle.abort_handle(),
+                                    )
                                 },
                             ) {
-                                prev.abort.abort();
+                                prev.cancel();
                             }
                         }
                         ForwardKind::StreamOpen => {
@@ -260,13 +292,9 @@ pub async fn drive_forward_peer<S>(
                             });
                             if let Some(prev) = guard.insert(
                                 stream_id,
-                                InflightEntry {
-                                    tenant_id,
-                                    parent_conn_id,
-                                    abort: handle.abort_handle(),
-                                },
+                                InflightEntry::new(tenant_id, parent_conn_id, handle.abort_handle()),
                             ) {
-                                prev.abort.abort();
+                                prev.cancel();
                             }
                         }
                         ForwardKind::ChannelOpen => {
@@ -298,13 +326,9 @@ pub async fn drive_forward_peer<S>(
                             });
                             if let Some(prev) = guard.insert(
                                 stream_id,
-                                InflightEntry {
-                                    tenant_id,
-                                    parent_conn_id,
-                                    abort: handle.abort_handle(),
-                                },
+                                InflightEntry::new(tenant_id, parent_conn_id, handle.abort_handle()),
                             ) {
-                                prev.abort.abort();
+                                prev.cancel();
                             }
                         }
                         ForwardKind::AppSessionAttach => {
@@ -336,13 +360,9 @@ pub async fn drive_forward_peer<S>(
                             });
                             if let Some(prev) = guard.insert(
                                 stream_id,
-                                InflightEntry {
-                                    tenant_id,
-                                    parent_conn_id,
-                                    abort: handle.abort_handle(),
-                                },
+                                InflightEntry::new(tenant_id, parent_conn_id, handle.abort_handle()),
                             ) {
-                                prev.abort.abort();
+                                prev.cancel();
                             }
                         }
                         ForwardKind::AppSessionFrame => {
@@ -371,7 +391,7 @@ pub async fn drive_forward_peer<S>(
                                 });
                                 if matches {
                                     if let Some(entry) = guard.remove(&key.stream_id) {
-                                        entry.abort.abort();
+                                        entry.cancel();
                                     }
                                 }
                             }
@@ -383,7 +403,7 @@ pub async fn drive_forward_peer<S>(
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .remove(&envelope.stream_id);
                             if let Some(entry) = entry {
-                                entry.abort.abort();
+                                entry.cancel();
                             }
                         }
                         ForwardKind::ParentConnDropped => {
@@ -406,7 +426,7 @@ pub async fn drive_forward_peer<S>(
                                     .collect();
                                 for sid in to_drop {
                                     if let Some(entry) = guard.remove(&sid) {
-                                        entry.abort.abort();
+                                        entry.cancel();
                                     }
                                 }
                             }
@@ -437,13 +457,9 @@ pub async fn drive_forward_peer<S>(
                             });
                             if let Some(prev) = guard.insert(
                                 stream_id,
-                                InflightEntry {
-                                    tenant_id,
-                                    parent_conn_id: 0,
-                                    abort: handle.abort_handle(),
-                                },
+                                InflightEntry::new(tenant_id, 0, handle.abort_handle()),
                             ) {
-                                prev.abort.abort();
+                                prev.cancel();
                             }
                         }
                     }
@@ -468,7 +484,7 @@ pub async fn drive_forward_peer<S>(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (_, entry) in guard.drain() {
-            entry.abort.abort();
+            entry.cancel();
         }
     }
     channels.drop_all();
@@ -642,20 +658,26 @@ async fn handle_unary_envelope(
     // 5. Dispatch (side effects may occur from this point on!).
     //    `is_tcp` is unconditionally clamped to `true` on `/internal/forward`
     //    so a remote peer can never pass `!is_tcp_connection()` local-only guards.
-    let deadline = Duration::from_millis(envelope.deadline_ms.max(1));
-    let dispatched = tokio::time::timeout(
-        deadline,
-        verified.target.ws.dispatch_forwarded_unary_with_sessions(
-            &raw_request,
-            verified.caller,
-            Some(verified.credential),
-            verified.desktop,
-            client_id,
-            envelope.hello.map(Into::into),
-            true,
-        ),
-    )
-    .await;
+    //    Past `deadline_ms` a read-only call is dropped (the replica has
+    //    answered `forward-timeout`); any other call runs to completion as it
+    //    would for a direct client that went away, and the replica discards
+    //    its late reply.
+    let drop_on_deadline = dropped_when_client_leaves(&envelope.method);
+    let dispatch = verified.target.ws.dispatch_forwarded_unary_with_sessions(
+        &raw_request,
+        verified.caller,
+        Some(verified.credential),
+        verified.desktop,
+        client_id,
+        envelope.hello.map(Into::into),
+        true,
+    );
+    let dispatched = if drop_on_deadline {
+        let deadline = Duration::from_millis(envelope.deadline_ms.max(1));
+        tokio::time::timeout(deadline, dispatch).await.map_err(drop)
+    } else {
+        Ok(dispatch.await)
+    };
 
     // A stopping holder (drained or fenced) lost the call: whatever it did is
     // unknown to the replica.
@@ -684,7 +706,7 @@ async fn handle_unary_envelope(
             }
             ForwardReply::RpcResponse(parsed)
         }
-        Err(_) => {
+        Err(()) => {
             if holder_stopping {
                 ForwardReply::HolderChanged
             } else {
