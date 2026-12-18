@@ -663,6 +663,182 @@ async fn holder_crash_mid_unary_returns_holder_changed_without_retry() {
     peer_task.abort();
 }
 
+/// §13.4: a forwarded call in flight when the holder hands the tenant off
+/// (its drain cuts the call off before the fence fires) is a post-send loss:
+/// `holder-changed`, `outcome: "unknown"`, never a bare "daemon shutting
+/// down". A call the drain did not touch still returns its own reply, and one
+/// arriving after the drain began is refused before dispatch.
+#[tokio::test]
+async fn clean_hand_off_mid_unary_returns_holder_changed() {
+    let mtls = generate_mtls_bundle();
+    let dir = tempfile::tempdir().unwrap();
+    let holder = MultiTenantListener::start(listen_config(dir.path(), &mtls, true))
+        .await
+        .unwrap();
+    let (svc, bus, rev) = sqlite_tenant(dir.path(), "alpha").await;
+    let conn = ClientConnections::default();
+    let fence = TenantFence::new();
+    holder
+        .mount_tenant_with_fence(
+            TenantMount {
+                tenant: "alpha",
+                services: &svc,
+                bus: &bus,
+                reverse: rev,
+                connections: &conn,
+                router_fingerprint: None,
+            },
+            Some(fence.clone()),
+        )
+        .await
+        .unwrap();
+
+    let token = owner_token(&svc);
+    let primary = svc.primary_principal_id().await.unwrap();
+    let token_store = intent_transport::AsyncTokenStore::new(Arc::new(SecretTokenStore::new(
+        svc.secret_source(),
+    )));
+    let port = holder.internal_port().unwrap();
+    let lookup: HolderLookupFn = Arc::new(move |_| {
+        Box::pin(async move {
+            Ok(Some(PeerTarget {
+                instance_id: "holder-handoff".to_owned(),
+                internal_addr: format!("127.0.0.1:{port}"),
+            }))
+        })
+    });
+    let forwarder = Arc::new(ServerForwarder::new(
+        "alpha".to_owned(),
+        "replica-1".to_owned(),
+        make_peer_pool("replica-1", &mtls),
+        lookup,
+    ));
+    let make_req = |id: u64, method: &str, params: Value| intent_transport::ForwardUnaryRequest {
+        parent_conn_id: 1,
+        raw_request: String::new(),
+        method: method.to_owned(),
+        params,
+        rpc_id: Some(json!(id)),
+        caller: Some(intent_core::Caller::Wire {
+            principal_id: primary.clone(),
+            host_role: intent_core::HostRole::Owner,
+        }),
+        credential: Some(intent_core::caller::WireCredential::Legacy {
+            principal_id: primary.clone(),
+            authority: token_store.legacy_authority(token.clone()),
+        }),
+        desktop: None,
+        client_id: None,
+        is_tcp: true,
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+
+    // Control: before any drain, a forwarded call that fails on its own keeps
+    // its own error (the mapping is only for a holder that is stopping).
+    let bad = intent_transport::ReplicaForwarder::forward_unary(
+        &*forwarder,
+        make_req(1, "host.exec", json!({ "command": "" })),
+    )
+    .await;
+    match bad {
+        intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+            let v: Value = serde_json::from_str(&frame).unwrap();
+            assert!(v["error"].is_object(), "invalid host.exec errors: {frame}");
+            assert_ne!(
+                v["error"]["data"]["code"],
+                json!("holder-changed"),
+                "{frame}"
+            );
+        }
+        other => panic!("expected a plain error reply, got {other:?}"),
+    }
+
+    let started = dir.path().join("started");
+    let long_req = make_req(
+        2,
+        "host.exec",
+        json!({
+            "command": "sh",
+            // timing-guard: the holder command must still run when the drain cuts it off
+            "args": ["-c", "touch \"$1\"; sleep 30", "sh", started.to_str().unwrap()],
+            "timeoutMs": 60_000,
+        }),
+    );
+    let in_flight = Arc::clone(&forwarder);
+    let call = tokio::spawn(async move {
+        intent_transport::ReplicaForwarder::forward_unary(&*in_flight, long_req).await
+    });
+    let guard = intentd_test_support::test_timeout(Duration::from_secs(20));
+    tokio::time::timeout(guard, async {
+        while !started.exists() {
+            // timing-guard: poll interval for the command's start marker, under the hang guard
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the forwarded host.exec started on the holder");
+
+    // The hand-off's drain, in its order: connections close, host commands
+    // stop; the fence has not fired yet.
+    let _ = conn.close_all();
+    let runtime = svc.host_exec_runtime();
+    runtime.begin_shutdown();
+    runtime.shutdown().await;
+    assert!(!fence.is_fenced());
+
+    let outcome = tokio::time::timeout(guard, call)
+        .await
+        .expect("the forwarded call returns once the drain cut it off")
+        .unwrap();
+    match outcome {
+        intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+            let v: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(v["id"], json!(2), "{frame}");
+            assert_eq!(v["error"]["code"], json!(-32603), "{frame}");
+            assert_eq!(
+                v["error"]["data"]["code"],
+                json!("holder-changed"),
+                "{frame}"
+            );
+            assert_eq!(v["error"]["data"]["retryable"], json!(false), "{frame}");
+            assert_eq!(v["error"]["data"]["outcome"], json!("unknown"), "{frame}");
+        }
+        other => panic!("expected holder-changed, got {other:?}"),
+    }
+
+    // A call that reaches the holder after the drain began is refused before
+    // dispatch (`NotHolder`): nothing runs, and the replica answers with the
+    // retryable `holder-unavailable` once no other holder appears.
+    let late = dir.path().join("late");
+    let refused = intent_transport::ReplicaForwarder::forward_unary(
+        &*forwarder,
+        make_req(
+            3,
+            "host.exec",
+            json!({ "command": "touch", "args": [late.to_str().unwrap()] }),
+        ),
+    )
+    .await;
+    match refused {
+        intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+            let v: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(
+                v["error"]["data"]["code"],
+                json!("holder-unavailable"),
+                "{frame}"
+            );
+            assert_eq!(v["error"]["data"]["retryable"], json!(true), "{frame}");
+        }
+        other => panic!("expected holder-unavailable, got {other:?}"),
+    }
+    assert!(
+        !late.exists(),
+        "a call refused before dispatch has no side effects"
+    );
+
+    holder.stop().await;
+}
+
 /// §13.4: Timeout before send keeps `retryable: true`; timeout after send
 /// returns `retryable: false, outcome: "unknown"` and sends `ForwardKind::Cancel`.
 #[tokio::test]

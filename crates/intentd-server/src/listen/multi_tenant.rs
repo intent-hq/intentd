@@ -393,6 +393,7 @@ impl ServerPairingInfo for TenantPairing {
 struct MountedTenant {
     ws: Arc<WsApiServer>,
     fence: Option<TenantFence>,
+    connections: ClientConnections,
     reverse: Arc<PrimaryReverseRegistry>,
     guest_seats: Option<Arc<StoreGuestSeats>>,
     _guest_limits_follower: Option<AbortOnDrop>,
@@ -449,6 +450,7 @@ impl ForwardTargetLookup for SharedRouterState {
         map.get(tenant_id).map(|slot| MountedForwardTarget {
             ws: slot.ws.clone(),
             fence: slot.fence.clone(),
+            connections: Some(slot.connections.clone()),
         })
     }
 }
@@ -883,6 +885,7 @@ impl MultiTenantListener {
         let slot = MountedTenant {
             ws,
             fence,
+            connections: mount.connections.clone(),
             reverse: mount.reverse.clone(),
             guest_seats,
             _guest_limits_follower: guest_limits_follower,
@@ -1455,6 +1458,7 @@ mod tests {
             MountedTenant {
                 ws: ws.clone(),
                 fence: None,
+                connections: ClientConnections::default(),
                 reverse,
                 guest_seats: None,
                 _guest_limits_follower: None,

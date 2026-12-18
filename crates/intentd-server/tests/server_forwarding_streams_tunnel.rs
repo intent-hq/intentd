@@ -799,8 +799,41 @@ async fn forwarded_remote_link_traffic_start_snapshot_stop_and_holder_crash_keep
         "stopped traffic stream must not leak duplicate records after restart: {notifs:?}"
     );
 
+    // Only frames after the holder loss count (the earlier `stop` emitted a
+    // real `active: false` batch).
+    notifs.clear();
     *h.holder_target.lock().unwrap() = None;
     h.holder_fence.fire("simulated takeover");
+
+    // Holder loss ends the capture: the replica emits one stop-shaped
+    // `remoteLinkTraffic:records` (no records, `capture.active: false`), as a
+    // `stop` would, so the desktop's capture view does not stay "capturing".
+    let stop_ev = recv_matching_event(&mut ws, &mut notifs, |f| {
+        f["method"] == "events.event"
+            && f["params"]["event"]["type"] == "remoteLinkTraffic:records"
+            && f["params"]["event"]["data"]["capture"]["active"] == json!(false)
+    })
+    .await;
+    let data = &stop_ev["params"]["event"]["data"];
+    assert_eq!(data["records"], json!([]), "synthetic stop: {stop_ev}");
+    let capture = &data["capture"];
+    assert_eq!(
+        capture["payloads"],
+        json!(true),
+        "stop resets payloads: {capture}"
+    );
+    assert!(capture.get("startedAt").is_none(), "{capture}");
+    for counter in ["retained", "evicted", "dropped", "oversized"] {
+        assert_eq!(capture[counter], json!(0), "{counter}: {capture}");
+    }
+    assert_eq!(
+        capture["maxRecords"], started2["result"]["capture"]["maxRecords"],
+        "keeps the holder's limits: {capture}"
+    );
+    assert_eq!(
+        capture["maxPayloadBytes"],
+        started2["result"]["capture"]["maxPayloadBytes"]
+    );
 
     let caps = rpc_call_collecting_notifications(
         &mut ws,
@@ -811,6 +844,14 @@ async fn forwarded_remote_link_traffic_start_snapshot_stop_and_holder_crash_keep
     )
     .await;
     assert!(caps["result"].is_object(), "main WS stayed open: {caps}");
+    let second_stops = notifs
+        .iter()
+        .filter(|f| {
+            f["params"]["event"]["type"] == "remoteLinkTraffic:records"
+                && f["params"]["event"]["data"]["capture"]["active"] == json!(false)
+        })
+        .count();
+    assert_eq!(second_stops, 0, "exactly one synthetic stop: {notifs:?}");
 
     h.stop().await;
 }
