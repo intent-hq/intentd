@@ -199,6 +199,7 @@ pub async fn start_at_with_store(
 impl DeviceFlow {
     /// Minimum seconds callers must wait before the next [`Self::poll_once`]
     /// (grows when GitHub answers `slow_down`).
+    #[must_use]
     pub fn interval_secs(&self) -> u64 {
         self.interval
     }
