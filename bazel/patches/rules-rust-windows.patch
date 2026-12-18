@@ -1,0 +1,418 @@
+diff --git a/cargo/private/cargo_build_script.bzl b/cargo/private/cargo_build_script.bzl
+index 724a7c1..04ecaca 100644
+--- a/cargo/private/cargo_build_script.bzl
++++ b/cargo/private/cargo_build_script.bzl
+@@ -509,7 +509,7 @@ def _cargo_build_script_impl(ctx):
+     linker, _, link_args, linker_env = get_linker_and_args(ctx, "bin", toolchain, cc_toolchain, feature_configuration, None)
+     env.update(**linker_env)
+     env["LD"] = linker
+-    env["LDFLAGS"] = " ".join(_pwd_flags(link_args))
++    env["LDFLAGS"] = " ".join(['"{}"'.format(f) if " " in f and not f.startswith('"') else f for f in _pwd_flags(link_args)])
+ 
+     # Defaults for cxx flags.
+     env["ARFLAGS"] = ""
+diff --git a/cargo/private/cargo_build_script_runner/bin.rs b/cargo/private/cargo_build_script_runner/bin.rs
+index 4b928f4..9495009 100644
+--- a/cargo/private/cargo_build_script_runner/bin.rs
++++ b/cargo/private/cargo_build_script_runner/bin.rs
+@@ -62,6 +62,59 @@ fn parse_env_file(contents: &str) -> Result<Vec<(String, String)>, String> {
+     Ok(variables)
+ }
+ 
++#[cfg(windows)]
++struct WinShortDir {
++    link: PathBuf,
++    target: PathBuf,
++    rel_link: String,
++    rel_target: String,
++}
++
++#[cfg(windows)]
++impl WinShortDir {
++    fn maybe_create(exec_root: &Path, prefix: &str, target: &Path, rel_target: &str) -> Option<Self> {
++        if target.as_os_str().len() <= 140 {
++            return None;
++        }
++        let tmp_dir = exec_root.join("bazel-out").join("_tmp");
++        create_dir_all(&tmp_dir).ok()?;
++        let name = format!("{}_{}", prefix, std::process::id());
++        let link = tmp_dir.join(&name);
++        if link.as_os_str().len() >= target.as_os_str().len() {
++            return None;
++        }
++        let _ = remove_symlink(&link);
++        symlink(target, &link).ok()?;
++        Some(Self {
++            link,
++            target: target.to_path_buf(),
++            rel_link: format!("bazel-out/_tmp/{name}"),
++            rel_target: rel_target.replace('\\', "/"),
++        })
++    }
++
++    fn restore(&self, mut text: String) -> String {
++        let link_bs = self.link.to_string_lossy().replace('/', "\\");
++        let link_fs = self.link.to_string_lossy().replace('\\', "/");
++        let target_bs = self.target.to_string_lossy().replace('/', "\\");
++        let target_fs = self.target.to_string_lossy().replace('\\', "/");
++        let rel_link_bs = self.rel_link.replace('/', "\\");
++        let rel_target_bs = self.rel_target.replace('/', "\\");
++        text = text.replace(&link_bs, &target_bs);
++        text = text.replace(&link_fs, &target_fs);
++        text = text.replace(&rel_link_bs, &rel_target_bs);
++        text = text.replace(&self.rel_link, &self.rel_target);
++        text
++    }
++}
++
++#[cfg(windows)]
++impl Drop for WinShortDir {
++    fn drop(&mut self) {
++        let _ = remove_symlink(&self.link);
++    }
++}
++
+ fn run_buildrs() -> Result<(), String> {
+     // We use exec_root.join rather than std::fs::canonicalize, to avoid resolving symlinks, as
+     // some execution strategies and remote execution environments may use symlinks in ways which
+@@ -71,7 +124,7 @@ fn run_buildrs() -> Result<(), String> {
+     let exec_root = env::current_dir().expect("Failed to get current directory");
+     let manifest_dir_env = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR was not set");
+     let rustc_env = env::var("RUSTC").expect("RUSTC was not set");
+-    let manifest_dir = exec_root.join(manifest_dir_env);
++    let manifest_dir = exec_root.join(&manifest_dir_env);
+     let rustc = exec_root.join(&rustc_env);
+     let Args {
+         progname,
+@@ -129,13 +182,31 @@ fn run_buildrs() -> Result<(), String> {
+ 
+     let working_directory = resolve_rundir(&rundir, &exec_root, &manifest_dir)?;
+ 
++    #[cfg(windows)]
++    let short_manifest = WinShortDir::maybe_create(&exec_root, "m", &manifest_dir, &manifest_dir_env);
++    #[cfg(windows)]
++    let short_out = WinShortDir::maybe_create(&exec_root, "o", &out_dir_abs, &out_dir);
++    #[cfg(windows)]
++    let effective_manifest_dir = short_manifest.as_ref().map(|s| s.link.as_path()).unwrap_or(manifest_dir.as_path());
++    #[cfg(not(windows))]
++    let effective_manifest_dir = manifest_dir.as_path();
++    #[cfg(windows)]
++    let effective_out_dir = short_out.as_ref().map(|s| s.link.as_path()).unwrap_or(out_dir_abs.as_path());
++    #[cfg(not(windows))]
++    let effective_out_dir = out_dir_abs.as_path();
++    let effective_working_dir = if working_directory == manifest_dir {
++        effective_manifest_dir
++    } else {
++        working_directory.as_path()
++    };
++
+     let script_path = exec_root.join(&progname);
+     let mut command = Command::new(&script_path);
+     command
+-        .current_dir(&working_directory)
++        .current_dir(effective_working_dir)
+         .envs(target_env_vars)
+-        .env("OUT_DIR", &out_dir_abs)
+-        .env("CARGO_MANIFEST_DIR", manifest_dir)
++        .env("OUT_DIR", effective_out_dir)
++        .env("CARGO_MANIFEST_DIR", effective_manifest_dir)
+         .env("RUSTC", rustc)
+         .env("RUST_BACKTRACE", "full");
+ 
+@@ -215,19 +286,36 @@ fn run_buildrs() -> Result<(), String> {
+             },
+         )?;
+ 
++    let restore_paths = |#[allow(unused_mut)] mut s: String| -> String {
++        #[cfg(windows)]
++        {
++            if let Some(m) = &short_manifest {
++                s = m.restore(s);
++            }
++            if let Some(o) = &short_out {
++                s = o.restore(s);
++            }
++        }
++        s
++    };
++
+     write(
+         &env_file,
+-        BuildScriptOutput::outputs_to_env(&buildrs_outputs, &exec_root.to_string_lossy(), &out_dir)
+-            .as_bytes(),
++        restore_paths(BuildScriptOutput::outputs_to_env(
++            &buildrs_outputs,
++            &exec_root.to_string_lossy(),
++            &out_dir,
++        ))
++        .as_bytes(),
+     )
+     .unwrap_or_else(|e| panic!("Unable to write file {:?}: {:#?}", env_file, e));
+     write(
+         &output_dep_env_path,
+-        BuildScriptOutput::outputs_to_dep_env(
++        restore_paths(BuildScriptOutput::outputs_to_dep_env(
+             &buildrs_outputs,
+             &crate_links,
+             &exec_root.to_string_lossy(),
+-        )
++        ))
+         .as_bytes(),
+     )
+     .unwrap_or_else(|e| panic!("Unable to write file {:?}: {:#?}", output_dep_env_path, e));
+@@ -253,23 +341,23 @@ fn run_buildrs() -> Result<(), String> {
+         &out_dir,
+     );
+ 
+-    write(&compile_flags_file, compile_flags.as_bytes())
++    write(&compile_flags_file, restore_paths(compile_flags).as_bytes())
+         .unwrap_or_else(|e| panic!("Unable to write file {:?}: {:#?}", compile_flags_file, e));
+-    write(&link_flags_file, link_flags.as_bytes())
++    write(&link_flags_file, restore_paths(link_flags).as_bytes())
+         .unwrap_or_else(|e| panic!("Unable to write file {:?}: {:#?}", link_flags_file, e));
+-    write(&link_search_paths_file, link_search_paths.as_bytes()).unwrap_or_else(|e| {
++    write(&link_search_paths_file, restore_paths(link_search_paths).as_bytes()).unwrap_or_else(|e| {
+         panic!(
+             "Unable to write file {:?}: {:#?}",
+             link_search_paths_file, e
+         )
+     });
+-    write(&cdylib_link_flags_file, cdylib_link_flags.as_bytes()).unwrap_or_else(|e| {
++    write(&cdylib_link_flags_file, restore_paths(cdylib_link_flags).as_bytes()).unwrap_or_else(|e| {
+         panic!(
+             "Unable to write file {:?}: {:#?}",
+             cdylib_link_flags_file, e
+         )
+     });
+-    write(&bin_link_flags_file, bin_link_flags.as_bytes())
++    write(&bin_link_flags_file, restore_paths(bin_link_flags).as_bytes())
+         .unwrap_or_else(|e| panic!("Unable to write file {:?}: {:#?}", bin_link_flags_file, e));
+ 
+     if !exec_root_links.is_empty() {
+diff --git a/crate_universe/extensions.bzl b/crate_universe/extensions.bzl
+index 8213c2b..c69a698 100644
+--- a/crate_universe/extensions.bzl
++++ b/crate_universe/extensions.bzl
+@@ -791,8 +791,8 @@ def _generate_hub_and_spokes(
+                 "supported_platform_triples": cfg.supported_platform_triples,
+             }
+             kwargs = {}
+-            if len(CARGO_BAZEL_URLS) == 0:
+-                kwargs["generator"] = "@cargo_bazel_bootstrap//:cargo-bazel"
++            if len(CARGO_BAZEL_URLS) == 0 or "win" in module_ctx.os.name:
++                kwargs["generator"] = "@cargo_bazel_bootstrap//:release/cargo-bazel.exe" if "win" in module_ctx.os.name else "@cargo_bazel_bootstrap//:cargo-bazel"
+             local_crate_mirror(
+                 name = crate_repo_name,
+                 options_json = json.encode(options),
+@@ -832,11 +832,11 @@ def _get_generator(module_ctx, host_triple):
+     if use_environ:
+         generator_sha256 = module_ctx.os.environ.get(CARGO_BAZEL_GENERATOR_SHA256)
+         generator_url = module_ctx.os.environ.get(CARGO_BAZEL_GENERATOR_URL)
+-    elif len(CARGO_BAZEL_URLS) == 0:
++    elif len(CARGO_BAZEL_URLS) == 0 or "win" in module_ctx.os.name:
+         # For Bazel 7 and below, `module_ctx.path` will also watch files so to avoid
+         # volatility in lock files caused by referencing host specific files, direct
+         # references are avoided.
+-        return module_ctx.path(Label("@cargo_bazel_bootstrap//:BUILD.bazel")).dirname.get_child("cargo-bazel")
++        return module_ctx.path(Label("@cargo_bazel_bootstrap//:BUILD.bazel")).dirname.get_child("release/cargo-bazel.exe" if "win" in module_ctx.os.name else "cargo-bazel")
+ 
+     else:
+         generator_sha256 = CARGO_BAZEL_SHA256S.get(host_triple.str)
+diff --git a/crate_universe/private/local_crate_mirror.bzl b/crate_universe/private/local_crate_mirror.bzl
+index edf49a6..7d83779 100644
+--- a/crate_universe/private/local_crate_mirror.bzl
++++ b/crate_universe/private/local_crate_mirror.bzl
+@@ -14,13 +14,36 @@ def _local_crate_mirror_impl(repository_ctx):
+ 
+     # TODO: Work out why we can't just symlink here and actually copy.
+     # illicitonion thinks it may be that symlinks didn't get invalidated properly?
+-    for child in repository_ctx.path(path).readdir():
+-        repository_ctx.execute(["cp", "-r", child, repository_ctx.path(child.basename)])
++    if "win" in repository_ctx.os.name:
++        res = repository_ctx.execute([
++            "robocopy",
++            str(path).replace("/", "\\"),
++            str(repository_ctx.path(".")).replace("/", "\\"),
++            "/E",
++            "/NFL",
++            "/NDL",
++            "/NJH",
++            "/NJS",
++            "/NP",
++        ])
++        if res.return_code >= 8:
++            fail("robocopy failed with exit code {}: {}\n{}".format(res.return_code, res.stdout, res.stderr))
++    else:
++        for child in repository_ctx.path(path).readdir():
++            repository_ctx.execute(["cp", "-r", child, repository_ctx.path(child.basename)])
+ 
+-    paths_to_track = execute(repository_ctx, ["find", path, "-type", "f"]).stdout.strip().split("\n")
+-    for path_to_track in paths_to_track:
+-        if path_to_track:
+-            repository_ctx.read(path_to_track)
++    stack = [repository_ctx.path(path)]
++    for _ in range(100000):
++        if not stack:
++            break
++        cur = stack.pop()
++        for entry in cur.readdir():
++            if entry.is_dir:
++                stack.append(entry)
++            elif hasattr(repository_ctx, "watch"):
++                repository_ctx.watch(entry)
++            else:
++                repository_ctx.read(entry)
+ 
+     execute(repository_ctx, [generator, "render", "--options-json", repository_ctx.attr.options_json, "--output-path", repository_ctx.path("BUILD.bazel")])
+ 
+diff --git a/crate_universe/src/metadata/metadata_annotation.rs b/crate_universe/src/metadata/metadata_annotation.rs
+index fb0c62b..bb5a7c4 100644
+--- a/crate_universe/src/metadata/metadata_annotation.rs
++++ b/crate_universe/src/metadata/metadata_annotation.rs
+@@ -277,10 +277,19 @@ impl LockfileAnnotation {
+                 }
+                 None => {
+                     // Test for path deps that may look something like path+file:///var/folders/xs/1d3z0l8977v1_kk4r3_py4l80000gn/T/tmp.AIICMiDy#lazy_static@1.5.0
+-                    if let Some(path_with_suffix) = node.id.repr.strip_prefix("path+file://") {
+-                        if let Some((path_in_lockfile, _suffix)) = path_with_suffix.rsplit_once('#')
++                    if let Some(path_with_suffix) = node.id.repr.strip_prefix("path+") {
++                        if let Some((url_str, _suffix)) = path_with_suffix.rsplit_once('#')
+                         {
+-                            let path = match Utf8Path::new(path_in_lockfile)
++                            let path_in_lockfile = url::Url::parse(url_str)
++                                .ok()
++                                .and_then(|u| u.to_file_path().ok())
++                                .and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
++                                .unwrap_or_else(|| {
++                                    Utf8PathBuf::from(
++                                        url_str.strip_prefix("file://").unwrap_or(url_str),
++                                    )
++                                });
++                            let path = match path_in_lockfile
+                                 .strip_prefix(&metadata.workspace_root)
+                             {
+                                 Ok(suffix) => {
+@@ -318,8 +327,9 @@ impl LockfileAnnotation {
+                                     new_path.push(suffix);
+                                     new_path
+                                 }
+-                                Err(_) => Utf8PathBuf::from(path_in_lockfile),
++                                Err(_) => path_in_lockfile,
+                             };
++                            let path = Utf8PathBuf::from(path.as_str().replace('\\', "/"));
+                             return Ok(SourceAnnotation::Path { path });
+                         }
+                     }
+diff --git a/util/process_wrapper/main.rs b/util/process_wrapper/main.rs
+index 1ab0757..0623e63 100644
+--- a/util/process_wrapper/main.rs
++++ b/util/process_wrapper/main.rs
+@@ -118,9 +118,108 @@ fn process_line(
+     }
+ }
+ 
++#[cfg(windows)]
++struct TempDirGuard(Option<std::path::PathBuf>);
++
++#[cfg(windows)]
++impl Drop for TempDirGuard {
++    fn drop(&mut self) {
++        if let Some(dir) = self.0.take() {
++            let _ = std::fs::remove_dir_all(dir);
++        }
++    }
++}
++
++#[cfg(windows)]
++fn compact_windows_ldeps(args: &[String]) -> Result<TempDirGuard, ProcessWrapperError> {
++    let mut guard = TempDirGuard(None);
++    for arg in args {
++        let Some(param_path) = arg.strip_prefix('@') else {
++            continue;
++        };
++        let Ok(content) = std::fs::read_to_string(param_path) else {
++            continue;
++        };
++        let lines: Vec<&str> = content.lines().collect();
++        let ldep_total: usize = lines
++            .iter()
++            .filter_map(|l| l.strip_prefix("-Ldependency="))
++            .map(|p| p.len() + 1)
++            .sum();
++        if ldep_total <= 16_000 {
++            continue;
++        }
++        let base = std::path::PathBuf::from("bazel-out").join("_tmp").join(format!(
++            "pw_ld_{}_{}",
++            std::process::id(),
++            std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .map(|d| d.as_nanos())
++                .unwrap_or(0)
++        ));
++        let target_dir = base.join("t");
++        let exec_dir = base.join("e");
++        std::fs::create_dir_all(&target_dir)
++            .and_then(|_| std::fs::create_dir_all(&exec_dir))
++            .map_err(|e| ProcessWrapperError(format!("failed to create ldep dir: {e}")))?;
++        guard.0 = Some(base.clone());
++
++        let mut new_lines: Vec<String> = Vec::with_capacity(lines.len());
++        let mut added_compact = false;
++        for line in lines {
++            if let Some(dir_str) = line.strip_prefix("-Ldependency=") {
++                if !added_compact {
++                    new_lines.push(format!("-Ldependency={}", target_dir.display()));
++                    new_lines.push(format!("-Ldependency={}", exec_dir.display()));
++                    added_compact = true;
++                }
++                let dest_dir = if dir_str.contains("-exec") {
++                    &exec_dir
++                } else {
++                    &target_dir
++                };
++                if let Ok(entries) = std::fs::read_dir(dir_str) {
++                    for entry in entries.flatten() {
++                        let src = entry.path();
++                        let Some(ext) = src.extension().and_then(|e| e.to_str()) else {
++                            continue;
++                        };
++                        if !matches!(ext, "rlib" | "rmeta" | "dll" | "lib" | "a" | "so" | "dylib") {
++                            continue;
++                        }
++                        let Some(name) = src.file_name() else {
++                            continue;
++                        };
++                        let dst = dest_dir.join(name);
++                        if !dst.exists() {
++                            if std::fs::hard_link(&src, &dst).is_err() {
++                                if let Ok(abs_src) = std::fs::canonicalize(&src) {
++                                    let _ = std::os::windows::fs::symlink_file(&abs_src, &dst)
++                                        .or_else(|_| std::fs::copy(&abs_src, &dst).map(|_| ()));
++                                }
++                            }
++                        }
++                    }
++                }
++            } else {
++                new_lines.push(line.to_owned());
++            }
++        }
++        let mut out = new_lines.join("\n");
++        out.push('\n');
++        std::fs::write(param_path, out)
++            .map_err(|e| ProcessWrapperError(format!("failed to rewrite param file: {e}")))?;
++        break;
++    }
++    Ok(guard)
++}
++
+ fn main() -> Result<(), ProcessWrapperError> {
+     let opts = options().map_err(|e| ProcessWrapperError(e.to_string()))?;
+ 
++    #[cfg(windows)]
++    let _ldep_guard = compact_windows_ldeps(&opts.child_arguments)?;
++
+     let mut command = Command::new(opts.executable);
+     command
+         .args(opts.child_arguments)

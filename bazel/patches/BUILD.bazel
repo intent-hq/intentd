@@ -1,0 +1,5 @@
+exports_files([
+    "octocrab-workspace.patch",
+    "openssl-src-runtime-dir.patch",
+    "rules-rust-windows.patch",
+])
