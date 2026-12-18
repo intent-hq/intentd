@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.501] - 2026-12-18
+
+### 🐛 Bug Fixes
+
+- *(forward)* Signal holder loss to traffic captures and clean hand-offs ([#4558](https://github.com/intent-hq/intentd/pull/4558))
+
+### ⚙️ Miscellaneous Tasks
+
+- Bump syn from 2.0.118 to 3.0.10 ([#3819](https://github.com/intent-hq/intentd/pull/3819))
+- Update Cargo.lock dependencies
+
+
 ## [0.11.500] - 2026-12-17
 
 ### 📚 Documentation
