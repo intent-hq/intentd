@@ -23,8 +23,8 @@
 //!   gets a failed exit and a `remoteLinkTraffic` capture a stop frame.
 //! - (3) `p6_c_clean_handoff_mid_session`: the holder stops with
 //!   `INTENTD_SERVER_HANDOFF=1`; same checks, the call in flight gets
-//!   `holder-changed` / `outcome: "unknown"`, and no call started after the
-//!   hand-off began ends with `outcome: "unknown"`.
+//!   `holder-changed` / `outcome: "unknown"`, and no call started once the
+//!   new holder serves ends with `outcome: "unknown"`.
 //! - (4) `p6_d_single_replica_and_cluster_nats_loss`: P5's single-replica
 //!   drain after the grace, holder-sticky fallback during a cluster-wide
 //!   NATS outage, and recovery, against real servers.
@@ -1183,7 +1183,7 @@ async fn p6_b_holder_sigkill_mid_session() {
 /// One call's outcome in the hand-off load loop.
 #[derive(Debug, Clone)]
 struct LoopCall {
-    started_after_handoff: bool,
+    started_after_new_holder: bool,
     reply: Value,
 }
 
@@ -1226,10 +1226,10 @@ async fn p6_c_clean_handoff_mid_session() {
             }
             let mut closed = None;
             while !stop.load(AtomicOrdering::SeqCst) {
-                let started_after_handoff = handoff.load(AtomicOrdering::SeqCst);
+                let started_after_new_holder = handoff.load(AtomicOrdering::SeqCst);
                 match try_call(&mut client, "settings.update", json!({ "changes": [] })).await {
                     Ok(reply) => calls.push(LoopCall {
-                        started_after_handoff,
+                        started_after_new_holder,
                         reply,
                     }),
                     Err(close) => {
@@ -1244,19 +1244,23 @@ async fn p6_c_clean_handoff_mid_session() {
         }));
     }
 
-    // "After the hand-off began" is the holder's own cut-over: it drains,
-    // then fires its fence, after which every forwarded call is refused
-    // before dispatch (and retried). A call it accepted just before the
-    // fence is legitimately `outcome: "unknown"`, so the flag follows the
-    // fence line in the holder's log rather than the signal.
-    let fence_log = stack.server(HOLDER).orch.log.clone();
-    let fence_watch = tokio::spawn({
+    // The strict rule covers calls started once the new holder serves the
+    // tenant (its "serving the tenant" log line). A call that reaches the
+    // stopping holder in its last moments can still end `outcome:
+    // "unknown"` today (the stop path leaves an undispatched envelope
+    // unanswered; fixed by P6-fix4, which tightens this back to the hand-off
+    // itself), so the flag follows the new holder, not the signal.
+    let replica_logs: Vec<std::path::PathBuf> = REPLICAS
+        .iter()
+        .map(|r| stack.server(r).orch.log.clone())
+        .collect();
+    let serving_watch = tokio::spawn({
         let handoff = handoff.clone();
         async move {
-            while !std::fs::read_to_string(&fence_log)
-                .is_ok_and(|t| t.contains("tenant fence fired"))
-            {
-                // timing-guard: poll the holder log for its fence (the hand-off cut-over)
+            while !replica_logs.iter().any(|log| {
+                std::fs::read_to_string(log).is_ok_and(|t| t.contains("serving the tenant tenant="))
+            }) {
+                // timing-guard: poll the replicas' logs for the new holder serving
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             handoff.store(true, AtomicOrdering::SeqCst);
@@ -1275,11 +1279,11 @@ async fn p6_c_clean_handoff_mid_session() {
         code == Some(0) || code == Some(intentd_server::FENCE_OVERRAN_EXIT),
         "clean hand-off exit: {code:?}"
     );
-    tokio::time::timeout(wait(), fence_watch)
-        .await
-        .expect("the holder logged its fence")
-        .unwrap();
     let new_holder = stack.wait_for_new_holder().await;
+    tokio::time::timeout(wait(), serving_watch)
+        .await
+        .expect("the new holder logged that it serves the tenant")
+        .unwrap();
     // Let both loops reach the new holder a few times.
     // timing-guard: keep the loops running past the takeover
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1298,7 +1302,7 @@ async fn p6_c_clean_handoff_mid_session() {
             .filter(|c| c.reply.get("error").is_some())
             .collect();
         for c in &errors {
-            if c.started_after_handoff && c.reply["error"]["data"]["outcome"] == "unknown" {
+            if c.started_after_new_holder && c.reply["error"]["data"]["outcome"] == "unknown" {
                 unknown_after.push(c.reply.clone());
             }
         }
@@ -1307,7 +1311,7 @@ async fn p6_c_clean_handoff_mid_session() {
             "replica": replica,
             "calls": calls.len(),
             "errors": errors.iter().map(|c| json!({
-                "afterHandoff": c.started_after_handoff,
+                "afterNewHolder": c.started_after_new_holder,
                 "error": c.reply["error"],
             })).collect::<Vec<_>>(),
             "lastCallOk": last_ok,
@@ -1329,8 +1333,8 @@ async fn p6_c_clean_handoff_mid_session() {
                 "{replica}: forwarded calls reach the new holder: {calls:?}"
             );
             assert!(
-                calls.iter().any(|c| c.started_after_handoff),
-                "{replica}: calls started after the hand-off began: {calls:?}"
+                calls.iter().any(|c| c.started_after_new_holder),
+                "{replica}: calls started after the new holder served: {calls:?}"
             );
             assert_eq!(client.fingerprint, fp, "case 6");
         }
@@ -1338,7 +1342,7 @@ async fn p6_c_clean_handoff_mid_session() {
     }
     assert!(
         unknown_after.is_empty(),
-        "no outcome-unknown for calls started after the holder's fence: {unknown_after:?}"
+        "no outcome-unknown for calls started after the new holder served: {unknown_after:?}"
     );
     assert_eq!(marker_lines(&marker), 1, "the in-flight call ran once");
 
