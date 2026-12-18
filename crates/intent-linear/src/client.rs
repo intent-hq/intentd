@@ -101,10 +101,10 @@ pub(crate) fn graphql_data(mut resp: Value) -> Result<Value> {
             let ext_code = ext.and_then(|e| e.get("code")).and_then(Value::as_str);
             let ext_type = ext.and_then(|e| e.get("type")).and_then(Value::as_str);
             return Err(match (ext_code, ext_type) {
-                (Some("RATELIMITED" | "RATE_LIMITED" | "RATE_LIMIT"), _) => {
-                    Error::RateLimited(format!("graphql error: {msg}"))
-                }
-                (Some("AUTHENTICATION_ERROR"), _) => Error::Auth(format!("graphql error: {msg}")),
+                (Some("RATELIMITED" | "RATE_LIMITED" | "RATE_LIMIT"), _)
+                | (_, Some("Ratelimited")) => Error::RateLimited(format!("graphql error: {msg}")),
+                (Some("AUTHENTICATION_ERROR" | "UNAUTHENTICATED" | "AuthenticationError"), _)
+                | (_, Some("AuthenticationError")) => Error::Auth(format!("graphql error: {msg}")),
                 (Some("ENTITY_NOT_FOUND"), _) | (_, Some("EntityNotFound")) => {
                     Error::NotFound(format!("graphql error: {msg}"))
                 }
@@ -157,6 +157,17 @@ mod tests {
         .unwrap_err();
         assert!(matches!(rate_limited, Error::RateLimited(m) if m.contains("Rate limit exceeded")));
 
+        let rate_limited_by_type = graphql_data(json!({
+            "errors": [{
+                "message": "Rate limit exceeded",
+                "extensions": { "type": "Ratelimited" }
+            }]
+        }))
+        .unwrap_err();
+        assert!(
+            matches!(rate_limited_by_type, Error::RateLimited(m) if m.contains("Rate limit exceeded"))
+        );
+
         let auth = graphql_data(json!({
             "errors": [{
                 "message": "Authentication required",
@@ -165,6 +176,24 @@ mod tests {
         }))
         .unwrap_err();
         assert!(matches!(auth, Error::Auth(m) if m.contains("Authentication required")));
+
+        let auth_unauthenticated = graphql_data(json!({
+            "errors": [{
+                "message": "Invalid token",
+                "extensions": { "code": "UNAUTHENTICATED" }
+            }]
+        }))
+        .unwrap_err();
+        assert!(matches!(auth_unauthenticated, Error::Auth(m) if m.contains("Invalid token")));
+
+        let auth_by_type = graphql_data(json!({
+            "errors": [{
+                "message": "Authentication failed",
+                "extensions": { "type": "AuthenticationError" }
+            }]
+        }))
+        .unwrap_err();
+        assert!(matches!(auth_by_type, Error::Auth(m) if m.contains("Authentication failed")));
 
         let not_found_by_type = graphql_data(json!({
             "errors": [{
