@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.507] - 2026-12-18
+
+### 🚀 Features
+
+- Bundle an Intent view authoring skill and starter kits ([#4565](https://github.com/intent-hq/intentd/pull/4565))
+
+
 ## [0.11.506] - 2026-12-18
 
 ### 🚀 Features
