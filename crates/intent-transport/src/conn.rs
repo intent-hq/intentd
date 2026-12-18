@@ -413,6 +413,9 @@ fn build_forward_req(
     params: Value,
     rpc_id: Option<Value>,
     client_id: Option<ClientId>,
+    // Only forwarded unary calls carry the hello: the holder re-binds it for
+    // unary dispatch alone (channels, streams and app sessions never read
+    // the bound client id), so the other kinds pass `None`.
     hello: Option<&crate::reverse::HelloBinding>,
 ) -> crate::forward::ForwardUnaryRequest {
     crate::forward::ForwardUnaryRequest {
@@ -437,8 +440,17 @@ fn build_forward_req(
 /// hello applies: the member browser grant is recomputed for the re-verified
 /// caller, and [`PrimaryReverseGuard::bind`] refuses a connection that may not
 /// host tabs (a guest keeps only `subs.hello`, as on a direct connection).
+///
+/// The holder does not trust the replica's identity blindly: it is bound only
+/// when it is already scoped to the re-verified caller (what a direct hello's
+/// [`crate::client::scope_to_caller`] would produce) and agrees with the
+/// envelope's `clientId` and desktop connection, when present. Anything else
+/// runs the call un-hello'd. A non-administrator whose hello'd id predates a
+/// demotion (unscoped) is therefore refused here, unlike on a direct
+/// connection, which fails closed.
 pub(crate) async fn bind_forwarded_hello(
     identity: crate::reverse::ReverseClientIdentity,
+    forwarded_client_id: Option<&ClientId>,
     api: &dyn intent_core::WorkspaceApi,
     reverse: &ReverseChannel,
     reverse_guard: &PrimaryReverseGuard,
@@ -450,6 +462,17 @@ pub(crate) async fn bind_forwarded_hello(
         capabilities,
         host,
     } = identity;
+    let desktop_id = intent_core::desktop::current_connection().map(|desktop| desktop.client_id);
+    if crate::client::scope_to_caller(client_id.clone()) != client_id
+        || forwarded_client_id.is_some_and(|id| *id != client_id)
+        || desktop_id.is_some_and(|id| id != client_id)
+    {
+        tracing::warn!(
+            client_id = %client_id.as_str(),
+            "forward: refused a forwarded hello not scoped to its caller"
+        );
+        return;
+    }
     let crate::reverse::ClaimedHello::Reserved(hello) = reverse_guard
         .claim_hello(client_id)
         .complete(name, capabilities, host)
@@ -1079,6 +1102,11 @@ pub(crate) struct ConnSubs {
     /// rehome, and a connection without a successful hello has nothing to
     /// bind with.
     pub(crate) hello: Option<crate::reverse::HelloBinding>,
+    /// Registry that decorates `browser.listTabs` with host presence when it
+    /// is not the connection's own: a forwarded call runs on a throwaway
+    /// per-call registry (for its hello binding only), so the holder sets
+    /// its live tenant registry here for the cluster-wide presence view.
+    pub(crate) presence_registry: Option<crate::reverse::PrimaryReverseRegistry>,
     /// The connection's presence identity (multiplayer w5); dropping it with
     /// the registry publishes the offline transition and releases every
     /// `note.presence` lease — declared after `subs` so the forwarders'
@@ -1455,7 +1483,7 @@ pub(crate) async fn process_captured_frame(
                     value.get("params").cloned().unwrap_or(Value::Null),
                     rpc_id.clone(),
                     client_id.clone(),
-                    subs.hello.as_ref(),
+                    None,
                 );
                 match conn_fwd.forwarder.attach_app_session(req).await {
                     crate::forward::ForwardAppAttachOutcome::Attached(handle) => {
@@ -1656,7 +1684,7 @@ pub(crate) async fn process_captured_frame(
                             value.get("params").cloned().unwrap_or(Value::Null),
                             rpc_id.clone(),
                             client_id.clone(),
-                            subs.hello.as_ref(),
+                            None,
                         );
                         match conn_fwd.forwarder.open_channel(req).await {
                             crate::forward::ForwardChannelOutcome::Opened(handle) => {
@@ -1710,7 +1738,7 @@ pub(crate) async fn process_captured_frame(
                             value.get("params").cloned().unwrap_or(Value::Null),
                             rpc_id.clone(),
                             client_id.clone(),
-                            subs.hello.as_ref(),
+                            None,
                         );
                         match conn_fwd.forwarder.open_stream(req).await {
                             crate::forward::ForwardStreamOutcome::Opened(handle) => {
@@ -2047,7 +2075,10 @@ pub(crate) async fn process_captured_frame(
             let guest_client_id = (!reverse.may_host_browser())
                 .then(|| subs.hello.as_ref().map(|hello| hello.client_id().clone()))
                 .flatten();
-            let registry = reverse_guard.registry();
+            let registry = subs
+                .presence_registry
+                .clone()
+                .or_else(|| reverse_guard.registry());
             let context = context.clone();
             let (rpc_id, method) = (rpc_id.clone(), method.clone());
             subs.track_rpc_task(tokio::spawn(async move {
@@ -5177,6 +5208,80 @@ mod tests {
         // Without a relayed status it still has the stop's full shape.
         let bare = stopped_traffic_capture(None);
         assert_eq!(bare, intent_core::link_traffic::LinkTraffic::new().stop());
+    }
+
+    /// The holder binds a forwarded hello only when it is scoped to the
+    /// re-verified caller and agrees with the envelope's `clientId` and
+    /// desktop connection; otherwise the call runs un-hello'd.
+    #[tokio::test]
+    async fn forwarded_hello_binds_only_when_scoped_to_its_caller() {
+        struct MemberApi;
+        impl intent_core::WorkspaceApi for MemberApi {
+            fn principal_host_role(
+                &self,
+                _: intent_core::PrincipalId,
+            ) -> intent_core::BoxFuture<'_, intent_core::Result<intent_core::HostRole>>
+            {
+                Box::pin(async { Ok(intent_core::HostRole::Member) })
+            }
+        }
+        let api: Arc<dyn intent_core::WorkspaceApi> = Arc::new(MemberApi);
+        let bob = intent_core::PrincipalId::from("p-bob");
+        let caller = intent_core::Caller::Wire {
+            principal_id: bob.clone(),
+            host_role: intent_core::HostRole::Member,
+        };
+        let identity = |id: &str| crate::reverse::ReverseClientIdentity {
+            client_id: ClientId::from(id),
+            name: Some("laptop".into()),
+            capabilities: serde_json::json!({ "browserExec": true }),
+            host: intent_core::ClientHostInfo::default(),
+        };
+        let desktop = |id: &str| intent_core::desktop::DesktopConnection {
+            client_id: ClientId::from(id),
+            principal_id: bob.clone(),
+            connection_epoch: "epoch".into(),
+        };
+        let cases: [(&str, Option<&str>, Option<&str>, bool); 6] = [
+            ("p-bob:desk", None, None, true),
+            ("p-bob:desk", Some("p-bob:desk"), Some("p-bob:desk"), true),
+            ("p-alice:desk", None, None, false),
+            ("desk", None, None, false),
+            ("p-bob:desk", Some("p-bob:other"), None, false),
+            ("p-bob:desk", None, Some("p-bob:other"), false),
+        ];
+        for (hello_id, envelope_id, desktop_id, bound) in cases {
+            let (tx, _rx) = mpsc::channel(1);
+            let reverse = ReverseChannel::new(tx)
+                .with_administrator(false)
+                .with_member_authority(api.clone(), Some(&caller));
+            let guard = crate::reverse::PrimaryReverseRegistry::new()
+                .register(reverse.clone(), crate::reverse::ReverseTransport::Wss);
+            let mut subs = ConnSubs::default();
+            let envelope_id = envelope_id.map(ClientId::from);
+            intent_core::desktop::with_connection(
+                desktop_id.map(desktop),
+                crate::context::with_request_context(true, Some(caller.clone()), async {
+                    bind_forwarded_hello(
+                        identity(hello_id),
+                        envelope_id.as_ref(),
+                        api.as_ref(),
+                        &reverse,
+                        &guard,
+                        &mut subs,
+                    )
+                    .await;
+                }),
+            )
+            .await;
+            let case = format!("{hello_id} envelope={envelope_id:?} desktop={desktop_id:?}");
+            assert_eq!(
+                guard.bound_client_id(),
+                bound.then(|| ClientId::from(hello_id)),
+                "{case}"
+            );
+            assert_eq!(subs.hello.is_some(), bound, "{case}");
+        }
     }
 
     #[tokio::test]

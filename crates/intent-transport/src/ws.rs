@@ -1149,6 +1149,7 @@ impl WsApiServer {
         };
         let (out_tx, mut out_rx) = conn::outbound_channel();
         let mut subs = ConnSubs::with_owned_rpc_tasks();
+        subs.presence_registry = Some(ready.reverse_registry.as_ref().clone());
         // Use a closed dummy sender for ReverseChannel so daemon->client reverse
         // RPCs fail fast instead of writing reverse request frames into `out_tx`
         // and corrupting the unary reply (reverse forwarding is P4).
@@ -1172,6 +1173,7 @@ impl WsApiServer {
                     if let Some(identity) = hello {
                         conn::bind_forwarded_hello(
                             identity,
+                            client_id.as_ref(),
                             api.as_ref(),
                             &reverse,
                             &reverse_guard,

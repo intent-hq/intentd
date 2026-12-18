@@ -44,10 +44,14 @@ pub struct ForwardedHello {
     pub client_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default = "empty_object")]
     pub capabilities: Value,
     #[serde(default)]
     pub host: intent_core::ClientHostInfo,
+}
+
+fn empty_object() -> Value {
+    json!({})
 }
 
 impl From<intent_transport::ReverseClientIdentity> for ForwardedHello {
@@ -373,4 +377,58 @@ pub fn server_overloaded_frame(rpc_id: &Value) -> String {
         }
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn envelope_json() -> Value {
+        json!({
+            "tenant_id": "t",
+            "source_instance_id": "peer",
+            "stream_id": 1,
+            "parent_conn_id": 2,
+            "kind": "Unary",
+            "caller": "UnauthenticatedInvite",
+            "client_id": null,
+            "device_name": null,
+            "is_tcp": true,
+            "desktop": null,
+            "client_ip": "127.0.0.1",
+            "rpc_id": 1,
+            "method": "browser.listTabs",
+            "params": {},
+            "deadline_ms": 1000
+        })
+    }
+
+    /// An older replica's envelope (no `hello`) still parses, as un-hello'd,
+    /// and a `None` hello is not serialized, so an older holder sees the
+    /// envelope it always did.
+    #[test]
+    fn hello_is_optional_on_the_wire() {
+        let old: ForwardEnvelope = serde_json::from_value(envelope_json()).unwrap();
+        assert_eq!(old.hello, None);
+        let back = serde_json::to_value(&old).unwrap();
+        assert!(back.get("hello").is_none(), "{back}");
+    }
+
+    /// A hello with only its id fills the same defaults as a direct hello
+    /// (`capabilities: {}`) and round-trips unchanged.
+    #[test]
+    fn hello_round_trips_with_direct_hello_defaults() {
+        let mut raw = envelope_json();
+        raw["hello"] = json!({ "client_id": "p-1:desk" });
+        let env: ForwardEnvelope = serde_json::from_value(raw).unwrap();
+        let hello = env.hello.clone().unwrap();
+        assert_eq!(hello.client_id, "p-1:desk");
+        assert_eq!(hello.capabilities, json!({}));
+        assert_eq!(hello.name, None);
+        let again: ForwardEnvelope =
+            serde_json::from_value(serde_json::to_value(&env).unwrap()).unwrap();
+        assert_eq!(again.hello, Some(hello.clone()));
+        let identity: intent_transport::ReverseClientIdentity = hello.clone().into();
+        assert_eq!(ForwardedHello::from(identity), hello);
+    }
 }

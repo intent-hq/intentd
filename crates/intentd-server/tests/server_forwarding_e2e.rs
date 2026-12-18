@@ -1910,6 +1910,7 @@ mod postgres_e2e {
         replica_listener: MultiTenantListener,
         holder_keeper: ServerProcessKeeper,
         replica_keeper: ServerProcessKeeper,
+        bridges: [Arc<intentd_server::forward::ClusterReverseRegistry>; 2],
         _dir: tempfile::TempDir,
         host: String,
         token: String,
@@ -1924,7 +1925,7 @@ mod postgres_e2e {
                 &uuid::Uuid::new_v4().simple().to_string()[..8]
             );
             let (
-                _pool,
+                pool,
                 dir,
                 served,
                 replica,
@@ -1933,6 +1934,35 @@ mod postgres_e2e {
                 holder_keeper,
                 replica_keeper,
             ) = setup_holder_and_replica(url, &tenant, &mtls, Duration::from_millis(250)).await;
+            // The cluster reverse bridges the binary installs: each side
+            // publishes its hello'd desktops and caches the other's, which
+            // is where tab host presence for a replica desktop comes from.
+            let bridge = |instance: String, store: intent_store::Store| {
+                intentd_server::forward::ClusterReverseRegistry::start_with_timings(
+                    tenant.clone(),
+                    instance.clone(),
+                    store,
+                    pool.clone(),
+                    make_peer_pool(&instance, &mtls),
+                    intent_store::postgres::DESKTOP_CONNECTION_TTL,
+                    Duration::from_secs(10),
+                    Duration::from_millis(200),
+                )
+            };
+            let holder_bridge = bridge(
+                format!("holder-{tenant}"),
+                served.services().store().clone(),
+            );
+            let replica_bridge = bridge(
+                format!("replica-{tenant}"),
+                replica.services().store().clone(),
+            );
+            served
+                .reverse()
+                .set_cluster_bridge(Some(holder_bridge.clone()));
+            replica
+                .reverse()
+                .set_cluster_bridge(Some(replica_bridge.clone()));
             let ws = intent_core::WorkspaceId::new();
             served
                 .services()
@@ -1941,17 +1971,46 @@ mod postgres_e2e {
                 .await
                 .unwrap();
             let token = owner_token(served.services());
-            Self {
+            let pair = Self {
                 served,
                 replica,
                 holder_listener,
                 replica_listener,
                 holder_keeper,
                 replica_keeper,
+                bridges: [holder_bridge, replica_bridge],
                 _dir: dir,
                 host: format!("{tenant}.intent.test"),
                 token,
                 ws,
+            };
+            pair.wait_forwarding_live().await;
+            pair
+        }
+
+        /// Wait until the replica reaches the holder: right after start-up a
+        /// forwarded call can still get the retryable `holder-unavailable`
+        /// while the holder's process row and peer link come up.
+        async fn wait_forwarding_live(&self) {
+            let mut ws = self.connect(true, &self.token, None).await;
+            let deadline = tokio::time::Instant::now()
+                + intentd_test_support::test_timeout(Duration::from_secs(15));
+            for n in 1.. {
+                let reply = rpc_call(
+                    &mut ws,
+                    n,
+                    "browser.listTabs",
+                    json!({ "workspaceId": self.ws }),
+                )
+                .await;
+                if reply["error"]["data"]["code"] != "holder-unavailable" {
+                    assert!(reply.get("error").is_none(), "warm-up listTabs: {reply}");
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "replica never reached the holder: {reply}"
+                );
             }
         }
 
@@ -1982,7 +2041,7 @@ mod postgres_e2e {
             ws
         }
 
-        fn upsert(&self, tab_id: &str, extra: Value) -> Value {
+        fn upsert(&self, tab_id: &str, extra: &Value) -> Value {
             let mut params = json!({
                 "workspaceId": self.ws,
                 "tab": { "tabId": tab_id, "url": "https://example.com/", "title": "P6" },
@@ -2009,6 +2068,9 @@ mod postgres_e2e {
         }
 
         async fn stop(mut self) {
+            for bridge in &self.bridges {
+                bridge.stop().await;
+            }
             let _ = self.holder_keeper.deregister().await;
             let _ = self.replica_keeper.deregister().await;
             self.holder_listener.stop().await;
@@ -2034,7 +2096,7 @@ mod postgres_e2e {
             &mut ws,
             1,
             "browser.upsertTab",
-            pair.upsert("tab-1", json!({})),
+            pair.upsert("tab-1", &json!({})),
         )
         .await;
         assert!(up.get("error").is_none(), "forwarded upsertTab: {up}");
@@ -2052,6 +2114,43 @@ mod postgres_e2e {
             hosted["result"].to_string().contains("tab-1"),
             "hosted list names the desktop's tab: {hosted}"
         );
+
+        // Presence is the cluster view from the holder's live registry: the
+        // replica desktop shows as a connected host (hosted and per-workspace
+        // lists alike) once the holder's remote-desktop cache has it.
+        let deadline = tokio::time::Instant::now()
+            + intentd_test_support::test_timeout(Duration::from_secs(15));
+        let mut n = 100;
+        loop {
+            let mut tabs = Vec::new();
+            for params in [json!({ "hosted": true }), json!({ "workspaceId": pair.ws })] {
+                n += 1;
+                let list = rpc_call(&mut ws, n, "browser.listTabs", params).await;
+                assert!(list.get("error").is_none(), "listTabs: {list}");
+                tabs.extend(
+                    list["result"]["tabs"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|tab| tab["tabId"] == "tab-1"),
+                );
+            }
+            let connected = tabs.len() == 2
+                && tabs.iter().all(|tab| {
+                    tab["hostConnected"] == json!(true)
+                        && tab["hostName"] == json!(format!("{desk} laptop"))
+                });
+            if connected {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "replica desktop never shown as a connected host: {tabs:?}"
+            );
+            // timing-guard: poll the holder's 200 ms remote-desktop cache refresh inside test_timeout
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
 
         let synced = rpc_call(
             &mut ws,
@@ -2086,6 +2185,29 @@ mod postgres_e2e {
             "forwarded backends.report: {report}"
         );
 
+        // A re-hello under another id moves later forwarded calls to it.
+        let desk2 = format!("desk2-{}", uuid::Uuid::new_v4().simple());
+        let hello = rpc_call(
+            &mut ws,
+            6,
+            "client.hello",
+            json!({ "clientId": desk2, "capabilities": { "browserExec": true } }),
+        )
+        .await;
+        assert!(hello.get("error").is_none(), "re-hello: {hello}");
+        let up = rpc_call(
+            &mut ws,
+            7,
+            "browser.upsertTab",
+            pair.upsert("tab-3", &json!({})),
+        )
+        .await;
+        assert!(up.get("error").is_none(), "upsertTab after re-hello: {up}");
+        assert_eq!(
+            pair.stored_host("tab-3").await.as_deref(),
+            Some(desk2.as_str())
+        );
+
         drop(ws);
         pair.stop().await;
     }
@@ -2102,7 +2224,7 @@ mod postgres_e2e {
         let desk = format!("desk-{}", uuid::Uuid::new_v4().simple());
         let mut ws = pair.connect(true, &pair.token, Some(&desk)).await;
         let spoof = json!({ "clientId": "evil", "hostClientId": "evil", "host": "evil" });
-        let mut params = pair.upsert("tab-p", spoof.clone());
+        let mut params = pair.upsert("tab-p", &spoof);
         params["tab"]["hostClientId"] = json!("evil");
         let up = rpc_call(&mut ws, 1, "browser.upsertTab", params).await;
         assert!(up.get("error").is_none(), "forwarded upsertTab: {up}");
@@ -2119,14 +2241,14 @@ mod postgres_e2e {
             &mut direct,
             1,
             "browser.upsertTab",
-            pair.upsert("tab-n", spoof.clone()),
+            pair.upsert("tab-n", &spoof),
         )
         .await;
         let f = rpc_call(
             &mut forwarded,
             1,
             "browser.upsertTab",
-            pair.upsert("tab-n", spoof),
+            pair.upsert("tab-n", &spoof),
         )
         .await;
         assert!(
@@ -2144,7 +2266,7 @@ mod postgres_e2e {
     /// error (or `null`), the host its tab was stored under (if any), and
     /// whether `listTabs { hosted: true }` named it.
     async fn hosting_outcomes(pair: &TabPair, ws: &mut ClientWs, tab: &str) -> Vec<Value> {
-        let up = rpc_call(ws, 1, "browser.upsertTab", pair.upsert(tab, json!({}))).await;
+        let up = rpc_call(ws, 1, "browser.upsertTab", pair.upsert(tab, &json!({}))).await;
         let stored = pair.stored_host(tab).await;
         let hosted = rpc_call(ws, 2, "browser.listTabs", json!({ "hosted": true })).await;
         let synced = rpc_call(ws, 3, "browser.syncTabs", json!({ "tabs": [] })).await;
