@@ -1956,10 +1956,7 @@ const READ_ONLY_UNRUN: &[(&str, &str)] = &[
     ("sentry.listIssues", "needs a Sentry connection"),
     ("sentry.listProjects", "needs a Sentry connection"),
     ("sentry.searchIssues", "needs a Sentry connection"),
-    (
-        "skill.read",
-        "needs a listed skill; the seeded workspace has none",
-    ),
+    ("skill.read", "needs a valid skill location from skill.list"),
     (
         "sourceControl.gitlab.childGit.get",
         "refused to the test caller (not diagnosed)",
@@ -2009,6 +2006,9 @@ const READ_ONLY_HANDOFFS: &[(&str, &[&str])] = &[
     ("sentry.listIssues", &["spawn_daemon"]),
     ("sentry.listProjects", &["spawn_daemon"]),
     ("settings.list", &["spawn_daemon"]),
+    // The bundled intent-view skill makes the first catalog nonempty. skill.list
+    // publishes skills:changed through the owner event writer on catalog changes.
+    ("skill.list", &["event_writer"]),
     // Stale-while-revalidate read triggers a single-flight background disk scan.
     ("storage.status", &["spawn_daemon"]),
     (
