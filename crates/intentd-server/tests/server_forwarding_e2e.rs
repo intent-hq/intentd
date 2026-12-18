@@ -1428,6 +1428,392 @@ async fn forwarded_long_method_keeps_the_default_timeout_before_send() {
     silent_peer.abort();
 }
 
+/// Resolves the tenant to `first` until a call was refused there
+/// (`exclude_instance`), then to `second`: a hand-off seen by the retry.
+struct HandOffResolver {
+    first: PeerTarget,
+    second: PeerTarget,
+}
+
+impl intentd_server::forward::ResourceHolderResolver for HandOffResolver {
+    fn resolve(
+        &self,
+        _tenant_id: &str,
+        _key: &intent_transport::replica_resource::ResourceKey,
+        _bypass_cache: bool,
+        exclude_instance: Option<&str>,
+    ) -> intent_core::BoxFuture<'_, Result<Option<PeerTarget>, String>> {
+        let target = if exclude_instance == Some(self.first.instance_id.as_str()) {
+            self.second.clone()
+        } else {
+            self.first.clone()
+        };
+        Box::pin(async move { Ok(Some(target)) })
+    }
+
+    fn invalidate(&self, _tenant_id: &str, _key: &intent_transport::replica_resource::ResourceKey) {
+    }
+}
+
+fn hand_off_forwarder(
+    mtls: &MtlsBundle,
+    first_port: u16,
+    second_port: u16,
+) -> Arc<ServerForwarder> {
+    let lookup: HolderLookupFn = Arc::new(|_| Box::pin(async { Ok(None) }));
+    Arc::new(
+        ServerForwarder::new(
+            "alpha".to_owned(),
+            "replica-1".to_owned(),
+            make_peer_pool("replica-1", mtls),
+            lookup,
+        )
+        .with_resource_resolver(Arc::new(HandOffResolver {
+            first: PeerTarget {
+                instance_id: "holder-1".to_owned(),
+                internal_addr: format!("127.0.0.1:{first_port}"),
+            },
+            second: PeerTarget {
+                instance_id: "holder-2".to_owned(),
+                internal_addr: format!("127.0.0.1:{second_port}"),
+            },
+        })),
+    )
+}
+
+/// An owner `ForwardUnaryRequest` for `svc`'s primary principal.
+async fn owner_request(
+    svc: &Services,
+    rpc_id: u64,
+    method: &str,
+    params: Value,
+) -> intent_transport::ForwardUnaryRequest {
+    let token_store = intent_transport::AsyncTokenStore::new(Arc::new(SecretTokenStore::new(
+        svc.secret_source(),
+    )));
+    let token = intent_transport::get_or_create_token(&token_store)
+        .await
+        .unwrap();
+    let primary = svc.primary_principal_id().await.unwrap();
+    intent_transport::ForwardUnaryRequest {
+        parent_conn_id: 1,
+        raw_request: String::new(),
+        method: method.to_owned(),
+        params,
+        rpc_id: Some(json!(rpc_id)),
+        caller: Some(intent_core::Caller::Wire {
+            principal_id: primary.clone(),
+            host_role: intent_core::HostRole::Owner,
+        }),
+        credential: Some(intent_core::caller::WireCredential::Legacy {
+            principal_id: primary,
+            authority: token_store.legacy_authority(token),
+        }),
+        desktop: None,
+        client_id: None,
+        hello: None,
+        is_tcp: true,
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    }
+}
+
+/// A holder that reads `count` unary envelopes without answering any, then
+/// closes its link with a `Goaway` naming the ones `ran` selects. The frame is
+/// raw JSON, so this peer also runs against a replica that predates it.
+async fn spawn_goaway_peer(
+    mtls: &MtlsBundle,
+    count: usize,
+    ran: fn(&ForwardEnvelope) -> bool,
+    seen_envelopes: Arc<Mutex<Vec<ForwardEnvelope>>>,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    let tls_cfg =
+        build_mtls_server_tls_config(&mtls.server_cert, &mtls.server_key, &mtls.ca).unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut tls) = acceptor.accept(tcp).await else {
+            return;
+        };
+        let Ok(raw) = read_request_head(&mut tls).await else {
+            return;
+        };
+        let Some(key) = parse_upgrade_head(&raw).and_then(|h| h.ws_key) else {
+            return;
+        };
+        let accept = derive_accept_key(key.as_bytes());
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        if tls.write_all(resp.as_bytes()).await.is_err() {
+            return;
+        }
+        let mut cfg = WebSocketConfig::default();
+        cfg.max_message_size = Some(MAX_PEER_FRAME_BYTES);
+        cfg.max_frame_size = Some(MAX_PEER_FRAME_BYTES);
+        let mut ws = WebSocketStream::from_raw_socket(tls, Role::Server, Some(cfg)).await;
+        let mut may_have_run = Vec::new();
+        let mut read = 0;
+        while read < count {
+            match ws.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    let env: ForwardEnvelope = serde_json::from_str(&text).unwrap();
+                    if env.kind != ForwardKind::Unary {
+                        continue;
+                    }
+                    read += 1;
+                    if ran(&env) {
+                        may_have_run.push(env.stream_id);
+                    }
+                    seen_envelopes.lock().unwrap().push(env);
+                }
+                Some(Ok(Message::Ping(p))) => {
+                    let _ = ws.send(Message::Pong(p)).await;
+                }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => return,
+            }
+        }
+        let goaway =
+            json!({ "stream_id": 0, "outcome": { "Goaway": { "may_have_run": may_have_run } } });
+        let _ = ws.send(Message::Text(goaway.to_string().into())).await;
+        let _ = ws.close(None).await;
+    });
+    (port, task)
+}
+
+fn assert_holder_changed(outcome: &intent_transport::ForwardUnaryOutcome, id: u64) {
+    match outcome {
+        intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+            let v: Value = serde_json::from_str(frame).unwrap();
+            assert_eq!(v["id"], json!(id), "{frame}");
+            assert_eq!(
+                v["error"]["data"]["code"],
+                json!("holder-changed"),
+                "{frame}"
+            );
+            assert_eq!(v["error"]["data"]["retryable"], json!(false), "{frame}");
+            assert_eq!(v["error"]["data"]["outcome"], json!("unknown"), "{frame}");
+        }
+        other => panic!("expected holder-changed, got {other:?}"),
+    }
+}
+
+/// A holder that exits closes its peer link with a `Goaway`. A call it read
+/// and may have run (named) stays `holder-changed` / outcome unknown and is
+/// never retried. A call it never read (not named) never ran: the replica
+/// treats it as `NotHolder` and retries it once on the new holder. Before, the
+/// replica lost both with the link, so a call that never ran ended with an
+/// unknown outcome.
+#[tokio::test]
+async fn goaway_retries_unread_calls_and_keeps_dispatched_ones_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let seen_old = Arc::new(Mutex::new(Vec::<ForwardEnvelope>::new()));
+    let seen_new = Arc::new(Mutex::new(Vec::<ForwardEnvelope>::new()));
+    let (old_port, old_task) = spawn_goaway_peer(
+        &mtls,
+        2,
+        |env| env.method == "test.dispatched",
+        seen_old.clone(),
+    )
+    .await;
+    let (new_port, new_task) = spawn_scripted_peer(
+        &mtls,
+        Arc::new(|env| {
+            MockPeerAction::Reply(ForwardReply::RpcResponse(Some(json!({
+                "jsonrpc": "2.0",
+                "id": env.rpc_id,
+                "result": { "holder": "new" },
+            }))))
+        }),
+        seen_new.clone(),
+    )
+    .await;
+    let (svc, _, _) = sqlite_tenant(dir.path(), "alpha").await;
+    let forwarder = hand_off_forwarder(&mtls, old_port, new_port);
+
+    let dispatched = owner_request(&svc, 1, "test.dispatched", json!({})).await;
+    let unread = owner_request(&svc, 2, "test.unread", json!({})).await;
+    let calls = [dispatched, unread].map(|req| {
+        let forwarder = Arc::clone(&forwarder);
+        tokio::spawn(async move {
+            intent_transport::ReplicaForwarder::forward_unary(&*forwarder, req).await
+        })
+    });
+    let guard = intentd_test_support::test_timeout(Duration::from_secs(20));
+    let [dispatched, unread] = calls;
+    let dispatched = tokio::time::timeout(guard, dispatched)
+        .await
+        .expect("the dispatched call returns")
+        .unwrap();
+    let unread = tokio::time::timeout(guard, unread)
+        .await
+        .expect("the unread call returns")
+        .unwrap();
+
+    assert_holder_changed(&dispatched, 1);
+    match &unread {
+        intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+            let v: Value = serde_json::from_str(frame).unwrap();
+            assert_eq!(v["id"], json!(2), "{frame}");
+            assert_eq!(v["result"]["holder"], json!("new"), "{frame}");
+        }
+        other => panic!("expected the new holder's reply, got {other:?}"),
+    }
+    let methods = |seen: &Mutex<Vec<ForwardEnvelope>>| {
+        let mut methods: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.method.clone())
+            .collect();
+        methods.sort();
+        methods
+    };
+    assert_eq!(methods(&seen_old), ["test.dispatched", "test.unread"]);
+    assert_eq!(
+        methods(&seen_new),
+        ["test.unread"],
+        "only the call the old holder never read is retried, once"
+    );
+    old_task.abort();
+    new_task.abort();
+}
+
+/// End to end on real holders: a holder draining its links refuses a call
+/// that arrives after the drain began, the replica retries it on the next
+/// holder (it runs once, there), and a call the draining holder dispatched
+/// before keeps its post-send loss (`holder-changed`) when the stop cuts it
+/// off. The drained link then closes with an empty `Goaway`.
+#[tokio::test]
+async fn drained_holder_hands_new_calls_to_the_next_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let dir_old = tempfile::tempdir().unwrap();
+    let dir_new = tempfile::tempdir().unwrap();
+    let old = MultiTenantListener::start(listen_config(dir_old.path(), &mtls, true))
+        .await
+        .unwrap();
+    let new = MultiTenantListener::start(listen_config(dir_new.path(), &mtls, true))
+        .await
+        .unwrap();
+    // One tenant state behind both holders, so each verifies the caller.
+    let (svc, bus, rev) = sqlite_tenant(dir.path(), "alpha").await;
+    let conn_old = ClientConnections::default();
+    let conn_new = ClientConnections::default();
+    let fence_old = TenantFence::new();
+    old.mount_tenant_with_fence(
+        TenantMount {
+            tenant: "alpha",
+            services: &svc,
+            bus: &bus,
+            reverse: rev.clone(),
+            connections: &conn_old,
+            router_fingerprint: None,
+        },
+        Some(fence_old.clone()),
+    )
+    .await
+    .unwrap();
+    new.mount_tenant(TenantMount {
+        tenant: "alpha",
+        services: &svc,
+        bus: &bus,
+        reverse: rev,
+        connections: &conn_new,
+        router_fingerprint: None,
+    })
+    .await
+    .unwrap();
+    let forwarder = hand_off_forwarder(
+        &mtls,
+        old.internal_port().unwrap(),
+        new.internal_port().unwrap(),
+    );
+
+    let started = dir.path().join("held.started");
+    let held = owner_request(
+        &svc,
+        1,
+        "host.exec",
+        json!({
+            "command": "sh",
+            // timing-guard: the holder command must still run when the stop cuts it off
+            "args": ["-c", "touch \"$1\"; sleep 30", "sh", started.to_str().unwrap()],
+            "timeoutMs": 60_000,
+        }),
+    )
+    .await;
+    let in_flight = Arc::clone(&forwarder);
+    let held_call = tokio::spawn(async move {
+        intent_transport::ReplicaForwarder::forward_unary(&*in_flight, held).await
+    });
+    let guard = intentd_test_support::test_timeout(Duration::from_secs(20));
+    tokio::time::timeout(guard, async {
+        while !started.exists() {
+            // timing-guard: poll interval for the command's start marker, under the hang guard
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the held call started on the old holder");
+
+    // The old holder's links drain; the held call keeps the link open.
+    let drain = old.peer_link_drain();
+    drain.begin(intentd_test_support::test_timeout(Duration::from_secs(60)));
+
+    let ran = dir.path().join("ran");
+    let late = owner_request(
+        &svc,
+        2,
+        "host.exec",
+        json!({ "command": "sh", "args": ["-c", "echo once >> \"$1\"", "sh", ran.to_str().unwrap()] }),
+    )
+    .await;
+    let late = tokio::time::timeout(
+        guard,
+        intent_transport::ReplicaForwarder::forward_unary(&*forwarder, late),
+    )
+    .await
+    .expect("the late call returns");
+    match &late {
+        intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+            let v: Value = serde_json::from_str(frame).unwrap();
+            assert_eq!(v["id"], json!(2), "{frame}");
+            assert_eq!(v["result"]["exitCode"], json!(0), "{frame}");
+        }
+        other => panic!("expected the next holder's reply, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(&ran).unwrap(),
+        "once\n",
+        "the refused call ran once, on the next holder"
+    );
+
+    // The stop, in its order: clients close, host commands stop, the fence fires.
+    let _ = conn_old.close_all();
+    let runtime = svc.host_exec_runtime();
+    runtime.begin_shutdown();
+    runtime.shutdown().await;
+    fence_old.fire("handed off");
+    let held = tokio::time::timeout(guard, held_call)
+        .await
+        .expect("the held call returns once the stop cut it off")
+        .unwrap();
+    assert_holder_changed(&held, 1);
+    assert!(
+        drain.wait_closed(guard).await,
+        "the drained link closes once its dispatched call was answered"
+    );
+
+    old.stop().await;
+    new.stop().await;
+}
+
 /// Disconnecting a client on tenant A must NOT cancel tenant B's in-flight
 /// forwarded call on the same shared `PeerLinkPool` (even if `parent_conn_id`
 /// values match) and must NOT evict the healthy shared `PeerLink`.

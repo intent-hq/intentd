@@ -1466,6 +1466,301 @@ async fn wait_for_file(path: &Path, what: &str) {
     .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
+/// The next reply frame on the link, or `None` once the holder closed it.
+async fn next_frame<S>(ws: &mut WebSocketStream<S>, what: &str) -> Option<ForwardReplyFrame>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(20)),
+        async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        return Some(serde_json::from_str(&text).expect("ForwardReplyFrame"));
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = ws.send(Message::Pong(p)).await;
+                    }
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => return None,
+                    Some(Ok(_)) => {}
+                }
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|_| panic!("no frame: {what}"))
+}
+
+/// A forwarded `host.exec` that touches `started`, then waits until the test
+/// writes `release` before it finishes.
+fn held_host_exec(
+    stream_id: u64,
+    caller: ForwardedCaller,
+    started: &Path,
+    release: &Path,
+) -> ForwardEnvelope {
+    unary_envelope(
+        "alpha",
+        stream_id,
+        10,
+        caller,
+        "host.exec",
+        json!({
+            "command": "sh",
+            "args": [
+                "-c",
+                // timing-guard: the child polls for the release file the test writes; sh has no portable file wait.
+                "touch \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.02; done; echo finished",
+                "sh", started, release,
+            ],
+            "timeoutMs": 120_000,
+        }),
+    )
+}
+
+/// A forwarded `host.exec` that creates `marker`: a side effect the test can see.
+fn touch_host_exec(stream_id: u64, caller: ForwardedCaller, marker: &Path) -> ForwardEnvelope {
+    unary_envelope(
+        "alpha",
+        stream_id,
+        10,
+        caller,
+        "host.exec",
+        json!({ "command": "touch", "args": [marker] }),
+    )
+}
+
+/// A listener serving tenant `alpha` with forwarding on, its tenant parts
+/// (kept alive for the test), and an owner caller.
+async fn forwarding_holder(
+    dir: &Path,
+    mtls: &MtlsBundle,
+) -> (
+    MultiTenantListener,
+    (Services, EventBus, ClientConnections),
+    ForwardedCaller,
+) {
+    let listener = MultiTenantListener::start(listen_config(dir, mtls, None, true))
+        .await
+        .unwrap();
+    let (svc, bus, rev) = sqlite_tenant(dir, "alpha").await;
+    let conn = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "alpha",
+            services: &svc,
+            bus: &bus,
+            reverse: rev,
+            connections: &conn,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+    let token = owner_token(&svc);
+    let caller = ForwardedCaller::LegacyOwner {
+        principal_id: svc.primary_principal_id().await.unwrap(),
+        token_hash: hash_token(&token),
+    };
+    (listener, (svc, bus, conn), caller)
+}
+
+/// A stopping process drains its peer links: a link dispatches nothing new
+/// (an opening envelope gets `NotHolder` and never runs), still writes the
+/// replies of calls it dispatched before, and once none is left sends a
+/// `Goaway` naming nothing, then closes.
+#[tokio::test]
+async fn draining_link_refuses_new_calls_and_answers_dispatched_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let (listener, _tenant, caller) = forwarding_holder(dir.path(), &mtls).await;
+    let mut ws = connect_forward_ws(listener.internal_port().unwrap(), &mtls, "peer-a").await;
+
+    let started = dir.path().join("a.started");
+    let release = dir.path().join("a.release");
+    send_only(
+        &mut ws,
+        &held_host_exec(1, caller.clone(), &started, &release),
+    )
+    .await;
+    wait_for_file(&started, "the dispatched call started").await;
+
+    // A long grace: the link keeps reading while the dispatched call runs.
+    let drain = listener.peer_link_drain();
+    drain.begin(intentd_test_support::test_timeout(
+        std::time::Duration::from_secs(60),
+    ));
+
+    let marker = dir.path().join("b.ran");
+    send_only(&mut ws, &touch_host_exec(2, caller, &marker)).await;
+    assert_eq!(
+        reply_for(&mut ws, 2, "the call sent after the drain began").await,
+        ForwardReply::NotHolder,
+    );
+
+    std::fs::write(&release, b"").unwrap();
+    let reply = next_frame(&mut ws, "the dispatched call's reply")
+        .await
+        .expect("the link stays open until the dispatched call is answered");
+    assert_eq!(reply.stream_id, 1, "{reply:?}");
+    match reply.outcome {
+        ForwardReply::RpcResponse(Some(v)) => {
+            assert_eq!(v["result"]["stdout"], json!("finished\n"), "{v}");
+        }
+        other => panic!("expected the dispatched call's own reply, got {other:?}"),
+    }
+    let goaway = next_frame(&mut ws, "the Goaway").await.expect("a Goaway");
+    assert_eq!(goaway.stream_id, 0);
+    assert_eq!(
+        goaway.outcome,
+        ForwardReply::Goaway {
+            may_have_run: Vec::new()
+        },
+        "every dispatched call was answered"
+    );
+    assert!(
+        next_frame(&mut ws, "the close").await.is_none(),
+        "the holder closes the link after its Goaway"
+    );
+    assert!(
+        drain
+            .wait_closed(intentd_test_support::test_timeout(
+                std::time::Duration::from_secs(20)
+            ))
+            .await
+    );
+    assert!(!marker.exists(), "a refused call never ran");
+
+    listener.stop().await;
+}
+
+/// A dispatched call still unanswered when the drain's grace ends is named in
+/// the `Goaway` (it may have run). A link opened after the drain began
+/// dispatches nothing and closes with an empty `Goaway`.
+#[tokio::test]
+async fn goaway_names_dispatched_calls_still_running_at_the_grace() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let (listener, _tenant, caller) = forwarding_holder(dir.path(), &mtls).await;
+    let port = listener.internal_port().unwrap();
+    let mut ws = connect_forward_ws(port, &mtls, "peer-a").await;
+
+    let started = dir.path().join("a.started");
+    let release = dir.path().join("a.release");
+    send_only(
+        &mut ws,
+        &held_host_exec(7, caller.clone(), &started, &release),
+    )
+    .await;
+    wait_for_file(&started, "the dispatched call started").await;
+
+    let drain = listener.peer_link_drain();
+    // A short grace the held call outlasts: it is released only below.
+    drain.begin(std::time::Duration::from_millis(100));
+    let goaway = next_frame(&mut ws, "the Goaway").await.expect("a Goaway");
+    assert_eq!(goaway.stream_id, 0);
+    assert_eq!(
+        goaway.outcome,
+        ForwardReply::Goaway {
+            may_have_run: vec![7]
+        },
+        "the unanswered dispatched call may have run"
+    );
+    assert!(next_frame(&mut ws, "the close").await.is_none());
+
+    // A link opened during the drain: its call is refused or never read.
+    let mut late = connect_forward_ws(port, &mtls, "peer-b").await;
+    let marker = dir.path().join("c.ran");
+    send_only(&mut late, &touch_host_exec(8, caller, &marker)).await;
+    let mut frames = Vec::new();
+    while let Some(frame) = next_frame(&mut late, "the late link's frames").await {
+        frames.push(frame);
+    }
+    let goaway = ForwardReply::Goaway {
+        may_have_run: Vec::new(),
+    };
+    let shapes: Vec<(u64, &ForwardReply)> =
+        frames.iter().map(|f| (f.stream_id, &f.outcome)).collect();
+    assert!(
+        shapes == [(0, &goaway)] || shapes == [(8, &ForwardReply::NotHolder), (0, &goaway)],
+        "the late call is refused or left unread, then an empty Goaway: {frames:?}"
+    );
+    assert!(
+        drain
+            .wait_closed(intentd_test_support::test_timeout(
+                std::time::Duration::from_secs(20)
+            ))
+            .await
+    );
+
+    std::fs::write(&release, b"").unwrap();
+    assert!(!marker.exists(), "a call on a draining link never ran");
+    listener.stop().await;
+}
+
+/// A call the replica gave up on (its client left, or it timed out) may still
+/// run on the holder: a forwarded write is detached, not aborted. The replica
+/// can also have a call of that connection still pending that it sent just
+/// before its `ParentConnDropped`. So the `Goaway` still names every such
+/// call: it may have run.
+#[tokio::test]
+async fn goaway_still_names_calls_the_replica_abandoned() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let (listener, _tenant, caller) = forwarding_holder(dir.path(), &mtls).await;
+    let mut ws = connect_forward_ws(listener.internal_port().unwrap(), &mtls, "peer-a").await;
+
+    let mut started = Vec::new();
+    let release = dir.path().join("release");
+    for (stream_id, trigger) in [
+        (3, ForwardKind::ParentConnDropped),
+        (4, ForwardKind::Cancel),
+    ] {
+        let marker = dir.path().join(format!("{stream_id}.started"));
+        let mut call = held_host_exec(stream_id, caller.clone(), &marker, &release);
+        call.parent_conn_id = stream_id * 10;
+        send_only(&mut ws, &call).await;
+        wait_for_file(&marker, "the dispatched write started").await;
+        let control = if trigger == ForwardKind::Cancel {
+            control_envelope(ForwardKind::Cancel, "alpha", stream_id, call.parent_conn_id)
+        } else {
+            control_envelope(
+                ForwardKind::ParentConnDropped,
+                "alpha",
+                0,
+                call.parent_conn_id,
+            )
+        };
+        send_only(&mut ws, &control).await;
+        started.push(marker);
+    }
+    // The link handles frames in order: once the probe is answered, both
+    // triggers were processed.
+    let probe = unary_envelope("alpha", 5, 99, caller, "workspace.list", json!({}));
+    send_only(&mut ws, &probe).await;
+    reply_for(&mut ws, 5, "probe").await;
+
+    let drain = listener.peer_link_drain();
+    drain.begin(std::time::Duration::from_millis(100));
+    let goaway = next_frame(&mut ws, "the Goaway").await.expect("a Goaway");
+    assert_eq!(
+        goaway.outcome,
+        ForwardReply::Goaway {
+            may_have_run: vec![3, 4]
+        },
+        "abandoned writes still running may have run"
+    );
+    assert!(
+        drain
+            .wait_closed(intentd_test_support::test_timeout(
+                std::time::Duration::from_secs(20)
+            ))
+            .await
+    );
+    std::fs::write(&release, b"").unwrap();
+    listener.stop().await;
+}
+
 /// Prove desktop `intentd` never links `intentd-server` or `intentd-router`.
 #[test]
 fn desktop_intentd_never_links_server_forwarding() {

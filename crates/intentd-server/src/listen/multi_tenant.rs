@@ -32,8 +32,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::forward::{
     forwarding_from_env, handle_internal_forward_ws, tunnel::handle_internal_tunnel_ws,
-    ForwardTargetLookup, MountedForwardTarget, FORWARDING_ENV, INTERNAL_FORWARD_PATH,
-    INTERNAL_TUNNEL_PATH,
+    ForwardTargetLookup, MountedForwardTarget, PeerLinkDrain, FORWARDING_ENV,
+    INTERNAL_FORWARD_PATH, INTERNAL_TUNNEL_PATH,
 };
 use intent_app::tenant::ClientConnections;
 use intent_core::tenant_fence::TenantFence;
@@ -439,6 +439,9 @@ struct SharedRouterState {
     peer_instance_validator: RwLock<Option<PeerInstanceValidator>>,
     /// NATS-aware readiness (`None` when the process runs without NATS).
     nats_readiness: RwLock<Option<crate::nats_ready::NatsReadiness>>,
+    /// Drains the `/internal/forward` links this process serves before it
+    /// exits ([`crate::forward::drain`]).
+    peer_drain: PeerLinkDrain,
 }
 
 impl ForwardTargetLookup for SharedRouterState {
@@ -452,6 +455,10 @@ impl ForwardTargetLookup for SharedRouterState {
             fence: slot.fence.clone(),
             connections: Some(slot.connections.clone()),
         })
+    }
+
+    fn peer_link_drain(&self) -> Option<PeerLinkDrain> {
+        Some(self.peer_drain.clone())
     }
 }
 
@@ -623,6 +630,7 @@ impl MultiTenantListener {
             last_client_ip: Mutex::new(None),
             peer_instance_validator: RwLock::new(None),
             nats_readiness: RwLock::new(None),
+            peer_drain: PeerLinkDrain::default(),
         });
 
         let handles = Arc::new(tokio::sync::Mutex::new(ListenerHandles::default()));
@@ -976,6 +984,15 @@ impl MultiTenantListener {
     #[must_use]
     pub fn ws_port(&self) -> u16 {
         self.ws_port
+    }
+
+    /// The drain of the `/internal/forward` links this listener serves. It
+    /// outlives [`Self::stop`], which leaves the links open: a stopping
+    /// process drains them last, once its tenants stopped, so every call still
+    /// arriving gets `NotHolder` and the replica learns which ones never ran.
+    #[must_use]
+    pub fn peer_link_drain(&self) -> PeerLinkDrain {
+        self.shared.peer_drain.clone()
     }
 
     /// The bound internal mTLS port, when internal mTLS is configured.
@@ -1430,6 +1447,7 @@ mod tests {
             last_client_ip: Mutex::new(None),
             peer_instance_validator: RwLock::new(None),
             nats_readiness: RwLock::new(None),
+            peer_drain: PeerLinkDrain::default(),
         };
 
         // Mount snapshots `initial` (loopback only) and builds its headless server.

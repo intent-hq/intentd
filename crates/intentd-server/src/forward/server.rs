@@ -26,6 +26,7 @@ use tokio_tungstenite::tungstenite::protocol::{Message, Role, WebSocketConfig};
 use tokio_tungstenite::WebSocketStream;
 
 use super::channel::HolderChannelRegistry;
+use super::drain::PeerLinkDrain;
 use super::envelope::{
     ForwardChannelKey, ForwardEnvelope, ForwardKind, ForwardReply, ForwardReplyFrame,
     ForwardedCaller, MAX_PEER_FRAME_BYTES,
@@ -66,6 +67,138 @@ impl MountedForwardTarget {
 /// Lookup abstraction from `tenant_id` to a mounted tenant in this process.
 pub trait ForwardTargetLookup: Send + Sync + 'static {
     fn lookup_forward_target(&self, tenant_id: &str) -> Option<MountedForwardTarget>;
+
+    /// The process's drain signal for the links it serves ([`super::drain`]).
+    /// `None`: a link only ends when its peer goes away.
+    fn peer_link_drain(&self) -> Option<PeerLinkDrain> {
+        None
+    }
+}
+
+/// Whether `outcome` is the reply a replica's pending call waits for, not a
+/// later frame of an opened channel, stream or app session.
+fn answers_pending_call(outcome: &ForwardReply) -> bool {
+    !matches!(
+        outcome,
+        ForwardReply::ChannelNotify { .. }
+            | ForwardReply::AppSessionNotify { .. }
+            | ForwardReply::StreamNotify { .. }
+            | ForwardReply::ChannelClosed { .. }
+            | ForwardReply::AppSessionClosed { .. }
+            | ForwardReply::StreamClosed { .. }
+            | ForwardReply::Goaway { .. }
+    )
+}
+
+/// How long past its own deadline the replica may still wait on a call it
+/// sent: covers transit and the replica's grace on reverse calls.
+///
+/// Invariant: an envelope's `deadline_ms` is the longest the replica still
+/// waits on it (unary and open calls send the time left to their
+/// `call_deadline`; reverse calls wait at most 2 s past it). A replica that
+/// waits longer than it advertises plus this margin would let
+/// [`Unanswered::prune`] forget a call it still waits on, and a `Goaway` would
+/// then report a possibly-run call as never run.
+const ABANDONED_MARGIN: Duration = Duration::from_secs(10);
+
+/// The opening envelopes a link read and dispatched whose answer it has not
+/// written: what its `Goaway` must name ([`super::drain`]).
+#[derive(Default)]
+struct Unanswered {
+    /// Waiting for their answer; the drain waits for these.
+    awaiting: HashMap<u64, Dispatched>,
+    /// Given up on by the replica (`Cancel`, `ParentConnDropped`,
+    /// `ChannelClose`) but possibly still running (a detached write), and
+    /// possibly still pending on the replica (a call of that connection it
+    /// sent just before its `ParentConnDropped`). Named in the `Goaway`, not
+    /// waited for, and forgotten once the replica cannot wait on them.
+    abandoned: HashMap<u64, tokio::time::Instant>,
+}
+
+struct Dispatched {
+    tenant_id: String,
+    parent_conn_id: u64,
+    /// After this the replica no longer waits on the call.
+    expires: tokio::time::Instant,
+}
+
+impl Unanswered {
+    fn dispatched(&mut self, envelope: &ForwardEnvelope) {
+        let wait = Duration::from_millis(envelope.deadline_ms)
+            .max(super::DEFAULT_FORWARD_TIMEOUT)
+            .saturating_add(ABANDONED_MARGIN);
+        self.abandoned.remove(&envelope.stream_id);
+        self.awaiting.insert(
+            envelope.stream_id,
+            Dispatched {
+                tenant_id: envelope.tenant_id.clone(),
+                parent_conn_id: envelope.parent_conn_id,
+                expires: tokio::time::Instant::now() + wait,
+            },
+        );
+    }
+
+    /// Its answer was written to the link.
+    fn answered(&mut self, stream_id: u64) {
+        self.awaiting.remove(&stream_id);
+        self.abandoned.remove(&stream_id);
+    }
+
+    fn abandon(&mut self, stream_id: u64) {
+        if let Some(call) = self.awaiting.remove(&stream_id) {
+            self.abandoned.insert(stream_id, call.expires);
+        }
+    }
+
+    fn abandon_if(&mut self, stream_id: u64, tenant_id: &str, parent_conn_id: u64) {
+        if self
+            .awaiting
+            .get(&stream_id)
+            .is_some_and(|c| c.tenant_id == tenant_id && c.parent_conn_id == parent_conn_id)
+        {
+            self.abandon(stream_id);
+        }
+    }
+
+    fn abandon_conn(&mut self, tenant_id: &str, parent_conn_id: u64) {
+        let ids: Vec<u64> = self
+            .awaiting
+            .iter()
+            .filter(|(_, c)| c.tenant_id == tenant_id && c.parent_conn_id == parent_conn_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.abandon(id);
+        }
+    }
+
+    /// Forget abandoned calls the replica no longer waits on.
+    fn prune(&mut self, now: tokio::time::Instant) {
+        self.abandoned.retain(|_, expires| *expires > now);
+    }
+
+    fn waiting_for_answers(&self) -> bool {
+        !self.awaiting.is_empty()
+    }
+
+    fn may_have_run(mut self) -> Vec<u64> {
+        self.prune(tokio::time::Instant::now());
+        let mut ids: Vec<u64> = self
+            .awaiting
+            .into_keys()
+            .chain(self.abandoned.into_keys())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+}
+
+/// Why the link loop ended.
+enum LinkEnd {
+    /// The peer went away, or the link failed.
+    Lost,
+    /// The process drained the link: send `Goaway`, then close.
+    Drained,
 }
 
 struct InflightEntry {
@@ -151,21 +284,44 @@ pub async fn drive_forward_peer<S>(
     let mut ping_interval = tokio::time::interval(DEFAULT_PEER_HEARTBEAT_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_activity = Instant::now();
+    let mut unanswered = Unanswered::default();
+    let mut drain = targets.peer_link_drain().map(|d| d.register());
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
 
     tracing::info!(peer_instance = %peer_instance, "accepted /internal/forward peer link");
 
-    loop {
+    let end = loop {
+        if drain_deadline.is_some() && !unanswered.waiting_for_answers() {
+            break LinkEnd::Drained;
+        }
         tokio::select! {
+            grace = async {
+                match drain.as_mut() {
+                    Some(handle) => handle.began().await,
+                    None => std::future::pending().await,
+                }
+            }, if drain_deadline.is_none() => {
+                drain_deadline = Some(tokio::time::Instant::now() + grace);
+            }
+            () = async {
+                match drain_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                break LinkEnd::Drained;
+            }
             _ = ping_interval.tick() => {
+                unanswered.prune(tokio::time::Instant::now());
                 if last_activity.elapsed() > DEFAULT_PEER_HEARTBEAT_TIMEOUT {
                     tracing::warn!(
                         peer_instance = %peer_instance,
                         "closing /internal/forward peer link after heartbeat timeout"
                     );
-                    break;
+                    break LinkEnd::Lost;
                 }
                 if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
-                    break;
+                    break LinkEnd::Lost;
                 }
             }
             Some(reply) = out_rx.recv() => {
@@ -192,13 +348,19 @@ pub async fn drive_forward_peer<S>(
                     };
                     if let Ok(fallback_text) = serde_json::to_string(&fallback) {
                         if sink.send(Message::Text(fallback_text.into())).await.is_err() {
-                            break;
+                            break LinkEnd::Lost;
+                        }
+                        if answers_pending_call(&reply.outcome) {
+                            unanswered.answered(reply.stream_id);
                         }
                     }
                     continue;
                 }
                 if sink.send(Message::Text(text.into())).await.is_err() {
-                    break;
+                    break LinkEnd::Lost;
+                }
+                if answers_pending_call(&reply.outcome) {
+                    unanswered.answered(reply.stream_id);
                 }
             }
             incoming = stream.next() => match incoming {
@@ -209,8 +371,34 @@ pub async fn drive_forward_peer<S>(
                             peer_instance = %peer_instance,
                             "malformed ForwardEnvelope on /internal/forward; closing peer link"
                         );
-                        break;
+                        break LinkEnd::Lost;
                     };
+                    let opens = matches!(
+                        envelope.kind,
+                        ForwardKind::Unary
+                            | ForwardKind::StreamOpen
+                            | ForwardKind::ChannelOpen
+                            | ForwardKind::AppSessionAttach
+                            | ForwardKind::ReverseCall
+                    );
+                    if opens {
+                        // A draining link dispatches nothing new: the
+                        // replica may retry what it refuses here.
+                        if drain.as_ref().is_some_and(|d| d.grace().is_some()) {
+                            let refused = ForwardReplyFrame {
+                                stream_id: envelope.stream_id,
+                                outcome: ForwardReply::NotHolder,
+                            };
+                            let Ok(text) = serde_json::to_string(&refused) else {
+                                continue;
+                            };
+                            if sink.send(Message::Text(text.into())).await.is_err() {
+                                break LinkEnd::Lost;
+                            }
+                            continue;
+                        }
+                        unanswered.dispatched(&envelope);
+                    }
                     match envelope.kind {
                         ForwardKind::Unary => {
                             let stream_id = envelope.stream_id;
@@ -381,6 +569,11 @@ pub async fn drive_forward_peer<S>(
                                 parent_conn_id: envelope.parent_conn_id,
                                 stream_id: envelope.stream_id,
                             };
+                            unanswered.abandon_if(
+                                key.stream_id,
+                                &key.tenant_id,
+                                key.parent_conn_id,
+                            );
                             {
                                 let mut guard = inflight
                                     .lock()
@@ -398,6 +591,7 @@ pub async fn drive_forward_peer<S>(
                             channels.close_channel(&key);
                         }
                         ForwardKind::Cancel => {
+                            unanswered.abandon(envelope.stream_id);
                             let entry = inflight
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -412,6 +606,7 @@ pub async fn drive_forward_peer<S>(
                                 continue;
                             }
                             let target_tenant = envelope.tenant_id.as_str();
+                            unanswered.abandon_conn(target_tenant, target_conn);
                             {
                                 let mut guard = inflight
                                     .lock()
@@ -467,13 +662,33 @@ pub async fn drive_forward_peer<S>(
                 Some(Ok(Message::Ping(payload))) => {
                     last_activity = Instant::now();
                     if sink.send(Message::Pong(payload)).await.is_err() {
-                        break;
+                        break LinkEnd::Lost;
                     }
                 }
                 Some(Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_))) => {
                     last_activity = Instant::now();
                 }
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                Some(Ok(Message::Close(_)) | Err(_)) | None => break LinkEnd::Lost,
+            }
+        }
+    };
+
+    if matches!(end, LinkEnd::Drained) {
+        // Nothing is read past this point, so every envelope the replica
+        // still waits on and this frame does not name was never dispatched.
+        let may_have_run = unanswered.may_have_run();
+        tracing::info!(
+            peer_instance = %peer_instance,
+            may_have_run = may_have_run.len(),
+            "draining /internal/forward peer link"
+        );
+        let goaway = ForwardReplyFrame {
+            stream_id: 0,
+            outcome: ForwardReply::Goaway { may_have_run },
+        };
+        if let Ok(text) = serde_json::to_string(&goaway) {
+            if sink.send(Message::Text(text.into())).await.is_ok() {
+                let _ = sink.close().await;
             }
         }
     }
@@ -489,6 +704,8 @@ pub async fn drive_forward_peer<S>(
     }
     channels.drop_all();
     tracing::info!(peer_instance = %peer_instance, "closed /internal/forward peer link");
+    // The process's drain waits for this: count the link closed only now.
+    drop(drain);
 }
 
 pub(crate) struct VerifiedCaller {
@@ -731,4 +948,59 @@ pub(crate) fn build_jsonrpc_frame(method: &str, params: &Value, rpc_id: Option<&
         obj.insert("params".to_owned(), params.clone());
     }
     Value::Object(obj).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn envelope(stream_id: u64, parent_conn_id: u64, deadline_ms: u64) -> ForwardEnvelope {
+        ForwardEnvelope {
+            tenant_id: "alpha".to_owned(),
+            source_instance_id: "replica".to_owned(),
+            stream_id,
+            parent_conn_id,
+            kind: ForwardKind::Unary,
+            caller: ForwardedCaller::UnauthenticatedInvite,
+            client_id: None,
+            device_name: None,
+            is_tcp: true,
+            desktop: None,
+            client_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            rpc_id: None,
+            method: "host.exec".to_owned(),
+            params: Value::Null,
+            deadline_ms,
+            hello: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_calls_are_named_until_the_replica_stops_waiting() {
+        let mut calls = Unanswered::default();
+        calls.dispatched(&envelope(1, 10, 1_000));
+        calls.dispatched(&envelope(2, 10, 1_000));
+        calls.dispatched(&envelope(3, 20, 1_000));
+        calls.dispatched(&envelope(4, 20, 1_000));
+
+        calls.abandon_conn("alpha", 10);
+        calls.abandon(3);
+        calls.abandon_if(4, "alpha", 99);
+        assert!(calls.waiting_for_answers(), "4 was not abandoned");
+        calls.answered(4);
+        assert!(
+            !calls.waiting_for_answers(),
+            "abandoned calls hold up no drain"
+        );
+        calls.answered(2);
+
+        let mut named: Vec<u64> = calls.abandoned.keys().copied().collect();
+        named.sort_unstable();
+        assert_eq!(named, [1, 3], "named while the replica may wait");
+
+        // The replica waits at least the default forward timeout plus margin.
+        tokio::time::advance(super::super::DEFAULT_FORWARD_TIMEOUT + ABANDONED_MARGIN).await;
+        calls.prune(tokio::time::Instant::now());
+        assert!(calls.may_have_run().is_empty(), "forgotten once it cannot");
+    }
 }

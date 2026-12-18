@@ -265,6 +265,14 @@ pub enum ForwardReply {
         parent_conn_id: u64,
         reason: ChannelCloseReason,
     },
+    /// Last frame of a link the stopping process closes (`stream_id` 0,
+    /// [`super::drain`]). `may_have_run` names every envelope it read and may
+    /// have dispatched without answering. It read nothing after this frame,
+    /// so a call still pending on the replica that is not named never ran: the
+    /// replica treats it as `NotHolder`. A named one is a post-send loss
+    /// (`HolderChanged`). A replica that predates this frame cannot parse it
+    /// and drops the link, as it did when the process exited.
+    Goaway { may_have_run: Vec<u64> },
 }
 
 /// First JSON text frame sent by a replica over `/internal/tunnel` (P3b)

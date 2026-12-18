@@ -10,6 +10,7 @@
 pub mod channel;
 pub mod channel_client;
 pub mod client;
+pub mod drain;
 pub mod envelope;
 pub mod resolver;
 pub mod reverse;
@@ -21,6 +22,7 @@ use std::time::Duration;
 pub use client::{
     HolderLookupFn, PeerLinkPool, PeerPoolConfig, PeerTarget, ReverseCallSendError, ServerForwarder,
 };
+pub use drain::{PeerLinkDrain, PEER_LINK_DRAIN_GRACE};
 #[cfg(feature = "postgres")]
 pub use resolver::PostgresResourceResolver;
 pub use resolver::{ResourceHolderResolver, ResourceSlot, MACHINE_LINK_LEASE_SCOPE};
