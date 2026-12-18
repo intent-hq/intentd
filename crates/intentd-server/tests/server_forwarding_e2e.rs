@@ -732,6 +732,7 @@ async fn clean_hand_off_mid_unary_returns_holder_changed() {
         }),
         desktop: None,
         client_id: None,
+        hello: None,
         is_tcp: true,
         client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
