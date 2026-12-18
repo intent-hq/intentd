@@ -367,23 +367,6 @@ async fn placed_on(pool: &PgPool, client_id: &str) -> String {
     }
 }
 
-/// Store an open tab hosted by `host` (what `browser.upsertTab` writes), by
-/// reporting it once over the holder's local socket under `host`'s
-/// `clientId` and closing that socket again.
-async fn seed_tab(holder: &Orch, host: &str, ws: &WorkspaceId, tab_id: &str) {
-    let mut uds = Client::connect("uds-seed-tab", &holder.socket).await;
-    uds.ok("client.hello", json!({ "clientId": host })).await;
-    uds.ok(
-        "browser.upsertTab",
-        json!({
-            "workspaceId": ws,
-            "tab": { "tabId": tab_id, "url": "https://example.com/", "title": "P6" },
-        }),
-    )
-    .await;
-    drop(uds);
-}
-
 /// The `data` of a JSON-RPC error reply, or a panic naming the reply.
 #[track_caller]
 fn error_data<'a>(reply: &'a Value, what: &str) -> &'a Value {
@@ -810,7 +793,7 @@ async fn p6_a_replica_client_runs_a_full_session() {
     );
 
     // 4. A reverse call from the holder to this desktop: the desktop hosts a
-    //    tab (forwarded report), and navigating it makes the holder send
+    //    tab (forwarded report under its own hello), and navigating it makes the holder send
     //    `browser.exec` back to the desktop through the replica.
     let tab_id = format!("tab-{}", uuid::Uuid::new_v4().simple());
     let upsert = desktop
@@ -822,25 +805,22 @@ async fn p6_a_replica_client_runs_a_full_session() {
             }),
         )
         .await;
-    if upsert.get("error").is_some() {
-        // Finding (reported, not fixed here): the holder runs a forwarded
-        // tab report on an unbound reverse guard, so a desktop on a replica
-        // cannot host tabs. Seed the row the report would have written, to
-        // still drive the reverse hop.
-        assert!(
-            upsert["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("client.hello is required before hosting tabs")),
-            "only the known forwarded tab-report refusal: {upsert}"
-        );
-        seed_tab(
-            &stack.server(HOLDER).orch,
-            &desktop.client_id,
-            &stack.ws,
-            &tab_id,
-        )
+    assert!(
+        upsert.get("error").is_none(),
+        "the replica desktop hosts its own tab through forwarding: {upsert}"
+    );
+    let hosted = desktop
+        .call("browser.listTabs", json!({ "hosted": true }))
         .await;
-    }
+    let mine: Vec<&Value> = hosted["result"]["tabs"]
+        .as_array()
+        .map(|tabs| tabs.iter().filter(|tab| tab["tabId"] == tab_id).collect())
+        .unwrap_or_default();
+    assert_eq!(mine.len(), 1, "hosted list names the tab: {hosted}");
+    assert_eq!(
+        mine[0]["hostClientId"], desktop.client_id,
+        "the tab is hosted by the desktop's own hello'd id: {hosted}"
+    );
     // The holder learns remote desktops from `desktop_connection` on a 2 s
     // cache refresh: until then the desktop reads as not connected.
     let deadline = tokio::time::Instant::now() + wait();
