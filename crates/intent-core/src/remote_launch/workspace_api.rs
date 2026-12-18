@@ -172,6 +172,8 @@ pub const FORWARDED_METHODS: &[&str] = &[
     "workspace.setStatusMessage",
     "workspace.setStatusImage",
     "workspace.setAgentName",
+    "workspace.getPrimaryClient",
+    "workspace.setPrimaryClient",
     "workspace.proposeSibling",
     "workspace.applyProposal",
     "workspace.archive",
@@ -348,6 +350,8 @@ mod tests {
             "workspace.setStatusMessage",
             "workspace.setStatusImage",
             "workspace.setAgentName",
+            "workspace.getPrimaryClient",
+            "workspace.setPrimaryClient",
             "workspace.proposeSibling",
         ] {
             assert_eq!(route(method), Route::Forward, "{method}");

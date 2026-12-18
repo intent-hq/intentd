@@ -1008,6 +1008,21 @@ async fn workspace_setters_are_forwarded_to_head() {
             json!({ "image": null }),
         ),
         (
+            "ws.workspace.getPrimaryClient()",
+            "workspace.getPrimaryClient",
+            json!({}),
+        ),
+        (
+            r#"ws.workspace.setPrimaryClient("client-1")"#,
+            "workspace.setPrimaryClient",
+            json!({ "clientId": "client-1" }),
+        ),
+        (
+            "ws.workspace.setPrimaryClient(null)",
+            "workspace.setPrimaryClient",
+            json!({ "clientId": null }),
+        ),
+        (
             r#"ws.workspace.proposeSibling({ title: "Next", initialPrompt: "Go" })"#,
             "workspace.proposeSibling",
             json!({ "title": "Next", "initialPrompt": "Go" }),
