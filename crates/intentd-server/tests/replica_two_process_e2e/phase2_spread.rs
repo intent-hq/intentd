@@ -545,9 +545,7 @@ fn assert_ordered_no_gap(who: &str, ids: &[String], log: &[String], lost: &[Valu
 }
 
 fn marker_lines(path: &Path) -> usize {
-    std::fs::read_to_string(path)
-        .map(|t| t.lines().count())
-        .unwrap_or(0)
+    std::fs::read_to_string(path).map_or(0, |t| t.lines().count())
 }
 
 async fn wait_for_marker(path: &Path, lines: usize) {
@@ -567,6 +565,7 @@ async fn wait_for_marker(path: &Path, lines: usize) {
 fn marked_exec(marker: &Path, secs: u64) -> Value {
     json!({
         "command": "sh",
+        // timing-guard: the remote command's own run time is the workload under test, not a wait
         "args": ["-c", format!("echo run >> '{}'; sleep {secs}", marker.display())],
         "timeoutMs": 600_000,
     })
@@ -1344,7 +1343,6 @@ async fn p6_c_clean_handoff_mid_session() {
 // Case 4: NATS loss (P5) against real servers.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[expect(clippy::too_many_lines, reason = "two outages and their recoveries")]
 async fn p6_d_single_replica_and_cluster_nats_loss() {
     let Some(stack) = SpreadStack::start(false).await else {
         return;
@@ -1547,6 +1545,7 @@ async fn p6_f_forwarded_call_past_the_60s_deadline() {
         json!({
             "command": "sh",
             "args": ["-c", format!(
+                // timing-guard: a 66 s remote command is the workload under test, not a wait
                 "echo run >> '{}'; sleep 66; echo done >> '{}'",
                 marker.display(),
                 done.display()
