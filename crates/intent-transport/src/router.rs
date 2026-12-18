@@ -665,6 +665,15 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             message: e.to_string(),
             data: Some(json!({ "code": "rate-limited" })),
         },
+        // Linear integration failures (§5.28, §9): `-32603` with the human
+        // message and stable `data.code` (`not-configured`, `rate-limited`,
+        // `unauthorized`) so clients branch on typed codes instead of
+        // matching English prose.
+        ref e @ Error::Linear { kind, .. } => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({ "code": kind.as_str() })),
+        },
         ref e @ Error::ProviderRequest(_) => RpcErr {
             code: e.code(),
             message: e.to_string(),
@@ -5757,10 +5766,11 @@ async fn linear_methods(
 ) -> Result<Value, RpcErr> {
     match method {
         // `linear.*` (§5.28) uses leaf-configured credentials. Optional
-        // `workspaceId` is routing metadata only; it never selects credentials. A key
-        // that is absent or fails the `viewer` probe ("not configured") and any
-        // other Linear failure surface as `-32603`; an invalid `filter` is
-        // `-32602` with the descriptive message verbatim.
+        // `workspaceId` is routing metadata only; it never selects credentials.
+        // Typed Linear failures carry structured `error.data.code` values
+        // (`not-configured`, `rate-limited`, `unauthorized` on `-32603`;
+        // `not-found` on `-32602`); an invalid `filter` is `-32602` with
+        // `data.code: "invalid-params"`.
         "linear.authStatus" => {
             let r = api.linear_auth_status().await.map_err(domain_to_rpc)?;
             Ok(r)

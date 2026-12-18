@@ -36346,14 +36346,15 @@ mod primitive_ops_service {
 }
 
 /// `linear.*` P1 read handlers over an injected stub engine: not-configured
-/// failures map to `Internal` (→ `-32603`); the catalog reads serialize as bare
-/// arrays / a bare object while `listIssues` / `searchIssues` serialize as the
-/// paginated `{ issues, nextToken? }` envelope.
+/// failures map to `Error::Linear(NotConfigured)` (`-32603`, `data.code:
+/// "not-configured"`); the catalog reads serialize as bare arrays / a bare
+/// object while `listIssues` / `searchIssues` serialize as the paginated
+/// `{ issues, nextToken? }` envelope.
 mod linear {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use intent_core::WorkspaceApi;
+    use intent_core::{LinearErrorKind, WorkspaceApi};
     use intent_linear::{
         CreateIssueRequest, Error as LinearError, IssueFilter, LinearEngine, LinearIssuePage,
         LinearIssueResult, LinearLabel, LinearProject, LinearTeam, LinearUser, LinearWorkflowState,
@@ -36535,46 +36536,86 @@ mod linear {
     }
 
     #[intent_test_macros::daemon_test]
-    async fn not_configured_maps_to_internal() {
+    async fn not_configured_maps_to_structured_linear_error() {
         let (_tmp, s) = svc(true).await;
         assert!(matches!(
+            s.linear_auth_status().await,
+            Err(Error::Linear {
+                kind: LinearErrorKind::NotConfigured,
+                ..
+            })
+        ));
+        assert!(matches!(
             s.linear_list_issues(None, None, None).await,
-            Err(Error::Internal(_))
+            Err(Error::Linear {
+                kind: LinearErrorKind::NotConfigured,
+                ..
+            })
         ));
         assert!(matches!(
             s.linear_search_issues("t".into(), None, None).await,
-            Err(Error::Internal(_))
+            Err(Error::Linear {
+                kind: LinearErrorKind::NotConfigured,
+                ..
+            })
         ));
         assert!(matches!(
             s.linear_get_issue("ENG-1".into()).await,
-            Err(Error::Internal(_))
+            Err(Error::Linear {
+                kind: LinearErrorKind::NotConfigured,
+                ..
+            })
         ));
-        assert!(matches!(s.linear_viewer().await, Err(Error::Internal(_))));
+        assert!(matches!(
+            s.linear_viewer().await,
+            Err(Error::Linear {
+                kind: LinearErrorKind::NotConfigured,
+                ..
+            })
+        ));
         assert!(matches!(
             s.linear_list_teams(None).await,
-            Err(Error::Internal(_))
+            Err(Error::Linear {
+                kind: LinearErrorKind::NotConfigured,
+                ..
+            })
         ));
         assert!(matches!(
             s.linear_list_workflow_states(None).await,
-            Err(Error::Internal(_))
+            Err(Error::Linear {
+                kind: LinearErrorKind::NotConfigured,
+                ..
+            })
         ));
         assert!(matches!(
             s.linear_list_projects(None).await,
-            Err(Error::Internal(_))
+            Err(Error::Linear {
+                kind: LinearErrorKind::NotConfigured,
+                ..
+            })
         ));
         assert!(matches!(
             s.linear_list_labels(None).await,
-            Err(Error::Internal(_))
+            Err(Error::Linear {
+                kind: LinearErrorKind::NotConfigured,
+                ..
+            })
         ));
         assert!(matches!(
             s.linear_create_issue(serde_json::json!({"title":"t","teamId":"team-1"}))
                 .await,
-            Err(Error::Internal(_))
+            Err(Error::Linear {
+                kind: LinearErrorKind::NotConfigured,
+                ..
+            })
         ));
         assert!(matches!(
             s.linear_update_issue(serde_json::json!({"issueId":"uuid-1","title":"t"}))
                 .await,
-            Err(Error::Internal(_))
+            Err(Error::Linear {
+                kind: LinearErrorKind::NotConfigured,
+                ..
+            })
         ));
     }
 
