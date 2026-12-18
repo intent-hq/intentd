@@ -3099,6 +3099,20 @@ struct AppliedEffort {
 /// an in-flight prompt retains a runtime reference. Local teardown preserves
 /// the process-tree sweep and launch-directory lifetime guarantees.
 ///
+/// Lifecycle of the ACP session inside a spawned [`AgentHandle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandleSessionState {
+    /// Spawned by `create_agent`; `start_session` has not started yet.
+    Pending,
+    /// `start_session` started on this child and has not succeeded (failed or
+    /// cancelled mid-setup). The child has no usable ACP session and must be
+    /// torn down before the next turn.
+    Incomplete,
+    /// `start_session` opened or resumed an ACP session on this child (or a
+    /// remote runtime owns its session). Safe for live-child reuse.
+    Ready,
+}
+
 /// `spawned_model` and `spawned_provider` track the model/provider the child was
 /// spawned with, enabling `ensure_started` to detect model changes (via `agent.setModel`)
 /// and respawn the child with the new model before the next turn.
@@ -3152,6 +3166,9 @@ struct AgentHandle {
     /// The steer route of this child's handshake (PROTOCOL §5.5, agent
     /// steer); dropping the handle clears it and reports `steerable: false`.
     steer_lease: Option<crate::agent_steer::SteerLease>,
+    /// Lifecycle of the ACP session inside this child. Prevents `ensure_started`
+    /// from reusing a live child whose session setup failed or was cancelled.
+    session_state: HandleSessionState,
 }
 
 #[cfg(test)]
@@ -5160,6 +5177,7 @@ impl AgentManager {
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
             steer_lease: None,
+            session_state: HandleSessionState::Pending,
         };
         // Concurrency safety: fully reap any stale handle + child for this agent
         // BEFORE installing the new one, reusing the process-group teardown.
@@ -5527,8 +5545,26 @@ impl AgentManager {
         cwd: PathBuf,
         provider: &ProviderConfig,
     ) -> Result<StartedSession> {
+        // Mark the installed handle as incomplete before starting session
+        // setup: if `start_session_opened` fails or is cancelled mid-await,
+        // `ensure_started` will tear this child down instead of reusing a
+        // session-less process.
+        if let Some(handle) = self.handles.lock().unwrap().get_mut(agent_id) {
+            handle.session_state = HandleSessionState::Incomplete;
+        }
         // Boxed: keeps the caller's session-open future frame unchanged.
         let started = boxed_await(|| self.start_session_opened(agent_id, cwd, provider)).await?;
+        if let Some(conn) = started.turn.connection.as_ref() {
+            if let Some(handle) = self.handles.lock().unwrap().get_mut(agent_id) {
+                if handle
+                    .execution
+                    .connection()
+                    .is_some_and(|current| Arc::ptr_eq(&current, conn))
+                {
+                    handle.session_state = HandleSessionState::Ready;
+                }
+            }
+        }
         let workers = self.services.agent_workers();
         if let Some(generation) = started
             .turn
@@ -13800,7 +13836,7 @@ impl AgentManager {
         // Check if the agent's model/provider has changed (via agent.setModel).
         // If so, tear down the existing child and force a respawn with the new model.
         if self.contains(agent_id) {
-            let needs_respawn = {
+            let (needs_respawn, session_ready) = {
                 let handles = self.handles.lock().unwrap();
                 if let Some(handle) = handles.get(agent_id) {
                     // Compare the session's currently-resolved model/provider against
@@ -13808,15 +13844,19 @@ impl AgentManager {
                     // agent.setModel was called while the child was live. A
                     // changed permission policy (`agent.update
                     // { permissionPolicy }`) also respawns: the handler and the
-                    // provider's bypass mode are fixed at spawn.
-                    spawn_identity_changed(
+                    // provider's bypass mode are fixed at spawn. A handle whose
+                    // previous `start_session` failed or was cancelled
+                    // (`Incomplete`) also respawns instead of being reused.
+                    let respawn = spawn_identity_changed(
                         handle.spawned_model.as_deref(),
                         &handle.spawned_provider,
                         &handle.spawned_selection,
                         &resolved,
                     ) || handle.spawned_policy != permission_policy
+                        || handle.session_state == HandleSessionState::Incomplete;
+                    (respawn, handle.session_state == HandleSessionState::Ready)
                 } else {
-                    false
+                    (false, false)
                 }
             };
 
@@ -13839,73 +13879,86 @@ impl AgentManager {
                 // This is narrower than stop() — only kills the child/handle, no
                 // worker/busy-flag touch, matching the retry-spawn teardown path.
                 boxed_await(|| self.kill_child_only(agent_id)).await;
-            } else if let Some(acp) = session.acp_session_id.clone() {
-                if self.handle_is_live(agent_id) {
-                    let original = self.capture_turn(agent_id)?;
-                    // Model unchanged and child is live — reuse the existing
-                    // session. The notice/commit still runs: the live child may
-                    // predate a same-provider model change the reuse tolerates,
-                    // and an unchanged identity is a cheap no-op read.
-                    boxed_await(|| {
-                        self.maybe_persist_model_change_notice(agent_id, workspace_id, &resolved)
-                    })
-                    .await;
-                    // A `reasoningEffort` change needs no respawn: re-apply it
-                    // on the live session through the `thought_level` config
-                    // option discovered at session open, so it takes effect
-                    // for the turn about to run (PROTOCOL §5.5). A no-op when
-                    // the effort is unchanged or the provider advertised no
-                    // such option.
-                    if let Some(conn) = &original.connection {
-                        let effort = Self::session_model_effort(
-                            &resolved.provider,
-                            session.model.as_deref(),
-                            session.reasoning_effort.as_deref(),
-                        );
+            } else if session_ready {
+                if let Some(acp) = session.acp_session_id.clone() {
+                    if self.handle_is_live(agent_id) {
+                        let original = self.capture_turn(agent_id)?;
+                        // Model unchanged and child is live — reuse the existing
+                        // session. The notice/commit still runs: the live child may
+                        // predate a same-provider model change the reuse tolerates,
+                        // and an unchanged identity is a cheap no-op read.
                         boxed_await(|| {
-                            self.apply_thought_level(
-                                conn.as_ref(),
+                            self.maybe_persist_model_change_notice(
                                 agent_id,
-                                &acp,
-                                effort.as_deref(),
+                                workspace_id,
+                                &resolved,
                             )
                         })
                         .await;
+                        // A `reasoningEffort` change needs no respawn: re-apply it
+                        // on the live session through the `thought_level` config
+                        // option discovered at session open, so it takes effect
+                        // for the turn about to run (PROTOCOL §5.5). A no-op when
+                        // the effort is unchanged or the provider advertised no
+                        // such option.
+                        if let Some(conn) = &original.connection {
+                            let effort = Self::session_model_effort(
+                                &resolved.provider,
+                                session.model.as_deref(),
+                                session.reasoning_effort.as_deref(),
+                            );
+                            boxed_await(|| {
+                                self.apply_thought_level(
+                                    conn.as_ref(),
+                                    agent_id,
+                                    &acp,
+                                    effort.as_deref(),
+                                )
+                            })
+                            .await;
+                        }
+                        boxed_await(|| {
+                            self.maybe_persist_effort_change_notice(
+                                agent_id,
+                                workspace_id,
+                                &resolved,
+                            )
+                        })
+                        .await;
+                        boxed_await(|| {
+                            self.fill_confirmed_effort(
+                                agent_id,
+                                workspace_id,
+                                &resolved,
+                                session.provider.as_deref(),
+                                session.model.as_deref(),
+                            )
+                        })
+                        .await;
+                        boxed_await(|| {
+                            self.apply_fast_mode(
+                                agent_id,
+                                &acp,
+                                resolved.provider.id,
+                                &resolved.selection,
+                                &original,
+                            )
+                        })
+                        .await?;
+                        return Ok(StartedSession {
+                            session_id: acp,
+                            turn: original,
+                        });
                     }
-                    boxed_await(|| {
-                        self.maybe_persist_effort_change_notice(agent_id, workspace_id, &resolved)
-                    })
-                    .await;
-                    boxed_await(|| {
-                        self.fill_confirmed_effort(
-                            agent_id,
-                            workspace_id,
-                            &resolved,
-                            session.provider.as_deref(),
-                            session.model.as_deref(),
-                        )
-                    })
-                    .await;
-                    boxed_await(|| {
-                        self.apply_fast_mode(
-                            agent_id,
-                            &acp,
-                            resolved.provider.id,
-                            &resolved.selection,
-                            &original,
-                        )
-                    })
-                    .await?;
-                    return Ok(StartedSession {
-                        session_id: acp,
-                        turn: original,
-                    });
+                    // The child/transport died while the agent sat idle
+                    // (monorepo#764): clear the stale handle + registry entry and
+                    // fall through to the spawn path below, which respawns the
+                    // child and resumes via `session/load` (or the recreate
+                    // fallback in `start_session`).
+                    tracing::warn!(agent_id = %agent_id, "cached agent child is dead; respawning before turn");
+                    boxed_await(|| self.kill_child_only(agent_id)).await;
                 }
-                // The child/transport died while the agent sat idle
-                // (monorepo#764): clear the stale handle + registry entry and
-                // fall through to the spawn path below, which respawns the
-                // child and resumes via `session/load` (or the recreate
-                // fallback in `start_session`).
+            } else if !self.handle_is_live(agent_id) {
                 tracing::warn!(agent_id = %agent_id, "cached agent child is dead; respawning before turn");
                 boxed_await(|| self.kill_child_only(agent_id)).await;
             }
@@ -14356,6 +14409,7 @@ impl AgentManager {
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
             steer_lease: None,
+            session_state: HandleSessionState::Ready,
         };
         // Same teardown fence as a local install: a stop or workspace
         // teardown that armed first wins, and the runtime is stopped.
@@ -20707,6 +20761,10 @@ async fn handle_terminal_spawn_failure(
     if mgr.is_shutting_down() {
         return;
     }
+    // Tear down any live child whose session setup failed (after
+    // `stderr_capture_hint` has inspected it) so it cannot linger as a
+    // session-less handle on the next turn.
+    mgr.kill_child_only(agent_id).await;
     let error_text = terminal_spawn_failure_text(error);
     if discard_failure_for_vanished_session(mgr, agent_id, &error_text).await {
         return;
@@ -24899,6 +24957,7 @@ mod dead_child_respawn_tests {
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
             steer_lease: None,
+            session_state: HandleSessionState::Ready,
         }
     }
 
@@ -24983,6 +25042,165 @@ mod dead_child_respawn_tests {
                 "respawn installed a real child-owning handle"
             );
         }
+        mgr.stop(&agent_id).await;
+    }
+
+    /// A live child whose `start_session` never succeeded (failed or cancelled
+    /// after `create_agent`) has no ACP session open inside the adapter.
+    /// `ensure_started` must NOT reuse it with the persisted `acpSessionId`
+    /// (which would fail `session/prompt` with `-32002: Resource not found`):
+    /// it must tear the session-less handle down and spawn fresh.
+    #[tokio::test]
+    async fn respawns_when_cached_child_never_opened_session() {
+        let script = mock_agent_script();
+        let _env = mock_env(&script);
+        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let agent_id = AgentId::from("agent-sessionless-live");
+        seed_mock_session(&mgr, &agent_id, "acp-stale").await;
+        let _ends = install_fake_handle(&mgr, &agent_id, None);
+        mgr.handles
+            .lock()
+            .unwrap()
+            .get_mut(&agent_id)
+            .unwrap()
+            .session_state = HandleSessionState::Incomplete;
+
+        let acp = mgr
+            .ensure_started(&agent_id, &WorkspaceId::from("ws-1"))
+            .await
+            .expect("session-less live child falls through to a fresh spawn");
+        assert_ne!(acp, "acp-stale", "stale session must not be reused");
+        {
+            let handles = mgr.handles.lock().unwrap();
+            let handle = handles.get(&agent_id).unwrap();
+            assert_eq!(
+                handle.session_state,
+                HandleSessionState::Ready,
+                "respawned handle marks session ready"
+            );
+            assert!(
+                handle
+                    .execution
+                    .local
+                    .as_ref()
+                    .unwrap()
+                    .resources
+                    .lock()
+                    .unwrap()
+                    .child
+                    .is_some(),
+                "respawn installed a real child-owning handle"
+            );
+        }
+        mgr.stop(&agent_id).await;
+    }
+
+    /// Terminal spawn failure for a non-crash error (e.g. outdated CLI or
+    /// `session/new` RPC error) must tear down the failed child handle so it
+    /// cannot linger as a live session-less process.
+    #[tokio::test]
+    async fn terminal_spawn_failure_tears_down_live_child_handle() {
+        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let ws = WorkspaceId::from("ws-1");
+        let agent_id = AgentId::from("agent-terminal-spawn-teardown");
+        seed_mock_session(&mgr, &agent_id, "acp-stale").await;
+
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleeping child");
+        let _ends = install_fake_handle(&mgr, &agent_id, Some(child));
+        assert!(mgr.contains(&agent_id));
+
+        let err = Error::Internal(
+            "session/new failed: The Claude Code that CLAUDE_CODE_EXECUTABLE names is too old"
+                .to_string(),
+        );
+        handle_terminal_spawn_failure(
+            &mgr,
+            &agent_id,
+            &ws,
+            "cron tick",
+            &TurnOptions::default(),
+            true,
+            &err,
+        )
+        .await;
+
+        assert!(
+            !mgr.contains(&agent_id),
+            "terminal spawn failure must remove and kill the failed child handle"
+        );
+    }
+
+    /// Reproduces the real failure sequence: a mock child stays alive when
+    /// `session/new` rejects with an RPC error on attempt 1, leaving a live
+    /// handle with no open session. The next `ensure_started` must tear that
+    /// child down and open a fresh session instead of handing back the stale
+    /// persisted `acpSessionId` on the session-less child.
+    #[tokio::test]
+    async fn failed_session_setup_does_not_strand_live_child_on_next_turn() {
+        let script = mock_agent_script();
+        let attempt_dir = crate::test_support::test_tempdir("spawn-attempt-");
+        let attempt_file = attempt_dir.path().join("attempts");
+        let behavior = serde_json::json!({
+            "sessionNewRpcError": {
+                "code": -32603,
+                "message": "The Claude Code that CLAUDE_CODE_EXECUTABLE names is too old"
+            },
+            "sessionNewRpcErrorAttempts": 1,
+        })
+        .to_string();
+        let attempt_path = attempt_file.to_string_lossy().into_owned();
+        let _env = EnvGuard::apply(&[
+            ("MOCK_AGENT_SCRIPT_PATH", Some(script.as_str())),
+            ("MOCK_AGENT_BEHAVIOR", Some(behavior.as_str())),
+            ("MOCK_AGENT_ATTEMPT_FILE", Some(attempt_path.as_str())),
+        ]);
+        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let ws = WorkspaceId::from("ws-1");
+        let agent_id = AgentId::from("agent-failed-session-new");
+        seed_mock_session(&mgr, &agent_id, "acp-stale").await;
+
+        let err = mgr
+            .ensure_started(&agent_id, &ws)
+            .await
+            .expect_err("first session/new fails");
+        assert!(
+            err.to_string().contains("CLAUDE_CODE_EXECUTABLE"),
+            "unexpected error: {err}"
+        );
+        // The child process stayed alive after the RPC error, with no open session.
+        assert!(mgr.handle_is_live(&agent_id));
+        assert_eq!(
+            mgr.handles
+                .lock()
+                .unwrap()
+                .get(&agent_id)
+                .unwrap()
+                .session_state,
+            HandleSessionState::Incomplete
+        );
+
+        let acp = mgr
+            .ensure_started(&agent_id, &ws)
+            .await
+            .expect("next ensure_started replaces the session-less child");
+        assert_ne!(acp, "acp-stale", "must open a fresh session on a new child");
+        assert_eq!(
+            mgr.handles
+                .lock()
+                .unwrap()
+                .get(&agent_id)
+                .unwrap()
+                .session_state,
+            HandleSessionState::Ready
+        );
         mgr.stop(&agent_id).await;
     }
 
