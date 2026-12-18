@@ -1010,7 +1010,8 @@ fn add_view_skill(
         hash.update([0]);
     }
     let dir = root.join("intent-view");
-    let version = format!("{:x}", hash.finalize());
+    use base64::Engine as _;
+    let version = base64::engine::general_purpose::STANDARD.encode(hash.finalize());
     if let Err(e) = write_bundle(&dir, &version, || files) {
         tracing::warn!(dir = %dir.display(), error = %e, "could not write the bundled intent-view skill");
         return;
