@@ -511,6 +511,28 @@ async fn saw_other(
     }
 }
 
+/// Record notifications for a bounded window `quiet`, so a duplicate
+/// frame that would follow the one already seen is counted too. Ends early
+/// only if the socket closes.
+async fn drain_for(client: &mut RouterWsClient, quiet: Duration) {
+    let deadline = tokio::time::Instant::now() + quiet;
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(deadline, client.ws.next()).await {
+        match msg {
+            Message::Text(txt) => {
+                let frame: Value = serde_json::from_str(&txt).expect("valid jsonrpc");
+                if frame.get("id").is_none() {
+                    client.record_notification(&frame);
+                }
+            }
+            Message::Ping(p) => {
+                let _ = client.ws.send(Message::Pong(p)).await;
+            }
+            Message::Close(_) => return,
+            _ => {}
+        }
+    }
+}
+
 /// Subscribe to durable `note:*` events of the seeded workspace with loss
 /// recovery.
 async fn subscribe_notes(client: &mut RouterWsClient, ws: &WorkspaceId) {
@@ -538,9 +560,11 @@ fn assert_ordered_no_gap(who: &str, ids: &[String], log: &[String], lost: &[Valu
         at += pos + 1;
     }
     let missing = log.iter().filter(|l| !unique.contains(l)).count();
-    assert!(
-        missing == 0 || !lost.is_empty(),
-        "{who}: {missing} stored events missing without events.lost: {ids:?} vs {log:?}"
+    // Strict: loss recovery is on, so even after an `events.lost` the
+    // missing range must be refilled.
+    assert_eq!(
+        missing, 0,
+        "{who}: {missing} stored events missing (events.lost: {lost:?}): {ids:?} vs {log:?}"
     );
     missing
 }
@@ -578,15 +602,17 @@ async fn upgrade_path(
     router_port: u16,
     path: &str,
     token: &str,
+    expect_fp: &str,
 ) -> (
     u16,
     Option<
         tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
     >,
 ) {
-    let (tls, _fp) = try_connect_tls_client(router_port, TENANT_HOST)
+    let (tls, fp) = try_connect_tls_client(router_port, TENANT_HOST)
         .await
         .expect("TLS to the router");
+    assert_eq!(fp, expect_fp, "case 6: {path} gets the tenant certificate");
     let host_header = format!("{TENANT_HOST}:{router_port}");
     let uri = format!("wss://{host_header}{path}?token={token}");
     let req = tokio_tungstenite::tungstenite::http::Request::builder()
@@ -701,9 +727,10 @@ async fn p6_a_replica_client_runs_a_full_session() {
         )
         .await;
     assert_eq!(got.get("note").unwrap_or(&got)["title"], "Local on replica");
+    let holder_log = std::fs::read_to_string(&stack.server(HOLDER).orch.log).unwrap_or_default();
     assert!(
-        stack.server(HOLDER).tap.accepted_count() >= 1,
-        "the replica dialled the holder's internal address (peer link)"
+        holder_log.contains("accepted /internal/forward peer link peer_instance=orch-b"),
+        "the holder accepted orch-b's forwarding peer link"
     );
 
     // 2. A forwarded channel: snapshot, a live update, unsubscribe.
@@ -716,11 +743,7 @@ async fn p6_a_replica_client_runs_a_full_session() {
         f["params"]["subscriptionId"] == sub_id.as_str()
     })
     .await;
-    let seen = desktop
-        .other
-        .iter()
-        .filter(|f| f["params"]["subscriptionId"] == sub_id.as_str())
-        .count();
+    let seen = desktop.other.len();
     desktop
         .ok(
             "workspace.update",
@@ -729,13 +752,9 @@ async fn p6_a_replica_client_runs_a_full_session() {
         .await;
     let sid = sub_id.clone();
     let deadline = tokio::time::Instant::now() + wait();
-    while desktop
-        .other
-        .iter()
-        .filter(|f| f["params"]["subscriptionId"] == sid.as_str())
-        .count()
-        <= seen
-    {
+    while !desktop.other.iter().skip(seen).any(|f| {
+        f["params"]["subscriptionId"] == sid.as_str() && f.to_string().contains("P6 live update")
+    }) {
         assert!(
             tokio::time::Instant::now() < deadline,
             "no live workspace update"
@@ -1028,6 +1047,8 @@ async fn p6_b_holder_sigkill_mid_session() {
             })
         })
         .await;
+    // A second stop frame would follow the first: listen a bounded window.
+    drain_for(&mut observer, Duration::from_secs(2)).await;
     let traffic_frames: Vec<Value> = observer
         .events
         .iter()
@@ -1083,6 +1104,8 @@ async fn p6_b_holder_sigkill_mid_session() {
         );
         assert_eq!(data["retryable"], true, "{reply}");
         gap_replies.push(reply);
+        // timing-guard: pace retries while no holder serves the tenant
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
             tokio::time::Instant::now() < deadline,
             "never reached the new holder"
@@ -1116,11 +1139,12 @@ async fn p6_b_holder_sigkill_mid_session() {
         json!({ "changes": [] }),
     )
     .await;
-    if let Err(close) = &promoted_client {
-        assert!(
+    match &promoted_client {
+        Err(close) => assert!(
             close.contains("Away"),
-            "promoted replica's client: only a 1001: {close}"
-        );
+            "promoted replica's client: closed with 1001: {close}"
+        ),
+        Ok(reply) => panic!("promoted replica's client was not closed: {reply}"),
     }
     let (_, u_s) = &mut clients.unary[at];
 
@@ -1204,7 +1228,7 @@ async fn p6_c_clean_handoff_mid_session() {
 
     // An in-flight forwarded call started before the hand-off.
     let marker = stack.dir.path().join("inflight-handoff.marker");
-    let inflight = send_only(u_b, "host.exec", marked_exec(&marker, 2)).await;
+    let inflight = send_only(u_b, "host.exec", marked_exec(&marker, 30)).await;
     wait_for_marker(&marker, 1).await;
 
     // Forwarded calls in a loop on both replicas' unary clients, across the
@@ -1222,6 +1246,9 @@ async fn p6_c_clean_handoff_mid_session() {
             let mut calls = Vec::new();
             let mut inflight_reply = None;
             if is_b {
+                // This client sits on a replica that may be promoted; the
+                // in-flight reply is sent before the promotion's mount swap
+                // closes it, so `reply_to` reads it ahead of the 1001.
                 inflight_reply = Some(reply_to(&mut client, inflight, "in-flight host.exec").await);
             }
             let mut closed = None;
@@ -1320,9 +1347,13 @@ async fn p6_c_clean_handoff_mid_session() {
         if replica == new_holder {
             // Finding: the promoted replica swaps its replica mount for the
             // owner mount, which closes its own clients with 1001.
-            if let Some(close) = &closed {
-                assert!(close.contains("Away"), "{replica}: only a 1001: {close}");
-            }
+            let close = closed
+                .as_deref()
+                .unwrap_or_else(|| panic!("{replica}: the promoted replica closes its clients"));
+            assert!(
+                close.contains("Away"),
+                "{replica}: closed with 1001: {close}"
+            );
         } else {
             assert!(
                 closed.is_none(),
@@ -1414,6 +1445,9 @@ async fn p6_d_single_replica_and_cluster_nats_loss() {
     let mut on_a = stack.connect_on("holder-client", HOLDER).await;
     let mut on_b = stack.connect_on("replica-b-client", "orch-b").await;
     let mut on_c = stack.connect_on("replica-c-client", "orch-c").await;
+    for client in [&on_a, &on_b, &on_c] {
+        assert_eq!(client.fingerprint, fp, "case 6: {}", client.name);
+    }
 
     // Single replica loses NATS: drained with 1001 after the grace, and no
     // new upgrade lands on it; the others are untouched.
@@ -1436,6 +1470,7 @@ async fn p6_d_single_replica_and_cluster_nats_loss() {
     b.orch.logged_after(NATS_DISCONNECTED, NATS_CONNECTED).await;
     stack.wait_nats_healthy("orch-b", true).await;
     let mut back_on_b = stack.connect_on("back-on-b", "orch-b").await;
+    assert_eq!(back_on_b.fingerprint, fp, "case 6");
     back_on_b
         .ok("settings.update", json!({ "changes": [] }))
         .await;
@@ -1462,6 +1497,7 @@ async fn p6_d_single_replica_and_cluster_nats_loss() {
             on, HOLDER,
             "holder-sticky fallback while NATS is down everywhere"
         );
+        assert_eq!(client.fingerprint, fp, "case 6");
         client.ok("settings.update", json!({ "changes": [] })).await;
         fallback.push(client);
     }
@@ -1475,6 +1511,7 @@ async fn p6_d_single_replica_and_cluster_nats_loss() {
         stack.wait_nats_healthy(&s.orch.instance, true).await;
     }
     let mut spread_again = stack.connect_on("spread-again", "orch-c").await;
+    assert_eq!(spread_again.fingerprint, fp, "case 6");
     spread_again
         .ok("settings.update", json!({ "changes": [] }))
         .await;
@@ -1515,11 +1552,13 @@ async fn p6_e_invite_and_tunnel_reach_the_holder() {
     on_b.ok("settings.update", json!({ "changes": [] })).await;
     let mut on_c = stack.connect_on("warm-c", "orch-c").await;
     on_c.ok("settings.update", json!({ "changes": [] })).await;
+    let fp = stack.tenant_fingerprint().await;
+    assert_eq!((&on_b.fingerprint, &on_c.fingerprint), (&fp, &fp), "case 6");
 
     let mut sockets = Vec::new();
     for path in ["/invite", "/tunnel", "/invite", "/tunnel"] {
         let before = tap_counts(&stack);
-        let (status, ws) = upgrade_path(stack.router.port, path, &stack.token).await;
+        let (status, ws) = upgrade_path(stack.router.port, path, &stack.token, &fp).await;
         let after = tap_counts(&stack);
         assert_eq!(status, 101, "{path} upgrades through the router");
         assert_eq!(
@@ -1547,8 +1586,9 @@ async fn p6_e_invite_and_tunnel_reach_the_holder() {
         })
         .await
         .unwrap_or_else(|_| panic!("{path}: never closed after the hand-off"));
-        if let Some(Some(frame)) = &frame {
-            assert_eq!(frame.code, CloseCode::Away, "{path}: {frame:?}");
+        match &frame {
+            Some(Some(close)) => assert_eq!(close.code, CloseCode::Away, "{path}: {close:?}"),
+            other => panic!("{path}: closed without a 1001 frame: {other:?}"),
         }
         closes.push(json!({ "path": path, "close": format!("{frame:?}") }));
     }
@@ -1557,7 +1597,7 @@ async fn p6_e_invite_and_tunnel_reach_the_holder() {
         let deadline = tokio::time::Instant::now() + wait();
         loop {
             let before = tap_counts(&stack);
-            let (status, ws) = upgrade_path(stack.router.port, path, &stack.token).await;
+            let (status, ws) = upgrade_path(stack.router.port, path, &stack.token, &fp).await;
             let after = tap_counts(&stack);
             if status == 101 {
                 assert_eq!(
@@ -1597,6 +1637,11 @@ async fn p6_f_forwarded_call_longer_than_60s_completes() {
     };
     let _logs = stack.logs();
     let mut client = stack.connect_on("long-call", "orch-b").await;
+    assert_eq!(
+        client.fingerprint,
+        stack.tenant_fingerprint().await,
+        "case 6"
+    );
     let marker = stack.dir.path().join("long-call.marker");
     let done = stack.dir.path().join("long-call.done");
     let started = StdInstant::now();
