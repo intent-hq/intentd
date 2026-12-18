@@ -567,3 +567,88 @@ async fn object_reply_value_resolution_is_unchanged() {
     .expect("object value round-trips");
     assert_eq!(out, serde_json::json!(["value then", 1, true]));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_continuation_hot_loop_is_killed_by_timeout() {
+    let host: HostFn = Arc::new(|_| Box::pin(async { Ok(serde_json::json!(null)) }));
+    let err = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        eval(
+            "await host(null); while (true) {}",
+            &short_opts(150),
+            Some(host),
+        ),
+    )
+    .await
+    .expect("fail-safe: eval must return before the test-level timeout")
+    .expect_err("async continuation hot loop should timeout");
+    assert!(matches!(err, JsError::Timeout { ms: 150 }), "got {err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_microtask_exception_surfaces_as_runtime_error() {
+    let err = eval(
+        "queueMicrotask(() => { throw new Error('microtask boom'); }); return await Promise.resolve(1);",
+        &EvalOptions::default(),
+        None,
+    )
+    .await
+    .expect_err("throwing microtask should surface as an error");
+    match err {
+        JsError::Runtime(msg) => {
+            assert!(
+                msg.contains("microtask boom"),
+                "expected JS error message, got: {msg}"
+            );
+            assert!(
+                !msg.contains("a queued job threw an exception"),
+                "must extract JS exception instead of generic JobError text, got: {msg}"
+            );
+        }
+        other => panic!("expected Runtime, got {other:?}"),
+    }
+
+    let raw_err = eval(
+        "queueMicrotask(() => { throw 'raw microtask value'; }); return await Promise.resolve(1);",
+        &EvalOptions::default(),
+        None,
+    )
+    .await
+    .expect_err("non-Error throwing microtask should surface as an error");
+    match raw_err {
+        JsError::Runtime(msg) => {
+            assert!(
+                msg.contains("raw microtask value"),
+                "expected JS thrown value, got: {msg}"
+            );
+        }
+        other => panic!("expected Runtime, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_microtask_exception_does_not_wait_on_pending_host_call() {
+    let host: HostFn = Arc::new(|_| {
+        Box::pin(async { std::future::pending::<Result<serde_json::Value, String>>().await })
+    });
+    let err = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        eval(
+            "queueMicrotask(() => { throw new Error('microtask aborted host'); }); return await host(null);",
+            &short_opts(500),
+            Some(host),
+        ),
+    )
+    .await
+    .expect("fail-safe: eval must return before the test-level timeout")
+    .expect_err("throwing microtask should abort pending eval");
+    match err {
+        JsError::Runtime(msg) => {
+            assert!(
+                msg.contains("microtask aborted host"),
+                "expected JS error message, got: {msg}"
+            );
+        }
+        other => panic!("expected Runtime, got {other:?}"),
+    }
+}
