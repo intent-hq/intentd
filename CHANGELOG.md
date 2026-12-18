@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.505] - 2026-12-18
+
+### 🐛 Bug Fixes
+
+- *(deps)* Drop unused octocrab jwt-rust-crypto feature ([#4568](https://github.com/intent-hq/intentd/pull/4568))
+
+### ⚙️ Miscellaneous Tasks
+
+- Update Cargo.lock dependencies
+
+
 ## [0.11.504] - 2026-12-18
 
 ### 🐛 Bug Fixes
