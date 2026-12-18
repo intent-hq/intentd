@@ -38,10 +38,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use base64::Engine as _;
-use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
+use chacha20poly1305::aead::{Aead, Generate, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use intent_core::{now_iso, Error, Result};
-use zeroize::Zeroizing;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use super::{db, PgStore};
 
@@ -53,6 +53,12 @@ const NONCE_LEN: usize = 24;
 const KEY_ID_MAX: usize = 64;
 /// Version tag in the associated data; a new format gets a new tag.
 const AAD_VERSION: &[u8] = b"intent-tenant-secret/v1";
+
+// Guard against a dependency bump dropping `chacha20poly1305`'s opt-in `zeroize` feature.
+const _: () = {
+    const fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<XChaCha20Poly1305>();
+};
 
 /// The keys that seal and open tenant secrets: one active key for writes,
 /// and older keys kept for reads during a rotation. `Debug` never prints a
@@ -188,16 +194,17 @@ impl SecretKeyring {
     }
 
     fn cipher(&self, key_id: &str) -> Option<XChaCha20Poly1305> {
-        self.keys
-            .get(key_id)
-            .map(|key| XChaCha20Poly1305::new(key.as_ref().as_ref().into()))
+        self.keys.get(key_id).map(|key| {
+            let key: &[u8; SECRET_KEY_LEN] = key;
+            XChaCha20Poly1305::new(key.into())
+        })
     }
 
     pub(crate) fn seal(&self, tenant: &str, account: &str, value: &str) -> Result<Sealed> {
         let cipher = self
             .cipher(&self.active)
             .ok_or_else(|| key_error("the active key is missing"))?;
-        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let nonce = XNonce::try_generate().map_err(|_| key_error("nonce generation failed"))?;
         let aad = associated_data(tenant, account, &self.active);
         let ciphertext = cipher
             .encrypt(
@@ -230,14 +237,16 @@ impl SecretKeyring {
         let cipher = self
             .cipher(&row.key_id)
             .ok_or_else(|| fail("the keyring has no key with this id"))?;
-        if row.nonce.len() != NONCE_LEN {
-            return Err(fail("the stored nonce is malformed"));
-        }
+        let nonce_bytes: &[u8; NONCE_LEN] = row
+            .nonce
+            .as_slice()
+            .try_into()
+            .map_err(|_| fail("the stored nonce is malformed"))?;
         let aad = associated_data(tenant, account, &row.key_id);
         let plain = Zeroizing::new(
             cipher
                 .decrypt(
-                    XNonce::from_slice(&row.nonce),
+                    nonce_bytes.into(),
                     Payload {
                         msg: &row.ciphertext,
                         aad: &aad,
@@ -780,5 +789,58 @@ mod tests {
             associated_data("a", "b", "ck"),
             associated_data("a", "bc", "k")
         );
+    }
+
+    #[test]
+    fn opens_and_reproduces_known_xchacha20_poly1305_wire_vector() {
+        // Independent RFC 8439 / draft-irtf-cfrg-xchacha golden vector for
+        // KEY_A, nonce 0x00..0x18, AAD ("t1", "acct", "k1"), plaintext "hunter2-secret"
+        // (14-byte ciphertext + 16-byte Poly1305 postfix tag).
+        const NONCE: [u8; NONCE_LEN] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        ];
+        const EXPECTED_CIPHERTEXT: [u8; 30] = [
+            0xc0, 0x62, 0xc5, 0xf1, 0x9f, 0x6e, 0x69, 0x88, 0x56, 0xa2, 0xe2, 0x35, 0x83, 0x96,
+            0xb4, 0x8e, 0xbc, 0x75, 0xc6, 0x5d, 0x4f, 0x21, 0x98, 0x71, 0xc3, 0x58, 0x1d, 0x33,
+            0xe0, 0x4b,
+        ];
+
+        let ring = SecretKeyring::new("k1", &KEY_A).unwrap();
+        let golden = Sealed {
+            key_id: "k1".into(),
+            nonce: NONCE.to_vec(),
+            ciphertext: EXPECTED_CIPHERTEXT.to_vec(),
+        };
+        assert_eq!(
+            ring.open("t1", "acct", &golden).unwrap().as_str(),
+            "hunter2-secret"
+        );
+
+        let cipher = ring.cipher("k1").unwrap();
+        let aad = associated_data("t1", "acct", "k1");
+        let produced = cipher
+            .encrypt(
+                (&NONCE).into(),
+                Payload {
+                    msg: b"hunter2-secret",
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        assert_eq!(produced, EXPECTED_CIPHERTEXT);
+
+        let bad_nonce = Sealed {
+            nonce: vec![0u8; 12],
+            ..golden
+        };
+        let err = ring.open("t1", "acct", &bad_nonce).unwrap_err().to_string();
+        assert!(err.contains("the stored nonce is malformed"), "{err}");
+    }
+
+    #[test]
+    fn cipher_implements_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<XChaCha20Poly1305>();
     }
 }
