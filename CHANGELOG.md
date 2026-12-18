@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.502] - 2026-12-18
+
+### ⚙️ Miscellaneous Tasks
+
+- Bump croner from 4.0.3 to 5.0.2 ([#4553](https://github.com/intent-hq/intentd/pull/4553))
+- Update Cargo.lock dependencies
+
+
 ## [0.11.501] - 2026-12-18
 
 ### 🐛 Bug Fixes
