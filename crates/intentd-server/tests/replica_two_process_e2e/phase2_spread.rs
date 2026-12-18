@@ -1524,11 +1524,12 @@ async fn p6_e_invite_and_tunnel_reach_the_holder() {
 }
 
 // ---------------------------------------------------------------------------
-// Record: a forwarded call running past the fixed 60 s forward deadline
-// (finding; per-method deadlines are P6-fix2). Asserts no timeout.
+// A forwarded call that runs longer than 60 s completes end to end (router,
+// replica, holder): per-method forward deadlines (#4562) replaced the fixed
+// 60 s deadline that used to answer `forward-timeout` and abandon the call.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn p6_f_forwarded_call_past_the_60s_deadline() {
+async fn p6_f_forwarded_call_longer_than_60s_completes() {
     let Some(stack) = SpreadStack::start(false).await else {
         return;
     };
@@ -1537,8 +1538,8 @@ async fn p6_f_forwarded_call_past_the_60s_deadline() {
     let marker = stack.dir.path().join("long-call.marker");
     let done = stack.dir.path().join("long-call.done");
     let started = StdInstant::now();
-    // The 60 s forward deadline plus slack; not a scaled step budget.
-    let budget = Duration::from_secs(90);
+    // The 66 s command plus slack; not a scaled step budget.
+    let budget = Duration::from_secs(120);
     let reply = try_call_within(
         &mut client,
         "host.exec",
@@ -1546,7 +1547,7 @@ async fn p6_f_forwarded_call_past_the_60s_deadline() {
             "command": "sh",
             "args": ["-c", format!(
                 // timing-guard: a 66 s remote command is the workload under test, not a wait
-                "echo run >> '{}'; sleep 66; echo done >> '{}'",
+                "echo run >> '{}'; sleep 66; echo done >> '{}'; echo p6-long-ok",
                 marker.display(),
                 done.display()
             )],
@@ -1555,33 +1556,27 @@ async fn p6_f_forwarded_call_past_the_60s_deadline() {
         budget,
     )
     .await
-    .expect("the socket stays open past the deadline");
+    .expect("the socket stays open for the whole call");
     let after = started.elapsed();
-    // Record only (coordinator decision): what the client gets is reported,
-    // not asserted, so this passes before and after per-method deadlines.
-    // Today: `-32603 { code: "forward-timeout", outcome: "unknown" }` at 60 s.
     assert!(
-        reply.get("result").is_some() || reply.get("error").is_some(),
-        "a JSON-RPC reply: {reply}"
+        reply.get("error").is_none(),
+        "a forwarded host.exec longer than 60 s returns its result, not a timeout: {reply}"
     );
-    // Does the holder still finish the command the client gave up on?
-    let deadline = StdInstant::now() + Duration::from_secs(20);
-    while marker_lines(&done) == 0 && StdInstant::now() < deadline {
-        // timing-guard: poll for the holder finishing the abandoned command
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    let holder_finished = marker_lines(&done) > 0;
-    // The socket still works, and the command ran once.
-    client.ok("settings.update", json!({ "changes": [] })).await;
+    assert!(
+        reply["result"].to_string().contains("p6-long-ok"),
+        "the command's own output comes back: {reply}"
+    );
+    assert!(
+        after >= Duration::from_secs(66),
+        "the reply waited for the command ({after:?}): {reply}"
+    );
+    assert_eq!(marker_lines(&done), 1, "the command finished");
     assert_eq!(marker_lines(&marker), 1, "the long call ran exactly once");
+    // The socket still works after the long call.
+    client.ok("settings.update", json!({ "changes": [] })).await;
     report(
-        "p6_f_forwarded_call_past_the_60s_deadline",
-        &json!({
-            "reply": reply,
-            "replyAfterMs": after.as_millis(),
-            "holderFinishedAbandonedCommand": holder_finished,
-            "runs": marker_lines(&marker),
-        }),
+        "p6_f_forwarded_call_longer_than_60s_completes",
+        &json!({ "reply": reply, "replyAfterMs": after.as_millis() }),
     );
     drop(client);
     stack.stop().await;
