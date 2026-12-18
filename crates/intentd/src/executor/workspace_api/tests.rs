@@ -1010,7 +1010,7 @@ async fn workspace_setters_are_forwarded_to_head() {
         (
             "ws.workspace.getPrimaryClient()",
             "workspace.getPrimaryClient",
-            json!({}),
+            json!(null),
         ),
         (
             r#"ws.workspace.setPrimaryClient("client-1")"#,
