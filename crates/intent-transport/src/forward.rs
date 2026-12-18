@@ -42,6 +42,12 @@ pub struct ForwardUnaryRequest {
     pub desktop: Option<DesktopConnection>,
     /// Logical client id established by `client.hello`, if any.
     pub client_id: Option<ClientId>,
+    /// The connection's own `client.hello` identity (id, name, capabilities,
+    /// host) as the replica's reverse registry reserved it, if any. The
+    /// holder re-binds it on its per-call reverse guard so hello-gated
+    /// methods (tab hosting, `backends.report`, message provenance) behave as
+    /// on a direct connection. Taken from connection state, never from params.
+    pub hello: Option<crate::reverse::ReverseClientIdentity>,
     /// Whether the client arrived over TCP/WSS (always `true` for forwarded WSS).
     pub is_tcp: bool,
     /// Effective client IP address (from router `X-Forwarded-For` or peer socket).

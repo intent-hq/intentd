@@ -30,6 +30,50 @@ pub struct ForwardEnvelope {
     pub method: String,
     pub params: Value,
     pub deadline_ms: u64,
+    /// The replica connection's own `client.hello` identity, taken from its
+    /// reverse registry binding (never from `params`). The holder re-binds it
+    /// for the call so hello-gated methods behave as on a direct connection.
+    /// Absent from older replicas, which the holder treats as un-hello'd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hello: Option<ForwardedHello>,
+}
+
+/// Hello'd client identity carried on a forwarded unary call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardedHello {
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default = "empty_object")]
+    pub capabilities: Value,
+    #[serde(default)]
+    pub host: intent_core::ClientHostInfo,
+}
+
+fn empty_object() -> Value {
+    json!({})
+}
+
+impl From<intent_transport::ReverseClientIdentity> for ForwardedHello {
+    fn from(identity: intent_transport::ReverseClientIdentity) -> Self {
+        Self {
+            client_id: identity.client_id.0,
+            name: identity.name,
+            capabilities: identity.capabilities,
+            host: identity.host,
+        }
+    }
+}
+
+impl From<ForwardedHello> for intent_transport::ReverseClientIdentity {
+    fn from(hello: ForwardedHello) -> Self {
+        Self {
+            client_id: intent_core::ClientId(hello.client_id),
+            name: hello.name,
+            capabilities: hello.capabilities,
+            host: hello.host,
+        }
+    }
 }
 
 /// Unique isolation key for a forwarded channel or app session on a shared
@@ -333,4 +377,58 @@ pub fn server_overloaded_frame(rpc_id: &Value) -> String {
         }
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn envelope_json() -> Value {
+        json!({
+            "tenant_id": "t",
+            "source_instance_id": "peer",
+            "stream_id": 1,
+            "parent_conn_id": 2,
+            "kind": "Unary",
+            "caller": "UnauthenticatedInvite",
+            "client_id": null,
+            "device_name": null,
+            "is_tcp": true,
+            "desktop": null,
+            "client_ip": "127.0.0.1",
+            "rpc_id": 1,
+            "method": "browser.listTabs",
+            "params": {},
+            "deadline_ms": 1000
+        })
+    }
+
+    /// An older replica's envelope (no `hello`) still parses, as un-hello'd,
+    /// and a `None` hello is not serialized, so an older holder sees the
+    /// envelope it always did.
+    #[test]
+    fn hello_is_optional_on_the_wire() {
+        let old: ForwardEnvelope = serde_json::from_value(envelope_json()).unwrap();
+        assert_eq!(old.hello, None);
+        let back = serde_json::to_value(&old).unwrap();
+        assert!(back.get("hello").is_none(), "{back}");
+    }
+
+    /// A hello with only its id fills the same defaults as a direct hello
+    /// (`capabilities: {}`) and round-trips unchanged.
+    #[test]
+    fn hello_round_trips_with_direct_hello_defaults() {
+        let mut raw = envelope_json();
+        raw["hello"] = json!({ "client_id": "p-1:desk" });
+        let env: ForwardEnvelope = serde_json::from_value(raw).unwrap();
+        let hello = env.hello.clone().unwrap();
+        assert_eq!(hello.client_id, "p-1:desk");
+        assert_eq!(hello.capabilities, json!({}));
+        assert_eq!(hello.name, None);
+        let again: ForwardEnvelope =
+            serde_json::from_value(serde_json::to_value(&env).unwrap()).unwrap();
+        assert_eq!(again.hello, Some(hello.clone()));
+        let identity: intent_transport::ReverseClientIdentity = hello.clone().into();
+        assert_eq!(ForwardedHello::from(identity), hello);
+    }
 }

@@ -101,6 +101,7 @@ where
         caller: open_req.caller.clone(),
         client_id: None,
         device_name: None,
+        hello: None,
         is_tcp: true,
         desktop: None,
         client_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
