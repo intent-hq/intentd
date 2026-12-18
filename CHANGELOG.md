@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.503] - 2026-12-18
+
+### 🐛 Bug Fixes
+
+- *(forward)* Carry the replica's client.hello to the holder ([#4560](https://github.com/intent-hq/intentd/pull/4560))
+
+### ⚙️ Miscellaneous Tasks
+
+- Bump chacha20poly1305 from 0.10.1 to 0.11.0 ([#4554](https://github.com/intent-hq/intentd/pull/4554))
+- Bump rquickjs from 0.14.0 to 0.15.0 ([#4555](https://github.com/intent-hq/intentd/pull/4555))
+- Update Cargo.lock dependencies
+
+
 ## [0.11.502] - 2026-12-18
 
 ### ⚙️ Miscellaneous Tasks
