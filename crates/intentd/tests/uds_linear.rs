@@ -49,13 +49,13 @@ fn issue(identifier: &str) -> LinearIssueResult {
     }
 }
 
-/// In-process [`LinearEngine`] stub. `fail` makes every method report
-/// `NotConfigured` (→ the daemon's "not configured" `-32603`); otherwise it
-/// records the typed `filter`/`query` it was called with and returns canned data.
+/// In-process [`LinearEngine`] stub. When `fail_with` is `Some`, every method
+/// returns the configured [`LinearError`]; otherwise it records the typed
+/// `filter`/`query` it was called with and returns canned data.
 // Token recorders are `Option<Option<_>>`: never-called vs called-with-None.
 #[expect(clippy::option_option)]
 struct StubEngine {
-    fail: bool,
+    fail_with: Option<fn() -> LinearError>,
     seen_filter: Arc<Mutex<Option<IssueFilter>>>,
     seen_query: Arc<Mutex<Option<String>>>,
     seen_list_token: Arc<Mutex<Option<Option<String>>>>,
@@ -65,12 +65,32 @@ struct StubEngine {
     seen_update: Arc<Mutex<Option<UpdateIssueRequest>>>,
 }
 
+impl StubEngine {
+    fn failing(fail_with: fn() -> LinearError) -> Self {
+        Self {
+            fail_with: Some(fail_with),
+            seen_filter: Arc::new(Mutex::new(None)),
+            seen_query: Arc::new(Mutex::new(None)),
+            seen_list_token: Arc::new(Mutex::new(None)),
+            seen_search_token: Arc::new(Mutex::new(None)),
+            seen_id: Arc::new(Mutex::new(None)),
+            seen_create: Arc::new(Mutex::new(None)),
+            seen_update: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn check_failure(&self) -> intent_linear::Result<()> {
+        if let Some(make_err) = self.fail_with {
+            return Err(make_err());
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl LinearEngine for StubEngine {
     async fn auth_status(&self) -> intent_linear::Result<AuthStatus> {
-        if self.fail {
-            return Err(LinearError::NotConfigured("no key".into()));
-        }
+        self.check_failure()?;
         Ok(AuthStatus {
             authenticated: true,
             login: Some("Ada Lovelace".into()),
@@ -84,9 +104,7 @@ impl LinearEngine for StubEngine {
         _limit: Option<u32>,
         next_token: Option<&str>,
     ) -> intent_linear::Result<LinearIssuePage> {
-        if self.fail {
-            return Err(LinearError::NotConfigured("no key".into()));
-        }
+        self.check_failure()?;
         *self.seen_filter.lock().unwrap() = Some(filter);
         *self.seen_list_token.lock().unwrap() = Some(next_token.map(str::to_string));
         // Report a next page only on the first page (no cursor).
@@ -105,9 +123,7 @@ impl LinearEngine for StubEngine {
         _limit: Option<u32>,
         next_token: Option<&str>,
     ) -> intent_linear::Result<LinearIssuePage> {
-        if self.fail {
-            return Err(LinearError::NotConfigured("no key".into()));
-        }
+        self.check_failure()?;
         *self.seen_query.lock().unwrap() = Some(query.to_string());
         *self.seen_search_token.lock().unwrap() = Some(next_token.map(str::to_string));
         Ok(LinearIssuePage {
@@ -120,17 +136,13 @@ impl LinearEngine for StubEngine {
     }
 
     async fn get_issue(&self, id_or_identifier: &str) -> intent_linear::Result<LinearIssueResult> {
-        if self.fail {
-            return Err(LinearError::NotConfigured("no key".into()));
-        }
+        self.check_failure()?;
         *self.seen_id.lock().unwrap() = Some(id_or_identifier.to_string());
         Ok(issue("ENG-3"))
     }
 
     async fn viewer(&self) -> intent_linear::Result<LinearUser> {
-        if self.fail {
-            return Err(LinearError::NotConfigured("no key".into()));
-        }
+        self.check_failure()?;
         Ok(LinearUser {
             id: "u1".into(),
             name: "Ada Lovelace".into(),
@@ -141,9 +153,7 @@ impl LinearEngine for StubEngine {
     }
 
     async fn list_teams(&self, _limit: Option<u32>) -> intent_linear::Result<Vec<LinearTeam>> {
-        if self.fail {
-            return Err(LinearError::NotConfigured("no key".into()));
-        }
+        self.check_failure()?;
         Ok(vec![LinearTeam {
             id: "t1".into(),
             key: "ENG".into(),
@@ -156,9 +166,7 @@ impl LinearEngine for StubEngine {
         &self,
         _limit: Option<u32>,
     ) -> intent_linear::Result<Vec<LinearWorkflowState>> {
-        if self.fail {
-            return Err(LinearError::NotConfigured("no key".into()));
-        }
+        self.check_failure()?;
         Ok(vec![LinearWorkflowState {
             id: "s1".into(),
             name: "Todo".into(),
@@ -172,9 +180,7 @@ impl LinearEngine for StubEngine {
         &self,
         _limit: Option<u32>,
     ) -> intent_linear::Result<Vec<LinearProject>> {
-        if self.fail {
-            return Err(LinearError::NotConfigured("no key".into()));
-        }
+        self.check_failure()?;
         Ok(vec![LinearProject {
             id: "p1".into(),
             name: "Apollo".into(),
@@ -185,9 +191,7 @@ impl LinearEngine for StubEngine {
     }
 
     async fn list_labels(&self, _limit: Option<u32>) -> intent_linear::Result<Vec<LinearLabel>> {
-        if self.fail {
-            return Err(LinearError::NotConfigured("no key".into()));
-        }
+        self.check_failure()?;
         Ok(vec![LinearLabel {
             id: "l1".into(),
             name: "bug".into(),
@@ -200,9 +204,7 @@ impl LinearEngine for StubEngine {
         &self,
         req: CreateIssueRequest,
     ) -> intent_linear::Result<LinearIssueResult> {
-        if self.fail {
-            return Err(LinearError::NotConfigured("no key".into()));
-        }
+        self.check_failure()?;
         *self.seen_create.lock().unwrap() = Some(req.clone());
         Ok(issue("ENG-100"))
     }
@@ -211,9 +213,7 @@ impl LinearEngine for StubEngine {
         &self,
         req: UpdateIssueRequest,
     ) -> intent_linear::Result<LinearIssueResult> {
-        if self.fail {
-            return Err(LinearError::NotConfigured("no key".into()));
-        }
+        self.check_failure()?;
         *self.seen_update.lock().unwrap() = Some(req.clone());
         Ok(issue("ENG-101"))
     }
@@ -297,7 +297,7 @@ async fn uds_linear_read_surface_round_trip() {
     let seen_create = Arc::new(Mutex::new(None));
     let seen_update = Arc::new(Mutex::new(None));
     let engine = Arc::new(StubEngine {
-        fail: false,
+        fail_with: None,
         seen_filter: seen_filter.clone(),
         seen_query: seen_query.clone(),
         seen_list_token: seen_list_token.clone(),
@@ -503,21 +503,14 @@ async fn uds_linear_read_surface_round_trip() {
 }
 
 #[intent_test_macros::daemon_test]
-async fn uds_linear_not_configured_is_internal() {
-    let engine = Arc::new(StubEngine {
-        fail: true,
-        seen_filter: Arc::new(Mutex::new(None)),
-        seen_query: Arc::new(Mutex::new(None)),
-        seen_list_token: Arc::new(Mutex::new(None)),
-        seen_search_token: Arc::new(Mutex::new(None)),
-        seen_id: Arc::new(Mutex::new(None)),
-        seen_create: Arc::new(Mutex::new(None)),
-        seen_update: Arc::new(Mutex::new(None)),
-    });
+async fn uds_linear_not_configured_carries_structured_error_code() {
+    let engine = Arc::new(StubEngine::failing(|| {
+        LinearError::NotConfigured("no key".into())
+    }));
     let (socket, _tx, _base, _ws_root) = start(engine, "unconfigured").await;
 
-    // A key that is absent / fails the viewer probe surfaces as -32603. The P1
-    // reads share the same not-configured mapping once param validation passes.
+    // A missing key surfaces as -32603 with structured `error.data.code: "not-configured"`
+    // across every `linear.*` method once param validation passes (§5.28, §9).
     for (id, frame) in [
         (
             1,
@@ -525,38 +518,125 @@ async fn uds_linear_not_configured_is_internal() {
         ),
         (
             2,
-            r#"{"jsonrpc":"2.0","id":2,"method":"linear.getIssue","params":{"id":"uuid-1"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"linear.listIssues","params":{}}"#,
         ),
         (
             3,
-            r#"{"jsonrpc":"2.0","id":3,"method":"linear.viewer","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"linear.searchIssues","params":{"query":"bug"}}"#,
         ),
         (
             4,
-            r#"{"jsonrpc":"2.0","id":4,"method":"linear.listTeams","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"linear.getIssue","params":{"id":"uuid-1"}}"#,
         ),
         (
             5,
-            r#"{"jsonrpc":"2.0","id":5,"method":"linear.listWorkflowStates","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"linear.viewer","params":{}}"#,
         ),
         (
             6,
-            r#"{"jsonrpc":"2.0","id":6,"method":"linear.listProjects","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"linear.listTeams","params":{}}"#,
         ),
         (
             7,
-            r#"{"jsonrpc":"2.0","id":7,"method":"linear.listLabels","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"linear.listWorkflowStates","params":{}}"#,
         ),
         (
             8,
-            r#"{"jsonrpc":"2.0","id":8,"method":"linear.createIssue","params":{"title":"X","teamId":"t1"}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"linear.listProjects","params":{}}"#,
         ),
         (
             9,
-            r#"{"jsonrpc":"2.0","id":9,"method":"linear.updateIssue","params":{"issueId":"uuid-1"}}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"linear.listLabels","params":{}}"#,
+        ),
+        (
+            10,
+            r#"{"jsonrpc":"2.0","id":10,"method":"linear.createIssue","params":{"title":"X","teamId":"t1"}}"#,
+        ),
+        (
+            11,
+            r#"{"jsonrpc":"2.0","id":11,"method":"linear.updateIssue","params":{"issueId":"uuid-1"}}"#,
         ),
     ] {
         let resp = send(&socket, frame).await;
-        assert_eq!(resp["error"]["code"], json!(-32603), "frame id {id}");
+        assert_eq!(
+            resp["error"]["code"],
+            json!(-32603),
+            "frame id {id}: {resp}"
+        );
+        assert_eq!(
+            resp["error"]["data"],
+            json!({ "code": "not-configured" }),
+            "frame id {id}: {resp}"
+        );
+        assert_eq!(
+            resp["error"]["message"],
+            json!("linear not configured: no key"),
+            "frame id {id}: {resp}"
+        );
+    }
+}
+
+#[intent_test_macros::daemon_test]
+async fn uds_linear_typed_error_variants_carry_structured_error_codes() {
+    struct ErrorCase {
+        tag: &'static str,
+        make_err: fn() -> LinearError,
+        rpc_code: i32,
+        data: Value,
+        message: &'static str,
+    }
+
+    let cases = [
+        ErrorCase {
+            tag: "ratelim",
+            make_err: || LinearError::RateLimited("linear returned 429 Too Many Requests".into()),
+            rpc_code: -32603,
+            data: json!({ "code": "rate-limited" }),
+            message: "linear rate limited: linear returned 429 Too Many Requests",
+        },
+        ErrorCase {
+            tag: "unauth",
+            make_err: || LinearError::Auth("linear returned 401 Unauthorized".into()),
+            rpc_code: -32603,
+            data: json!({ "code": "unauthorized" }),
+            message: "linear auth error: linear returned 401 Unauthorized",
+        },
+        ErrorCase {
+            tag: "notfnd",
+            make_err: || LinearError::NotFound("issue ENG-999 not found".into()),
+            rpc_code: -32602,
+            data: json!({ "code": "not-found" }),
+            message: "not found: issue ENG-999 not found",
+        },
+        ErrorCase {
+            tag: "apierr",
+            make_err: || LinearError::Api("upstream 502".into()),
+            rpc_code: -32603,
+            data: json!("linear api error: upstream 502"),
+            message: "Internal error",
+        },
+    ];
+
+    for case in cases {
+        let engine = Arc::new(StubEngine::failing(case.make_err));
+        let (socket, _tx, _base, _ws_root) = start(engine, case.tag).await;
+        let resp = send(
+            &socket,
+            r#"{"jsonrpc":"2.0","id":1,"method":"linear.getIssue","params":{"identifier":"ENG-999"}}"#,
+        )
+        .await;
+        assert_eq!(
+            resp["error"]["code"],
+            json!(case.rpc_code),
+            "{}: {resp}",
+            case.tag
+        );
+        assert_eq!(resp["error"]["data"], case.data, "{}: {resp}", case.tag);
+        assert_eq!(
+            resp["error"]["message"],
+            json!(case.message),
+            "{}: {resp}",
+            case.tag
+        );
     }
 }

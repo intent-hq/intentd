@@ -409,6 +409,16 @@ pub enum Error {
     #[error("source control rate limited: {0}")]
     RateLimited(String),
 
+    /// A `linear.*` integration call failed for a typed reason (PROTOCOL
+    /// §5.28, §9): missing credentials (`not-configured`), Linear rate limit
+    /// (`rate-limited`), or rejected credentials (`unauthorized`). Surfaces as
+    /// `-32603` with the descriptive message and `error.data = { code }`.
+    #[error("{message}")]
+    Linear {
+        kind: LinearErrorKind,
+        message: String,
+    },
+
     /// The store could not start the operation in time: a Postgres writer
     /// waited longer than its budget for its tenant's writer lock (another
     /// writer of the same tenant held it), or no pool connection came free.
@@ -502,6 +512,31 @@ pub enum Error {
     /// `error.data = { code: "identity-unverifiable", host }` (protocol 10.8).
     #[error("cannot verify identity on {host}")]
     IdentityUnverifiable { host: String },
+}
+
+/// Machine-readable reason a `linear.*` integration call failed, surfaced
+/// on the wire as `error.data.code` on `-32603` (PROTOCOL §5.28, §9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearErrorKind {
+    /// No Linear API key is configured (`linear.token` / `LINEAR_API_KEY`).
+    NotConfigured,
+    /// Linear rate-limited the request (HTTP 429 or GraphQL `RATELIMITED`).
+    RateLimited,
+    /// Linear rejected the configured API key (HTTP 401/403 or GraphQL
+    /// `AUTHENTICATION_ERROR`).
+    Unauthorized,
+}
+
+impl LinearErrorKind {
+    /// Stable wire identifier for this kind (`error.data.code`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LinearErrorKind::NotConfigured => "not-configured",
+            LinearErrorKind::RateLimited => "rate-limited",
+            LinearErrorKind::Unauthorized => "unauthorized",
+        }
+    }
 }
 
 /// Machine-readable reason an identity-proof operation was refused,
@@ -1068,6 +1103,7 @@ impl Error {
             | Error::DeviceGrantUnsupported { .. }
             | Error::SourceControlUnauthorized { .. }
             | Error::RateLimited(_)
+            | Error::Linear { .. }
             | Error::StoreBusy(_)
             | Error::SchemaMismatch(_)
             | Error::NotOwner(_)

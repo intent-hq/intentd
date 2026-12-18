@@ -92,11 +92,24 @@ pub(crate) fn auth_header_value(key: &str) -> String {
 pub(crate) fn graphql_data(mut resp: Value) -> Result<Value> {
     if let Some(errors) = resp.get("errors").and_then(Value::as_array) {
         if !errors.is_empty() {
-            let msg = errors[0]
+            let first = &errors[0];
+            let msg = first
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown GraphQL error");
-            return Err(Error::Api(format!("graphql error: {msg}")));
+            let ext = first.get("extensions");
+            let ext_code = ext.and_then(|e| e.get("code")).and_then(Value::as_str);
+            let ext_type = ext.and_then(|e| e.get("type")).and_then(Value::as_str);
+            return Err(match (ext_code, ext_type) {
+                (Some("RATELIMITED" | "RATE_LIMITED" | "RATE_LIMIT"), _) => {
+                    Error::RateLimited(format!("graphql error: {msg}"))
+                }
+                (Some("AUTHENTICATION_ERROR"), _) => Error::Auth(format!("graphql error: {msg}")),
+                (Some("ENTITY_NOT_FOUND"), _) | (_, Some("EntityNotFound")) => {
+                    Error::NotFound(format!("graphql error: {msg}"))
+                }
+                _ => Error::Api(format!("graphql error: {msg}")),
+            });
         }
     }
     match resp.get_mut("data") {
@@ -131,6 +144,47 @@ mod tests {
 
         let no_data = graphql_data(json!({ "data": null })).unwrap_err();
         assert!(matches!(no_data, Error::Api(_)));
+    }
+
+    #[test]
+    fn graphql_data_classifies_typed_extension_errors() {
+        let rate_limited = graphql_data(json!({
+            "errors": [{
+                "message": "Rate limit exceeded",
+                "extensions": { "code": "RATELIMITED" }
+            }]
+        }))
+        .unwrap_err();
+        assert!(matches!(rate_limited, Error::RateLimited(m) if m.contains("Rate limit exceeded")));
+
+        let auth = graphql_data(json!({
+            "errors": [{
+                "message": "Authentication required",
+                "extensions": { "code": "AUTHENTICATION_ERROR" }
+            }]
+        }))
+        .unwrap_err();
+        assert!(matches!(auth, Error::Auth(m) if m.contains("Authentication required")));
+
+        let not_found_by_type = graphql_data(json!({
+            "errors": [{
+                "message": "Entity not found: Issue",
+                "extensions": { "type": "EntityNotFound" }
+            }]
+        }))
+        .unwrap_err();
+        assert!(
+            matches!(not_found_by_type, Error::NotFound(m) if m.contains("Entity not found: Issue"))
+        );
+
+        let not_found_by_code = graphql_data(json!({
+            "errors": [{
+                "message": "Issue missing",
+                "extensions": { "code": "ENTITY_NOT_FOUND" }
+            }]
+        }))
+        .unwrap_err();
+        assert!(matches!(not_found_by_code, Error::NotFound(m) if m.contains("Issue missing")));
     }
 
     #[test]

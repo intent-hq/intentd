@@ -1,34 +1,55 @@
-//! Wire-policy glue for the read-only `linear.*` methods (PROTOCOL §5.28).
+//! Wire-policy glue for the `linear.*` methods (PROTOCOL §5.28).
 //!
 //! The engine + GraphQL transport live in `intent-linear`; this module owns
 //! only the parity-critical wire glue so it stays unit-testable without a
 //! network: resolving the active [`LinearEngine`] (injected handle else the
 //! registry-built engine from default settings, i.e. `LINEAR_API_KEY` /
-//! keychain), validating the `filter` enum, and mapping engine errors onto the
-//! domain `Internal` error (→ `-32603`). It mirrors `pr_ops::resolve_source_control`.
+//! keychain), validating the `filter` enum, and mapping typed engine errors
+//! onto domain errors with structured `error.data.code` discriminators. It
+//! mirrors `pr_ops::resolve_source_control`.
 //!
 //! GUARDRAIL: the Linear API key is a secret. It never appears here — the
 //! engine reads it internally and only derived identity crosses the wire.
 
 use std::sync::Arc;
 
-use intent_core::{Error, Result};
+use intent_core::{Error, LinearErrorKind, Result};
 use intent_linear::{
     CreateIssueRequest, IssueFilter, LinearEngine, LinearRegistry, LinearSettings,
     UpdateIssueRequest,
 };
 
-/// Map a Linear engine/registry error onto the domain `Internal` error
-/// (→ `-32603`): a missing/invalid key (`NotConfigured`) and any other Linear
-/// failure both surface as `Internal` with a descriptive message (§5.28, §9).
+/// Map a Linear engine/registry error onto a domain [`Error`] (§5.28, §9):
+/// - `NotConfigured` → `Error::Linear(NotConfigured)` (`-32603`, `data.code: "not-configured"`)
+/// - `RateLimited` → `Error::Linear(RateLimited)` (`-32603`, `data.code: "rate-limited"`)
+/// - `Auth` → `Error::Linear(Unauthorized)` (`-32603`, `data.code: "unauthorized"`)
+/// - `NotFound` → `Error::NotFound` (`-32602`, `data.code: "not-found"`)
+/// - `Config` / `Api` / `Decode` → `Error::Internal` (`-32603`, untyped)
 pub(crate) fn map_linear_err(e: &intent_linear::Error) -> Error {
-    Error::Internal(e.to_string())
+    match e {
+        intent_linear::Error::NotConfigured(_) => Error::Linear {
+            kind: LinearErrorKind::NotConfigured,
+            message: e.to_string(),
+        },
+        intent_linear::Error::RateLimited(_) => Error::Linear {
+            kind: LinearErrorKind::RateLimited,
+            message: e.to_string(),
+        },
+        intent_linear::Error::Auth(_) => Error::Linear {
+            kind: LinearErrorKind::Unauthorized,
+            message: e.to_string(),
+        },
+        intent_linear::Error::NotFound(detail) => Error::NotFound(detail.clone()),
+        intent_linear::Error::Config(_)
+        | intent_linear::Error::Api(_)
+        | intent_linear::Error::Decode(_) => Error::Internal(e.to_string()),
+    }
 }
 
 /// Resolve the active [`LinearEngine`]: the injected handle (tests / explicit
 /// wiring) else the registry-built engine from default settings (key from
-/// `LINEAR_API_KEY` / keychain, §5.28). A missing key yields `Internal`
-/// (graceful "not configured"), never a panic. Async because the keychain
+/// `LINEAR_API_KEY` / keychain, §5.28). A missing key yields a typed
+/// `not-configured` error, never a panic. Async because the keychain
 /// lookup runs on the blocking pool with a bounded timeout so a wedged OS
 /// keychain never blocks the async runtime.
 pub(crate) async fn resolve_engine(
@@ -135,9 +156,52 @@ mod tests {
     }
 
     #[test]
-    fn maps_not_configured_to_internal() {
-        let mapped = map_linear_err(&intent_linear::Error::NotConfigured("no key".into()));
-        assert!(matches!(mapped, Error::Internal(_)));
+    fn maps_typed_linear_errors_and_keeps_generic_failures_internal() {
+        let not_configured = map_linear_err(&intent_linear::Error::NotConfigured("no key".into()));
+        assert!(matches!(
+            not_configured,
+            Error::Linear {
+                kind: LinearErrorKind::NotConfigured,
+                ref message,
+            } if message == "linear not configured: no key"
+        ));
+
+        let rate_limited = map_linear_err(&intent_linear::Error::RateLimited("429".into()));
+        assert!(matches!(
+            rate_limited,
+            Error::Linear {
+                kind: LinearErrorKind::RateLimited,
+                ref message,
+            } if message == "linear rate limited: 429"
+        ));
+
+        let unauthorized = map_linear_err(&intent_linear::Error::Auth("401".into()));
+        assert!(matches!(
+            unauthorized,
+            Error::Linear {
+                kind: LinearErrorKind::Unauthorized,
+                ref message,
+            } if message == "linear auth error: 401"
+        ));
+
+        let not_found = map_linear_err(&intent_linear::Error::NotFound(
+            "issue ENG-1 not found".into(),
+        ));
+        assert!(matches!(
+            not_found,
+            Error::NotFound(ref detail) if detail == "issue ENG-1 not found"
+        ));
+
+        for generic in [
+            intent_linear::Error::Config("bad url".into()),
+            intent_linear::Error::Api("502".into()),
+            intent_linear::Error::Decode("invalid json".into()),
+        ] {
+            assert!(
+                matches!(map_linear_err(&generic), Error::Internal(_)),
+                "expected Error::Internal for {generic:?}"
+            );
+        }
     }
 
     #[test]

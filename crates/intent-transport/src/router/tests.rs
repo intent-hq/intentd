@@ -2984,6 +2984,38 @@ fn rate_limited_maps_to_structured_error_data() {
 }
 
 #[test]
+fn linear_errors_map_to_structured_error_data() {
+    for (kind, expected_code, message) in [
+        (
+            intent_core::LinearErrorKind::NotConfigured,
+            "not-configured",
+            "linear not configured: no API key",
+        ),
+        (
+            intent_core::LinearErrorKind::RateLimited,
+            "rate-limited",
+            "linear rate limited: linear returned 429 Too Many Requests",
+        ),
+        (
+            intent_core::LinearErrorKind::Unauthorized,
+            "unauthorized",
+            "linear auth error: linear returned 401 Unauthorized",
+        ),
+    ] {
+        let rpc = super::domain_to_rpc(intent_core::Error::Linear {
+            kind,
+            message: message.to_string(),
+        });
+        assert_eq!(rpc.code, -32603);
+        assert_eq!(rpc.message, message);
+        assert_eq!(
+            rpc.data.expect("structured data"),
+            serde_json::json!({ "code": expected_code })
+        );
+    }
+}
+
+#[test]
 fn adapter_busy_maps_to_structured_error_data() {
     // An `agent.completeOnce` that queued past its own timeout at the
     // daemon-wide ephemeral-adapter bound (PROTOCOL §5.32, monorepo#2062)
