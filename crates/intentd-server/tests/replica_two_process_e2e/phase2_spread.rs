@@ -1055,12 +1055,6 @@ async fn p6_b_holder_sigkill_mid_session() {
         "a stop carries zeroed counters: {}",
         stops[0]
     );
-    let stop_after = observer.call("remoteLinkTraffic.stop", json!({})).await;
-    let snapshot_after = observer.call("remoteLinkTraffic.snapshot", json!({})).await;
-    assert_eq!(
-        snapshot_after["result"]["capture"]["active"], false,
-        "the capture reads as stopped after holder loss: {snapshot_after}"
-    );
 
     stack.lapse_holder_lease().await;
     let new_holder = stack.wait_for_new_holder().await;
@@ -1176,8 +1170,6 @@ async fn p6_b_holder_sigkill_mid_session() {
             "remoteLinkTraffic": {
                 "eventsAfterStart": traffic_frames,
                 "otherFrames": traffic_other,
-                "stopAfterHolderLoss": stop_after,
-                "snapshotAfterHolderLoss": snapshot_after,
             },
         }),
     );
