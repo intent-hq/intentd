@@ -1698,6 +1698,69 @@ async fn goaway_names_dispatched_calls_still_running_at_the_grace() {
     listener.stop().await;
 }
 
+/// A call the replica gave up on (its client left, or it timed out) may still
+/// run on the holder: a forwarded write is detached, not aborted. The replica
+/// can also have a call of that connection still pending that it sent just
+/// before its `ParentConnDropped`. So the `Goaway` still names every such
+/// call: it may have run.
+#[tokio::test]
+async fn goaway_still_names_calls_the_replica_abandoned() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let (listener, _tenant, caller) = forwarding_holder(dir.path(), &mtls).await;
+    let mut ws = connect_forward_ws(listener.internal_port().unwrap(), &mtls, "peer-a").await;
+
+    let mut started = Vec::new();
+    let release = dir.path().join("release");
+    for (stream_id, trigger) in [
+        (3, ForwardKind::ParentConnDropped),
+        (4, ForwardKind::Cancel),
+    ] {
+        let marker = dir.path().join(format!("{stream_id}.started"));
+        let mut call = held_host_exec(stream_id, caller.clone(), &marker, &release);
+        call.parent_conn_id = stream_id * 10;
+        send_only(&mut ws, &call).await;
+        wait_for_file(&marker, "the dispatched write started").await;
+        let control = if trigger == ForwardKind::Cancel {
+            control_envelope(ForwardKind::Cancel, "alpha", stream_id, call.parent_conn_id)
+        } else {
+            control_envelope(
+                ForwardKind::ParentConnDropped,
+                "alpha",
+                0,
+                call.parent_conn_id,
+            )
+        };
+        send_only(&mut ws, &control).await;
+        started.push(marker);
+    }
+    // The link handles frames in order: once the probe is answered, both
+    // triggers were processed.
+    let probe = unary_envelope("alpha", 5, 99, caller, "workspace.list", json!({}));
+    send_only(&mut ws, &probe).await;
+    reply_for(&mut ws, 5, "probe").await;
+
+    let drain = listener.peer_link_drain();
+    drain.begin(std::time::Duration::from_millis(100));
+    let goaway = next_frame(&mut ws, "the Goaway").await.expect("a Goaway");
+    assert_eq!(
+        goaway.outcome,
+        ForwardReply::Goaway {
+            may_have_run: vec![3, 4]
+        },
+        "abandoned writes still running may have run"
+    );
+    assert!(
+        drain
+            .wait_closed(intentd_test_support::test_timeout(
+                std::time::Duration::from_secs(20)
+            ))
+            .await
+    );
+    std::fs::write(&release, b"").unwrap();
+    listener.stop().await;
+}
+
 /// Prove desktop `intentd` never links `intentd-server` or `intentd-router`.
 #[test]
 fn desktop_intentd_never_links_server_forwarding() {
