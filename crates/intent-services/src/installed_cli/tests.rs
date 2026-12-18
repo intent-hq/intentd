@@ -1819,6 +1819,7 @@ fn bundled_version(provider: &str) -> String {
 async fn confirmed_old_codex_and_claude_launch_the_bundled_cli_instead() {
     let codex = bundled_version("codex");
     let claude = bundled_version("claude-code");
+    let claude_patch_lag = format!("{}.0 (Claude Code)", claude.rsplit_once('.').unwrap().0);
     for (cli, old, bundled_output) in [
         (
             InstalledCli::Codex,
@@ -1830,6 +1831,11 @@ async fn confirmed_old_codex_and_claude_launch_the_bundled_cli_instead() {
             InstalledCli::Claude,
             // cli-fixture-version: allow — confirmed-old CLIs launch the bundled copy
             "1.0.128 (Claude Code)",
+            format!("{claude} (Claude Code)"),
+        ),
+        (
+            InstalledCli::Claude,
+            claude_patch_lag.as_str(),
             format!("{claude} (Claude Code)"),
         ),
     ] {
@@ -1876,13 +1882,15 @@ async fn current_newer_and_unknown_versions_keep_the_installed_cli() {
         .minimum
         .to_string();
     let claude = bundled_version("claude-code");
-    let patch_lag = format!("{}.0 (Claude Code)", claude.rsplit_once('.').unwrap().0);
+    let claude_exact = format!("{claude} (Claude Code)");
     for (cli, version) in [
         (InstalledCli::Codex, minimum.as_str()),
         // cli-fixture-version: allow — a far-newer Codex keeps the installed CLI
         (InstalledCli::Codex, "codex-cli 99.0.0"),
         (InstalledCli::Codex, "unknown"),
-        (InstalledCli::Claude, patch_lag.as_str()),
+        (InstalledCli::Claude, claude_exact.as_str()),
+        // cli-fixture-version: allow — a far-newer Claude keeps the installed CLI
+        (InstalledCli::Claude, "99.0.0 (Claude Code)"),
         (InstalledCli::Claude, "unknown"),
     ] {
         let (root, mut context) = fixture(cli, &format!("#!/bin/sh\nprintf '%s' '{version}'\n"));

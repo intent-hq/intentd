@@ -2717,6 +2717,7 @@ fn mock_handle() -> AgentHandle {
         wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         wake_listener: None,
         steer_lease: None,
+        session_state: crate::agent_manager::HandleSessionState::Ready,
     }
 }
 
@@ -5940,6 +5941,7 @@ fn track_mock_agent_inner(
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
             steer_lease: None,
+            session_state: crate::agent_manager::HandleSessionState::Ready,
         },
     );
     mgr.registry.register(id.clone(), mgr.make_kill(id.clone()));
@@ -6103,6 +6105,7 @@ fn track_mock_agent_prompt_rpc_error_inner(
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
             steer_lease: None,
+            session_state: crate::agent_manager::HandleSessionState::Ready,
         },
     );
     mgr.registry.register(id.clone(), mgr.make_kill(id.clone()));
@@ -9961,6 +9964,7 @@ async fn interrupt_on_wedged_transport_still_emits_terminal_events() {
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
             steer_lease: None,
+            session_state: crate::agent_manager::HandleSessionState::Ready,
         },
     );
     mgr.registry.register(id.clone(), mgr.make_kill(id.clone()));
@@ -25163,6 +25167,7 @@ mod harness_wake_tests {
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
             steer_lease: None,
+            session_state: crate::agent_manager::HandleSessionState::Ready,
         };
         (handle, note_tx)
     }
@@ -33324,6 +33329,7 @@ async fn setup_local_antigravity_agent(
         wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         wake_listener: None,
         steer_lease: None,
+        session_state: crate::agent_manager::HandleSessionState::Ready,
     };
     handle.align_with_mock_for_test();
     mgr.handles.lock().unwrap().insert(id.clone(), handle);

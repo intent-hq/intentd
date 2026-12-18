@@ -288,6 +288,7 @@ async fn install_fake(mgr: &Arc<AgentManager>, id: &AgentId, ws: &WorkspaceId) -
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
             steer_lease: None,
+            session_state: crate::agent_manager::HandleSessionState::Ready,
         },
     );
     mgr.registry.register(id.clone(), mgr.make_kill(id.clone()));

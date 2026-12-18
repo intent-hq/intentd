@@ -121,6 +121,7 @@ pub(super) fn handle(
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
             steer_lease: None,
+            session_state: crate::agent_manager::HandleSessionState::Ready,
         },
         BufReader::new(peer_read),
         peer_write,

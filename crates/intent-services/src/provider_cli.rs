@@ -326,23 +326,23 @@ mod tests {
     }
 
     #[test]
-    fn claude_rows_report_the_same_minor_minimum_and_bundled_copy() {
+    fn claude_rows_report_exact_sdk_minimum_and_bundled_copy() {
         let requirement = requirement("claude-code").unwrap();
         let bundled = requirement.bundled.as_ref().unwrap().version.to_string();
+        let patch_lag = format!("{}.0 (Claude Code)", bundled.rsplit_once('.').unwrap().0);
         let path = std::path::Path::new("/selected/claude");
         let mut row = Map::new();
-        apply_version_fields(
-            &mut row,
-            "claude-code",
-            &requirement,
-            Some(path),
+        for old in [
             // cli-fixture-version: allow — discovery reports the bundled CLI for an old Claude
-            Some("1.0.128 (Claude Code)"),
-        );
-        assert_eq!(row["cliCommand"], "claude");
-        assert_eq!(row["cliVersionOk"], false);
-        assert_eq!(row["cliBundledVersion"], bundled);
-        assert_eq!(row["cliMinimumVersion"], requirement.minimum.to_string());
+            "1.0.128 (Claude Code)",
+            patch_lag.as_str(),
+        ] {
+            apply_version_fields(&mut row, "claude-code", &requirement, Some(path), Some(old));
+            assert_eq!(row["cliCommand"], "claude");
+            assert_eq!(row["cliVersionOk"], false, "{old}");
+            assert_eq!(row["cliBundledVersion"], bundled, "{old}");
+            assert_eq!(row["cliMinimumVersion"], requirement.minimum.to_string());
+        }
         apply_version_fields(
             &mut row,
             "claude-code",

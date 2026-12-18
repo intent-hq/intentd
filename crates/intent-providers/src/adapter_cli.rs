@@ -3,8 +3,8 @@
 //!
 //! A requirement may also name the exact CLI package Intent downloads and
 //! launches instead when the installed CLI is confirmed too old: Codex uses
-//! the adapter-declared minimum; Claude uses the CLI version its pinned Agent
-//! SDK was built against (`claudeCodeVersion`), with a same-minor minimum.
+//! the adapter-declared minimum; Claude uses the exact CLI version its pinned
+//! Agent SDK was built against (`claudeCodeVersion`).
 use node_semver::{Range, Version};
 use serde_json::Value;
 
@@ -91,8 +91,9 @@ fn exact_stable(version: &Version) -> bool {
 }
 
 /// A runtime the adapter depends on exactly (the Claude Agent SDK) records
-/// the CLI version it was built against. Older patch releases of that minor
-/// remain acceptable; the exact recorded version is the bundled fallback.
+/// the CLI version it was built against. Patch releases add flags the adapter
+/// requires (e.g. `--initialize-fields=settings`), so that exact recorded
+/// version is both the minimum and the bundled fallback.
 fn from_runtime(mapping: &Value) -> Option<CliRequirement> {
     let package = &mapping["package"];
     let runtime_package = mapping["runtimePackage"].as_str()?;
@@ -109,7 +110,7 @@ fn from_runtime(mapping: &Value) -> Option<CliRequirement> {
     if !exact_stable(&built_for) || built_for <= Version::parse("0.0.0").ok()? {
         return None;
     }
-    let minimum = Version::parse(format!("{}.{}.0", built_for.major, built_for.minor)).ok()?;
+    let minimum = built_for.clone();
     Some(CliRequirement {
         command: mapping["cliCommand"].as_str()?.to_owned(),
         range: format!(">={minimum}"),
@@ -307,10 +308,7 @@ mod tests {
                 .as_str()
                 .unwrap()
         );
-        assert_eq!(
-            claude.minimum.to_string(),
-            format!("{}.{}.0", bundled.version.major, bundled.version.minor)
-        );
+        assert_eq!(claude.minimum, bundled.version);
         for required in [&codex, &claude] {
             let version = required.bundled.as_ref().unwrap().version.to_string();
             assert_eq!(required.version_ok(&version), Some(true), "{version}");
@@ -343,10 +341,18 @@ mod tests {
             Some(claude.clone())
         );
         let patch_lag = format!(
-            "{}.{}.0 (Claude Code)",
-            claude.version.major, claude.version.minor
+            "{}.{}.{} (Claude Code)",
+            claude.version.major,
+            claude.version.minor,
+            claude.version.patch.saturating_sub(1)
         );
-        assert_eq!(bundled_fallback("claude-code", &patch_lag), None);
+        assert_eq!(
+            bundled_fallback("claude-code", &patch_lag),
+            Some(claude.clone()),
+            "a same-minor Claude CLI older than the pinned SDK must fall back to bundled"
+        );
+        let exact = format!("{} (Claude Code)", claude.version);
+        assert_eq!(bundled_fallback("claude-code", &exact), None);
         for (provider, output) in [
             // cli-fixture-version: allow — a far-newer Codex needs no fallback
             ("codex", "codex-cli 99.0.0"),
@@ -373,11 +379,15 @@ mod tests {
     }
 
     #[test]
-    fn runtime_requirement_is_same_minor_and_rejects_stale_snapshots() {
+    fn runtime_requirement_uses_exact_cli_version_and_rejects_stale_snapshots() {
         let required =
             from_runtime(&runtime_mapping("0.3.280", "sdk", "0.3.280", "2.1.280")).unwrap();
-        assert_eq!(required.minimum.to_string(), "2.1.0");
-        assert_eq!(required.range, ">=2.1.0");
+        assert_eq!(required.minimum.to_string(), "2.1.280");
+        assert_eq!(required.range, ">=2.1.280");
+        // cli-fixture-version: allow — synthetic 2.1.280 runtime requirement, not the live minimum
+        assert_eq!(required.version_ok("2.1.279 (Claude Code)"), Some(false));
+        // cli-fixture-version: allow — synthetic 2.1.280 runtime requirement, not the live minimum
+        assert_eq!(required.version_ok("2.1.280 (Claude Code)"), Some(true));
         assert_eq!(
             required.bundled.unwrap().spec(),
             "@anthropic-ai/claude-code@2.1.280"

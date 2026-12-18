@@ -1282,7 +1282,7 @@ async fn wss_provider_cli_minimum_reports_old_supported_and_unknown_with_restric
             assert!(message.contains(&minimum), "{prompt}");
             assert!(message.contains("Upgrade Codex"), "{prompt}");
         }
-        // Claude now derives a same-minor minimum from its pinned SDK; the
+        // Claude derives its minimum from its pinned SDK's `claudeCodeVersion`; the
         // host's own claude (if any) decides the verdict, so only the
         // requirement itself is asserted.
         let claude = providers

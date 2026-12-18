@@ -78,7 +78,7 @@ needs. Fields that matter most:
   When the installed CLI's version is confirmed below the adapter-derived minimum
   (`adapter_cli`), launches substitute Intent's bundled copy: the exact
   `bundled` package (Codex: the adapter-declared minimum; Claude: the pinned Agent SDK's
-  `claudeCodeVersion`, whose same-minor `.0` is the minimum), installed on first use
+  `claudeCodeVersion`, which is also the minimum), installed on first use
   with the host's npm under `~/.local/share/intent/providers/bundled-cli`
   (`crates/intent-services/src/bundled_cli.rs`). A missing or unknown-version CLI is
   never replaced. If the bundled install fails, Codex launches fail with both reasons;
