@@ -192,7 +192,34 @@ fn main() -> ExitCode {
     }
 }
 
+/// Serve until stopped, then drain the `/internal/forward` links last: every
+/// tenant stopped by then, so each call still arriving is refused before
+/// dispatch, and each replica learns which of its unanswered calls never ran
+/// (`intentd_server::forward::drain`) instead of losing them with the link.
 async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, String> {
+    let peer_drain = std::sync::OnceLock::new();
+    let result = serve(url, keyring, &peer_drain).await;
+    if let Some(drain) = peer_drain.get() {
+        let links = drain.live_links();
+        if !drain
+            .drain(intentd_server::forward::PEER_LINK_DRAIN_GRACE)
+            .await
+        {
+            tracing::warn!(
+                links,
+                left = drain.live_links(),
+                "draining the /internal/forward peer links timed out"
+            );
+        }
+    }
+    result
+}
+
+async fn serve(
+    url: String,
+    keyring: Arc<SecretKeyring>,
+    peer_drain: &std::sync::OnceLock<intentd_server::forward::PeerLinkDrain>,
+) -> Result<ExitCode, String> {
     // Process-owned, like the containment it cleans up after: every tenant's
     // finished workloads leave leaves only this releases.
     let _leaf_sweeper = intentd_server::process::spawn_leaf_sweeper();
@@ -452,7 +479,10 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
         )
         .await
         {
-            Ok((listeners, cluster_reverse)) => (Some(listeners), cluster_reverse),
+            Ok((listeners, cluster_reverse)) => {
+                let _ = peer_drain.set(listeners.peer_link_drain());
+                (Some(listeners), cluster_reverse)
+            }
             Err(error) => {
                 stop_everything(&mut served, &mut replicas, &mut stopped, mode).await;
                 return Err(error);

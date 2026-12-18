@@ -1,7 +1,8 @@
 //! Pooled `/internal/forward` mTLS client and [`ServerForwarder`] (replica side, P1).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -123,6 +124,9 @@ struct PendingCall {
 struct PeerLink {
     tx: mpsc::Sender<ForwardEnvelope>,
     pending: Arc<Mutex<HashMap<u64, PendingCall>>>,
+    /// Set (under the `pending` lock) once the peer's `Goaway` arrived: the
+    /// peer reads nothing more, so no call may be registered on this link.
+    goaway: Arc<AtomicBool>,
     channels: Arc<ReplicaChannelTable>,
 }
 
@@ -171,8 +175,54 @@ impl Drop for ReverseCallGuard {
 
 impl PeerLink {
     fn is_closed(&self) -> bool {
-        self.tx.is_closed()
+        self.tx.is_closed() || self.goaway.load(Ordering::Acquire)
     }
+
+    /// Register a call waiting for its reply on `stream_id`. Refused (nothing
+    /// was sent) once the peer said `Goaway`: the caller treats the link as
+    /// closed before send.
+    fn register_pending(&self, stream_id: u64, call: PendingCall) -> bool {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.goaway.load(Ordering::Acquire) {
+            return false;
+        }
+        pending.insert(stream_id, call);
+        true
+    }
+}
+
+/// Apply the peer's `Goaway`: every pending call it does not name was never
+/// read by the peer, so it never ran and is answered `NotHolder` (the caller
+/// may retry it). A named call stays pending and is lost with the link
+/// (`HolderChanged`, outcome unknown). Nothing registers on the link after.
+fn apply_goaway(
+    pending: &Mutex<HashMap<u64, PendingCall>>,
+    goaway: &AtomicBool,
+    may_have_run: &[u64],
+) -> usize {
+    let may_have_run: HashSet<u64> = may_have_run.iter().copied().collect();
+    let never_ran: Vec<PendingCall> = {
+        let mut guard = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        goaway.store(true, Ordering::Release);
+        let ids: Vec<u64> = guard
+            .keys()
+            .filter(|id| !may_have_run.contains(id))
+            .copied()
+            .collect();
+        ids.into_iter().filter_map(|id| guard.remove(&id)).collect()
+    };
+    let refused = never_ran.len();
+    for call in never_ran {
+        let _ = call
+            .reply_tx
+            .send(PendingOutcome::Reply(ForwardReply::NotHolder));
+    }
+    refused
 }
 
 /// Pool of persistent `/internal/forward` mTLS WebSocket mux links keyed by
@@ -247,17 +297,19 @@ impl PeerLinkPool {
         let stream_id = self.next_stream_id();
         envelope.stream_id = stream_id;
         let (reply_tx, reply_rx) = oneshot::channel();
-        link.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                stream_id,
-                PendingCall {
-                    tenant_id: envelope.tenant_id.clone(),
-                    parent_conn_id: 0,
-                    reply_tx,
-                },
-            );
+        if !link.register_pending(
+            stream_id,
+            PendingCall {
+                tenant_id: envelope.tenant_id.clone(),
+                parent_conn_id: 0,
+                reply_tx,
+            },
+        ) {
+            self.evict_if_same(target, &link);
+            return Err(ReverseCallSendError::NotSent(
+                "peer link closing before send".to_owned(),
+            ));
+        }
 
         let mut guard = ReverseCallGuard {
             link: link.clone(),
@@ -290,6 +342,15 @@ impl PeerLinkPool {
         // an abrupt outer cancellation.
         let outer_deadline = deadline + Duration::from_secs(2);
         match tokio::time::timeout_at(outer_deadline, reply_rx).await {
+            Ok(Ok(PendingOutcome::Reply(ForwardReply::NotHolder))) => {
+                // The receiving process closed the link before reading the
+                // call (its `Goaway` did not name it): nothing ran.
+                guard.armed = false;
+                self.evict_if_same(target, &link);
+                Err(ReverseCallSendError::NotSent(
+                    "peer link closed before the call was read".to_owned(),
+                ))
+            }
             Ok(Ok(PendingOutcome::Reply(reply))) => {
                 guard.armed = false;
                 Ok(reply)
@@ -436,11 +497,13 @@ impl PeerLinkPool {
 
         let (tx, mut rx) = mpsc::channel::<ForwardEnvelope>(PEER_OUTBOUND_QUEUE_CAPACITY);
         let pending: Arc<Mutex<HashMap<u64, PendingCall>>> = Arc::new(Mutex::new(HashMap::new()));
+        let goaway = Arc::new(AtomicBool::new(false));
         let channels = Arc::new(ReplicaChannelTable::default());
         let peer_tx_for_reader = tx.clone();
         let link = Arc::new(PeerLink {
             tx,
             pending: pending.clone(),
+            goaway: goaway.clone(),
             channels: channels.clone(),
         });
 
@@ -490,6 +553,16 @@ impl PeerLinkPool {
                                 );
                                 break;
                             };
+                            if let ForwardReply::Goaway { may_have_run } = &reply.outcome {
+                                let refused = apply_goaway(&pending, &goaway, may_have_run);
+                                tracing::info!(
+                                    target_instance = %target_key.instance_id,
+                                    refused,
+                                    may_have_run = may_have_run.len(),
+                                    "peer closed /internal/forward link (Goaway)"
+                                );
+                                break;
+                            }
                             if channels.dispatch_streaming_reply(
                                 reply.stream_id,
                                 &reply.outcome,
@@ -1067,17 +1140,26 @@ impl ReplicaForwarder for ServerForwarder {
                 let deadline_ms = u64::try_from(remaining_ms).unwrap_or(u64::MAX).max(1);
 
                 let (reply_tx, reply_rx) = oneshot::channel();
-                link.pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(
-                        stream_id,
-                        PendingCall {
-                            tenant_id: self.tenant_id.clone(),
-                            parent_conn_id: req.parent_conn_id,
-                            reply_tx,
-                        },
+                if !link.register_pending(
+                    stream_id,
+                    PendingCall {
+                        tenant_id: self.tenant_id.clone(),
+                        parent_conn_id: req.parent_conn_id,
+                        reply_tx,
+                    },
+                ) {
+                    // The holder said `Goaway` before this call was sent.
+                    self.clear_stale_stream_pin(stream_pin_key.as_ref(), &target.instance_id);
+                    self.invalidate_for(&resource_key);
+                    self.pool.evict_if_same(&target, &link);
+                    if attempt == 0 && tokio::time::Instant::now() < grace_deadline {
+                        rejected_instance = Some(target.instance_id.clone());
+                        continue;
+                    }
+                    return ForwardUnaryOutcome::Response(
+                        req.rpc_id.as_ref().map(holder_unavailable_frame),
                     );
+                }
 
                 let env = ForwardEnvelope {
                     tenant_id: self.tenant_id.clone(),
@@ -1652,17 +1734,26 @@ impl ServerForwarder {
                 .channels
                 .register(key.clone(), self.source_instance_id.clone());
             let (reply_tx, reply_rx) = oneshot::channel();
-            link.pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    stream_id,
-                    PendingCall {
-                        tenant_id: self.tenant_id.clone(),
-                        parent_conn_id: req.parent_conn_id,
-                        reply_tx,
-                    },
+            if !link.register_pending(
+                stream_id,
+                PendingCall {
+                    tenant_id: self.tenant_id.clone(),
+                    parent_conn_id: req.parent_conn_id,
+                    reply_tx,
+                },
+            ) {
+                // The holder said `Goaway` before this open was sent.
+                link.channels.remove(&key);
+                self.invalidate_for(&resource_key);
+                self.pool.evict_if_same(&target, &link);
+                if attempt == 0 && tokio::time::Instant::now() < grace_deadline {
+                    rejected_instance = Some(target.instance_id.clone());
+                    continue;
+                }
+                return OpenStreamResult::Response(
+                    req.rpc_id.as_ref().map(holder_unavailable_frame),
                 );
+            }
 
             let env = ForwardEnvelope {
                 tenant_id: self.tenant_id.clone(),
