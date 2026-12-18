@@ -24,6 +24,8 @@ and keep headings unique and descriptive. -->
 
 ## Experimental downloadable desktop views
 
+A README link such as `intent://install-view?repo=intent-hq/intent-bench` opens the desktop release review in Advanced → Labs. Enable Show custom views if needed. Review the repository and permissions before installing. If the reader blocks the link, paste the repository URL into Labs.
+
 Keep several full-access views installed and approve each separately. On desktop, switch windows’ views from the View menu. View menu labels follow the installed manifest name. Remove a view in Labs. If its code has run, save your work and choose Restart Now or restart later to fully unload it. On web, reload each open tab after removal. Older versions may differ.
 
 On Intent Web, open Settings → Advanced → Labs. Paste a public GitHub repository URL such as https://github.com/intent-hq/intent-bench or choose a trusted intent-view.zip. Review the source and code digest inline before granting full app access. Browser installations stay in this browser on this site. Choose Use view after reload to switch views. Save work and reload after changes. Use Check for updates for GitHub installs. Changed code needs approval. Removing an imported Bench reveals any site-provided build.
