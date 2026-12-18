@@ -464,8 +464,8 @@ async fn the_per_guest_cap_follows_the_tenants_settings_on_every_process() {
 
 /// Holders of `services`' settings registry besides the tenant itself:
 /// `Services` clones share one handle, so a listener's guest cap follower
-/// is the only lasting extra one. Others hold it briefly: the tenant's
-/// settings follower clones it for each poll (at startup and every two
+/// is the only lasting extra one. Others hold it briefly, e.g. the
+/// tenant's settings follower for each poll (at startup and every two
 /// seconds), so one read can count a holder that is about to let go.
 fn registry_holders(services: &Services) -> usize {
     Arc::strong_count(&services.settings_registry().expect("a tenant has settings")) - 1
@@ -478,7 +478,8 @@ const QUIET_READS: u32 = 50;
 
 /// [`registry_holders`] without the brief ones: a brief holder only adds
 /// to the count, so the fewest seen while watching for [`QUIET`] is the
-/// lasting count (a settings poll holds it for a store read, far shorter).
+/// lasting count. It is one too high only if one brief hold spans the
+/// whole window: a settings poll holds it for one store read, a few ms.
 async fn lasting_holders(services: &Services) -> usize {
     let started = tokio::time::Instant::now();
     let mut fewest = registry_holders(services);
@@ -542,7 +543,7 @@ async fn a_failed_or_cancelled_listener_start_leaves_no_guest_cap_follower() {
                 tokio::task::yield_now().await;
             }
             // The start is not polled meanwhile, so a follower it made
-            // stays; a settings poll's hold goes.
+            // stays; a brief holder's hold goes.
             if lasting_holders(&services).await > baseline {
                 break;
             }
