@@ -5,8 +5,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use rquickjs::{
-    function::Async, object::Property, Array, AsyncContext, AsyncRuntime, CatchResultExt, Ctx,
-    Function, IntoJs, Object, Promise, Value,
+    function::Async, object::Property, Array, AsyncContext, AsyncRuntime, CatchResultExt,
+    CaughtError, Ctx, Exception, Function, IntoJs, JobError, Object, Promise, Value,
 };
 
 use crate::{
@@ -231,16 +231,24 @@ async fn eval_inner(
 
     let inner: Result<Result<serde_json::Value, RunErr>, ()> =
         tokio::time::timeout(opts.timeout.saturating_add(OUTER_SAFETY_MARGIN), async {
-            let out: Result<serde_json::Value, RunErr> = ctx
+            match ctx
                 .async_with(async |ctx| {
                     if let Some(h) = host_for_bind {
                         bind_host(&ctx, h).map_err(|e| RunErr::Engine(stringify_js_err(e)))?;
                     }
                     run_user_code(ctx, &code_owned).await
                 })
-                .await;
-            rt.idle().await;
-            out
+                .await
+            {
+                Ok(out) => {
+                    let _ = rt.idle().await;
+                    out
+                }
+                Err(job_err) => {
+                    let msg = ctx.with(|ctx| format_job_error(&ctx, &job_err)).await;
+                    Err(RunErr::Runtime(msg))
+                }
+            }
         })
         .await
         .map_err(|_| ());
@@ -279,6 +287,22 @@ fn timeout_ms(timeout: Duration) -> u64 {
 
 fn stringify_js_err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
+}
+
+fn format_job_error(ctx: &Ctx<'_>, job_err: &JobError) -> String {
+    match job_err.into_value(ctx) {
+        Ok(value) => {
+            if let Some(ex) = value
+                .as_object()
+                .and_then(|obj| Exception::from_object(obj.clone()))
+            {
+                CaughtError::Exception(ex).to_string()
+            } else {
+                CaughtError::Value(value).to_string()
+            }
+        }
+        Err(_) => job_err.to_string(),
+    }
 }
 
 fn bind_host(ctx: &rquickjs::Ctx<'_>, host: GuardedHostFn) -> rquickjs::Result<()> {
