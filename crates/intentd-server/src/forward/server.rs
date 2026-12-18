@@ -92,6 +92,13 @@ fn answers_pending_call(outcome: &ForwardReply) -> bool {
 
 /// How long past its own deadline the replica may still wait on a call it
 /// sent: covers transit and the replica's grace on reverse calls.
+///
+/// Invariant: an envelope's `deadline_ms` is the longest the replica still
+/// waits on it (unary and open calls send the time left to their
+/// `call_deadline`; reverse calls wait at most 2 s past it). A replica that
+/// waits longer than it advertises plus this margin would let
+/// [`Unanswered::prune`] forget a call it still waits on, and a `Goaway` would
+/// then report a possibly-run call as never run.
 const ABANDONED_MARGIN: Duration = Duration::from_secs(10);
 
 /// The opening envelopes a link read and dispatched whose answer it has not
@@ -987,23 +994,13 @@ mod tests {
         );
         calls.answered(2);
 
-        let mut kept = Unanswered {
-            awaiting: HashMap::new(),
-            abandoned: calls.abandoned.clone(),
-        };
-        assert_eq!(
-            kept_ids(&mut kept),
-            [1, 3],
-            "named while the replica may wait"
-        );
+        let mut named: Vec<u64> = calls.abandoned.keys().copied().collect();
+        named.sort_unstable();
+        assert_eq!(named, [1, 3], "named while the replica may wait");
 
         // The replica waits at least the default forward timeout plus margin.
         tokio::time::advance(super::super::DEFAULT_FORWARD_TIMEOUT + ABANDONED_MARGIN).await;
         calls.prune(tokio::time::Instant::now());
         assert!(calls.may_have_run().is_empty(), "forgotten once it cannot");
-    }
-
-    fn kept_ids(calls: &mut Unanswered) -> Vec<u64> {
-        std::mem::take(calls).may_have_run()
     }
 }
