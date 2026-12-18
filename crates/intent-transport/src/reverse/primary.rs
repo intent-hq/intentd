@@ -1174,17 +1174,27 @@ impl PrimaryReverseRegistry {
                 let connections: Vec<ReverseConnectionInfo> = group
                     .entries
                     .iter()
-                    .map(|entry| ReverseConnectionInfo {
-                        connection_id: entry.id,
-                        transport: entry.transport.as_str().to_string(),
-                        connected_at: entry.connected_at.clone(),
-                        can_host_browser: entry.is_eligible() && in_scope(entry),
+                    .map(|entry| {
+                        let can_host_browser = entry.is_eligible() && in_scope(entry);
+                        let can_host_desktop = can_host_browser
+                            && entry.identity.as_ref().is_some_and(|i| {
+                                i.capabilities["desktopControl"].as_u64() == Some(1)
+                            });
+                        ReverseConnectionInfo {
+                            connection_id: entry.id,
+                            transport: entry.transport.as_str().to_string(),
+                            connected_at: entry.connected_at.clone(),
+                            can_host_browser,
+                            can_host_desktop,
+                        }
                     })
                     .collect();
                 ReverseClientConnections {
                     client_id: group.newest.client_id.clone(),
                     name: group.newest.name.clone(),
+                    host: group.newest.host.clone(),
                     can_host_browser: connections.iter().any(|c| c.can_host_browser),
+                    can_host_desktop: connections.iter().any(|c| c.can_host_desktop),
                     connections,
                 }
             })

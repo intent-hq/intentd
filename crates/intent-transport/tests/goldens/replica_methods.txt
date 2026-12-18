@@ -546,8 +546,8 @@ workspace.findRepositories forward
 workspace.generateSetupScript forward
 workspace.get forward
 workspace.getAutoCommit forward
-workspace.getBrowserClient forward
 workspace.getContext local
+workspace.getPrimaryClient forward
 workspace.getSetupScript forward
 workspace.getTokenUsage forward
 workspace.getUiContext local
@@ -579,8 +579,8 @@ workspace.restore forward
 workspace.retire forward
 workspace.saveSetupScript forward
 workspace.setAutoCommit local
-workspace.setBrowserClient forward
 workspace.setHome forward
+workspace.setPrimaryClient forward
 workspace.subscribe forward
 workspace.transfer.plan forward
 workspace.unarchive forward

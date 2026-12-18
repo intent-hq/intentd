@@ -70,12 +70,15 @@ impl AgentReverseDispatch for SnapshotRegistry {
                 .map(|(id, eligible)| ReverseClientConnections {
                     client_id: ClientId::from_string(*id),
                     name: None,
+                    host: intent_core::ClientHostInfo::default(),
                     can_host_browser: *eligible,
+                    can_host_desktop: *eligible,
                     connections: vec![ReverseConnectionInfo {
                         connection_id: self.connection_of(&ClientId::from_string(*id)),
                         transport: "wss".to_string(),
                         connected_at: "2026-10-27T09:00:00Z".to_string(),
                         can_host_browser: *eligible,
+                        can_host_desktop: *eligible,
                     }],
                 })
                 .collect(),
@@ -119,11 +122,13 @@ fn desk_client(id: &str, connection_id: u64, eligible: bool) -> Value {
     json!({
         "clientId": id,
         "canHostBrowser": eligible,
+        "canHostDesktop": eligible,
         "connections": [{
             "connectionId": connection_id,
             "transport": "wss",
             "connectedAt": "2026-10-27T09:00:00Z",
             "canHostBrowser": eligible,
+            "canHostDesktop": eligible,
         }],
     })
 }

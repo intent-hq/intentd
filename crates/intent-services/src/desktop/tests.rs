@@ -2601,3 +2601,175 @@ async fn diff_from_is_gated_when_client_lacks_frame_diff_capability() {
     assert_eq!(batch_step_err.code, "desktop-unsupported-operation");
     assert_eq!(batch_step_err.execution.as_deref(), Some("not_started"));
 }
+
+#[tokio::test]
+async fn switching_primary_client_routes_desktop_control_and_requires_new_device_consent() {
+    let h = Harness::new().await;
+    let owner_principal = match &h.owner {
+        Caller::Wire { principal_id, .. } => principal_id.clone(),
+        _ => panic!("expected wire owner"),
+    };
+    let mbp = ClientId::from("macbook-pro");
+    h.services
+        .store
+        .upsert_client(
+            &mbp,
+            Some("Intent Desktop"),
+            Some(&json!({ "browserExec": true, "desktopControl": 1 })),
+            &intent_core::ClientHostInfo {
+                hostname: Some("Mac.localdomain".into()),
+                pretty_hostname: Some("Clement's MacBook Pro".into()),
+                device_kind: Some("laptop".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let mbp_conn = DesktopConnection {
+        client_id: mbp.clone(),
+        principal_id: owner_principal.clone(),
+        connection_epoch: "epoch-mbp".into(),
+    };
+    h.executor
+        .extra_connections
+        .lock()
+        .unwrap()
+        .push(mbp_conn.clone());
+
+    // Remember permission on the initial primary ("primary" / "physical") and confirm immediate start.
+    h.remember().await;
+    let active = h.agent("startControl", json!({})).await.unwrap();
+    assert_eq!(active["status"], json!("active"));
+    assert_eq!(active["computerName"], json!("primary"));
+
+    // Simulate an agent switching the workspace primary client via `ws.workspace.setPrimaryClient`.
+    let agent_caller = Caller::Agent {
+        agent_id: h.agent.clone(),
+    };
+    let switched = intent_core::with_caller(
+        agent_caller,
+        h.services
+            .set_workspace_browser_client(h.workspace.clone(), Some(mbp.clone())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(switched["source"], json!("workspace"));
+    assert_eq!(switched["clientId"], json!("macbook-pro"));
+
+    let mut events = h
+        .services
+        .event_bus
+        .as_ref()
+        .unwrap()
+        .subscribe(crate::SubscriptionFilter {
+            workspace_id: Some(h.workspace.to_string()),
+            event_types: vec!["desktop:permission-resolved".into()],
+            ..Default::default()
+        });
+
+    // Next startControl targets the new device and MUST require user consent on it
+    // (remembered permission from "primary" must not carry over to "second-physical").
+    let pending = h.agent("startControl", json!({})).await.unwrap();
+    assert_eq!(pending["status"], json!("pending_permission"));
+    let request_id = pending["requestId"].as_str().unwrap().to_string();
+
+    // Approve on the newly targeted device (`macbook-pro`).
+    let approved = intent_core::with_caller(
+        h.owner.clone(),
+        h.services.desktop_client_call(
+            "respondPermission".to_string(),
+            json!({
+                "workspaceId": h.workspace.0,
+                "requestId": request_id,
+                "decision": "allow_once",
+            }),
+            mbp_conn,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        approved,
+        json!({ "accepted": true, "requestId": request_id })
+    );
+    let batch = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        events.recv(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(batch[0].data["outcome"], "granted");
+
+    // Control is now active on the switched device (`macbook-pro`).
+    let active_mbp = h.agent("startControl", json!({})).await.unwrap();
+    assert_eq!(active_mbp["status"], json!("active"));
+    assert_eq!(active_mbp["computerName"], json!("macbook-pro"));
+}
+
+#[tokio::test]
+async fn primary_client_read_and_write_refuse_guest_and_manager_collaborators() {
+    let h = Harness::new().await;
+    let mbp = ClientId::from("macbook-pro");
+    h.services
+        .store
+        .upsert_client(
+            &mbp,
+            Some("MBP"),
+            Some(&json!({ "browserExec": true })),
+            &intent_core::ClientHostInfo::default(),
+        )
+        .await
+        .unwrap();
+
+    for (login, role) in [
+        ("guest-collab", intent_core::WorkspaceRole::Collaborator),
+        ("guest-manager", intent_core::WorkspaceRole::Manager),
+    ] {
+        let guest_id = PrincipalId::new();
+        h.services
+            .store
+            .upsert_principal(&intent_core::Principal {
+                id: guest_id.clone(),
+                identity: None,
+                github_user_id: None,
+                login: Some(login.into()),
+                display_name: Some(login.into()),
+                avatar_url: None,
+                is_primary: false,
+                created_at: "2026-12-18T00:00:00Z".into(),
+                updated_at: "2026-12-18T00:00:00Z".into(),
+            })
+            .await
+            .unwrap();
+        h.services
+            .store
+            .add_workspace_member(&h.workspace, &guest_id, role)
+            .await
+            .unwrap();
+        let guest_caller = Caller::Wire {
+            principal_id: guest_id,
+            host_role: intent_core::HostRole::Guest,
+        };
+        let get_err = intent_core::with_caller(
+            guest_caller.clone(),
+            h.services.get_workspace_browser_client(h.workspace.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(get_err, intent_core::Error::Forbidden(_)),
+            "{login} get: {get_err:?}"
+        );
+        let set_err = intent_core::with_caller(
+            guest_caller,
+            h.services
+                .set_workspace_browser_client(h.workspace.clone(), Some(mbp.clone())),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(set_err, intent_core::Error::Forbidden(_)),
+            "{login} set: {set_err:?}"
+        );
+    }
+}

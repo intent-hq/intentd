@@ -771,9 +771,13 @@ use std::time::{Duration, Instant};
 // capability. Antigravity now runs the user's `agy acp`.
 // 18.1 adds the input.autocomplete router method (composer ghost text) and the
 // autocomplete.* settings-catalog entries.
+// 18.2 renames workspace.getBrowserClient / workspace.setBrowserClient to
+// canonical workspace.getPrimaryClient / workspace.setPrimaryClient (keeping
+// the legacy spellings in METHOD_ALIASES with their `{ browserClient }` shape)
+// and exposes ws.workspace.getPrimaryClient / ws.workspace.setPrimaryClient.
 // The 13.9/13.10 note paging, annotation and cancellable deletion surface was
 // later removed without a version bump: no client ever adopted it.
-pub const PROTOCOL_VERSION: &str = "18.1";
+pub const PROTOCOL_VERSION: &str = "18.2";
 
 /// Version of the internal router-to-server hop contract (`X-Intent-Router-Protocol`).
 pub const ROUTER_PROTOCOL_VERSION: u32 = 1;

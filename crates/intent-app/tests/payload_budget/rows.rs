@@ -2217,9 +2217,9 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             vec![v("default", w.clone(), Fixed("/autoCommit"))],
         ),
         fixed(
-            "workspace.getBrowserClient",
-            "The pinned browser client.",
-            vec![v("default", w.clone(), Fixed("/browserClient"))],
+            "workspace.getPrimaryClient",
+            "The pinned primary client.",
+            vec![v("default", w.clone(), Fixed("/primaryClient"))],
         ),
         row(
             "workspace.getContext",

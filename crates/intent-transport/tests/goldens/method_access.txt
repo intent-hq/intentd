@@ -545,8 +545,8 @@ workspace.findRepositories guest=refused member=allowed chat=none
 workspace.generateSetupScript guest=refused member=allowed chat=none
 workspace.get guest=allowed member=allowed chat=none
 workspace.getAutoCommit guest=allowed member=allowed chat=none
-workspace.getBrowserClient guest=refused member=allowed chat=none
 workspace.getContext guest=allowed member=allowed chat=none
+workspace.getPrimaryClient guest=refused member=allowed chat=none
 workspace.getSetupScript guest=refused member=allowed chat=none
 workspace.getTokenUsage guest=allowed member=allowed chat=none
 workspace.getUiContext guest=allowed member=allowed chat=none
@@ -578,8 +578,8 @@ workspace.restore guest=refused member=allowed chat=none
 workspace.retire guest=refused member=allowed chat=none
 workspace.saveSetupScript guest=refused member=allowed chat=none
 workspace.setAutoCommit guest=refused member=allowed chat=none
-workspace.setBrowserClient guest=refused member=allowed chat=none
 workspace.setHome guest=refused member=allowed chat=none
+workspace.setPrimaryClient guest=refused member=allowed chat=none
 workspace.subscribe guest=allowed member=allowed chat=none
 workspace.transfer.plan guest=refused member=allowed chat=none
 workspace.unarchive guest=refused member=allowed chat=none

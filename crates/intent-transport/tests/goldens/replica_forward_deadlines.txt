@@ -465,7 +465,7 @@ workspace.findRepositories deadline=60s on-client-gone=finish
 workspace.generateSetupScript deadline=60s on-client-gone=finish
 workspace.get deadline=60s on-client-gone=drop
 workspace.getAutoCommit deadline=60s on-client-gone=drop
-workspace.getBrowserClient deadline=60s on-client-gone=finish
+workspace.getPrimaryClient deadline=60s on-client-gone=finish
 workspace.getSetupScript deadline=60s on-client-gone=drop
 workspace.getTokenUsage deadline=60s on-client-gone=finish
 workspace.import.abort deadline=60s on-client-gone=finish
@@ -490,8 +490,8 @@ workspace.repositorySelection.save deadline=60s on-client-gone=finish
 workspace.restore deadline=60s on-client-gone=finish
 workspace.retire deadline=60s on-client-gone=finish
 workspace.saveSetupScript deadline=60s on-client-gone=finish
-workspace.setBrowserClient deadline=60s on-client-gone=finish
 workspace.setHome deadline=60s on-client-gone=finish
+workspace.setPrimaryClient deadline=60s on-client-gone=finish
 workspace.subscribe deadline=60s on-client-gone=finish
 workspace.transfer.plan deadline=60s on-client-gone=drop
 workspace.unarchive deadline=60s on-client-gone=finish

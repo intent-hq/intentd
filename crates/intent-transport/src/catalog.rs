@@ -518,8 +518,8 @@ pub const ROUTER_METHODS: &[&str] = &[
     "workspace.generateSetupScript",
     "workspace.get",
     "workspace.getAutoCommit",
-    "workspace.getBrowserClient",
     "workspace.getContext",
+    "workspace.getPrimaryClient",
     "workspace.getSetupScript",
     "workspace.getTokenUsage",
     "workspace.getUiContext",
@@ -550,8 +550,8 @@ pub const ROUTER_METHODS: &[&str] = &[
     "workspace.retire",
     "workspace.saveSetupScript",
     "workspace.setAutoCommit",
-    "workspace.setBrowserClient",
     "workspace.setHome",
+    "workspace.setPrimaryClient",
     "workspace.transfer.plan",
     "workspace.unarchive",
     "workspace.update",
@@ -561,10 +561,14 @@ pub const ROUTER_METHODS: &[&str] = &[
 
 /// Method aliases (wire-accepted → canonical).
 ///
-/// No legacy aliases remain after protocol 12.0. Runtime (not test-only): the
-/// collaborator allowlist lookup canonicalises through it, so an alias can
-/// never bypass the classification of its canonical method.
-pub(crate) const METHOD_ALIASES: &[(&str, &str)] = &[];
+/// Runtime (not test-only): the collaborator allowlist, member allowlist,
+/// request-role, retired-gate, node-mode, and replica-gate lookups all
+/// canonicalise through this table so an alias can never bypass the
+/// classification of its canonical method.
+pub(crate) const METHOD_ALIASES: &[(&str, &str)] = &[
+    ("workspace.getBrowserClient", "workspace.getPrimaryClient"),
+    ("workspace.setBrowserClient", "workspace.setPrimaryClient"),
+];
 
 /// The canonical spelling of `method`: the alias target when `method` is in
 /// [`METHOD_ALIASES`], otherwise `method` itself.
@@ -1203,7 +1207,7 @@ pub(crate) const MEMBER_METHODS: &[&str] = &[
     "workspace.export.start",
     "workspace.findRepositories",
     "workspace.generateSetupScript",
-    "workspace.getBrowserClient",
+    "workspace.getPrimaryClient",
     "workspace.getSetupScript",
     "workspace.import.abort",
     "workspace.import.begin",
@@ -1219,8 +1223,8 @@ pub(crate) const MEMBER_METHODS: &[&str] = &[
     "workspace.retire",
     "workspace.saveSetupScript",
     "workspace.setAutoCommit",
-    "workspace.setBrowserClient",
     "workspace.setHome",
+    "workspace.setPrimaryClient",
     "workspace.transfer.plan",
     "workspace.unarchive",
 ];
@@ -2290,8 +2294,8 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     bounded("workspace.generateSetupScript", "Template setup script draft; not persisted."),
     bounded("workspace.get", "One workspace."),
     bounded("workspace.getAutoCommit", "Auto-commit setting."),
-    bounded("workspace.getBrowserClient", "Pinned browser client."),
     bounded("workspace.getContext", "Workspace context."),
+    bounded("workspace.getPrimaryClient", "Pinned primary client."),
     bounded("workspace.getSetupScript", "Saved setup script."),
     bounded("workspace.getTokenUsage", "Workspace token usage."),
     bounded("workspace.getUiContext", "Workspace UI context."),
@@ -2323,8 +2327,8 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     mutation("workspace.retire", "Retires a workspace."),
     mutation("workspace.saveSetupScript", "Saves the setup script."),
     mutation("workspace.setAutoCommit", "Sets auto-commit."),
-    mutation("workspace.setBrowserClient", "Pins the browser client."),
     mutation("workspace.setHome", "Starts a move of the workspace's home."),
+    mutation("workspace.setPrimaryClient", "Pins the primary client."),
     bounded("workspace.transfer.plan", "Transfer plan preview."),
     mutation("workspace.unarchive", "Unarchives a workspace."),
     mutation("workspace.update", "Updates a workspace."),

@@ -11131,19 +11131,25 @@ pub struct ReverseConnectionInfo {
     pub transport: String,
     pub connected_at: String,
     pub can_host_browser: bool,
+    #[serde(default)]
+    pub can_host_desktop: bool,
 }
 
 /// One logical client in a [`ReverseConnectionSnapshot`]: its live hello'd
-/// connections, oldest first. `name` comes from the newest hello (as for
-/// [`ReverseLiveClient`]); `can_host_browser` is true when any connection
-/// can.
+/// connections, oldest first. `name` and `host` come from the newest hello
+/// (as for [`ReverseLiveClient`]); `can_host_browser` / `can_host_desktop`
+/// are true when any connection can.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReverseClientConnections {
     pub client_id: ClientId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, flatten)]
+    pub host: ClientHostInfo,
     pub can_host_browser: bool,
+    #[serde(default)]
+    pub can_host_desktop: bool,
     pub connections: Vec<ReverseConnectionInfo>,
 }
 

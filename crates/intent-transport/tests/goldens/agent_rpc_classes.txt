@@ -532,8 +532,8 @@ read workspace.findRepositories
 read workspace.generateSetupScript
 read workspace.get
 read workspace.getAutoCommit
-read workspace.getBrowserClient
 read workspace.getContext
+read workspace.getPrimaryClient
 read workspace.getSetupScript
 read workspace.getTokenUsage
 read workspace.getUiContext
@@ -565,8 +565,8 @@ mutating workspace.restore
 mutating workspace.retire
 mutating workspace.saveSetupScript
 mutating workspace.setAutoCommit
-mutating workspace.setBrowserClient
 mutating workspace.setHome
+mutating workspace.setPrimaryClient
 read workspace.transfer.plan
 mutating workspace.unarchive
 mutating workspace.update

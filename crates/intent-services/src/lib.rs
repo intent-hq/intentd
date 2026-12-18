@@ -28074,7 +28074,8 @@ impl WorkspaceApi for Services {
         id: WorkspaceId,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
-            self.require_member(&id).await?;
+            self.require_workspace_manager(&id, "workspace.getPrimaryClient")
+                .await?;
             self.browser_client_state(&id).await
         })
     }
@@ -28101,12 +28102,13 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         let bus = self.event_bus.clone();
         Box::pin(async move {
-            self.require_member(&id).await?;
-            // Chief is virtual: no row to pin and no agent browser work runs
-            // there.
+            self.require_workspace_manager(&id, "workspace.setPrimaryClient")
+                .await?;
+            // Chief is virtual: no row to pin and no agent browser/desktop work
+            // runs there.
             if id.is_chief() {
                 return Err(Error::InvalidParams(
-                    "cannot set browserClient on chief workspace".to_string(),
+                    "cannot set primaryClient on chief workspace".to_string(),
                 ));
             }
             if let Some(client_id) = &client_id {

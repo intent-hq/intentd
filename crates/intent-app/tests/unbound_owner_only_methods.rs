@@ -646,7 +646,7 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
             "workspace.generateSetupScript",
             json!({ "workspaceId": ws }),
         ),
-        ("workspace.getBrowserClient", json!({ "workspaceId": ws })),
+        ("workspace.getPrimaryClient", json!({ "workspaceId": ws })),
         ("workspace.getSetupScript", json!({ "workspaceId": ws })),
         ("workspace.import.abort", json!({ "importId": "i1" })),
         (
@@ -686,7 +686,7 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
             json!({ "workspaceId": ws, "enabled": false }),
         ),
         (
-            "workspace.setBrowserClient",
+            "workspace.setPrimaryClient",
             json!({ "workspaceId": ws, "clientId": null }),
         ),
         (

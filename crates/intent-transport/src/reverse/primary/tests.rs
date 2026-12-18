@@ -1569,11 +1569,13 @@ fn connection_snapshot_lists_connections_and_names_the_routed_one() {
             "clients": [{
                 "clientId": "desk",
                 "name": "client desk",
+                "hostname": "desk.local",
                 "canHostBrowser": true,
+                "canHostDesktop": false,
                 "connections": [
-                    { "connectionId": 0, "transport": "wss", "connectedAt": connected_at(0), "canHostBrowser": true },
-                    { "connectionId": 2, "transport": "uds", "connectedAt": connected_at(1), "canHostBrowser": false },
-                    { "connectionId": 3, "transport": "wss", "connectedAt": connected_at(2), "canHostBrowser": true },
+                    { "connectionId": 0, "transport": "wss", "connectedAt": connected_at(0), "canHostBrowser": true, "canHostDesktop": false },
+                    { "connectionId": 2, "transport": "uds", "connectedAt": connected_at(1), "canHostBrowser": false, "canHostDesktop": false },
+                    { "connectionId": 3, "transport": "wss", "connectedAt": connected_at(2), "canHostBrowser": true, "canHostDesktop": false },
                 ],
             }],
             "routes": [
@@ -1591,6 +1593,52 @@ fn connection_snapshot_lists_connections_and_names_the_routed_one() {
         Some(0),
         "with the newest gone, the route falls back to the remaining eligible connection"
     );
+}
+
+#[test]
+fn connection_snapshot_includes_host_identity_and_desktop_capability() {
+    let reg = PrimaryReverseRegistry::new();
+    let (mbp, _rx_mbp) = idle_channel();
+    let (web, _rx_web) = idle_channel();
+    let g_mbp = reg.register(mbp, ReverseTransport::Wss);
+    g_mbp.bind_hello(ReverseClientIdentity {
+        client_id: ClientId::from_string("cli-mbp"),
+        name: Some("Intent Desktop".to_string()),
+        capabilities: json!({ "browserExec": true, "desktopControl": 1 }),
+        host: intent_core::ClientHostInfo {
+            hostname: Some("Mac.localdomain".to_string()),
+            pretty_hostname: Some("Clement’s MacBook Pro".to_string()),
+            device_kind: Some("laptop".to_string()),
+        },
+    });
+    let g_web = reg.register(web, ReverseTransport::Wss);
+    g_web.bind_hello(ReverseClientIdentity {
+        client_id: ClientId::from_string("cli-web"),
+        name: Some("Web Client".to_string()),
+        capabilities: json!({ "browserExec": true }),
+        host: intent_core::ClientHostInfo::default(),
+    });
+
+    let snapshot = reg.connection_snapshot(&workspace("ws-1"), &[ReverseTarget::Default]);
+    let value = serde_json::to_value(&snapshot).expect("serializes");
+    assert_eq!(value["clients"][0]["clientId"], json!("cli-mbp"));
+    assert_eq!(value["clients"][0]["hostname"], json!("Mac.localdomain"));
+    assert_eq!(
+        value["clients"][0]["prettyHostname"],
+        json!("Clement’s MacBook Pro")
+    );
+    assert_eq!(value["clients"][0]["deviceKind"], json!("laptop"));
+    assert_eq!(value["clients"][0]["canHostBrowser"], json!(true));
+    assert_eq!(value["clients"][0]["canHostDesktop"], json!(true));
+    assert_eq!(
+        value["clients"][0]["connections"][0]["canHostDesktop"],
+        json!(true)
+    );
+    assert_eq!(value["clients"][1]["clientId"], json!("cli-web"));
+    assert!(value["clients"][1].get("hostname").is_none());
+    assert_eq!(value["clients"][1]["canHostBrowser"], json!(true));
+    assert_eq!(value["clients"][1]["canHostDesktop"], json!(false));
+    drop((g_mbp, g_web));
 }
 
 /// Several clients keep first-connection order, and a client whose
