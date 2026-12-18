@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.506] - 2026-12-18
+
+### 🚀 Features
+
+- *(linear)* Return structured error.data.code for typed Linear RPC failures ([#4572](https://github.com/intent-hq/intentd/pull/4572))
+
+
 ## [0.11.505] - 2026-12-18
 
 ### 🐛 Bug Fixes
