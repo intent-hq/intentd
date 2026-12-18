@@ -981,6 +981,7 @@ fn add_view_skill(
     observed_paths: &mut HashSet<PathBuf>,
     scan_state: &mut ScanState,
 ) {
+    use base64::Engine as _;
     use sha2::{Digest, Sha256};
     macro_rules! asset {
         ($path:literal) => {
@@ -1010,7 +1011,6 @@ fn add_view_skill(
         hash.update([0]);
     }
     let dir = root.join("intent-view");
-    use base64::Engine as _;
     let version = base64::engine::general_purpose::STANDARD.encode(hash.finalize());
     if let Err(e) = write_bundle(&dir, &version, || files) {
         tracing::warn!(dir = %dir.display(), error = %e, "could not write the bundled intent-view skill");
