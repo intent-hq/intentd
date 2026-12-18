@@ -127,7 +127,8 @@ const METHOD_BUDGETS: &[(&str, HolderBudget)] = &[
     ("hook.runNow", Bounded(budget::HOOK_EVAL)),
     // `timeoutMs` is capped at this; a call without one (no default on the
     // direct path either) is capped here too.
-    ("host.exec", Bounded(budget::HOST_EXEC)),
+    // Bounded by `timeoutMs` (at most 600 s) when set, unbounded without it.
+    ("host.exec", Capped(LONG_UNBOUNDED_CAP)),
     (
         "host.providerTestPrompt",
         Bounded(budget::PROVIDER_TEST_PROMPT),
@@ -173,6 +174,8 @@ pub fn holder_budget(method: &str) -> Option<HolderBudget> {
     };
     match (local, home_routed_budget(method)) {
         (Some(local), Some(home)) if local.duration() >= home.duration() => Some(local),
+        // A method unbounded on the holder stays a cap when the home wait is longer.
+        (Some(HolderBudget::Capped(_)), Some(home)) => Some(HolderBudget::Capped(home.duration())),
         (_, Some(home)) => Some(home),
         (local, None) => local,
     }

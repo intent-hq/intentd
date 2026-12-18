@@ -237,7 +237,7 @@ host.checkNode deadline=60s on-client-gone=finish
 host.createDirectory deadline=60s on-client-gone=finish
 host.directoryStatus deadline=60s on-client-gone=finish
 host.env deadline=60s on-client-gone=finish
-host.exec deadline=1610s on-client-gone=finish budget=bounded:1580s home-routed
+host.exec deadline=1610s on-client-gone=finish budget=capped:1580s home-routed
 host.execStream deadline=60s on-client-gone=finish
 host.execStream.cancel deadline=60s on-client-gone=finish
 host.execStream.write deadline=60s on-client-gone=finish

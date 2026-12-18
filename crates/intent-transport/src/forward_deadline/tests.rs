@@ -171,6 +171,12 @@ fn unbounded_methods_are_capped() {
             "{method}"
         );
     }
+    // `host.exec` without `timeoutMs` is unbounded; its home wait is longer
+    // than the local cap, so the cap is the home budget.
+    assert!(matches!(
+        holder_budget("host.exec"),
+        Some(HolderBudget::Capped(cap)) if cap > LONG_UNBOUNDED_CAP
+    ));
     // On a workspace with a home the home pushes first, then the capped
     // local push.
     assert_eq!(

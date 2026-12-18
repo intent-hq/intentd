@@ -928,7 +928,12 @@ impl ReplicaForwarder for ServerForwarder {
             };
 
             let started = tokio::time::Instant::now();
+            // The method's holder budget covers only the wait for the reply.
+            // Resolving, dialling and queueing keep the default timeout, so a
+            // holder that never finishes the handshake cannot hold a call (and
+            // the target's connect lock) for a long method's deadline.
             let call_deadline = started + self.unary_deadline(&req.method);
+            let send_deadline = (started + self.default_timeout).min(call_deadline);
             let resource_key = extract_resource_key(&req.method, &req.params);
             let stream_pin_key = stream_followup_key(req.parent_conn_id, &req.method, &req.params);
             let pinned_target = stream_pin_key.as_ref().and_then(|k| {
@@ -951,7 +956,7 @@ impl ReplicaForwarder for ServerForwarder {
             let mut rejected_instance: Option<String> = None;
             for attempt in 0..2 {
                 let grace_deadline =
-                    (tokio::time::Instant::now() + self.holder_gap_grace).min(call_deadline);
+                    (tokio::time::Instant::now() + self.holder_gap_grace).min(send_deadline);
                 let target = if attempt == 0 {
                     if let Some(pinned) = pinned_target.clone() {
                         pinned
@@ -960,7 +965,7 @@ impl ReplicaForwarder for ServerForwarder {
                             .resolve_with_grace(
                                 &resource_key,
                                 grace_deadline,
-                                call_deadline,
+                                send_deadline,
                                 false,
                                 rejected_instance.as_deref(),
                             )
@@ -987,7 +992,7 @@ impl ReplicaForwarder for ServerForwarder {
                         .resolve_with_grace(
                             &resource_key,
                             grace_deadline,
-                            call_deadline,
+                            send_deadline,
                             true,
                             rejected_instance.as_deref(),
                         )
@@ -1011,7 +1016,7 @@ impl ReplicaForwarder for ServerForwarder {
                 };
 
                 let Some(remaining_before_connect) =
-                    call_deadline.checked_duration_since(tokio::time::Instant::now())
+                    send_deadline.checked_duration_since(tokio::time::Instant::now())
                 else {
                     return ForwardUnaryOutcome::Response(
                         req.rpc_id
@@ -1093,7 +1098,7 @@ impl ReplicaForwarder for ServerForwarder {
                     deadline_ms,
                 };
 
-                match tokio::time::timeout_at(call_deadline, link.tx.send(env)).await {
+                match tokio::time::timeout_at(send_deadline, link.tx.send(env)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(_)) => {
                         // Peer link died before the envelope could be queued.

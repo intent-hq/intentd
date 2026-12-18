@@ -1071,6 +1071,7 @@ fn control_envelope(
         caller: ForwardedCaller::UnauthenticatedInvite,
         client_id: None,
         device_name: None,
+        hello: None,
         is_tcp: true,
         desktop: None,
         client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),

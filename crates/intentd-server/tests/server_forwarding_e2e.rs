@@ -1299,6 +1299,7 @@ async fn forwarded_deadline_follows_the_holder_budget_of_the_method() {
         client_id: None,
         is_tcp: true,
         client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        hello: None,
     };
     for (id, method) in [(1, "agent.list"), (2, "git.fetch"), (3, "host.exec")] {
         match intent_transport::ReplicaForwarder::forward_unary(&forwarder, call(id, method)).await
@@ -1337,6 +1338,94 @@ async fn forwarded_deadline_follows_the_holder_budget_of_the_method() {
         assert!(deadline_of(method) > budget, "{method}");
     }
     peer_task.abort();
+}
+
+/// A long holder budget covers only the wait for the holder's reply. Before
+/// anything is sent (resolve, dial, queueing) the call keeps the default
+/// timeout: a holder that accepts TCP but never finishes the handshake must
+/// cost a forwarded `host.exec` a retryable `forward-timeout` after the
+/// default, not its 1610 s deadline.
+#[tokio::test]
+async fn forwarded_long_method_keeps_the_default_timeout_before_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, _, _) = sqlite_tenant(dir.path(), "alpha").await;
+    let token_store = intent_transport::AsyncTokenStore::new(Arc::new(SecretTokenStore::new(
+        svc.secret_source(),
+    )));
+    let token = intent_transport::get_or_create_token(&token_store)
+        .await
+        .unwrap();
+    let primary_id = svc.primary_principal_id().await.unwrap();
+
+    // Accepts TCP and holds every socket open without ever speaking TLS.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let peer_port = listener.local_addr().unwrap().port();
+    let silent_peer = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            held.push(sock);
+        }
+    });
+    let lookup: HolderLookupFn = Arc::new(move |_| {
+        Box::pin(async move {
+            Ok(Some(PeerTarget {
+                instance_id: "holder-1".to_owned(),
+                internal_addr: format!("127.0.0.1:{peer_port}"),
+            }))
+        })
+    });
+    let mtls = generate_mtls_bundle();
+    let forwarder = ServerForwarder::with_limits(
+        "alpha".to_owned(),
+        "replica-1".to_owned(),
+        make_peer_pool("replica-1", &mtls),
+        lookup,
+        16,
+        Duration::from_millis(300),
+        Duration::from_millis(100),
+        Duration::from_millis(20),
+    );
+    let request = intent_transport::ForwardUnaryRequest {
+        parent_conn_id: 1,
+        raw_request: String::new(),
+        method: "host.exec".to_owned(),
+        params: json!({}),
+        rpc_id: Some(json!(1)),
+        caller: Some(intent_core::Caller::Wire {
+            principal_id: primary_id.clone(),
+            host_role: intent_core::HostRole::Owner,
+        }),
+        credential: Some(intent_core::caller::WireCredential::Legacy {
+            principal_id: primary_id.clone(),
+            authority: token_store.legacy_authority(token),
+        }),
+        desktop: None,
+        client_id: None,
+        is_tcp: true,
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        hello: None,
+    };
+    let outcome = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(60)),
+        intent_transport::ReplicaForwarder::forward_unary(&forwarder, request),
+    )
+    .await
+    .expect(
+        "a dial that never completes must end at the default timeout, not the method's deadline",
+    );
+    match outcome {
+        intent_transport::ForwardUnaryOutcome::Response(Some(frame)) => {
+            let v: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(v["error"]["data"]["code"], json!("forward-timeout"), "{v}");
+            assert_eq!(
+                v["error"]["data"]["retryable"],
+                json!(true),
+                "nothing was sent: {v}"
+            );
+        }
+        other => panic!("expected a forward-timeout reply, got {other:?}"),
+    }
+    silent_peer.abort();
 }
 
 /// Disconnecting a client on tenant A must NOT cancel tenant B's in-flight
