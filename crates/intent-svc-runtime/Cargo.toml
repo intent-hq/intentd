@@ -19,7 +19,7 @@ intent-js = { workspace = true }
 intent-pty = { workspace = true }
 base64 = { workspace = true }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-croner = "4.0.0"
+croner = "5.0.2"
 git2 = { workspace = true }
 regex = "1.12"
 serde = { workspace = true }
