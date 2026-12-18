@@ -19,18 +19,19 @@
 //!   call reaches the new holder; a channel client is closed with `1001`
 //!   (`"holder changed"`) and resubscribes; the in-flight forwarded call
 //!   reports `holder-changed` / `outcome: "unknown"` and is not run again;
-//!   stored events arrive in order with no gaps. Also records what a
-//!   `remoteLinkTraffic` capture and an open `host.execStream` see.
+//!   stored events arrive in order with no gaps; an open `host.execStream`
+//!   gets a failed exit and a `remoteLinkTraffic` capture a stop frame.
 //! - (3) `p6_c_clean_handoff_mid_session`: the holder stops with
-//!   `INTENTD_SERVER_HANDOFF=1`; same checks, and no call started after the
+//!   `INTENTD_SERVER_HANDOFF=1`; same checks, the call in flight gets
+//!   `holder-changed` / `outcome: "unknown"`, and no call started after the
 //!   hand-off began ends with `outcome: "unknown"`.
 //! - (4) `p6_d_single_replica_and_cluster_nats_loss`: P5's single-replica
 //!   drain after the grace, holder-sticky fallback during a cluster-wide
 //!   NATS outage, and recovery, against real servers.
 //! - (5) `p6_e_invite_and_tunnel_reach_the_holder`: `/invite` and `/tunnel`
 //!   go to the tenant holder in spread mode, before and after a hand-off.
-//! - `p6_f_forwarded_call_past_the_60s_deadline`: records (does not assert)
-//!   what a client sees when a forwarded call runs longer than 60 s.
+//! - `p6_f_forwarded_call_longer_than_60s_completes`: a forwarded call that
+//!   runs longer than 60 s returns its own result.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -1016,6 +1017,51 @@ async fn p6_b_holder_sigkill_mid_session() {
         "synthetic exit after holder loss: {exit}"
     );
 
+    // Read the capture's end before the lease lapses: once a replica is
+    // promoted, its own clients (possibly this observer) close with 1001.
+    // remoteLinkTraffic: holder loss ends the capture for the client with a
+    // stop-shaped records frame (#4558), as a real `stop` would.
+    observer
+        .until("remoteLinkTraffic stop after holder loss", |events, _| {
+            events.iter().any(|e| {
+                e["type"] == "remoteLinkTraffic:records" && e["data"]["capture"]["active"] == false
+            })
+        })
+        .await;
+    let traffic_frames: Vec<Value> = observer
+        .events
+        .iter()
+        .filter(|e| {
+            e["type"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("remoteLinkTraffic"))
+        })
+        .cloned()
+        .collect();
+    let traffic_other: Vec<Value> = observer
+        .other
+        .iter()
+        .filter(|f| f.to_string().contains("remoteLinkTraffic"))
+        .cloned()
+        .collect();
+    let stops: Vec<&Value> = traffic_frames
+        .iter()
+        .filter(|e| e["data"]["capture"]["active"] == false)
+        .collect();
+    assert_eq!(stops.len(), 1, "exactly one stop frame: {traffic_frames:?}");
+    assert_eq!(stops[0]["data"]["records"], json!([]), "{}", stops[0]);
+    assert_eq!(
+        stops[0]["data"]["capture"]["retained"], 0,
+        "a stop carries zeroed counters: {}",
+        stops[0]
+    );
+    let stop_after = observer.call("remoteLinkTraffic.stop", json!({})).await;
+    let snapshot_after = observer.call("remoteLinkTraffic.snapshot", json!({})).await;
+    assert_eq!(
+        snapshot_after["result"]["capture"]["active"], false,
+        "the capture reads as stopped after holder loss: {snapshot_after}"
+    );
+
     stack.lapse_holder_lease().await;
     let new_holder = stack.wait_for_new_holder().await;
     let survivor = REPLICAS.iter().find(|r| **r != new_holder).unwrap();
@@ -1105,26 +1151,6 @@ async fn p6_b_holder_sigkill_mid_session() {
     .await;
     let missing = assert_ordered_no_gap(survivor, &u_s.note_event_ids(), &log, &u_s.lost);
     let survivor_lost = u_s.lost.clone();
-
-    // remoteLinkTraffic: what the client got after the holder died.
-    let traffic_frames: Vec<Value> = observer
-        .events
-        .iter()
-        .filter(|e| {
-            e["type"]
-                .as_str()
-                .is_some_and(|t| t.starts_with("remoteLinkTraffic"))
-        })
-        .cloned()
-        .collect();
-    let traffic_other: Vec<Value> = observer
-        .other
-        .iter()
-        .filter(|f| f.to_string().contains("remoteLinkTraffic"))
-        .cloned()
-        .collect();
-    let stop_after = observer.call("remoteLinkTraffic.stop", json!({})).await;
-    let snapshot_after = observer.call("remoteLinkTraffic.snapshot", json!({})).await;
 
     for (_, c) in &clients.unary {
         assert_eq!(c.fingerprint, fp, "case 6");
@@ -1226,7 +1252,24 @@ async fn p6_c_clean_handoff_mid_session() {
         }));
     }
 
-    handoff.store(true, AtomicOrdering::SeqCst);
+    // "After the hand-off began" is the holder's own cut-over: it drains,
+    // then fires its fence, after which every forwarded call is refused
+    // before dispatch (and retried). A call it accepted just before the
+    // fence is legitimately `outcome: "unknown"`, so the flag follows the
+    // fence line in the holder's log rather than the signal.
+    let fence_log = stack.server(HOLDER).orch.log.clone();
+    let fence_watch = tokio::spawn({
+        let handoff = handoff.clone();
+        async move {
+            while !std::fs::read_to_string(&fence_log)
+                .is_ok_and(|t| t.contains("tenant fence fired"))
+            {
+                // timing-guard: poll the holder log for its fence (the hand-off cut-over)
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            handoff.store(true, AtomicOrdering::SeqCst);
+        }
+    });
     stack.server(HOLDER).orch.signal("-TERM");
     let (code, ()) = tokio::join!(
         stack.server_mut(HOLDER).orch.exit_code(),
@@ -1234,7 +1277,16 @@ async fn p6_c_clean_handoff_mid_session() {
             .channel
             .expect_close_1001(Some(ROUTED_HOLDER_CHANGED)),
     );
-    assert_eq!(code, Some(0), "clean hand-off exit");
+    // 0, or FENCE_OVERRAN_EXIT when a stall made a self-fence step overrun
+    // its budget (the designed response; seen under STALL=1).
+    assert!(
+        code == Some(0) || code == Some(intentd_server::FENCE_OVERRAN_EXIT),
+        "clean hand-off exit: {code:?}"
+    );
+    tokio::time::timeout(wait(), fence_watch)
+        .await
+        .expect("the holder logged its fence")
+        .unwrap();
     let new_holder = stack.wait_for_new_holder().await;
     // Let both loops reach the new holder a few times.
     // timing-guard: keep the loops running past the takeover
@@ -1294,7 +1346,7 @@ async fn p6_c_clean_handoff_mid_session() {
     }
     assert!(
         unknown_after.is_empty(),
-        "no outcome-unknown for calls started after the hand-off began: {unknown_after:?}"
+        "no outcome-unknown for calls started after the holder's fence: {unknown_after:?}"
     );
     assert_eq!(marker_lines(&marker), 1, "the in-flight call ran once");
 
@@ -1325,10 +1377,24 @@ async fn p6_c_clean_handoff_mid_session() {
     .await;
     let missing = assert_ordered_no_gap(survivor, &u_s.note_event_ids(), &log, &u_s.lost);
 
+    // The call in flight when the hand-off began: the stopping holder
+    // answers holder-changed / outcome unknown (#4558), never a bare
+    // -32603, and it ran once.
+    let inflight_reply = inflight_client
+        .clone()
+        .expect("the in-flight call's client got a reply");
+    let data = error_data(&inflight_reply, "in-flight call at hand-off").clone();
+    assert_eq!(inflight_reply["error"]["code"], -32603, "{inflight_reply}");
+    assert_eq!(data["code"], HOLDER_CHANGED, "{inflight_reply}");
+    assert_eq!(data["outcome"], "unknown", "{inflight_reply}");
+    assert_eq!(data["retryable"], false, "{inflight_reply}");
+    assert_eq!(marker_lines(&marker), 1, "the in-flight call ran once");
+
     report(
         "p6_c_clean_handoff_mid_session",
         &json!({
             "newHolder": new_holder,
+            "holderExit": code,
             "inflightStartedBeforeHandoff": inflight_client,
             "loops": outcomes,
             "missingWithEventsLost": missing,
