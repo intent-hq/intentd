@@ -1,0 +1,5 @@
+.studio-content { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.studio-sidebar { display: grid; align-content: start; gap: .25rem; height: 100%; overflow: auto; padding: 3rem .75rem 1rem; }
+.studio-sidebar button { text-align: left; padding: .6rem; overflow-wrap: anywhere; cursor: pointer; -webkit-app-region: no-drag; }
+.studio-sidebar button:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
+.studio-agent { font-size: .8rem; }

@@ -12,8 +12,8 @@
 //! 8. `<workspace>/.intent/skills` (p8, app-owned)
 //!
 //! Below every tier: enabled plugins' skills, then the skills intentd ships
-//! (the `intent-app` kit, written to `<user dir>/bundled-skills/` only while
-//! `labs.intentApps` is on, and removed while it is off).
+//! under `bundled-skills/`. The view authoring kit is independent of the
+//! `labs.intentApps` switch, which controls only the app kit.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -652,6 +652,14 @@ fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>
         );
     }
 
+    if let Some(root) = &bundled_root {
+        add_view_skill(
+            root,
+            &mut discovered_by_name,
+            &mut observed_paths,
+            &mut scan_state,
+        );
+    }
     match bundled_root {
         Some(root) if intent_apps => add_bundled_skills(
             &root,
@@ -964,6 +972,58 @@ fn add_bundled_skills(
     if let Err(e) = write_bundled_skill(&dir) {
         tracing::warn!(dir = %dir.display(), error = %e, "could not write the bundled intent-app skill");
     }
+    register_bundle(&dir, discovered_by_name, observed_paths, scan_state);
+}
+
+fn add_view_skill(
+    root: &Path,
+    discovered_by_name: &mut BTreeMap<String, DiscoveredSkill>,
+    observed_paths: &mut HashSet<PathBuf>,
+    scan_state: &mut ScanState,
+) {
+    use sha2::{Digest, Sha256};
+    macro_rules! asset {
+        ($path:literal) => {
+            (
+                $path,
+                include_bytes!(concat!("../resources/intent-view/", $path)).as_slice(),
+            )
+        };
+    }
+    let files = [
+        asset!("SKILL.md"),
+        asset!("build.mjs"),
+        asset!("home/intent-view.json"),
+        asset!("home/view.css"),
+        asset!("home/view.js"),
+        asset!("shell/BenchAgentNavigation.svelte"),
+        asset!("shell/BenchShell.svelte"),
+        asset!("shell/FrameBenchSidebar.svelte"),
+        asset!("shell/intent-view.json"),
+        asset!("shell/shell.css"),
+    ];
+    let mut hash = Sha256::new();
+    for (path, bytes) in files {
+        hash.update(path.as_bytes());
+        hash.update([0]);
+        hash.update(bytes);
+        hash.update([0]);
+    }
+    let dir = root.join("intent-view");
+    let version = format!("{:x}", hash.finalize());
+    if let Err(e) = write_bundle(&dir, &version, || files) {
+        tracing::warn!(dir = %dir.display(), error = %e, "could not write the bundled intent-view skill");
+        return;
+    }
+    register_bundle(&dir, discovered_by_name, observed_paths, scan_state);
+}
+
+fn register_bundle(
+    dir: &Path,
+    discovered_by_name: &mut BTreeMap<String, DiscoveredSkill>,
+    observed_paths: &mut HashSet<PathBuf>,
+    scan_state: &mut ScanState,
+) {
     let file = dir.join(SKILL_FILENAME);
     observed_paths.insert(file.clone());
     let Some(parsed) = parse_skill_file(&file, scan_state) else {
@@ -1002,6 +1062,14 @@ fn remove_bundled_skill(root: &Path) {
 /// reader never sees half a kit.
 fn write_bundled_skill(dir: &Path) -> std::io::Result<()> {
     let version = intent_acp::intent_app_kit::skill_version();
+    write_bundle(dir, &version, intent_acp::intent_app_kit::skill_files)
+}
+
+fn write_bundle<B: AsRef<[u8]>, I: IntoIterator<Item = (&'static str, B)>>(
+    dir: &Path,
+    version: &str,
+    files: impl FnOnce() -> I,
+) -> std::io::Result<()> {
     let current = |dir: &Path| {
         std::fs::read_to_string(dir.join(BUNDLED_VERSION_FILE)).is_ok_and(|v| v == version)
     };
@@ -1020,18 +1088,18 @@ fn write_bundled_skill(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(parent)?;
     let staging = parent.join(format!(
         ".{}.tmp-{}",
-        intent_acp::intent_app_kit::SKILL_NAME,
+        dir.file_name().unwrap_or_default().to_string_lossy(),
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&staging);
-    for (path, bytes) in intent_acp::intent_app_kit::skill_files() {
+    for (path, bytes) in files() {
         let file = staging.join(path);
         if let Some(folder) = file.parent() {
             std::fs::create_dir_all(folder)?;
         }
         std::fs::write(file, bytes)?;
     }
-    std::fs::write(staging.join(BUNDLED_VERSION_FILE), &version)?;
+    std::fs::write(staging.join(BUNDLED_VERSION_FILE), version)?;
     match std::fs::remove_dir_all(dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             let _ = std::fs::remove_dir_all(&staging);
@@ -1934,6 +2002,27 @@ mod tests {
         assert!(catalog.contains("<available_skills>"), "{catalog}");
         assert!(catalog.contains("<name>mine</name>"), "{catalog}");
         assert!(machine_catalog(&[]).is_empty());
+    }
+
+    #[test]
+    fn view_authoring_survives_disabling_intent_apps() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut found = BTreeMap::new();
+        let mut observed = HashSet::new();
+        let mut state = ScanState::default();
+        add_view_skill(root, &mut found, &mut observed, &mut state);
+        remove_bundled_skill(root);
+        assert_eq!(found["intent-view"].precedence, 0);
+        let dir = root.join("intent-view");
+        for file in [
+            "SKILL.md",
+            "build.mjs",
+            "home/view.js",
+            "shell/FrameBenchSidebar.svelte",
+        ] {
+            assert!(dir.join(file).is_file(), "{file}");
+        }
     }
 
     /// intentd writes the intent-app kit once per kit version and lists it

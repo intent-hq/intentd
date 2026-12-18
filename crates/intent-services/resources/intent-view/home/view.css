@@ -1,0 +1,4 @@
+:root { color-scheme: light dark; font: 16px system-ui; }
+body { padding: 1rem; }
+#app { display: grid; gap: .5rem; margin-top: 1rem; }
+button { font: inherit; text-align: left; padding: .75rem; border-radius: .6rem; cursor: pointer; overflow-wrap: anywhere; }

@@ -24,6 +24,8 @@ and keep headings unique and descriptive. -->
 
 ## Experimental downloadable desktop views
 
+When someone wants to write a custom view, use the bundled `intent-view` skill when available. It includes a sandboxed desktop Home starter, a full-access desktop and web shell starter, and a ZIP builder. No example repository is required. Older versions may differ.
+
 A README link such as `intent://install-view?repo=intent-hq/intent-bench` opens the desktop release review in Advanced → Labs. Enable Show custom views if needed. Review the repository and permissions before installing. If the reader blocks the link, paste the repository URL into Labs.
 
 Keep several full-access views installed and approve each separately. On desktop, switch windows’ views from the View menu. View menu labels follow the installed manifest name. Remove a view in Labs. If its code has run, save your work and choose Restart Now or restart later to fully unload it. On web, reload each open tab after removal. Older versions may differ.
