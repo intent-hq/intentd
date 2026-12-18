@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.504] - 2026-12-18
+
+### 🐛 Bug Fixes
+
+- *(server)* Per-method forward deadlines and direct-disconnect parity for forwarded calls ([#4562](https://github.com/intent-hq/intentd/pull/4562))
+- Enforce exact SDK Claude CLI minimum and tear down failed spawn children ([#4566](https://github.com/intent-hq/intentd/pull/4566))
+
+
 ## [0.11.503] - 2026-12-18
 
 ### 🐛 Bug Fixes
