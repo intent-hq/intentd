@@ -62,21 +62,21 @@ use tokio_tungstenite::WebSocketStream;
 
 use super::*;
 
-const ROUTER_DOMAIN: &str = "intent.test";
-const TENANT_HOST: &str = "default.intent.test";
+pub(super) const ROUTER_DOMAIN: &str = "intent.test";
+pub(super) const TENANT_HOST: &str = "default.intent.test";
 const SECRETS_KEY_B64: &str = "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo=";
 const SECRETS_KEY_ID: &str = "test";
-const CLAIMED_LOG: &str = "the replica claimed the tenant: serving it as its owner";
-const OWNER_LISTENER_LOG: &str = "serving the default tenant's clients";
-const NATS_CONNECTED: &str = "NATS connected";
-const NATS_DISCONNECTED: &str = "NATS disconnected";
+pub(super) const CLAIMED_LOG: &str = "the replica claimed the tenant: serving it as its owner";
+pub(super) const OWNER_LISTENER_LOG: &str = "serving the default tenant's clients";
+pub(super) const NATS_CONNECTED: &str = "NATS connected";
+pub(super) const NATS_DISCONNECTED: &str = "NATS disconnected";
 const WATCHED_EVENTS: &[&str] = &["note:*", "discussion:*"];
 
 /// Locate the compiled `intentd-router` binary: `INTENTD_ROUTER_BIN` if set,
 /// otherwise sibling of `CARGO_BIN_EXE_intentd-server`, otherwise the
 /// workspace `target/debug/intentd-router`.
 #[track_caller]
-fn router_bin() -> PathBuf {
+pub(super) fn router_bin() -> PathBuf {
     if let Ok(explicit) = std::env::var("INTENTD_ROUTER_BIN") {
         let p = PathBuf::from(explicit);
         assert!(
@@ -109,7 +109,7 @@ fn router_bin() -> PathBuf {
 
 /// Parse `internal_port=Some(<PORT>)` from `intentd-server`'s
 /// `multi-tenant client listener started` log line.
-fn parse_internal_port(log_text: &str) -> Option<u16> {
+pub(super) fn parse_internal_port(log_text: &str) -> Option<u16> {
     let line = log_text
         .lines()
         .find(|l| l.contains("multi-tenant client listener started"))?;
@@ -132,7 +132,7 @@ fn parse_internal_port(log_text: &str) -> Option<u16> {
 /// The tap counts every incoming TCP connection so tests can assert that:
 /// 1. Traffic reached the live holder's advertised address over mTLS.
 /// 2. Zero connections reach a stopped holder's address after it stops.
-struct CountingTcpTap {
+pub(super) struct CountingTcpTap {
     port: u16,
     accepted: Arc<AtomicUsize>,
     target_tx: tokio::sync::watch::Sender<Option<u16>>,
@@ -141,7 +141,7 @@ struct CountingTcpTap {
 }
 
 impl CountingTcpTap {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("bind tcp tap");
@@ -195,19 +195,19 @@ impl CountingTcpTap {
         }
     }
 
-    fn set_target_port(&self, target_port: u16) {
+    pub(super) fn set_target_port(&self, target_port: u16) {
         let _ = self.target_tx.send(Some(target_port));
     }
 
-    fn addr(&self) -> String {
+    pub(super) fn addr(&self) -> String {
         format!("127.0.0.1:{}", self.port)
     }
 
-    fn accepted_count(&self) -> usize {
+    pub(super) fn accepted_count(&self) -> usize {
         self.accepted.load(Ordering::SeqCst)
     }
 
-    async fn stop(mut self) {
+    pub(super) async fn stop(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -216,15 +216,26 @@ impl CountingTcpTap {
 }
 
 /// One real `intentd-router` binary process configured with real internal mTLS.
-struct RouterProc {
+pub(super) struct RouterProc {
     name: String,
-    port: u16,
-    log: PathBuf,
+    pub(super) port: u16,
+    pub(super) log: PathBuf,
     child: GuardedChild,
 }
 
 impl RouterProc {
     async fn start(url: &str, dir: &Path, name: &str, mtls: &MtlsPaths) -> Self {
+        Self::start_with(url, dir, name, mtls, &[]).await
+    }
+
+    /// [`Self::start`] with `extra` environment (e.g. `INTENTD_ROUTER_MODE`).
+    pub(super) async fn start_with(
+        url: &str,
+        dir: &Path,
+        name: &str,
+        mtls: &MtlsPaths,
+        extra: &[(&str, &str)],
+    ) -> Self {
         let log = dir.join(format!("{name}.log"));
         let out = std::fs::File::create(&log).unwrap();
         let mut command = Command::new(router_bin());
@@ -243,9 +254,13 @@ impl RouterProc {
             .env("NO_COLOR", "1")
             .env_remove("INTENTD_ROUTER_INSECURE")
             .env_remove("INTENTD_ROUTER_INSECURE_INTERNAL")
+            .env_remove("INTENTD_ROUTER_MODE")
             .stdin(Stdio::null())
             .stdout(out.try_clone().unwrap())
             .stderr(out);
+        for (key, value) in extra {
+            command.env(key, value);
+        }
         let child = GuardedChild::spawn(&mut command).expect("start intentd-router");
         let mut proc = Self {
             name: name.to_owned(),
@@ -259,11 +274,11 @@ impl RouterProc {
         proc
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    async fn logged(&self, needle: &str) -> String {
+    pub(super) async fn logged(&self, needle: &str) -> String {
         tokio::time::timeout(wait(), async {
             loop {
                 let text = self.text();
@@ -318,20 +333,42 @@ fn parse_router_port(log_text: &str) -> Option<u16> {
 
 /// Real WSS JSON-RPC client connected through `intentd-router` with TLS
 /// certificate fingerprint verification.
-struct RouterWsClient {
-    name: String,
-    ws: WebSocketStream<TlsStream<TcpStream>>,
-    fingerprint: String,
-    next_id: i64,
-    events: Vec<Value>,
-    lost: Vec<Value>,
+pub(super) struct RouterWsClient {
+    pub(super) name: String,
+    pub(super) ws: WebSocketStream<TlsStream<TcpStream>>,
+    pub(super) fingerprint: String,
+    /// The `clientId` this client sent in `client.hello`.
+    pub(super) client_id: String,
+    pub(super) next_id: i64,
+    pub(super) events: Vec<Value>,
+    pub(super) lost: Vec<Value>,
+    /// Notifications other than `events.event` / `events.lost`, in arrival
+    /// order (channel snapshots and updates).
+    pub(super) other: Vec<Value>,
 }
 
 impl RouterWsClient {
     /// Connect through `intentd-router`, retrying transient `503` / connect
     /// errors while a holder takeover is in progress. If `expected_fp` is
     /// `Some`, asserts that the presented per-tenant TLS certificate matches.
-    async fn connect(name: &str, router_port: u16, token: &str, expected_fp: Option<&str>) -> Self {
+    pub(super) async fn connect(
+        name: &str,
+        router_port: u16,
+        token: &str,
+        expected_fp: Option<&str>,
+    ) -> Self {
+        Self::connect_with(name, router_port, token, expected_fp, json!({})).await
+    }
+
+    /// [`Self::connect`] with `hello` fields merged into `client.hello`
+    /// (e.g. a desktop's `capabilities`).
+    pub(super) async fn connect_with(
+        name: &str,
+        router_port: u16,
+        token: &str,
+        expected_fp: Option<&str>,
+        hello: Value,
+    ) -> Self {
         let (ws, fingerprint) = tokio::time::timeout(wait(), async {
             loop {
                 let Ok((tls, fp)) = try_connect_tls_client(router_port, TENANT_HOST).await else {
@@ -377,32 +414,33 @@ impl RouterWsClient {
             panic!("{name}: timed out connecting through router on port {router_port}")
         });
 
+        let client_id = format!("r4-{name}-{}", uuid::Uuid::new_v4().simple());
         let mut client = Self {
             name: name.to_owned(),
             ws,
             fingerprint,
+            client_id: client_id.clone(),
             next_id: 0,
             events: Vec::new(),
             lost: Vec::new(),
+            other: Vec::new(),
         };
-        client
-            .ok(
-                "client.hello",
-                json!({ "clientId": format!("r4-{name}-{}", uuid::Uuid::new_v4().simple()) }),
-            )
-            .await;
+        let mut params = hello;
+        params["clientId"] = json!(client_id);
+        client.ok("client.hello", params).await;
         client
     }
 
-    fn record_notification(&mut self, frame: &Value) {
+    pub(super) fn record_notification(&mut self, frame: &Value) {
         match frame["method"].as_str() {
             Some("events.event") => self.events.push(frame["params"]["event"].clone()),
             Some("events.lost") => self.lost.push(frame["params"].clone()),
-            _ => {}
+            Some(_) => self.other.push(frame.clone()),
+            None => {}
         }
     }
 
-    async fn read_json(&mut self, what: &str) -> Value {
+    pub(super) async fn read_json(&mut self, what: &str) -> Value {
         let deadline = tokio::time::Instant::now() + wait();
         loop {
             let msg = tokio::time::timeout_at(deadline, self.ws.next())
@@ -424,7 +462,7 @@ impl RouterWsClient {
         }
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Value {
+    pub(super) async fn call(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
         let id = self.next_id;
         let payload =
@@ -444,7 +482,7 @@ impl RouterWsClient {
         }
     }
 
-    async fn ok(&mut self, method: &str, params: Value) -> Value {
+    pub(super) async fn ok(&mut self, method: &str, params: Value) -> Value {
         let reply = self.call(method, params).await;
         assert!(
             reply.get("error").is_none(),
@@ -455,7 +493,7 @@ impl RouterWsClient {
     }
 
     /// Wait for the router to close this WebSocket with `1001 Going Away`.
-    async fn expect_close_1001(&mut self, expected_reason: Option<&str>) {
+    pub(super) async fn expect_close_1001(&mut self, expected_reason: Option<&str>) {
         let deadline = tokio::time::Instant::now() + wait();
         loop {
             let msg = tokio::time::timeout_at(deadline, self.ws.next())
@@ -500,7 +538,7 @@ impl RouterWsClient {
         }
     }
 
-    async fn until(&mut self, what: &str, done: impl Fn(&[Value], &[Value]) -> bool) {
+    pub(super) async fn until(&mut self, what: &str, done: impl Fn(&[Value], &[Value]) -> bool) {
         let deadline = tokio::time::Instant::now() + wait();
         while !done(&self.events, &self.lost) {
             let msg = tokio::time::timeout_at(deadline, self.ws.next())
@@ -534,7 +572,7 @@ impl RouterWsClient {
         }
     }
 
-    async fn saw(&mut self, event_type: &str, pred: impl Fn(&Value) -> bool) -> Value {
+    pub(super) async fn saw(&mut self, event_type: &str, pred: impl Fn(&Value) -> bool) -> Value {
         self.until(event_type, |events, _| {
             events.iter().any(|e| e["type"] == event_type && pred(e))
         })
@@ -546,13 +584,91 @@ impl RouterWsClient {
             .clone()
     }
 
-    fn note_event_ids(&self) -> Vec<String> {
+    pub(super) fn note_event_ids(&self) -> Vec<String> {
         self.events
             .iter()
             .filter(|e| e["type"].as_str().is_some_and(|t| t.starts_with("note:")))
             .filter_map(|e| e["id"].as_str().map(str::to_owned))
             .collect()
     }
+}
+
+/// A fresh, migrated database with one seeded workspace (same as
+/// `nats_events::Pair`): `(database, url, pool, workspace)`.
+pub(super) async fn seeded_database(base: &str) -> (String, String, PgPool, WorkspaceId) {
+    let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+    let (database, db_url) = fresh_database(base, &run).await;
+    let pool = postgres::connect(&db_url, 8)
+        .await
+        .expect("connect test db");
+    postgres::migrate(&pool).await.expect("migrate test db");
+    let store = Store::open_postgres_as_process(
+        pool.clone(),
+        TenantId::new(DEFAULT_TENANT).unwrap(),
+        PostgresOptions::default(),
+        "seed",
+        OrchestratorOnly::for_tests(),
+    )
+    .await
+    .expect("open tenant to seed");
+    let ws = WorkspaceId::new();
+    store
+        .insert_workspace(&fixtures::workspace(&ws))
+        .await
+        .expect("seed workspace");
+    drop(store);
+    (database, db_url, pool, ws)
+}
+
+/// The tenant's owner bearer token, read over `orch`'s local socket
+/// (`server.pairingInfo`).
+pub(super) async fn owner_token(orch: &Orch) -> String {
+    let mut uds = Client::connect("uds-pair", &orch.socket).await;
+    let token = uds.ok("server.pairingInfo", json!({})).await["token"]
+        .as_str()
+        .expect("owner bearer token")
+        .to_owned();
+    drop(uds);
+    token
+}
+
+/// Start one real `intentd-server` behind a [`CountingTcpTap`] advertised as
+/// its `INTENTD_SERVER_INTERNAL_ADDR`, with real internal mTLS and NATS at
+/// `nats_url`, plus `extra` environment. Waits for `serving_log`, the NATS
+/// connection and the `server_process` registration.
+pub(super) async fn start_tapped_server(
+    db_url: &str,
+    dir: &Path,
+    name: &str,
+    mtls: &MtlsPaths,
+    nats_url: &str,
+    extra: &[(&str, &str)],
+    serving_log: &str,
+) -> (Orch, CountingTcpTap) {
+    let tap = CountingTcpTap::start().await;
+    let addr = tap.addr();
+    let cert = mtls.server_cert.to_string_lossy().into_owned();
+    let key = mtls.server_key.to_string_lossy().into_owned();
+    let ca = mtls.ca.to_string_lossy().into_owned();
+    let mut env = vec![
+        (NATS_URL_ENV, nats_url),
+        (PUBLIC_DOMAIN_ENV, ROUTER_DOMAIN),
+        (INTERNAL_BIND_ENV, "127.0.0.1"),
+        (INTERNAL_PORT_ENV, "0"),
+        (INTERNAL_CERT_ENV, cert.as_str()),
+        (INTERNAL_KEY_ENV, key.as_str()),
+        (INTERNAL_CA_ENV, ca.as_str()),
+        (INTERNAL_ADDR_ENV, addr.as_str()),
+    ];
+    env.extend_from_slice(extra);
+    let orch = Orch::start(db_url, dir, name, &env);
+    orch.logged(serving_log).await;
+    orch.logged(NATS_CONNECTED).await;
+    let log = orch.logged("registered in server_process").await;
+    let port = parse_internal_port(&log)
+        .unwrap_or_else(|| panic!("{name}: missing internal_port in log:\n{log}"));
+    tap.set_target_port(port);
+    (orch, tap)
 }
 
 /// Full R4 stack: Postgres DB, NATS + `FaultProxy`, mTLS bundle, holder (`orch-a`)
@@ -581,91 +697,39 @@ impl RouterStack {
         let nats = NatsServer::start().await?;
         let _ = router_bin();
         let proxy = FaultProxy::start(nats.addr()).await;
-        let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
-        let (database, db_url) = fresh_database(&base, &run).await;
-        let pool = postgres::connect(&db_url, 8)
-            .await
-            .expect("connect test db");
-        postgres::migrate(&pool).await.expect("migrate test db");
-
-        // Seed one workspace before starting the servers (same as `nats_events::Pair`).
-        let store = Store::open_postgres_as_process(
-            pool.clone(),
-            TenantId::new(DEFAULT_TENANT).unwrap(),
-            PostgresOptions::default(),
-            "seed",
-            OrchestratorOnly::for_tests(),
-        )
-        .await
-        .expect("open tenant to seed");
-        let ws = WorkspaceId::new();
-        store
-            .insert_workspace(&fixtures::workspace(&ws))
-            .await
-            .expect("seed workspace");
-        drop(store);
+        let (database, db_url, pool, ws) = seeded_database(&base).await;
 
         let dir = tempfile::tempdir().unwrap();
         intentd_test_support::record_test_tempdir(dir.path());
         let mtls = generate_mtls_bundle().write_to(dir.path());
         let nats_url = proxy.url();
 
-        let tap_a = CountingTcpTap::start().await;
-        let addr_a = tap_a.addr();
-        let cert_s = mtls.server_cert.to_string_lossy().into_owned();
-        let key_s = mtls.server_key.to_string_lossy().into_owned();
-        let ca_s = mtls.ca.to_string_lossy().into_owned();
-
-        let mut env_a = vec![
-            (NATS_URL_ENV, nats_url.as_str()),
-            (PUBLIC_DOMAIN_ENV, ROUTER_DOMAIN),
-            (INTERNAL_BIND_ENV, "127.0.0.1"),
-            (INTERNAL_PORT_ENV, "0"),
-            (INTERNAL_CERT_ENV, cert_s.as_str()),
-            (INTERNAL_KEY_ENV, key_s.as_str()),
-            (INTERNAL_CA_ENV, ca_s.as_str()),
-            (INTERNAL_ADDR_ENV, addr_a.as_str()),
-        ];
+        let mut env_a = Vec::new();
         if handoff_on_a {
             env_a.push((HANDOFF_ENV, "1"));
         }
-        let a = Orch::start(&db_url, dir.path(), "orch-a", &env_a);
-        a.logged("serving the tenant").await;
-        a.logged(NATS_CONNECTED).await;
-        let a_log = a.logged("registered in server_process").await;
-        let real_port_a = parse_internal_port(&a_log)
-            .unwrap_or_else(|| panic!("orch-a: missing internal_port in log:\n{a_log}"));
-        tap_a.set_target_port(real_port_a);
+        let (a, tap_a) = start_tapped_server(
+            &db_url,
+            dir.path(),
+            "orch-a",
+            &mtls,
+            &nats_url,
+            &env_a,
+            "serving the tenant",
+        )
+        .await;
+        let (b, tap_b) = start_tapped_server(
+            &db_url,
+            dir.path(),
+            "orch-b",
+            &mtls,
+            &nats_url,
+            &[(REPLICA_ENV, "1"), (CLAIM_WAIT_ENV, "0")],
+            "serving the tenant as a replica",
+        )
+        .await;
 
-        let tap_b = CountingTcpTap::start().await;
-        let addr_b = tap_b.addr();
-        let env_b = vec![
-            (REPLICA_ENV, "1"),
-            (CLAIM_WAIT_ENV, "0"),
-            (NATS_URL_ENV, nats_url.as_str()),
-            (PUBLIC_DOMAIN_ENV, ROUTER_DOMAIN),
-            (INTERNAL_BIND_ENV, "127.0.0.1"),
-            (INTERNAL_PORT_ENV, "0"),
-            (INTERNAL_CERT_ENV, cert_s.as_str()),
-            (INTERNAL_KEY_ENV, key_s.as_str()),
-            (INTERNAL_CA_ENV, ca_s.as_str()),
-            (INTERNAL_ADDR_ENV, addr_b.as_str()),
-        ];
-        let b = Orch::start(&db_url, dir.path(), "orch-b", &env_b);
-        b.logged("serving the tenant as a replica").await;
-        b.logged(NATS_CONNECTED).await;
-        let b_log = b.logged("registered in server_process").await;
-        let real_port_b = parse_internal_port(&b_log)
-            .unwrap_or_else(|| panic!("orch-b: missing internal_port in log:\n{b_log}"));
-        tap_b.set_target_port(real_port_b);
-
-        // Fetch the tenant's owner bearer token via UDS `server.pairingInfo`.
-        let mut uds_a = Client::connect("uds-a-pair", &a.socket).await;
-        let token = uds_a.ok("server.pairingInfo", json!({})).await["token"]
-            .as_str()
-            .expect("owner bearer token")
-            .to_owned();
-        drop(uds_a);
+        let token = owner_token(&a).await;
 
         let router = RouterProc::start(&db_url, dir.path(), "router-1", &mtls).await;
 
