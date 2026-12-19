@@ -957,6 +957,10 @@ impl PtyHost {
             .and_then(|bound| tokio::time::Instant::now().checked_add(bound));
         tail.collect_until(output_ended(&session.fanout), deadline)
             .await;
+        // macOS can reach EOF while the watcher still holds the slave; let
+        // it release before reporting the exit.
+        tail.collect_until(exit_watch_done(&session), deadline)
+            .await;
         tail.drain();
         ExitTail {
             exit: Some(exit),
@@ -1302,29 +1306,26 @@ impl PtyHost {
 }
 
 /// Whether the PTY master has unread output pending in the kernel queue
-/// (POLLIN with a zero timeout). `false` once the reader has drained
-/// everything, or when the master is already torn down. A poll error is
+/// (`FIONREAD > 0`). `false` once the reader has reached EOF or drained
+/// everything, or when the master is already torn down. `POLLIN` is not
+/// used: macOS reports it at EOF with zero bytes queued. An ioctl error is
 /// reported as *pending*: prematurely declaring "drained" would close the
 /// held slave and could discard queued output (the exact loss this guards
 /// against), while over-reporting only costs up to `DRAIN_GRACE`.
 #[cfg(unix)]
 fn master_pending(session: &PtySession) -> bool {
-    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
-    use std::os::fd::BorrowedFd;
-
+    if session.fanout.lock().unwrap().eof {
+        return false;
+    }
     let guard = session.master.lock().unwrap();
     let Some(fd) = guard.as_ref().and_then(|m| m.as_raw_fd()) else {
         return false;
     };
-    // SAFETY: `guard` keeps the master (and thus `fd`) alive for the borrow.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    let mut fds = [PollFd::new(borrowed, PollFlags::POLLIN)];
-    match poll(&mut fds, PollTimeout::ZERO) {
-        Ok(_) => fds[0]
-            .revents()
-            .is_some_and(|r| r.contains(PollFlags::POLLIN)),
-        Err(_) => true,
-    }
+    let mut avail: nix::libc::c_int = 0;
+    // SAFETY: `guard` keeps the master (and thus `fd`) open for the call;
+    // FIONREAD writes one `c_int` into `avail`.
+    let rc = unsafe { nix::libc::ioctl(fd, nix::libc::FIONREAD, &raw mut avail) };
+    rc != 0 || avail > 0
 }
 
 #[cfg(not(unix))]
@@ -1406,6 +1407,19 @@ async fn output_ended(fanout: &Mutex<Fanout>) {
     tokio::pin!(notified);
     notified.as_mut().enable();
     if !fanout.lock().unwrap().eof {
+        notified.await;
+    }
+}
+
+/// Resolve once the exit watcher has finished (and released the slave).
+async fn exit_watch_done(session: &PtySession) {
+    loop {
+        let notified = session.exit_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !session.exit_watch_active.load(Ordering::Acquire) {
+            return;
+        }
         notified.await;
     }
 }
@@ -2244,6 +2258,33 @@ mod tests {
         ));
         host.kill(id).await;
         assert_eq!(host.count(), 0);
+    }
+
+    /// Once the reader has drained the master to EOF, nothing is pending:
+    /// EOF readiness (POLLIN/POLLHUP with zero queued bytes) is not output.
+    /// The slave is already released when `wait_exit` returns, so the
+    /// watcher did not sit out `DRAIN_GRACE` (macOS POLLIN at EOF).
+    #[tokio::test]
+    async fn master_pending_is_false_once_output_drained() {
+        let host = PtyHost::new();
+        let mut spec = SpawnSpec::new("s", "sh");
+        spec.args = vec!["-c".into(), "printf drained; exit 3".into()];
+        let id = host.spawn(spec).unwrap();
+        let tail = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            host.wait_exit(id, ExitWait::SCRIPT, None),
+        )
+        .await
+        .expect("wait_exit settled");
+        assert_eq!(tail.exit.expect("exit latched").exit_code, 3);
+        assert!(host.output_eof(id).unwrap());
+        let session = host.get(id).unwrap();
+        assert!(!master_pending(&session), "EOF is not pending output");
+        assert!(
+            !host.slave_held(id),
+            "slave released when wait_exit returns"
+        );
+        host.kill(id).await;
     }
 
     /// Stand-in for a child that was reaped out of band: every `waitpid`
