@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.509] - 2026-12-19
+
+### 🧪 Testing
+
+- *(forward)* Add per-connection state golden, source lint, and parity suite ([#4577](https://github.com/intent-hq/intentd/pull/4577))
+
+
 ## [0.11.508] - 2026-12-19
 
 ### 🚀 Features
