@@ -16,11 +16,12 @@
 //!   `data` when the message carries no kind. So every Claude rendering is also
 //!   checked text-only; wordings the classifier only catches through the
 //!   errorKind marker are pinned as `textOnlyKnownGap`.
-//! - codex-acp raises a JSON-RPC prompt error only for the kinds the corpus
-//!   lists in `raisedAsRpcError` (usageLimitExceeded). The other codex kind
-//!   cases, including rateLimitExceeded and HTTP 429, are the typed-failure
-//!   shape intentd does not receive today; they stream as agent text, which
-//!   no classifier sees.
+//! - codex-acp raises a `-32003` `QuotaExceededError` JSON-RPC prompt error
+//!   only for the kinds the corpus lists in `raisedAsRpcError`
+//!   (`usageLimitExceeded` and the three spend-limit kinds). The other codex
+//!   kind cases, including rateLimitExceeded and HTTP 429, are the
+//!   typed-failure shape intentd does not receive today; they stream as agent
+//!   text, which no classifier sees.
 
 use intent_acp::{
     is_quota_exceeded, is_transient_provider_fetch_failure, is_transient_upstream_disconnect,

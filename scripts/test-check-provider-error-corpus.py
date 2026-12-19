@@ -90,10 +90,22 @@ def sdk_types(prefixes, union=SDK_TYPES):
 
 
 CODEX_INDEX_JS = '''
+function isQuotaExceeded(info) {
+  return info === "usageLimitExceeded" || info === "apiKeySpendLimitExceeded" || info === "projectSpendLimitExceeded" || info === "organizationSpendLimitExceeded";
+}
+var QuotaExceededError = class extends RequestError {
+  constructor(message, quota, meta3) {
+    super(-32003, readableServiceErrorMessage(message), meta3 ? { ...quota, _meta: meta3 } : quota);
+    this.quota = quota;
+  }
+};
 var STRING_CODEX_ERROR_CATEGORIES = {
   contextWindowExceeded: "context_exhausted",
   sessionBudgetExceeded: "budget_exhausted",
   usageLimitExceeded: "quota_exhausted",
+  apiKeySpendLimitExceeded: "quota_exhausted",
+  projectSpendLimitExceeded: "quota_exhausted",
+  organizationSpendLimitExceeded: "quota_exhausted",
   rateLimitExceeded: "rate_limited",
   flexUnavailable: "provider_error",
   serverOverloaded: "overloaded",
@@ -115,12 +127,12 @@ var STRUCTURED_CODEX_ERROR_CATEGORIES = {
   activeTurnNotSteerable: "provider_error"
 };
 var CodexEventHandler = class {
+  quotaError(error62, meta3) {
+    const data = this.accountQuota?.exceededData(error62.codexErrorInfo, this.sessionState.currentModelId);
+    return new QuotaExceededError(error62.message, data, meta3);
+  }
   async createErrorEvent(params) {
-    if (error62 === "usageLimitExceeded") {
-      this.failure = RequestError.internalError(
-        this.createTurnErrorData(params.error)
-      );
-    }
+    if (isQuotaExceeded(error62)) this.failure = this.quotaError(params.error);
   }
 };
 '''
@@ -201,13 +213,28 @@ class CheckProviderErrorCorpus(unittest.TestCase):
 
     def test_codex_raising_another_kind_fails(self):
         codex = CODEX_INDEX_JS.replace(
+            'info === "organizationSpendLimitExceeded";',
+            'info === "organizationSpendLimitExceeded" || info === "rateLimitExceeded";')
+        problems = run_check(codex=codex)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(
+            "['apiKeySpendLimitExceeded', 'organizationSpendLimitExceeded', "
+            "'projectSpendLimitExceeded', 'rateLimitExceeded', 'usageLimitExceeded']",
+            problems[0])
+
+    def test_codex_raising_internal_error_kind_also_fails(self):
+        codex = CODEX_INDEX_JS.replace(
             "var CodexEventHandler = class {",
             "var CodexEventHandler = class {\n  f() {\n"
             '    if (error62 === "rateLimitExceeded") {\n'
             "      this.failure = RequestError.internalError(data);\n    }\n  }")
         problems = run_check(codex=codex)
         self.assertEqual(len(problems), 1, problems)
-        self.assertIn("['rateLimitExceeded', 'usageLimitExceeded']", problems[0])
+        self.assertIn("'rateLimitExceeded'", problems[0])
+
+    def test_codex_changing_quota_error_code_refuses(self):
+        with self.assertRaises(check_corpus.Refusal):
+            run_check(codex=CODEX_INDEX_JS.replace("super(-32003,", "super(-32009,"))
 
     def test_network_failure_is_its_own_exit(self):
         self.assertTrue(issubclass(check_corpus.NetworkFailure, check_corpus.Refusal))
@@ -232,7 +259,7 @@ class CheckProviderErrorCorpus(unittest.TestCase):
         with self.assertRaises(check_corpus.Refusal):
             check_corpus.claude_usage_limit_prefixes(SDK_TYPES)
         with self.assertRaises(check_corpus.Refusal):
-            run_check(codex=CODEX_INDEX_JS.replace("error62 ===", "error62 !=="))
+            run_check(codex=CODEX_INDEX_JS.replace("this.failure = this.quotaError(", "this.other = ("))
         with self.assertRaises(check_corpus.Refusal):
             run_check(codex="var STRING_CODEX_ERROR_CATEGORIES = {};")
 
