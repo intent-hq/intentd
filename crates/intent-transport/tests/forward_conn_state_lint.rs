@@ -88,6 +88,7 @@ const REGISTERED_READERS: &[(&str, &str)] = &[
         "process_captured_frame",
     ),
     ("crates/intent-transport/src/conn.rs", "spawn_forwarder"),
+    ("crates/intent-transport/src/conn/recovery.rs", "allowed"),
     ("crates/intent-transport/src/context.rs", "capture"),
     ("crates/intent-transport/src/host.rs", "open_in_editor"),
     (
@@ -220,13 +221,15 @@ fn scan_file_readers(rel_path: &str, src: &str) -> Vec<ReaderHit> {
             && tokens[i + 2].text == "("
         {
             Some(".bound_client_id()".to_owned())
-        } else if i + 3 < tokens.len()
-            && tokens[i].text == "desktop"
-            && tokens[i + 1].text == "::"
-            && tokens[i + 2].text == "current_connection"
-            && tokens[i + 3].text == "("
+        } else if i + 1 < tokens.len()
+            && matches!(
+                tokens[i].text.as_str(),
+                "current_connection" | "event_visible"
+            )
+            && tokens[i + 1].text == "("
+            && (i == 0 || !matches!(tokens[i - 1].text.as_str(), "fn" | "."))
         {
-            Some("desktop::current_connection()".to_owned())
+            Some(format!("desktop::{}()", tokens[i].text))
         } else if in_transport
             && i + 2 < tokens.len()
             && tokens[i].text == "subs"
@@ -412,10 +415,27 @@ fn literals_in_lines(literals: &[Literal], start_line: usize, end_line: usize) -
         .collect()
 }
 
-/// Classify a statement inside `process_captured_frame` (or inside its main
-/// `if let Some(value) = &parsed` block) that reads per-connection state.
-/// Returns `Ok(())` when the branch is a registered connection-state handler,
-/// or `Err(description)` for any new unrecognized handler/statement.
+/// Find the `{ ... }` body brace indices of a compound statement starting at `start`.
+fn stmt_body_braces(tokens: &[Token], start: usize, end: usize) -> Option<(usize, usize)> {
+    let mut brace = start;
+    while brace < end && tokens[brace].text != "{" {
+        brace += 1;
+    }
+    if brace < end {
+        let close = matching_close(tokens, brace)?;
+        if close < end {
+            return Some((brace, close));
+        }
+    }
+    None
+}
+
+/// Classify a statement inside `process_captured_frame` (descending into
+/// `if let Some(value) = &parsed`, `if let Some(server_info) = server_pairing_info`,
+/// and the `api.is_replica()` forwarding block so every individual handler/sub-branch
+/// that reads per-connection state is audited).
+/// Returns `Ok(())` when every branch is a registered connection-state handler,
+/// or `Err(descriptions)` for any new unrecognized handler/statement.
 fn check_process_captured_frame_src(src: &str) -> Result<(), Vec<String>> {
     let lexed = lex(src);
     let blanked = blank_cfg_test_items(&lexed.blanked);
@@ -439,9 +459,14 @@ fn check_process_captured_frame_src(src: &str) -> Result<(), Vec<String>> {
             || header.contains("subs . app . forwarded_in_tx")
             || header.contains("subs . app . bound")
             || header.contains("app_conn :: is_attach")
-            || header.contains("api . is_replica")
-            || (header.contains("method ==") && lits.iter().any(|s| s == "app.session.open"))
-            || header.contains("server_pairing_info")
+            || header.contains("channel || is_workers_sub")
+            || header.contains("ForwardStreamKind :: from_open_method")
+            || (header.contains("method ==")
+                && lits
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "app.session.open" | "remoteLinkTraffic.stop")))
+            || header.contains("let req = build_forward_req")
+            || header.contains("pairing :: classify_self")
             || header.contains("browser :: classify")
             || header.contains("client :: classify")
             || header.contains("backends :: classify")
@@ -462,22 +487,24 @@ fn check_process_captured_frame_src(src: &str) -> Result<(), Vec<String>> {
         }
     };
 
-    for (start, end) in block_statements(&tokens, pcf.body_open, pcf.body_close) {
+    let descend_headers = [
+        "if let Some ( value ) = & parsed",
+        "if let Some ( server_info ) = server_pairing_info",
+        "if ! method . is_empty ( ) && api . is_replica ( )",
+        "if decision == crate :: replica_gate :: ReplicaDecision :: Forward",
+        "if let Some ( conn_fwd ) = subs . forward . clone ( )",
+    ];
+
+    let mut worklist = block_statements(&tokens, pcf.body_open, pcf.body_close);
+    let mut idx = 0;
+    while idx < worklist.len() {
+        let (start, end) = worklist[idx];
+        idx += 1;
         let (header, _, _) = stmt_header_text(&tokens, start, end);
-        if header == "if let Some ( value ) = & parsed" {
-            // Descend into the `if let Some(value) = &parsed { ... }` block so
-            // every individual fast-path branch is audited.
-            let mut brace = start;
-            while brace < end && tokens[brace].text != "{" {
-                brace += 1;
-            }
-            if brace < end {
-                if let Some(close) = matching_close(&tokens, brace) {
-                    for (sub_start, sub_end) in block_statements(&tokens, brace, close) {
-                        check_stmt(sub_start, sub_end, &mut errors);
-                    }
-                    continue;
-                }
+        if descend_headers.contains(&header.as_str()) {
+            if let Some((brace, close)) = stmt_body_braces(&tokens, start, end) {
+                worklist.extend(block_statements(&tokens, brace, close));
+                continue;
             }
         }
         check_stmt(start, end, &mut errors);
@@ -716,6 +743,16 @@ fn every_conn_state_classifier_method_is_listed_in_golden() {
         |s| s.starts_with("pairing."),
     ));
     discovered.extend(extract(
+        "crates/intent-transport/src/events.rs",
+        "classify",
+        |s| s.starts_with("events."),
+    ));
+    discovered.extend(extract(
+        "crates/intent-transport/src/agent_workers.rs",
+        "classify",
+        |s| s.starts_with("agent.workers."),
+    ));
+    discovered.extend(extract(
         "crates/intent-transport/src/forward.rs",
         "from_open_method",
         |s| s.contains('.') && !s.contains(' '),
@@ -737,11 +774,7 @@ fn every_conn_state_classifier_method_is_listed_in_golden() {
     discovered.extend(sub_channels);
 
     for extra in [
-        "agent.workers.subscribe",
         "app.session.open",
-        "events.fence",
-        "events.subscribe",
-        "events.unsubscribe",
         "host.openInEditor",
         "remoteLinkTraffic.stop",
     ] {
@@ -776,17 +809,55 @@ fn rejects_new_handler_reading_hello_or_bound_client_id() {
     assert_eq!(hits[0].what, ".bound_client_id()");
 
     let desktop_fn_src = r"
+        use intent_core::desktop::{current_connection, event_visible};
         async fn handle_screen() {
             let _conn = intent_core::desktop::current_connection();
+        }
+        async fn handle_unqualified() {
+            let _conn = current_connection();
+        }
+        async fn handle_filter(ev: &Event) -> bool {
+            event_visible(ev)
         }
     ";
     let hits = scan_file_readers("crates/intent-services/src/screen.rs", desktop_fn_src);
     assert_eq!(
         hits.len(),
-        1,
-        "expected desktop::current_connection hit: {hits:?}"
+        3,
+        "expected qualified/unqualified current_connection and event_visible hits: {hits:?}"
     );
     assert_eq!(hits[0].fn_name, "handle_screen");
+    assert_eq!(hits[1].fn_name, "handle_unqualified");
+    assert_eq!(hits[2].fn_name, "handle_filter");
+
+    let new_branch_inside_replica = r#"
+        async fn process_captured_frame() {
+            if let Some(value) = &parsed {
+                if !method.is_empty() && api.is_replica() {
+                    if decision == crate::replica_gate::ReplicaDecision::Forward {
+                        if let Some(conn_fwd) = subs.forward.clone() {
+                            if method == "widget.customForward" {
+                                let _h = subs.hello.as_ref();
+                            }
+                        }
+                    }
+                }
+                if let Some(server_info) = server_pairing_info {
+                    if let Some(req) = widget::classify_pairing(value) {
+                        let _p = &subs.pairing;
+                    }
+                }
+            }
+        }
+    "#;
+    let err = check_process_captured_frame_src(new_branch_inside_replica).expect_err(
+        "unregistered branches inside api.is_replica() and server_pairing_info must fail",
+    );
+    assert_eq!(
+        err.len(),
+        2,
+        "expected both nested unregistered branches to be caught: {err:?}"
+    );
 
     let new_branch_hello = r"
         async fn process_captured_frame() {

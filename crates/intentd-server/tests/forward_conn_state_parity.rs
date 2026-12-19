@@ -26,8 +26,9 @@ use std::time::Duration;
 use futures_util::{SinkExt as _, StreamExt as _};
 use intent_app::tenant::ClientConnections;
 use intent_core::tenant_fence::TenantFence;
-use intent_core::{AgentId, BoxFuture, ClientId, NoteId, WorkspaceId};
+use intent_core::{ActorType, AgentId, BoxFuture, ClientId, EventActor, NoteId, WorkspaceId};
 use intent_services::{EventBus, Services};
+use intent_store::NewEvent;
 use intent_transport::forward_conn_state::{ForwardTreatment, CONN_STATE_METHODS};
 use intent_transport::{
     ClusterReverseBridge, LocalDesktopEntry, PrimaryReverseRegistry, RemoteDesktopEntry,
@@ -1041,28 +1042,185 @@ async fn forward_conn_state_parity_all_methods() {
         }
 
         // Event queries & event search filter `desktop:*` rows by
-        // `desktop::current_connection()`.
-        for (method, params) in [
-            (
-                "event.agentActivity",
-                json!({ "workspaceId": h.ws_id, "minutesAgo": 30 }),
-            ),
-            ("event.query", json!({ "workspaceId": h.ws_id })),
-            (
-                "event.workspaceSummary",
-                json!({ "workspaceId": h.ws_id, "minutesAgo": 60 }),
-            ),
-            (
-                "search.events",
-                json!({ "workspaceId": h.ws_id, "query": "desktop" }),
-            ),
+        // `desktop::current_connection()`. `desktop.setPermission` above
+        // already persisted one connection-scoped `desktop:permission_changed`
+        // event per connection; verify `event.query` isolates each epoch, then
+        // seed one `ActorType::Agent` `desktop:parity_probe` event per epoch so
+        // `event.agentActivity`, `event.workspaceSummary`, and `search.events`
+        // each prove `ForwardEnvelope.desktop` filtering directly.
+        let id = h.next_id();
+        let eq_params = json!({
+            "workspaceId": h.ws_id,
+            "eventType": "desktop:permission-changed"
+        });
+        let d_eq = rpc_call(&mut direct, id, "event.query", eq_params.clone()).await;
+        let f_eq = rpc_call(&mut replica, id, "event.query", eq_params).await;
+        assert_ok_both("event.query", &d_eq, &f_eq);
+        let d_rows = d_eq["result"].as_array().expect("direct event.query array");
+        let f_rows = f_eq["result"]
+            .as_array()
+            .expect("replica event.query array");
+        assert_eq!(
+            d_rows.len(),
+            1,
+            "direct event.query must see only its own desktop:permission_changed row: {d_eq}"
+        );
+        assert_eq!(
+            f_rows.len(),
+            1,
+            "replica event.query must see only its own desktop:permission_changed row: {f_eq}"
+        );
+        assert_eq!(
+            d_rows[0]["data"]["permission"]["computerId"],
+            json!(direct_client)
+        );
+        assert_eq!(
+            f_rows[0]["data"]["permission"]["computerId"],
+            json!(replica_client)
+        );
+        let direct_epoch = d_rows[0]["metadata"]["desktopConnectionEpoch"]
+            .as_str()
+            .expect("direct desktopConnectionEpoch")
+            .to_owned();
+        let replica_epoch = f_rows[0]["metadata"]["desktopConnectionEpoch"]
+            .as_str()
+            .expect("replica desktopConnectionEpoch")
+            .to_owned();
+        assert_ne!(
+            direct_epoch, replica_epoch,
+            "direct and replica connections must have distinct desktopConnectionEpoch values"
+        );
+        let desktop_principal = d_rows[0]["metadata"]["desktopPrincipalId"]
+            .as_str()
+            .expect("desktopPrincipalId")
+            .to_owned();
+        record("event.query");
+
+        let probe_direct_agent = "parity-desktop-direct-agent";
+        let probe_replica_agent = "parity-desktop-replica-agent";
+        let mut probe_ids = Vec::new();
+        for (agent_id, epoch, side) in [
+            (probe_direct_agent, &direct_epoch, "direct"),
+            (probe_replica_agent, &replica_epoch, "replica"),
         ] {
-            let id = h.next_id();
-            let d = rpc_call(&mut direct, id, method, params.clone()).await;
-            let f = rpc_call(&mut replica, id, method, params).await;
-            assert_ok_both(method, &d, &f);
-            record(method);
+            let ev = h
+                .holder_svc
+                .store()
+                .insert_event(&NewEvent {
+                    workspace_id: h.ws_id.clone(),
+                    timestamp: intent_core::now_iso(),
+                    event_type: "desktop:parity_probe".to_owned(),
+                    actor: EventActor {
+                        actor_type: ActorType::Agent,
+                        id: Some(agent_id.to_owned()),
+                        name: Some(format!("Parity {side}")),
+                        ..Default::default()
+                    },
+                    session_id: None,
+                    correlation_id: None,
+                    parent_event_id: None,
+                    metadata: Some(json!({
+                        "desktopPrincipalId": desktop_principal,
+                        "desktopConnectionEpoch": epoch,
+                    })),
+                    data: json!({
+                        "probe": "parity-desktop-scope",
+                        "side": side,
+                    }),
+                })
+                .await
+                .unwrap();
+            probe_ids.push(ev.id);
         }
+        let direct_probe_id = &probe_ids[0];
+        let replica_probe_id = &probe_ids[1];
+
+        let id = h.next_id();
+        let act_params = json!({ "workspaceId": h.ws_id, "minutesAgo": 30 });
+        let d_act = rpc_call(&mut direct, id, "event.agentActivity", act_params.clone()).await;
+        let f_act = rpc_call(&mut replica, id, "event.agentActivity", act_params).await;
+        assert_ok_both("event.agentActivity", &d_act, &f_act);
+        let d_agents: BTreeSet<&str> = d_act["result"]
+            .as_array()
+            .expect("direct event.agentActivity array")
+            .iter()
+            .filter_map(|a| a["agentId"].as_str())
+            .collect();
+        let f_agents: BTreeSet<&str> = f_act["result"]
+            .as_array()
+            .expect("replica event.agentActivity array")
+            .iter()
+            .filter_map(|a| a["agentId"].as_str())
+            .collect();
+        assert!(
+            d_agents.contains(probe_direct_agent) && !d_agents.contains(probe_replica_agent),
+            "direct event.agentActivity must include direct epoch's desktop event and exclude replica's: {d_act}"
+        );
+        assert!(
+            f_agents.contains(probe_replica_agent) && !f_agents.contains(probe_direct_agent),
+            "replica event.agentActivity must include replica epoch's desktop event and exclude direct's: {f_act}"
+        );
+        record("event.agentActivity");
+
+        let id = h.next_id();
+        let sum_params = json!({ "workspaceId": h.ws_id, "minutesAgo": 60 });
+        let d_sum = rpc_call(
+            &mut direct,
+            id,
+            "event.workspaceSummary",
+            sum_params.clone(),
+        )
+        .await;
+        let f_sum = rpc_call(&mut replica, id, "event.workspaceSummary", sum_params).await;
+        assert_ok_both("event.workspaceSummary", &d_sum, &f_sum);
+        let d_sum_agents: BTreeSet<&str> = d_sum["result"]["activeAgents"]
+            .as_array()
+            .expect("direct activeAgents")
+            .iter()
+            .filter_map(|a| a["agentId"].as_str())
+            .collect();
+        let f_sum_agents: BTreeSet<&str> = f_sum["result"]["activeAgents"]
+            .as_array()
+            .expect("replica activeAgents")
+            .iter()
+            .filter_map(|a| a["agentId"].as_str())
+            .collect();
+        assert!(
+            d_sum_agents.contains(probe_direct_agent)
+                && !d_sum_agents.contains(probe_replica_agent),
+            "direct event.workspaceSummary must include direct epoch's desktop event and exclude replica's: {d_sum}"
+        );
+        assert!(
+            f_sum_agents.contains(probe_replica_agent)
+                && !f_sum_agents.contains(probe_direct_agent),
+            "replica event.workspaceSummary must include replica epoch's desktop event and exclude direct's: {f_sum}"
+        );
+        record("event.workspaceSummary");
+
+        let id = h.next_id();
+        let search_params = json!({ "workspaceId": h.ws_id, "query": "parity-desktop-scope" });
+        let d_srch = rpc_call(&mut direct, id, "search.events", search_params.clone()).await;
+        let f_srch = rpc_call(&mut replica, id, "search.events", search_params).await;
+        assert_ok_both("search.events", &d_srch, &f_srch);
+        let d_matches = d_srch["result"]["matches"]
+            .as_array()
+            .expect("direct search.events matches");
+        let f_matches = f_srch["result"]["matches"]
+            .as_array()
+            .expect("replica search.events matches");
+        assert_eq!(
+            d_matches.len(),
+            1,
+            "direct search.events must return only direct epoch's desktop event: {d_srch}"
+        );
+        assert_eq!(
+            f_matches.len(),
+            1,
+            "replica search.events must return only replica epoch's desktop event: {f_srch}"
+        );
+        assert_eq!(d_matches[0]["eventId"], json!(direct_probe_id));
+        assert_eq!(f_matches[0]["eventId"], json!(replica_probe_id));
+        record("search.events");
     }
 
     // -----------------------------------------------------------------------

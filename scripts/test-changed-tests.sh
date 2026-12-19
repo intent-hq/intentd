@@ -2749,7 +2749,7 @@ real_tree_cases() {
 
   case_name="real map: an intent-services-only src change selects the event-taxonomy golden"
   real_case crates/intent-services/src/lib.rs
-  [[ "$stdout" == *"[test-changed] cargo nextest run -p intent-transport --lib -E '(binary_id(=intent-transport)&test(/^(events::tests::emit_path_taxonomy)::/))'"* ]] ||
+  grep -qE '^\[test-changed\] cargo nextest run -p intent-transport --lib( --test [a-z0-9_]+)* -E .*\(binary_id\(=intent-transport\)&test\(/\^\(events::tests::emit_path_taxonomy\)::/\)\)' <<<"$stdout" ||
     fail "$case_name: plan was"$'\n'"$stdout"
 
   case_name="real tree: editing only session_surface_goldens.rs or context_budget.rs skips services fan-out"
