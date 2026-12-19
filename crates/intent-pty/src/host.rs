@@ -2902,6 +2902,20 @@ mod tests {
         assert!(host.kill(id).await);
     }
 
+    /// Wait, without `kill`, for the reader thread to exit on its own. EOF is
+    /// signalled from inside the thread (`SignalEof`), so the `JoinHandle`
+    /// can still be running for a moment after `wait_exit` returns.
+    async fn await_reader_finished(host: &PtyHost, id: PtyId, what: &str) {
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
+        while !host.reader_finished(id) {
+            assert!(
+                Instant::now() < deadline,
+                "{what}: reader thread did not exit after EOF"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Regression test for the spawn-exit race with event-driven exit watchers:
     /// immediate-exit children must always have their exit code observed, full
     /// output drained, and held slave/reader cleaned up without needing `kill`.
@@ -2940,7 +2954,7 @@ mod tests {
                 String::from_utf8_lossy(&combined)
             );
             assert!(!host.slave_held(id), "{marker}: slave released");
-            assert!(host.reader_finished(id), "{marker}: reader finished");
+            await_reader_finished(&host, id, &marker).await;
             host.kill(id).await;
         }
     }
@@ -2982,7 +2996,7 @@ mod tests {
         assert!(contains(&combined, b"4000\r\n"));
         assert!(contains(&combined, b"NORMAL-EXIT-SENTINEL"));
         assert!(!host.slave_held(id));
-        assert!(host.reader_finished(id));
+        await_reader_finished(&host, id, "normal exit").await;
         host.kill(id).await;
     }
 
