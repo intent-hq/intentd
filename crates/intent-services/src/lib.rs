@@ -21943,9 +21943,14 @@ impl WorkspaceApi for Services {
         })
     }
 
-    fn storage_status(&self, range_hours: Option<u32>) -> BoxFuture<'_, Result<serde_json::Value>> {
+    fn storage_status(
+        &self,
+        range_hours: Option<u32>,
+        category: Option<String>,
+        limit: Option<u32>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
-            let res = self.storage_status_op(range_hours).await?;
+            let res = self.storage_status_op(range_hours, category, limit).await?;
             serde_json::to_value(res)
                 .map_err(|e| Error::Internal(format!("serialize storage.status: {e}")))
         })

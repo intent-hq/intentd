@@ -8177,8 +8177,13 @@ pub trait WorkspaceApi: Send + Sync {
     /// `storage.status`: read-only snapshot of volume space, consumption rate,
     /// downsampled disk-space history, cached prioritized reclaimable
     /// inventory, and recent cleanup audit entries (§5.61).
-    fn storage_status(&self, range_hours: Option<u32>) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let _ = range_hours;
+    fn storage_status(
+        &self,
+        range_hours: Option<u32>,
+        category: Option<String>,
+        limit: Option<u32>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (range_hours, category, limit);
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::storage_status not implemented".to_string(),

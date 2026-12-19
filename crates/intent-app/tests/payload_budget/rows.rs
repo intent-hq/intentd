@@ -2160,6 +2160,11 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             vec![
                 v("default", json!({}), Fixed("/inventory")),
                 v("maxRange", json!({ "rangeHours": 720 }), Fixed("/inventory")),
+                v(
+                    "filtered",
+                    json!({ "category": "build_artifact", "limit": 200 }),
+                    Fixed("/inventory"),
+                ),
             ],
         ),
         fixed(
