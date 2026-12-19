@@ -462,7 +462,7 @@ workspace.findRepositories machine-link/unscoped
 workspace.generateSetupScript machine-link/workspaceId
 workspace.get tenant
 workspace.getAutoCommit tenant
-workspace.getBrowserClient tenant
+workspace.getPrimaryClient tenant
 workspace.getSetupScript machine-link/workspaceId
 workspace.getTokenUsage tenant
 workspace.import.abort machine-link/unscoped
@@ -487,8 +487,8 @@ workspace.repositorySelection.save machine-link/workspaceId
 workspace.restore tenant
 workspace.retire tenant
 workspace.saveSetupScript machine-link/workspaceId
-workspace.setBrowserClient tenant
 workspace.setHome machine-link/workspaceId
+workspace.setPrimaryClient tenant
 workspace.subscribe tenant
 workspace.transfer.plan machine-link/workspaceId
 workspace.unarchive tenant

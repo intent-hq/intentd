@@ -1,6 +1,8 @@
 # Golden list of every intentd protocol catalog entry, one `<kind> <name>` per line.
 # Generated from crates/intent-transport/src/catalog.rs; do not hand-edit. Regenerate:
 #   INTENTD_UPDATE_GOLDENS=1 cargo test -p intent-transport --lib catalog::tests::method_catalog_matches_golden
+alias workspace.getBrowserClient -> workspace.getPrimaryClient
+alias workspace.setBrowserClient -> workspace.setPrimaryClient
 fastpath agent.workers.subscribe
 fastpath app.session.attach
 fastpath backends.report
@@ -544,8 +546,8 @@ router workspace.findRepositories
 router workspace.generateSetupScript
 router workspace.get
 router workspace.getAutoCommit
-router workspace.getBrowserClient
 router workspace.getContext
+router workspace.getPrimaryClient
 router workspace.getSetupScript
 router workspace.getTokenUsage
 router workspace.getUiContext
@@ -576,8 +578,8 @@ router workspace.restore
 router workspace.retire
 router workspace.saveSetupScript
 router workspace.setAutoCommit
-router workspace.setBrowserClient
 router workspace.setHome
+router workspace.setPrimaryClient
 router workspace.transfer.plan
 router workspace.unarchive
 router workspace.update

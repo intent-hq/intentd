@@ -524,8 +524,8 @@ workspace.findRepositories
 workspace.generateSetupScript
 workspace.get
 workspace.getAutoCommit
-workspace.getBrowserClient
 workspace.getContext
+workspace.getPrimaryClient
 workspace.getSetupScript
 workspace.getTokenUsage
 workspace.getUiContext
@@ -557,8 +557,8 @@ workspace.restore
 workspace.retire
 workspace.saveSetupScript
 workspace.setAutoCommit
-workspace.setBrowserClient
 workspace.setHome
+workspace.setPrimaryClient
 workspace.subscribe
 workspace.transfer.plan
 workspace.unarchive

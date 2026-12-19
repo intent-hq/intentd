@@ -553,8 +553,8 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("workspace.generateSetupScript", OwnerOnly),
     ("workspace.get", ReadOnly),
     ("workspace.getAutoCommit", ReadOnly),
-    ("workspace.getBrowserClient", OwnerOnly),
     ("workspace.getContext", ReadOnly),
+    ("workspace.getPrimaryClient", OwnerOnly),
     ("workspace.getSetupScript", ReadOnly),
     ("workspace.getTokenUsage", OwnerOnly),
     ("workspace.getUiContext", ReadOnly),
@@ -591,8 +591,8 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("workspace.retire", OwnerOnly),
     ("workspace.saveSetupScript", OwnerOnly),
     ("workspace.setAutoCommit", RequestSafe),
-    ("workspace.setBrowserClient", OwnerOnly),
     ("workspace.setHome", OwnerOnly),
+    ("workspace.setPrimaryClient", OwnerOnly),
     ("workspace.transfer.plan", ReadOnly),
     ("workspace.unarchive", OwnerOnly),
     ("workspace.update", RequestSafe),
@@ -612,6 +612,7 @@ pub(crate) const fn const_label(method: &str) -> Option<RequestLabel> {
 /// `method`'s label; `None` for a name the router does not serve.
 #[must_use]
 pub fn label(method: &str) -> Option<RequestLabel> {
+    let method = crate::catalog::canonical_method(method);
     REQUEST_WRITE_LABELS
         .binary_search_by(|(name, _)| (*name).cmp(method))
         .ok()
@@ -667,6 +668,7 @@ pub fn request_safe_call(
     method: &str,
     params: &serde_json::Map<String, serde_json::Value>,
 ) -> bool {
+    let method = crate::catalog::canonical_method(method);
     label(method) == Some(RequestSafe)
         && (method != "workspace.update"
             || params.keys().all(|field| {
@@ -1052,6 +1054,10 @@ mod tests {
         assert_eq!(label("discussion.send"), Some(OwnerOnly));
         assert_eq!(label("workspace.update"), Some(RequestSafe));
         assert_eq!(label("workspace.archive"), Some(OwnerOnly));
+        assert_eq!(label("workspace.getPrimaryClient"), Some(OwnerOnly));
+        assert_eq!(label("workspace.setPrimaryClient"), Some(OwnerOnly));
+        assert_eq!(label("workspace.getBrowserClient"), Some(OwnerOnly));
+        assert_eq!(label("workspace.setBrowserClient"), Some(OwnerOnly));
         assert_eq!(label("workspace.get"), Some(ReadOnly));
         assert_eq!(label("no.such.method"), None);
         let params = |v: serde_json::Value| v.as_object().unwrap().clone();

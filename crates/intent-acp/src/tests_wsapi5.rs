@@ -75,6 +75,12 @@ struct FakeApi {
     /// `workspace_setup_status` override; `None` leaves the trait default
     /// (`unknown`) in place.
     setup_status: Mutex<Option<WorkspaceSetupStatus>>,
+    /// Recorded `get_workspace_browser_client` calls: workspaceId.
+    primary_client_get_calls: Mutex<Vec<String>>,
+    /// Recorded `set_workspace_browser_client` calls: `(workspaceId, clientId)`.
+    primary_client_set_calls: Mutex<Vec<(String, Option<String>)>>,
+    /// Optional error returned by `set_workspace_browser_client`.
+    primary_client_error: Mutex<Option<String>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -201,6 +207,58 @@ impl WorkspaceApi for FakeApi {
                 w.work_done = done;
             }
             Ok(w)
+        })
+    }
+
+    fn get_workspace_browser_client(&self, id: WorkspaceId) -> BoxFuture<'_, Result<Value>> {
+        self.primary_client_get_calls
+            .lock()
+            .unwrap()
+            .push(id.as_str().to_string());
+        Box::pin(async move {
+            Ok(json!({
+                "clientId": "cli-studio",
+                "name": "Intent Desktop",
+                "hostname": "studio.local",
+                "prettyHostname": "Mac Studio",
+                "deviceKind": "desktop",
+                "source": "workspace",
+                "resolved": {
+                    "clientId": "cli-studio",
+                    "name": "Intent Desktop",
+                    "hostname": "studio.local",
+                    "prettyHostname": "Mac Studio",
+                    "deviceKind": "desktop"
+                }
+            }))
+        })
+    }
+
+    fn set_workspace_browser_client(
+        &self,
+        id: WorkspaceId,
+        client_id: Option<intent_core::ClientId>,
+    ) -> BoxFuture<'_, Result<Value>> {
+        self.primary_client_set_calls.lock().unwrap().push((
+            id.as_str().to_string(),
+            client_id.as_ref().map(|c| c.as_str().to_string()),
+        ));
+        let err = self.primary_client_error.lock().unwrap().clone();
+        Box::pin(async move {
+            if let Some(msg) = err {
+                return Err(Error::InvalidParams(msg));
+            }
+            match client_id {
+                Some(cid) => Ok(json!({
+                    "clientId": cid.as_str(),
+                    "source": "workspace",
+                    "resolved": { "clientId": cid.as_str() }
+                })),
+                None => Ok(json!({
+                    "source": "default",
+                    "resolved": null
+                })),
+            }
         })
     }
 
@@ -2335,4 +2393,98 @@ fn plain_folder_description_omits_remote_placement_help() {
     ] {
         assert!(desc.contains("Remote placement (experimental)"), "{desc}");
     }
+}
+
+#[tokio::test]
+async fn workspace_get_and_set_primary_client_bindings() {
+    let (srv, api) = server();
+
+    // Read current primary client.
+    let got = call(&srv, "return await ws.workspace.getPrimaryClient();").await;
+    assert_eq!(got["result"]["isError"], json!(false), "{got}");
+    assert_eq!(body(&got)["clientId"], json!("cli-studio"));
+    assert_eq!(body(&got)["hostname"], json!("studio.local"));
+    assert_eq!(body(&got)["prettyHostname"], json!("Mac Studio"));
+    assert_eq!(
+        *api.primary_client_get_calls.lock().unwrap(),
+        vec!["ws-1".to_string()]
+    );
+
+    // Pin to a specific clientId.
+    let pinned = call(
+        &srv,
+        r#"return await ws.workspace.setPrimaryClient("cli-mbp");"#,
+    )
+    .await;
+    assert_eq!(pinned["result"]["isError"], json!(false), "{pinned}");
+    assert_eq!(body(&pinned)["source"], json!("workspace"));
+    assert_eq!(body(&pinned)["clientId"], json!("cli-mbp"));
+
+    // Clear with explicit null.
+    let cleared = call(&srv, "return await ws.workspace.setPrimaryClient(null);").await;
+    assert_eq!(cleared["result"]["isError"], json!(false), "{cleared}");
+    assert_eq!(body(&cleared)["source"], json!("default"));
+
+    assert_eq!(
+        *api.primary_client_set_calls.lock().unwrap(),
+        vec![
+            ("ws-1".to_string(), Some("cli-mbp".to_string())),
+            ("ws-1".to_string(), None),
+        ]
+    );
+
+    // Missing, empty, whitespace, and non-string arguments must fail before calling the API.
+    for js in [
+        "return await ws.workspace.setPrimaryClient();",
+        "return await ws.workspace.setPrimaryClient(undefined);",
+        r#"return await ws.workspace.setPrimaryClient("");"#,
+        r#"return await ws.workspace.setPrimaryClient("   ");"#,
+        "return await ws.workspace.setPrimaryClient(42);",
+    ] {
+        let resp = call(&srv, js).await;
+        assert_eq!(resp["result"]["isError"], json!(true), "{js}: {resp}");
+    }
+    assert_eq!(
+        api.primary_client_set_calls.lock().unwrap().len(),
+        2,
+        "invalid calls must not reach set_workspace_browser_client"
+    );
+
+    // Unknown clientId error propagates cleanly.
+    *api.primary_client_error.lock().unwrap() =
+        Some("unknown clientId cli-nope: the client has never connected".to_string());
+    let unknown = call(
+        &srv,
+        r#"return await ws.workspace.setPrimaryClient("cli-nope");"#,
+    )
+    .await;
+    assert_eq!(unknown["result"]["isError"], json!(true), "{unknown}");
+    assert!(
+        text(&unknown).contains("unknown clientId cli-nope"),
+        "{}",
+        text(&unknown)
+    );
+
+    // Virtual Chief workspace rejects setPrimaryClient before touching the API.
+    let chief_api = Arc::new(FakeApi::default());
+    let chief_srv = WorkspaceMcpServer::new(
+        chief_api.clone(),
+        WorkspaceId::from_string(CHIEF_WORKSPACE_ID),
+    );
+    let chief_resp = call(
+        &chief_srv,
+        r#"return await ws.workspace.setPrimaryClient("cli-mbp");"#,
+    )
+    .await;
+    assert_eq!(chief_resp["result"]["isError"], json!(true), "{chief_resp}");
+    assert!(
+        text(&chief_resp).contains("not available in the Assistant workspace"),
+        "{}",
+        text(&chief_resp)
+    );
+    assert!(chief_api
+        .primary_client_set_calls
+        .lock()
+        .unwrap()
+        .is_empty());
 }

@@ -733,3 +733,139 @@ async fn workspace_browser_client_pin_rpcs_over_secure_wss() {
         "{ws_row}"
     );
 }
+
+#[tokio::test]
+async fn workspace_primary_client_rename_and_legacy_aliases_over_wss() {
+    let root = scratch_dir();
+    let (_daemon, port, cfg) = boot(root.path()).await;
+    let mut a = connect(port, cfg.clone()).await;
+    let mut b = connect(port, cfg.clone()).await;
+    let mut sub = connect(port, cfg).await;
+
+    let _ = wss_rpc(&mut a, 1, "client.hello", hello("desktop-a", true)).await;
+    let _ = wss_rpc(&mut b, 1, "client.hello", hello("desktop-b", true)).await;
+    let _ = wss_rpc(&mut sub, 1, "client.hello", hello("observer", false)).await;
+
+    let created = wss_rpc(
+        &mut a,
+        2,
+        "workspace.create",
+        json!({ "title": "Primary Client Rename" }),
+    )
+    .await;
+    let ws_id = created["result"]["workspace"]["id"]
+        .as_str()
+        .expect("workspace id")
+        .to_string();
+
+    let _ = wss_rpc(
+        &mut sub,
+        2,
+        "events.subscribe",
+        json!({ "workspaceId": ws_id, "eventTypes": ["workspace:updated"] }),
+    )
+    .await;
+
+    // Canonical `workspace.getPrimaryClient` returns `{ primaryClient }`.
+    let got = wss_rpc(
+        &mut a,
+        3,
+        "workspace.getPrimaryClient",
+        json!({ "workspaceId": ws_id }),
+    )
+    .await;
+    assert_eq!(got["result"]["primaryClient"]["source"], json!("default"));
+    assert_eq!(
+        got["result"]["primaryClient"]["resolved"]["clientId"],
+        json!("desktop-a")
+    );
+    assert!(got["result"].get("browserClient").is_none());
+
+    // Canonical `workspace.setPrimaryClient` pins and emits `browserClientId` delta.
+    let set = wss_rpc(
+        &mut a,
+        4,
+        "workspace.setPrimaryClient",
+        json!({ "workspaceId": ws_id, "clientId": "desktop-b" }),
+    )
+    .await;
+    assert_eq!(set["result"]["primaryClient"]["source"], json!("workspace"));
+    assert_eq!(
+        set["result"]["primaryClient"]["clientId"],
+        json!("desktop-b")
+    );
+    assert_eq!(
+        set["result"]["primaryClient"]["resolved"]["clientId"],
+        json!("desktop-b")
+    );
+    let ev = await_event(&mut sub, "workspace:updated", Duration::from_secs(5)).await;
+    assert_eq!(
+        ev["data"]["changes"],
+        json!({ "browserClientId": "desktop-b" })
+    );
+
+    // Legacy alias `workspace.getBrowserClient` observes the same pin under `{ browserClient }`.
+    let legacy_get = wss_rpc(
+        &mut a,
+        5,
+        "workspace.getBrowserClient",
+        json!({ "workspaceId": ws_id }),
+    )
+    .await;
+    assert_eq!(
+        legacy_get["result"]["browserClient"],
+        set["result"]["primaryClient"]
+    );
+    assert!(legacy_get["result"].get("primaryClient").is_none());
+
+    // Legacy alias `workspace.setBrowserClient` clears the pin and canonical read observes it.
+    let legacy_clear = wss_rpc(
+        &mut a,
+        6,
+        "workspace.setBrowserClient",
+        json!({ "workspaceId": ws_id, "clientId": null }),
+    )
+    .await;
+    assert_eq!(
+        legacy_clear["result"]["browserClient"]["source"],
+        json!("default")
+    );
+    let ev = await_event(&mut sub, "workspace:updated", Duration::from_secs(5)).await;
+    assert_eq!(ev["data"]["changes"], json!({ "browserClientId": null }));
+
+    let after_clear = wss_rpc(
+        &mut a,
+        7,
+        "workspace.getPrimaryClient",
+        json!({ "workspaceId": ws_id }),
+    )
+    .await;
+    assert_eq!(
+        after_clear["result"]["primaryClient"]["source"],
+        json!("default")
+    );
+
+    // Virtual Chief workspace rejects `workspace.setPrimaryClient` with -32602.
+    let chief_err = wss_rpc(
+        &mut a,
+        8,
+        "workspace.setPrimaryClient",
+        json!({ "workspaceId": intent_core::CHIEF_WORKSPACE_ID, "clientId": "desktop-a" }),
+    )
+    .await;
+    assert_eq!(chief_err["error"]["code"], json!(-32602), "{chief_err}");
+
+    // Unknown clientId is rejected with -32602.
+    let unknown_err = wss_rpc(
+        &mut a,
+        9,
+        "workspace.setPrimaryClient",
+        json!({ "workspaceId": ws_id, "clientId": "never-helloed" }),
+    )
+    .await;
+    assert_eq!(unknown_err["error"]["code"], json!(-32602), "{unknown_err}");
+
+    close(a).await;
+    close(b).await;
+    close(sub).await;
+}

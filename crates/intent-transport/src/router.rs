@@ -1984,15 +1984,20 @@ async fn workspace_methods(
                 .map_err(workspace_err)?;
             Ok(json!({ "autoCommit": auto_commit }))
         }
-        "workspace.getBrowserClient" => {
+        "workspace.getPrimaryClient" | "workspace.getBrowserClient" => {
             let id = require_workspace_id(params)?;
-            let browser_client = api
+            let primary_client = api
                 .get_workspace_browser_client(id)
                 .await
                 .map_err(workspace_err)?;
-            Ok(json!({ "browserClient": browser_client }))
+            let key = if method == "workspace.getBrowserClient" {
+                "browserClient"
+            } else {
+                "primaryClient"
+            };
+            Ok(json!({ key: primary_client }))
         }
-        "workspace.setBrowserClient" => {
+        "workspace.setPrimaryClient" | "workspace.setBrowserClient" => {
             let id = require_workspace_id(params)?;
             let client_id = match params.get("clientId") {
                 Some(Value::String(s)) if !s.trim().is_empty() => {
@@ -2010,11 +2015,16 @@ async fn workspace_methods(
                     ))
                 }
             };
-            let browser_client = api
+            let primary_client = api
                 .set_workspace_browser_client(id, client_id)
                 .await
                 .map_err(workspace_err)?;
-            Ok(json!({ "browserClient": browser_client }))
+            let key = if method == "workspace.setBrowserClient" {
+                "browserClient"
+            } else {
+                "primaryClient"
+            };
+            Ok(json!({ key: primary_client }))
         }
         "workspace.getSetupScript" => {
             let id = require_workspace_id(params)?;

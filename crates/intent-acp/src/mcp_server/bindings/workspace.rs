@@ -35,6 +35,9 @@ pub(crate) const PRELUDE: &str = r"
         setStatusImage: (image) =>
             host({ method: 'workspace.setStatusImage', args: { image } }),
         setAgentName: (name) => host({ method: 'workspace.setAgentName', args: { name } }),
+        getPrimaryClient: () => host({ method: 'workspace.getPrimaryClient' }),
+        setPrimaryClient: (clientId) =>
+            host({ method: 'workspace.setPrimaryClient', args: { clientId } }),
         archive: () => host({ method: 'workspace.archive' }),
         unarchive: () => host({ method: 'workspace.unarchive' }),
         proposeSibling: (params) =>
@@ -88,6 +91,8 @@ pub(crate) async fn dispatch(
         "setStatusMessage" => set_status_message(api, ws, args).await,
         "setStatusImage" => set_status_image(api, ws, args).await,
         "setAgentName" => set_agent_name(api, caller_agent_id, args).await,
+        "getPrimaryClient" => get_primary_client(api, ws).await,
+        "setPrimaryClient" => set_primary_client(api, ws, args).await,
         "archive" => archive(api, ws, caller_agent_id).await,
         "unarchive" => unarchive(api, ws).await,
         "retrySetup" => retry_setup(api, ws, caller_agent_id).await,
@@ -1212,6 +1217,41 @@ async fn retry_setup(
                 _ => map_err(error),
             })?;
     Ok(answer.get("setup").cloned().unwrap_or(answer))
+}
+
+async fn get_primary_client(
+    api: &Arc<dyn WorkspaceApi>,
+    ws: &WorkspaceId,
+) -> Result<Value, String> {
+    api.get_workspace_browser_client(ws.clone())
+        .await
+        .map_err(map_err)
+}
+
+async fn set_primary_client(
+    api: &Arc<dyn WorkspaceApi>,
+    ws: &WorkspaceId,
+    args: &Value,
+) -> Result<Value, String> {
+    chief_guard(ws, "setPrimaryClient")?;
+    let client_id = match args.get("clientId") {
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            Some(intent_core::ClientId::from_string(s.clone()))
+        }
+        Some(Value::Null) => None,
+        Some(_) => {
+            return Err("clientId must be a non-empty string or null".to_string());
+        }
+        None => {
+            return Err(
+                "clientId is required: pass a non-empty clientId string to pin or null to clear"
+                    .to_string(),
+            );
+        }
+    };
+    api.set_workspace_browser_client(ws.clone(), client_id)
+        .await
+        .map_err(map_err)
 }
 
 async fn set_agent_name(
