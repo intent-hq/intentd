@@ -1,0 +1,63 @@
+# Golden list of every RPC method whose handler reads or mutates per-connection
+# state (client.hello, bound client_id, reverse_guard, desktop connection, app
+# sessions, pairing credential, presence, subscriptions, or stream pumps) and its
+# forwarding treatment on a replica. Generated from
+# crates/intent-transport/src/forward_conn_state.rs; do not hand-edit. Regenerate:
+#   INTENTD_UPDATE_GOLDENS=1 cargo test -p intent-transport --lib forward_conn_state::tests::conn_state_golden_is_current
+agent.compact state=hello treatment=carried-hello
+agent.editAndRegenerate state=hello treatment=carried-hello
+agent.queueMessage state=hello treatment=carried-hello
+agent.sendMessage state=hello treatment=carried-hello
+agent.sendToTask state=hello treatment=carried-hello
+agent.subscribe state=subscription treatment=dedicated-channel
+agent.unsubscribe state=subscription treatment=local
+agent.workers.subscribe state=subscription treatment=dedicated-channel
+app.session.attach state=app-session treatment=dedicated-app-session
+app.session.open state=app-session treatment=tracked-sessions
+backends.report state=hello treatment=carried-hello
+browser.closeTab state=hello treatment=carried-hello
+browser.exec state=reverse-channel treatment=unbridged
+browser.listTabs state=hello treatment=carried-hello
+browser.navigateTab state=hello treatment=carried-hello
+browser.removeTab state=hello treatment=carried-hello
+browser.syncTabs state=hello treatment=carried-hello
+browser.upsertTab state=hello treatment=carried-hello
+chat.subscribe state=subscription treatment=dedicated-channel
+chat.unsubscribe state=subscription treatment=local
+client.hello state=hello,client-id,desktop,presence treatment=local
+comment.subscribe state=subscription treatment=local
+comment.unsubscribe state=subscription treatment=local
+desktop.getState state=desktop treatment=carried-desktop
+desktop.pushFrame state=desktop treatment=carried-desktop
+desktop.respondPermission state=desktop treatment=carried-desktop
+desktop.revoke state=desktop treatment=carried-desktop
+desktop.setPermission state=desktop treatment=carried-desktop
+drafts.clear state=client-id treatment=local
+drafts.get state=client-id treatment=local
+drafts.set state=client-id treatment=local
+event.agentActivity state=desktop treatment=carried-desktop
+event.query state=desktop treatment=local
+event.workspaceSummary state=desktop treatment=local
+events.fence state=subscription treatment=local
+events.subscribe state=subscription,stream-pump treatment=local
+events.unsubscribe state=subscription treatment=local
+host.execStream state=stream-pump treatment=dedicated-stream
+host.openInEditor state=reverse-channel treatment=unbridged
+note.presence.subscribe state=subscription,presence treatment=local
+note.presence.unsubscribe state=subscription,presence treatment=local
+note.presence.update state=presence treatment=local
+note.subscribe state=subscription treatment=local
+note.unsubscribe state=subscription treatment=local
+pairing.getSelfInfo state=pairing-credential treatment=unbridged
+presence.focus.subscribe state=subscription treatment=local
+presence.focus.unsubscribe state=subscription treatment=local
+presence.update state=presence treatment=local
+remoteLinkTraffic.start state=stream-pump treatment=dedicated-stream
+remoteLinkTraffic.stop state=stream-pump treatment=dedicated-stream
+search.events state=desktop treatment=carried-desktop
+task.subscribe state=subscription treatment=local
+task.unsubscribe state=subscription treatment=local
+terminal.create state=stream-pump treatment=dedicated-stream
+workspace.create state=hello treatment=carried-hello
+workspace.subscribe state=subscription treatment=dedicated-channel
+workspace.unsubscribe state=subscription treatment=local
