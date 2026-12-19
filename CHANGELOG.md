@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.508] - 2026-12-19
+
+### 🚀 Features
+
+- *(workspace)* Rename primary client RPCs and add MCP bindings (v18.2) ([#4575](https://github.com/intent-hq/intentd/pull/4575))
+
+
 ## [0.11.507] - 2026-12-18
 
 ### 🚀 Features
