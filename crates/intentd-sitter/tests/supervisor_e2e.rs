@@ -293,14 +293,46 @@ fn args_dump_then_stop_sitter_script() -> String {
     format!(
         "#!/bin/sh\n{PARKED_CHILD_CLEANUP}\
          printf '%s\\n' \"$@\" >> \"${FAKE_DAEMON_LOG}\"\n\
-         trap 'exit 0' TERM INT\n\
          sleep 60 &\n\
          sleep_pid=$!\n\
+         trap 'exit 0' TERM INT\n\
          kill -TERM \"$PPID\"\n\
          wait \"$sleep_pid\"\n\
          sleep_pid=\n\
          exit 0\n"
     )
+}
+
+/// macOS runs `#!/bin/sh` scripts with bash, where a SIGTERM that reaches the
+/// forked `sleep` before its execve was lost and the cleanup `wait` hung for
+/// the full sleep. Run the script under bash with a parent that forwards the
+/// TERM back, as the sitter does.
+#[test]
+fn args_dump_then_stop_sitter_script_exits_promptly_under_bash() {
+    if Command::new("bash").arg("-c").arg(":").status().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("daemon.sh");
+    fs::write(&script, args_dump_then_stop_sitter_script()).unwrap();
+    let log = dir.path().join("args.log");
+    let parent = "trap 'kill -TERM %1' TERM\n\
+                  bash \"$1\" a &\n\
+                  wait $!; wait $!\n";
+    for attempt in 0..40 {
+        let mut command = Command::new("bash");
+        command
+            .arg("-c")
+            .arg(parent)
+            .arg("parent")
+            .arg(&script)
+            .env(FAKE_DAEMON_LOG, &log)
+            .stdin(Stdio::null());
+        let mut child = spawn_guarded(&mut command);
+        // Unstretched: a lost TERM parks the fake on its 60 s sleep.
+        let status = wait_exit_within(&mut child, Duration::from_secs(30));
+        assert!(status.success(), "attempt {attempt}: {status}");
+    }
 }
 
 /// Like [`long_running_script`] but the start line carries the daemon's own
@@ -320,10 +352,11 @@ fn long_running_pid_script(version: &str) -> String {
 
 // The signal handlers exit the fake daemon while its wait is interrupted.
 // Reap only the background sleep owned by this shell before preserving that exit.
+// SIGKILL: bash (macOS /bin/sh) loses a TERM caught between fork and execve.
 const PARKED_CHILD_CLEANUP: &str = r#"sleep_pid=
 stop_sleep() {
     if [ -n "$sleep_pid" ]; then
-        kill "$sleep_pid" 2>/dev/null || :
+        kill -KILL "$sleep_pid" 2>/dev/null || :
         wait "$sleep_pid" 2>/dev/null || :
         sleep_pid=
     fi
