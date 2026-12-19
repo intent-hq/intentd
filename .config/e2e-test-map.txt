@@ -240,6 +240,21 @@ crates/intent-svc-runtime/src/browser_tabs.rs   intentd::wss_integration  guest_
 crates/intent-svc-runtime/src/runtime.rs        intentd::wss_integration  guest_browser_tabs
 crates/intent-services/src/capability.rs        intentd::wss_integration  guest_browser_tabs
 
+# Forwarded-path per-connection state parity: runs every CONN_STATE_METHODS row
+# directly on a holder and through a replica over /internal/forward. Map the
+# transport handlers and dispatch path so PR CI runs it on any edit.
+crates/intent-transport/src/forward_conn_state.rs intentd-server::forward_conn_state_parity
+crates/intent-transport/src/conn.rs               intentd-server::forward_conn_state_parity
+crates/intent-transport/src/ws.rs                 intentd-server::forward_conn_state_parity
+crates/intent-transport/src/browser.rs            intentd-server::forward_conn_state_parity
+crates/intent-transport/src/backends.rs           intentd-server::forward_conn_state_parity
+crates/intent-transport/src/client.rs             intentd-server::forward_conn_state_parity
+crates/intent-transport/src/drafts.rs             intentd-server::forward_conn_state_parity
+crates/intent-transport/src/app_conn.rs           intentd-server::forward_conn_state_parity
+crates/intent-transport/src/pairing.rs            intentd-server::forward_conn_state_parity
+crates/intent-transport/src/presence.rs           intentd-server::forward_conn_state_parity
+crates/intent-transport/src/router.rs             intentd-server::forward_conn_state_parity
+
 # Source readers: tests that read another crate's source text (scan it or run
 # it). A change to that source selects only its own crate, so each reader is
 # mapped from the files it reads. changed-tests.sh keeps this section
