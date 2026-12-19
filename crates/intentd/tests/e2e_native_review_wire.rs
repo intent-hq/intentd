@@ -927,7 +927,12 @@ async fn remote_fixture(
         },
     )
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!(
+            "fixture never wrote endpoints.json; fixture.log:\n{}",
+            std::fs::read_to_string(dir.join("fixture.log")).unwrap_or_default()
+        )
+    });
     let data: Value = serde_json::from_slice(&std::fs::read(endpoint).unwrap()).unwrap();
     startup_endpoints.returned();
     (
@@ -938,7 +943,7 @@ async fn remote_fixture(
     )
 }
 const REMOTE_FIXTURE: &str = r#"
-import base64, http.server, json, os, pathlib, ssl, subprocess, sys, threading, urllib.parse
+import base64, http.server, json, os, pathlib, socketserver, ssl, subprocess, sys, threading, urllib.parse
 root=pathlib.Path(sys.argv[1]);driver=DriverProvider(root) if (root/'driver.json').exists() else None;lock=threading.Lock();state={'posts':0,'pushes':0,'reviews':[],'gitRequests':0,'gitAuthenticated':0};instance=''
 def save():
     temp=root/'effects.tmp';temp.write_text(json.dumps(state));temp.replace(root/'effects.json')
@@ -1008,8 +1013,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for k,v in parsed:
             if k.lower()!='status':self.send_header(k,v.strip())
         self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
-api=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
-git=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
+# HTTPServer.server_bind resolves getfqdn('127.0.0.1'), which stalls for seconds on macOS runners.
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self);self.server_name,self.server_port=self.server_address[:2]
+api=Server(('127.0.0.1',0),Handler)
+git=Server(('127.0.0.1',0),Handler)
 context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);context.load_cert_chain(root/'ca.pem',root/'key.pem');git.socket=context.wrap_socket(git.socket,server_side=True)
 instance='https://localhost:'+str(git.server_port)
 if driver: driver.seed()
