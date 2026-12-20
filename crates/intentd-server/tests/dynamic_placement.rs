@@ -326,7 +326,7 @@ async fn a_tenant_added_at_runtime_is_claimed_within_three_seconds() {
     add(&pool, std::slice::from_ref(&tenant)).await;
     // A0: claimed within 3 s of the row (one 2 s tick plus the claim),
     // stretched like every test budget on a slow runner.
-    let within = Duration::from_secs(3).mul_f64(intentd_test_support::test_timeout_multiplier());
+    let within = intentd_test_support::test_timeout(Duration::from_secs(3));
     until("the new tenant is claimed", &[&a], within, || async {
         holders(&pool).await.get(&tenant) == Some(&a.instance)
     })
