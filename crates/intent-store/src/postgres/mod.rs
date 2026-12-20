@@ -124,6 +124,7 @@ mod notes;
 pub(crate) mod pr_monitors;
 mod presence_focus;
 mod principals;
+mod provision;
 mod purge;
 mod quotas;
 mod read_seam;
@@ -132,6 +133,7 @@ mod script_monitors;
 mod scripts;
 mod secrets;
 mod server_process;
+pub use provision::{provision_tenant, PROVISIONER_GRANTS};
 mod tenant_placement;
 pub use tenant_placement::{
     add_tenant_placement, clear_holder_hint, record_holder_hints, set_tenant_placement_status,
