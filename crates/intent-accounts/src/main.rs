@@ -141,6 +141,12 @@ async fn serve(pool: sqlx::PgPool, settings: ServeSettings) -> Result<(), String
     intent_accounts::check_migrated(&pool)
         .await
         .map_err(|e| e.to_string())?;
+    if settings.config.public_url.scheme() != "https" {
+        tracing::warn!(
+            public_url = %settings.config.public_url,
+            "the public URL is plain http on loopback: a development setting, not for production"
+        );
+    }
     let mut providers: BTreeMap<Provider, Arc<dyn ProviderClient>> = BTreeMap::new();
     for (provider, app) in settings.providers {
         let client: Arc<dyn ProviderClient> = match provider {

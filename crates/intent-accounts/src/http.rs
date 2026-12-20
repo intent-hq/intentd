@@ -134,7 +134,7 @@ pub async fn handle(service: &AccountService, request: Request<Incoming>) -> Res
         (&Method::GET | &Method::HEAD, ["readyz"]) => match service.ready().await {
             Ok(()) => Ok(text(StatusCode::OK, "ok")),
             Err(error) => {
-                tracing::warn!(%error, "not ready");
+                tracing::debug!(%error, "not ready");
                 Ok(text(StatusCode::SERVICE_UNAVAILABLE, "not ready"))
             }
         },
