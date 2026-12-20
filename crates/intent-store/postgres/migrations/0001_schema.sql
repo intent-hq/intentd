@@ -3081,6 +3081,23 @@ $$;
 CREATE OR REPLACE TRIGGER repository_authority_host_member_au AFTER UPDATE OF principal_id ON host_member
     FOR EACH ROW EXECUTE FUNCTION trg_repository_authority_host_member_au();
 
+-- sqlite: 0227_host_member_role.sql
+CREATE OR REPLACE FUNCTION trg_repository_authority_host_member_role_au() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT COALESCE((NEW.role IS DISTINCT FROM OLD.role), false) THEN
+        RETURN NULL;
+    END IF;
+    IF EXISTS (SELECT 1 FROM repository_authority_revision WHERE (kind = 'host_member' AND subject_id = NEW.principal_id AND member_id = '' AND (SQLITE_TYPEOF(revision) <> 'integer' OR revision <= 0 OR revision = 9223372036854775807)) AND repository_authority_revision.tenant_id = new.tenant_id) THEN
+        RAISE EXCEPTION '%', 'repository authority revision exhausted';
+    END IF;
+    UPDATE repository_authority_revision SET revision = revision + 1 WHERE (kind = 'host_member' AND subject_id = NEW.principal_id AND member_id = '') AND repository_authority_revision.tenant_id = new.tenant_id;
+    INSERT INTO repository_authority_revision (tenant_id, kind, subject_id, member_id, revision) SELECT new.tenant_id AS tenant_id, 'host_member', NEW.principal_id, '', 1 WHERE NOT EXISTS(SELECT 1 FROM repository_authority_revision WHERE (kind = 'host_member' AND subject_id = NEW.principal_id AND member_id = '') AND repository_authority_revision.tenant_id = new.tenant_id);
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER repository_authority_host_member_role_au AFTER UPDATE OF role ON host_member
+    FOR EACH ROW EXECUTE FUNCTION trg_repository_authority_host_member_role_au();
+
 CREATE OR REPLACE FUNCTION trg_repository_authority_principal_ad() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF EXISTS (SELECT 1 FROM repository_authority_revision WHERE (kind = 'principal' AND subject_id = OLD.id AND member_id = '' AND (SQLITE_TYPEOF(revision) <> 'integer' OR revision <= 0 OR revision = 9223372036854775807)) AND repository_authority_revision.tenant_id = old.tenant_id) THEN

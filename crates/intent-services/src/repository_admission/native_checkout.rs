@@ -287,6 +287,10 @@ impl Request {
         if !owner && facts.host_member.value.is_none() {
             return Err(unavailable());
         }
+        // Owner here means the primary principal. A cloud admin is
+        // `HostRole::Owner` without being primary and fails closed: the
+        // snapshot carries no member role, and a cloud tenant has no host
+        // machine to check out onto.
         if *host_role == HostRole::Owner && !owner {
             return Err(unavailable());
         }

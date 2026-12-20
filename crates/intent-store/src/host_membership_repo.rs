@@ -294,8 +294,19 @@ impl Store {
     /// its identity (creating it with `identity`'s id when new), take the
     /// profile from `identity`, then add the membership or change its role.
     /// Adding a principal that was removed before clears its instruction
-    /// revocation. A role change bumps the roster revision and the
-    /// authorization generation. Nothing is written when nothing differs.
+    /// revocation. A role change bumps the roster revision, the
+    /// authorization generation and the member's repository authority
+    /// revision. Nothing is written when nothing differs.
+    ///
+    /// The store does not close live connections: a caller that gets
+    /// `role_changed` must make connections admitted under the old role
+    /// re-check theirs (the server's cloud credential check compares the
+    /// admitted role with this one).
+    ///
+    /// `admin` only changes [`HostRole`]. The store's other owner checks
+    /// stay primary-only on purpose, failing closed for an admin: host
+    /// invites, owner removal, the owner queue permit and native checkout
+    /// all act for the host machine's owner, which a cloud tenant has none of.
     ///
     /// # Errors
     /// Returns `InvalidInput` for an identity-less or primary principal and

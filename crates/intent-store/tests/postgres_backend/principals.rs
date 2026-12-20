@@ -1939,8 +1939,25 @@ parity_test!(mirrored_cloud_members_and_roles, |store, tenant| {
     assert!(!same.membership_added && !same.role_changed);
 
     let before = store.host_membership_state().await.unwrap();
+    let authority = |s: intent_store::RepositoryHostAuthoritySnapshot| s.host_member.revision;
+    let revision_before = authority(
+        store
+            .repository_host_authority_snapshot(&pid("cm-ann"), None)
+            .await
+            .unwrap(),
+    );
     let demoted = store.mirror_host_member(&ann, Member).await.unwrap();
     assert!(!demoted.membership_added && demoted.role_changed);
+    let revision_after = authority(
+        store
+            .repository_host_authority_snapshot(&pid("cm-ann"), None)
+            .await
+            .unwrap(),
+    );
+    assert_ne!(
+        revision_after, revision_before,
+        "a role change retires repository admissions made under the old role"
+    );
     let after = store.host_membership_state().await.unwrap();
     assert_eq!(after.revision, before.revision + 1);
     assert_eq!(
