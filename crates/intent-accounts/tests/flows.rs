@@ -802,6 +802,12 @@ async fn kid_rotation_publishes_next_early_and_keeps_old_keys_25_hours() {
     let last_old = grant.access_token.clone();
     let grant = h.service.refresh(&grant.refresh_token).await.unwrap();
     assert_eq!(kid_of(&grant.access_token), next_kid);
+    // The service's own verifier follows the rotation: its cached key set
+    // reloads, and the token from the new key works as a bearer.
+    assert_eq!(
+        h.service.me(&grant.access_token).await.unwrap().id,
+        first.user.id
+    );
 
     // A token the old key signed still checks out for 25 hours.
     h.clock
@@ -874,4 +880,49 @@ async fn refresh_tokens_as_bearers_never_touch_the_session() {
         .refresh(&current.refresh_token)
         .await
         .expect("refresh still works");
+}
+
+#[tokio::test]
+async fn a_key_planted_in_the_database_is_never_published_or_trusted() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let grant = sign_in(&h, Provider::Github, "gh-ada").await;
+    // Load the service's verify keys first.
+    h.service.me(&grant.access_token).await.unwrap();
+    // Someone with database write access but not the keyring adds a key
+    // row (it cannot be sealed under the real keyring) and signs with
+    // their own key.
+    let attacker = intent_cloud_auth::Es256Signer::generate("planted").unwrap();
+    sqlx::query(
+        "INSERT INTO signing_key (kid, key_id, nonce, ciphertext, state, created_at) \
+         VALUES ('planted', 'test-key', $1, $2, 'next', now())",
+    )
+    .bind(vec![7u8; 24])
+    .bind(vec![9u8; 64])
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    // The published set refuses to include it: the row does not open.
+    assert!(matches!(
+        h.service.jwks().await,
+        Err(AccountError::Internal(_))
+    ));
+    let now = h.clock_now().timestamp();
+    let forged = attacker
+        .sign_account(&intent_cloud_auth::AccountClaims {
+            iss: intent_cloud_auth::ISSUER.into(),
+            aud: intent_cloud_auth::ACCOUNTS_AUDIENCE.into(),
+            sub: grant.user.id.clone(),
+            sid: grant.session_id.clone(),
+            iat: now,
+            nbf: now,
+            exp: now + 60,
+            jti: "j".into(),
+        })
+        .unwrap();
+    assert_eq!(h.service.me(&forged).await, Err(AccountError::InvalidToken));
+    // Genuine tokens keep working on the cached set.
+    h.service.me(&grant.access_token).await.unwrap();
 }

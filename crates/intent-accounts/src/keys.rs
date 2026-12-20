@@ -17,7 +17,19 @@
 //! The private key is a PKCS#8 document sealed with XChaCha20-Poly1305
 //! under the account API's [`Keyring`] (`key_id=<base64 of 32 bytes>` lines,
 //! the server's key-file format). The associated data binds the `kid` and
-//! the keyring key id, so a row cannot be swapped onto another `kid`.
+//! the keyring key id, so a row cannot be swapped onto another `kid`. The
+//! published public key is derived from the opened private key, never
+//! read from the row: someone who can write the account database but does
+//! not hold the keyring cannot publish a key of their own.
+//!
+//! The keyring is this crate's own small copy of intent-store's
+//! `SecretKeyring` file format. That type's sealing is crate-private and its
+//! associated data binds a tenant and account, and this crate does not link
+//! intent-store. A keyring key can leave the file once no `signing_key` row
+//! names it (`SELECT DISTINCT key_id FROM signing_key`): rows are never
+//! re-sealed, and a key is deleted about 31 days after it was created (30
+//! days signing plus [`KeyPolicy::retired_keep`]), so that is at most 32
+//! days after the active keyring key changed.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -26,7 +38,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, Generate, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use intent_cloud_auth::{Es256Signer, Jwk, Jwks, KeySet};
 use sqlx::{PgConnection, Row as _};
 use zeroize::Zeroizing;
@@ -43,6 +55,20 @@ const AAD_VERSION: &[u8] = b"intent-accounts-signing-key/v1";
 const LOCK_KEYS: i32 = 4;
 
 type KeyBytes = Arc<Zeroizing<[u8; KEYRING_KEY_LEN]>>;
+
+// Guard against a dependency bump dropping `chacha20poly1305`'s opt-in
+// `zeroize` feature.
+const _: () = {
+    const fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<XChaCha20Poly1305>();
+};
+
+/// How long the cached verify key set is trusted before a reload, so a
+/// deleted key stops verifying.
+const VERIFY_CACHE_TTL: TimeDelta = TimeDelta::seconds(60);
+/// Least time between reloads caused by an unknown `kid`, so random kids
+/// in bearer tokens cannot cost a database query each.
+const UNKNOWN_KID_RELOAD: TimeDelta = TimeDelta::seconds(30);
 
 /// The keys that seal signing keys: one active key for new rows, older
 /// ones for reading rows sealed before a keyring rotation. `Debug` never
@@ -268,17 +294,14 @@ async fn insert_key(
         Es256Signer::generate_pkcs8()
             .map_err(|e| AccountError::Internal(format!("generate a signing key: {e}")))?,
     );
-    let signer = Es256Signer::from_pkcs8(&kid, &pkcs8)
+    Es256Signer::from_pkcs8(&kid, &pkcs8)
         .map_err(|e| AccountError::Internal(format!("load a new signing key: {e}")))?;
-    let jwk = serde_json::to_value(signer.public_jwk())
-        .map_err(|e| AccountError::Internal(e.to_string()))?;
     let sealed = keyring.seal(&kid, &pkcs8)?;
     sqlx::query(
-        "INSERT INTO signing_key (kid, public_jwk, key_id, nonce, ciphertext, state, \
-         created_at, activated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO signing_key (kid, key_id, nonce, ciphertext, state, \
+         created_at, activated_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(&kid)
-    .bind(jwk)
     .bind(&sealed.key_id)
     .bind(&sealed.nonce)
     .bind(&sealed.ciphertext)
@@ -374,31 +397,33 @@ async fn activate(
     Ok(())
 }
 
-/// Every published key: `next`, `active`, and `retired` keys still kept.
-///
-/// # Errors
-/// Database failures, or a stored key that does not parse.
-pub async fn jwks(conn: &mut PgConnection) -> Result<Jwks> {
-    let rows: Vec<serde_json::Value> =
-        sqlx::query_scalar("SELECT public_jwk FROM signing_key ORDER BY created_at")
-            .fetch_all(conn)
-            .await?;
-    let keys = rows
-        .into_iter()
-        .map(serde_json::from_value::<Jwk>)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| AccountError::Internal(format!("stored public key: {e}")))?;
-    Ok(Jwks { keys })
+/// Opens one stored key.
+fn open_signer(keyring: &Keyring, row: &sqlx::postgres::PgRow) -> Result<Es256Signer> {
+    let kid: String = row.get("kid");
+    let sealed = Sealed {
+        key_id: row.get("key_id"),
+        nonce: row.get("nonce"),
+        ciphertext: row.get("ciphertext"),
+    };
+    let pkcs8 = keyring.open(&kid, &sealed)?;
+    Es256Signer::from_pkcs8(&kid, &pkcs8)
+        .map_err(|e| AccountError::Internal(format!("signing key {kid:?}: {e}")))
+}
+
+/// The verify cache: the key set and when it was loaded.
+#[derive(Debug, Default)]
+struct VerifyCache {
+    keys: Option<Arc<KeySet>>,
+    loaded_at: Option<DateTime<Utc>>,
 }
 
 /// The account API's own view of its keys: the signer of the active key,
-/// and the published key set for verifying account tokens. Both are cached
-/// and reloaded when the database names another key.
+/// and the published key set for verifying account tokens. Both are cached.
 #[derive(Debug)]
 pub struct SigningKeys {
     keyring: Keyring,
     signer: Mutex<Option<Arc<Es256Signer>>>,
-    verify: Mutex<Option<Arc<KeySet>>>,
+    verify: Mutex<VerifyCache>,
 }
 
 impl SigningKeys {
@@ -408,7 +433,7 @@ impl SigningKeys {
         Self {
             keyring,
             signer: Mutex::new(None),
-            verify: Mutex::new(None),
+            verify: Mutex::new(VerifyCache::default()),
         }
     }
 
@@ -416,6 +441,26 @@ impl SigningKeys {
     #[must_use]
     pub fn keyring(&self) -> &Keyring {
         &self.keyring
+    }
+
+    /// Every published key (`next`, `active`, and `retired` keys still
+    /// kept), each derived from its opened private key.
+    ///
+    /// # Errors
+    /// Database failures, or a stored key that does not open under the
+    /// keyring (an altered or foreign row): one bad row fails the whole set
+    /// rather than being skipped unseen.
+    pub async fn jwks(&self, conn: &mut PgConnection) -> Result<Jwks> {
+        let rows = sqlx::query(
+            "SELECT kid, key_id, nonce, ciphertext FROM signing_key ORDER BY created_at, kid",
+        )
+        .fetch_all(conn)
+        .await?;
+        let keys = rows
+            .iter()
+            .map(|row| open_signer(&self.keyring, row).map(|s| s.public_jwk()))
+            .collect::<Result<Vec<Jwk>>>()?;
+        Ok(Jwks { keys })
     }
 
     /// The active key's signer.
@@ -438,48 +483,69 @@ impl SigningKeys {
         {
             return Ok(Arc::clone(signer));
         }
-        let row = sqlx::query("SELECT key_id, nonce, ciphertext FROM signing_key WHERE kid = $1")
-            .bind(&kid)
-            .fetch_one(conn)
-            .await?;
-        let sealed = Sealed {
-            key_id: row.get("key_id"),
-            nonce: row.get("nonce"),
-            ciphertext: row.get("ciphertext"),
-        };
-        let pkcs8 = self.keyring.open(&kid, &sealed)?;
-        let signer = Arc::new(
-            Es256Signer::from_pkcs8(&kid, &pkcs8)
-                .map_err(|e| AccountError::Internal(format!("signing key {kid:?}: {e}")))?,
-        );
+        let row =
+            sqlx::query("SELECT kid, key_id, nonce, ciphertext FROM signing_key WHERE kid = $1")
+                .bind(&kid)
+                .fetch_one(conn)
+                .await?;
+        let signer = Arc::new(open_signer(&self.keyring, &row)?);
         *self.signer.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&signer));
         Ok(signer)
     }
 
-    /// The published keys, for verifying account tokens; reloaded from the
-    /// database when `kid` is not in the cached set (or always, with no
-    /// `kid`).
+    /// The published keys, for verifying account tokens naming `kid`.
+    /// Reloaded when the cached set is over [`VERIFY_CACHE_TTL`] old, or
+    /// when it lacks `kid` and the last reload was at least
+    /// [`UNKNOWN_KID_RELOAD`] ago; otherwise the cached set answers, even
+    /// for an unknown `kid` (the caller then refuses the token). A `next`
+    /// key is published a day before it signs, so a fresh `kid` is known
+    /// long before any token carries it.
     ///
     /// # Errors
-    /// Database failures.
+    /// Database failures and unopenable keys, on a reload with nothing
+    /// cached.
     pub async fn verify_keys(
         &self,
         conn: &mut PgConnection,
-        kid: Option<&str>,
+        kid: &str,
+        now: DateTime<Utc>,
     ) -> Result<Option<Arc<KeySet>>> {
-        let cached = self
-            .verify
+        let (cached, loaded_at) = {
+            let cache = self.verify.lock().unwrap_or_else(PoisonError::into_inner);
+            (cache.keys.clone(), cache.loaded_at)
+        };
+        let age = loaded_at.map(|at| now - at);
+        let stale = age.is_none_or(|age| age >= VERIFY_CACHE_TTL || age < TimeDelta::zero());
+        let unknown = cached.as_ref().is_none_or(|keys| !keys.contains(kid));
+        let may_reload_unknown = age.is_none_or(|age| age >= UNKNOWN_KID_RELOAD);
+        let reload = stale || (unknown && may_reload_unknown);
+        if !reload {
+            return Ok(cached);
+        }
+        // Record the attempt before the query, so concurrent misses share it.
+        self.verify
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let (Some(keys), Some(kid)) = (&cached, kid) {
-            if keys.contains(kid) {
-                return Ok(cached);
+            .loaded_at = Some(now);
+        let fresh = match self.jwks(conn).await {
+            Ok(jwks) => match KeySet::from_jwks(&jwks) {
+                Ok(keys) => Some(Arc::new(keys)),
+                Err(error) => {
+                    tracing::error!(%error, "published signing keys are unusable");
+                    None
+                }
+            },
+            Err(error) if cached.is_some() => {
+                tracing::error!(%error, "reloading signing keys failed; keeping the last set");
+                None
             }
-        }
-        let fresh = KeySet::from_jwks(&jwks(conn).await?).ok().map(Arc::new);
+            Err(error) => return Err(error),
+        };
         if let Some(keys) = &fresh {
-            *self.verify.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(keys));
+            self.verify
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .keys = Some(Arc::clone(keys));
         }
         Ok(fresh.or(cached))
     }

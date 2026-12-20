@@ -202,7 +202,7 @@ impl AccountService {
     /// Database failures.
     pub async fn jwks(&self) -> Result<Jwks> {
         let mut conn = self.pool.acquire().await?;
-        keys::jwks(&mut conn).await
+        self.keys.jwks(&mut conn).await
     }
 
     /// The settings.
@@ -615,7 +615,7 @@ impl AccountService {
         let mut conn = self.pool.acquire().await?;
         let keys = self
             .keys
-            .verify_keys(&mut conn, Some(&kid))
+            .verify_keys(&mut conn, &kid, now)
             .await?
             .ok_or(AccountError::InvalidToken)?;
         let claims = intent_cloud_auth::verify_account(access_token, &keys, now.timestamp())

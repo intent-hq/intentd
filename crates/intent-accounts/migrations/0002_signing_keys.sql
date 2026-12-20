@@ -2,11 +2,12 @@
 -- with XChaCha20-Poly1305 under the account API keyring key `key_id`; the
 -- associated data binds `kid`. One `active` key signs; a `next` key is
 -- published before it signs; `retired` keys stay published for a while
--- after (see intent_accounts::keys).
+-- after (see intent_accounts::keys). The public key is not stored: it is
+-- derived from the opened private key, so no database write alone can
+-- publish a key.
 CREATE TABLE signing_key (
     kid          text PRIMARY KEY,
     alg          text NOT NULL DEFAULT 'ES256' CHECK (alg = 'ES256'),
-    public_jwk   jsonb NOT NULL,
     key_id       text NOT NULL,
     nonce        bytea NOT NULL,
     ciphertext   bytea NOT NULL,

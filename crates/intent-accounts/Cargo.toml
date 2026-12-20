@@ -31,7 +31,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["server-graceful", "tokio"] }
-intent-cloud-auth = { path = "../intent-cloud-auth" }
+intent-cloud-auth = { path = "../intent-cloud-auth", version = "0.0.0" }
 reqwest = { workspace = true }
 ring = "0.17"
 serde = { workspace = true }
