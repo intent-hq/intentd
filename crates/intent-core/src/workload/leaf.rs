@@ -286,16 +286,7 @@ pub(super) fn run_shim(args: Vec<OsString>) -> std::process::ExitCode {
     if let Some(score) = score {
         let _ = fs::write("/proc/self/oom_score_adj", score.as_encoded_bytes());
     }
-    if let Some(increment) = nice_increment.and_then(|n| n.to_str()?.parse::<i32>().ok()) {
-        crate::priority::raise_nice(0, increment);
-    }
-    if let Some(want) = io_priority
-        .as_deref()
-        .and_then(std::ffi::OsStr::to_str)
-        .and_then(crate::io_priority::AgentIoPriority::parse)
-    {
-        crate::io_priority::lower_io_priority(0, want);
-    }
+    super::apply_shim_priority(nice_increment.as_deref(), io_priority.as_deref());
     let error = std::process::Command::new(&program).args(rest).exec();
     eprintln!(
         "intentd cgroup-exec: {}: {error}",

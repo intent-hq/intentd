@@ -486,8 +486,9 @@ impl Workload {
     }
 
     /// The program and argv for a PTY spawn of `program args…`: the
-    /// `cgroup-exec` shim around it on Linux once [`init`] ran, unchanged
-    /// elsewhere. Pass the spawned child to [`PtyLaunch::finish_spawn`].
+    /// `cgroup-exec` shim around it on Linux once [`init`] ran (and, for a
+    /// demoted workload, on other Unix hosts), unchanged elsewhere. Pass the
+    /// spawned child to [`PtyLaunch::finish_spawn`].
     #[must_use]
     pub fn pty_launch(&self, program: &str, args: &[String]) -> PtyLaunch {
         let passthrough = || PtyLaunch {
@@ -509,16 +510,7 @@ impl Workload {
             }
             shim.push("--oom-score-adj".into());
             shim.push(self.kind.oom_score_adj().to_string());
-            let nice_increment = self.kind.nice_increment();
-            if nice_increment > 0 {
-                shim.push("--nice-increment".into());
-                shim.push(nice_increment.to_string());
-            }
-            let io = self.kind.io_priority();
-            if io != AgentIoPriority::Off {
-                shim.push("--io-priority".into());
-                shim.push(io.as_str().into());
-            }
+            self.push_priority_args(&mut shim);
             shim.push("--".into());
             shim.push(program.to_owned());
             shim.extend(args.iter().cloned());
@@ -529,8 +521,48 @@ impl Workload {
                 after_spawn: None,
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        // Elsewhere on Unix the shim only sets the priority, so a demoted
+        // workload's first instruction already runs at it. Only a daemon
+        // (which called `init` and dispatches the shim in `main`) uses it,
+        // and only while its executable is still on disk.
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let exe = std::env::current_exe().ok().filter(|exe| exe.is_file());
+            match exe {
+                Some(exe) if STATE.get().is_some() && self.kind.is_demoted() => {
+                    let mut shim = vec![SHIM_SUBCOMMAND.to_owned()];
+                    self.push_priority_args(&mut shim);
+                    shim.push("--".into());
+                    shim.push(program.to_owned());
+                    shim.extend(args.iter().cloned());
+                    PtyLaunch {
+                        program: exe.to_string_lossy().into_owned(),
+                        args: shim,
+                        leaf: None,
+                        after_spawn: None,
+                    }
+                }
+                _ => passthrough(),
+            }
+        }
+        #[cfg(not(unix))]
         passthrough()
+    }
+
+    /// The shim's `--nice-increment` / `--io-priority` arguments for this
+    /// workload's kind (none when it keeps the daemon's priority).
+    #[cfg(unix)]
+    fn push_priority_args(&self, shim: &mut Vec<String>) {
+        let nice_increment = self.kind.nice_increment();
+        if nice_increment > 0 {
+            shim.push("--nice-increment".into());
+            shim.push(nice_increment.to_string());
+        }
+        let io = self.kind.io_priority();
+        if io != AgentIoPriority::Off {
+            shim.push("--io-priority".into());
+            shim.push(io.as_str().into());
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -582,9 +614,60 @@ pub fn dispatch_shim() -> Option<std::process::ExitCode> {
     {
         Some(leaf::run_shim(args.collect()))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
-        eprintln!("intentd {SHIM_SUBCOMMAND}: only supported on Linux");
+        Some(run_priority_shim(args))
+    }
+    #[cfg(not(unix))]
+    {
+        eprintln!("intentd {SHIM_SUBCOMMAND}: only supported on Unix");
         Some(std::process::ExitCode::from(127))
     }
+}
+
+/// Lower this (shim) process to the `--nice-increment` / `--io-priority`
+/// values it was given, before it `exec`s the workload. Bad values are
+/// ignored: priority never makes a spawn fail.
+#[cfg(unix)]
+fn apply_shim_priority(nice_increment: Option<&std::ffi::OsStr>, io: Option<&std::ffi::OsStr>) {
+    if let Some(increment) = nice_increment.and_then(|n| n.to_str()?.parse::<i32>().ok()) {
+        crate::priority::raise_nice(0, increment);
+    }
+    if let Some(want) = io
+        .and_then(std::ffi::OsStr::to_str)
+        .and_then(AgentIoPriority::parse)
+    {
+        crate::io_priority::lower_own_io_priority(want);
+    }
+}
+
+/// The non-Linux shim: `cgroup-exec [--nice-increment N] [--io-priority
+/// low|idle] -- program args…` (no cgroups or OOM score there).
+#[cfg(all(unix, not(target_os = "linux")))]
+fn run_priority_shim(mut rest: impl Iterator<Item = std::ffi::OsString>) -> std::process::ExitCode {
+    use std::os::unix::process::CommandExt;
+    let mut nice_increment = None;
+    let mut io = None;
+    loop {
+        match rest.next() {
+            Some(flag) if flag == "--nice-increment" => nice_increment = rest.next(),
+            Some(flag) if flag == "--io-priority" => io = rest.next(),
+            Some(flag) if flag == "--" => break,
+            _ => {
+                eprintln!("intentd {SHIM_SUBCOMMAND}: usage: {SHIM_SUBCOMMAND} [--nice-increment N] [--io-priority low|idle] -- program [args…]");
+                return std::process::ExitCode::from(127);
+            }
+        }
+    }
+    let Some(program) = rest.next() else {
+        eprintln!("intentd {SHIM_SUBCOMMAND}: missing program");
+        return std::process::ExitCode::from(127);
+    };
+    apply_shim_priority(nice_increment.as_deref(), io.as_deref());
+    let error = std::process::Command::new(&program).args(rest).exec();
+    eprintln!(
+        "intentd {SHIM_SUBCOMMAND}: {}: {error}",
+        program.to_string_lossy()
+    );
+    std::process::ExitCode::from(127)
 }

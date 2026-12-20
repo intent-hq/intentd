@@ -115,17 +115,7 @@ pub fn apply_reduced_io_priority(cmd: &mut std::process::Command, want: AgentIoP
         // to call between fork and exec.
         unsafe {
             cmd.pre_exec(move || {
-                let inherited =
-                    macos::getiopolicy_np(macos::IOPOL_TYPE_DISK, macos::IOPOL_SCOPE_PROCESS);
-                if inherited >= 0 {
-                    if let Some(target) = macos::target(inherited, want) {
-                        let _ = macos::setiopolicy_np(
-                            macos::IOPOL_TYPE_DISK,
-                            macos::IOPOL_SCOPE_PROCESS,
-                            target,
-                        );
-                    }
-                }
+                lower_own_io_priority(want);
                 Ok(())
             });
         }
@@ -145,6 +135,31 @@ pub fn lower_io_priority(pid: i32, want: AgentIoPriority) {
             let _ = linux::set(pid, target);
         }
     }
+}
+
+/// Lower the calling process's IO priority to `want` relative to what it
+/// runs at now; never raises it, ignores errors, and is a no-op where IO
+/// priority is unsupported. Async-signal-safe (syscalls only).
+pub fn lower_own_io_priority(want: AgentIoPriority) {
+    #[cfg(target_os = "linux")]
+    lower_io_priority(0, want);
+    #[cfg(target_os = "macos")]
+    // SAFETY: thin wrappers over the `iopolicysys` syscall with integer
+    // arguments only.
+    unsafe {
+        let inherited = macos::getiopolicy_np(macos::IOPOL_TYPE_DISK, macos::IOPOL_SCOPE_PROCESS);
+        if inherited >= 0 {
+            if let Some(target) = macos::target(inherited, want) {
+                let _ = macos::setiopolicy_np(
+                    macos::IOPOL_TYPE_DISK,
+                    macos::IOPOL_SCOPE_PROCESS,
+                    target,
+                );
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = want;
 }
 
 /// [`AgentIoPriority`] as a `cgroup-exec` shim argument, and back.

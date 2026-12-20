@@ -586,7 +586,10 @@ impl PtyHost {
                 program: spec.command.clone(),
                 args: spec.args.clone(),
                 leaf: None,
-                after_spawn: None,
+                after_spawn: spec
+                    .workload
+                    .as_ref()
+                    .map(intent_core::workload::Workload::kind),
             },
         };
         let mut cmd = CommandBuilder::new(&launch.program);
