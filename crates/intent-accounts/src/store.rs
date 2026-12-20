@@ -261,13 +261,33 @@ pub(crate) async fn verified_email_provider(
     Ok(name.as_deref().and_then(Provider::parse))
 }
 
+/// How [`user_disabled`] locks the user row until the transaction ends.
+/// Either way a disable waits for the transaction, then revokes what it
+/// added.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum UserLock {
+    /// For a reader.
+    Share,
+    /// For a transaction that then writes the user row (a sign-in updating
+    /// it from the profile): taken up front, so two such transactions
+    /// queue instead of deadlocking on a share-to-update upgrade.
+    Update,
+}
+
 /// Whether the user is disabled; `None` for an unknown user.
-pub(crate) async fn user_disabled(conn: &mut PgConnection, user_id: &str) -> Result<Option<bool>> {
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM account_user WHERE id = $1 FOR SHARE")
-            .bind(user_id)
-            .fetch_optional(conn)
-            .await?;
+pub(crate) async fn user_disabled(
+    conn: &mut PgConnection,
+    user_id: &str,
+    lock: UserLock,
+) -> Result<Option<bool>> {
+    let sql = match lock {
+        UserLock::Share => "SELECT status FROM account_user WHERE id = $1 FOR SHARE",
+        UserLock::Update => "SELECT status FROM account_user WHERE id = $1 FOR NO KEY UPDATE",
+    };
+    let status: Option<String> = sqlx::query_scalar(sql)
+        .bind(user_id)
+        .fetch_optional(conn)
+        .await?;
     Ok(status.map(|s| s == "disabled"))
 }
 

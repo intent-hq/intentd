@@ -656,3 +656,44 @@ async fn revoking_while_refreshing_leaves_no_live_token() {
         );
     }
 }
+
+#[tokio::test]
+async fn concurrent_sign_ins_through_two_identities_of_one_user_both_succeed() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    // Different emails: no shared email lock serialises the two.
+    h.google
+        .add("go-ada", profile("g-77", "ada.lovelace@gmail.com"));
+    let ada = sign_in(&h, Provider::Github, "gh-ada").await;
+    let verifier = new_verifier();
+    let url = h
+        .service
+        .start_link(
+            &ada.refresh_token,
+            Provider::Google,
+            start_request(&verifier),
+        )
+        .await
+        .expect("start link");
+    let flow = browser(&h, Provider::Google, &url, "go-ada", verifier).await;
+    h.service
+        .exchange_code(&flow.code(), &flow.verifier)
+        .await
+        .expect("link");
+
+    for round in 0..10 {
+        let github = sign_in_flow(&h, Provider::Github, "gh-ada").await;
+        let google = sign_in_flow(&h, Provider::Google, "go-ada").await;
+        let (github_code, google_code) = (github.code(), google.code());
+        let (a, b) = tokio::join!(
+            h.service.exchange_code(&github_code, &github.verifier),
+            h.service.exchange_code(&google_code, &google.verifier)
+        );
+        assert!(
+            matches!(a, Ok(Exchange::SignedIn(_))) && matches!(b, Ok(Exchange::SignedIn(_))),
+            "round {round}: {a:?} / {b:?}"
+        );
+    }
+}

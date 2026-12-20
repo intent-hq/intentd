@@ -10,6 +10,7 @@ use sqlx::PgPool;
 use url::Url;
 
 use crate::error::{AccountError, Result};
+use crate::store::UserLock;
 use crate::{
     ids, pkce, store, AccountsConfig, AuthorizeRequest, Clock, Provider, ProviderClient,
     ProviderProfile,
@@ -341,7 +342,7 @@ impl AccountService {
                 check_link(&mut conn, user_id, provider, &profile).await?;
             }
             None => {
-                resolve_sign_in(&mut conn, provider, &profile).await?;
+                resolve_sign_in(&mut conn, provider, &profile, UserLock::Share).await?;
             }
         }
         let one_time = ids::random_token(32);
@@ -405,7 +406,9 @@ impl AccountService {
             tx.commit().await?;
             return Ok(Exchange::Linked(user));
         }
-        let user_id = if let Some(user_id) = resolve_sign_in(&mut tx, provider, &profile).await? {
+        let user_id = if let Some(user_id) =
+            resolve_sign_in(&mut tx, provider, &profile, UserLock::Update).await?
+        {
             store::update_identity(&mut tx, provider, &profile).await?;
             store::update_user_from_profile(&mut tx, &user_id, &profile).await?;
             user_id
@@ -512,7 +515,7 @@ impl AccountService {
             .await?
             .ok_or(SessionProblem::Invalid)?;
         store::lock_family(conn, &family_id).await?;
-        if store::user_disabled(conn, &user_id).await? != Some(false) {
+        if store::user_disabled(conn, &user_id, UserLock::Share).await? != Some(false) {
             return Err(SessionProblem::Disabled);
         }
         let row = store::session_for_update(conn, &hash)
@@ -647,9 +650,10 @@ async fn resolve_sign_in(
     conn: &mut sqlx::PgConnection,
     provider: Provider,
     profile: &ProviderProfile,
+    lock: UserLock,
 ) -> Result<Option<String>> {
     if let Some(user_id) = store::identity_owner(conn, provider, &profile.subject).await? {
-        if store::user_disabled(conn, &user_id).await? != Some(false) {
+        if store::user_disabled(conn, &user_id, lock).await? != Some(false) {
             return Err(AccountError::AccountDisabled);
         }
         return Ok(Some(user_id));
@@ -672,7 +676,7 @@ async fn check_link(
     provider: Provider,
     profile: &ProviderProfile,
 ) -> Result<()> {
-    if store::user_disabled(conn, user_id).await? != Some(false) {
+    if store::user_disabled(conn, user_id, UserLock::Share).await? != Some(false) {
         return Err(AccountError::AccountDisabled);
     }
     let owner = store::identity_owner(conn, provider, &profile.subject).await?;
