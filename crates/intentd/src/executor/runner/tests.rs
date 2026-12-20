@@ -1652,6 +1652,124 @@ async fn node_runner_plain_stop_of_home_agent_skips_blocking_home_push() {
     drop(held);
 }
 
+fn home_open_frame(workspace: &str, home: &str) -> intent_core::node_link::HomeOpen {
+    intent_core::node_link::HomeOpen {
+        request_id: intent_core::node_link::LinkId::new_v4(),
+        workspace_id: WorkspaceId::from(workspace),
+        home_id: intent_core::HomeId::from(home),
+        base_commit: "base".into(),
+        repo_key: "repo".into(),
+        checkout: intent_core::node_link::PreparedCheckout {
+            submodules: Vec::new(),
+            setup: None,
+        },
+        restore: None,
+    }
+}
+
+/// Open `home` of ws-1, then close it as a restart does: it stays leased
+/// with its checkout on disk, and the next launch into it reopens it.
+async fn leased_unopened_home(h: &Harness, home: &str) -> intent_core::node_link::HomeRef {
+    let reply = h.runner.home_open(home_open_frame("ws-1", home)).await;
+    assert_eq!(
+        reply.outcome,
+        intent_core::node_link::HomeOpenOutcome::Ready,
+        "{reply:?}"
+    );
+    let home = intent_core::node_link::HomeRef {
+        workspace_id: WorkspaceId::from("ws-1"),
+        home_id: intent_core::HomeId::from(home),
+    };
+    wait_for_home_setup_done(&h.runner, &home.workspace_id, &home.home_id).await;
+    h.runner.close_homes();
+    assert!(h.runner.leased_unopened(&home));
+    home
+}
+
+/// Regression (intent1, 2026-12-20): a fresh home open stalled in its
+/// checkout held the one runner-wide open lock, so the bind-time reopen and
+/// every launch into a leased home not reopened since the restart waited
+/// behind it, and no agent started for ten minutes.
+#[tokio::test]
+async fn node_runner_stalled_home_open_does_not_block_launch_into_another_home() {
+    use intent_core::node_link::{CheckoutOf, HomeOpenOutcome, HomeRef};
+    let Some(h) = harness(2, &[]) else { return };
+    let home_a = leased_unopened_home(&h, "home-a").await;
+
+    let pause = intentd_test_support::PausePoint::new("home-b checkout");
+    *h.checkouts.hold_prepare_home.lock().unwrap() =
+        Some((intent_core::HomeId::from("home-b"), pause.clone()));
+    let runner = h.runner.clone();
+    let mut open_b =
+        tokio::spawn(async move { runner.home_open(home_open_frame("ws-2", "home-b")).await });
+    pause.reached(&mut open_b).await;
+
+    // The bind-time reopen of the whole lease runs too, as after a restart.
+    let home_b = HomeRef {
+        workspace_id: WorkspaceId::from("ws-2"),
+        home_id: intent_core::HomeId::from("home-b"),
+    };
+    let runner = h.runner.clone();
+    let lease = vec![home_b, home_a.clone()];
+    let resume = tokio::spawn(async move { runner.resume_leased_homes(&lease).await });
+
+    let mut cmd = launch("a1");
+    cmd.checkout_of = Some(CheckoutOf::Home(home_a));
+    h.runner.launch(cmd).await;
+    wait_for(
+        &h.runner,
+        "a1 started while home-b's open is stalled",
+        started("a1"),
+    )
+    .await;
+
+    pause.release();
+    let reply = tokio::time::timeout(wait(), open_b)
+        .await
+        .expect("home-b's open ended once released")
+        .unwrap();
+    assert_eq!(reply.outcome, HomeOpenOutcome::Ready, "{reply:?}");
+    tokio::time::timeout(wait(), resume)
+        .await
+        .expect("the bind-time reopen ended")
+        .unwrap();
+}
+
+/// A launch whose own home stays busy past the home wait exits with a
+/// journaled checkout failure instead of waiting without end.
+#[tokio::test]
+async fn node_runner_launch_into_a_home_held_past_the_wait_exits_with_a_checkout_failure() {
+    use intent_core::node_link::{CheckoutOf, HomeOpenOutcome};
+    let Some(h) = harness(2, &[]) else { return };
+    let home_a = leased_unopened_home(&h, "home-a").await;
+    h.runner.set_home_wait(Duration::from_millis(200));
+
+    let pause = intentd_test_support::PausePoint::new("home-a reopen");
+    *h.checkouts.hold_prepare_home.lock().unwrap() = Some((home_a.home_id.clone(), pause.clone()));
+    let runner = h.runner.clone();
+    let mut open_a =
+        tokio::spawn(async move { runner.home_open(home_open_frame("ws-1", "home-a")).await });
+    pause.reached(&mut open_a).await;
+
+    let mut cmd = launch("a1");
+    cmd.checkout_of = Some(CheckoutOf::Home(home_a));
+    h.runner.launch(cmd).await;
+    let all = wait_for(&h.runner, "a1 exited", exited("a1")).await;
+    let error = exit_error(find(&all, exited("a1"))).expect("an exit error");
+    assert!(
+        error.starts_with(codes::CHECKOUT) && error.contains("home-a"),
+        "{error}"
+    );
+    assert!(!all.iter().any(started("a1")), "a1 never started");
+
+    pause.release();
+    let reply = tokio::time::timeout(wait(), open_a)
+        .await
+        .expect("home-a's open ended once released")
+        .unwrap();
+    assert_eq!(reply.outcome, HomeOpenOutcome::Ready, "{reply:?}");
+}
+
 /// Regression: plain-stopping a home-sharing agent followed immediately by
 /// daemon shutdown (before the home watcher's debounce tick fires) still
 /// drains the scheduled home backup before `shutdown()` returns.
@@ -6479,8 +6597,8 @@ async fn work_counts_home_open_setup_calls_pushes_and_stops() {
     let setup_started = gate_dir.path().join("home-setup-started");
     let setup_release = gate_dir.path().join("home-setup-release");
 
-    // 1. Holding `home_opens` keeps `home_open` in flight before `insert_home`.
-    let hold_open = h.runner.inner.home_opens.clone().lock_owned().await;
+    // 1. Holding the home's lock keeps `home_open` in flight before `insert_home`.
+    let hold_open = h.runner.inner.home_opens.of(&home_id).lock_owned().await;
     let runner_for_open = h.runner.clone();
     let open_frame = HomeOpen {
         request_id: LinkId::new_v4(),

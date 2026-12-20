@@ -1245,6 +1245,10 @@ pub(super) struct PlainCheckouts {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    /// Every home checkout of the named home pauses here first, like a
+    /// fetch from head that stalls.
+    pub(super) hold_prepare_home:
+        std::sync::Mutex<Option<(HomeId, Arc<intentd_test_support::PausePoint>)>>,
 }
 
 /// Beside the test home directories (so it outlives a removed checkout):
@@ -1308,6 +1312,7 @@ impl PlainCheckouts {
             hold_discard: std::sync::Mutex::default(),
             hold_home_purge: std::sync::Mutex::default(),
             hold_agent_purge: std::sync::Mutex::default(),
+            hold_prepare_home: std::sync::Mutex::default(),
         })
     }
 
@@ -1532,6 +1537,16 @@ impl Checkouts for PlainCheckouts {
         progress: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, anyhow::Result<Prepared>> {
         Box::pin(async move {
+            let pause = self
+                .hold_prepare_home
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(held, _)| held == &home.home_id)
+                .map(|(_, pause)| pause.clone());
+            if let Some(pause) = pause {
+                pause.pause().await;
+            }
             for pin in submodules {
                 progress(&format!("Fetching {}…", pin.path));
             }

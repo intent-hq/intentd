@@ -405,7 +405,7 @@ impl CheckoutCache {
         if let Err(error) = deleted {
             tracing::warn!(%error, "node git: the warm template delete task failed");
         }
-        let _serial = self.lock.lock().await;
+        let _serial = self.lock.lock("warm_build").await;
         self.prune_cache(&cache).await?;
         self.prune_dir(
             &self
@@ -425,7 +425,7 @@ impl CheckoutCache {
         pins: &[SubmodulePin],
         template: &Path,
     ) -> Result<()> {
-        let _serial = self.lock.lock().await;
+        let _serial = self.lock.lock("warm_template").await;
         let mut add = self.git.command(cache);
         add.args(["worktree", "add", "--quiet", "--detach"])
             .arg(template)
