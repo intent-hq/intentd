@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.514] - 2026-12-20
+
+### 🚀 Features
+
+- *(cloud)* Add NoMac as a cloud machine provider ([#4583](https://github.com/intent-hq/intentd/pull/4583))
+
+### 🧪 Testing
+
+- *(remote)* An outdated machine is update-required until it is updated ([#4595](https://github.com/intent-hq/intentd/pull/4595))
+
+
 ## [0.11.513] - 2026-12-20
 
 ### 🚀 Features
