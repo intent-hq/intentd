@@ -49,6 +49,28 @@ impl Clock for ManualClock {
     }
 }
 
+/// When access-token signing keys rotate.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyPolicy {
+    /// How long a key signs (30 days).
+    pub rotation: TimeDelta,
+    /// How long a `next` key is published before it signs (24 h).
+    pub next_lead: TimeDelta,
+    /// How long a retired key stays published (25 h: the longest token
+    /// life plus a margin).
+    pub retired_keep: TimeDelta,
+}
+
+impl Default for KeyPolicy {
+    fn default() -> Self {
+        Self {
+            rotation: TimeDelta::days(30),
+            next_lead: TimeDelta::hours(24),
+            retired_keep: TimeDelta::hours(25),
+        }
+    }
+}
+
 /// Account API settings.
 #[derive(Debug, Clone)]
 pub struct AccountsConfig {
@@ -66,6 +88,11 @@ pub struct AccountsConfig {
     pub refresh_idle_ttl: TimeDelta,
     /// Absolute session lifetime from sign-in (180 days).
     pub session_ttl: TimeDelta,
+    /// Lifetime of an account access token, the bearer of the account
+    /// API's own endpoints (15 min).
+    pub account_token_ttl: TimeDelta,
+    /// Signing-key rotation.
+    pub key_policy: KeyPolicy,
 }
 
 impl AccountsConfig {
@@ -79,6 +106,8 @@ impl AccountsConfig {
             code_ttl: TimeDelta::seconds(60),
             refresh_idle_ttl: TimeDelta::days(30),
             session_ttl: TimeDelta::days(180),
+            account_token_ttl: TimeDelta::minutes(15),
+            key_policy: KeyPolicy::default(),
         }
     }
 

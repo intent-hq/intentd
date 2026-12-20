@@ -246,19 +246,23 @@ pub(crate) async fn has_provider(
     .await?)
 }
 
-/// A provider an existing identity with verified `email` signs in with.
-pub(crate) async fn verified_email_provider(
+/// The user an existing identity with verified `email` belongs to, and a
+/// provider it signs in with (the oldest such identity).
+pub(crate) async fn verified_email_owner(
     conn: &mut PgConnection,
     email: &str,
-) -> Result<Option<Provider>> {
-    let name: Option<String> = sqlx::query_scalar(
-        "SELECT provider FROM user_identity WHERE email_verified AND lower(email) = lower($1) \
-         ORDER BY linked_at LIMIT 1",
+) -> Result<Option<(String, Provider)>> {
+    let row = sqlx::query(
+        "SELECT user_id, provider FROM user_identity \
+         WHERE email_verified AND lower(email) = lower($1) ORDER BY linked_at LIMIT 1",
     )
     .bind(email)
     .fetch_optional(conn)
     .await?;
-    Ok(name.as_deref().and_then(Provider::parse))
+    Ok(row.and_then(|r| {
+        let provider: String = r.get("provider");
+        Some((r.get("user_id"), Provider::parse(&provider)?))
+    }))
 }
 
 /// How [`user_disabled`] locks the user row until the transaction ends.

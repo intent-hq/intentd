@@ -96,12 +96,15 @@ async fn sign_in_refresh_me_and_logout_over_http() {
     let grant = sign_in(&api, "github", "gh-ada").await;
     let token = grant["refresh_token"].as_str().unwrap().to_owned();
     assert!(token.starts_with("irt_"));
+    let access = grant["access_token"].as_str().unwrap().to_owned();
+    assert!(grant["access_token_expires_at"].is_string());
+    assert_eq!(grant["token_type"], "Bearer");
     assert_eq!(grant["user"]["identities"][0]["provider"], "github");
 
     let me = api
         .http
         .get(api.base.join("v1/me").unwrap())
-        .bearer_auth(&token)
+        .bearer_auth(&access)
         .send()
         .await
         .unwrap();
@@ -142,7 +145,7 @@ async fn sign_in_refresh_me_and_logout_over_http() {
     assert_eq!(reused["error"], "refresh_reused");
 
     let again = sign_in(&api, "github", "gh-ada").await;
-    let token = again["refresh_token"].as_str().unwrap();
+    let token = again["access_token"].as_str().unwrap();
     let logout = api
         .http
         .post(api.base.join("v1/session/logout").unwrap())
@@ -169,7 +172,7 @@ async fn link_endpoint_and_error_routes() {
     h.github.add("gh-ada", profile("1001", "ada@example.com"));
     let api = api(&h).await;
     let grant = sign_in(&api, "github", "gh-ada").await;
-    let token = grant["refresh_token"].as_str().unwrap();
+    let token = grant["access_token"].as_str().unwrap();
 
     let verifier = new_verifier();
     let link = api
@@ -448,4 +451,97 @@ async fn serving_requires_a_migrated_database() {
         error.to_string().contains("intentd-accounts migrate"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn refresh_token_is_refused_as_a_bearer() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let api = api(&h).await;
+    let grant = sign_in(&api, "github", "gh-ada").await;
+    let refresh = grant["refresh_token"].as_str().unwrap();
+    let request = |method: reqwest::Method, path: &str| {
+        api.http
+            .request(method, api.base.join(path).unwrap())
+            .bearer_auth(refresh)
+    };
+    // Every bearer endpoint refuses the refresh token, and none of them
+    // rotates or ends the session.
+    for response in [
+        request(reqwest::Method::GET, "v1/me").send().await.unwrap(),
+        request(reqwest::Method::POST, "v1/session/logout")
+            .send()
+            .await
+            .unwrap(),
+        request(reqwest::Method::DELETE, "v1/me/identities/github")
+            .send()
+            .await
+            .unwrap(),
+        request(reqwest::Method::POST, "v1/me/identities/google/link")
+            .json(&json!({
+                "code_challenge": pkce::challenge(&new_verifier()),
+                "state": "s",
+                "redirect_uri": CLIENT_REDIRECT,
+            }))
+            .send()
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers()["www-authenticate"],
+            r#"Bearer error="invalid_token""#
+        );
+    }
+    let refreshed = api
+        .http
+        .post(api.base.join("v1/session/refresh").unwrap())
+        .json(&json!({ "refresh_token": refresh }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refreshed.status(), StatusCode::OK, "the session is intact");
+}
+
+#[tokio::test]
+async fn jwks_endpoint_publishes_the_signing_key() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let api = api(&h).await;
+    let response = api
+        .http
+        .get(api.base.join(".well-known/jwks.json").unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "public, max-age=300");
+    let jwks: intent_cloud_auth::Jwks = response.json().await.unwrap();
+    let keys = intent_cloud_auth::KeySet::from_jwks(&jwks).unwrap();
+    assert_eq!(keys.len(), 1);
+    for key in &jwks.keys {
+        assert!(
+            serde_json::to_value(key).unwrap().get("d").is_none(),
+            "no private part"
+        );
+    }
+    // The access token from a sign-in verifies against it.
+    let grant = sign_in(&api, "github", "gh-ada").await;
+    let access = grant["access_token"].as_str().unwrap();
+    let now = h.clock_now().timestamp();
+    let claims = intent_cloud_auth::verify_account(access, &keys, now).unwrap();
+    assert_eq!(claims.sub, grant["user"]["id"].as_str().unwrap());
+    assert_eq!(claims.sid, grant["session_id"].as_str().unwrap());
+    assert!(claims.exp - claims.iat <= 15 * 60);
+    let post = api
+        .http
+        .post(api.base.join(".well-known/jwks.json").unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
 }

@@ -7,19 +7,25 @@
 //! intentd-accounts --version           # or -V: the version and build commit
 //! ```
 //!
-//! Settings come from the environment; see `intent_accounts::env`.
+//! Settings come from the environment; see `intent_accounts::env`. `serve`
+//! creates the first signing key if there is none, then runs a key
+//! rotation step every five minutes.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use intent_accounts::env::{secret_vars, ServeSettings, DATABASE_URL_ENV};
+use intent_accounts::env::{secret_vars, ServeSettings, DATABASE_URL_ENV, KEYS_FILE_ENV};
+use intent_accounts::keys::Keyring;
 use intent_accounts::{
     AccountService, AccountsConfig, GithubClient, GithubEndpoints, GoogleClient, GoogleEndpoints,
     Provider, ProviderClient, SystemClock,
 };
 
 const POOL_CONNECTIONS: u32 = 16;
+/// How often `serve` runs a signing-key rotation step. Steps are due days
+/// apart; this only bounds how late one runs.
+const ROTATE_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 
 enum Command {
     Serve,
@@ -143,6 +149,8 @@ async fn run(command: Command, url: &str, settings: Option<ServeSettings>) -> Re
                 ),
                 BTreeMap::new(),
                 Arc::new(SystemClock),
+                // Disabling signs nothing.
+                Keyring::random("unused"),
             );
             service.disable_user(&id).await.map_err(|e| e.to_string())
         }
@@ -173,17 +181,39 @@ async fn serve(pool: sqlx::PgPool, settings: ServeSettings) -> Result<(), String
         };
         providers.insert(provider, client);
     }
+    let keyring = load_keyring(&settings.keys_file, &settings.active_key)?;
     let service = Arc::new(AccountService::new(
         pool,
         settings.config,
         providers,
         Arc::new(SystemClock),
+        keyring,
     ));
+    // A signing key exists before the first request.
+    service
+        .rotate_keys()
+        .await
+        .map_err(|e| format!("signing keys: {e}"))?;
+    let rotation = {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(ROTATE_EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            every.tick().await;
+            loop {
+                every.tick().await;
+                if let Err(error) = service.rotate_keys().await {
+                    tracing::error!(%error, "signing-key rotation failed; retrying later");
+                }
+            }
+        })
+    };
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await
         .map_err(|e| format!("listen on {}: {e}", settings.listen))?;
     tracing::info!(addr = %settings.listen, "intentd-accounts listening");
     intent_accounts::http::serve(listener, service, shutdown_signal()).await;
+    rotation.abort();
     tracing::info!("intentd-accounts stopped");
     Ok(())
 }
@@ -202,4 +232,28 @@ async fn shutdown_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+/// The keyring from its key file, which must not be readable by group or
+/// others. Errors name the path, never a key.
+fn load_keyring(path: &std::path::Path, active: &str) -> Result<Keyring, String> {
+    let shown = path.display();
+    let metadata = std::fs::metadata(path).map_err(|e| format!("{KEYS_FILE_ENV} {shown}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = metadata.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{KEYS_FILE_ENV} {shown} is readable by group or others (mode {:o}); chmod 600 it",
+                mode & 0o777
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = metadata;
+    let text = zeroize::Zeroizing::new(
+        std::fs::read_to_string(path).map_err(|e| format!("{KEYS_FILE_ENV} {shown}: {e}"))?,
+    );
+    Keyring::parse(&text, active).map_err(|e| format!("{KEYS_FILE_ENV} {shown}: {e}"))
 }

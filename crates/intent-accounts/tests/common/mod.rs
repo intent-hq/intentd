@@ -149,6 +149,7 @@ pub struct Harness {
     pub service: Arc<AccountService>,
     pub pool: PgPool,
     pub clock: ManualClock,
+    pub keyring: intent_accounts::keys::Keyring,
     pub github: Arc<FakeProvider>,
     pub google: Arc<FakeProvider>,
 }
@@ -163,19 +164,46 @@ impl Harness {
         providers.insert(Provider::Github, github.clone());
         providers.insert(Provider::Google, google.clone());
         let config = AccountsConfig::new(Url::parse("https://accounts.test/").unwrap());
+        let keyring = intent_accounts::keys::Keyring::random("test-key");
         let service = Arc::new(AccountService::new(
             pool.clone(),
             config,
             providers,
             Arc::new(clock.clone()),
+            keyring.clone(),
         ));
+        service.rotate_keys().await.expect("first signing key");
         Some(Self {
             service,
             pool,
             clock,
+            keyring,
             github,
             google,
         })
+    }
+
+    /// Another API process on the same database and keyring, with
+    /// nothing cached yet (a new replica, or a restart).
+    pub fn fresh_service(&self) -> Arc<AccountService> {
+        Arc::new(AccountService::new(
+            self.pool.clone(),
+            AccountsConfig::new(Url::parse("https://accounts.test/").unwrap()),
+            BTreeMap::new(),
+            Arc::new(self.clock.clone()),
+            self.keyring.clone(),
+        ))
+    }
+
+    /// The harness clock's reading.
+    pub fn clock_now(&self) -> chrono::DateTime<Utc> {
+        intent_accounts::Clock::now(&self.clock)
+    }
+
+    /// The published keys as a verifier would load them.
+    pub async fn key_set(&self) -> intent_cloud_auth::KeySet {
+        intent_cloud_auth::KeySet::from_jwks(&self.service.jwks().await.expect("jwks"))
+            .expect("usable keys")
     }
 
     pub fn provider(&self, provider: Provider) -> &FakeProvider {

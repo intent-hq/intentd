@@ -5,9 +5,13 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use chrono::TimeDelta;
 use common::{browser, new_verifier, profile, sign_in, sign_in_flow, start_request, Harness};
 use intent_accounts::{AccountError, Clock as _, Exchange, Provider};
+use intentd_test_support::test_timeout;
 
 // ---- A0 §12 red-first tests ----
 
@@ -74,7 +78,7 @@ async fn refresh_reuse_revokes_the_family() {
         Err(AccountError::InvalidGrant)
     );
     assert_eq!(
-        h.service.me(&second.refresh_token).await,
+        h.service.me(&second.access_token).await,
         Err(AccountError::InvalidToken)
     );
     // Another session of the same user is untouched.
@@ -107,7 +111,7 @@ async fn same_verified_email_on_a_second_provider_refuses_with_a_link_prompt() {
     let url = h
         .service
         .start_link(
-            &ada.refresh_token,
+            &ada.access_token,
             Provider::Google,
             start_request(&verifier),
         )
@@ -144,7 +148,7 @@ async fn disabled_user_cannot_refresh() {
         Err(AccountError::AccountDisabled)
     );
     assert_eq!(
-        h.service.me(&grant.refresh_token).await,
+        h.service.me(&grant.access_token).await,
         Err(AccountError::AccountDisabled)
     );
     // Nor sign in again.
@@ -324,7 +328,7 @@ async fn link_refusals_and_unlink() {
     let url = h
         .service
         .start_link(
-            &ada.refresh_token,
+            &ada.access_token,
             Provider::Google,
             start_request(&verifier),
         )
@@ -338,7 +342,7 @@ async fn link_refusals_and_unlink() {
     let url = h
         .service
         .start_link(
-            &ada.refresh_token,
+            &ada.access_token,
             Provider::Github,
             start_request(&verifier),
         )
@@ -352,11 +356,11 @@ async fn link_refusals_and_unlink() {
 
     // Bob cannot unlink his only identity, nor one he lacks.
     assert_eq!(
-        h.service.unlink(&bob.refresh_token, Provider::Google).await,
+        h.service.unlink(&bob.access_token, Provider::Google).await,
         Err(AccountError::LastIdentity)
     );
     assert_eq!(
-        h.service.unlink(&bob.refresh_token, Provider::Github).await,
+        h.service.unlink(&bob.access_token, Provider::Github).await,
         Err(AccountError::NotLinked(Provider::Github))
     );
     // A bogus bearer cannot start a link.
@@ -371,7 +375,7 @@ async fn link_refusals_and_unlink() {
     let url = h
         .service
         .start_link(
-            &bob.refresh_token,
+            &bob.access_token,
             Provider::Github,
             start_request(&verifier),
         )
@@ -384,7 +388,7 @@ async fn link_refusals_and_unlink() {
     ));
     let user = h
         .service
-        .unlink(&bob.refresh_token, Provider::Google)
+        .unlink(&bob.access_token, Provider::Google)
         .await
         .unwrap();
     assert_eq!(user.identities.len(), 1);
@@ -441,12 +445,12 @@ async fn logout_ends_only_that_session_and_profile_updates_on_sign_in() {
         b.user.identities[0].email.as_deref(),
         Some("ada@new.example")
     );
-    h.service.logout(&a.refresh_token).await.expect("logout");
+    h.service.logout(&a.access_token).await.expect("logout");
     assert_eq!(
-        h.service.me(&a.refresh_token).await,
+        h.service.me(&a.access_token).await,
         Err(AccountError::InvalidToken)
     );
-    assert_eq!(h.service.me(&b.refresh_token).await.unwrap().id, a.user.id);
+    assert_eq!(h.service.me(&b.access_token).await.unwrap().id, a.user.id);
 }
 
 // ---- Sessions behind pending links, and races ----
@@ -465,14 +469,14 @@ async fn a_pending_link_dies_with_the_session_that_started_it() {
     let url = h
         .service
         .start_link(
-            &ada.refresh_token,
+            &ada.access_token,
             Provider::Google,
             start_request(&verifier),
         )
         .await
         .expect("start link");
     let flow = browser(&h, Provider::Google, &url, "go-ada", verifier).await;
-    h.service.logout(&ada.refresh_token).await.expect("logout");
+    h.service.logout(&ada.access_token).await.expect("logout");
     assert_eq!(
         h.service.exchange_code(&flow.code(), &flow.verifier).await,
         Err(AccountError::InvalidGrant)
@@ -484,13 +488,13 @@ async fn a_pending_link_dies_with_the_session_that_started_it() {
     let url = h
         .service
         .start_link(
-            &ada.refresh_token,
+            &ada.access_token,
             Provider::Google,
             start_request(&verifier),
         )
         .await
         .expect("start link");
-    h.service.logout(&ada.refresh_token).await.expect("logout");
+    h.service.logout(&ada.access_token).await.expect("logout");
     let flow = browser(&h, Provider::Google, &url, "go-ada", verifier).await;
     assert_eq!(flow.param("error").as_deref(), Some("invalid_grant"));
 
@@ -631,7 +635,7 @@ async fn revoking_while_refreshing_leaves_no_live_token() {
         let grant = sign_in(&h, Provider::Github, "gh-ada").await;
         let (_, logout) = tokio::join!(
             h.service.refresh(&grant.refresh_token),
-            h.service.logout(&grant.refresh_token)
+            h.service.logout(&grant.access_token)
         );
         if logout.is_ok() {
             assert_eq!(
@@ -671,7 +675,7 @@ async fn concurrent_sign_ins_through_two_identities_of_one_user_both_succeed() {
     let url = h
         .service
         .start_link(
-            &ada.refresh_token,
+            &ada.access_token,
             Provider::Google,
             start_request(&verifier),
         )
@@ -696,4 +700,315 @@ async fn concurrent_sign_ins_through_two_identities_of_one_user_both_succeed() {
             "round {round}: {a:?} / {b:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn same_email_on_a_new_subject_at_the_same_provider_is_email_in_use() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-old", profile("1001", "ada@example.com"));
+    h.github.add("gh-new", profile("2002", "ada@example.com"));
+    sign_in(&h, Provider::Github, "gh-old").await;
+
+    // A new GitHub account now holds Ada's verified email. Linking it to
+    // the existing user can never work (one identity per provider), so the
+    // answer is not `link_required`.
+    let flow = sign_in_flow(&h, Provider::Github, "gh-new").await;
+    assert_eq!(flow.param("error").as_deref(), Some("email_in_use"));
+    assert!(flow.param("existing_provider").is_none());
+    assert!(flow.param("code").is_none());
+
+    // With a second provider on the user, the answer is the same: the user
+    // already has a GitHub identity.
+    h.google.add("go-ada", profile("g-1", "ada@example.com"));
+    let flow = sign_in_flow(&h, Provider::Google, "go-ada").await;
+    assert_eq!(flow.param("error").as_deref(), Some("link_required"));
+    let flow = sign_in_flow(&h, Provider::Github, "gh-new").await;
+    assert_eq!(flow.param("error").as_deref(), Some("email_in_use"));
+}
+
+#[tokio::test]
+async fn account_token_ends_with_its_session_and_refuses_other_tokens() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let grant = sign_in(&h, Provider::Github, "gh-ada").await;
+    assert_eq!(
+        h.service.me(&grant.access_token).await.unwrap().id,
+        grant.user.id
+    );
+    // The refresh token is never a bearer.
+    assert_eq!(
+        h.service.me(&grant.refresh_token).await,
+        Err(AccountError::InvalidToken)
+    );
+    // A token from a key the account API never published.
+    let stranger = intent_cloud_auth::Es256Signer::generate("stranger").unwrap();
+    let now = h.clock_now().timestamp();
+    let forged = stranger
+        .sign_account(&intent_cloud_auth::AccountClaims {
+            iss: intent_cloud_auth::ISSUER.into(),
+            aud: intent_cloud_auth::ACCOUNTS_AUDIENCE.into(),
+            sub: grant.user.id.clone(),
+            sid: grant.session_id.clone(),
+            iat: now,
+            nbf: now,
+            exp: now + 60,
+            jti: "j".into(),
+        })
+        .unwrap();
+    assert_eq!(h.service.me(&forged).await, Err(AccountError::InvalidToken));
+    // It expires after 15 minutes.
+    h.clock.advance(TimeDelta::minutes(16));
+    assert_eq!(
+        h.service.me(&grant.access_token).await,
+        Err(AccountError::InvalidToken)
+    );
+    // A refresh mints a new one; a logout ends it at once.
+    let fresh = h.service.refresh(&grant.refresh_token).await.unwrap();
+    h.service.me(&fresh.access_token).await.unwrap();
+    h.service.logout(&fresh.access_token).await.unwrap();
+    assert_eq!(
+        h.service.me(&fresh.access_token).await,
+        Err(AccountError::InvalidToken)
+    );
+}
+
+#[tokio::test]
+async fn kid_rotation_publishes_next_early_and_keeps_old_keys_25_hours() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let kid_of = |token: &str| intent_cloud_auth::token_kid(token).unwrap();
+    let first = sign_in(&h, Provider::Github, "gh-ada").await;
+    let old_kid = kid_of(&first.access_token);
+    assert_eq!(h.key_set().await.len(), 1);
+
+    // A day before the 30-day mark, the next key is published but does not
+    // sign yet.
+    h.clock.advance(TimeDelta::days(29));
+    let done = h.service.rotate_keys().await.unwrap();
+    let next_kid = done.published_next.clone().expect("next key published");
+    let keys = h.key_set().await;
+    assert!(keys.contains(&old_kid) && keys.contains(&next_kid));
+    let grant = h.service.refresh(&first.refresh_token).await.unwrap();
+    let last_old_at = h.clock_now().timestamp();
+    assert_eq!(kid_of(&grant.access_token), old_kid);
+    assert!(!h.service.rotate_keys().await.unwrap().changed());
+
+    // At 30 days the next key signs; the old one stays published.
+    h.clock.advance(TimeDelta::days(1));
+    let done = h.service.rotate_keys().await.unwrap();
+    assert_eq!(done.activated.as_deref(), Some(next_kid.as_str()));
+    let last_old = grant.access_token.clone();
+    let grant = h.service.refresh(&grant.refresh_token).await.unwrap();
+    assert_eq!(kid_of(&grant.access_token), next_kid);
+    // The service's own verifier follows the rotation: its cached key set
+    // reloads, and the token from the new key works as a bearer.
+    assert_eq!(
+        h.service.me(&grant.access_token).await.unwrap().id,
+        first.user.id
+    );
+
+    // A token the old key signed still checks out for 25 hours.
+    h.clock
+        .advance(TimeDelta::hours(25) - TimeDelta::minutes(1));
+    assert!(h.service.rotate_keys().await.unwrap().deleted.is_empty());
+    let keys = h.key_set().await;
+    assert!(keys.contains(&old_kid));
+    assert_eq!(kid_of(&last_old), old_kid);
+    intent_cloud_auth::verify_account(&last_old, &keys, last_old_at)
+        .expect("the old key still verifies what it signed");
+    h.clock.advance(TimeDelta::minutes(2));
+    let done = h.service.rotate_keys().await.unwrap();
+    assert_eq!(done.deleted, vec![old_kid.clone()]);
+    let keys = h.key_set().await;
+    assert!(!keys.contains(&old_kid) && keys.contains(&next_kid));
+}
+
+#[tokio::test]
+async fn concurrent_rotations_create_one_key_per_state() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.clock.advance(TimeDelta::days(29));
+    let mut steps = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let service = std::sync::Arc::clone(&h.service);
+        steps.spawn(async move { service.rotate_keys().await });
+    }
+    let published = steps
+        .join_all()
+        .await
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|s| s.published_next.is_some())
+        .count();
+    assert_eq!(published, 1);
+    let states: Vec<String> = sqlx::query_scalar("SELECT state FROM signing_key ORDER BY state")
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(states, ["active", "next"]);
+}
+
+#[tokio::test]
+async fn refresh_tokens_as_bearers_never_touch_the_session() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let first = sign_in(&h, Provider::Github, "gh-ada").await;
+    let current = h.service.refresh(&first.refresh_token).await.unwrap();
+    // The rotated token and the current one, on every bearer call: refused,
+    // and neither counts as reuse.
+    for token in [&first.refresh_token, &current.refresh_token] {
+        assert_eq!(h.service.me(token).await, Err(AccountError::InvalidToken));
+        assert_eq!(
+            h.service.logout(token).await,
+            Err(AccountError::InvalidToken)
+        );
+        assert_eq!(
+            h.service.unlink(token, Provider::Github).await,
+            Err(AccountError::InvalidToken)
+        );
+    }
+    h.service
+        .me(&current.access_token)
+        .await
+        .expect("session live");
+    h.service
+        .refresh(&current.refresh_token)
+        .await
+        .expect("refresh still works");
+}
+
+#[tokio::test]
+async fn a_key_planted_in_the_database_is_never_published_or_trusted() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let grant = sign_in(&h, Provider::Github, "gh-ada").await;
+    // Load the service's verify keys first.
+    h.service.me(&grant.access_token).await.unwrap();
+    // Someone with database write access but not the keyring adds a key
+    // row (it cannot be sealed under the real keyring) and signs with
+    // their own key.
+    let attacker = intent_cloud_auth::Es256Signer::generate("planted").unwrap();
+    sqlx::query(
+        "INSERT INTO signing_key (kid, key_id, nonce, ciphertext, state, created_at) \
+         VALUES ('planted', 'test-key', $1, $2, 'next', now())",
+    )
+    .bind(vec![7u8; 24])
+    .bind(vec![9u8; 64])
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    // The published set refuses to include it: the row does not open.
+    assert!(matches!(
+        h.service.jwks().await,
+        Err(AccountError::Internal(_))
+    ));
+    let now = h.clock_now().timestamp();
+    let forged = attacker
+        .sign_account(&intent_cloud_auth::AccountClaims {
+            iss: intent_cloud_auth::ISSUER.into(),
+            aud: intent_cloud_auth::ACCOUNTS_AUDIENCE.into(),
+            sub: grant.user.id.clone(),
+            sid: grant.session_id.clone(),
+            iat: now,
+            nbf: now,
+            exp: now + 60,
+            jti: "j".into(),
+        })
+        .unwrap();
+    assert_eq!(h.service.me(&forged).await, Err(AccountError::InvalidToken));
+    // Genuine tokens keep working on the cached set.
+    h.service.me(&grant.access_token).await.unwrap();
+}
+
+/// Waits until a query on this test's database is blocked on a lock.
+async fn wait_for_lock_waiter(pool: &sqlx::PgPool) {
+    tokio::time::timeout(test_timeout(Duration::from_secs(10)), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                return;
+            }
+            // timing-guard: polls Postgres until the key load is blocked.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the key load never blocked on the held table");
+}
+
+#[tokio::test]
+async fn a_new_process_answers_no_request_before_its_first_key_load() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let grant = sign_in(&h, Provider::Github, "gh-ada").await;
+    let fresh = h.fresh_service();
+    // Hold the key table, so the new process's first key load waits.
+    let mut holder = h.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE signing_key IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let me = |service: Arc<intent_accounts::AccountService>, token: String| {
+        tokio::spawn(async move { service.me(&token).await.map(|_| ()) })
+    };
+    let first = me(Arc::clone(&fresh), grant.access_token.clone());
+    wait_for_lock_waiter(&h.pool).await;
+    let mut second = me(Arc::clone(&fresh), grant.access_token.clone());
+    // The second request must wait for the load in flight; answering now
+    // can only refuse a valid token.
+    // fixed-deadline: allow — expected to elapse; an answer before it is the bug.
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
+    assert!(
+        early.is_err(),
+        "a request answered before the first key load: {:?}",
+        early.map(|joined| joined.unwrap())
+    );
+    holder.rollback().await.unwrap();
+    assert_eq!(first.await.unwrap(), Ok(()));
+    assert_eq!(second.await.unwrap(), Ok(()));
+}
+
+#[tokio::test]
+async fn a_failed_first_key_load_is_a_server_error_and_recovers_at_once() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let grant = sign_in(&h, Provider::Github, "gh-ada").await;
+    let fresh = h.fresh_service();
+    sqlx::query("ALTER TABLE signing_key RENAME TO signing_key_away")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let down = fresh.me(&grant.access_token).await.map(|_| ());
+    let error = down.expect_err("keys could not load");
+    assert!(error.status() >= 500, "a valid token refused: {error:?}");
+    sqlx::query("ALTER TABLE signing_key_away RENAME TO signing_key")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    // No retry window: the next request loads the keys (same clock reading).
+    fresh
+        .me(&grant.access_token)
+        .await
+        .expect("keys load again");
 }

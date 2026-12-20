@@ -35,6 +35,12 @@ pub enum AccountError {
         /// The provider the user tried.
         attempted: Provider,
     },
+    /// The provider identity is new, but its verified email belongs to a
+    /// user who already has an identity from the same provider (the
+    /// provider account changed, for example). A link can never succeed:
+    /// one identity per provider. The user contacts support.
+    #[error("an account with this email already signs in with {0}; contact support")]
+    EmailInUse(Provider),
     /// The provider identity already belongs to another user.
     #[error("this {0} account is linked to another user")]
     IdentityInUse(Provider),
@@ -68,6 +74,7 @@ impl AccountError {
             Self::InvalidToken => "invalid_token",
             Self::AccountDisabled => "account_disabled",
             Self::LinkRequired { .. } => "link_required",
+            Self::EmailInUse(_) => "email_in_use",
             Self::IdentityInUse(_) => "identity_in_use",
             Self::ProviderAlreadyLinked(_) => "provider_already_linked",
             Self::LastIdentity => "last_identity",
@@ -89,9 +96,10 @@ impl AccountError {
             | Self::NotLinked(_) => 400,
             Self::InvalidToken => 401,
             Self::AccountDisabled => 403,
-            Self::LinkRequired { .. } | Self::IdentityInUse(_) | Self::ProviderAlreadyLinked(_) => {
-                409
-            }
+            Self::LinkRequired { .. }
+            | Self::EmailInUse(_)
+            | Self::IdentityInUse(_)
+            | Self::ProviderAlreadyLinked(_) => 409,
             Self::Provider(_) => 502,
             Self::Internal(_) => 500,
         }

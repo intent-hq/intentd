@@ -9,7 +9,10 @@ use sqlx::PgPool;
 
 use url::Url;
 
+use intent_cloud_auth::{AccountClaims, Jwks, ACCOUNTS_AUDIENCE, ISSUER};
+
 use crate::error::{AccountError, Result};
+use crate::keys::{self, Keyring, Rotation, SigningKeys};
 use crate::store::UserLock;
 use crate::{
     ids, pkce, store, AccountsConfig, AuthorizeRequest, Clock, Provider, ProviderClient,
@@ -74,11 +77,18 @@ pub struct UserProfile {
     pub identities: Vec<IdentityView>,
 }
 
-/// A new refresh token for a session.
+/// A new refresh token for a session, and an account access token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TokenGrant {
-    /// The refresh token; shown once, stored only as a hash.
+    /// The refresh token; shown once, stored only as a hash. It goes only
+    /// to the refresh endpoint.
     pub refresh_token: String,
+    /// The account access token: the bearer of the other account calls.
+    pub access_token: String,
+    /// When the access token expires.
+    pub access_token_expires_at: DateTime<Utc>,
+    /// Always `Bearer`.
+    pub token_type: &'static str,
     /// The session id (`sid` in access tokens).
     pub session_id: String,
     /// When this refresh token stops working if unused.
@@ -102,6 +112,14 @@ pub struct AccountService {
     config: AccountsConfig,
     providers: BTreeMap<Provider, Arc<dyn ProviderClient>>,
     clock: Arc<dyn Clock>,
+    keys: SigningKeys,
+}
+
+/// The session an account access token names.
+#[derive(Debug, Clone)]
+pub(crate) struct Session {
+    pub user_id: String,
+    pub family_id: String,
 }
 
 impl std::fmt::Debug for AccountService {
@@ -138,20 +156,53 @@ impl From<&AccountError> for Refusal {
 }
 
 impl AccountService {
-    /// A service over a migrated account database.
+    /// A service over a migrated account database. Signing keys are
+    /// sealed under `keyring`; [`Self::rotate_keys`] creates the first one.
     #[must_use]
     pub fn new(
         pool: PgPool,
         config: AccountsConfig,
         providers: BTreeMap<Provider, Arc<dyn ProviderClient>>,
         clock: Arc<dyn Clock>,
+        keyring: Keyring,
     ) -> Self {
         Self {
             pool,
             config,
             providers,
             clock,
+            keys: SigningKeys::new(keyring),
         }
+    }
+
+    /// Runs one signing-key rotation step (see [`keys`]); the binary calls
+    /// it at start and then every few minutes.
+    ///
+    /// # Errors
+    /// Database or sealing failures.
+    pub async fn rotate_keys(&self) -> Result<Rotation> {
+        let mut tx = self.pool.begin().await?;
+        let done = keys::rotate(
+            &mut tx,
+            self.keys.keyring(),
+            &self.config.key_policy,
+            self.now(),
+        )
+        .await?;
+        tx.commit().await?;
+        if done.changed() {
+            tracing::info!(?done, "signing keys rotated");
+        }
+        Ok(done)
+    }
+
+    /// The published signing keys.
+    ///
+    /// # Errors
+    /// Database failures.
+    pub async fn jwks(&self) -> Result<Jwks> {
+        let mut conn = self.pool.acquire().await?;
+        self.keys.jwks(&mut conn).await
     }
 
     /// The settings.
@@ -185,11 +236,11 @@ impl AccountService {
     /// As [`Self::start_sign_in`], and [`AccountError::InvalidToken`].
     pub async fn start_link(
         &self,
-        refresh_token: &str,
+        access_token: &str,
         provider: Provider,
         request: StartRequest,
     ) -> Result<String> {
-        let session = self.authenticate(refresh_token).await?;
+        let session = self.authenticate(access_token).await?;
         self.start(
             provider,
             request,
@@ -445,6 +496,22 @@ impl AccountService {
     ) -> Result<TokenGrant> {
         let refresh_token = ids::new_refresh_token();
         let idle_expires_at = (now + self.config.refresh_idle_ttl).min(expires_at);
+        let access_token_expires_at = now + self.config.account_token_ttl;
+        let access_token = self
+            .keys
+            .signer(conn)
+            .await?
+            .sign_account(&AccountClaims {
+                iss: ISSUER.into(),
+                aud: ACCOUNTS_AUDIENCE.into(),
+                sub: user_id.to_owned(),
+                sid: family_id.to_owned(),
+                iat: now.timestamp(),
+                nbf: now.timestamp(),
+                exp: access_token_expires_at.timestamp(),
+                jti: ids::new_ulid(),
+            })
+            .map_err(|e| AccountError::Internal(format!("sign an account token: {e}")))?;
         store::insert_session(
             conn,
             &store::NewSession {
@@ -461,6 +528,9 @@ impl AccountService {
         .await?;
         Ok(TokenGrant {
             refresh_token,
+            access_token,
+            access_token_expires_at,
+            token_type: "Bearer",
             session_id: family_id.to_owned(),
             refresh_expires_at: idle_expires_at,
             user: store::load_user(conn, user_id).await?,
@@ -535,30 +605,37 @@ impl AccountService {
         Ok(row)
     }
 
-    /// The session a bearer refresh token names, without rotating it.
-    async fn authenticate(&self, refresh_token: &str) -> Result<store::SessionRow> {
-        let mut tx = self.pool.begin().await?;
-        match self.live_session(&mut tx, refresh_token, self.now()).await {
-            Ok(session) => {
-                tx.commit().await?;
-                Ok(session)
-            }
-            Err(SessionProblem::Reused) => {
-                tx.commit().await?;
-                Err(AccountError::InvalidToken)
-            }
-            Err(SessionProblem::Disabled) => Err(AccountError::AccountDisabled),
-            Err(SessionProblem::Invalid) => Err(AccountError::InvalidToken),
-            Err(SessionProblem::Error(error)) => Err(error),
+    /// The live session an account access token names. A refresh token,
+    /// a tenant token, or a token whose session ended is
+    /// [`AccountError::InvalidToken`].
+    async fn authenticate(&self, access_token: &str) -> Result<Session> {
+        let now = self.now();
+        let kid =
+            intent_cloud_auth::token_kid(access_token).map_err(|_| AccountError::InvalidToken)?;
+        let mut conn = self.pool.acquire().await?;
+        let keys = self.keys.verify_keys(&mut conn, &kid, now).await?;
+        let claims = intent_cloud_auth::verify_account(access_token, &keys, now.timestamp())
+            .map_err(|_| AccountError::InvalidToken)?;
+        // The token outlives nothing: a logout, a reuse revocation or a
+        // disable ends it at once.
+        if store::user_disabled(&mut conn, &claims.sub, UserLock::Share).await? != Some(false) {
+            return Err(AccountError::AccountDisabled);
         }
+        if !store::family_live(&mut conn, &claims.sid, &claims.sub, now).await? {
+            return Err(AccountError::InvalidToken);
+        }
+        Ok(Session {
+            user_id: claims.sub,
+            family_id: claims.sid,
+        })
     }
 
     /// Ends the session.
     ///
     /// # Errors
     /// [`AccountError::InvalidToken`].
-    pub async fn logout(&self, refresh_token: &str) -> Result<()> {
-        let session = self.authenticate(refresh_token).await?;
+    pub async fn logout(&self, access_token: &str) -> Result<()> {
+        let session = self.authenticate(access_token).await?;
         let mut tx = self.pool.begin().await?;
         // Waits out a refresh in flight, then revokes its new token too.
         store::lock_family(&mut tx, &session.family_id).await?;
@@ -571,8 +648,8 @@ impl AccountService {
     ///
     /// # Errors
     /// [`AccountError::InvalidToken`], [`AccountError::AccountDisabled`].
-    pub async fn me(&self, refresh_token: &str) -> Result<UserProfile> {
-        let session = self.authenticate(refresh_token).await?;
+    pub async fn me(&self, access_token: &str) -> Result<UserProfile> {
+        let session = self.authenticate(access_token).await?;
         let mut conn = self.pool.acquire().await?;
         store::load_user(&mut conn, &session.user_id).await
     }
@@ -582,8 +659,8 @@ impl AccountService {
     /// # Errors
     /// [`AccountError::LastIdentity`], [`AccountError::NotLinked`], and as
     /// [`Self::me`].
-    pub async fn unlink(&self, refresh_token: &str, provider: Provider) -> Result<UserProfile> {
-        let session = self.authenticate(refresh_token).await?;
+    pub async fn unlink(&self, access_token: &str, provider: Provider) -> Result<UserProfile> {
+        let session = self.authenticate(access_token).await?;
         let mut tx = self.pool.begin().await?;
         let providers = store::lock_user_providers(&mut tx, &session.user_id).await?;
         if !providers.contains(&provider) {
@@ -665,7 +742,9 @@ fn provider_of(pending: &store::Pending) -> Result<Provider> {
 ///
 /// # Errors
 /// [`AccountError::AccountDisabled`]; [`AccountError::LinkRequired`] when
-/// the identity is new and its verified email belongs to a user.
+/// the identity is new and its verified email belongs to a user, or
+/// [`AccountError::EmailInUse`] when that user already has an identity from
+/// the same provider.
 async fn resolve_sign_in(
     conn: &mut sqlx::PgConnection,
     provider: Provider,
@@ -679,7 +758,12 @@ async fn resolve_sign_in(
         return Ok(Some(user_id));
     }
     if let Some(email) = profile.email.as_deref().filter(|_| profile.email_verified) {
-        if let Some(existing) = store::verified_email_provider(conn, email).await? {
+        if let Some((owner, existing)) = store::verified_email_owner(conn, email).await? {
+            // The owner already has this provider under another subject:
+            // linking can never succeed, so do not offer it.
+            if store::has_provider(conn, &owner, provider).await? {
+                return Err(AccountError::EmailInUse(provider));
+            }
             return Err(AccountError::LinkRequired {
                 existing,
                 attempted: provider,

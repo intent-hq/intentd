@@ -5,20 +5,24 @@
 //! |---|---|---|
 //! | `GET /v1/auth/{provider}/start` | `code_challenge`, `code_challenge_method=S256`, `state`, `redirect_uri`, `device_name` | `302` to the provider |
 //! | `GET /v1/auth/{provider}/callback` | from the provider | `302` to the client's `redirect_uri` with `code` and `state`, or `error` (and `existing_provider` for `link_required`) and `state` |
-//! | `POST /v1/auth/token` | `{code, code_verifier}` | sign-in: `{refresh_token, session_id, refresh_expires_at, user}`; link: `{linked: true, user}` |
+//! | `POST /v1/auth/token` | `{code, code_verifier}` | sign-in: `{refresh_token, access_token, access_token_expires_at, token_type, session_id, refresh_expires_at, user}`; link: `{linked: true, user}` |
 //! | `POST /v1/session/refresh` | `{refresh_token}` | as the token sign-in answer, with a new refresh token |
 //! | `POST /v1/session/logout` | bearer | `204` |
+//! | `GET /.well-known/jwks.json` | | the published signing keys (`{keys}`) |
 //! | `GET /v1/me` | bearer | the user |
 //! | `POST /v1/me/identities/{provider}/link` | bearer; the start parameters as JSON | `{authorize_url}` |
 //! | `DELETE /v1/me/identities/{provider}` | bearer | the user |
 //! | `GET`/`HEAD /healthz` | | `200` while the process runs |
 //! | `GET`/`HEAD /readyz` | | `200` when the account database answers, else `503` |
 //!
-//! "Bearer" is `Authorization: Bearer <refresh token>`. JSON bodies need
+//! "Bearer" is `Authorization: Bearer <account access token>` (the
+//! `access_token` of the last sign-in or refresh). A refresh token is
+//! refused there: it goes only to `/v1/session/refresh`. JSON bodies need
 //! `Content-Type: application/json` and at most 64 KiB. Errors are
 //! `{"error": <code>, "error_description": <text>}` with the status of
 //! [`AccountError::status`]; a known path with another method is `405`
-//! with `Allow`. Every answer carries `Cache-Control: no-store`.
+//! with `Allow`. Every answer but the JWKS (`public, max-age=300`) carries
+//! `Cache-Control: no-store`.
 //!
 //! [`serve`] bounds slow clients (header and body read timeouts, a cap on
 //! open connections) and, on shutdown, lets requests in flight finish: a
@@ -138,6 +142,16 @@ pub async fn handle(service: &AccountService, request: Request<Incoming>) -> Res
                 Ok(text(StatusCode::SERVICE_UNAVAILABLE, "not ready"))
             }
         },
+        (&Method::GET | &Method::HEAD, [".well-known", "jwks.json"]) => {
+            service.jwks().await.map(|jwks| {
+                let mut response = ok_json(&jwks);
+                response.headers_mut().insert(
+                    CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=300"),
+                );
+                response
+            })
+        }
         (&Method::GET, ["v1", "auth", provider, "start"]) => match parse_provider(provider) {
             Ok(provider) => start(service, provider, &query).await,
             Err(error) => Err(error),
@@ -189,16 +203,18 @@ pub async fn handle(service: &AccountService, request: Request<Incoming>) -> Res
             .headers_mut()
             .insert(WWW_AUTHENTICATE, HeaderValue::from_static(challenge));
     }
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !response.headers().contains_key(CACHE_CONTROL) {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     response
 }
 
 /// The methods a known path answers, for a `405`.
 fn allowed_methods(segments: &[&str]) -> Option<&'static str> {
     match segments {
-        ["healthz" | "readyz"] => Some("GET, HEAD"),
+        ["healthz" | "readyz"] | [".well-known", "jwks.json"] => Some("GET, HEAD"),
         ["v1", "auth", _, "start" | "callback"] | ["v1", "me"] => Some("GET"),
         ["v1", "auth", "token"]
         | ["v1", "session", "refresh" | "logout"]

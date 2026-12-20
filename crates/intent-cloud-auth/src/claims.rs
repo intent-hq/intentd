@@ -49,6 +49,33 @@ pub struct AccessClaims {
     pub avatar: Option<String>,
 }
 
+/// The audience of an account access token: the account API itself.
+/// It never names a tenant, so no router or server accepts one.
+pub const ACCOUNTS_AUDIENCE: &str = "accounts";
+
+/// The claims of an account access token: a short-lived bearer for the
+/// account API's own endpoints, so the refresh token only ever goes to the
+/// refresh endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountClaims {
+    /// Always [`ISSUER`].
+    pub iss: String,
+    /// Always [`ACCOUNTS_AUDIENCE`].
+    pub aud: String,
+    /// The user id.
+    pub sub: String,
+    /// The session (refresh-token family).
+    pub sid: String,
+    /// Issued at (Unix seconds).
+    pub iat: i64,
+    /// Not before (Unix seconds).
+    pub nbf: i64,
+    /// Expires at (Unix seconds).
+    pub exp: i64,
+    /// Unique token id.
+    pub jti: String,
+}
+
 /// The audience of tokens for `tenant_id`.
 #[must_use]
 pub fn audience_for(tenant_id: &str) -> String {

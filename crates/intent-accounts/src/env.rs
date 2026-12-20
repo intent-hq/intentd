@@ -1,6 +1,7 @@
 //! `intentd-accounts` settings from the environment.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -16,6 +17,12 @@ pub const LISTEN_ENV: &str = "INTENTD_ACCOUNTS_LISTEN";
 pub const PUBLIC_URL_ENV: &str = "INTENTD_ACCOUNTS_PUBLIC_URL";
 /// Comma-separated client redirect URIs accepted besides loopback.
 pub const EXTRA_REDIRECTS_ENV: &str = "INTENTD_ACCOUNTS_EXTRA_REDIRECT_URIS";
+
+/// The key file sealing the signing keys: `key_id=<base64 of 32 bytes>`
+/// lines, the server's key-file format; mode 600.
+pub const KEYS_FILE_ENV: &str = "INTENTD_ACCOUNTS_KEYS_FILE";
+/// The id, in [`KEYS_FILE_ENV`], of the key that seals new signing keys.
+pub const ACTIVE_KEY_ENV: &str = "INTENTD_ACCOUNTS_ACTIVE_KEY";
 
 /// Loopback by default; a deployment sets `0.0.0.0:<port>` behind its
 /// load balancer.
@@ -59,6 +66,10 @@ pub struct ServeSettings {
     pub config: AccountsConfig,
     /// Configured providers; a provider with no client id is off.
     pub providers: Vec<(Provider, OAuthApp)>,
+    /// The keyring file ([`KEYS_FILE_ENV`]).
+    pub keys_file: PathBuf,
+    /// Its active key id ([`ACTIVE_KEY_ENV`]).
+    pub active_key: String,
 }
 
 impl ServeSettings {
@@ -129,10 +140,16 @@ impl ServeSettings {
         if providers.is_empty() {
             return Err("no sign-in provider is configured".into());
         }
+        let keys_file = nonempty(KEYS_FILE_ENV)
+            .ok_or_else(|| format!("{KEYS_FILE_ENV} is unset: signing keys need a keyring"))?;
+        let active_key =
+            nonempty(ACTIVE_KEY_ENV).ok_or_else(|| format!("{ACTIVE_KEY_ENV} is unset"))?;
         Ok(Self {
             listen,
             config,
             providers,
+            keys_file: PathBuf::from(keys_file),
+            active_key: active_key.trim().to_owned(),
         })
     }
 }
@@ -160,10 +177,14 @@ mod tests {
     use super::*;
 
     fn read(vars: &[(&str, &str)]) -> Result<ServeSettings, String> {
-        let map: HashMap<String, String> = vars
+        let mut map: HashMap<String, String> = vars
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
+        map.entry(KEYS_FILE_ENV.into())
+            .or_insert_with(|| "/etc/intent/accounts.keys".into());
+        map.entry(ACTIVE_KEY_ENV.into())
+            .or_insert_with(|| "k1".into());
         ServeSettings::from_env(|name| map.get(name).cloned())
     }
 
@@ -178,6 +199,21 @@ mod tests {
         assert_eq!(settings.config.public_url.as_str(), DEFAULT_PUBLIC_URL);
         assert_eq!(settings.providers.len(), 1);
         assert!(!format!("{settings:?}").contains("s3cret"));
+        assert_eq!(settings.active_key, "k1");
+    }
+
+    #[test]
+    fn serve_needs_a_keyring() {
+        let base = [
+            ("INTENTD_ACCOUNTS_GITHUB_CLIENT_ID", "id"),
+            ("INTENTD_ACCOUNTS_GITHUB_CLIENT_SECRET", "s"),
+        ];
+        for blank in [KEYS_FILE_ENV, ACTIVE_KEY_ENV] {
+            let mut vars = base.to_vec();
+            vars.push((blank, " "));
+            let error = read(&vars).unwrap_err();
+            assert!(error.contains(blank), "{error}");
+        }
     }
 
     #[test]
