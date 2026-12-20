@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.515] - 2026-12-20
+
+### 🐛 Bug Fixes
+
+- *(test)* Share one store across explicit-cancellation cases ([#4604](https://github.com/intent-hq/intentd/pull/4604))
+
+### 🧪 Testing
+
+- *(remote)* Fix the flaky remote Antigravity steer test ([#4599](https://github.com/intent-hq/intentd/pull/4599))
+
+
 ## [0.11.514] - 2026-12-20
 
 ### 🚀 Features
