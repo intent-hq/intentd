@@ -63,6 +63,8 @@ pub mod pkce;
 pub mod provider;
 
 #[cfg(feature = "postgres")]
+mod conn_watch;
+#[cfg(feature = "postgres")]
 pub mod http;
 #[cfg(feature = "postgres")]
 pub mod keys;
@@ -75,7 +77,7 @@ pub mod service;
 #[cfg(feature = "postgres")]
 mod store;
 
-pub use config::{AccountsConfig, Clock, KeyPolicy, ManualClock, SystemClock};
+pub use config::{AccountsConfig, Clock, ConnLimits, KeyPolicy, ManualClock, SystemClock};
 pub use error::{AccountError, Result};
 #[cfg(feature = "postgres")]
 pub use orgs::{

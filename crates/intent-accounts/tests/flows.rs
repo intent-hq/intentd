@@ -11,6 +11,7 @@ use std::time::Duration;
 use chrono::TimeDelta;
 use common::{browser, new_verifier, profile, sign_in, sign_in_flow, start_request, Harness};
 use intent_accounts::{AccountError, Clock as _, Exchange, Provider};
+use intentd_test_support::{test_timeout, PausePoint};
 
 // ---- A0 §12 red-first tests ----
 
@@ -988,4 +989,28 @@ async fn a_failed_first_key_load_is_a_server_error_and_recovers_at_once() {
         .me(&grant.access_token)
         .await
         .expect("keys load again");
+}
+
+#[tokio::test]
+async fn a_callback_gives_up_on_a_provider_that_stalls() {
+    let Some(h) = Harness::with_config(|c| c.provider_budget = Duration::from_millis(200)).await
+    else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let pause = PausePoint::new("provider code exchange");
+    h.github.pause_exchanges(Arc::clone(&pause));
+    let mut flow = Box::pin(sign_in_flow(&h, Provider::Github, "gh-ada"));
+    assert!(
+        pause.reached(&mut flow).await.is_none(),
+        "the callback ended before calling the provider"
+    );
+    // The provider stays held: the callback must answer on its own, with
+    // the provider error, inside the load balancer's request timeout.
+    let flow = tokio::time::timeout(test_timeout(Duration::from_secs(10)), flow)
+        .await
+        .expect("the callback waited on the stalled provider");
+    assert_eq!(flow.param("error").as_deref(), Some("provider_error"));
+    assert_eq!(flow.param("code"), None);
+    pause.release();
 }

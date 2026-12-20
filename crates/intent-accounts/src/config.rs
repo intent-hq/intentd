@@ -2,6 +2,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use url::{Host, Url};
@@ -99,6 +100,31 @@ pub struct AccountsConfig {
     pub cloud_domain: String,
     /// Signing-key rotation.
     pub key_policy: KeyPolicy,
+    /// The most a sign-in callback spends on provider calls (25 s; each
+    /// call also has its own timeout). The browser's request reaches the
+    /// API through a load balancer that gives up after 60 s, so the
+    /// callback must answer well before that.
+    pub provider_budget: Duration,
+}
+
+/// Connection timeouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnLimits {
+    /// How long a connection may sit with no request in progress. Must be
+    /// longer than the idle timeout of any load balancer in front (the AWS
+    /// ALB's is 60 s), so the balancer always closes first. Default 75 s.
+    pub keep_alive_idle: Duration,
+    /// How long a request head may take from its first byte. Default 10 s.
+    pub header_read_timeout: Duration,
+}
+
+impl Default for ConnLimits {
+    fn default() -> Self {
+        Self {
+            keep_alive_idle: Duration::from_secs(75),
+            header_read_timeout: Duration::from_secs(10),
+        }
+    }
 }
 
 impl AccountsConfig {
@@ -116,6 +142,7 @@ impl AccountsConfig {
             access_token_ttl: TimeDelta::hours(24),
             cloud_domain: "cloud.intentapp.dev".into(),
             key_policy: KeyPolicy::default(),
+            provider_budget: Duration::from_secs(25),
         }
     }
 

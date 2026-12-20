@@ -156,6 +156,11 @@ pub struct Harness {
 
 impl Harness {
     pub async fn new() -> Option<Self> {
+        Self::with_config(|_| {}).await
+    }
+
+    /// As [`Harness::new`], with `adjust` applied to the default settings.
+    pub async fn with_config(adjust: impl FnOnce(&mut AccountsConfig)) -> Option<Self> {
         let pool = test_db().await?;
         let clock = ManualClock::new(Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap());
         let github = Arc::new(FakeProvider::default());
@@ -163,7 +168,8 @@ impl Harness {
         let mut providers: BTreeMap<Provider, Arc<dyn ProviderClient>> = BTreeMap::new();
         providers.insert(Provider::Github, github.clone());
         providers.insert(Provider::Google, google.clone());
-        let config = AccountsConfig::new(Url::parse("https://accounts.test/").unwrap());
+        let mut config = AccountsConfig::new(Url::parse("https://accounts.test/").unwrap());
+        adjust(&mut config);
         let keyring = intent_accounts::keys::Keyring::random("test-key");
         let service = Arc::new(AccountService::new(
             pool.clone(),
@@ -215,6 +221,7 @@ impl Harness {
 }
 
 /// The client side of one browser round trip.
+#[derive(Debug)]
 pub struct Flow {
     pub verifier: String,
     pub redirect: Url,

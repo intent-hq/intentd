@@ -38,7 +38,8 @@
 //! `Cache-Control: no-store`.
 //!
 //! [`serve`] bounds slow clients (header and body read timeouts, a cap on
-//! open connections) and, on shutdown, lets requests in flight finish: a
+//! open connections), keeps idle connections open longer than the load
+//! balancer in front does (see [`ConnLimits`]) and, on shutdown, lets requests in flight finish: a
 //! refresh dropped after its rotation committed would make the client's
 //! retry look like token reuse and end its session.
 
@@ -54,16 +55,18 @@ use hyper::header::{
     WWW_AUTHENTICATE,
 };
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
 use hyper_util::server::graceful::GracefulShutdown;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
+use crate::conn_watch::{ConnWatch, Watched};
 use crate::error::AccountError;
 use crate::orgs::OrgRole;
 use crate::service::{AccountService, CallbackParams, Exchange, StartRequest, TokenGrant};
+pub use crate::ConnLimits;
 use crate::Provider;
 use intent_cloud_auth::TenantRole;
 
@@ -71,8 +74,6 @@ use intent_cloud_auth::TenantRole;
 const MAX_BODY: usize = 64 * 1024;
 /// Most connections open at once; further accepts wait for a free slot.
 const MAX_CONNECTIONS: usize = 1024;
-/// A request's headers must arrive within this.
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// A request's body must arrive within this.
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// On shutdown, how long requests in flight get to finish.
@@ -80,12 +81,23 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 
 type Body = Full<Bytes>;
 
-/// Serves the API on `listener` until `shutdown` resolves, then stops
-/// accepting, lets each open connection finish its current request (up to
-/// [`SHUTDOWN_GRACE`]), and returns.
+/// [`serve_with`] the default [`ConnLimits`].
 pub async fn serve(
     listener: TcpListener,
     service: Arc<AccountService>,
+    shutdown: impl Future<Output = ()>,
+) {
+    serve_with(listener, service, ConnLimits::default(), shutdown).await;
+}
+
+/// Serves the API on `listener` until `shutdown` resolves, then stops
+/// accepting, lets each open connection finish its current request (up to
+/// [`SHUTDOWN_GRACE`]), and returns. Connections close on the `limits`
+/// deadlines.
+pub async fn serve_with(
+    listener: TcpListener,
+    service: Arc<AccountService>,
+    limits: ConnLimits,
     shutdown: impl Future<Output = ()>,
 ) {
     let graceful = GracefulShutdown::new();
@@ -111,20 +123,32 @@ pub async fn serve(
                 continue;
             }
         };
+        let watch = ConnWatch::new(limits);
         let service = Arc::clone(&service);
+        let on_request = Arc::clone(&watch);
         let handler = hyper::service::service_fn(move |request| {
             let service = Arc::clone(&service);
-            async move { Ok::<_, Infallible>(handle(&service, request).await) }
+            let watch = Arc::clone(&on_request);
+            async move {
+                watch.request_started();
+                let response = handle(&service, request).await;
+                watch.request_finished();
+                Ok::<_, Infallible>(response)
+            }
         });
+        // hyper's header-read timer also runs while the connection is idle,
+        // so it is off; `watch` keeps both deadlines (see `conn_watch`).
         let mut builder = hyper::server::conn::http1::Builder::new();
-        builder
-            .timer(TokioTimer::new())
-            .header_read_timeout(HEADER_READ_TIMEOUT);
-        let connection = graceful.watch(builder.serve_connection(TokioIo::new(stream), handler));
+        builder.header_read_timeout(None);
+        let io = TokioIo::new(Watched::new(stream, Arc::clone(&watch)));
+        let connection = graceful.watch(builder.serve_connection(io, handler));
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = connection.await {
-                tracing::debug!(%error, "connection ended");
+            tokio::select! {
+                ended = connection => if let Err(error) = ended {
+                    tracing::debug!(%error, "connection ended");
+                },
+                () = watch.expired() => tracing::debug!("connection timed out"),
             }
         });
     }
