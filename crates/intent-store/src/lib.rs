@@ -390,6 +390,18 @@ fn is_transient_message(msg: &str) -> bool {
     is_busy_message(msg) || is_pool_timeout_message(msg)
 }
 
+/// True when `error` reports store saturation (no pool connection came free,
+/// or `SQLITE_BUSY`) rather than a fault in the rows. Callers use it to skip
+/// per-row fallbacks that would only add more waits on the same pool.
+#[must_use]
+pub fn is_store_saturation(error: &Error) -> bool {
+    match error {
+        Error::StoreBusy(_) => true,
+        Error::Internal(msg) => is_transient_message(msg),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 tokio::task_local! {
     /// Test-only observer: counts the pool acquire timeouts [`with_busy_retry`]
