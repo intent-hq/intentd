@@ -22,7 +22,14 @@
 //! request is answered with part of the next head already read, gives it
 //! the head deadline rather than the idle one. A body it cannot follow (a
 //! chunked one) stops the tracking for the connection, which then keeps
-//! the idle deadline, as a load balancer's connections need.
+//! the idle deadline, as a load balancer's connections need. A client that
+//! sent a chunked request can then hold the connection for at most
+//! `keep_alive_idle` plus `header_read_timeout` without a complete head.
+//!
+//! The deadline after a request starts when the handler returns, before
+//! the response is written. So with a pipelined partial head the client
+//! has `header_read_timeout`, not `keep_alive_idle`, to read a long
+//! response; the account API's responses are small.
 
 use std::io;
 use std::pin::Pin;
@@ -35,7 +42,8 @@ use tokio::time::Instant;
 
 use crate::ConnLimits;
 
-/// Largest request head followed; hyper refuses larger ones anyway.
+/// Longest request head the tracking follows. hyper accepts longer ones
+/// (about 400 KiB); past this the tracking gives up ([`Framing::Lost`]).
 const MAX_HEAD: usize = 64 * 1024;
 /// Stand-in deadline for an `Instant` addition that would overflow.
 const FAR: Duration = Duration::from_secs(365 * 24 * 3600);
@@ -77,7 +85,8 @@ impl Framing {
                         continue;
                     }
                     head.push(byte);
-                    if head.ends_with(b"\r\n\r\n") {
+                    // httparse ends a line on CRLF or a bare LF.
+                    if head.ends_with(b"\n\n") || head.ends_with(b"\n\r\n") {
                         *self = Self::after_head(head);
                     } else if head.len() > MAX_HEAD {
                         *self = Self::Lost;
@@ -89,23 +98,27 @@ impl Framing {
 
     /// The framing after a complete head.
     fn after_head(head: &[u8]) -> Self {
-        let Ok(text) = std::str::from_utf8(head) else {
-            return Self::Lost;
-        };
         let mut length: Option<u64> = None;
-        for line in text.split("\r\n").skip(1) {
-            let Some((name, value)) = line.split_once(':') else {
+        for line in head.split(|&b| b == b'\n').skip(1) {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let Some(colon) = line.iter().position(|&b| b == b':') else {
                 continue;
             };
-            let name = name.trim();
-            if name.eq_ignore_ascii_case("transfer-encoding") {
+            let (name, value) = (line[..colon].trim_ascii(), &line[colon + 1..]);
+            if name.eq_ignore_ascii_case(b"transfer-encoding") {
                 return Self::Lost;
             }
-            if name.eq_ignore_ascii_case("content-length") {
-                match (value.trim().parse::<u64>(), length) {
-                    (Ok(n), None) => length = Some(n),
-                    (Ok(n), Some(seen)) if n == seen => {}
-                    _ => return Self::Lost,
+            if name.eq_ignore_ascii_case(b"content-length") {
+                // hyper accepts a comma list of equal values.
+                let Ok(value) = std::str::from_utf8(value) else {
+                    return Self::Lost;
+                };
+                for item in value.split(',') {
+                    match (item.trim().parse::<u64>(), length) {
+                        (Ok(n), None) => length = Some(n),
+                        (Ok(n), Some(seen)) if n == seen => {}
+                        _ => return Self::Lost,
+                    }
                 }
             }
         }
@@ -346,6 +359,29 @@ mod tests {
         assert!(fed(&[post, b"loGET"]).in_head());
         // Empty lines before a request line are skipped.
         assert!(!fed(&[get, b"\r\n"]).in_head());
+    }
+
+    #[test]
+    fn framing_ends_heads_on_bare_lf_too() {
+        let lf = b"GET /a HTTP/1.1\nHost: x\n\n".as_slice();
+        assert_eq!(fed(&[lf]), Framing::Head(Vec::new()));
+        let mixed = b"GET /a HTTP/1.1\r\nHost: x\n\r\n".as_slice();
+        assert_eq!(fed(&[mixed]), Framing::Head(Vec::new()));
+        let lf_post = b"POST /a HTTP/1.1\nContent-Length: 2\n\nhi".as_slice();
+        assert_eq!(fed(&[lf_post]), Framing::Head(Vec::new()));
+        assert!(fed(&[lf, b"GET /b"]).in_head());
+    }
+
+    #[test]
+    fn framing_reads_header_bytes_and_repeated_lengths_like_hyper() {
+        // A non-UTF-8 header value does not stop the tracking.
+        let latin1 = b"POST /a HTTP/1.1\r\nX-Name: caf\xe9\r\nContent-Length: 2\r\n\r\n";
+        assert_eq!(fed(&[latin1.as_slice()]), Framing::Body(2));
+        // hyper accepts a list of equal lengths.
+        let listed = b"POST /a HTTP/1.1\r\nContent-Length: 3, 3\r\n\r\n".as_slice();
+        assert_eq!(fed(&[listed]), Framing::Body(3));
+        let unequal = b"POST /a HTTP/1.1\r\nContent-Length: 3, 4\r\n\r\n".as_slice();
+        assert_eq!(fed(&[unequal]), Framing::Lost);
     }
 
     #[test]

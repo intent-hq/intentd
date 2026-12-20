@@ -126,8 +126,29 @@ async fn a_slow_request_head_is_still_cut_off() {
     let before = tokio::time::Instant::now();
     assert!(closed(&mut conn).await);
     let waited = before.elapsed();
+    // The head deadline, not an immediate close and not the idle one.
     // elapsed-assert: allow — paused clock: `waited` is the server's deadline
-    assert!(waited <= Duration::from_secs(10), "head allowed {waited:?}");
+    assert!(
+        waited > Duration::from_secs(9) && waited <= Duration::from_secs(10),
+        "head allowed {waited:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bare_lf_request_leaves_the_connection_idle_not_in_a_head() {
+    let (addr, _stop) = server().await;
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    // hyper (httparse) accepts heads whose lines end in a bare LF.
+    let lf = b"GET /healthz HTTP/1.1\nHost: accounts\n\n";
+    conn.write_all(lf).await.unwrap();
+    assert!(read_response(&mut conn).await.starts_with("HTTP/1.1 200"));
+    // timing-guard: paused clock; models the load balancer's idle wait.
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    conn.write_all(lf).await.unwrap();
+    assert!(
+        read_response(&mut conn).await.starts_with("HTTP/1.1 200"),
+        "an LF-only request was taken for a partial head and the idle connection closed"
+    );
 }
 
 #[tokio::test(start_paused = true)]
