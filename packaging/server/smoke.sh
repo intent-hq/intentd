@@ -43,6 +43,7 @@ tenant_db="intentd_${run_id}"
 accounts_db="accounts_${run_id}"
 # A throwaway tenant-secrets key (32 bytes, base64), shared by server and router.
 secrets_key=$(openssl rand -base64 32)
+accounts_key=$(openssl rand -base64 32)
 
 work=$(mktemp -d)
 containers=()
@@ -181,6 +182,8 @@ containers+=("$run_id-accounts")
   -e INTENTD_ACCOUNTS_LISTEN="127.0.0.1:$accounts_port" \
   -e INTENTD_ACCOUNTS_GITHUB_CLIENT_ID=smoke \
   -e INTENTD_ACCOUNTS_GITHUB_CLIENT_SECRET=smoke \
+  -e INTENTD_ACCOUNTS_KEY="$accounts_key" \
+  -e INTENTD_ACCOUNTS_KEY_ID=smoke \
   "$accounts_image" >/dev/null
 wait_for "intentd-accounts /readyz" "http://127.0.0.1:$accounts_port/readyz"
 
