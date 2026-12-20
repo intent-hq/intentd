@@ -315,6 +315,30 @@ pub(crate) fn comparable(path: &Path) -> PathBuf {
     intent_core::canonicalize(path).unwrap_or_else(|_| normalize_lexically(path))
 }
 
+/// Whether a `.` / `..` segment of `path`, as written, follows a prefix that
+/// is not a directory. macOS `realpath` accepts `<file>/.`, where Linux fails
+/// with `ENOTDIR`. A non-UTF-8 path with any dot segment counts as `true`.
+fn dot_segment_after_non_dir(path: &Path) -> bool {
+    fn is_sep(c: char) -> bool {
+        c == '/' || (cfg!(windows) && c == '\\')
+    }
+    let Some(text) = path.to_str() else {
+        return path
+            .as_os_str()
+            .as_encoded_bytes()
+            .split(|&b| b == b'/' || (cfg!(windows) && b == b'\\'))
+            .any(|seg| seg == b"." || seg == b"..");
+    };
+    let mut end = 0;
+    for segment in text.split(is_sep) {
+        if (segment == "." || segment == "..") && !Path::new(&text[..end]).is_dir() {
+            return true;
+        }
+        end += segment.len() + 1;
+    }
+    false
+}
+
 /// `path` resolved with the kernel's own semantics: the longest existing
 /// prefix is canonicalized as written (symlinks are followed BEFORE any
 /// `..`, so `alias/../x` resolves to where the kernel would take it), then
@@ -349,6 +373,9 @@ pub(crate) fn resolved(path: &Path) -> Option<PathBuf> {
     loop {
         match intent_core::canonicalize(&existing) {
             Ok(mut out) => {
+                if dot_segment_after_non_dir(&existing) {
+                    return None;
+                }
                 for name in missing.into_iter().rev() {
                     out.push(name);
                 }
@@ -861,6 +888,42 @@ mod tests {
             .expect("chmod back");
         if unreadable {
             assert!(protected, "the real folder stays protected");
+        }
+    }
+
+    /// macOS `realpath("<file>/.")` succeeds, so `resolved` re-checks dot
+    /// segments itself; this exercises that guard on every platform.
+    #[test]
+    fn dot_segment_after_non_directory_is_detected() {
+        let tmp = crate::test_support::test_tempdir("intentd-dot-after-file-");
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "x").expect("write file");
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir(&dir).expect("mkdir");
+
+        assert!(dot_segment_after_non_dir(&file.join(".")));
+        assert!(dot_segment_after_non_dir(&file.join("..")));
+        assert!(dot_segment_after_non_dir(&file.join("..").join("dir")));
+        assert!(!dot_segment_after_non_dir(&file));
+        assert!(!dot_segment_after_non_dir(&dir.join(".")));
+        assert!(!dot_segment_after_non_dir(&dir.join("..").join("file")));
+        #[cfg(unix)]
+        {
+            let link_file = tmp.path().join("link-file");
+            std::os::unix::fs::symlink(&file, &link_file).expect("symlink");
+            let link_dir = tmp.path().join("link-dir");
+            std::os::unix::fs::symlink(&dir, &link_dir).expect("symlink");
+            assert!(dot_segment_after_non_dir(&link_file.join(".")));
+            assert!(!dot_segment_after_non_dir(&link_dir.join(".")));
+            assert!(!dot_segment_after_non_dir(&PathBuf::from(format!(
+                "{}/",
+                link_file.display()
+            ))));
+            assert_eq!(
+                resolved(&link_dir.join(".")),
+                Some(intent_core::canonicalize(&dir).expect("canonical dir")),
+                "trailing `.` under a symlink-to-dir resolves to the dir"
+            );
         }
     }
 
