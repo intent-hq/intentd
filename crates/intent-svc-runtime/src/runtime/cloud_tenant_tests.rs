@@ -34,7 +34,6 @@ fn assert_cloud_managed(result: &intent_core::Result<serde_json::Value>, what: &
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_cloud_tenant_refuses_a_terminal_without_a_machine() {
     let tmp = TempDb::new();
@@ -52,7 +51,6 @@ async fn a_cloud_tenant_refuses_a_terminal_without_a_machine() {
     assert!(spawned.is_empty(), "no terminal may start: {spawned:?}");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_cloud_tenant_refuses_a_saved_script_run_without_a_machine() {
     let tmp = TempDb::new();
@@ -86,7 +84,6 @@ async fn a_cloud_tenant_refuses_a_saved_script_run_without_a_machine() {
     assert!(!marker.exists(), "the script must not have run");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_cloud_tenant_refuses_host_exec_without_a_machine() {
     let tmp = TempDb::new();
@@ -106,7 +103,6 @@ async fn a_cloud_tenant_refuses_host_exec_without_a_machine() {
 
 /// The control: a self-hosted tenant still runs a terminal, a saved script
 /// and `host.exec` on its own host.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_self_hosted_tenant_still_runs_terminals_scripts_and_exec() {
     let tmp = TempDb::new();
@@ -157,7 +153,6 @@ async fn a_self_hosted_tenant_still_runs_terminals_scripts_and_exec() {
 /// A repository's setup and archive scripts (`.intent/config.json`) are
 /// code from the repository: a cloud tenant never runs them on the server
 /// host. The setup run reports "did not run" and the archive run `NotRun`.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_cloud_tenant_runs_no_repository_setup_or_archive_script_here() {
     use intent_services::feature_api::feature_ports::{

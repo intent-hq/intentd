@@ -1728,6 +1728,7 @@ pub const CLOUD_TENANT_REFUSED_METHODS: &[(&str, CloudRefusal)] = &[
     ("principal.revokeSelf", CloudRefusal::Membership),
     ("repo.list", CloudRefusal::HeadExecution),
     ("repo.remove", CloudRefusal::HeadExecution),
+    ("repo.warmCache", CloudRefusal::HeadExecution),
     ("server.pairingInfo", CloudRefusal::Credential),
     ("server.rotateToken", CloudRefusal::Credential),
     ("workspace.findRepositories", CloudRefusal::HeadExecution),

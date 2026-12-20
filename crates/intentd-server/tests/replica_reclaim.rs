@@ -27,7 +27,10 @@ use intent_services::test_support::fixtures;
 use intent_store::postgres::{self, PgPool, PostgresOptions, SecretKeyring, TenantId, TenantLease};
 use intent_store::{OrchestratorOnly, Store};
 use intent_transport::router::handle_message;
-use intentd_server::serve::{serve_replica_with, Reclaim, ReplicaTiming, ServedReplica};
+use intentd_server::serve::{
+    serve_replica_with, serve_replica_with_kind, serve_tenant_with_kind, Reclaim, ReplicaTiming,
+    ServedReplica,
+};
 use lease_timing::lease_timing;
 use serde_json::{json, Value};
 
@@ -467,6 +470,92 @@ async fn a_lapsed_lease_on_an_open_tenant_is_reported_free_and_claimed() {
         other => panic!("a lapsed lease is claimed: {}", other.describe()),
     };
     assert_eq!(leases_held_by(&pool, &tenant, &b).await, 1);
+    served.shutdown().await;
+    owner.fence().fire("test: done");
+    owner.stopped().await;
+}
+
+/// A3b (monorepo cloud accounts design §6.8): the kind given when a tenant
+/// is served is the kind its `Services` carry from the start, through the
+/// real startup paths: a cloud owner (`serve_tenant_with_kind`), a cloud
+/// replica (`serve_replica_with_kind`), and the owner a cloud replica
+/// becomes when it claims a freed lease (the reclaim keeps the kind). Each
+/// refuses to run anything on this host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cloud_tenant_keeps_its_kind_through_start_replica_and_reclaim() {
+    use intent_core::TenantKind;
+
+    let Some(pool) = pool().await else { return };
+    let run = run_id();
+
+    // A cloud owner, served by a normal start.
+    let started = format!("cloud-start-{run}");
+    let dir = tempfile::tempdir().unwrap();
+    let mut owner = serve_tenant_with_kind(
+        pool.clone(),
+        &started,
+        dir.path(),
+        &format!("orch-s-{run}"),
+        lease_timing(),
+        intent_services::retention::TenantSweepTiming::default(),
+        keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::Cloud,
+    )
+    .await
+    .expect("serve the cloud tenant");
+    assert_eq!(owner.services().tenant_kind(), TenantKind::Cloud);
+    assert!(owner.services().require_head_execution("a test").is_err());
+    owner.fence().fire("test: done");
+    owner.stopped().await;
+
+    // A cloud replica, and the owner it becomes on a reclaim.
+    let tenant = format!("cloud-reclaim-{run}");
+    let (a, b) = (format!("orch-a-{run}"), format!("orch-b-{run}"));
+    let (owner_store, lease) = claim_as(&pool, &tenant, &a, LONG_TTL).await;
+    let dir = tempfile::tempdir().unwrap();
+    common::request_writes_from_env();
+    intent_transport::request_role::enable_request_write_scope();
+    let served = serve_replica_with_kind(
+        pool.clone(),
+        &tenant,
+        dir.path(),
+        &b,
+        keyring(),
+        OrchestratorOnly::for_tests(),
+        ReplicaTiming {
+            poll: Duration::from_millis(100),
+        },
+        TenantKind::Cloud,
+    )
+    .await
+    .expect("serve the cloud tenant as a replica");
+    assert_eq!(served.services().tenant_kind(), TenantKind::Cloud);
+    assert!(served.services().require_head_execution("a test").is_err());
+    free(&owner_store, &lease).await;
+    tokio::time::timeout(common::wait(), served.lease_freed())
+        .await
+        .expect("the replica sees the lease freed");
+    let mut owner = match served
+        .try_claim(
+            pool.clone(),
+            dir.path(),
+            &b,
+            lease_timing(),
+            keyring(),
+            OrchestratorOnly::for_tests(),
+        )
+        .await
+    {
+        Reclaim::Owner(owner) => owner,
+        other => panic!("a free lease is claimed: {}", other.describe()),
+    };
+    assert_eq!(
+        owner.services().tenant_kind(),
+        TenantKind::Cloud,
+        "the reclaimed owner keeps the replica's kind"
+    );
+    assert!(owner.services().require_head_execution("a test").is_err());
     served.shutdown().await;
     owner.fence().fire("test: done");
     owner.stopped().await;

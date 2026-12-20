@@ -2519,6 +2519,13 @@ async fn dispatch_app_frame(
         );
         return refuse_forbidden(&method, rpc_id, out_tx).await;
     }
+    // An attached app connection skips `process_captured_frame`'s gates, so
+    // a cloud tenant's refusal list (A0 §6.8) is checked here too.
+    if api.tenant_kind().is_cloud() {
+        if let Some(refusal) = catalog::cloud_tenant_refusal(&method) {
+            return refuse_cloud_tenant(&method, refusal, rpc_id, out_tx).await;
+        }
+    }
     let Ok(slot) = out_tx.reserve_priority().await else {
         return false;
     };
@@ -5603,7 +5610,8 @@ mod tests {
 
     /// A cloud tenant refuses every method on `CLOUD_TENANT_REFUSED_METHODS`
     /// with `-32003` `data.code: "cloud-managed"` before any handler runs,
-    /// to the administrator too; a self-hosted tenant does not.
+    /// to the administrator too; a self-hosted tenant does not (one method
+    /// per refusal class).
     #[tokio::test]
     async fn a_cloud_tenant_refuses_its_refused_methods_before_any_handler() {
         struct Tenant(intent_core::TenantKind);
@@ -5629,16 +5637,23 @@ mod tests {
             let limiter = RpcLimiter::unlimited();
             let mut subs = ConnSubs::default();
             let mut client = None;
-            for (i, method) in [
-                "host.invite.create",
-                "pairing.getInfo",
-                "server.rotateToken",
-                "host.listDirectory",
-                "workspace.invite.create",
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            // Cloud: every refused method, so dispatch stays aligned with
+            // the catalog. Self-hosted control: one per refusal class.
+            let methods: Vec<&str> = if kind.is_cloud() {
+                catalog::CLOUD_TENANT_REFUSED_METHODS
+                    .iter()
+                    .map(|(method, _)| *method)
+                    .collect()
+            } else {
+                vec![
+                    "host.invite.create",
+                    "pairing.getInfo",
+                    "server.rotateToken",
+                    "host.listDirectory",
+                    "workspace.invite.create",
+                ]
+            };
+            for (i, method) in methods.into_iter().enumerate() {
                 let frame = json!({ "jsonrpc": "2.0", "id": i, "method": method, "params": {} })
                     .to_string();
                 let open = crate::context::with_request_context(

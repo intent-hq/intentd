@@ -1260,3 +1260,100 @@ async fn install_preview_grant_checks_the_grant_before_install() {
         .await
         .is_ok());
 }
+
+/// A0 §6.8: an Intent cloud tenant runs no app process and touches no file on
+/// the shared server, whatever the app's grant says; a self-hosted tenant with
+/// the same grant still runs it.
+#[cfg(unix)]
+#[intent_test_macros::daemon_test]
+async fn a_cloud_tenant_refuses_app_exec_and_fs_on_the_server() {
+    for kind in [
+        intent_core::TenantKind::SelfHosted,
+        intent_core::TenantKind::Cloud,
+    ] {
+        let Fx { dir, svc, ws, root } = fx().await;
+        let f = Fx {
+            dir,
+            svc: svc.with_tenant_kind(kind),
+            ws,
+            root,
+        };
+        let app = install_level3(
+            &f,
+            "cloud-app",
+            &["exec"],
+            json!({ "exec": { "commands": ["sh"] } }),
+        )
+        .await;
+        // The cloud refusal comes before the feature check, so the fs calls
+        // need no fs grant: self-hosted refuses them for the missing feature.
+        f.approve_with(
+            &app,
+            &["exec"],
+            json!({ "grantedScopes": { "exec": { "commands": ["sh"] } } }),
+        )
+        .await
+        .unwrap();
+        let (caller, _ended) = f.open_app("cloud-app").await;
+        let ran = app_call(
+            &caller,
+            &f,
+            "app.exec.run",
+            json!({ "command": "sh", "args": ["-c", "true"] }),
+        )
+        .await;
+        let read = app_call(&caller, &f, "app.fs.read", json!({ "path": "/etc/hosts" })).await;
+        let write = app_call(
+            &caller,
+            &f,
+            "app.fs.write",
+            json!({ "path": "/tmp/x", "contentBase64": "" }),
+        )
+        .await;
+        if kind.is_cloud() {
+            for r in [ran, read, write] {
+                let e = r.unwrap_err();
+                assert!(
+                    matches!(e, intent_core::Error::CloudManaged(_)),
+                    "a cloud tenant refuses it as cloud-managed: {e:?}"
+                );
+            }
+        } else {
+            assert_eq!(ran.unwrap()["exitCode"], 0, "self-hosted still runs it");
+            for r in [read, write] {
+                if let Err(e) = r {
+                    assert!(
+                        !matches!(e, intent_core::Error::CloudManaged(_)),
+                        "self-hosted is not cloud-managed: {e:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A0 §6.8: an Intent cloud tenant's fetch never reaches the shared server's
+/// private network, so `allowPrivateNet` is dropped; self-hosted keeps it.
+#[test]
+fn a_cloud_tenant_ignores_allow_private_net() {
+    use std::sync::Arc;
+
+    use super::scopes::{NetworkScope, Scopes};
+
+    let grant = Arc::new(Scopes {
+        network: Some(NetworkScope {
+            origins: vec!["*".into()],
+            methods: vec!["GET".into()],
+            allow_private_net: true,
+        }),
+        ..Scopes::default()
+    });
+    let private = |kind| {
+        super::privileged::cloud_network_grant(kind, &grant)
+            .network
+            .as_ref()
+            .is_some_and(|n| n.allow_private_net)
+    };
+    assert!(private(intent_core::TenantKind::SelfHosted));
+    assert!(!private(intent_core::TenantKind::Cloud));
+}

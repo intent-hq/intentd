@@ -21,6 +21,7 @@ struct AppStub {
     end: Mutex<Vec<watch::Sender<bool>>>,
     calls: Mutex<Vec<(String, String)>>,
     ended_sessions: Mutex<Vec<String>>,
+    cloud: std::sync::atomic::AtomicBool,
 }
 
 fn caller_kind() -> String {
@@ -33,6 +34,14 @@ fn caller_kind() -> String {
 }
 
 impl WorkspaceApi for AppStub {
+    fn tenant_kind(&self) -> intent_core::TenantKind {
+        if self.cloud.load(std::sync::atomic::Ordering::SeqCst) {
+            intent_core::TenantKind::Cloud
+        } else {
+            intent_core::TenantKind::SelfHosted
+        }
+    }
+
     fn app_session_attach(&self, token: String) -> BoxFuture<'_, Result<AppAttachment>> {
         Box::pin(async move {
             let level = match token.as_str() {
@@ -411,4 +420,46 @@ async fn connections_that_never_attach_are_unchanged() {
     assert!(guest.subs.app.end_signal().is_none());
     // The guest's `app.*` refusals never reached the service layer.
     assert!(guest.stub.calls.lock().unwrap().is_empty());
+}
+
+/// A0 §6.8: an attached app connection skips the frame gates of a normal
+/// connection, so a cloud tenant's refusal list is checked on the app path
+/// too. Every level-3 method the list names is `cloud-managed` before the
+/// router; a served one and a self-hosted tenant still reach it.
+#[tokio::test]
+async fn a_cloud_tenant_refuses_app_exec_and_fs_on_an_attached_app_connection() {
+    for cloud in [true, false] {
+        let mut conn = Conn::new(HostRole::Owner).await;
+        conn.stub
+            .cloud
+            .store(cloud, std::sync::atomic::Ordering::SeqCst);
+        let attached = conn
+            .call("app.session.attach", json!({ "token": "tok-3" }))
+            .await;
+        assert_eq!(attached["result"]["sessionId"], "as_1", "{attached}");
+        let refused: Vec<&str> = crate::catalog::APP_LEVEL3_METHODS
+            .iter()
+            .copied()
+            .filter(|m| crate::catalog::cloud_tenant_refusal(m).is_some())
+            .collect();
+        assert!(refused.contains(&"app.exec.run"), "{refused:?}");
+        assert!(refused.contains(&"app.fs.read"), "{refused:?}");
+        for method in refused {
+            let reply = conn.call(method, json!({})).await;
+            if cloud {
+                assert_eq!(reply["error"]["code"], -32003, "{method}: {reply}");
+                assert_eq!(
+                    reply["error"]["data"]["code"], "cloud-managed",
+                    "{method}: {reply}"
+                );
+            } else {
+                assert_eq!(
+                    reply["result"]["caller"], "app:demo:3",
+                    "self-hosted {method} reaches the router: {reply}"
+                );
+            }
+        }
+        let served = conn.call("app.storage.get", json!({})).await;
+        assert_eq!(served["result"]["caller"], "app:demo:3", "{served}");
+    }
 }

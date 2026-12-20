@@ -174,6 +174,7 @@ fn cloud_tenant_refusals_are_the_designed_list() {
         ("principal.revokeSelf", Membership),
         ("repo.list", HeadExecution),
         ("repo.remove", HeadExecution),
+        ("repo.warmCache", HeadExecution),
         ("server.pairingInfo", Credential),
         ("server.rotateToken", Credential),
         ("workspace.findRepositories", HeadExecution),

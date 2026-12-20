@@ -33287,6 +33287,7 @@ impl WorkspaceApi for Services {
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 }
             }
+            self.require_head_execution("repo.warmCache")?;
             self.require_host_execution("repo.warmCache").await?;
             let url = github_url.trim().to_string();
             let Some(RepoRef { owner, name: repo }) =

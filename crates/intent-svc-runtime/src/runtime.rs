@@ -2094,7 +2094,8 @@ impl ScriptsClosing for script_ops::WorkspaceClosing {
 #[cfg(test)]
 mod archive_sweep_golden_tests;
 
-#[cfg(test)]
+// Unix only: the fixture's terminals and scripts need a POSIX shell.
+#[cfg(all(test, unix))]
 mod cloud_tenant_tests;
 
 #[cfg(test)]

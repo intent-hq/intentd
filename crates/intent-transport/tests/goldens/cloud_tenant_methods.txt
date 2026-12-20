@@ -403,7 +403,7 @@ remoteMachines.transferExport served
 remoteMachines.transferImport served
 repo.list refused:head-execution
 repo.remove refused:head-execution
-repo.warmCache served
+repo.warmCache refused:head-execution
 repoConfig.ensureDir served
 repoConfig.get served
 repoConfig.has served

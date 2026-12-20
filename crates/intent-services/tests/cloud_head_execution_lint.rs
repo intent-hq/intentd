@@ -58,9 +58,9 @@ const EXEC_STREAM: Gate = Gate::Fn(
     "crates/intent-services/src/host_exec_stream.rs",
     "start_stream",
 );
-const APP_EXEC: Gate = Gate::Text(
-    "crates/intent-transport/src/catalog.rs",
-    "(\"app.exec.run\", CloudRefusal::HeadExecution)",
+const APP_EXEC: Gate = Gate::Fn(
+    "crates/intent-services/src/app_ops/privileged.rs",
+    "app_privileged_inner",
 );
 
 /// The golden list of workload spawn files, by workspace-relative path.
