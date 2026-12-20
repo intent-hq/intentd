@@ -2047,8 +2047,14 @@ fn forward_signal(child: &tokio::process::Child, signal: i32) {
 /// re-parented once the daemon dies. Descendants that left the group on
 /// purpose (agent CLIs, detached scripts) are left alone.
 async fn force_kill(child: &mut tokio::process::Child) -> bool {
+    // Off the runtime: it reads all of /proc (or runs `ps` on macOS).
     #[cfg(unix)]
-    let group = child.id().map(group_descendants).unwrap_or_default();
+    let group = match child.id() {
+        Some(id) => tokio::task::spawn_blocking(move || group_descendants(id))
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let killed = child.kill().await.is_ok();
     #[cfg(unix)]
     for pid in group {
@@ -2064,17 +2070,17 @@ fn group_descendants(root: u32) -> Vec<nix::unistd::Pid> {
         return Vec::new();
     };
     let table = process_table();
-    let Some(&(_, group)) = table.get(&root) else {
+    let Some(&(_, root_group)) = table.get(&root) else {
         return Vec::new();
     };
     let mut found = Vec::new();
     let mut parents = vec![root];
     while let Some(parent) = parents.pop() {
-        for (&pid, &(ppid, pgid)) in &table {
-            if ppid == parent && pid != root && !found.contains(&pid) {
-                parents.push(pid);
-                if pgid == group {
-                    found.push(pid);
+        for (&process, &(its_parent, its_group)) in &table {
+            if its_parent == parent && process != root && !found.contains(&process) {
+                parents.push(process);
+                if its_group == root_group {
+                    found.push(process);
                 }
             }
         }
@@ -2090,13 +2096,13 @@ fn process_table() -> std::collections::HashMap<i32, (i32, i32)> {
     };
     entries
         .filter_map(|entry| {
-            let pid: i32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let process: i32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(format!("/proc/{process}/stat")).ok()?;
             // The command name may hold spaces and parentheses.
             let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(1);
-            let ppid = fields.next()?.parse().ok()?;
-            let pgid = fields.next()?.parse().ok()?;
-            Some((pid, (ppid, pgid)))
+            let parent = fields.next()?.parse().ok()?;
+            let group = fields.next()?.parse().ok()?;
+            Some((process, (parent, group)))
         })
         .collect()
 }
@@ -2116,10 +2122,10 @@ fn process_table() -> std::collections::HashMap<i32, (i32, i32)> {
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace().map(str::parse::<i32>);
-            let pid = fields.next()?.ok()?;
-            let ppid = fields.next()?.ok()?;
-            let pgid = fields.next()?.ok()?;
-            Some((pid, (ppid, pgid)))
+            let process = fields.next()?.ok()?;
+            let parent = fields.next()?.ok()?;
+            let group = fields.next()?.ok()?;
+            Some((process, (parent, group)))
         })
         .collect()
 }

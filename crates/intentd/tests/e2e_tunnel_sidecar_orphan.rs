@@ -1,4 +1,4 @@
-//! The tailcat tunnel sidecar must not outlive a daemon that is SIGKILLed
+//! The tailcat tunnel sidecar must not outlive a daemon killed with SIGKILL
 //! (intent-hq/intent#11804): the sitter force-kills a daemon that is slow to
 //! stop, and each such kill used to leave one more `tailcat serve` holding the
 //! same tunnel key.
