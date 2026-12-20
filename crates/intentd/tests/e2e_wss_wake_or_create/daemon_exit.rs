@@ -1099,21 +1099,32 @@ impl ControlShell {
 
     fn finish(&mut self) -> Value {
         let deadline = Instant::now() + bound();
+        let pid = self.child.id();
+        let forced = self.waited.is_none();
+        // Register exit readiness before stdin EOF or the kill can end the
+        // shell: macOS kqueue refuses (ESRCH) a child that already exited.
+        let registered = forced.then(|| ExitWait::new(&mut self.child));
         let closed = self
             .input
             .take()
             .map(|input| close_descriptor("control-stdin", input));
-        let forced = self.waited.is_none();
-        let mut row = json!({"pid":self.child.id(),"identity":self.identity,"stdinClose":closed,
+        let mut row = json!({"pid":pid,"identity":self.identity,"stdinClose":closed,
             "forcedFailureCleanup":forced,"scope":"only this control shell; never daemon provider",
             "cleanupBudgetNs":bound().as_nanos(),"kill":null,"wait":self.waited,"error":null});
-        if forced {
+        if let Some(registered) = registered {
             let result = (|| -> io::Result<()> {
-                let killed = self.child.kill();
+                let pid =
+                    libc::pid_t::try_from(pid).map_err(|_| invalid("child PID out of range"))?;
+                // SAFETY: the child is not reaped yet, so its PID cannot be reused.
+                let killed = if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                };
                 row["kill"] = json!({"ok":killed.is_ok(),"error":killed.as_ref().err().map(ToString::to_string)});
                 // Even a failed kill must not discard the direct owner. Qualified
                 // readiness can still allow its one actual consuming wait.
-                let mut wait = ExitWait::new(&mut self.child)?;
+                let mut wait = registered?;
                 wait.until_exit(deadline, || Ok(()))?;
                 let waited = wait.reap();
                 self.waited = Some(wait_record(&waited));

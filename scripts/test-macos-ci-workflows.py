@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Keep macOS cleanup reachable, scoped, and ahead of builds."""
 from pathlib import Path
+import os
+import subprocess
+import tempfile
 import unittest
 import yaml
 
@@ -159,6 +162,58 @@ class WorkflowTests(unittest.TestCase):
         commands = '\n'.join(s.get('run', '') for s in steps)
         self.assertIn('python3 -I -B scripts/test-macos-ci-cleanup.py', commands)
         self.assertIn('python3 -I -B scripts/test-macos-ci-workflows.py', commands)
+
+
+# Colored nextest output as the nightly tees it: a retried test that later
+# passed (TRY 1 FAIL, then FLAKY), final failures after retries, and a run
+# without retries. Taken from intentd macOS nightly run 50439280776.
+NIGHTLY_LOG = (
+    "\x1b[35;1m  TRY 1 FAIL\x1b[0m [   0.120s] (\u2500\u2500\u2500\u2500) \x1b[35;1mintentd-sitter::supervisor_e2e\x1b[0m "
+    "\x1b[34;1mforwards_args_verbatim_and_sitter_stop_exits_cleanly\x1b[0m\n"
+    "\x1b[35;1m  TRY 1 FAIL\x1b[0m [   0.034s] (\u2500\u2500\u2500\u2500) \x1b[35;1mintent-acp\x1b[0m "
+    "\x1b[36mspawn::reduced_priority_tests\x1b[0m\x1b[36m::\x1b[0m\x1b[34;1mchild_of_niced_parent_is_niced_relative_to_it\x1b[0m\n"
+    "\x1b[31;1m  TRY 2 FAIL\x1b[0m [   0.016s] (  706/20394) \x1b[35;1mintent-acp\x1b[0m "
+    "\x1b[36mspawn::reduced_priority_tests\x1b[0m\x1b[36m::\x1b[0m\x1b[34;1mchild_of_niced_parent_is_niced_relative_to_it\x1b[0m\n"
+    "--- TRY 2 STDERR: intent-acp spawn::reduced_priority_tests::child_of_niced_parent_is_niced_relative_to_it ---\n"
+    "\x1b[32;1m        PASS\x1b[0m [   0.010s] (  707/20394) \x1b[35;1mintent-acp\x1b[0m \x1b[34;1mother\x1b[0m\n"
+    "\x1b[31;1m     Summary\x1b[0m [2300.161s] \x1b[1m20394\x1b[0m tests run: \x1b[1m20392\x1b[0m \x1b[32;1mpassed\x1b[0m "
+    "(\x1b[1m1\x1b[0m \x1b[33;1mflaky\x1b[0m), \x1b[1m2\x1b[0m \x1b[31;1mfailed\x1b[0m\n"
+    "\x1b[33;1m   FLAKY 2/2\x1b[0m [   0.186s] (20284/20394) \x1b[35;1mintentd-sitter::supervisor_e2e\x1b[0m "
+    "\x1b[34;1mforwards_args_verbatim_and_sitter_stop_exits_cleanly\x1b[0m\n"
+    "\x1b[31;1m  TRY 2 FAIL\x1b[0m [   0.016s] (  706/20394) \x1b[35;1mintent-acp\x1b[0m "
+    "\x1b[36mspawn::reduced_priority_tests\x1b[0m\x1b[36m::\x1b[0m\x1b[34;1mchild_of_niced_parent_is_niced_relative_to_it\x1b[0m\n"
+    "\x1b[31;1m     TIMEOUT\x1b[0m [ 180.000s] (20394/20394) \x1b[35;1mintentd::suite_e2e\x1b[0m "
+    "\x1b[36me2e_x\x1b[0m\x1b[36m::\x1b[0m\x1b[34;1mhangs_100%\x1b[0m\n"
+    "\x1b[31;1merror\x1b[0m: test run failed\n"
+)
+
+
+class NightlyFailureReportTests(unittest.TestCase):
+    def report(self, log):
+        step = next(s for s in workflow('macos-nightly-tests.yml')['jobs']['tests']['steps']
+                    if s.get('name') == 'Report failed tests')
+        with tempfile.TemporaryDirectory() as temp:
+            Path(temp, 'nextest.log').write_text(log)
+            summary = Path(temp, 'summary.md')
+            env = dict(os.environ, RUNNER_TEMP=temp, GITHUB_STEP_SUMMARY=str(summary))
+            out = subprocess.run(['bash', '-c', step['run']], env=env, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 1, out.stderr)
+            return out.stdout.splitlines(), summary.read_text()
+
+    def test_annotates_each_final_failure_without_colors_or_flaky_retries(self):
+        errors, summary = self.report(NIGHTLY_LOG)
+        self.assertEqual(errors, [
+            '::error title=macOS test failure::intent-acp spawn::reduced_priority_tests::child_of_niced_parent_is_niced_relative_to_it',
+            '::error title=macOS test failure::intentd::suite_e2e e2e_x::hangs_100%25',
+        ])
+        self.assertIn('intentd::suite_e2e e2e_x::hangs_100%\n', summary)
+        self.assertNotIn('\x1b', summary)
+        self.assertNotIn('forwards_args_verbatim', summary)
+
+    def test_a_log_cut_before_the_summary_still_names_its_failures(self):
+        log = '        FAIL [   1.000s] crate::suite plain_failure\n'
+        errors, _ = self.report(log)
+        self.assertEqual(errors, ['::error title=macOS test failure::crate::suite plain_failure'])
 
 
 if __name__ == '__main__':

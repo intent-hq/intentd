@@ -1,0 +1,37 @@
+//! `intent-cloud-auth`: the cloud access token, shared by the account API
+//! (which signs it), the router and `intentd-server` (which verify it).
+//!
+//! An access token is a compact JWT signed with ES256 (ECDSA P-256 over
+//! SHA-256), with the signing key named by the header `kid`. Its audience is
+//! exactly one tenant (`tenant:<id>`). See [`AccessClaims`] for the claims.
+//!
+//! - [`verify`] checks one token against a [`KeySet`]: header `alg`, `typ`
+//!   ([`TYP`]) and `kid`, no `crit`, the signature, `iss`, `aud`, and `exp` / `nbf` with
+//!   [`CLOCK_SKEW_SECS`] of skew.
+//! - [`JwksCache`] holds the last good key set and refetches it on an
+//!   unknown `kid`, at most once per [`JwksCache::refetch_interval`], keeping
+//!   the old set when a fetch fails.
+//! - [`Es256Signer`] signs tokens. The account API holds the private keys;
+//!   tests anywhere use it to mint tokens against a throwaway key.
+//!
+//! The crate is server-only: the desktop `intentd` never links it.
+
+mod b64;
+mod cache;
+mod claims;
+mod jwk;
+mod sign;
+mod verify;
+
+pub use cache::{JwksCache, DEFAULT_REFETCH_INTERVAL};
+pub use claims::{audience_for, tenant_from_audience, AccessClaims, TenantRole, ISSUER};
+pub use jwk::{Jwk, Jwks, KeySet, KeySetError};
+pub use sign::{Es256Signer, SignError};
+pub use verify::{verify, VerifyError, CLOCK_SKEW_SECS};
+
+/// The only JWS algorithm this crate accepts or produces.
+pub const ALG: &str = "ES256";
+
+/// The header `typ` of an access token (RFC 9068), required on verify, so
+/// another JWT the same key might sign later cannot pass as one.
+pub const TYP: &str = "at+jwt";

@@ -2780,9 +2780,12 @@ mod reduced_priority_tests {
         let exe = std::env::current_exe().expect("test binary path");
         // libtest names omit the crate segment of `module_path!()`.
         let (_, module) = module_path!().split_once("::").expect("crate::module path");
+        // nice(1) adds to this process's nice, which a runner may start below
+        // zero (-10 on macOS CI), so raise by the distance to NICED_PARENT.
+        let increment = (NICED_PARENT - own_nice()).max(0);
         let out = std::process::Command::new("nice")
             .arg("-n")
-            .arg(NICED_PARENT.to_string())
+            .arg(increment.to_string())
             .arg(&exe)
             .args([
                 "--exact",

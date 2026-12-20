@@ -87,17 +87,33 @@ fn instance(id: &str) -> CloudInstance {
 
 /// Runs each command with the local shell, as the sandbox would, and
 /// remembers every one it got.
-#[derive(Default)]
 struct ShellHost {
     seen: Mutex<Vec<CommandStart>>,
+    /// GNU `timeout` where the host lacks it (macOS), first on PATH.
+    shims: tempfile::TempDir,
+}
+
+impl Default for ShellHost {
+    fn default() -> Self {
+        let shims = tempfile::tempdir().unwrap();
+        intentd_test_support::install_timeout_shim(shims.path());
+        Self {
+            seen: Mutex::default(),
+            shims,
+        }
+    }
 }
 
 impl Host for ShellHost {
     fn run(&self, start: CommandStart) -> Pin<Box<dyn Future<Output = Ran> + Send + '_>> {
         self.seen.lock().unwrap().push(start.clone());
         Box::pin(async move {
+            let path = std::env::var("PATH").unwrap_or_default();
             let mut command = tokio::process::Command::new(&start.command);
-            command.args(&start.args).envs(start.env.clone());
+            command
+                .env("PATH", format!("{}:{path}", self.shims.path().display()))
+                .args(&start.args)
+                .envs(start.env.clone());
             if let Some(cwd) = &start.cwd {
                 command.current_dir(cwd);
             }
