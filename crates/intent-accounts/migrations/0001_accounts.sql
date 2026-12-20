@@ -53,12 +53,14 @@ CREATE INDEX session_user_live ON session (user_id) WHERE revoked_at IS NULL;
 -- client exchanges with its PKCE verifier.
 CREATE TABLE oauth_pending (
     id                text PRIMARY KEY,
-    provider          text NOT NULL,
+    provider          text NOT NULL CHECK (provider IN ('github', 'google')),
     client_state      text NOT NULL,
     code_challenge    text NOT NULL,
     redirect_uri      text NOT NULL,
     provider_verifier text NOT NULL,
     link_user_id      text REFERENCES account_user (id),
+    -- The session that started a link; the link dies with it.
+    link_family_id    text,
     device_name       text,
     created_at        timestamptz NOT NULL,
     expires_at        timestamptz NOT NULL,

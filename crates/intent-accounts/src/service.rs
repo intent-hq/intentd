@@ -189,14 +189,19 @@ impl AccountService {
         request: StartRequest,
     ) -> Result<String> {
         let session = self.authenticate(refresh_token).await?;
-        self.start(provider, request, Some(&session.user_id)).await
+        self.start(
+            provider,
+            request,
+            Some((&session.user_id, &session.family_id)),
+        )
+        .await
     }
 
     async fn start(
         &self,
         provider: Provider,
         request: StartRequest,
-        link_user_id: Option<&str>,
+        link: Option<(&str, &str)>,
     ) -> Result<String> {
         let client = self.provider(provider)?;
         if request
@@ -244,7 +249,8 @@ impl AccountService {
                 code_challenge: &request.code_challenge,
                 redirect_uri: &request.redirect_uri,
                 provider_verifier: &provider_verifier,
-                link_user_id,
+                link_user_id: link.map(|(user, _)| user),
+                link_family_id: link.map(|(_, family)| family),
                 device_name: device_name.as_deref(),
                 now,
                 expires_at: now + self.config.pending_ttl,
@@ -326,7 +332,14 @@ impl AccountService {
         // again in the exchange transaction.
         let mut conn = self.pool.acquire().await?;
         match pending.link_user_id.as_deref() {
-            Some(user_id) => check_link(&mut conn, user_id, provider, &profile).await?,
+            Some(user_id) => {
+                if !store::family_live(&mut conn, link_family(pending)?, user_id, self.now())
+                    .await?
+                {
+                    return Err(AccountError::InvalidGrant);
+                }
+                check_link(&mut conn, user_id, provider, &profile).await?;
+            }
             None => {
                 resolve_sign_in(&mut conn, provider, &profile).await?;
             }
@@ -370,10 +383,17 @@ impl AccountService {
         let provider = provider_of(&pending)?;
 
         let mut tx = self.pool.begin().await?;
+        store::lock_identity(&mut tx, provider, &profile.subject).await?;
         if let Some(email) = profile.email.as_deref().filter(|_| profile.email_verified) {
             store::lock_email(&mut tx, email).await?;
         }
         if let Some(user_id) = pending.link_user_id.as_deref() {
+            // The link dies with the session that started it.
+            let family = link_family(&pending)?;
+            store::lock_family_shared(&mut tx, family).await?;
+            if !store::family_live(&mut tx, family, user_id, now).await? {
+                return Err(AccountError::InvalidGrant);
+            }
             check_link(&mut tx, user_id, provider, &profile).await?;
             if store::identity_owner(&mut tx, provider, &profile.subject)
                 .await?
@@ -401,6 +421,7 @@ impl AccountService {
                 &mut tx,
                 &user_id,
                 &family_id,
+                now,
                 now + self.config.session_ttl,
                 pending.device_name.as_deref(),
             )
@@ -415,10 +436,10 @@ impl AccountService {
         conn: &mut sqlx::PgConnection,
         user_id: &str,
         family_id: &str,
+        now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
         device_name: Option<&str>,
     ) -> Result<TokenGrant> {
-        let now = self.now();
         let refresh_token = ids::new_refresh_token();
         let idle_expires_at = (now + self.config.refresh_idle_ttl).min(expires_at);
         store::insert_session(
@@ -467,6 +488,7 @@ impl AccountService {
                 &mut tx,
                 &session.user_id,
                 &session.family_id,
+                now,
                 session.expires_at,
                 session.device_name.as_deref(),
             )
@@ -475,20 +497,27 @@ impl AccountService {
         Ok(grant)
     }
 
-    /// The live session row of `refresh_token`, locked. A rotated token
-    /// revokes its whole session (the caller commits).
+    /// The live session row of `refresh_token`, locked: the session's
+    /// family lock, then the user row (shared, so a disable waits for this
+    /// transaction and then revokes what it added), then the token row. A
+    /// rotated token revokes its whole session (the caller commits).
     async fn live_session(
         &self,
         conn: &mut sqlx::PgConnection,
         refresh_token: &str,
         now: DateTime<Utc>,
     ) -> Result<store::SessionRow, SessionProblem> {
-        let row = store::session_for_update(conn, &ids::hash_secret(refresh_token))
+        let hash = ids::hash_secret(refresh_token);
+        let (family_id, user_id) = store::session_owner(conn, &hash)
             .await?
             .ok_or(SessionProblem::Invalid)?;
-        if store::user_disabled(conn, &row.user_id).await? != Some(false) {
+        store::lock_family(conn, &family_id).await?;
+        if store::user_disabled(conn, &user_id).await? != Some(false) {
             return Err(SessionProblem::Disabled);
         }
+        let row = store::session_for_update(conn, &hash)
+            .await?
+            .ok_or(SessionProblem::Invalid)?;
         if row.revoked {
             return Err(SessionProblem::Invalid);
         }
@@ -527,8 +556,12 @@ impl AccountService {
     /// [`AccountError::InvalidToken`].
     pub async fn logout(&self, refresh_token: &str) -> Result<()> {
         let session = self.authenticate(refresh_token).await?;
-        let mut conn = self.pool.acquire().await?;
-        store::revoke_family(&mut conn, &session.family_id, "logout", self.now()).await
+        let mut tx = self.pool.begin().await?;
+        // Waits out a refresh in flight, then revokes its new token too.
+        store::lock_family(&mut tx, &session.family_id).await?;
+        store::revoke_family(&mut tx, &session.family_id, "logout", self.now()).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// The session's user.
@@ -590,6 +623,13 @@ impl From<AccountError> for SessionProblem {
     fn from(error: AccountError) -> Self {
         Self::Error(error)
     }
+}
+
+fn link_family(pending: &store::Pending) -> Result<&str> {
+    pending
+        .link_family_id
+        .as_deref()
+        .ok_or_else(|| AccountError::Internal("pending link has no session".into()))
 }
 
 fn provider_of(pending: &store::Pending) -> Result<Provider> {

@@ -21,6 +21,7 @@ pub(crate) struct NewPending<'a> {
     pub redirect_uri: &'a str,
     pub provider_verifier: &'a str,
     pub link_user_id: Option<&'a str>,
+    pub link_family_id: Option<&'a str>,
     pub device_name: Option<&'a str>,
     pub now: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -36,6 +37,7 @@ pub(crate) struct Pending {
     pub redirect_uri: String,
     pub provider_verifier: String,
     pub link_user_id: Option<String>,
+    pub link_family_id: Option<String>,
     pub device_name: Option<String>,
     pub profile: Option<serde_json::Value>,
     pub code_expires_at: Option<DateTime<Utc>>,
@@ -43,7 +45,7 @@ pub(crate) struct Pending {
 
 const PENDING_COLUMNS: &str =
     "id, provider, client_state, code_challenge, redirect_uri, provider_verifier, \
-     link_user_id, device_name, profile, code_expires_at";
+     link_user_id, link_family_id, device_name, profile, code_expires_at";
 
 fn pending_from_row(row: &sqlx::postgres::PgRow) -> Pending {
     Pending {
@@ -54,6 +56,7 @@ fn pending_from_row(row: &sqlx::postgres::PgRow) -> Pending {
         redirect_uri: row.get("redirect_uri"),
         provider_verifier: row.get("provider_verifier"),
         link_user_id: row.get("link_user_id"),
+        link_family_id: row.get("link_family_id"),
         device_name: row.get("device_name"),
         profile: row.get("profile"),
         code_expires_at: row.get("code_expires_at"),
@@ -63,8 +66,8 @@ fn pending_from_row(row: &sqlx::postgres::PgRow) -> Pending {
 pub(crate) async fn insert_pending(conn: &mut PgConnection, p: &NewPending<'_>) -> Result<()> {
     sqlx::query(
         "INSERT INTO oauth_pending (id, provider, client_state, code_challenge, redirect_uri, \
-         provider_verifier, link_user_id, device_name, created_at, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+         provider_verifier, link_user_id, link_family_id, device_name, created_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(p.id)
     .bind(p.provider.as_str())
@@ -73,6 +76,7 @@ pub(crate) async fn insert_pending(conn: &mut PgConnection, p: &NewPending<'_>) 
     .bind(p.redirect_uri)
     .bind(p.provider_verifier)
     .bind(p.link_user_id)
+    .bind(p.link_family_id)
     .bind(p.device_name)
     .bind(p.now)
     .bind(p.expires_at)
@@ -141,10 +145,19 @@ pub(crate) async fn consume_code(
     code_hash: &[u8],
     now: DateTime<Utc>,
 ) -> Result<Option<Pending>> {
+    // Returns the row as it was, and keeps neither the profile nor the
+    // provider verifier once the code is used.
+    let old_columns = PENDING_COLUMNS
+        .split(',')
+        .map(|c| format!("old.{}", c.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "UPDATE oauth_pending SET consumed_at = $2 \
-         WHERE auth_code_hash = $1 AND consumed_at IS NULL \
-         RETURNING {PENDING_COLUMNS}"
+        "WITH old AS (SELECT {PENDING_COLUMNS} FROM oauth_pending \
+         WHERE auth_code_hash = $1 AND consumed_at IS NULL FOR UPDATE) \
+         UPDATE oauth_pending p SET consumed_at = $2, profile = NULL, provider_verifier = '' \
+         FROM old WHERE p.id = old.id \
+         RETURNING {old_columns}"
     )))
     .bind(code_hash)
     .bind(now)
@@ -153,15 +166,52 @@ pub(crate) async fn consume_code(
     Ok(row.as_ref().map(pending_from_row))
 }
 
-/// Serialises sign-ins that could create a user for `email`, so two new
-/// identities with the same verified email cannot both pass the
-/// existing-email check.
-pub(crate) async fn lock_email(conn: &mut PgConnection, email: &str) -> Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(lower($1), 0))")
-        .bind(email)
-        .execute(conn)
-        .await?;
+// Transaction-scoped advisory locks, one class each (the first key of
+// `pg_advisory_xact_lock(int, int)`). A transaction takes them in this
+// order: identity, email, family; then the `account_user` row, then
+// `session` rows.
+const LOCK_IDENTITY: i32 = 1;
+const LOCK_EMAIL: i32 = 2;
+const LOCK_FAMILY: i32 = 3;
+
+async fn advisory_lock(conn: &mut PgConnection, class: i32, key: &str, shared: bool) -> Result<()> {
+    let sql = if shared {
+        "SELECT pg_advisory_xact_lock_shared($1, hashtext($2))"
+    } else {
+        "SELECT pg_advisory_xact_lock($1, hashtext($2))"
+    };
+    sqlx::query(sql).bind(class).bind(key).execute(conn).await?;
     Ok(())
+}
+
+/// Serialises sign-ins and links of one provider identity, so two first
+/// sign-ins of it cannot both try to create it.
+pub(crate) async fn lock_identity(
+    conn: &mut PgConnection,
+    provider: Provider,
+    subject: &str,
+) -> Result<()> {
+    advisory_lock(conn, LOCK_IDENTITY, &format!("{provider}:{subject}"), false).await
+}
+
+/// Serialises sign-ins and links whose profile carries `email` as a
+/// verified email, so two new identities with it cannot both pass the
+/// existing-email check, and an identity update cannot slip one in.
+pub(crate) async fn lock_email(conn: &mut PgConnection, email: &str) -> Result<()> {
+    advisory_lock(conn, LOCK_EMAIL, &email.to_lowercase(), false).await
+}
+
+/// Serialises everything that adds to or revokes a session: a refresh
+/// (which inserts the successor token) against a logout or a reuse
+/// revocation, so a revocation always sees the newest token.
+pub(crate) async fn lock_family(conn: &mut PgConnection, family_id: &str) -> Result<()> {
+    advisory_lock(conn, LOCK_FAMILY, family_id, false).await
+}
+
+/// For a reader that needs the session to stay live until it commits (a
+/// link exchange).
+pub(crate) async fn lock_family_shared(conn: &mut PgConnection, family_id: &str) -> Result<()> {
+    advisory_lock(conn, LOCK_FAMILY, family_id, true).await
 }
 
 /// The user owning (`provider`, `subject`).
@@ -214,7 +264,7 @@ pub(crate) async fn verified_email_provider(
 /// Whether the user is disabled; `None` for an unknown user.
 pub(crate) async fn user_disabled(conn: &mut PgConnection, user_id: &str) -> Result<Option<bool>> {
     let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM account_user WHERE id = $1")
+        sqlx::query_scalar("SELECT status FROM account_user WHERE id = $1 FOR SHARE")
             .bind(user_id)
             .fetch_optional(conn)
             .await?;
@@ -455,6 +505,38 @@ pub(crate) struct SessionRow {
 }
 
 /// The row for `refresh_hash`, locked for update.
+/// The session (family) and user of a refresh token, unlocked: both are
+/// fixed for the row's life.
+pub(crate) async fn session_owner(
+    conn: &mut PgConnection,
+    refresh_hash: &[u8],
+) -> Result<Option<(String, String)>> {
+    let row = sqlx::query("SELECT family_id, user_id FROM session WHERE refresh_hash = $1")
+        .bind(refresh_hash)
+        .fetch_optional(conn)
+        .await?;
+    Ok(row.map(|r| (r.get("family_id"), r.get("user_id"))))
+}
+
+/// Whether `family_id` is a live session of `user_id`.
+pub(crate) async fn family_live(
+    conn: &mut PgConnection,
+    family_id: &str,
+    user_id: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM session WHERE family_id = $1 AND user_id = $2 \
+         AND revoked_at IS NULL AND rotated_at IS NULL \
+         AND expires_at > $3 AND idle_expires_at > $3)",
+    )
+    .bind(family_id)
+    .bind(user_id)
+    .bind(now)
+    .fetch_one(conn)
+    .await?)
+}
+
 pub(crate) async fn session_for_update(
     conn: &mut PgConnection,
     refresh_hash: &[u8],

@@ -448,3 +448,211 @@ async fn logout_ends_only_that_session_and_profile_updates_on_sign_in() {
     );
     assert_eq!(h.service.me(&b.refresh_token).await.unwrap().id, a.user.id);
 }
+
+// ---- Sessions behind pending links, and races ----
+
+#[tokio::test]
+async fn a_pending_link_dies_with_the_session_that_started_it() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    h.google.add("go-ada", profile("g-77", "ada@example.com"));
+
+    // Logged out between the callback and the exchange.
+    let ada = sign_in(&h, Provider::Github, "gh-ada").await;
+    let verifier = new_verifier();
+    let url = h
+        .service
+        .start_link(
+            &ada.refresh_token,
+            Provider::Google,
+            start_request(&verifier),
+        )
+        .await
+        .expect("start link");
+    let flow = browser(&h, Provider::Google, &url, "go-ada", verifier).await;
+    h.service.logout(&ada.refresh_token).await.expect("logout");
+    assert_eq!(
+        h.service.exchange_code(&flow.code(), &flow.verifier).await,
+        Err(AccountError::InvalidGrant)
+    );
+
+    // Logged out before the callback: the browser sees the refusal.
+    let ada = sign_in(&h, Provider::Github, "gh-ada").await;
+    let verifier = new_verifier();
+    let url = h
+        .service
+        .start_link(
+            &ada.refresh_token,
+            Provider::Google,
+            start_request(&verifier),
+        )
+        .await
+        .expect("start link");
+    h.service.logout(&ada.refresh_token).await.expect("logout");
+    let flow = browser(&h, Provider::Google, &url, "go-ada", verifier).await;
+    assert_eq!(flow.param("error").as_deref(), Some("invalid_grant"));
+
+    let identities: i64 = sqlx::query_scalar("SELECT count(*) FROM user_identity")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(identities, 1, "neither link went through");
+}
+
+#[tokio::test]
+async fn concurrent_refreshes_of_one_token_revoke_the_session() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let grant = sign_in(&h, Provider::Github, "gh-ada").await;
+    let (a, b) = tokio::join!(
+        h.service.refresh(&grant.refresh_token),
+        h.service.refresh(&grant.refresh_token)
+    );
+    let (winner, loser) = match (a, b) {
+        (Ok(winner), loser) | (loser, Ok(winner)) => (winner, loser),
+        other => panic!("neither refresh won: {other:?}"),
+    };
+    assert_eq!(loser, Err(AccountError::RefreshReused));
+    assert_eq!(
+        h.service.refresh(&winner.refresh_token).await,
+        Err(AccountError::InvalidGrant),
+        "the reuse revoked the winner's token too"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_first_sign_ins_with_one_email_create_one_user() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    h.google.add("go-ada", profile("g-77", "Ada@Example.com"));
+    // Both pass the callback's early check: no user exists yet.
+    let github = sign_in_flow(&h, Provider::Github, "gh-ada").await;
+    let google = sign_in_flow(&h, Provider::Google, "go-ada").await;
+    let (github_code, google_code) = (github.code(), google.code());
+    let (a, b) = tokio::join!(
+        h.service.exchange_code(&github_code, &github.verifier),
+        h.service.exchange_code(&google_code, &google.verifier)
+    );
+    let signed_in = [&a, &b]
+        .iter()
+        .filter(|r| matches!(r, Ok(Exchange::SignedIn(_))))
+        .count();
+    let refused = [&a, &b]
+        .iter()
+        .filter(|r| matches!(r, Err(AccountError::LinkRequired { .. })))
+        .count();
+    assert_eq!((signed_in, refused), (1, 1), "{a:?} / {b:?}");
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM account_user")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(users, 1);
+}
+
+#[tokio::test]
+async fn concurrent_first_sign_ins_of_one_identity_without_email_both_succeed() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let mut no_email = profile("1001", "unused@example.com");
+    no_email.email = None;
+    no_email.email_verified = false;
+    h.github.add("gh-ada", no_email);
+    let first = sign_in_flow(&h, Provider::Github, "gh-ada").await;
+    let second = sign_in_flow(&h, Provider::Github, "gh-ada").await;
+    let (first_code, second_code) = (first.code(), second.code());
+    let (a, b) = tokio::join!(
+        h.service.exchange_code(&first_code, &first.verifier),
+        h.service.exchange_code(&second_code, &second.verifier)
+    );
+    let (Ok(Exchange::SignedIn(a)), Ok(Exchange::SignedIn(b))) = (&a, &b) else {
+        panic!("both sign-ins must succeed: {a:?} / {b:?}");
+    };
+    assert_eq!(a.user.id, b.user.id, "one user for one identity");
+}
+
+#[tokio::test]
+async fn disabling_while_refreshing_or_signing_in_leaves_no_live_session() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    for round in 0..10 {
+        let code = format!("gh-{round}");
+        h.github.add(
+            &code,
+            profile(&format!("s-{round}"), &format!("u{round}@example.com")),
+        );
+        let grant = sign_in(&h, Provider::Github, &code).await;
+        let pending = sign_in_flow(&h, Provider::Github, &code).await;
+        let pending_code = pending.code();
+        let (_, _, disabled) = tokio::join!(
+            h.service.refresh(&grant.refresh_token),
+            h.service.exchange_code(&pending_code, &pending.verifier),
+            h.service.disable_user(&grant.user.id)
+        );
+        disabled.expect("disable");
+        let live: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM session WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(&grant.user.id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(live, 0, "round {round}: a session outlived the disable");
+    }
+}
+
+#[tokio::test]
+async fn revoking_while_refreshing_leaves_no_live_token() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let live_in = |family: String| {
+        let pool = h.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM session WHERE family_id = $1 AND revoked_at IS NULL",
+            )
+            .bind(family)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    for round in 0..10 {
+        // Logout racing a refresh of the same token.
+        let grant = sign_in(&h, Provider::Github, "gh-ada").await;
+        let (_, logout) = tokio::join!(
+            h.service.refresh(&grant.refresh_token),
+            h.service.logout(&grant.refresh_token)
+        );
+        if logout.is_ok() {
+            assert_eq!(
+                live_in(grant.session_id.clone()).await,
+                0,
+                "round {round}: a token outlived the logout"
+            );
+        }
+
+        // Reuse of the old token racing a refresh of the new one.
+        let old = sign_in(&h, Provider::Github, "gh-ada").await;
+        let new = h.service.refresh(&old.refresh_token).await.expect("rotate");
+        let (_, reused) = tokio::join!(
+            h.service.refresh(&new.refresh_token),
+            h.service.refresh(&old.refresh_token)
+        );
+        assert_eq!(reused.map(|_| ()), Err(AccountError::RefreshReused));
+        assert_eq!(
+            live_in(old.session_id.clone()).await,
+            0,
+            "round {round}: a token outlived the reuse revocation"
+        );
+    }
+}
