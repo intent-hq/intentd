@@ -1662,15 +1662,18 @@ impl intent_core::cloud_session::CloudAuthority for ListsOnlyKept {
     ) -> intent_core::BoxFuture<
         '_,
         Result<
-            Option<Vec<intent_core::cloud_session::CloudMember>>,
+            Option<intent_core::cloud_session::CloudMemberList>,
             intent_core::cloud_session::CloudRefusal,
         >,
     > {
         Box::pin(async {
-            Ok(Some(vec![intent_core::cloud_session::CloudMember {
-                user: "u-kept".to_owned(),
-                role: intent_core::HostMemberRole::Member,
-            }]))
+            Ok(Some(intent_core::cloud_session::CloudMemberList {
+                generation: 1,
+                members: vec![intent_core::cloud_session::CloudMember {
+                    user: "u-kept".to_owned(),
+                    role: intent_core::HostMemberRole::Member,
+                }],
+            }))
         })
     }
 }

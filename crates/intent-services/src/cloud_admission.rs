@@ -66,12 +66,19 @@ impl Services {
         };
         let mirrored = self
             .store
-            .mirror_host_member(&principal, identity.role)
+            .mirror_host_member_at(&principal, identity.role, identity.generation)
             .await
             .map_err(|error| {
                 tracing::warn!(%error, "cloud sign-in: the member could not be mirrored");
                 CloudRefusal::Unavailable
             })?;
+        // The member was written at a newer generation than the token's
+        // with another role: the token's role is out of date, and a fresh
+        // token carries the current one.
+        if mirrored.role != identity.role {
+            tracing::debug!("cloud sign-in refused: the token's role is older than the member's");
+            return Err(CloudRefusal::Unauthorized);
+        }
         let principal = mirrored.principal;
         if mirrored.membership_added || mirrored.role_changed {
             self.cloud_member_changed(&principal, mirrored.role, mirrored.membership_added)

@@ -88,19 +88,51 @@ impl Services {
                 ))
             }
         };
+        let removed = self
+            .remove_host_member_as(principal, HostMemberRemover::Owner(&actor))
+            .await?;
+        Ok(json!({"removed":removed}))
+    }
+
+    /// Remove a host member the cloud account API no longer lists at member
+    /// `generation`, through the same path as `host.members.remove` (it
+    /// closes the member's connections), unless the member was written at
+    /// a newer generation. Whether it was removed.
+    pub(crate) async fn remove_directory_host_member_op(
+        &self,
+        principal: &intent_core::PrincipalId,
+        generation: i64,
+    ) -> Result<bool> {
+        self.remove_host_member_as(principal, HostMemberRemover::Directory { generation })
+            .await
+    }
+
+    async fn remove_host_member_as(
+        &self,
+        principal: &intent_core::PrincipalId,
+        by: HostMemberRemover<'_>,
+    ) -> Result<bool> {
         let _authority = self.human_instruction_authority.write().await;
         #[cfg(test)]
         self.member_removal_commit_pause.pause().await;
         let persist = self.agent_queue_persist_gate.lock().await;
-        let removed = self
-            .store
-            .remove_host_member_by_owner(&actor, principal)
-            .await?;
+        let removed = match by {
+            HostMemberRemover::Owner(actor) => {
+                self.store
+                    .remove_host_member_by_owner(actor, principal)
+                    .await?
+            }
+            HostMemberRemover::Directory { generation } => {
+                self.store
+                    .remove_host_member_unless_newer(principal, generation)
+                    .await?
+            }
+        };
         let changed = self.drop_principal_queues(principal, removed.removed);
         drop(persist);
         self.finish_host_member_removal(principal, &removed, changed)
             .await;
-        Ok(json!({"removed":removed.removed}))
+        Ok(removed.removed)
     }
 
     pub(super) async fn finish_host_member_removal(
@@ -308,4 +340,12 @@ impl Services {
             "identity":principal.identity_key(),"hostRole":HostRole::Member,"scope":"host"}),
         )
     }
+}
+
+/// Who removes a host member, for the store's authority check.
+enum HostMemberRemover<'a> {
+    /// The host owner, by `host.members.remove`.
+    Owner(&'a intent_core::PrincipalId),
+    /// The cloud account API's member list at this member generation.
+    Directory { generation: i64 },
 }

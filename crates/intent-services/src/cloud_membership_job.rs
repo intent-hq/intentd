@@ -90,8 +90,19 @@ impl Services {
         if !self.tenant_kind.is_cloud() {
             return Ok(changed);
         }
-        let listed = match cloud.authority.tenant_members(&cloud.tenant).await {
-            Ok(Some(members)) => members,
+        // The mirror first: a user who signs in while the list is fetched is
+        // not in it, so the list (which may predate them) cannot remove
+        // them. Each write below also refuses to undo a member written at a
+        // newer generation than the list's.
+        let mirrored = self
+            .store
+            .list_mirrored_host_members(
+                intent_core::cloud_session::CLOUD_IDENTITY_PROVIDER,
+                intent_core::cloud_session::CLOUD_IDENTITY_HOST,
+            )
+            .await?;
+        let list = match cloud.authority.tenant_members(&cloud.tenant).await {
+            Ok(Some(list)) => list,
             Ok(None) => {
                 tracing::warn!(
                     tenant = %cloud.tenant,
@@ -105,31 +116,36 @@ impl Services {
                 ))
             }
         };
-        let listed: HashMap<&str, HostMemberRole> = listed
+        let listed: HashMap<&str, HostMemberRole> = list
+            .members
             .iter()
             .map(|member| (member.user.as_str(), member.role))
             .collect();
-        let mirrored = self
-            .store
-            .list_mirrored_host_members(
-                intent_core::cloud_session::CLOUD_IDENTITY_PROVIDER,
-                intent_core::cloud_session::CLOUD_IDENTITY_HOST,
-            )
-            .await?;
+        let generation = list.generation;
         for row in mirrored {
+            if row.generation.is_some_and(|g| g > generation) {
+                continue;
+            }
             match listed.get(row.external_user_id.as_str()) {
                 None => {
                     let services = self.clone();
                     let principal = row.principal_id.clone();
-                    intent_core::with_caller(Caller::Daemon, async move {
-                        services.host_members_remove_op(&principal).await
+                    let removed = intent_core::with_caller(Caller::Daemon, async move {
+                        services
+                            .remove_directory_host_member_op(&principal, generation)
+                            .await
                     })
                     .await?;
-                    changed.removed.push(row.external_user_id);
+                    if removed {
+                        changed.removed.push(row.external_user_id);
+                    }
                 }
                 Some(role) if *role != row.role => {
                     let principal = self.store.get_principal(&row.principal_id).await?;
-                    let mirrored = self.store.mirror_host_member(&principal, *role).await?;
+                    let mirrored = self
+                        .store
+                        .mirror_host_member_at(&principal, *role, generation)
+                        .await?;
                     if mirrored.role_changed {
                         self.cloud_member_changed(&mirrored.principal, mirrored.role, false)
                             .await;
@@ -163,16 +179,35 @@ impl Services {
                     () = services.settings_tasks.closed() => return,
                     notice = feed.recv() => notice,
                 };
-                match notice {
-                    // An empty name stands for every tenant.
-                    Ok(tenant) if !tenant.is_empty() && tenant != cloud.tenant => {}
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        services.wake_cloud_membership().await;
-                    }
+                let wake = match notice {
+                    Ok(notice) => match notice.tenant.as_deref() {
+                        Some(tenant) => tenant == cloud.tenant,
+                        // Every tenant the user is on (a disabled account):
+                        // only those that mirror them have work to do.
+                        None => services.mirrors_cloud_user(&notice.user).await,
+                    },
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                };
+                if wake {
+                    services.wake_cloud_membership().await;
                 }
             }
         });
+    }
+
+    /// Whether `user` is a mirrored member here. A failed read answers yes:
+    /// a needless reconcile is cheap, a missed one waits for the period.
+    async fn mirrors_cloud_user(&self, user: &str) -> bool {
+        self.store
+            .list_mirrored_host_members(
+                intent_core::cloud_session::CLOUD_IDENTITY_PROVIDER,
+                intent_core::cloud_session::CLOUD_IDENTITY_HOST,
+            )
+            .await
+            .map_or(true, |rows| {
+                rows.iter().any(|row| row.external_user_id == user)
+            })
     }
 
     /// Make [`CLOUD_MEMBERSHIP_RECONCILE_JOB`] due at once (a revocation

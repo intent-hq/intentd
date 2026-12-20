@@ -29,6 +29,9 @@ pub struct CloudIdentity {
     pub sid: String,
     /// Issued at, Unix seconds: a revocation ends tokens issued before it.
     pub iat: i64,
+    /// The tenant's member generation when the token was minted: the
+    /// token's role is as new as a member list with this generation.
+    pub generation: i64,
     /// Display name, for the principal's profile.
     pub name: Option<String>,
     /// Avatar URL, for the principal's profile.
@@ -103,24 +106,47 @@ pub trait CloudAuthority: Send + Sync {
     /// Whether a revocation the process has seen ends `session`.
     fn is_revoked(&self, session: &CloudSession) -> bool;
 
-    /// Who may open `tenant` now, by the account API, ordered by user;
-    /// `Ok(None)` for a tenant it does not know.
+    /// Who may open `tenant` now, by the account API, with the member
+    /// generation the list matches; `Ok(None)` for a tenant it does not
+    /// know.
     ///
     /// # Errors
     /// [`CloudRefusal::Unavailable`] when the account API cannot answer.
     fn tenant_members(
         &self,
         tenant: &str,
-    ) -> crate::BoxFuture<'_, Result<Option<Vec<CloudMember>>, CloudRefusal>>;
+    ) -> crate::BoxFuture<'_, Result<Option<CloudMemberList>, CloudRefusal>>;
 
-    /// The tenants whose membership a newly seen revocation may have
-    /// changed (a member removed, a role changed), as they arrive; an empty
-    /// name stands for every tenant (a disabled account). `None` when this
-    /// authority sees no revocations. A lagged receiver should treat every
-    /// tenant as changed.
-    fn membership_changes(&self) -> Option<tokio::sync::broadcast::Receiver<String>> {
+    /// Revocations that may change who can open a tenant, as they arrive.
+    /// `None` when this authority sees no revocations. A lagged receiver
+    /// should treat every tenant as changed.
+    fn membership_changes(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<CloudMembershipNotice>> {
         None
     }
+}
+
+/// A revocation that may change who can open a tenant: a member removed,
+/// a role changed, or an account disabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudMembershipNotice {
+    /// The account API's user id.
+    pub user: String,
+    /// The tenant it names; `None` for every tenant the user is on (a
+    /// disabled account).
+    pub tenant: Option<String>,
+}
+
+/// A tenant's members, as the account API lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudMemberList {
+    /// The tenant's member generation this list matches. A mirrored
+    /// member recorded at a newer generation (a later sign-in) is newer
+    /// than the list and is left as it is.
+    pub generation: i64,
+    /// The members, by user id.
+    pub members: Vec<CloudMember>,
 }
 
 /// One member of a cloud tenant, as the account API lists it.

@@ -1710,7 +1710,9 @@ pub struct Services {
     /// the account API's members for a cloud tenant, with the tenant's id
     /// ([`Services::with_cloud_authority`]); `None` elsewhere, so no cloud
     /// sign-in is admitted.
-    cloud_authority: Option<cloud_admission::CloudTenant>,
+    /// Boxed behind an `Arc`: `Services` sits inline in the agent turn
+    /// futures, whose size is budgeted (`agent_manager/future_size_tests.rs`).
+    cloud_authority: Option<Arc<cloud_admission::CloudTenant>>,
     /// Set when this tenant is served as a replica (stage D): another
     /// instance holds the tenant lease. Set once by
     /// [`Services::with_replica`] before any listener serves.
@@ -2943,10 +2945,10 @@ impl Services {
         authority: Arc<dyn intent_core::cloud_session::CloudAuthority>,
         tenant: impl Into<String>,
     ) -> Self {
-        self.cloud_authority = Some(cloud_admission::CloudTenant {
+        self.cloud_authority = Some(Arc::new(cloud_admission::CloudTenant {
             authority,
             tenant: tenant.into(),
-        });
+        }));
         self
     }
 

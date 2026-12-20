@@ -7,14 +7,18 @@
 use std::sync::{Arc, Mutex};
 
 use intent_cloud_auth::{RevocationEvent, SharedRevocations};
-use intent_core::cloud_session::{CloudAuthority, CloudMember, CloudSession};
+use intent_core::cloud_session::{CloudAuthority, CloudMember, CloudMemberList, CloudSession};
 use intent_core::HostMemberRole;
 use intentd_server::cloud_auth::{JwksFetch, MembersFetch, RevocationCheck, ServerCloudAuthority};
 
 pub struct CloudFixture {
     signer: intent_cloud_auth::Es256Signer,
     revocations: SharedRevocations,
-    members: Arc<Mutex<Vec<CloudMember>>>,
+    /// The account API's member list, with its member generation (bumped
+    /// by every change, as the account API does).
+    members: Arc<Mutex<CloudMemberList>>,
+    /// When set, a member-list fetch takes its snapshot, then stops here.
+    hold_fetch: Arc<Mutex<Option<Arc<intentd_test_support::PausePoint>>>>,
     authority: Arc<ServerCloudAuthority>,
     next_event: Mutex<i64>,
 }
@@ -42,11 +46,22 @@ impl CloudFixture {
         let set = revocations.clone();
         let revoked: RevocationCheck =
             Arc::new(move |s: &CloudSession| set.is_revoked(&s.user, &s.tenant, &s.sid, s.iat));
-        let members: Arc<Mutex<Vec<CloudMember>>> = Arc::default();
+        let members = Arc::new(Mutex::new(CloudMemberList {
+            generation: 1,
+            members: Vec::new(),
+        }));
         let listed = Arc::clone(&members);
+        let hold_fetch: Arc<Mutex<Option<Arc<intentd_test_support::PausePoint>>>> = Arc::default();
+        let held = Arc::clone(&hold_fetch);
         let fetch_members: MembersFetch = Arc::new(move |_tenant: String| {
             let listed = listed.lock().unwrap().clone();
-            Box::pin(async move { Ok(Some(listed)) })
+            let pause = held.lock().unwrap().clone();
+            Box::pin(async move {
+                if let Some(pause) = pause {
+                    pause.pause().await;
+                }
+                Ok(Some(listed))
+            })
         });
         let authority =
             Arc::new(ServerCloudAuthority::new(cache, fetch, revoked).with_members(fetch_members));
@@ -54,6 +69,7 @@ impl CloudFixture {
             signer,
             revocations,
             members,
+            hold_fetch,
             authority,
             next_event: Mutex::new(0),
         }
@@ -78,7 +94,7 @@ impl CloudFixture {
                     intent_cloud_auth::TenantRole::Member
                 },
                 sid: sid.into(),
-                generation: 1,
+                generation: self.generation(),
                 iat: now - 5,
                 nbf: now - 5,
                 exp: now + 3600,
@@ -89,21 +105,39 @@ impl CloudFixture {
             .unwrap()
     }
 
-    /// The account API lists `user` on the tenant with `role`.
+    /// The tenant's member generation now: tokens minted now carry it.
+    pub fn generation(&self) -> i64 {
+        self.members.lock().unwrap().generation
+    }
+
+    /// The account API lists `user` on the tenant with `role` (a new member
+    /// or a role change: the generation moves).
     pub fn list_member(&self, user: &str, role: HostMemberRole) {
-        let mut members = self.members.lock().unwrap();
-        members.retain(|m| m.user != user);
-        members.push(CloudMember {
+        let mut list = self.members.lock().unwrap();
+        list.members.retain(|m| m.user != user);
+        list.members.push(CloudMember {
             user: user.to_owned(),
             role,
         });
-        members.sort_by(|a, b| a.user.cmp(&b.user));
+        list.members.sort_by(|a, b| a.user.cmp(&b.user));
+        list.generation += 1;
+    }
+
+    /// Hold every later member-list fetch after it has taken its snapshot,
+    /// until the returned pause point releases it: the account API answered
+    /// before what the test does next.
+    pub fn hold_member_fetch(&self) -> Arc<intentd_test_support::PausePoint> {
+        let pause = intentd_test_support::PausePoint::new("cloud member fetch");
+        *self.hold_fetch.lock().unwrap() = Some(Arc::clone(&pause));
+        pause
     }
 
     /// The account API stops listing `user`, and publishes nothing: a
     /// removal NATS missed.
     pub fn unlist_member(&self, user: &str) {
-        self.members.lock().unwrap().retain(|m| m.user != user);
+        let mut list = self.members.lock().unwrap();
+        list.members.retain(|m| m.user != user);
+        list.generation += 1;
     }
 
     fn event(&self, user: Option<&str>, tenant: Option<&str>, sid: Option<&str>, why: &str) {
@@ -120,8 +154,10 @@ impl CloudFixture {
             not_before: now() + 1,
             reason: why.to_owned(),
         };
-        if self.revocations.insert(event) && user.is_some() && sid.is_none() {
-            self.authority.membership_changed(tenant);
+        if self.revocations.insert(event.clone()) {
+            // As the feed does: the server's own filter picks what wakes a
+            // membership reconcile.
+            self.authority.revocation_seen(&event);
         }
     }
 

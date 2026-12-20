@@ -10,9 +10,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
+use intent_cloud_auth::RevocationEvent;
 use intent_cloud_auth::{audience_for, AccessClaims, Jwks, JwksCache, TenantRole, VerifyError};
 use intent_core::cloud_session::{
-    CloudAuthority, CloudIdentity, CloudMember, CloudRefusal, CloudSession,
+    CloudAuthority, CloudIdentity, CloudMemberList, CloudMembershipNotice, CloudRefusal,
+    CloudSession,
 };
 use intent_core::{BoxFuture, HostMemberRole};
 
@@ -26,7 +28,7 @@ pub type RevocationCheck = Arc<dyn Fn(&CloudSession) -> bool + Send + Sync>;
 /// Reads a tenant's members from the account API: `Ok(None)` for a tenant
 /// it does not know.
 pub type MembersFetch = Arc<
-    dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Option<Vec<CloudMember>>, String>> + Send>>
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Option<CloudMemberList>, String>> + Send>>
         + Send
         + Sync,
 >;
@@ -46,7 +48,7 @@ pub struct ServerCloudAuthority {
     revoked: RevocationCheck,
     members: Option<MembersFetch>,
     ready: ReadyCheck,
-    changes: tokio::sync::broadcast::Sender<String>,
+    changes: tokio::sync::broadcast::Sender<CloudMembershipNotice>,
     now: fn() -> i64,
 }
 
@@ -88,12 +90,28 @@ impl ServerCloudAuthority {
         self
     }
 
-    /// Tell the tenants that a revocation may have changed `tenant`'s
-    /// membership (`None`: every tenant's, as for a disabled account), so
-    /// its owner reconciles at once.
-    pub fn membership_changed(&self, tenant: Option<&str>) {
-        let _ = self.changes.send(tenant.unwrap_or_default().to_owned());
+    /// Tell the tenants about a revocation the feed delivered: one that may
+    /// change who can open a tenant ([`membership_notice`]) makes that
+    /// tenant's owner reconcile at once.
+    pub fn revocation_seen(&self, event: &RevocationEvent) {
+        if let Some(notice) = membership_notice(event) {
+            let _ = self.changes.send(notice);
+        }
     }
+}
+
+/// The membership change a revocation stands for: a member removed, a role
+/// changed (user and tenant) or an account disabled (user only). A single
+/// session's sign-out and a suspended tenant change no one's membership.
+#[must_use]
+pub fn membership_notice(event: &RevocationEvent) -> Option<CloudMembershipNotice> {
+    if event.sid.is_some() {
+        return None;
+    }
+    Some(CloudMembershipNotice {
+        user: event.user.clone()?,
+        tenant: event.tenant.clone(),
+    })
 }
 
 fn unix_now() -> i64 {
@@ -121,6 +139,7 @@ fn identity(claims: AccessClaims) -> CloudIdentity {
         },
         sid: claims.sid,
         iat: claims.iat,
+        generation: claims.generation,
         name: claims.name,
         avatar: claims.avatar,
     }
@@ -165,7 +184,7 @@ impl CloudAuthority for ServerCloudAuthority {
     fn tenant_members(
         &self,
         tenant: &str,
-    ) -> BoxFuture<'_, Result<Option<Vec<CloudMember>>, CloudRefusal>> {
+    ) -> BoxFuture<'_, Result<Option<CloudMemberList>, CloudRefusal>> {
         let tenant = tenant.to_owned();
         Box::pin(async move {
             let Some(members) = self.members.as_ref() else {
@@ -178,7 +197,9 @@ impl CloudAuthority for ServerCloudAuthority {
         })
     }
 
-    fn membership_changes(&self) -> Option<tokio::sync::broadcast::Receiver<String>> {
+    fn membership_changes(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<CloudMembershipNotice>> {
         Some(self.changes.subscribe())
     }
 }
@@ -211,10 +232,42 @@ pub(crate) fn cloud_authority() -> Option<Arc<dyn CloudAuthority>> {
 pub const ACCOUNTS_INTERNAL_URL_ENV: &str = "INTENTD_ACCOUNTS_INTERNAL_URL";
 
 /// The account API's member list (`GET /internal/v1/tenants/{id}/members`).
+/// Not paged: one transaction reads the tenant's whole list with the member
+/// generation it matches.
 #[cfg(feature = "postgres")]
 #[derive(serde::Deserialize)]
 struct MembersReply {
-    members: Vec<CloudMember>,
+    tenant: MembersTenant,
+    members: Vec<intent_core::cloud_session::CloudMember>,
+}
+
+#[cfg(feature = "postgres")]
+#[derive(serde::Deserialize)]
+struct MembersTenant {
+    id: String,
+    generation: i64,
+}
+
+/// The member list from the account API's answer for `tenant`: `Ok(None)`
+/// for a tenant it does not know (`404`), an error for any other failure
+/// or an answer about another tenant.
+#[cfg(feature = "postgres")]
+fn member_list(
+    tenant: &str,
+    reply: Result<MembersReply, intent_cloud_auth::ClientError>,
+) -> Result<Option<CloudMemberList>, String> {
+    match reply {
+        Ok(reply) if reply.tenant.id == tenant => Ok(Some(CloudMemberList {
+            generation: reply.tenant.generation,
+            members: reply.members,
+        })),
+        Ok(reply) => Err(format!(
+            "the account API answered for tenant {:?}, not {tenant:?}",
+            reply.tenant.id
+        )),
+        Err(intent_cloud_auth::ClientError::Status { status: 404, .. }) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Whether `tenant` can go into a URL path as is.
@@ -249,8 +302,7 @@ pub async fn start_from_env(
 ) -> Result<Option<tokio::sync::oneshot::Sender<()>>, String> {
     use crate::listen::{INTERNAL_CA_ENV, INTERNAL_CERT_ENV, INTERNAL_KEY_ENV};
     use intent_cloud_auth::{
-        run_revocation_feed, ClientError, FeedConfig, InternalAccountsClient, KeySet,
-        SharedRevocations,
+        run_revocation_feed, FeedConfig, InternalAccountsClient, KeySet, SharedRevocations,
     };
 
     let Some(url) = var(ACCOUNTS_INTERNAL_URL_ENV).filter(|v| !v.trim().is_empty()) else {
@@ -302,14 +354,10 @@ pub async fn start_from_env(
             if !path_safe(&tenant) {
                 return Err(format!("tenant id {tenant:?} is not path-safe"));
             }
-            match lister
+            let reply = lister
                 .get_json::<MembersReply>(&format!("/internal/v1/tenants/{tenant}/members"))
-                .await
-            {
-                Ok(reply) => Ok(Some(reply.members)),
-                Err(ClientError::Status { status: 404, .. }) => Ok(None),
-                Err(error) => Err(error.to_string()),
-            }
+                .await;
+            member_list(&tenant, reply)
         })
     });
     let authority = Arc::new(
@@ -338,14 +386,7 @@ pub async fn start_from_env(
         accounts,
         revocations,
         FeedConfig::default(),
-        move |event| {
-            // A member removed, a role changed or an account disabled
-            // changes who may open a tenant; a single session's sign-out
-            // does not.
-            if event.user.is_some() && event.sid.is_none() {
-                notify.membership_changed(event.tenant.as_deref());
-            }
-        },
+        move |event| notify.revocation_seen(event),
         async move {
             let _ = stopped.await;
         },
@@ -454,5 +495,118 @@ mod tests {
             Err(CloudRefusal::Unauthorized)
         );
         assert!(revoked.is_revoked(&identity(claims("t1", TenantRole::Member)).session()));
+    }
+
+    #[tokio::test]
+    async fn sign_ins_wait_until_the_revocation_set_has_caught_up() {
+        let signer = Es256Signer::generate("k1").unwrap();
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = Arc::clone(&ready);
+        let auth = authority(&signer, never()).with_ready(Arc::new(move || {
+            gate.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        let token = signer.sign(&claims("t1", TenantRole::Member)).unwrap();
+        assert_eq!(
+            auth.verify(&token, "t1").await,
+            Err(CloudRefusal::Unavailable)
+        );
+        ready.store(true, std::sync::atomic::Ordering::SeqCst);
+        let identity = auth.verify(&token, "t1").await.unwrap();
+        assert_eq!(identity.generation, 1);
+    }
+
+    fn event(user: Option<&str>, tenant: Option<&str>, sid: Option<&str>) -> RevocationEvent {
+        RevocationEvent {
+            id: 1,
+            user: user.map(str::to_owned),
+            tenant: tenant.map(str::to_owned),
+            sid: sid.map(str::to_owned),
+            not_before: NOW,
+            reason: "test".into(),
+        }
+    }
+
+    #[test]
+    fn membership_changes_are_the_revocations_that_name_a_user_for_all_sessions() {
+        // A member removed or a role changed.
+        assert_eq!(
+            membership_notice(&event(Some("u"), Some("t1"), None)),
+            Some(CloudMembershipNotice {
+                user: "u".into(),
+                tenant: Some("t1".into()),
+            })
+        );
+        // An account disabled: every tenant the user is on.
+        assert_eq!(
+            membership_notice(&event(Some("u"), None, None)),
+            Some(CloudMembershipNotice {
+                user: "u".into(),
+                tenant: None,
+            })
+        );
+        // A sign-out, or a suspended tenant: no one's membership changes.
+        assert_eq!(membership_notice(&event(Some("u"), None, Some("s"))), None);
+        assert_eq!(membership_notice(&event(None, None, Some("s"))), None);
+        assert_eq!(membership_notice(&event(None, Some("t1"), None)), None);
+    }
+
+    #[tokio::test]
+    async fn a_revocation_reaches_the_tenants_only_when_it_changes_membership() {
+        let signer = Es256Signer::generate("k1").unwrap();
+        let auth = authority(&signer, never());
+        let mut changes = auth.membership_changes().unwrap();
+        auth.revocation_seen(&event(Some("u"), None, Some("s")));
+        auth.revocation_seen(&event(Some("u"), Some("t1"), None));
+        assert_eq!(
+            changes.try_recv().unwrap(),
+            CloudMembershipNotice {
+                user: "u".into(),
+                tenant: Some("t1".into()),
+            }
+        );
+        assert!(changes.try_recv().is_err());
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn only_plain_tenant_ids_go_into_the_members_path() {
+        for ok in ["t1", "cloud-abc", "a.b_c-9"] {
+            assert!(path_safe(ok), "{ok}");
+        }
+        for bad in ["", ".", "..", "a/b", "a?b", "a%2fb", "a b", "é"] {
+            assert!(!path_safe(bad), "{bad:?}");
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn the_members_answer_maps_to_a_list_or_an_unknown_tenant() {
+        let reply = |id: &str| MembersReply {
+            tenant: MembersTenant {
+                id: id.into(),
+                generation: 7,
+            },
+            members: vec![intent_core::cloud_session::CloudMember {
+                user: "u".into(),
+                role: HostMemberRole::Admin,
+            }],
+        };
+        assert_eq!(
+            member_list("t1", Ok(reply("t1"))),
+            Ok(Some(CloudMemberList {
+                generation: 7,
+                members: vec![intent_core::cloud_session::CloudMember {
+                    user: "u".into(),
+                    role: HostMemberRole::Admin,
+                }],
+            }))
+        );
+        assert!(member_list("t1", Ok(reply("t2"))).is_err());
+        let status = |status| intent_cloud_auth::ClientError::Status {
+            path: "/internal/v1/tenants/t1/members".into(),
+            status,
+        };
+        assert_eq!(member_list("t1", Err(status(404))), Ok(None));
+        assert!(member_list("t1", Err(status(500))).is_err());
     }
 }

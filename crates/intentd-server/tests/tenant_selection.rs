@@ -2183,6 +2183,53 @@ async fn the_membership_reconcile_removes_a_member_nats_missed() {
     .await
     .expect("the demoted admin's connection closes");
 
+    // The admin is promoted again and signs in, then demoted.
+    fixture.list_member("u-admin", Admin);
+    let _promoted_ws = dial(fixture.token("cloud", "u-admin", "s-admin-3", true))
+        .await
+        .expect("promoted admin admitted");
+    fixture.list_member("u-admin", Member);
+
+    // The reconcile reads the account API now, but the answer is held
+    // while two sign-ins land after it: a new member, and the admin,
+    // promoted once more. Neither may be undone by the older list.
+    let pause = fixture.hold_member_fetch();
+    let mut reconcile = Box::pin(cloud.reconcile_cloud_members());
+    assert!(
+        pause.reached(&mut reconcile).await.is_none(),
+        "the reconcile reaches the member fetch"
+    );
+    fixture.list_member("u-late", Member);
+    let mut late_ws = dial(fixture.token("cloud", "u-late", "s-late", false))
+        .await
+        .expect("late member admitted");
+    fixture.list_member("u-admin", Admin);
+    let mut readmitted_ws = dial(fixture.token("cloud", "u-admin", "s-admin-4", true))
+        .await
+        .expect("re-promoted admin admitted");
+    pause.release();
+    let changed = reconcile.await.unwrap();
+    assert!(
+        changed.removed.is_empty() && changed.role_changed.is_empty(),
+        "{changed:?}"
+    );
+    assert_eq!(
+        mirrored().await,
+        vec![("u-admin".to_owned(), Admin), ("u-late".to_owned(), Member)]
+    );
+    result(&ws_rpc(&mut late_ws, 1, "workspace.list", json!({})).await);
+    result(&ws_rpc(&mut readmitted_ws, 1, "host.members.list", json!({})).await);
+
+    // A token minted before the member's newest role cannot sign in with
+    // the older role.
+    let stale = fixture.token("cloud", "u-late", "s-late-2", false);
+    fixture.list_member("u-late", Admin);
+    let _late_admin = dial(fixture.token("cloud", "u-late", "s-late-3", true))
+        .await
+        .expect("late member promoted");
+    let err = dial(stale).await.expect_err("a stale role is refused");
+    assert_eq!(refused_status(&err), Some(401));
+
     listener.stop().await;
 }
 
