@@ -615,6 +615,13 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             message: format!("Not available on an orchestrator: {detail}"),
             data: Some(json!({ "code": "orchestrator-mode", "detail": detail })),
         },
+        // A cloud tenant (`TenantKind::Cloud`): a path Intent cloud manages
+        // instead of this server, `data.code: "cloud-managed"`.
+        Error::CloudManaged(detail) => RpcErr {
+            code: crate::catalog::FORBIDDEN_ERROR_CODE,
+            message: crate::catalog::CLOUD_MANAGED_ERROR_MESSAGE.to_string(),
+            data: Some(crate::catalog::cloud_managed_error_data(&detail)),
+        },
         // workspace.md "Local folders on an orchestrator": the exact
         // documented message, `data.code: "orchestrator-mode"`.
         ref e @ Error::OrchestratorLocalFolder => RpcErr {

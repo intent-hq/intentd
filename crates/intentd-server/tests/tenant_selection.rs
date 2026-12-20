@@ -1699,3 +1699,194 @@ async fn postgres_two_tenants_on_one_listener_isolate_credentials_and_fences() {
     let _ = served_a.lease().release().await;
     let _ = served_b.lease().release().await;
 }
+
+/// Mount `tenant` as a cloud tenant (`TenantKind::Cloud`), its secret store
+/// holding a legacy owner token and its store a member's per-principal
+/// credential from before (as if it had once been served self-hosted).
+/// Returns the planted owner token and member token.
+async fn plant_cloud_credentials(services: &Services) -> (String, String) {
+    let owner = "c".repeat(64);
+    services
+        .secret_source()
+        .store(TOKEN_ACCOUNT, &owner)
+        .expect("plant the legacy owner token");
+    let member = intent_core::Principal {
+        id: intent_core::PrincipalId::new(),
+        identity: None,
+        github_user_id: None,
+        login: None,
+        display_name: None,
+        avatar_url: None,
+        is_primary: false,
+        created_at: intent_core::now_iso(),
+        updated_at: intent_core::now_iso(),
+    };
+    let store = services.store();
+    store.upsert_principal(&member).await.unwrap();
+    sqlx::query("INSERT INTO host_member (principal_id, added_at) VALUES (?, ?)")
+        .bind(member.id.as_str())
+        .bind(intent_core::now_iso())
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    let member_token = "d".repeat(64);
+    store
+        .insert_principal_credential(&member.id, &intent_transport::hash_token(&member_token))
+        .await
+        .unwrap();
+    (owner, member_token)
+}
+
+/// A3b (monorepo cloud accounts design §6.8 and §12): a cloud tenant
+/// refuses the legacy owner token, a member's per-principal bearer
+/// credential and `?token=` (`401`), answers `/invite` with `404` and refuses
+/// `/tunnel` (`403`), on the public hop and on the router mTLS hop. Its
+/// mount creates no owner token. A self-hosted tenant mounted beside it on
+/// the same listener keeps every path (the control).
+#[tokio::test]
+async fn a_cloud_tenant_refuses_every_credential_path_beside_a_self_hosted_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = MtlsFixture::generate();
+    let listener = MultiTenantListener::start(multi_config(
+        dir.path(),
+        Some("intent.example"),
+        None,
+        None,
+        Some(mtls.internal_config()),
+    ))
+    .await
+    .unwrap();
+    let (cloud, cloud_bus, cloud_rev) = sqlite_tenant(dir.path(), "cloud").await;
+    let cloud = cloud.with_tenant_kind(intent_core::TenantKind::Cloud);
+    let (owner_planted, member_token) = plant_cloud_credentials(&cloud).await;
+    let (fresh, fresh_bus, fresh_rev) = sqlite_tenant(dir.path(), "fresh").await;
+    let fresh = fresh.with_tenant_kind(intent_core::TenantKind::Cloud);
+    let (own, own_bus, own_rev) = sqlite_tenant(dir.path(), "own").await;
+    let (cloud_conn, fresh_conn, own_conn) = (
+        ClientConnections::default(),
+        ClientConnections::default(),
+        ClientConnections::default(),
+    );
+    for (tenant, services, bus, reverse, connections) in [
+        ("cloud", &cloud, &cloud_bus, cloud_rev, &cloud_conn),
+        ("fresh", &fresh, &fresh_bus, fresh_rev, &fresh_conn),
+        ("own", &own, &own_bus, own_rev, &own_conn),
+    ] {
+        listener
+            .mount_tenant(TenantMount {
+                tenant,
+                services,
+                bus,
+                reverse,
+                connections,
+                router_fingerprint: None,
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        fresh.secret_source().load(TOKEN_ACCOUNT).unwrap(),
+        None,
+        "a cloud tenant's mount creates no owner token"
+    );
+    let port = listener.ws_port();
+    let host = "cloud.intent.example";
+
+    // Public hop: every credential path is refused.
+    for (case, token) in [
+        ("the legacy owner token by query", Some(owner_planted.as_str())),
+        ("a member credential by query", Some(member_token.as_str())),
+        ("no credential", None),
+    ] {
+        let err = wss_public(port, host, host, "/ws", token, &[])
+            .await
+            .expect_err(case);
+        assert_eq!(refused_status(&err), Some(401), "{case}");
+    }
+    for (case, token) in [
+        ("the legacy owner token by header", &owner_planted),
+        ("a member credential by header", &member_token),
+    ] {
+        let bearer = format!("Bearer {token}");
+        let err = wss_public(port, host, host, "/ws", None, &[("Authorization", &bearer)])
+            .await
+            .expect_err(case);
+        assert_eq!(refused_status(&err), Some(401), "{case}");
+    }
+    let err = wss_public(port, host, host, "/invite", None, &[])
+        .await
+        .expect_err("/invite");
+    assert_eq!(refused_status(&err), Some(404), "/invite is not served");
+    let err = wss_public(port, host, host, "/tunnel", Some(&owner_planted), &[])
+        .await
+        .expect_err("/tunnel");
+    assert_eq!(refused_status(&err), Some(403), "/tunnel is off");
+
+    // Router mTLS hop: the same refusals.
+    let internal = listener.internal_port().expect("internal mTLS bound");
+    let proto = ROUTER_PROTOCOL_VERSION.to_string();
+    let routed = [
+        ("X-Intent-Router-Protocol", proto.as_str()),
+        ("X-Intent-Tenant", "cloud"),
+    ];
+    for (path, token, want) in [
+        ("/ws", Some(owner_planted.as_str()), 401),
+        ("/ws", Some(member_token.as_str()), 401),
+        ("/invite", None, 404),
+        ("/tunnel", Some(owner_planted.as_str()), 403),
+    ] {
+        let err = wss_internal(internal, mtls.router_client_config(), path, token, &routed)
+            .await
+            .expect_err(path);
+        assert_eq!(refused_status(&err), Some(want), "router hop {path}");
+    }
+
+    // The self-hosted tenant beside it keeps its owner token, `/invite` and
+    // `/tunnel`.
+    let own_host = "own.intent.example";
+    let own_token = owner_token(&own);
+    let mut ws = wss_public(port, own_host, own_host, "/ws", Some(&own_token), &[])
+        .await
+        .expect("a self-hosted tenant admits its owner token");
+    let listed = ws_rpc(&mut ws, 1, "workspace.list", json!({})).await;
+    assert!(result(&listed)["workspaces"].is_array(), "{listed}");
+    wss_public(port, own_host, own_host, "/invite", None, &[])
+        .await
+        .expect("a self-hosted tenant serves /invite");
+    wss_public(port, own_host, own_host, "/tunnel", Some(&own_token), &[])
+        .await
+        .expect("a self-hosted tenant serves /tunnel");
+
+    listener.stop().await;
+}
+
+/// A cloud tenant is never the default tenant: the local socket serves the
+/// default tenant without a credential, so mounting a cloud tenant there is
+/// refused before anything is served.
+#[tokio::test]
+async fn a_cloud_tenant_cannot_be_the_default_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = MultiTenantListener::start(multi_config(dir.path(), None, None, None, None))
+        .await
+        .unwrap();
+    let (svc, bus, reverse) = sqlite_tenant(dir.path(), DEFAULT_TENANT).await;
+    let svc = svc.with_tenant_kind(intent_core::TenantKind::Cloud);
+    let connections = ClientConnections::default();
+    let refused = listener
+        .mount_tenant(TenantMount {
+            tenant: DEFAULT_TENANT,
+            services: &svc,
+            bus: &bus,
+            reverse,
+            connections: &connections,
+            router_fingerprint: None,
+        })
+        .await
+        .expect_err("a cloud tenant cannot be the default tenant");
+    assert!(refused.contains("cloud"), "{refused}");
+    assert!(
+        !dir.path().join("server.sock").exists(),
+        "no local socket is bound for it"
+    );
+    listener.stop().await;
+}

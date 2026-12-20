@@ -2065,6 +2065,9 @@ impl ScriptsClosing for script_ops::WorkspaceClosing {
 mod archive_sweep_golden_tests;
 
 #[cfg(test)]
+mod cloud_tenant_tests;
+
+#[cfg(test)]
 mod guest_role_tests;
 
 #[cfg(test)]

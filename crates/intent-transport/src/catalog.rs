@@ -16,8 +16,11 @@
 //! response size for the payload-budget sweep in `intent-app`; their goldens
 //! likewise fail CI until a new method or snapshot channel is classified.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+
+#[cfg(test)]
+mod cloud_tenant_tests;
 
 #[cfg(test)]
 mod node_mode_tests;
@@ -1640,6 +1643,69 @@ pub const NODE_MODE_HTTP_PATHS: &[&str] = &[
 pub fn node_mode_serves_path(path: &str) -> bool {
     NODE_MODE_HTTP_PATHS.contains(&path)
 }
+
+/// Human message of a cloud-tenant refusal (`-32003`, `data.code:
+/// "cloud-managed"`).
+pub const CLOUD_MANAGED_ERROR_MESSAGE: &str = "Managed by Intent cloud";
+
+/// `error.data` of a cloud-tenant refusal: `{ code: "cloud-managed", detail }`.
+#[must_use]
+pub fn cloud_managed_error_data(detail: &str) -> serde_json::Value {
+    serde_json::json!({ "code": intent_core::CLOUD_MANAGED_CODE, "detail": detail })
+}
+
+/// Why a cloud tenant ([`intent_core::TenantKind::Cloud`]) refuses a method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudRefusal {
+    /// Membership and invites: the account API owns who is in a tenant.
+    Membership,
+    /// Pairing and server tokens: a cloud tenant has no owner token and no
+    /// per-principal bearer credentials.
+    Credential,
+    /// Runs a process, or reads or writes host paths, on the server host;
+    /// a cloud tenant's work runs on a machine.
+    HeadExecution,
+}
+
+impl CloudRefusal {
+    /// The class's golden spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Membership => "membership",
+            Self::Credential => "credential",
+            Self::HeadExecution => "head-execution",
+        }
+    }
+}
+
+/// The methods a cloud tenant refuses on every transport and to every
+/// caller (`-32003`, `data.code: "cloud-managed"`), before any fast path or
+/// the router runs (monorepo cloud accounts design §6.8). Sorted; aliases
+/// are canonicalised at lookup. Work that may run on a machine home
+/// (`terminal.create`, `script.start`, `host.exec` …) is not listed here:
+/// it is refused in the services only where it would fall back to this
+/// host (`Services::require_head_execution`). The golden
+/// `tests/goldens/cloud_tenant_methods.txt` classifies every client-callable
+/// method, so a new one is reviewed for cloud tenants.
+pub const CLOUD_TENANT_REFUSED_METHODS: &[(&str, CloudRefusal)] = &[];
+
+/// Why a cloud tenant refuses `method`, or `None` when it serves it
+/// (aliases canonicalised).
+#[must_use]
+pub fn cloud_tenant_refusal(method: &str) -> Option<CloudRefusal> {
+    static REFUSED: OnceLock<HashMap<&'static str, CloudRefusal>> = OnceLock::new();
+    REFUSED
+        .get_or_init(|| CLOUD_TENANT_REFUSED_METHODS.iter().copied().collect())
+        .get(canonical_method(method))
+        .copied()
+}
+
+/// The HTTP paths a cloud tenant does not serve, and the status each gets:
+/// the unauthenticated guest invite endpoint (`404`: invites live in the
+/// account API) and the loopback preview tunnel (`403`: it reaches the
+/// shared server's loopback).
+pub const CLOUD_TENANT_REFUSED_PATHS: &[(&str, u16)] = &[];
 
 /// Response-size budget for a [`PayloadClass::BoundedRead`] method: the
 /// serialized result must stay under this many bytes on the large

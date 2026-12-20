@@ -241,6 +241,15 @@ pub enum Error {
     #[error("not available on an orchestrator: {0}")]
     OrchestratorMode(String),
 
+    /// A cloud tenant ([`crate::TenantKind::Cloud`]) refuses a path the
+    /// Intent cloud manages instead of this server: membership and invites
+    /// (the account API), pairing and server tokens, and work that would run
+    /// a process or read host paths on the server (it runs on a machine).
+    /// Surfaces as `-32003` with `error.data = { code: "cloud-managed",
+    /// detail }`. Raised before any side effect.
+    #[error("managed by Intent cloud: {0}")]
+    CloudManaged(String),
+
     /// `workspace.create` on an orchestrator named a local folder source
     /// (`plainFolder`, `isNewRepo`, or a new local `repositoryPath`;
     /// workspace.md "Local folders on an orchestrator"). Surfaces as
@@ -1118,6 +1127,7 @@ impl Error {
             Error::Forbidden(_)
             | Error::NodeMode(_)
             | Error::OrchestratorMode(_)
+            | Error::CloudManaged(_)
             | Error::OrchestratorLocalFolder => -32003,
             Error::App(e) => e.rpc_code,
             Error::Invite(kind) => kind.code(),

@@ -1698,6 +1698,11 @@ pub struct Services {
     /// ever starts here. Set once by [`Services::with_orchestrator_mode`]
     /// before any listener serves; node mode stays in `node_mode`.
     run_mode: intent_core::settings_file::DaemonMode,
+    /// The kind of tenant these services serve ([`intent_core::TenantKind`]):
+    /// a cloud tenant refuses every credential path and every path that runs
+    /// on the server host. Fixed by [`Services::with_tenant_kind`] when the
+    /// tenant opens, before any of its work starts.
+    tenant_kind: intent_core::TenantKind,
     /// Set when this tenant is served as a replica (stage D): another
     /// instance holds the tenant lease. Set once by
     /// [`Services::with_replica`] before any listener serves.
@@ -2602,6 +2607,7 @@ impl Services {
             hooks_max_per_agent: intent_core::config::DEFAULT_HOOKS_MAX_PER_AGENT,
             node_mode: false,
             run_mode: intent_core::settings_file::DaemonMode::Regular,
+            tenant_kind: intent_core::TenantKind::SelfHosted,
             replica: None,
             runtime_host: jobs::JobPlacement::RuntimeHost,
             hook_eval_timeout: runtime_config::HOOK_EVAL_TIMEOUT,
@@ -2903,6 +2909,39 @@ impl Services {
     #[must_use]
     pub fn orchestrator_mode(&self) -> bool {
         self.run_mode == intent_core::settings_file::DaemonMode::Orchestrator
+    }
+
+    /// Serve a tenant of `kind` ([`intent_core::TenantKind`]). Set once when
+    /// the tenant opens, before any listener serves or any of its work
+    /// starts.
+    #[must_use]
+    pub fn with_tenant_kind(mut self, kind: intent_core::TenantKind) -> Self {
+        self.tenant_kind = kind;
+        self
+    }
+
+    /// The kind of tenant these services serve.
+    #[must_use]
+    pub fn tenant_kind(&self) -> intent_core::TenantKind {
+        self.tenant_kind
+    }
+
+    /// Refuse work that would run a process or read host paths on this
+    /// server for a cloud tenant ([`intent_core::Error::CloudManaged`]): a
+    /// cloud tenant's work runs on a machine. `Ok` for every other tenant.
+    /// Call it at the point where work would fall back to running here,
+    /// after any route to a machine home was taken.
+    ///
+    /// # Errors
+    ///
+    /// [`intent_core::Error::CloudManaged`] for a cloud tenant.
+    pub fn require_head_execution(&self, what: &str) -> Result<()> {
+        if self.tenant_kind.is_cloud() {
+            return Err(Error::CloudManaged(format!(
+                "{what} runs only on a machine for an Intent cloud tenant"
+            )));
+        }
+        Ok(())
     }
 
     /// Serve this tenant as a replica ([`replica`]): another instance holds
@@ -21127,6 +21166,10 @@ impl WorkspaceApi for Services {
 
     fn node_mode(&self) -> bool {
         self.node_mode
+    }
+
+    fn tenant_kind(&self) -> intent_core::TenantKind {
+        self.tenant_kind
     }
 
     fn is_replica(&self) -> bool {

@@ -469,6 +469,13 @@ pub struct WsOptions {
     /// Origin allow-list for WebSocket upgrades; default matches desktop
     /// `intentd` (absent/empty, `file://`, loopback, local hostname).
     pub origin_policy: OriginPolicy,
+    /// Serve a cloud tenant (`intent_core::TenantKind::Cloud`; monorepo
+    /// cloud accounts design §6.8): no legacy owner token, per-principal
+    /// bearer credential or `?token=` is admitted, `/invite` is `404` and
+    /// `/tunnel` is `403`, from the first upgrade on (the bootstrap seat
+    /// included). The ready services' `WorkspaceApi::tenant_kind` turns the
+    /// same gates on. `false` by default.
+    pub cloud_tenant: bool,
     /// Test-only seam: when set, a closing connection's loop parks after it
     /// has left the reverse registry and before the rest of its cleanup runs,
     /// until the watched value becomes `true`. Lets a test hold that window
@@ -501,6 +508,7 @@ impl Default for WsOptions {
             tunnel_limits: crate::tunnel::TunnelLimits::default(),
             guest_limits: SharedGuestLimits::default(),
             origin_policy: OriginPolicy::default(),
+            cloud_tenant: false,
             cleanup_gate: None,
             heartbeat_gate: None,
             recovery_bulk_gate: None,
@@ -599,6 +607,8 @@ pub(crate) struct WsInner {
     pub enabled: bool,
     pub auth_enabled: bool,
     pub origin_policy: OriginPolicy,
+    /// [`WsOptions::cloud_tenant`].
+    pub cloud_tenant: bool,
     /// Resolved connection locality for this listener (§5.14): `true` = local,
     /// `false` = remote. TCP/WSS defaults to remote unless forced via
     /// `WsOptions::locality_override`.
@@ -831,6 +841,7 @@ impl WsApiServer {
             enabled: options.enabled,
             auth_enabled: options.auth_enabled,
             origin_policy: options.origin_policy,
+            cloud_tenant: options.cloud_tenant,
             // The WSS transport is remote by default; an override forces it
             // local/remote (§5.14).
             locality_is_local: crate::host::resolve_is_local(false, options.locality_override),
@@ -885,6 +896,7 @@ impl WsApiServer {
             enabled: options.enabled,
             auth_enabled: false,
             origin_policy: options.origin_policy,
+            cloud_tenant: options.cloud_tenant,
             locality_is_local: crate::host::resolve_is_local(false, options.locality_override),
             bind_addresses: options.bind_addresses.clone(),
             bound: Mutex::new(Vec::new()),
@@ -931,6 +943,7 @@ impl WsApiServer {
             enabled: options.enabled,
             auth_enabled: tls.is_some() && options.auth_enabled,
             origin_policy: options.origin_policy,
+            cloud_tenant: options.cloud_tenant,
             locality_is_local: crate::host::resolve_is_local(false, options.locality_override),
             bind_addresses: options.bind_addresses.clone(),
             bound: Mutex::new(Vec::new()),
