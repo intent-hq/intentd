@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.512] - 2026-12-20
+
+### 🚀 Features
+
+- *(accounts)* Add the account store, sessions and linking ([#4587](https://github.com/intent-hq/intentd/pull/4587))
+
+
 ## [0.11.511] - 2026-12-20
 
 ### 🧪 Testing
