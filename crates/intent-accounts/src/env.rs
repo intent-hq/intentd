@@ -2,7 +2,9 @@
 
 use std::net::SocketAddr;
 
-use url::Url;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use url::{Host, Url};
 
 use crate::{AccountsConfig, OAuthApp, Provider};
 
@@ -74,17 +76,40 @@ impl ServeSettings {
         let public_url = nonempty(PUBLIC_URL_ENV).unwrap_or_else(|| DEFAULT_PUBLIC_URL.into());
         let public_url = Url::parse(&public_url)
             .ok()
-            .filter(|u| u.scheme() == "https" || u.host_str() == Some("127.0.0.1"))
-            .ok_or_else(|| format!("{PUBLIC_URL_ENV}: must be an https URL"))?;
+            .filter(public_url_ok)
+            .ok_or_else(|| {
+                format!(
+                    "{PUBLIC_URL_ENV}: must be an https URL (http only on a loopback host, \
+                     for local runs) with no user, query or fragment"
+                )
+            })?;
         let mut config = AccountsConfig::new(public_url);
         config.extra_redirect_uris = nonempty(EXTRA_REDIRECTS_ENV)
             .map(|v| {
                 v.split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()
+                    .map(|uri| {
+                        Url::parse(uri)
+                            .ok()
+                            .filter(|u| {
+                                u.scheme() == "https"
+                                    && u.as_str() == uri
+                                    && u.fragment().is_none()
+                                    && u.username().is_empty()
+                                    && u.password().is_none()
+                            })
+                            .map(|_| uri.to_owned())
+                            .ok_or_else(|| {
+                                format!(
+                                    "{EXTRA_REDIRECTS_ENV}: {uri:?} is not a canonical https URL \
+                                     without a fragment"
+                                )
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
             })
+            .transpose()?
             .unwrap_or_default();
         let mut providers = Vec::new();
         for provider in Provider::ALL {
@@ -110,6 +135,22 @@ impl ServeSettings {
             providers,
         })
     }
+}
+
+/// https, or http on a loopback host (local runs); no user, query or
+/// fragment, which the callback URLs built from it would drop.
+fn public_url_ok(url: &Url) -> bool {
+    let loopback = match url.host() {
+        Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        Some(Host::Domain(name)) => name == "localhost",
+        None => false,
+    };
+    (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
 }
 
 #[cfg(test)]
@@ -159,6 +200,57 @@ mod tests {
             read(&extra).unwrap().config.extra_redirect_uris,
             vec!["https://a/cb", "https://b/cb"]
         );
+    }
+
+    #[test]
+    fn public_url_is_https_or_loopback_http_without_query() {
+        let with = |url: &str| {
+            read(&[
+                ("INTENTD_ACCOUNTS_GITHUB_CLIENT_ID", "id"),
+                ("INTENTD_ACCOUNTS_GITHUB_CLIENT_SECRET", "s"),
+                (PUBLIC_URL_ENV, url),
+            ])
+        };
+        for good in [
+            "https://accounts.example/",
+            "http://127.0.0.1:8080/",
+            "http://[::1]:8080/",
+            "http://localhost:8080/",
+        ] {
+            assert!(with(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "http://accounts.example/",
+            "ftp://127.0.0.1/",
+            "https://accounts.example/?x=1",
+            "https://accounts.example/#f",
+            "https://user@accounts.example/",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn extra_redirect_uris_must_be_canonical_https() {
+        let with = |uris: &str| {
+            read(&[
+                ("INTENTD_ACCOUNTS_GITHUB_CLIENT_ID", "id"),
+                ("INTENTD_ACCOUNTS_GITHUB_CLIENT_SECRET", "s"),
+                (EXTRA_REDIRECTS_ENV, uris),
+            ])
+        };
+        assert!(with("https://app.example/callback").is_ok());
+        for bad in [
+            "http://app.example/callback",
+            "javascript:alert(1)",
+            "https://app.example/callback#x",
+            "https://app.example/a/../callback",
+            "HTTPS://app.example/callback",
+            "not a url",
+        ] {
+            let error = with(bad).unwrap_err();
+            assert!(error.contains(EXTRA_REDIRECTS_ENV), "{bad}: {error}");
+        }
     }
 
     #[test]

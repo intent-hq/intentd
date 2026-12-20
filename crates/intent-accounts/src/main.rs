@@ -69,7 +69,11 @@ fn main() -> ExitCode {
         }
     };
 
-    // Read, then clear, every secret while single-threaded.
+    // Read every secret while single-threaded, then remove it from the
+    // environment, so child processes and later env reads never see it. The
+    // kernel's copy (/proc/<pid>/environ) keeps the original values;
+    // PR_SET_DUMPABLE=0 above keeps same-uid processes out of it (root and
+    // CAP_SYS_PTRACE can still read it).
     let get = |name: &str| std::env::var(name).ok();
     let url = get(DATABASE_URL_ENV);
     let settings = matches!(command, Command::Serve).then(|| ServeSettings::from_env(get));
@@ -134,6 +138,9 @@ async fn run(command: Command, url: &str, settings: Option<ServeSettings>) -> Re
 }
 
 async fn serve(pool: sqlx::PgPool, settings: ServeSettings) -> Result<(), String> {
+    intent_accounts::check_migrated(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut providers: BTreeMap<Provider, Arc<dyn ProviderClient>> = BTreeMap::new();
     for (provider, app) in settings.providers {
         let client: Arc<dyn ProviderClient> = match provider {

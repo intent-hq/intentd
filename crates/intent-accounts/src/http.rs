@@ -1,5 +1,5 @@
 //! The account API over HTTP (JSON). TLS ends at the load balancer in
-//! front of it.
+//! front of it, which also owns per-client rate limits.
 //!
 //! | Method and path | Body / query | Answer |
 //! |---|---|---|
@@ -11,26 +11,38 @@
 //! | `GET /v1/me` | bearer | the user |
 //! | `POST /v1/me/identities/{provider}/link` | bearer; the start parameters as JSON | `{authorize_url}` |
 //! | `DELETE /v1/me/identities/{provider}` | bearer | the user |
-//! | `GET /healthz` | | `200` |
+//! | `GET`/`HEAD /healthz` | | `200` while the process runs |
+//! | `GET`/`HEAD /readyz` | | `200` when the account database answers, else `503` |
 //!
-//! "Bearer" is `Authorization: Bearer <refresh token>`. Errors are
+//! "Bearer" is `Authorization: Bearer <refresh token>`. JSON bodies need
+//! `Content-Type: application/json` and at most 64 KiB. Errors are
 //! `{"error": <code>, "error_description": <text>}` with the status of
-//! [`AccountError::status`]. Every answer carries `Cache-Control: no-store`.
+//! [`AccountError::status`]; a known path with another method is `405`
+//! with `Allow`. Every answer carries `Cache-Control: no-store`.
+//!
+//! [`serve`] bounds slow clients (header and body read timeouts, a cap on
+//! open connections) and, on shutdown, lets requests in flight finish: a
+//! refresh dropped after its rotation committed would make the client's
+//! retry look like token reuse and end its session.
 
 use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{
-    HeaderValue, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE,
+    HeaderMap, HeaderValue, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION,
+    WWW_AUTHENTICATE,
 };
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 use crate::error::AccountError;
 use crate::service::{AccountService, CallbackParams, Exchange, StartRequest, TokenGrant};
@@ -38,43 +50,71 @@ use crate::Provider;
 
 /// Largest request body accepted.
 const MAX_BODY: usize = 64 * 1024;
+/// Most connections open at once; further accepts wait for a free slot.
+const MAX_CONNECTIONS: usize = 1024;
+/// A request's headers must arrive within this.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// A request's body must arrive within this.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// On shutdown, how long requests in flight get to finish.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 
 type Body = Full<Bytes>;
 
-/// Serves the API on `listener` until `shutdown` resolves. Connections
-/// already open finish their current request.
+/// Serves the API on `listener` until `shutdown` resolves, then stops
+/// accepting, lets each open connection finish its current request (up to
+/// [`SHUTDOWN_GRACE`]), and returns.
 pub async fn serve(
     listener: TcpListener,
     service: Arc<AccountService>,
     shutdown: impl Future<Output = ()>,
 ) {
+    let graceful = GracefulShutdown::new();
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     tokio::pin!(shutdown);
     loop {
+        let permit = tokio::select! {
+            permit = Arc::clone(&slots).acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+            () = &mut shutdown => break,
+        };
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
-            () = &mut shutdown => return,
+            () = &mut shutdown => break,
         };
         let (stream, _) = match accepted {
             Ok(conn) => conn,
             Err(error) => {
                 tracing::warn!(%error, "accept failed");
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
         };
         let service = Arc::clone(&service);
+        let handler = hyper::service::service_fn(move |request| {
+            let service = Arc::clone(&service);
+            async move { Ok::<_, Infallible>(handle(&service, request).await) }
+        });
+        let mut builder = hyper::server::conn::http1::Builder::new();
+        builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEADER_READ_TIMEOUT);
+        let connection = graceful.watch(builder.serve_connection(TokioIo::new(stream), handler));
         tokio::spawn(async move {
-            let handler = hyper::service::service_fn(move |request| {
-                let service = Arc::clone(&service);
-                async move { Ok::<_, Infallible>(handle(&service, request).await) }
-            });
-            if let Err(error) = hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), handler)
-                .await
-            {
+            let _permit = permit;
+            if let Err(error) = connection.await {
                 tracing::debug!(%error, "connection ended");
             }
         });
+    }
+    drop(listener);
+    tokio::select! {
+        () = graceful.shutdown() => tracing::info!("connections drained"),
+        () = tokio::time::sleep(SHUTDOWN_GRACE) => {
+            tracing::warn!("shutdown grace over; dropping connections still open");
+        }
     }
 }
 
@@ -83,56 +123,92 @@ pub async fn handle(service: &AccountService, request: Request<Incoming>) -> Res
     let (parts, body) = request.into_parts();
     let path = parts.uri.path().to_owned();
     let query = parts.uri.query().unwrap_or_default().to_owned();
-    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    // Exactly one leading slash: `//v1/me` is not `/v1/me`.
+    let segments: Vec<&str> = path.strip_prefix('/').unwrap_or("").split('/').collect();
     let bearer = bearer(&parts.headers);
+    let headers = parts.headers;
     let method = parts.method;
 
-    let result = match (method.clone(), segments.as_slice()) {
-        (Method::GET, ["healthz"]) => Ok(text(StatusCode::OK, "ok")),
-        (Method::GET, ["v1", "auth", provider, "start"]) => match parse_provider(provider) {
+    let result = match (&method, segments.as_slice()) {
+        (&Method::GET | &Method::HEAD, ["healthz"]) => Ok(text(StatusCode::OK, "ok")),
+        (&Method::GET | &Method::HEAD, ["readyz"]) => match service.ready().await {
+            Ok(()) => Ok(text(StatusCode::OK, "ok")),
+            Err(error) => {
+                tracing::warn!(%error, "not ready");
+                Ok(text(StatusCode::SERVICE_UNAVAILABLE, "not ready"))
+            }
+        },
+        (&Method::GET, ["v1", "auth", provider, "start"]) => match parse_provider(provider) {
             Ok(provider) => start(service, provider, &query).await,
             Err(error) => Err(error),
         },
-        (Method::GET, ["v1", "auth", provider, "callback"]) => match parse_provider(provider) {
+        (&Method::GET, ["v1", "auth", provider, "callback"]) => match parse_provider(provider) {
             Ok(provider) => Ok(callback(service, provider, &query).await),
             Err(error) => Err(error),
         },
-        (Method::POST, ["v1", "auth", "token"]) => token(service, body).await,
-        (Method::POST, ["v1", "session", "refresh"]) => refresh(service, body).await,
-        (Method::POST, ["v1", "session", "logout"]) => match bearer {
+        (&Method::POST, ["v1", "auth", "token"]) => token(service, &headers, body).await,
+        (&Method::POST, ["v1", "session", "refresh"]) => refresh(service, &headers, body).await,
+        (&Method::POST, ["v1", "session", "logout"]) => match &bearer {
             Some(token) => service
-                .logout(&token)
+                .logout(token)
                 .await
                 .map(|()| empty(StatusCode::NO_CONTENT)),
             None => Err(AccountError::InvalidToken),
         },
-        (Method::GET, ["v1", "me"]) => match bearer {
-            Some(token) => service.me(&token).await.map(|user| ok_json(&user)),
+        (&Method::GET, ["v1", "me"]) => match &bearer {
+            Some(token) => service.me(token).await.map(|user| ok_json(&user)),
             None => Err(AccountError::InvalidToken),
         },
-        (Method::POST, ["v1", "me", "identities", provider, "link"]) => {
-            link(service, bearer, provider, body).await
+        (&Method::POST, ["v1", "me", "identities", provider, "link"]) => {
+            link(service, bearer.as_deref(), provider, &headers, body).await
         }
-        (Method::DELETE, ["v1", "me", "identities", provider]) => {
-            match (bearer, parse_provider(provider)) {
+        (&Method::DELETE, ["v1", "me", "identities", provider]) => {
+            match (&bearer, parse_provider(provider)) {
                 (None, _) => Err(AccountError::InvalidToken),
                 (_, Err(error)) => Err(error),
                 (Some(token), Ok(provider)) => service
-                    .unlink(&token, provider)
+                    .unlink(token, provider)
                     .await
                     .map(|user| ok_json(&user)),
             }
         }
-        _ => Ok(not_found(&method, &segments)),
+        _ => Ok(match allowed_methods(&segments) {
+            Some(allowed) => method_not_allowed(allowed),
+            None => not_found(&method, &segments),
+        }),
     };
     let mut response = result.unwrap_or_else(|error| error_response(&error));
+    if response.status() == StatusCode::UNAUTHORIZED {
+        // RFC 6750 §3: name the error only when a token was presented.
+        let challenge = if bearer.is_some() {
+            r#"Bearer error="invalid_token""#
+        } else {
+            "Bearer"
+        };
+        response
+            .headers_mut()
+            .insert(WWW_AUTHENTICATE, HeaderValue::from_static(challenge));
+    }
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
-fn bearer(headers: &hyper::HeaderMap) -> Option<String> {
+/// The methods a known path answers, for a `405`.
+fn allowed_methods(segments: &[&str]) -> Option<&'static str> {
+    match segments {
+        ["healthz" | "readyz"] => Some("GET, HEAD"),
+        ["v1", "auth", _, "start" | "callback"] | ["v1", "me"] => Some("GET"),
+        ["v1", "auth", "token"]
+        | ["v1", "session", "refresh" | "logout"]
+        | ["v1", "me", "identities", _, "link"] => Some("POST"),
+        ["v1", "me", "identities", _] => Some("DELETE"),
+        _ => None,
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.split_once(' ')?;
     let token = token.trim();
@@ -140,8 +216,7 @@ fn bearer(headers: &hyper::HeaderMap) -> Option<String> {
 }
 
 fn parse_provider(name: &str) -> Result<Provider, AccountError> {
-    Provider::parse(name)
-        .ok_or_else(|| AccountError::InvalidRequest(format!("unknown provider {name:?}")))
+    Provider::parse(name).ok_or_else(|| AccountError::InvalidRequest("unknown provider".into()))
 }
 
 fn query_value(query: &str, name: &str) -> Option<String> {
@@ -172,23 +247,43 @@ async fn callback(service: &AccountService, provider: Provider, query: &str) -> 
         code: query_value(query, "code"),
         error: query_value(query, "error"),
     };
+    // No client to send the browser back to: say why in the browser.
     match service.callback(provider, params).await {
         Ok(url) => redirect(&url),
-        // No client to send the browser back to: say so in the browser.
-        Err(error) => {
-            tracing::info!(%error, "sign-in callback without a live sign-in");
+        Err(AccountError::InvalidRequest(reason)) => {
+            tracing::info!(%reason, "sign-in callback without a live sign-in");
             text(
                 StatusCode::BAD_REQUEST,
                 "This sign-in link has expired or was already used. Start signing in again from the Intent app.",
             )
         }
+        Err(error) => {
+            tracing::error!(%error, provider = provider.as_str(), "sign-in callback failed");
+            text(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Signing in failed on our side. Try again from the Intent app in a moment.",
+            )
+        }
     }
 }
 
-async fn read_json<T: for<'de> Deserialize<'de>>(body: Incoming) -> Result<T, AccountError> {
-    let bytes = Limited::new(body, MAX_BODY)
-        .collect()
+async fn read_json<T: for<'de> Deserialize<'de>>(
+    headers: &HeaderMap,
+    body: Incoming,
+) -> Result<T, AccountError> {
+    let json = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    if !json {
+        return Err(AccountError::InvalidRequest(
+            "Content-Type must be application/json".into(),
+        ));
+    }
+    let bytes = tokio::time::timeout(BODY_READ_TIMEOUT, Limited::new(body, MAX_BODY).collect())
         .await
+        .map_err(|_| AccountError::InvalidRequest("request body took too long".into()))?
         .map_err(|_| AccountError::InvalidRequest("request body too large or unreadable".into()))?
         .to_bytes();
     serde_json::from_slice(&bytes)
@@ -210,8 +305,12 @@ fn grant_json(grant: &TokenGrant) -> Response<Body> {
     ok_json(grant)
 }
 
-async fn token(service: &AccountService, body: Incoming) -> Result<Response<Body>, AccountError> {
-    let body: TokenBody = read_json(body).await?;
+async fn token(
+    service: &AccountService,
+    headers: &HeaderMap,
+    body: Incoming,
+) -> Result<Response<Body>, AccountError> {
+    let body: TokenBody = read_json(headers, body).await?;
     match service
         .exchange_code(&body.code, &body.code_verifier)
         .await?
@@ -221,8 +320,12 @@ async fn token(service: &AccountService, body: Incoming) -> Result<Response<Body
     }
 }
 
-async fn refresh(service: &AccountService, body: Incoming) -> Result<Response<Body>, AccountError> {
-    let body: RefreshBody = read_json(body).await?;
+async fn refresh(
+    service: &AccountService,
+    headers: &HeaderMap,
+    body: Incoming,
+) -> Result<Response<Body>, AccountError> {
+    let body: RefreshBody = read_json(headers, body).await?;
     service
         .refresh(&body.refresh_token)
         .await
@@ -231,14 +334,15 @@ async fn refresh(service: &AccountService, body: Incoming) -> Result<Response<Bo
 
 async fn link(
     service: &AccountService,
-    bearer: Option<String>,
+    bearer: Option<&str>,
     provider: &str,
+    headers: &HeaderMap,
     body: Incoming,
 ) -> Result<Response<Body>, AccountError> {
     let token = bearer.ok_or(AccountError::InvalidToken)?;
     let provider = parse_provider(provider)?;
-    let request: StartRequest = read_json(body).await?;
-    let url = service.start_link(&token, provider, request).await?;
+    let request: StartRequest = read_json(headers, body).await?;
+    let url = service.start_link(token, provider, request).await?;
     Ok(ok_json(&json!({ "authorize_url": url })))
 }
 
@@ -291,19 +395,24 @@ fn not_found(method: &Method, segments: &[&str]) -> Response<Body> {
     )
 }
 
+fn method_not_allowed(allowed: &'static str) -> Response<Body> {
+    let mut response = json_response(
+        StatusCode::METHOD_NOT_ALLOWED,
+        &json!({ "error": "method_not_allowed", "error_description": "method not allowed here" }),
+    );
+    response
+        .headers_mut()
+        .insert(ALLOW, HeaderValue::from_static(allowed));
+    response
+}
+
 fn error_response(error: &AccountError) -> Response<Body> {
     if let AccountError::Internal(detail) = error {
         tracing::error!(%detail, "account API internal error");
     }
     let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut response = json_response(
+    json_response(
         status,
         &json!({ "error": error.code(), "error_description": error.public_message() }),
-    );
-    if status == StatusCode::UNAUTHORIZED {
-        response
-            .headers_mut()
-            .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    }
-    response
+    )
 }

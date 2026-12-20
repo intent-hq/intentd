@@ -29,7 +29,7 @@ base64 = { workspace = true }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["server-graceful", "tokio"] }
 reqwest = { workspace = true }
 ring = "0.17"
 serde = { workspace = true }
