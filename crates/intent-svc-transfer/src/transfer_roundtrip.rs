@@ -753,6 +753,8 @@ async fn seed_source(
             created_at: t.clone(),
             updated_at: None,
             remote_author: None,
+            health_url: None,
+            ready_pattern: None,
         })
         .await
         .expect("script");

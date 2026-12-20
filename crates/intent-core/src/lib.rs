@@ -209,7 +209,7 @@ pub use model::{
     PendingProposal, PrMonitor, PrMonitorState, ProjectType, PullRequestInfo, PullRequestStatus,
     PullRequestWorkspace, ReadAssetResult, RepoConfig, RepoScript, RepoScriptCategory,
     RepoScriptMode, SaveAssetResult, Script, ScriptArchiveFilter, ScriptCreateParams,
-    ScriptLastRun, ScriptMode, ScriptPurpose, ScriptRemoteAuthor, ScriptRunOutcome,
+    ScriptLastRun, ScriptMode, ScriptPurpose, ScriptReadiness, ScriptReadinessInput, ScriptReadinessState, ScriptRemoteAuthor, ScriptRunOutcome,
     ScriptRuntimeState, ScriptStartedBy, ScriptStatus, SessionStats, SetupScript,
     SetupScriptGeneratedBy, TaskAgentLink, TaskAssignAgentResult, TaskConvertBlocksResult,
     TaskCreatePrerequisiteResult, TaskGetMyTaskResult, TaskListPage, TaskListResult,

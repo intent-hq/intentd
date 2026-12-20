@@ -116,6 +116,8 @@ fn script(mode: ScriptMode, command: &str) -> Script {
         created_at: "t".into(),
         updated_at: None,
         remote_author: None,
+        health_url: None,
+        ready_pattern: None,
     }
 }
 

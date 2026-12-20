@@ -195,5 +195,7 @@ fn initialization_script(ws: &WorkspaceId, id: &str) -> intent_core::Script {
         archived_at: None,
         last_run: None,
         remote_author: None,
+        health_url: None,
+        ready_pattern: None,
     }
 }

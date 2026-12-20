@@ -801,6 +801,8 @@ async fn event_delivery_access_single_query_and_auth_epoch_bumps() {
         created_at: now_iso(),
         updated_at: None,
         remote_author: None,
+        health_url: None,
+        ready_pattern: None,
     };
     let saved_script = mk_script("s-saved", ScriptPurpose::Saved);
     let oneoff_script = mk_script("s-oneoff", ScriptPurpose::OneOff);

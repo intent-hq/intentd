@@ -15,7 +15,7 @@ use sqlx::Row;
 use crate::{enum_from_db, enum_to_db, Store};
 
 const SCRIPT_COLUMNS: &str = "id, workspace_id, name, command, cwd, env, mode, category, \
-    source, auto_start, created_at, updated_at, purpose, archived_at, last_run, remote_author";
+    source, auto_start, created_at, updated_at, purpose, archived_at, last_run, remote_author, health_url, ready_pattern";
 
 impl Store {
     /// Whether this workspace has ever held a script definition. Unlike row
@@ -302,7 +302,7 @@ impl crate::SqliteStore {
 
     async fn upsert_script_with_scope(&self, s: &Script, scoped: bool) -> Result<()> {
         let sql = format!(
-            "INSERT OR REPLACE INTO script ({SCRIPT_COLUMNS}) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? \
+            "INSERT OR REPLACE INTO script ({SCRIPT_COLUMNS}) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? \
              WHERE ? = 0 OR NOT EXISTS (SELECT 1 FROM script WHERE id = ? AND workspace_id != ?)"
         );
         let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
@@ -328,6 +328,8 @@ impl crate::SqliteStore {
                     .map_err(|e| Error::Internal(format!("encode script result failed: {e}")))?,
             )
             .bind(remote_author_to_db(s)?)
+            .bind(&s.health_url)
+            .bind(&s.ready_pattern)
             .bind(scoped)
             .bind(&s.id)
             .bind(&s.workspace_id)
@@ -427,7 +429,9 @@ impl crate::SqliteStore {
                                 Error::Internal(format!("encode script result failed: {e}"))
                             })?,
                     )
-                    .bind(remote_author_to_db(s)?);
+                    .bind(remote_author_to_db(s)?)
+                    .bind(&s.health_url)
+                    .bind(&s.ready_pattern);
             }
             query
                 .execute(&mut *tx)
@@ -723,5 +727,7 @@ fn map_script_row(r: &SqliteRow) -> Result<Script> {
             .map(|value| serde_json::from_str(&value))
             .transpose()
             .map_err(|e| Error::Internal(format!("decode script remoteAuthor failed: {e}")))?,
+        health_url: col("health_url")?,
+        ready_pattern: col("ready_pattern")?,
     })
 }

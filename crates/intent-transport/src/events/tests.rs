@@ -2291,6 +2291,8 @@ async fn membership_gate_role_parity_immediate_revocation_and_query_counts() {
             created_at: intent_core::now_iso(),
             updated_at: None,
             remote_author: None,
+            health_url: None,
+            ready_pattern: None,
         }
     }
 
