@@ -127,6 +127,10 @@ enum StoragePressureState {
 #[derive(Default)]
 struct CachedStorageState {
     inventory: StorageInventorySnapshot,
+    /// Full prioritized inventory (`tier ASC, bytes DESC, path ASC`) retained
+    /// for server-side category filtering, fair cross-category selection, and
+    /// proactive cleanup passes.
+    all_items: Vec<StorageReclaimableItem>,
     items_by_id: HashMap<String, StorageReclaimableItem>,
     scanned_instant: Option<Instant>,
     latest_volume: Option<StorageVolumeSnapshot>,
@@ -839,10 +843,100 @@ fn looks_like_runner_base(dir: &Path) -> bool {
     false
 }
 
+fn sort_reclaimable_items(items: &mut [StorageReclaimableItem]) {
+    items.sort_by(|a, b| {
+        a.tier
+            .cmp(&b.tier)
+            .then_with(|| b.bytes.cmp(&a.bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+}
+
+/// Select up to `limit` wire items from `all_items` (assumed sorted by
+/// `tier ASC, bytes DESC, path ASC`).
+///
+/// - When `category` is `Some(cat)`, returns the top `limit` items in `cat`.
+/// - When `category` is `None`, allocates `limit` fairly across all non-empty
+///   categories via water-filling (prioritizing the largest categories by total
+///   bytes on remainder slots) so thousands of small Tier 1 temp entries never
+///   crowd out higher-tier categories like `build_artifact` or
+///   `archived_workspace`.
+fn select_wire_items(
+    all_items: &[StorageReclaimableItem],
+    category: Option<&str>,
+    limit: usize,
+) -> Vec<StorageReclaimableItem> {
+    if limit == 0 || all_items.is_empty() {
+        return Vec::new();
+    }
+    if let Some(cat) = category {
+        return all_items
+            .iter()
+            .filter(|item| item.category == cat)
+            .take(limit)
+            .cloned()
+            .collect();
+    }
+    if all_items.len() <= limit {
+        return all_items.to_vec();
+    }
+
+    let mut by_cat: BTreeMap<&str, (u64, Vec<usize>)> = BTreeMap::new();
+    for (idx, item) in all_items.iter().enumerate() {
+        let entry = by_cat
+            .entry(item.category.as_str())
+            .or_insert_with(|| (0, Vec::new()));
+        entry.0 = entry.0.saturating_add(item.bytes);
+        entry.1.push(idx);
+    }
+
+    let mut buckets: Vec<(&str, u64, Vec<usize>)> = by_cat
+        .into_iter()
+        .map(|(cat, (bytes, indices))| (cat, bytes, indices))
+        .collect();
+    buckets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let mut allocations = vec![0usize; buckets.len()];
+    let mut remaining = limit;
+    let mut active: Vec<usize> = (0..buckets.len()).collect();
+
+    while remaining > 0 && !active.is_empty() {
+        let share = remaining / active.len();
+        if share == 0 {
+            for &bucket_idx in active.iter().take(remaining) {
+                allocations[bucket_idx] += 1;
+            }
+            break;
+        }
+        let mut next_active = Vec::with_capacity(active.len());
+        for &bucket_idx in &active {
+            let cap = buckets[bucket_idx].2.len();
+            let want = cap.saturating_sub(allocations[bucket_idx]);
+            let take = want.min(share);
+            allocations[bucket_idx] += take;
+            remaining -= take;
+            if allocations[bucket_idx] < cap {
+                next_active.push(bucket_idx);
+            }
+        }
+        active = next_active;
+    }
+
+    let mut selected = Vec::with_capacity(limit);
+    for (bucket_idx, &count) in allocations.iter().enumerate() {
+        for &item_idx in buckets[bucket_idx].2.iter().take(count) {
+            selected.push(all_items[item_idx].clone());
+        }
+    }
+    sort_reclaimable_items(&mut selected);
+    selected
+}
+
 fn run_blocking_scan(
     inputs: &ScanInputs,
 ) -> (
     StorageInventorySnapshot,
+    Vec<StorageReclaimableItem>,
     HashMap<String, StorageReclaimableItem>,
 ) {
     let started = Instant::now();
@@ -1343,12 +1437,7 @@ fn run_blocking_scan(
         }
     }
 
-    items.sort_by(|a, b| {
-        a.tier
-            .cmp(&b.tier)
-            .then_with(|| b.bytes.cmp(&a.bytes))
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    sort_reclaimable_items(&mut items);
 
     let total_reclaimable_bytes: u64 = items.iter().map(|i| i.bytes).sum();
     let mut cat_map: BTreeMap<String, (u64, u64)> = BTreeMap::new();
@@ -1373,7 +1462,7 @@ fn run_blocking_scan(
 
     let items_by_id: HashMap<String, StorageReclaimableItem> =
         items.iter().map(|i| (i.id.clone(), i.clone())).collect();
-    let wire_items = items.into_iter().take(MAX_INVENTORY_ITEMS).collect();
+    let wire_items = select_wire_items(&items, None, MAX_INVENTORY_ITEMS);
 
     let snapshot = StorageInventorySnapshot {
         scanned_at: Some(now_iso()),
@@ -1387,7 +1476,7 @@ fn run_blocking_scan(
         items: wire_items,
     };
 
-    (snapshot, items_by_id)
+    (snapshot, items, items_by_id)
 }
 
 /// Downsample raw persisted samples to at most `MAX_HISTORY_POINTS`, attach
@@ -1842,7 +1931,7 @@ impl Services {
             .or(Some(data_dir.as_path()))
             .and_then(sample_volume_for_root);
 
-        let (snapshot, by_id) = tokio::task::spawn_blocking(move || {
+        let (snapshot, all_items, by_id) = tokio::task::spawn_blocking(move || {
             run_blocking_scan(&ScanInputs {
                 workspaces_root: ws_root,
                 runner_work_dir,
@@ -1867,6 +1956,7 @@ impl Services {
                 .write()
                 .expect("storage guard poisoned");
             guard.inventory = snapshot.clone();
+            guard.all_items = all_items;
             guard.items_by_id = by_id;
             guard.scanned_instant = Some(Instant::now());
             if volume.is_some() {
@@ -1894,6 +1984,8 @@ impl Services {
     pub(crate) async fn storage_status_op(
         &self,
         range_hours: Option<u32>,
+        category: Option<String>,
+        limit: Option<u32>,
     ) -> Result<StorageStatusResponse> {
         Self::require_administrator("storage.status")?;
         let hours = range_hours.unwrap_or(24);
@@ -1902,6 +1994,19 @@ impl Services {
                 "rangeHours must be between 1 and 720 (got {hours})"
             )));
         }
+        let effective_limit = match limit {
+            None => MAX_INVENTORY_ITEMS,
+            Some(n) if (1..=MAX_INVENTORY_ITEMS).contains(&(n as usize)) => n as usize,
+            Some(n) => {
+                return Err(Error::InvalidParams(format!(
+                    "limit must be between 1 and {MAX_INVENTORY_ITEMS} (got {n})"
+                )));
+            }
+        };
+        let normalized_category = category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
 
         let cutoff = time::OffsetDateTime::now_utc() - time::Duration::hours(i64::from(hours));
         let since_iso = cutoff
@@ -1927,7 +2032,9 @@ impl Services {
             let stale = guard
                 .scanned_instant
                 .is_none_or(|t| t.elapsed() >= INVENTORY_STALE_AFTER);
-            (guard.latest_volume.clone(), guard.inventory.clone(), stale)
+            let mut inv = guard.inventory.clone();
+            inv.items = select_wire_items(&guard.all_items, normalized_category, effective_limit);
+            (guard.latest_volume.clone(), inv, stale)
         };
 
         if volume.is_none() {
@@ -2312,10 +2419,9 @@ impl Services {
                 for id in &deleted_ids {
                     guard.items_by_id.remove(id);
                 }
-                guard
-                    .inventory
-                    .items
-                    .retain(|i| !deleted_ids.contains(&i.id));
+                guard.all_items.retain(|i| !deleted_ids.contains(&i.id));
+                guard.inventory.items =
+                    select_wire_items(&guard.all_items, None, MAX_INVENTORY_ITEMS);
                 guard.inventory.total_reclaimable_bytes =
                     guard.items_by_id.values().map(|i| i.bytes).sum();
 
@@ -2413,8 +2519,7 @@ impl Services {
                 .read()
                 .expect("storage guard poisoned");
             guard
-                .inventory
-                .items
+                .all_items
                 .iter()
                 .filter(|item| item.tier < 5 || include_archived)
                 .cloned()
@@ -2631,8 +2736,7 @@ impl Services {
                 .read()
                 .expect("storage guard poisoned");
             guard
-                .inventory
-                .items
+                .all_items
                 .iter()
                 .filter(|item| item.tier < 5 || policy.auto_cleanup_include_archived_workspaces)
                 .take(MAX_DELETE_BATCH)
@@ -2764,7 +2868,7 @@ mod runner_work_dir_guard_tests {
             ..Default::default()
         };
 
-        let (inv, _) = run_blocking_scan(&ScanInputs {
+        let (inv, _, _) = run_blocking_scan(&ScanInputs {
             workspaces_root: Some(ws_root.clone()),
             runner_work_dir: Some(nested_runner),
             data_dir: data_dir.clone(),
@@ -2796,7 +2900,7 @@ mod runner_work_dir_guard_tests {
             );
         }
 
-        let (inv2, _) = run_blocking_scan(&ScanInputs {
+        let (inv2, _, _) = run_blocking_scan(&ScanInputs {
             workspaces_root: Some(ws_root),
             runner_work_dir: Some(runner_in_ws),
             data_dir,
@@ -2828,7 +2932,111 @@ mod runner_work_dir_guard_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_git_remote_repository, strip_git_suffix};
+    use super::{
+        format_git_remote_repository, select_wire_items, sort_reclaimable_items, strip_git_suffix,
+        StorageReclaimableItem,
+    };
+
+    fn make_item(id: &str, tier: u8, category: &str, bytes: u64) -> StorageReclaimableItem {
+        StorageReclaimableItem {
+            id: id.to_string(),
+            tier,
+            category: category.to_string(),
+            label: id.to_string(),
+            path: format!("/tmp/{category}/{id}"),
+            bytes,
+            file_count: 1,
+            idle_days: 2.0,
+            workspace_id: None,
+            workspace_title: None,
+            repository: None,
+            artifact_type: None,
+            auto_eligible: true,
+            reason: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn select_wire_items_fairly_allocates_across_categories_when_tier1_saturates() {
+        let mut all = Vec::new();
+        for i in 0..1_473 {
+            all.push(make_item(&format!("os-{i:04}"), 1, "os_temp", 8 * 1024));
+        }
+        for i in 0..43 {
+            all.push(make_item(
+                &format!("tmp-{i:02}"),
+                1,
+                "agent_tmp",
+                32 * 1024 * 1024,
+            ));
+        }
+        for i in 0..13 {
+            all.push(make_item(
+                &format!("rc-{i:02}"),
+                2,
+                "repo_cache",
+                512 * 1024 * 1024,
+            ));
+        }
+        for i in 0u64..147 {
+            all.push(make_item(
+                &format!("ba-{i:03}"),
+                3,
+                "build_artifact",
+                (i + 1) * 100 * 1024 * 1024,
+            ));
+        }
+        for i in 0..31 {
+            all.push(make_item(
+                &format!("aw-{i:02}"),
+                5,
+                "archived_workspace",
+                1024 * 1024 * 1024,
+            ));
+        }
+        sort_reclaimable_items(&mut all);
+
+        let wire = select_wire_items(&all, None, 200);
+        assert_eq!(wire.len(), 200);
+
+        let count_cat = |cat: &str| wire.iter().filter(|i| i.category == cat).count();
+        assert_eq!(count_cat("repo_cache"), 13);
+        assert_eq!(count_cat("archived_workspace"), 31);
+        assert_eq!(count_cat("agent_tmp"), 43);
+        assert_eq!(count_cat("build_artifact"), 57);
+        assert_eq!(count_cat("os_temp"), 56);
+
+        // Largest build artifacts are retained and overall ordering stays tier ASC, bytes DESC.
+        let largest_ba = wire
+            .iter()
+            .find(|i| i.category == "build_artifact")
+            .expect("build_artifact must be present");
+        assert_eq!(largest_ba.id, "ba-146");
+        for pair in wire.windows(2) {
+            assert!(
+                (
+                    pair[0].tier,
+                    std::cmp::Reverse(pair[0].bytes),
+                    &pair[0].path
+                ) <= (
+                    pair[1].tier,
+                    std::cmp::Reverse(pair[1].bytes),
+                    &pair[1].path
+                )
+            );
+        }
+
+        // Category-filtered query returns all 147 build artifacts up to limit 200.
+        let filtered_ba = select_wire_items(&all, Some("build_artifact"), 200);
+        assert_eq!(filtered_ba.len(), 147);
+        assert!(filtered_ba.iter().all(|i| i.category == "build_artifact"));
+        assert_eq!(filtered_ba[0].id, "ba-146");
+
+        // Limit cap applies to category-filtered queries.
+        let capped_os = select_wire_items(&all, Some("os_temp"), 25);
+        assert_eq!(capped_os.len(), 25);
+        assert!(capped_os.iter().all(|i| i.category == "os_temp"));
+    }
 
     #[test]
     fn strip_git_suffix_handles_unicode_names_without_panicking() {

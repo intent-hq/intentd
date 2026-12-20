@@ -611,6 +611,57 @@ async fn e2e_wss_storage_scan_rate_and_safe_delete() {
         ".repo-cache/.evicted recovery metadata must never be listed as trash"
     );
 
+    // Verify server-side category and limit filtering on storage.status.
+    let ba_only = rpc(
+        &mut ws,
+        96,
+        "storage.status",
+        json!({ "rangeHours": 24, "category": "build_artifact" }),
+    )
+    .await;
+    assert!(
+        ba_only.get("error").is_none(),
+        "category filter err: {ba_only}"
+    );
+    let ba_items = ba_only["result"]["inventory"]["items"].as_array().unwrap();
+    assert!(
+        ba_items.len() >= 3,
+        "expected build_artifact items: {ba_items:?}"
+    );
+    assert!(
+        ba_items.iter().all(|i| i["category"] == "build_artifact"),
+        "category filter must return only build_artifact items: {ba_items:?}"
+    );
+    assert_eq!(
+        ba_only["result"]["inventory"]["byCategory"], status["inventory"]["byCategory"],
+        "byCategory must remain full-inventory totals when filtered"
+    );
+
+    let ba_limited = rpc(
+        &mut ws,
+        97,
+        "storage.status",
+        json!({ "rangeHours": 24, "category": "build_artifact", "limit": 1 }),
+    )
+    .await;
+    assert!(
+        ba_limited.get("error").is_none(),
+        "limit filter err: {ba_limited}"
+    );
+    assert_eq!(
+        ba_limited["result"]["inventory"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let bad_limit = rpc(&mut ws, 98, "storage.status", json!({ "limit": 0 })).await;
+    assert!(
+        bad_limit.get("error").is_some(),
+        "limit 0 must fail validation: {bad_limit}"
+    );
+
     // Dry-run cleanup should not delete anything.
     let dry = rpc(
         &mut ws,

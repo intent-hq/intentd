@@ -6259,7 +6259,31 @@ async fn storage_methods(
                     Some(n)
                 }
             };
-            api.storage_status(range_hours).await.map_err(domain_to_rpc)
+            let category = match params.get("category") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() || trimmed == "all" {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                Some(_) => return Err(invalid_params("category must be a string")),
+            };
+            let limit = match params.get("limit") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let n = v
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| invalid_params("limit must be a positive integer"))?;
+                    Some(n)
+                }
+            };
+            api.storage_status(range_hours, category, limit)
+                .await
+                .map_err(domain_to_rpc)
         }
         "storage.scan" => {
             let force = match params.get("force") {
