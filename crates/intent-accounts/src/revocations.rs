@@ -9,9 +9,16 @@
 //! [`REVOCATIONS_SUBJECT`], in `id` order, and retries until NATS has it:
 //! an outage delays revocations and loses none.
 //!
-//! Delivery is at least once. A row is marked published only after NATS
-//! acknowledges a flush, so a crash between the flush and the mark sends
-//! it again; consumers drop an `id` they have seen. Routers and servers
+//! Delivery is at least once. After a batch the publisher sends a marker
+//! to its own inbox on the same connection and marks the rows published
+//! only once the marker comes back, which proves the server took every
+//! message before it. A crash or lost connection before that sends the
+//! rows again; consumers drop an `id` they have seen.
+//!
+//! **Order.** Every revocation insert holds [`REVOCATION_ORDER_LOCK`]
+//! until its transaction ends, so revocations (and their outbox rows)
+//! commit in `id` order: once a consumer has seen an id, no smaller id can
+//! still appear, and an `after=` cursor never skips one. Routers and servers
 //! also read [`AccountService::revocations_after`] (through an internal
 //! endpoint) on start and after a NATS reconnect, which covers messages
 //! they missed.
@@ -19,9 +26,10 @@
 //! **Matching.** A revocation ends a connection when each of `user`,
 //! `tenant` and `sid` that it sets equals the token's `sub`, `tid` and
 //! `sid`, and the token's `iat` is before `not_before`. Tokens carry whole
-//! seconds, so `not_before` is the revocation time rounded up to the next
-//! second: a token minted earlier in the same second is still covered,
-//! and one minted in that second after the change must be minted again.
+//! seconds, so `not_before` is the second after the revocation time, read
+//! once the change holds its locks (so a mint that held them first is
+//! covered). A token minted in that same second after the change is also
+//! covered and must be minted again.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,18 +38,16 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Row as _};
 
-use crate::{AccountError, AccountService, Result};
+use futures_util::StreamExt as _;
+
+use crate::{AccountError, AccountService, Clock, Result};
 
 /// The NATS subject revocations are published on.
 pub const REVOCATIONS_SUBJECT: &str = "intent.auth.revocations";
 
-/// How long revocation rows are kept: the longest access-token life (24 h)
-/// plus an hour.
-pub const REVOCATION_RETENTION: TimeDelta = TimeDelta::hours(25);
-
 /// Outbox rows published per transaction.
 const BATCH: i64 = 100;
-/// How long a flush may wait for NATS before the pass gives up.
+/// How long a pass waits for NATS to echo its marker before giving up.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest wait between publisher passes when nothing wakes it.
 const IDLE_POLL: Duration = Duration::from_secs(1);
@@ -49,6 +55,10 @@ const IDLE_POLL: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// How often the publisher deletes old rows.
 const PRUNE_EVERY: Duration = Duration::from_secs(600);
+/// Advisory lock every revocation insert holds until its transaction ends,
+/// so ids commit in order (a consumer's cursor never passes a gap that
+/// fills later).
+pub const REVOCATION_ORDER_LOCK: i64 = 0x0a11_0b0d;
 /// Advisory lock class that lets one publisher run at a time (keeps order).
 const PUBLISHER_LOCK: i64 = 0x0a11_0b0c;
 
@@ -80,23 +90,27 @@ pub(crate) struct Scope<'a> {
     pub sid: Option<&'a str>,
 }
 
-/// `now` rounded up to a whole second, in Unix seconds.
+/// The second after `now`, in Unix seconds: tokens minted up to and
+/// including `now`'s second end.
 fn not_before_secs(now: DateTime<Utc>) -> i64 {
-    let secs = now.timestamp();
-    if now.timestamp_subsec_nanos() > 0 {
-        secs + 1
-    } else {
-        secs
-    }
+    now.timestamp() + 1
 }
 
 /// Writes a revocation and its outbox row, in the caller's transaction.
+/// Call it after taking the locks the change needs: it reads the time
+/// itself, after them, and then holds [`REVOCATION_ORDER_LOCK`] until the
+/// transaction ends.
 pub(crate) async fn record(
     conn: &mut PgConnection,
+    clock: &dyn Clock,
     scope: Scope<'_>,
     reason: &str,
-    now: DateTime<Utc>,
 ) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(REVOCATION_ORDER_LOCK)
+        .execute(&mut *conn)
+        .await?;
+    let now = clock.now();
     let not_before = not_before_secs(now);
     let not_before_at = DateTime::from_timestamp(not_before, 0)
         .ok_or_else(|| AccountError::Internal("revocation time out of range".into()))?;
@@ -135,10 +149,10 @@ pub(crate) async fn record(
 /// changes their role on each).
 pub(crate) async fn record_org_tenants(
     conn: &mut PgConnection,
+    clock: &dyn Clock,
     org_id: &str,
     user: &str,
     reason: &str,
-    now: DateTime<Utc>,
 ) -> Result<()> {
     let tenants: Vec<String> =
         sqlx::query_scalar("SELECT id FROM tenant WHERE org_id = $1 ORDER BY id")
@@ -151,7 +165,7 @@ pub(crate) async fn record_org_tenants(
             tenant: Some(tenant),
             sid: None,
         };
-        record(conn, scope, reason, now).await?;
+        record(conn, clock, scope, reason).await?;
     }
     Ok(())
 }
@@ -197,6 +211,18 @@ impl AccountService {
     /// A publish or flush NATS did not take (nothing is marked; the next
     /// pass sends the rows again), or a database failure.
     pub async fn publish_outbox(&self, nats: &async_nats::Client) -> Result<usize> {
+        self.publish_outbox_within(nats, FLUSH_TIMEOUT).await
+    }
+
+    /// [`Self::publish_outbox`], waiting at most `ack_timeout` for NATS.
+    ///
+    /// # Errors
+    /// As [`Self::publish_outbox`].
+    pub async fn publish_outbox_within(
+        &self,
+        nats: &async_nats::Client,
+        ack_timeout: Duration,
+    ) -> Result<usize> {
         if nats.connection_state() != async_nats::connection::State::Connected {
             return Ok(0);
         }
@@ -218,6 +244,13 @@ impl AccountService {
         if rows.is_empty() {
             return Ok(0);
         }
+        // The marker comes back on this subscription only after the server
+        // has read everything sent before it on this connection.
+        let inbox = nats.new_inbox();
+        let mut echo = nats
+            .subscribe(inbox.clone())
+            .await
+            .map_err(|e| AccountError::Internal(format!("subscribe to NATS: {e}")))?;
         let mut ids = Vec::with_capacity(rows.len());
         for row in &rows {
             let subject: String = row.try_get("subject")?;
@@ -229,10 +262,15 @@ impl AccountService {
                 .map_err(|e| AccountError::Internal(format!("publish to NATS: {e}")))?;
             ids.push(row.try_get::<i64, _>("id")?);
         }
-        tokio::time::timeout(FLUSH_TIMEOUT, nats.flush())
+        nats.publish(inbox, Vec::new().into())
             .await
-            .map_err(|_| AccountError::Internal("NATS did not take the flush in time".into()))?
-            .map_err(|e| AccountError::Internal(format!("flush to NATS: {e}")))?;
+            .map_err(|e| AccountError::Internal(format!("publish to NATS: {e}")))?;
+        tokio::time::timeout(ack_timeout, echo.next())
+            .await
+            .map_err(|_| {
+                AccountError::Internal("NATS did not echo the batch marker in time".into())
+            })?
+            .ok_or_else(|| AccountError::Internal("the NATS echo subscription ended".into()))?;
         sqlx::query("UPDATE outbox SET published_at = $2 WHERE id = ANY($1)")
             .bind(&ids)
             .bind(self.now())
@@ -242,15 +280,16 @@ impl AccountService {
         Ok(ids.len())
     }
 
-    /// Deletes revocations past [`REVOCATION_RETENTION`] and outbox rows
-    /// published more than an hour ago.
+    /// Deletes revocations older than the longest tenant token life plus an
+    /// hour (25 h by default) and outbox rows published more than an hour
+    /// ago.
     ///
     /// # Errors
     /// Database failures.
     pub async fn prune_revocations(&self) -> Result<()> {
         let now = self.now();
         sqlx::query("DELETE FROM revocation WHERE created_at < $1")
-            .bind(now - REVOCATION_RETENTION)
+            .bind(now - self.config().access_token_ttl - TimeDelta::hours(1))
             .execute(self.pool())
             .await?;
         sqlx::query("DELETE FROM outbox WHERE published_at < $1")
@@ -269,8 +308,14 @@ pub async fn run_outbox_publisher(service: Arc<AccountService>, nats: async_nats
     let mut backoff = IDLE_POLL;
     let mut last_prune = tokio::time::Instant::now();
     loop {
+        if last_prune.elapsed() >= PRUNE_EVERY {
+            last_prune = tokio::time::Instant::now();
+            if let Err(error) = service.prune_revocations().await {
+                tracing::warn!(%error, "revocation outbox: prune failed");
+            }
+        }
         match service.publish_outbox(&nats).await {
-            Ok(n) if i64::try_from(n) == Ok(BATCH) => continue,
+            Ok(n) if i64::try_from(n) == Ok(BATCH) => {}
             Ok(_) => {
                 backoff = IDLE_POLL;
                 // Either a new write or the poll interval; a reconnect
@@ -283,12 +328,6 @@ pub async fn run_outbox_publisher(service: Arc<AccountService>, nats: async_nats
                 backoff = (backoff * 2).min(MAX_BACKOFF);
             }
         }
-        if last_prune.elapsed() >= PRUNE_EVERY {
-            last_prune = tokio::time::Instant::now();
-            if let Err(error) = service.prune_revocations().await {
-                tracing::warn!(%error, "revocation outbox: prune failed");
-            }
-        }
     }
 }
 
@@ -299,10 +338,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn not_before_rounds_up_to_the_next_second() {
+    fn not_before_is_the_next_whole_second() {
         let whole = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
-        assert_eq!(not_before_secs(whole), whole.timestamp());
-        let later = whole + TimeDelta::milliseconds(1);
+        assert_eq!(not_before_secs(whole), whole.timestamp() + 1);
+        let later = whole + TimeDelta::milliseconds(999);
         assert_eq!(not_before_secs(later), whole.timestamp() + 1);
     }
 

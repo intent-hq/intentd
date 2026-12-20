@@ -459,8 +459,8 @@ impl AccountService {
             .execute(&mut *tx)
             .await?;
         bump_org_tenants(&mut tx, org_id).await?;
-        let now = self.now();
-        revocations::record_org_tenants(&mut tx, org_id, user_id, "org-role-changed", now).await?;
+        revocations::record_org_tenants(&mut tx, self.clock(), org_id, user_id, "org-role-changed")
+            .await?;
         tx.commit().await?;
         self.outbox_written_now();
         Ok(())
@@ -509,9 +509,14 @@ impl AccountService {
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
-        let now = self.now();
-        revocations::record_org_tenants(&mut tx, org_id, user_id, "org-member-removed", now)
-            .await?;
+        revocations::record_org_tenants(
+            &mut tx,
+            self.clock(),
+            org_id,
+            user_id,
+            "org-member-removed",
+        )
+        .await?;
         tx.commit().await?;
         self.outbox_written_now();
         Ok(())
@@ -666,7 +671,7 @@ impl AccountService {
             tenant: Some(tenant_id),
             ..Scope::default()
         };
-        revocations::record(&mut tx, scope, "tenant-suspended", self.now()).await?;
+        revocations::record(&mut tx, self.clock(), scope, "tenant-suspended").await?;
         tx.commit().await?;
         self.outbox_written_now();
         Ok(())
@@ -747,7 +752,7 @@ impl AccountService {
                 tenant: Some(tenant_id),
                 sid: None,
             };
-            revocations::record(&mut tx, scope, "tenant-role-changed", now).await?;
+            revocations::record(&mut tx, self.clock(), scope, "tenant-role-changed").await?;
         }
         tx.commit().await?;
         self.outbox_written_now();
@@ -794,7 +799,7 @@ impl AccountService {
             tenant: Some(tenant_id),
             sid: None,
         };
-        revocations::record(&mut tx, scope, "tenant-member-removed", self.now()).await?;
+        revocations::record(&mut tx, self.clock(), scope, "tenant-member-removed").await?;
         tx.commit().await?;
         self.outbox_written_now();
         Ok(())

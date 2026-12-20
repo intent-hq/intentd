@@ -22,7 +22,7 @@ path = "src/main.rs"
 required-features = ["postgres"]
 
 [features]
-postgres = ["sqlx/postgres", "dep:async-nats"]
+postgres = ["sqlx/postgres", "dep:async-nats", "dep:futures-util"]
 
 [dependencies]
 # The revocation outbox publisher (`postgres` only).
@@ -30,6 +30,7 @@ async-nats = { version = "0.53", default-features = false, features = ["ring", "
 base64 = { workspace = true }
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde"] }
+futures-util = { version = "0.3", default-features = false, optional = true }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["server-graceful", "tokio"] }
@@ -54,8 +55,6 @@ zeroize = "1.9"
 nix = { workspace = true }
 
 [dev-dependencies]
-# Subscribing to the published revocations in tests.
-futures-util = "0.3"
 # The desktop-isolation test finds the workspace root with it.
 intentd-test-support = { path = "../intentd-test-support" }
 

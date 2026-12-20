@@ -10,9 +10,9 @@ mod common;
 use std::sync::Arc;
 
 use chrono::TimeDelta;
-use common::{profile, sign_in, Harness};
+use common::{profile, sign_in, wait_for_lock_waiters, Harness};
 use futures_util::StreamExt as _;
-use intent_accounts::revocations::{RevocationEvent, REVOCATIONS_SUBJECT};
+use intent_accounts::revocations::{RevocationEvent, REVOCATIONS_SUBJECT, REVOCATION_ORDER_LOCK};
 use intent_accounts::{AccountError, OrgRole, Provider, TokenGrant};
 use intent_cloud_auth::{audience_for, TenantRole};
 use intentd_test_support::nats::{FaultProxy, NatsServer};
@@ -300,4 +300,158 @@ async fn the_outbox_publishes_after_a_nats_outage() {
     }
     assert_eq!(received, written);
     publisher.abort();
+}
+
+/// Unpublished outbox rows.
+async fn unpublished(h: &Harness) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM outbox WHERE published_at IS NULL")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_batch_is_marked_published_only_once_nats_has_it() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let Some(server) = NatsServer::start().await else {
+        return;
+    };
+    let proxy = FaultProxy::start(server.addr()).await;
+    let watcher = async_nats::connect(server.url()).await.unwrap();
+    let mut feed = watcher.subscribe(REVOCATIONS_SUBJECT).await.unwrap();
+    watcher.flush().await.unwrap();
+    let client = async_nats::ConnectOptions::new()
+        .retry_on_initial_connect()
+        .connect(proxy.url())
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+    let alice = user(&h, "alice").await;
+    h.service.disable_user(&alice.user.id).await.unwrap();
+
+    // The connection is up but nothing gets through: the bytes reach the
+    // socket, and then the connection dies. The pass must not count them.
+    proxy.pause();
+    let pass = h
+        .service
+        .publish_outbox_within(&client, std::time::Duration::from_millis(300))
+        .await;
+    assert!(
+        pass.is_err(),
+        "a pass NATS never acknowledged succeeded: {pass:?}"
+    );
+    assert_eq!(unpublished(&h).await, 1);
+    proxy.cut();
+    proxy.resume();
+
+    // After the reconnect the row goes out and only then is marked.
+    let publisher = tokio::spawn(intent_accounts::revocations::run_outbox_publisher(
+        Arc::clone(&h.service),
+        client,
+    ));
+    let message = tokio::time::timeout(
+        test_timeout(std::time::Duration::from_secs(30)),
+        feed.next(),
+    )
+    .await
+    .expect("the revocation after the reconnect")
+    .expect("the subscription stays open");
+    let event: RevocationEvent = serde_json::from_slice(&message.payload).unwrap();
+    assert_eq!(event, all(&h).await[0]);
+    publisher.abort();
+}
+
+#[tokio::test]
+async fn revocations_commit_in_id_order() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let alice = user(&h, "alice").await;
+    // Another transaction is between taking its revocation id and
+    // committing: a later revocation must wait, or a consumer's cursor
+    // could pass the earlier id before it is visible.
+    let mut holder = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(REVOCATION_ORDER_LOCK)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let service = Arc::clone(&h.service);
+    let id = alice.user.id.clone();
+    let disable = tokio::spawn(async move { service.disable_user(&id).await });
+    wait_for_lock_waiters(&h.pool, 1).await;
+    assert!(all(&h).await.is_empty());
+    holder.rollback().await.unwrap();
+    disable.await.unwrap().unwrap();
+    assert_eq!(all(&h).await.len(), 1);
+}
+
+#[tokio::test]
+async fn not_before_is_taken_after_the_locks_a_mint_holds() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let owner = user(&h, "owner").await;
+    let member = user(&h, "member").await;
+    let (_org, tenant) = org_and_tenant(&h, &owner, &member).await;
+    h.service
+        .set_tenant_member(
+            &owner.access_token,
+            &tenant,
+            &member.user.id,
+            TenantRole::Member,
+        )
+        .await
+        .unwrap();
+    // A mint holds the tenant and user rows shared while it signs; hold
+    // them the same way, and let the clock move on while the role change
+    // and the disable wait.
+    for (table, hold, id) in [
+        (
+            "tenant",
+            "SELECT 1 FROM tenant WHERE id = $1 FOR SHARE",
+            tenant.clone(),
+        ),
+        (
+            "account_user",
+            "SELECT 1 FROM account_user WHERE id = $1 FOR SHARE",
+            member.user.id.clone(),
+        ),
+    ] {
+        let mut minting = h.pool.begin().await.unwrap();
+        sqlx::query(hold)
+            .bind(&id)
+            .execute(&mut *minting)
+            .await
+            .unwrap();
+        let service = Arc::clone(&h.service);
+        let (token, tenant_id, user_id) = (
+            owner.access_token.clone(),
+            tenant.clone(),
+            member.user.id.clone(),
+        );
+        let change = tokio::spawn(async move {
+            if table == "tenant" {
+                service
+                    .set_tenant_member(&token, &tenant_id, &user_id, TenantRole::Admin)
+                    .await
+            } else {
+                service.disable_user(&user_id).await
+            }
+        });
+        wait_for_lock_waiters(&h.pool, 1).await;
+        h.clock.advance(TimeDelta::milliseconds(1500));
+        // A token minted now, under the shared lock, has this `iat`.
+        let iat = h.clock_now().timestamp();
+        minting.commit().await.unwrap();
+        change.await.unwrap().unwrap();
+        let last = all(&h).await.pop().unwrap();
+        assert!(
+            iat < last.not_before,
+            "{table}: a token minted at {iat} while the change waited escapes not_before {}",
+            last.not_before
+        );
+    }
 }

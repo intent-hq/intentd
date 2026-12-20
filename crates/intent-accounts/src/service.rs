@@ -230,6 +230,12 @@ impl AccountService {
         self.clock.now()
     }
 
+    /// The service clock, for code that must read the time itself (after
+    /// taking its locks).
+    pub(crate) fn clock(&self) -> &dyn Clock {
+        self.clock.as_ref()
+    }
+
     pub(crate) fn pool(&self) -> &PgPool {
         &self.pool
     }
@@ -625,7 +631,7 @@ impl AccountService {
                 sid: Some(&row.family_id),
                 ..revocations::Scope::default()
             };
-            revocations::record(conn, scope, "refresh-reused", now).await?;
+            revocations::record(conn, self.clock(), scope, "refresh-reused").await?;
             return Err(SessionProblem::Reused);
         }
         if now >= row.expires_at || now >= row.idle_expires_at {
@@ -674,7 +680,7 @@ impl AccountService {
             sid: Some(&session.family_id),
             ..revocations::Scope::default()
         };
-        revocations::record(&mut tx, scope, "logout", now).await?;
+        revocations::record(&mut tx, self.clock(), scope, "logout").await?;
         tx.commit().await?;
         self.outbox_written_now();
         Ok(())
@@ -746,7 +752,7 @@ impl AccountService {
             user: Some(user_id),
             ..revocations::Scope::default()
         };
-        revocations::record(&mut tx, scope, "account-disabled", now).await?;
+        revocations::record(&mut tx, self.clock(), scope, "account-disabled").await?;
         tx.commit().await?;
         self.outbox_written_now();
         tracing::info!(user = user_id, "account disabled");
