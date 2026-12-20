@@ -18,12 +18,21 @@
 //! - [`Es256Signer`] signs tokens. The account API holds the private keys;
 //!   tests anywhere use it to mint tokens against a throwaway key.
 //!
+//! - [`RevocationSet`] holds recent [`RevocationEvent`]s; with the `client`
+//!   feature, [`run_revocation_feed`] keeps one current from NATS and the
+//!   account API's internal catch-up read ([`InternalAccountsClient`]).
+//!
 //! The crate is server-only: the desktop `intentd` never links it.
 
 mod b64;
 mod cache;
 mod claims;
+#[cfg(feature = "client")]
+pub mod client;
+#[cfg(feature = "client")]
+pub mod feed;
 mod jwk;
+pub mod revocation;
 mod sign;
 mod verify;
 
@@ -32,7 +41,12 @@ pub use claims::{
     audience_for, tenant_from_audience, AccessClaims, AccountClaims, TenantRole, ACCOUNTS_AUDIENCE,
     ISSUER,
 };
+#[cfg(feature = "client")]
+pub use client::{ClientError, InternalAccountsClient};
+#[cfg(feature = "client")]
+pub use feed::{run_revocation_feed, FeedConfig, RevocationSource, SharedRevocations};
 pub use jwk::{Jwk, Jwks, KeySet, KeySetError};
+pub use revocation::{RevocationEvent, RevocationSet, REVOCATIONS_SUBJECT};
 pub use sign::{Es256Signer, SignError};
 pub use verify::{token_kid, verify, verify_account, VerifyError, CLOCK_SKEW_SECS};
 

@@ -35,15 +35,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use serde::{Deserialize, Serialize};
+
 use sqlx::{PgConnection, Row as _};
 
 use futures_util::StreamExt as _;
 
 use crate::{AccountError, AccountService, Clock, Result};
 
-/// The NATS subject revocations are published on.
-pub const REVOCATIONS_SUBJECT: &str = "intent.auth.revocations";
+/// The NATS subject revocations are published on (shared with the
+/// consumers in `intent-cloud-auth`).
+pub use intent_cloud_auth::REVOCATIONS_SUBJECT;
 
 /// Outbox rows published per transaction.
 const BATCH: i64 = 100;
@@ -62,25 +63,9 @@ pub const REVOCATION_ORDER_LOCK: i64 = 0x0a11_0b0d;
 /// Advisory lock class that lets one publisher run at a time (keeps order).
 const PUBLISHER_LOCK: i64 = 0x0a11_0b0c;
 
-/// One revocation, as published and as the catch-up read returns it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RevocationEvent {
-    /// Increasing id: the catch-up cursor, and how consumers drop repeats.
-    pub id: i64,
-    /// The user whose tokens end, or none for every user.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
-    /// The tenant whose tokens end, or none for every tenant.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant: Option<String>,
-    /// The session whose tokens end, or none for every session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sid: Option<String>,
-    /// Unix seconds: tokens with an earlier `iat` end.
-    pub not_before: i64,
-    /// Why (`logout`, `account-disabled`, …), for logs.
-    pub reason: String,
-}
+/// One revocation, as published and as the catch-up read returns it: the
+/// type the router and server consume, so both sides share one JSON shape.
+pub use intent_cloud_auth::RevocationEvent;
 
 /// What a revocation covers.
 #[derive(Debug, Clone, Copy, Default)]
