@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.516] - 2026-12-20
+
+### 🚀 Features
+
+- *(server)* Dynamic tenant placement (A4) ([#4603](https://github.com/intent-hq/intentd/pull/4603))
+
+### 🐛 Bug Fixes
+
+- Stop the tailcat sidecar when the daemon dies without stopping it ([#4606](https://github.com/intent-hq/intentd/pull/4606))
+- *(executor)* Stop one stalled home open from blocking every launch ([#4607](https://github.com/intent-hq/intentd/pull/4607))
+
+
 ## [0.11.515] - 2026-12-20
 
 ### 🐛 Bug Fixes
