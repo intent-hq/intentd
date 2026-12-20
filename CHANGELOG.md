@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.510] - 2026-12-20
+
+### 🐛 Bug Fixes
+
+- MacOS PTY slave release and plain_folder dot-tail resolution ([#4580](https://github.com/intent-hq/intentd/pull/4580))
+- *(test)* Make the macOS nightly suite portable and report its failures ([#4581](https://github.com/intent-hq/intentd/pull/4581))
+
+
 ## [0.11.509] - 2026-12-19
 
 ### 🧪 Testing
