@@ -239,6 +239,14 @@ const UNLOCKED_TABLE_WRITES: &[(&str, &str, &str, &str)] = &[
          extends the lease",
     ),
     (
+        "provision.rs",
+        "provision_tenant",
+        "tenant_writer",
+        "the account API seeds a new tenant's lock row before any process holds the tenant: \
+         INSERT ... ON CONFLICT (tenant_id) DO NOTHING, the same statement lock_tenant_writer \
+         runs, so it never changes a row that exists",
+    ),
+    (
         "tenant_tls_cert.rs",
         "insert_tenant_tls_cert_if_absent",
         "tenant_tls_cert",
@@ -268,6 +276,13 @@ const MULTI_READ_ALLOWED: &[(&str, &str, &str)] = &[
         "neki_topology_gap",
         "not a tenant read: reads the Neki data topology and the schema's catalog for the \
          migrate job and operators, on one detached connection in multi-shard mode",
+    ),
+    (
+        "provision.rs",
+        "provision_tenant",
+        "not a read: two idempotent inserts (the cluster-scoped placement row, then the \
+         tenant's writer row) that live on different Neki shards, so they cannot share a \
+         transaction; a provisioner that stops between them runs both again",
     ),
     (
         "tenant_tls_cert.rs",
