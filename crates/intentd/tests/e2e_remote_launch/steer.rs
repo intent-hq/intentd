@@ -270,8 +270,8 @@ async fn a_remote_antigravity_agent_takes_a_steer_mid_turn() {
         if response.get("error").is_none() {
             break response["result"].clone();
         }
-        // Until the runner lists Antigravity's models, the refusal is a
-        // retryable `model-unavailable` rather than `placement-unavailable`.
+        // While the runner's model list is still stale (its Antigravity
+        // probe is slow), the refusal is a retryable `model-unavailable`.
         let data = &response["error"]["data"];
         assert!(
             data["code"] == "placement-unavailable"
