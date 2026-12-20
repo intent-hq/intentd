@@ -119,6 +119,8 @@ pub(crate) fn server_json(
     let mut capabilities = capabilities;
     capabilities["remoteAgentSkills"] = json!(1);
     capabilities["agentPlugins"] = json!(1);
+    // Service readiness contracts (§5.8, intent-hq/intent#4256).
+    capabilities["scriptReadiness"] = json!(1);
     // Intent apps (§5.60, Labs): the app library, approval per bundle hash
     // and app principals. Grants nothing; clients hide the library without it.
     capabilities["intentApps"] = json!(1);

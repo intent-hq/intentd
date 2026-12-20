@@ -9227,6 +9227,49 @@ fn script_create_refuses_a_remote_author_param() {
     assert!(text.contains("-32602"), "{text}");
 }
 
+/// Readiness inputs (`scriptReadiness: 1`): one non-empty field, or a
+/// clear with a scriptId; null and wrong types are refused, not ignored.
+#[test]
+fn script_create_parses_readiness_inputs_strictly() {
+    use intent_core::ScriptReadinessInput;
+    let parse = |extra: serde_json::Value| {
+        let mut params = serde_json::json!({
+            "workspaceId": "ws", "name": "n", "command": "true", "mode": "service",
+        });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        super::parse_script_create(params.as_object().unwrap()).map(|p| p.readiness)
+    };
+    assert_eq!(parse(serde_json::json!({})).unwrap(), None);
+    assert_eq!(
+        parse(serde_json::json!({ "healthUrl": "/health" })).unwrap(),
+        Some(ScriptReadinessInput::HealthUrl("/health".into()))
+    );
+    assert_eq!(
+        parse(serde_json::json!({ "readyPattern": "up" })).unwrap(),
+        Some(ScriptReadinessInput::ReadyPattern("up".into()))
+    );
+    assert_eq!(
+        parse(serde_json::json!({ "clearReadiness": true, "scriptId": "s" })).unwrap(),
+        Some(ScriptReadinessInput::Clear)
+    );
+    for bad in [
+        serde_json::json!({ "healthUrl": null }),
+        serde_json::json!({ "readyPattern": "" }),
+        serde_json::json!({ "healthUrl": 3 }),
+        serde_json::json!({ "healthUrl": "/h", "readyPattern": "up" }),
+        serde_json::json!({ "clearReadiness": true }),
+        serde_json::json!({ "clearReadiness": false, "scriptId": "s" }),
+        serde_json::json!({ "clearReadiness": null, "scriptId": "s" }),
+        serde_json::json!({ "clearReadiness": true, "scriptId": "s", "readyPattern": "up" }),
+    ] {
+        let error = parse(bad.clone()).unwrap_err();
+        assert!(format!("{error:?}").contains("-32602"), "{bad}: {error:?}");
+    }
+}
+
 /// Files and git on the home: a routed call answers with the machine's
 /// result or error unchanged; an unrouted one dispatches here.
 mod home_route {

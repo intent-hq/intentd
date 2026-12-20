@@ -8080,7 +8080,60 @@ fn parse_script_create(params: &Map<String, Value>) -> Result<ScriptCreateParams
         category: opt_str(params, "category"),
         auto_start: opt_bool(params, "autoStart"),
         script_id: opt_str(params, "scriptId"),
+        readiness: parse_script_readiness(params)?,
     })
+}
+
+/// The `script.create` readiness input (`scriptReadiness: 1`): at most one
+/// of a non-empty `healthUrl` / `readyPattern` string, or `clearReadiness:
+/// true` with a `scriptId` and neither field. Null and other types are
+/// refused rather than read as omission. Content checks live in the runtime.
+fn parse_script_readiness(
+    params: &Map<String, Value>,
+) -> Result<Option<intent_core::ScriptReadinessInput>, RpcErr> {
+    use intent_core::ScriptReadinessInput;
+    let text = |name: &str| -> Result<Option<String>, RpcErr> {
+        match params.get(name) {
+            None => Ok(None),
+            Some(Value::String(v)) if !v.is_empty() => Ok(Some(v.clone())),
+            Some(_) => Err(invalid_params(format!("{name} must be a non-empty string"))),
+        }
+    };
+    let health_url = text("healthUrl")?;
+    let ready_pattern = text("readyPattern")?;
+    let clear = match params.get("clearReadiness") {
+        None => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => {
+            return Err(invalid_params(
+                "clearReadiness must be true when present",
+            ))
+        }
+    };
+    match (health_url, ready_pattern, clear) {
+        (Some(_), Some(_), _) => Err(invalid_params(
+            "healthUrl and readyPattern are mutually exclusive",
+        )),
+        (Some(_), None, true) | (None, Some(_), true) => Err(invalid_params(
+            "clearReadiness cannot be combined with healthUrl or readyPattern",
+        )),
+        (None, None, true) => {
+            if params
+                .get("scriptId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty())
+            {
+                Ok(Some(ScriptReadinessInput::Clear))
+            } else {
+                Err(invalid_params(
+                    "clearReadiness requires the scriptId of an existing script",
+                ))
+            }
+        }
+        (Some(url), None, false) => Ok(Some(ScriptReadinessInput::HealthUrl(url))),
+        (None, Some(pattern), false) => Ok(Some(ScriptReadinessInput::ReadyPattern(pattern))),
+        (None, None, false) => Ok(None),
+    }
 }
 
 /// Optional boolean param (absent/null/non-bool → `None`).

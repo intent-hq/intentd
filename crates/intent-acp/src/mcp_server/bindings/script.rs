@@ -315,8 +315,48 @@ async fn create(
         category: opt_str(args, "category"),
         auto_start: opt_bool(args, "autoStart"),
         script_id: opt_str(args, "scriptId"),
+        readiness: readiness_input(args)?,
     };
     api.script_create(ws.clone(), params).await.map_err(map_err)
+}
+
+/// The readiness options (`scriptReadiness: 1`): one non-empty `healthUrl`
+/// or `readyPattern`, or `clearReadiness: true` with a `scriptId`. Null or
+/// other types are refused, never read as omission.
+fn readiness_input(args: &Value) -> Result<Option<intent_core::ScriptReadinessInput>, String> {
+    use intent_core::ScriptReadinessInput;
+    let text = |name: &str| match args.get(name) {
+        None => Ok(None),
+        Some(Value::String(v)) if !v.is_empty() => Ok(Some(v.clone())),
+        Some(_) => Err(format!("{name} must be a non-empty string")),
+    };
+    let health_url = text("healthUrl")?;
+    let ready_pattern = text("readyPattern")?;
+    let clear = match args.get("clearReadiness") {
+        None => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err("clearReadiness must be true when present".into()),
+    };
+    match (health_url, ready_pattern, clear) {
+        (Some(_), Some(_), _) => Err("healthUrl and readyPattern are mutually exclusive".into()),
+        (Some(_), None, true) | (None, Some(_), true) => {
+            Err("clearReadiness cannot be combined with healthUrl or readyPattern".into())
+        }
+        (None, None, true) => {
+            if args
+                .get("scriptId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty())
+            {
+                Ok(Some(ScriptReadinessInput::Clear))
+            } else {
+                Err("clearReadiness requires the scriptId of an existing script".into())
+            }
+        }
+        (Some(url), None, false) => Ok(Some(ScriptReadinessInput::HealthUrl(url))),
+        (None, Some(pattern), false) => Ok(Some(ScriptReadinessInput::ReadyPattern(pattern))),
+        (None, None, false) => Ok(None),
+    }
 }
 
 async fn remove(
