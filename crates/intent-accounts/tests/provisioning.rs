@@ -8,33 +8,56 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::{profile, sign_in, Harness};
 use intent_accounts::provisioning::{
-    StoreProvisioner, TenantProvisioner, TENANT_PROVISIONED_SUBJECT,
+    run_provisioner, ProvisionOptions, StoreProvisioner, TenantProvisioner,
+    TENANT_PROVISIONED_SUBJECT,
 };
-use intent_accounts::{BoxFuture, Provider, TenantStatus};
+use intent_accounts::{AccountService, BoxFuture, Provider, TenantStatus};
+use intentd_test_support::PausePoint;
 
-/// Records calls; fails the first `fail_first` of them.
+/// Records calls; fails the first `fail_first` of them and every call for
+/// a tenant in `fail`; never finishes when `hang`; stops at `pause` first.
 #[derive(Default)]
 struct Fake {
     calls: AtomicUsize,
     fail_first: usize,
+    fail: HashSet<String>,
+    hang: bool,
+    pause: Option<Arc<PausePoint>>,
 }
 
 impl TenantProvisioner for Fake {
-    fn provision<'a>(&'a self, _tenant_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+    fn provision<'a>(&'a self, tenant_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
-        let fail = n < self.fail_first;
+        let fail = n < self.fail_first || self.fail.contains(tenant_id);
         Box::pin(async move {
+            if let Some(pause) = &self.pause {
+                pause.pause().await;
+            }
+            if self.hang {
+                std::future::pending::<()>().await;
+            }
             if fail {
                 Err("tenant database unavailable".to_owned())
             } else {
                 Ok(())
             }
         })
+    }
+}
+
+/// Options for a test: no idle poll within its run, so only a wake or a
+/// retry starts a pass.
+fn options() -> ProvisionOptions {
+    ProvisionOptions {
+        idle_poll: Duration::from_secs(3600),
+        ..ProvisionOptions::default()
     }
 }
 
@@ -79,13 +102,27 @@ async fn a_new_tenant_is_provisioned_once_and_announced() {
     };
     let (_, tenant) = new_tenant(&h).await;
     let fake = Fake::default();
-    let pass = h.service.provision_pending(&fake).await.unwrap();
-    assert_eq!((pass.provisioned, pass.failed), (1, 0));
+    let pass = h
+        .service
+        .provision_pending(&fake, &options(), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        (pass.provisioned, pass.failed),
+        (vec![tenant.clone()], vec![])
+    );
     assert_eq!(status(&h, &tenant).await, "active");
     assert_eq!(nudges(&h, &tenant).await, 1);
     // Nothing left to do.
-    let again = h.service.provision_pending(&fake).await.unwrap();
-    assert_eq!((again.provisioned, again.failed), (0, 0));
+    let again = h
+        .service
+        .provision_pending(&fake, &options(), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        again,
+        intent_accounts::provisioning::ProvisionPass::default()
+    );
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     assert_eq!(nudges(&h, &tenant).await, 1);
 }
@@ -100,34 +137,218 @@ async fn a_failed_provision_stays_provisioning_and_is_retried() {
         fail_first: 1,
         ..Fake::default()
     };
-    let pass = h.service.provision_pending(&fake).await.unwrap();
-    assert_eq!((pass.provisioned, pass.failed), (0, 1));
+    let pass = h
+        .service
+        .provision_pending(&fake, &options(), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        (pass.provisioned, pass.failed),
+        (vec![], vec![tenant.clone()])
+    );
     assert_eq!(status(&h, &tenant).await, "provisioning");
     assert_eq!(nudges(&h, &tenant).await, 0);
     // No tokens for a tenant that is not provisioned.
     assert!(h.service.mint_tenant_token(&owner, &tenant).await.is_err());
 
-    let pass = h.service.provision_pending(&fake).await.unwrap();
-    assert_eq!((pass.provisioned, pass.failed), (1, 0));
+    let pass = h
+        .service
+        .provision_pending(&fake, &options(), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        (pass.provisioned, pass.failed),
+        (vec![tenant.clone()], vec![])
+    );
     assert_eq!(status(&h, &tenant).await, "active");
     assert_eq!(nudges(&h, &tenant).await, 1);
     assert!(h.service.mint_tenant_token(&owner, &tenant).await.is_ok());
 }
 
 #[tokio::test]
-async fn concurrent_provisioners_announce_a_tenant_once() {
+async fn a_second_provisioner_skips_a_tenant_being_seeded() {
     let Some(h) = Harness::new().await else {
         return;
     };
     let (_, tenant) = new_tenant(&h).await;
-    let (first, second) = (Fake::default(), Fake::default());
-    let (one, other) = tokio::join!(
-        h.service.provision_pending(&first),
-        h.service.provision_pending(&second)
+    let pause = PausePoint::new("first provisioner seeding");
+    let first = Arc::new(Fake {
+        pause: Some(Arc::clone(&pause)),
+        ..Fake::default()
+    });
+    let mut first_pass = tokio::spawn({
+        let (service, first) = (Arc::clone(&h.service), Arc::clone(&first));
+        async move {
+            service
+                .provision_pending(first.as_ref(), &options(), &[])
+                .await
+        }
+    });
+    // The first provisioner holds the tenant mid-seed.
+    assert!(pause.reached(&mut first_pass).await.is_none());
+    let second = Fake::default();
+    let pass = h
+        .service
+        .provision_pending(&second, &options(), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        pass,
+        intent_accounts::provisioning::ProvisionPass::default()
     );
-    assert_eq!(one.unwrap().provisioned + other.unwrap().provisioned, 1);
+    assert_eq!(
+        second.calls.load(Ordering::SeqCst),
+        0,
+        "seeded twice at once"
+    );
+    pause.release();
+    let pass = first_pass.await.unwrap().unwrap();
+    assert_eq!(pass.provisioned, vec![tenant.clone()]);
     assert_eq!(status(&h, &tenant).await, "active");
     assert_eq!(nudges(&h, &tenant).await, 1);
+}
+
+/// Suspends another tenant while seeding the first.
+struct SuspendsOther {
+    service: Arc<AccountService>,
+    owner: String,
+    other: String,
+    seeded: std::sync::Mutex<Vec<String>>,
+}
+
+impl TenantProvisioner for SuspendsOther {
+    fn provision<'a>(&'a self, tenant_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let first = {
+                let mut seeded = self.seeded.lock().unwrap();
+                seeded.push(tenant_id.to_owned());
+                seeded.len() == 1
+            };
+            if first {
+                self.service
+                    .suspend_tenant(&self.owner, &self.other)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_suspended_after_the_pass_listed_it_is_not_seeded() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let (owner, first) = new_tenant(&h).await;
+    let org: String = sqlx::query_scalar("SELECT org_id FROM tenant WHERE id = $1")
+        .bind(&first)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    // Later, so the pass seeds the first one first.
+    h.clock.advance(chrono::TimeDelta::seconds(1));
+    let other = h
+        .service
+        .create_tenant(&owner, &org, "Other")
+        .await
+        .unwrap()
+        .id;
+    let fake = SuspendsOther {
+        service: Arc::clone(&h.service),
+        owner,
+        other: other.clone(),
+        seeded: std::sync::Mutex::default(),
+    };
+    // One at a time, so the pass lists both, then seeds the first (which
+    // suspends the other) before it reaches the other.
+    let one_at_a_time = ProvisionOptions {
+        concurrency: 1,
+        ..options()
+    };
+    let pass = h
+        .service
+        .provision_pending(&fake, &one_at_a_time, &[])
+        .await
+        .unwrap();
+    assert_eq!(pass.provisioned, vec![first.clone()]);
+    assert_eq!(*fake.seeded.lock().unwrap(), vec![first.clone()]);
+    assert_eq!(status(&h, &other).await, "suspended");
+    assert_eq!(nudges(&h, &other).await, 0);
+}
+
+#[tokio::test]
+async fn a_hung_seed_times_out_and_frees_the_tenant() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let (owner, tenant) = new_tenant(&h).await;
+    let fake = Fake {
+        hang: true,
+        ..Fake::default()
+    };
+    let quick = ProvisionOptions {
+        seed_timeout: Duration::from_millis(100),
+        ..options()
+    };
+    let pass = h
+        .service
+        .provision_pending(&fake, &quick, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        (pass.provisioned, pass.failed),
+        (vec![], vec![tenant.clone()])
+    );
+    assert_eq!(status(&h, &tenant).await, "provisioning");
+    // The row is no longer held: a suspension goes through.
+    h.service.suspend_tenant(&owner, &tenant).await.unwrap();
+    assert_eq!(status(&h, &tenant).await, "suspended");
+}
+
+#[tokio::test]
+async fn tenants_that_keep_failing_do_not_starve_newer_ones() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let (owner, first) = new_tenant(&h).await;
+    let org: String = sqlx::query_scalar("SELECT org_id FROM tenant WHERE id = $1")
+        .bind(&first)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    // A full batch of tenants that never seed, all older than the last one.
+    let mut fail = HashSet::from([first]);
+    for n in 1..50 {
+        let tenant = h
+            .service
+            .create_tenant(&owner, &org, &format!("Broken {n}"))
+            .await
+            .unwrap();
+        fail.insert(tenant.id);
+    }
+    // Created later, so the oldest-first batch never reaches it on its own.
+    h.clock.advance(chrono::TimeDelta::seconds(1));
+    let newest = h
+        .service
+        .create_tenant(&owner, &org, "Newest")
+        .await
+        .unwrap()
+        .id;
+    let fake = Arc::new(Fake {
+        fail: fail.clone(),
+        ..Fake::default()
+    });
+    let runner = tokio::spawn(run_provisioner(
+        Arc::clone(&h.service),
+        Arc::clone(&fake) as Arc<dyn TenantProvisioner>,
+        options(),
+    ));
+    wait_active(&h, &newest).await;
+    runner.abort();
+    for tenant in &fail {
+        assert_eq!(status(&h, tenant).await, "provisioning");
+    }
 }
 
 #[tokio::test]
@@ -142,8 +363,15 @@ async fn the_store_provisioner_makes_the_tenant_reachable() {
     let store = StoreProvisioner::new(tenant_db.clone());
     // Twice: a provisioner that crashed after seeding runs it again.
     store.provision(&tenant).await.unwrap();
-    let pass = h.service.provision_pending(&store).await.unwrap();
-    assert_eq!((pass.provisioned, pass.failed), (1, 0));
+    let pass = h
+        .service
+        .provision_pending(&store, &options(), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        (pass.provisioned, pass.failed),
+        (vec![tenant.clone()], vec![])
+    );
     let id = intent_store::postgres::TenantId::new(&tenant).unwrap();
     assert!(intent_store::postgres::tenant_exists(&tenant_db, &id)
         .await
@@ -179,12 +407,13 @@ async fn creating_a_tenant_wakes_the_provisioner() {
     };
     let first = create("First").await;
     let fake = Arc::new(Fake::default());
-    let runner = tokio::spawn(intent_accounts::provisioning::run_provisioner(
+    let runner = tokio::spawn(run_provisioner(
         Arc::clone(&h.service),
         Arc::clone(&fake) as Arc<dyn TenantProvisioner>,
+        options(),
     ));
-    // Its first pass activates the first tenant; it then idles for a
-    // minute unless something wakes it.
+    // Its first pass activates the first tenant; it then idles for an hour
+    // unless something wakes it.
     wait_active(&h, &first).await;
     let second = create("Second").await;
     wait_active(&h, &second).await;
@@ -193,11 +422,11 @@ async fn creating_a_tenant_wakes_the_provisioner() {
 
 async fn wait_active(h: &Harness, tenant: &str) {
     tokio::time::timeout(
-        intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
         async {
             while status(h, tenant).await != "active" {
                 // timing-guard: polls the tenant row until the provisioner activates it.
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         },
     )

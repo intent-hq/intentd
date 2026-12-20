@@ -237,15 +237,15 @@ async fn serve(pool: sqlx::PgPool, settings: ServeSettings) -> Result<(), String
         None
     };
     let provisioner = if let Some(tenant_database) = &settings.tenant_database {
-        let options: sqlx::postgres::PgConnectOptions = tenant_database
-            .expose()
-            .parse()
+        // The store's parser: it maps `sslrootcert=system` (PlanetScale) to
+        // the bundled roots. No session options: behind a transaction pooler
+        // they may be refused or lost, so each seed is bounded on this side
+        // by `ProvisionOptions::seed_timeout` instead.
+        let options = intent_store::postgres::connect_options(tenant_database.expose())
             .map_err(|e| format!("{TENANT_DATABASE_URL_ENV}: {e}"))?;
-        // A provision step can wait on a server's claim of the same tenant
-        // (its uncommitted seed of the writer row): bound every wait.
-        let options = options.options([("lock_timeout", "5s"), ("statement_timeout", "15s")]);
+        let provisioning = intent_accounts::provisioning::ProvisionOptions::default();
         let tenant_pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
+            .max_connections(u32::try_from(provisioning.concurrency).unwrap_or(u32::MAX))
             .acquire_timeout(std::time::Duration::from_secs(10))
             // Connect on first use: a tenant database outage at start delays
             // provisioning instead of stopping serve.
@@ -254,6 +254,7 @@ async fn serve(pool: sqlx::PgPool, settings: ServeSettings) -> Result<(), String
             intent_accounts::provisioning::run_provisioner(
                 Arc::clone(&service),
                 Arc::new(StoreProvisioner::new(tenant_pool)),
+                provisioning,
             ),
         ))
     } else {
