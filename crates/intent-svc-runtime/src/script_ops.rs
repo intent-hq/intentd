@@ -42,6 +42,7 @@ mod home_runs;
 /// manager view.
 pub(crate) type HomePtys = Arc<std::sync::Mutex<HashSet<PtyId>>>;
 mod lifecycle;
+pub(crate) mod readiness;
 pub(crate) mod machine_runs;
 mod monitors;
 mod retirement;
@@ -163,6 +164,26 @@ pub(crate) struct ManagedScript {
     cancellation: Option<&'static str>,
     /// Terminal result awaiting the owned finalizer; never cleared by a waiter.
     pending_result: Option<intent_core::ScriptLastRun>,
+    /// Readiness check results of the current process attempt.
+    check: readiness::AttemptCheck,
+}
+
+impl ManagedScript {
+    /// The published runtime snapshot: the state plus its derived readiness.
+    fn runtime(&self) -> ScriptRuntimeState {
+        let mut state = self.state.clone();
+        readiness::project(&self.def, self.pty_id, &self.check, &mut state);
+        state
+    }
+}
+
+/// Aborts a per-attempt task when the attempt's supervisor frame ends.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Process-wide monotonic counter behind [`ManagedScript::generation`]. Every
@@ -497,6 +518,47 @@ pub(crate) const SCRIPT_TEXT_FIELD_MAX_BYTES: usize = 4 * 1024;
 /// Largest saved `env`: all keys plus all values, in UTF-8 bytes.
 pub(crate) const SCRIPT_ENV_MAX_BYTES: usize = 64 * 1024;
 
+/// The readiness contract a `script.create` stores: `input` replaces or
+/// clears the `previous` contract (`None` for a new script), and omission
+/// keeps it. Only services carry one; switching a service with a contract
+/// to command mode must clear it in the same upsert.
+fn resolve_readiness_contract(
+    input: Option<&intent_core::ScriptReadinessInput>,
+    previous: Option<(Option<String>, Option<String>)>,
+    mode: ScriptMode,
+) -> Result<(Option<String>, Option<String>)> {
+    use intent_core::ScriptReadinessInput;
+    let contract = match input {
+        None => previous.unwrap_or_default(),
+        Some(ScriptReadinessInput::HealthUrl(url)) => {
+            readiness::validate_health_url(url)?;
+            (Some(url.clone()), None)
+        }
+        Some(ScriptReadinessInput::ReadyPattern(pattern)) => {
+            readiness::validate_ready_pattern(pattern)?;
+            (None, Some(pattern.clone()))
+        }
+        Some(ScriptReadinessInput::Clear) => {
+            if previous.is_none() {
+                return Err(Error::InvalidParams(
+                    "script.create: clearReadiness requires the scriptId of an existing script"
+                        .into(),
+                ));
+            }
+            (None, None)
+        }
+    };
+    let configured = contract.0.is_some() || contract.1.is_some();
+    if configured && mode != ScriptMode::Service {
+        return Err(Error::InvalidParams(if input.is_some() {
+            "script.create: healthUrl and readyPattern are only valid for service scripts".into()
+        } else {
+            "script.create: switching to command mode requires clearReadiness: true".into()
+        }));
+    }
+    Ok(contract)
+}
+
 /// Write-time size caps for a script definition. Rows saved before the caps
 /// existed are not rewritten; reads keep serving them as stored.
 fn check_script_field_sizes(params: &ScriptCreateParams) -> Result<()> {
@@ -738,7 +800,7 @@ impl ScriptManager {
             .lock()
             .unwrap()
             .get(&(ws.clone(), id.to_owned()))
-            .map(|m| (m.def.clone(), m.state.clone()));
+            .map(|m| (m.def.clone(), m.runtime()));
         if let Some((def, state)) = script {
             publish_event(
                 self.bus.as_ref(),
@@ -960,15 +1022,21 @@ impl ScriptManager {
             .lock()
             .unwrap()
             .get(&(workspace_id.clone(), id.clone()))
-            .map(|old| old.def.purpose);
-        let previous_purpose = match registered {
-            Some(purpose) => Some(purpose),
+            .map(|old| (old.def.purpose, old.def.health_url.clone(), old.def.ready_pattern.clone()));
+        let previous = match registered {
+            Some(previous) => Some(previous),
             None => self
                 .store
                 .get_script_in_workspace(&workspace_id, &id)
                 .await?
-                .map(|old| old.purpose),
+                .map(|old| (old.purpose, old.health_url, old.ready_pattern)),
         };
+        let previous_purpose = previous.as_ref().map(|(purpose, _, _)| *purpose);
+        let (health_url, ready_pattern) = resolve_readiness_contract(
+            params.readiness.as_ref(),
+            previous.as_ref().map(|(_, url, pattern)| (url.clone(), pattern.clone())),
+            params.mode,
+        )?;
         let purpose = params
             .purpose
             .or(previous_purpose)
@@ -1002,6 +1070,8 @@ impl ScriptManager {
             created_at,
             updated_at,
             remote_author,
+            health_url,
+            ready_pattern,
         };
         if let Some(value) = self.update_auto_start_only(&workspace_id, &def).await? {
             return Ok(value);
@@ -1083,6 +1153,7 @@ impl ScriptManager {
                 run_generation: None,
                 cancellation: None,
                 pending_result: None,
+                check: readiness::AttemptCheck::default(),
             },
         );
         if retire_saved {
@@ -1258,6 +1329,7 @@ impl ScriptManager {
                     run_generation: None,
                     cancellation: None,
                     pending_result: None,
+                    check: readiness::AttemptCheck::default(),
                 }
             };
             self.scripts.lock().unwrap().insert(key.clone(), managed);
@@ -1356,6 +1428,7 @@ impl ScriptManager {
                 run_generation: None,
                 cancellation: None,
                 pending_result: None,
+                check: readiness::AttemptCheck::default(),
             },
         );
         Ok(())
@@ -1452,6 +1525,7 @@ impl ScriptManager {
                 run_generation: None,
                 cancellation: None,
                 pending_result: None,
+                check: readiness::AttemptCheck::default(),
             },
         );
         if retire_saved {
@@ -1505,7 +1579,7 @@ impl ScriptManager {
                         ws.clone(),
                         row["id"].as_str().unwrap_or_default().to_owned(),
                     ))
-                    .map(|m| m.state.clone())
+                    .map(|m| m.runtime())
                     .unwrap_or_default();
                 row["runtime"] =
                     serde_json::to_value(state).map_err(|e| Error::Internal(e.to_string()))?;
@@ -1559,7 +1633,7 @@ impl ScriptManager {
         let mut scripts = Vec::new();
         let mut bytes = 0usize;
         for m in &rows {
-            let mut row = self.row(&m.def, &m.state);
+            let mut row = self.row(&m.def, &m.runtime());
             intent_services::feature_api::pagination::bound_row(
                 &mut row,
                 FULL_PAGE_MAX_BYTES - LIST_ENVELOPE_RESERVE,
@@ -1598,7 +1672,7 @@ impl ScriptManager {
             .lock()
             .unwrap()
             .get(&(ws.clone(), id.to_owned()))
-            .map(|m| m.state.clone())
+            .map(|m| m.runtime())
             .unwrap_or_default();
         Ok(self.row(&def, &state))
     }
@@ -1637,7 +1711,7 @@ impl ScriptManager {
             let mut scripts: Vec<(String, Value)> = guard
                 .iter()
                 .filter(|((ws, _), m)| ws == workspace_id && selected(m))
-                .map(|(_, m)| (m.def.created_at.clone(), self.row(&m.def, &m.state)))
+                .map(|(_, m)| (m.def.created_at.clone(), self.row(&m.def, &m.runtime())))
                 .collect();
             if guard.iter().any(|((ws, _), _)| ws == workspace_id) {
                 scripts.sort_by(|a, b| {
@@ -1667,7 +1741,7 @@ impl ScriptManager {
                             .iter()
                             .filter(|((ws, _), m)| ws == workspace_id && selected(m))
                             .map(|(_, m)| {
-                                (m.def.created_at.clone(), self.row(&m.def, &m.state))
+                                (m.def.created_at.clone(), self.row(&m.def, &m.runtime()))
                             })
                             .collect();
                         scripts.sort_by(|a, b| {
@@ -1774,6 +1848,8 @@ impl ScriptManager {
                                     created_at: now.clone(),
                                     updated_at: None,
                                     remote_author: None,
+                                    health_url: None,
+                                    ready_pattern: None,
                                 })
                                 .collect();
                             // Register the whole set at once: a list that
@@ -1828,6 +1904,7 @@ impl ScriptManager {
                                             run_generation: None,
                                             cancellation: None,
                                             pending_result: None,
+                                            check: readiness::AttemptCheck::default(),
                                         });
                                 }
                             }
@@ -1852,7 +1929,7 @@ impl ScriptManager {
                                 .iter()
                                 .filter(|((ws, _), m)| ws == workspace_id && selected(m))
                                 .map(|(_, m)| {
-                                    (m.def.created_at.clone(), self.row(&m.def, &m.state))
+                                    (m.def.created_at.clone(), self.row(&m.def, &m.runtime()))
                                 })
                                 .collect();
                             scripts.sort_by(|a, b| {
@@ -2211,7 +2288,7 @@ impl ScriptManager {
         let m = guard
             .get(&(workspace_id.clone(), script_id.to_string()))
             .ok_or_else(|| Error::NotFound(format!("script {script_id}")))?;
-        Ok(serde_json::to_value(&m.state).unwrap_or_else(|_| json!({})))
+        Ok(serde_json::to_value(m.runtime()).unwrap_or_else(|_| json!({})))
     }
 
     /// `script.output`: the latest run's on-disk output log rendered as
@@ -2517,7 +2594,7 @@ impl ScriptManager {
             m.state.error = None;
             m.state.detected_url = None;
             m.state.served_ports = None;
-            Some(m.state.clone())
+            Some(m.runtime())
         };
         let def = m.def.clone();
         let generation = m.generation;
@@ -2688,7 +2765,7 @@ impl ScriptManager {
                         }
                         (
                             (dismissed || previous_status != m.state.status)
-                                .then(|| m.state.clone()),
+                                .then(|| m.runtime()),
                             dismissed,
                         )
                     }
@@ -2915,7 +2992,7 @@ impl ScriptManager {
             m.stopped_by_user = false;
             m.state.status = ScriptStatus::Restarting;
             m.state.served_ports = None;
-            m.state.clone()
+            m.runtime()
         };
         self.emit_state_locked(workspace_id, script_id, &state)
             .await;
@@ -3358,10 +3435,22 @@ impl ScriptManager {
         };
         let mut live = attachment.live;
         let mut url_done = !detect_url;
+        let (health_url, mut matcher) = self.attempt_contract(ws, script_id, generation);
+        let _health_probe = health_url.map(|url| {
+            AbortOnDrop(tokio::spawn(self.clone().health_loop(
+                ws.clone(),
+                script_id.to_owned(),
+                generation,
+                pty_id,
+                url,
+            )))
+        });
         if !attachment.backlog.is_empty() {
             self.observe_monitor_chunk(ws, script_id, pty_id, &attachment.backlog)
                 .await;
             self.emit_output_for(ws, script_id, generation, pty_id, &attachment.backlog);
+            self.match_ready(ws, script_id, generation, pty_id, &mut matcher, &attachment.backlog)
+                .await;
             if !url_done {
                 url_done = self
                     .try_detect_url(ws, script_id, generation, &attachment.backlog)
@@ -3394,11 +3483,18 @@ impl ScriptManager {
                     Ok(chunk) => {
                         self.observe_monitor_chunk(ws,script_id,pty_id,&chunk).await;
                         self.emit_output_for(ws, script_id, generation, pty_id, &chunk);
+                        self.match_ready(ws, script_id, generation, pty_id, &mut matcher, &chunk).await;
                         if !url_done {
                             url_done = self.try_detect_url(ws, script_id, generation, &chunk).await;
                         }
                     }
-                    Err(RecvError::Lagged(_)) => {self.monitor_gap(ws,script_id,pty_id).await;},
+                    Err(RecvError::Lagged(_)) => {
+                        self.monitor_gap(ws,script_id,pty_id).await;
+                        if let Some(m) = matcher.as_mut() {
+                            m.reset();
+                            self.record_readiness(ws, script_id, generation, pty_id, &readiness::CheckResult::OutputGap).await;
+                        }
+                    },
                     Err(RecvError::Closed) => break Instant::now(),
                 },
             }
@@ -3436,6 +3532,179 @@ impl ScriptManager {
             tracing::warn!(%error,"monitor EOF failed");
         }
         (tail.exit, ended_at)
+    }
+
+    /// The readiness contract of the attempt being started: the health URL,
+    /// and a fresh matcher for a ready pattern.
+    fn attempt_contract(
+        &self,
+        ws: &WorkspaceId,
+        script_id: &str,
+        generation: u64,
+    ) -> (Option<String>, Option<readiness::ReadyMatcher>) {
+        let guard = self.scripts.lock().unwrap();
+        let Some(def) = guard
+            .get(&(ws.clone(), script_id.to_owned()))
+            .filter(|m| m.generation == generation && readiness::has_contract(&m.def))
+            .map(|m| &m.def)
+        else {
+            return (None, None);
+        };
+        (
+            def.health_url.clone(),
+            def.ready_pattern.as_deref().map(readiness::ReadyMatcher::new),
+        )
+    }
+
+    /// Feed one output chunk of attempt `pty_id` to its ready matcher; a
+    /// match latches readiness and retires the matcher.
+    async fn match_ready(
+        &self,
+        ws: &WorkspaceId,
+        script_id: &str,
+        generation: u64,
+        pty_id: PtyId,
+        matcher: &mut Option<readiness::ReadyMatcher>,
+        chunk: &[u8],
+    ) {
+        if matcher.as_mut().is_some_and(|m| m.feed(chunk)) {
+            *matcher = None;
+            self.record_readiness(
+                ws,
+                script_id,
+                generation,
+                pty_id,
+                &readiness::CheckResult::Matched,
+            )
+            .await;
+        }
+    }
+
+    /// The detected URL of attempt `pty_id`, or `None` once that attempt is
+    /// no longer the running, unstopped attempt of this definition.
+    fn live_attempt_url(
+        &self,
+        ws: &WorkspaceId,
+        script_id: &str,
+        generation: u64,
+        pty_id: PtyId,
+    ) -> Option<Option<String>> {
+        self.scripts
+            .lock()
+            .unwrap()
+            .get(&(ws.clone(), script_id.to_owned()))
+            .filter(|m| {
+                m.generation == generation
+                    && m.pty_id == Some(pty_id)
+                    && m.state.status == ScriptStatus::Running
+                    && !m.stopped_by_user
+            })
+            .map(|m| m.state.detected_url.clone())
+    }
+
+    /// Record a check result for attempt `pty_id` and publish `script:state`
+    /// when it became ready. The attempt is validated under the publication
+    /// lock, so a late result of an earlier attempt, a stopped run or a
+    /// replaced definition changes nothing. Returns whether the attempt is
+    /// still live.
+    async fn record_readiness(
+        &self,
+        ws: &WorkspaceId,
+        script_id: &str,
+        generation: u64,
+        pty_id: PtyId,
+        result: &readiness::CheckResult,
+    ) -> bool {
+        let publication = self.locks.publication_lock(script_id);
+        let _publishing = publication.lock().await;
+        let state = {
+            let mut guard = self.scripts.lock().unwrap();
+            let Some(m) = guard
+                .get_mut(&(ws.clone(), script_id.to_owned()))
+                .filter(|m| {
+                    m.generation == generation
+                        && m.pty_id == Some(pty_id)
+                        && m.state.status == ScriptStatus::Running
+                        && !m.stopped_by_user
+                        && readiness::has_contract(&m.def)
+                })
+            else {
+                return false;
+            };
+            if m.check.attempt != Some(pty_id) {
+                m.check = readiness::AttemptCheck {
+                    attempt: Some(pty_id),
+                    ..readiness::AttemptCheck::default()
+                };
+            }
+            if !m.check.apply(result, now_iso()) {
+                return true;
+            }
+            m.runtime()
+        };
+        self.emit_state_locked(ws, script_id, &state).await;
+        true
+    }
+
+    /// Poll `health_url` for attempt `pty_id` until it answers 2xx or the
+    /// attempt ends (the caller aborts this task with the attempt).
+    async fn health_loop(
+        self,
+        ws: WorkspaceId,
+        script_id: String,
+        generation: u64,
+        pty_id: PtyId,
+        health_url: String,
+    ) {
+        loop {
+            let Some(detected) = self.live_attempt_url(&ws, &script_id, generation, pty_id) else {
+                return;
+            };
+            let target = match readiness::resolve(&health_url, detected.as_deref()) {
+                readiness::Resolved::Wait => {
+                    tokio::time::sleep(readiness::URL_WAIT_POLL).await;
+                    continue;
+                }
+                readiness::Resolved::Unsafe => {
+                    if !self
+                        .record_readiness(
+                            &ws,
+                            &script_id,
+                            generation,
+                            pty_id,
+                            &readiness::CheckResult::Unsafe,
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(readiness::PROBE_GAP).await;
+                    continue;
+                }
+                readiness::Resolved::Target(target) => target,
+            };
+            let slots = readiness::probe_slots();
+            let Ok(slot) = slots.acquire().await else {
+                return;
+            };
+            if self
+                .live_attempt_url(&ws, &script_id, generation, pty_id)
+                .is_none()
+            {
+                return;
+            }
+            let result = readiness::probe(&target).await;
+            drop(slot);
+            let ready = matches!(result, readiness::CheckResult::Http { error: None, .. });
+            if !self
+                .record_readiness(&ws, &script_id, generation, pty_id, &result)
+                .await
+                || ready
+            {
+                return;
+            }
+            tokio::time::sleep(readiness::PROBE_GAP).await;
+        }
     }
 
     /// Re-read which ports this run's process tree serves and, when the set
@@ -3477,7 +3746,7 @@ impl ScriptManager {
                 return;
             }
             m.state.served_ports = ports;
-            m.state.clone()
+            m.runtime()
         };
         self.emit_state_locked(ws, script_id, &state).await;
     }
@@ -3541,7 +3810,7 @@ impl ScriptManager {
                 return true;
             }
             m.state.detected_url = Some(url);
-            m.state.clone()
+            m.runtime()
         };
         self.emit_state_locked(ws, script_id, &state).await;
         true
@@ -3645,7 +3914,7 @@ impl ScriptManager {
                     m.state.detected_url = None;
                     m.state.served_ports = None;
                     m.state.previously_running = None;
-                    Ok(m.state.clone())
+                    Ok(m.runtime())
                 }
                 None => Err(guard.get(&key).is_some_and(|m| {
                     m.generation == generation
@@ -3934,7 +4203,7 @@ impl ScriptManager {
             .unwrap()
             .get(&(ws.clone(), id.to_owned()))
             .filter(|m| m.generation == generation)
-            .map(|m| m.state.clone());
+            .map(|m| m.runtime());
         if let Some(state) = state {
             self.emit_state_locked(ws, id, &state).await;
         }
@@ -3962,7 +4231,7 @@ impl ScriptManager {
             .lock()
             .unwrap()
             .get(&(ws.clone(), id.to_owned()))
-            .map(|m| self.row(&m.def, &m.state));
+            .map(|m| self.row(&m.def, &m.runtime()));
         if let Some(script) = script {
             publish_event(
                 self.bus.as_ref(),
@@ -4693,6 +4962,8 @@ mod tests {
             created_at: "t".into(),
             updated_at: None,
             remote_author: None,
+            health_url: None,
+            ready_pattern: None,
         };
         let state = ScriptRuntimeState {
             status: ScriptStatus::Running,
@@ -5286,6 +5557,8 @@ mod tests {
                 created_at: now_iso(),
                 updated_at: None,
                 remote_author: None,
+                health_url: None,
+                ready_pattern: None,
             })
             .await
             .unwrap();
@@ -9437,3 +9710,7 @@ mod tests {
 /// `script:state`, and a terminal attaching to a running script's PTY.
 #[cfg(unix)]
 mod script_tests;
+
+#[cfg(test)]
+#[cfg(unix)]
+mod readiness_service_tests;
