@@ -33,7 +33,8 @@ use tokio::time::Instant;
 
 use super::{
     deregister_process, mount_owner, orchestrator_token, release, start_multi_tenant_listener,
-    ClusterReverseHandles, CLOSE_BUDGET, DRAIN_BUDGET, HANDING_OFF, OPEN_GRACE,
+    ClusterReverseHandles, CLOSE_BUDGET, DEREGISTER_BUDGET, DRAIN_BUDGET, HANDING_OFF,
+    RELEASE_BUDGET, STOP_GRACE,
 };
 
 /// Why a suspended or deleted tenant's fence fires.
@@ -45,6 +46,25 @@ const REBALANCING: &str = "the tenant is handed off to rebalance";
 /// How long recording this server's load or hints may take; the next tick
 /// records it again.
 const RECORD_BUDGET: Duration = Duration::from_secs(1);
+
+/// How long the claim in flight when the stop signal arrives may still
+/// take; the pass claims nothing after it.
+const CLAIM_GRACE: Duration = Duration::from_secs(3);
+
+// A stop that overruns every budget (the claim in flight, marking this
+// server draining, deregistering, the drain, the self-fence's budgeted steps
+// and the release) still releases the leases before the stop grace ends.
+const _: () = assert!(
+    CLAIM_GRACE.as_millis()
+        + RECORD_BUDGET.as_millis()
+        + DEREGISTER_BUDGET.as_millis()
+        + DRAIN_BUDGET.as_millis()
+        + intent_core::tenant_fence::SELF_FENCE_STEP_BUDGET.as_millis()
+            * intent_core::tenant_fence::SELF_FENCE_BUDGETED_STEPS as u128
+        + RELEASE_BUDGET.as_millis()
+        < STOP_GRACE.as_millis(),
+    "the dynamic shutdown budgets must fit inside the stop grace"
+);
 
 /// What the dynamic server needs from the process setup.
 pub(crate) struct Setup {
@@ -158,12 +178,12 @@ pub(crate) async fn serve<S: std::future::Future<Output = ()>>(
         held: BTreeMap::new(),
         leaving: BTreeSet::new(),
         leaves: tokio::task::JoinSet::new(),
+        leave_names: std::collections::HashMap::new(),
         planner: Planner::default(),
         last_rebalance: Instant::now(),
         last_hints: None,
     };
     let (stopped_tx, mut stopped) = tokio::sync::mpsc::unbounded_channel::<(String, i64)>();
-    let (left_tx, mut left) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mut tick = tokio::time::interval(PLACEMENT_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -185,19 +205,30 @@ pub(crate) async fn serve<S: std::future::Future<Output = ()>>(
                 state.on_stopped(&tenant, epoch, &listeners, &mut cluster_reverse).await;
                 continue;
             }
-            Some(tenant) = left.recv() => {
-                state.leaving.remove(&tenant);
+            Some(done) = state.leaves.join_next_with_id(), if !state.leaves.is_empty() => {
+                state.on_left(done);
                 continue;
             }
             () = &mut shutdown => break,
         }
-        let pass = state.step(&listeners, &mut cluster_reverse, &stopped_tx, &left_tx);
+        let halt = std::sync::atomic::AtomicBool::new(false);
+        let pass = state.step(
+            &listeners,
+            &mut cluster_reverse,
+            &stopped_tx,
+            &mut stopped,
+            &halt,
+        );
         tokio::pin!(pass);
         let stopping = tokio::select! {
             () = &mut pass => false,
             () = &mut shutdown => {
-                // A claim in flight gets the open grace, as at start.
-                let _ = tokio::time::timeout(OPEN_GRACE, pass).await;
+                // The pass claims nothing more; the claim in flight gets a
+                // short grace.
+                halt.store(true, std::sync::atomic::Ordering::Relaxed);
+                if tokio::time::timeout(CLAIM_GRACE, pass).await.is_err() {
+                    tracing::warn!("placement: the claim in flight did not finish in time; its lease lapses after its TTL");
+                }
                 true
             }
         };
@@ -242,7 +273,11 @@ struct Placing {
     /// Tenants being handed off or closed: still counted against the
     /// capacity and never claimed until their lease is released.
     leaving: BTreeSet<String>,
+    /// The leave tasks in flight, reaped by the loop as each ends.
     leaves: tokio::task::JoinSet<()>,
+    /// Which tenant each leave task stops, to clear `leaving` even when the
+    /// task panicked.
+    leave_names: std::collections::HashMap<tokio::task::Id, String>,
     planner: Planner,
     last_rebalance: Instant,
     last_hints: Option<Instant>,
@@ -279,14 +314,46 @@ impl Placing {
         }
     }
 
+    /// A leave task ended: the tenant no longer counts against the
+    /// capacity. A panicked one is logged; its lease lapses after its TTL
+    /// if it was not released.
+    fn on_left(&mut self, done: Result<(tokio::task::Id, ()), tokio::task::JoinError>) {
+        let id = match &done {
+            Ok((id, ())) => *id,
+            Err(error) => error.id(),
+        };
+        let Some(tenant) = self.leave_names.remove(&id) else {
+            return;
+        };
+        if let Err(error) = done {
+            tracing::error!(tenant, %error, "placement: stopping the tenant failed; its lease lapses after its TTL");
+        }
+        self.leaving.remove(&tenant);
+    }
+
+    /// Handle every stop message already queued ([`Self::on_stopped`]).
+    async fn reap_stopped(
+        &mut self,
+        queue: &mut tokio::sync::mpsc::UnboundedReceiver<(String, i64)>,
+        listeners: &intentd_server::listen::MultiTenantListener,
+        cluster_reverse: &mut ClusterReverseHandles,
+    ) {
+        while let Ok((tenant, epoch)) = queue.try_recv() {
+            self.on_stopped(&tenant, epoch, listeners, cluster_reverse)
+                .await;
+        }
+    }
+
     /// One placement pass over a fresh snapshot.
     async fn step(
         &mut self,
         listeners: &intentd_server::listen::MultiTenantListener,
         cluster_reverse: &mut ClusterReverseHandles,
         stopped: &tokio::sync::mpsc::UnboundedSender<(String, i64)>,
-        left: &tokio::sync::mpsc::UnboundedSender<String>,
+        queue: &mut tokio::sync::mpsc::UnboundedReceiver<(String, i64)>,
+        halt: &std::sync::atomic::AtomicBool,
     ) {
+        self.reap_stopped(queue, listeners, cluster_reverse).await;
         let read = tokio::try_join!(
             tenant_placements(&self.pool),
             live_placement_processes(&self.pool, ROUTER_PROTOCOL_VERSION),
@@ -334,7 +401,7 @@ impl Placing {
             rows: &rows,
         });
         for tenant in unplaced {
-            self.leave(&tenant, StopMode::Close, listeners, cluster_reverse, left)
+            self.leave(&tenant, StopMode::Close, listeners, cluster_reverse)
                 .await;
         }
         if now.saturating_duration_since(self.last_rebalance) >= self.rebalance {
@@ -356,7 +423,7 @@ impl Placing {
                     "placement: handing a tenant off to rebalance"
                 );
                 self.last_rebalance = now;
-                self.leave(&tenant, StopMode::Handoff, listeners, cluster_reverse, left)
+                self.leave(&tenant, StopMode::Handoff, listeners, cluster_reverse)
                     .await;
             }
         }
@@ -379,9 +446,21 @@ impl Placing {
         let claims = self.planner.claims(&snapshot, now);
         let mut claimed = false;
         for tenant in claims {
-            claimed |= self
+            if halt.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            // A tenant that lost its lease meanwhile unmounts before the
+            // next claim, not after the whole pass.
+            self.reap_stopped(queue, listeners, cluster_reverse).await;
+            if self
                 .claim(&tenant, listeners, cluster_reverse, stopped)
-                .await;
+                .await
+            {
+                self.planner.claimed(&tenant);
+                claimed = true;
+            } else {
+                self.planner.claim_failed(&tenant, Instant::now());
+            }
         }
 
         let hints_due = claimed
@@ -489,7 +568,6 @@ impl Placing {
         mode: StopMode,
         listeners: &intentd_server::listen::MultiTenantListener,
         cluster_reverse: &mut ClusterReverseHandles,
-        left: &tokio::sync::mpsc::UnboundedSender<String>,
     ) {
         let Some(held) = self.held.remove(tenant) else {
             return;
@@ -500,14 +578,13 @@ impl Placing {
         let pool = self.pool.clone();
         let instance = self.instance.clone();
         let name = tenant.to_owned();
-        let left = left.clone();
-        self.leaves.spawn(async move {
+        let task = self.leaves.spawn(async move {
             stop_one(held, mode).await;
             if let Ok(id) = TenantId::new(&name) {
                 let _ = clear_holder_hint(&pool, &instance, &id).await;
             }
-            let _ = left.send(name);
         });
+        self.leave_names.insert(task.id(), tenant.to_owned());
     }
 
     /// The drain: let every leave in flight finish, then hand every held
@@ -534,6 +611,8 @@ impl Placing {
         let mut stops = tokio::task::JoinSet::new();
         for h in held {
             let ours = h.served.fence().fire(HANDING_OFF);
+            let pool = self.pool.clone();
+            let instance = self.instance.clone();
             stops.spawn(async move {
                 let Held {
                     served,
@@ -548,6 +627,13 @@ impl Placing {
                 );
                 if ours {
                     release(&served, StopMode::Handoff).await;
+                    if let Ok(id) = TenantId::new(served.tenant()) {
+                        let _ = tokio::time::timeout(
+                            RECORD_BUDGET,
+                            clear_holder_hint(&pool, &instance, &id),
+                        )
+                        .await;
+                    }
                 }
             });
         }

@@ -142,7 +142,18 @@ pub struct Snapshot<'a> {
 #[derive(Debug, Default)]
 pub struct Planner {
     orphaned_since: HashMap<String, Instant>,
+    /// Per tenant: failed claims in a row and when to try it again.
+    retries: HashMap<String, (u32, Instant)>,
 }
+
+/// The first wait before a tenant whose claim failed is tried again; it
+/// doubles on each failure in a row, up to [`CLAIM_RETRY_MAX`]. Longer than
+/// two placement ticks, so the next passes give the slot to other tenants.
+pub const CLAIM_RETRY_FIRST: Duration = Duration::from_secs(5);
+
+/// The longest wait before a tenant whose claim keeps failing is tried
+/// again.
+pub const CLAIM_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// The placement mode from [`PLACEMENT_ENV`]'s value: unset or blank is
 /// static.
@@ -222,8 +233,14 @@ impl Snapshot<'_> {
         out
     }
 
+    /// Whether `instance` is a live server that keeps its tenants: a
+    /// draining one is handing them off, so its hints name nobody.
     fn is_live(&self, instance: &str) -> bool {
-        instance == self.me || self.processes.iter().any(|p| p.instance_id == instance)
+        instance == self.me
+            || self
+                .processes
+                .iter()
+                .any(|p| p.instance_id == instance && !p.draining)
     }
 
     fn active(&self) -> impl Iterator<Item = &RowView> {
@@ -304,6 +321,10 @@ impl Planner {
             .collect();
         self.orphaned_since
             .retain(|tenant, _| orphans.iter().any(|row| row.tenant == *tenant));
+        // A tenant no longer orphaned (someone serves it, or it left) starts
+        // its retries over.
+        self.retries
+            .retain(|tenant, _| orphans.iter().any(|row| row.tenant == *tenant));
         for row in &orphans {
             self.orphaned_since.entry(row.tenant.clone()).or_insert(now);
         }
@@ -317,6 +338,7 @@ impl Planner {
         let candidates = snapshot.candidates();
         let mut claims: Vec<String> = orphans
             .into_iter()
+            .filter(|row| self.retry_at(&row.tenant).is_none_or(|at| now >= at))
             .filter(|row| {
                 first_of(&candidates, &row.tenant) == Some(snapshot.me)
                     || self
@@ -328,6 +350,31 @@ impl Planner {
             .collect();
         claims.truncate(spare);
         claims
+    }
+
+    /// Record that claiming `tenant` failed at `now`: it is skipped until
+    /// its backoff ends, so the next orphan gets the free slot.
+    pub fn claim_failed(&mut self, tenant: &str, now: Instant) {
+        let failures = self
+            .retries
+            .get(tenant)
+            .map_or(1, |(failures, _)| failures.saturating_add(1));
+        let wait = CLAIM_RETRY_FIRST
+            .saturating_mul(1 << failures.saturating_sub(1).min(16))
+            .min(CLAIM_RETRY_MAX);
+        self.retries
+            .insert(tenant.to_owned(), (failures, now + wait));
+    }
+
+    /// Record that `tenant` was claimed: its next failure starts over.
+    pub fn claimed(&mut self, tenant: &str) {
+        self.retries.remove(tenant);
+    }
+
+    /// When a tenant whose claim failed may be tried again.
+    #[must_use]
+    pub fn retry_at(&self, tenant: &str) -> Option<Instant> {
+        self.retries.get(tenant).map(|(_, at)| *at)
     }
 }
 
@@ -512,6 +559,17 @@ mod tests {
     }
 
     #[test]
+    fn a_draining_holders_hints_name_nobody() {
+        // b is stopping: even if its deregister is late, its fresh hints
+        // must not keep its tenants from the others.
+        let mine = served(&[]);
+        let mut processes = [proc("a", 10, 0), proc("b", 10, 3)];
+        processes[1].draining = true;
+        let snap = snapshot("a", 10, &mine, &processes, &[]);
+        assert!(is_orphaned(&snap, &row("t", Some(("b", 1)))));
+    }
+
+    #[test]
     fn a_new_tenant_is_claimed_by_the_first_ranked_server_only() {
         let t = tenant_ranked_first_by("b", "a", 0);
         let rows = [row(&t, None)];
@@ -543,6 +601,48 @@ mod tests {
         let mut planner = Planner::default();
         let claims = planner.claims(&snapshot("a", 3, &none, &processes, &rows), Instant::now());
         assert_eq!(claims.len(), 3);
+    }
+
+    #[test]
+    fn a_tenant_whose_claim_fails_does_not_starve_the_next_one() {
+        // One free slot, two orphans this lone server ranks first for: the
+        // first one's claim keeps failing (a broken tenant), the second is
+        // healthy.
+        let rows = [row("t-broken", None), row("t-healthy", None)];
+        let processes = [proc("a", 1, 0)];
+        let none = served(&[]);
+        let snap = snapshot("a", 1, &none, &processes, &rows);
+        let mut planner = Planner::default();
+        let now = Instant::now();
+        assert_eq!(planner.claims(&snap, now), ["t-broken"]);
+        planner.claim_failed("t-broken", now);
+        let next = now + PLACEMENT_TICK;
+        assert_eq!(
+            planner.claims(&snap, next),
+            ["t-healthy"],
+            "the failed tenant backs off and the next one gets the slot"
+        );
+        // Past its backoff the broken tenant is tried again.
+        assert!(planner
+            .claims(&snap, now + CLAIM_RETRY_MAX)
+            .contains(&"t-broken".to_owned()));
+    }
+
+    #[test]
+    fn repeated_claim_failures_back_off_longer_up_to_a_cap() {
+        let mut planner = Planner::default();
+        let now = Instant::now();
+        planner.claim_failed("t", now);
+        let first = planner.retry_at("t").unwrap() - now;
+        planner.claim_failed("t", now);
+        let second = planner.retry_at("t").unwrap() - now;
+        assert!(second > first, "{first:?} then {second:?}");
+        for _ in 0..20 {
+            planner.claim_failed("t", now);
+        }
+        assert_eq!(planner.retry_at("t").unwrap() - now, CLAIM_RETRY_MAX);
+        planner.claimed("t");
+        assert!(planner.retry_at("t").is_none());
     }
 
     #[test]
