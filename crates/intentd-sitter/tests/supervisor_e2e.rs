@@ -833,9 +833,11 @@ fn force_kill_stops_the_daemons_process_group_children() {
             .arg("serve"),
     );
     let log_path = daemon_log_path(dir.path());
-    wait_until("the daemon to start its sidecar", Duration::from_secs(15), || {
-        read_or_empty(&log_path).contains("sidecar ")
-    });
+    wait_until(
+        "the daemon to start its sidecar",
+        Duration::from_secs(15),
+        || read_or_empty(&log_path).contains("sidecar "),
+    );
     let sidecar: u32 = read_or_empty(&log_path)
         .lines()
         .find_map(|line| line.strip_prefix("sidecar "))

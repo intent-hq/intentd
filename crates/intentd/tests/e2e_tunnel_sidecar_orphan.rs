@@ -94,7 +94,11 @@ fn tailcat_exits_when_the_daemon_is_sigkilled() {
         tailcat_pid.is_some_and(is_running)
     });
     let log = || std::fs::read_to_string(data_dir.join("daemon.log")).unwrap_or_default();
-    assert!(started, "tailcat serve never started; daemon log:\n{}", log());
+    assert!(
+        started,
+        "tailcat serve never started; daemon log:\n{}",
+        log()
+    );
     let tailcat_pid = tailcat_pid.expect("tailcat pid");
 
     daemon.signal(Signal::SIGKILL).expect("SIGKILL the daemon");

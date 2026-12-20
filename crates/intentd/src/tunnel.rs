@@ -553,7 +553,9 @@ async fn spawn_tied_to_daemon(mut cmd: Command) -> std::io::Result<Child> {
             .map(|_| tx)
     });
     let Some(spawner) = spawner else {
-        return Err(std::io::Error::other("cannot start the tailcat spawner thread"));
+        return Err(std::io::Error::other(
+            "cannot start the tailcat spawner thread",
+        ));
     };
     let (reply, spawned) = tokio::sync::oneshot::channel();
     spawner
@@ -565,7 +567,10 @@ async fn spawn_tied_to_daemon(mut cmd: Command) -> std::io::Result<Child> {
 }
 
 #[cfg(not(target_os = "linux"))]
-#[expect(clippy::unused_async, reason = "the Linux version awaits its spawner thread")]
+#[expect(
+    clippy::unused_async,
+    reason = "the Linux version awaits its spawner thread"
+)]
 async fn spawn_tied_to_daemon(mut cmd: Command) -> std::io::Result<Child> {
     cmd.spawn()
 }
@@ -621,7 +626,10 @@ mod leftover {
     }
 
     fn live(process: &sysinfo::Process) -> bool {
-        !matches!(process.status(), ProcessStatus::Zombie | ProcessStatus::Dead)
+        !matches!(
+            process.status(),
+            ProcessStatus::Zombie | ProcessStatus::Dead
+        )
     }
 
     fn matching(key_arg: &str) -> Vec<Pid> {
@@ -641,7 +649,10 @@ mod leftover {
                 **pid != own
                     && live(process)
                     && process.cmd().iter().any(|arg| arg == "serve")
-                    && process.cmd().iter().any(|arg| arg.as_os_str() == std::ffi::OsStr::new(key_arg))
+                    && process
+                        .cmd()
+                        .iter()
+                        .any(|arg| arg.as_os_str() == std::ffi::OsStr::new(key_arg))
             })
             .map(|(pid, _)| *pid)
             .collect()
