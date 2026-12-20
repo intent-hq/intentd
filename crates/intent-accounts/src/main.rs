@@ -4,6 +4,7 @@
 //! intentd-accounts serve               # the account API (default)
 //! intentd-accounts migrate             # run the account database migrations
 //! intentd-accounts disable-user <id>   # disable a user, revoking every session
+//! intentd-accounts --version           # or -V: the version and build commit
 //! ```
 //!
 //! Settings come from the environment; see `intent_accounts::env`.
@@ -22,6 +23,7 @@ const POOL_CONNECTIONS: u32 = 16;
 
 enum Command {
     Serve,
+    Version,
     Migrate,
     DisableUser(String),
 }
@@ -35,9 +37,12 @@ fn parse_args() -> Result<Command, String> {
         .as_slice()
     {
         [] | ["serve"] => Ok(Command::Serve),
+        ["--version" | "-V"] => Ok(Command::Version),
         ["migrate"] => Ok(Command::Migrate),
         ["disable-user", id] => Ok(Command::DisableUser((*id).to_owned())),
-        _ => Err("usage: intentd-accounts [serve | migrate | disable-user <user id>]".into()),
+        _ => Err(
+            "usage: intentd-accounts [serve | migrate | disable-user <user id> | --version]".into(),
+        ),
     }
 }
 
@@ -62,6 +67,14 @@ fn main() -> ExitCode {
         )
         .init();
     let command = match parse_args() {
+        Ok(Command::Version) => {
+            println!(
+                "intentd-accounts {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                option_env!("INTENTD_EMBEDDED_BUILD_COMMIT").unwrap_or("unknown commit")
+            );
+            return ExitCode::SUCCESS;
+        }
         Ok(command) => command,
         Err(usage) => {
             eprintln!("{usage}");
@@ -134,6 +147,7 @@ async fn run(command: Command, url: &str, settings: Option<ServeSettings>) -> Re
             service.disable_user(&id).await.map_err(|e| e.to_string())
         }
         Command::Serve => serve(pool, settings.expect("serve has settings")).await,
+        Command::Version => unreachable!("main prints the version before connecting"),
     }
 }
 
