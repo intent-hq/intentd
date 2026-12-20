@@ -19,6 +19,7 @@ reqwest = { workspace = true }
 ring = "0.17"
 serde = { workspace = true }
 sha2 = "0.11"
+subtle = "2"
 thiserror = { workspace = true }
 url = "2.5"
 uuid = { workspace = true }

@@ -3,6 +3,7 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
+use subtle::ConstantTimeEq as _;
 
 /// Whether `value` is a valid PKCE verifier or challenge: 43 to 128
 /// characters of `[A-Z a-z 0-9 - . _ ~]` (RFC 7636 §4.1).
@@ -21,19 +22,15 @@ pub fn challenge(verifier: &str) -> String {
 }
 
 /// Whether `verifier` is valid and its S256 challenge is `challenge`,
-/// compared in constant time.
+/// compared in constant time with [`subtle::ConstantTimeEq`].
 #[must_use]
 pub fn verify(verifier: &str, challenge: &str) -> bool {
     is_valid(verifier)
-        && constant_time_eq(self::challenge(verifier).as_bytes(), challenge.as_bytes())
-}
-
-/// Byte equality whose time depends only on the lengths.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    // `black_box` keeps the optimiser from turning the fold into an early
-    // exit.
-    a.len() == b.len()
-        && std::hint::black_box(a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
+        && bool::from(
+            self::challenge(verifier)
+                .as_bytes()
+                .ct_eq(challenge.as_bytes()),
+        )
 }
 
 #[cfg(test)]
