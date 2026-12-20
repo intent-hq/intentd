@@ -613,11 +613,7 @@ impl AccountService {
         let kid =
             intent_cloud_auth::token_kid(access_token).map_err(|_| AccountError::InvalidToken)?;
         let mut conn = self.pool.acquire().await?;
-        let keys = self
-            .keys
-            .verify_keys(&mut conn, &kid, now)
-            .await?
-            .ok_or(AccountError::InvalidToken)?;
+        let keys = self.keys.verify_keys(&mut conn, &kid, now).await?;
         let claims = intent_cloud_auth::verify_account(access_token, &keys, now.timestamp())
             .map_err(|_| AccountError::InvalidToken)?;
         // The token outlives nothing: a logout, a reuse revocation or a

@@ -424,6 +424,9 @@ pub struct SigningKeys {
     keyring: Keyring,
     signer: Mutex<Option<Arc<Es256Signer>>>,
     verify: Mutex<VerifyCache>,
+    /// Held across a verify-key reload, so concurrent callers share one
+    /// load and none answers from a cache that load is still filling.
+    reloading: tokio::sync::Mutex<()>,
 }
 
 impl SigningKeys {
@@ -434,6 +437,7 @@ impl SigningKeys {
             keyring,
             signer: Mutex::new(None),
             verify: Mutex::new(VerifyCache::default()),
+            reloading: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -494,60 +498,64 @@ impl SigningKeys {
     }
 
     /// The published keys, for verifying account tokens naming `kid`.
-    /// Reloaded when the cached set is over [`VERIFY_CACHE_TTL`] old, or
-    /// when it lacks `kid` and the last reload was at least
-    /// [`UNKNOWN_KID_RELOAD`] ago; otherwise the cached set answers, even
-    /// for an unknown `kid` (the caller then refuses the token). A `next`
-    /// key is published a day before it signs, so a fresh `kid` is known
-    /// long before any token carries it.
+    /// Loaded while nothing is cached; reloaded when the cached set is over
+    /// [`VERIFY_CACHE_TTL`] old, or when it lacks `kid` and the last reload
+    /// attempt was at least [`UNKNOWN_KID_RELOAD`] ago; otherwise the
+    /// cached set answers, even for an unknown `kid` (the caller then
+    /// refuses the token). A `next` key is published a day before it
+    /// signs, so a fresh `kid` is known long before any token carries it.
+    /// Callers arriving during a load wait for it.
     ///
     /// # Errors
-    /// Database failures and unopenable keys, on a reload with nothing
-    /// cached.
+    /// Database failures and unusable keys while nothing is cached; a
+    /// failed reload of a cached set keeps that set.
     pub async fn verify_keys(
         &self,
         conn: &mut PgConnection,
         kid: &str,
         now: DateTime<Utc>,
-    ) -> Result<Option<Arc<KeySet>>> {
-        let (cached, loaded_at) = {
-            let cache = self.verify.lock().unwrap_or_else(PoisonError::into_inner);
-            (cache.keys.clone(), cache.loaded_at)
-        };
-        let age = loaded_at.map(|at| now - at);
-        let stale = age.is_none_or(|age| age >= VERIFY_CACHE_TTL || age < TimeDelta::zero());
-        let unknown = cached.as_ref().is_none_or(|keys| !keys.contains(kid));
-        let may_reload_unknown = age.is_none_or(|age| age >= UNKNOWN_KID_RELOAD);
-        let reload = stale || (unknown && may_reload_unknown);
-        if !reload {
-            return Ok(cached);
+    ) -> Result<Arc<KeySet>> {
+        if let Some(keys) = self.cached_keys(kid, now) {
+            return Ok(keys);
         }
-        // Record the attempt before the query, so concurrent misses share it.
-        self.verify
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .loaded_at = Some(now);
-        let fresh = match self.jwks(conn).await {
-            Ok(jwks) => match KeySet::from_jwks(&jwks) {
-                Ok(keys) => Some(Arc::new(keys)),
-                Err(error) => {
-                    tracing::error!(%error, "published signing keys are unusable");
-                    None
-                }
-            },
-            Err(error) if cached.is_some() => {
-                tracing::error!(%error, "reloading signing keys failed; keeping the last set");
-                None
+        let _reloading = self.reloading.lock().await;
+        // Another caller may have loaded while this one waited.
+        if let Some(keys) = self.cached_keys(kid, now) {
+            return Ok(keys);
+        }
+        let loaded = match self.jwks(conn).await {
+            Ok(jwks) => KeySet::from_jwks(&jwks).map_err(|e| {
+                AccountError::Internal(format!("published signing keys are unusable: {e}"))
+            }),
+            Err(error) => Err(error),
+        };
+        let mut cache = self.verify.lock().unwrap_or_else(PoisonError::into_inner);
+        // The attempt time, so unknown `kid`s cannot force a reload per
+        // request while the database fails.
+        cache.loaded_at = Some(now);
+        match (loaded, cache.keys.clone()) {
+            (Ok(keys), _) => {
+                let keys = Arc::new(keys);
+                cache.keys = Some(Arc::clone(&keys));
+                Ok(keys)
             }
-            Err(error) => return Err(error),
-        };
-        if let Some(keys) = &fresh {
-            self.verify
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .keys = Some(Arc::clone(keys));
+            (Err(error), Some(kept)) => {
+                tracing::error!(%error, "reloading signing keys failed; keeping the last set");
+                Ok(kept)
+            }
+            (Err(error), None) => Err(error),
         }
-        Ok(fresh.or(cached))
+    }
+
+    /// The cached set when it may answer for `kid` without a reload.
+    fn cached_keys(&self, kid: &str, now: DateTime<Utc>) -> Option<Arc<KeySet>> {
+        let cache = self.verify.lock().unwrap_or_else(PoisonError::into_inner);
+        let keys = cache.keys.as_ref()?;
+        let age = cache.loaded_at.map(|at| now - at);
+        let stale = age.is_none_or(|age| age >= VERIFY_CACHE_TTL || age < TimeDelta::zero());
+        let may_reload_unknown = age.is_none_or(|age| age >= UNKNOWN_KID_RELOAD);
+        let reload = stale || (!keys.contains(kid) && may_reload_unknown);
+        (!reload).then(|| Arc::clone(keys))
     }
 }
 

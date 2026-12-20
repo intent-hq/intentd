@@ -5,9 +5,13 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use chrono::TimeDelta;
 use common::{browser, new_verifier, profile, sign_in, sign_in_flow, start_request, Harness};
 use intent_accounts::{AccountError, Clock as _, Exchange, Provider};
+use intentd_test_support::test_timeout;
 
 // ---- A0 §12 red-first tests ----
 
@@ -925,4 +929,86 @@ async fn a_key_planted_in_the_database_is_never_published_or_trusted() {
     assert_eq!(h.service.me(&forged).await, Err(AccountError::InvalidToken));
     // Genuine tokens keep working on the cached set.
     h.service.me(&grant.access_token).await.unwrap();
+}
+
+/// Waits until a query on this test's database is blocked on a lock.
+async fn wait_for_lock_waiter(pool: &sqlx::PgPool) {
+    tokio::time::timeout(test_timeout(Duration::from_secs(10)), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                return;
+            }
+            // timing-guard: polls Postgres until the key load is blocked.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the key load never blocked on the held table");
+}
+
+#[tokio::test]
+async fn a_new_process_answers_no_request_before_its_first_key_load() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let grant = sign_in(&h, Provider::Github, "gh-ada").await;
+    let fresh = h.fresh_service();
+    // Hold the key table, so the new process's first key load waits.
+    let mut holder = h.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE signing_key IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let me = |service: Arc<intent_accounts::AccountService>, token: String| {
+        tokio::spawn(async move { service.me(&token).await.map(|_| ()) })
+    };
+    let first = me(Arc::clone(&fresh), grant.access_token.clone());
+    wait_for_lock_waiter(&h.pool).await;
+    let mut second = me(Arc::clone(&fresh), grant.access_token.clone());
+    // The second request must wait for the load in flight; answering now
+    // can only refuse a valid token.
+    // fixed-deadline: allow — expected to elapse; an answer before it is the bug.
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
+    assert!(
+        early.is_err(),
+        "a request answered before the first key load: {:?}",
+        early.map(|joined| joined.unwrap())
+    );
+    holder.rollback().await.unwrap();
+    assert_eq!(first.await.unwrap(), Ok(()));
+    assert_eq!(second.await.unwrap(), Ok(()));
+}
+
+#[tokio::test]
+async fn a_failed_first_key_load_is_a_server_error_and_recovers_at_once() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let grant = sign_in(&h, Provider::Github, "gh-ada").await;
+    let fresh = h.fresh_service();
+    sqlx::query("ALTER TABLE signing_key RENAME TO signing_key_away")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let down = fresh.me(&grant.access_token).await.map(|_| ());
+    let error = down.expect_err("keys could not load");
+    assert!(error.status() >= 500, "a valid token refused: {error:?}");
+    sqlx::query("ALTER TABLE signing_key_away RENAME TO signing_key")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    // No retry window: the next request loads the keys (same clock reading).
+    fresh
+        .me(&grant.access_token)
+        .await
+        .expect("keys load again");
 }
