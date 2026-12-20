@@ -211,8 +211,16 @@ impl AccountService {
         &self.config
     }
 
-    fn now(&self) -> DateTime<Utc> {
+    pub(crate) fn now(&self) -> DateTime<Utc> {
         self.clock.now()
+    }
+
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub(crate) fn signing_keys(&self) -> &SigningKeys {
+        &self.keys
     }
 
     fn provider(&self, provider: Provider) -> Result<&Arc<dyn ProviderClient>> {
@@ -608,7 +616,7 @@ impl AccountService {
     /// The live session an account access token names. A refresh token,
     /// a tenant token, or a token whose session ended is
     /// [`AccountError::InvalidToken`].
-    async fn authenticate(&self, access_token: &str) -> Result<Session> {
+    pub(crate) async fn authenticate(&self, access_token: &str) -> Result<Session> {
         let now = self.now();
         let kid =
             intent_cloud_auth::token_kid(access_token).map_err(|_| AccountError::InvalidToken)?;
