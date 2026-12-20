@@ -14,6 +14,7 @@ import shlex
 import shutil
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import tarfile
@@ -24,6 +25,14 @@ import time
 sitter, daemon, target, budget_ms, seed = sys.argv[1:]
 budget = int(budget_ms) / 1000
 version = subprocess.check_output([daemon, "--version"], text=True).strip().split()[1]
+
+
+class LoopbackServer(http.server.ThreadingHTTPServer):
+    """Skip HTTPServer's getfqdn lookup, which stalls for seconds on macOS runners."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 def wait_for(check, seconds=15):
@@ -103,7 +112,7 @@ for mode in ("start", "serve", "update"):
             def log_message(self, *_args):
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server = LoopbackServer(("127.0.0.1", 0), Handler)
         base = "http://127.0.0.1:" + str(server.server_port)
         env["INTENTD_SITTER_MANIFEST_BASE_URL"] = base
         threading.Thread(target=server.serve_forever, daemon=True).start()

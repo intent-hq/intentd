@@ -108,7 +108,13 @@ jobs:
         if: ${{ !cancelled() && steps.suite.outcome == 'failure' }}
         shell: bash
         run: |
-          failed=$(sed -nE 's/^[[:space:]]+(FAIL|TIMEOUT|SIGSEGV|SIGABRT|ABORT) \[[^]]*\] (\([^)]*\) )?//p' "$RUNNER_TEMP/nextest.log" | sort -u)
+          # The log is colored and retried: drop ANSI codes, and read only the
+          # final results after nextest's Summary line (the whole log if it was
+          # cut short), so a retry that later passed is not reported.
+          esc=$'\033'
+          failed=$(sed -E "s/${esc}\[[0-9;]*m//g" "$RUNNER_TEMP/nextest.log" \
+            | awk '/^[[:space:]]+Summary \[/ { start = NR } { line[NR] = $0 } END { for (i = start + 1; i <= NR; i++) print line[i] }' \
+            | sed -nE 's/^[[:space:]]+(TRY [0-9]+ )?(FAIL|TIMEOUT|SIGSEGV|SIGABRT|ABORT) \[[^]]*\] (\([^)]*\) )?//p' | sort -u)
           {
             echo '### Tests failing on macOS'
             echo '```'

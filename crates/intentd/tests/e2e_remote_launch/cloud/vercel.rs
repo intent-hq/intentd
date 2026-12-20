@@ -232,6 +232,8 @@ impl FakeVercel {
         std::fs::write(&shim, SETSID_SHIM).unwrap();
         std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
+        // The clients wrap timed commands in GNU `timeout`, which macOS lacks.
+        intentd_test_support::install_timeout_shim(&shim_dir);
         let host = Arc::new(LocalHost {
             root,
             shim_dir,

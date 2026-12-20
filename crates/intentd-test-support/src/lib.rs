@@ -50,6 +50,8 @@
 //! - [`block_test_egress`] / [`apply_test_egress`]: route a test binary and
 //!   the daemons it spawns through a dead local proxy, so a forgotten fake
 //!   forge server fails at once instead of reaching GitHub or GitLab.
+//! - [`install_timeout_shim`]: a GNU `timeout` stand-in on a
+//!   fake sandbox's PATH where the host has none (stock macOS).
 //! - [`record_test_tempdir`]: list a test temp folder for `make test-stress`,
 //!   which prints it with its log tails when nextest kills the test for
 //!   running too long (no in-process hook runs then).
@@ -89,6 +91,8 @@ mod process_group;
 pub mod source_lint;
 mod tempdir_record;
 mod timeout;
+#[cfg(unix)]
+mod timeout_shim;
 
 pub use barrier::{Barrier, DEFAULT_HOLD_DEADLINE};
 pub use cancel_sweep::{
@@ -113,3 +117,9 @@ pub use timeout::{
     timeout_multiplier, uncapped_test_timeout, TestBudget, MAX_TIMEOUT_MULTIPLIER, NEXTEST_KILL,
     STEP_CEILING, TEARDOWN_MARGIN, TEST_BUDGET, TIMEOUT_MULTIPLIER_ENV,
 };
+#[cfg(unix)]
+pub use timeout_shim::{install_timeout_shim, write_timeout_shim, TIMEOUT_SHIM};
+
+/// A no-op off unix, where no fake sandbox runs `timeout`.
+#[cfg(not(unix))]
+pub fn install_timeout_shim(_dir: &std::path::Path) {}
