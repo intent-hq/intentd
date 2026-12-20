@@ -20,8 +20,8 @@ use intent_cloud_auth::{
     ISSUER,
 };
 use intent_store::postgres::{
-    get_tenant_tls_cert_fingerprint, migrate, register_server_process, PgPool, PostgresOptions,
-    SecretKeyring, TenantId, TenantLease,
+    add_tenant_placement, get_tenant_tls_cert_fingerprint, migrate, register_server_process,
+    PgPool, PlacementKind, PostgresOptions, SecretKeyring, TenantId, TenantLease,
 };
 use intent_store::{OrchestratorOnly, Store};
 use intent_transport::http_head::{read_request_head, reject};
@@ -125,6 +125,7 @@ async fn claim_tenant(pool: &PgPool, tenant: &str, instance: &str) -> (Store, Te
 #[derive(Debug, Clone, Default)]
 struct Hop {
     authorization: Option<String>,
+    cookie: Option<String>,
     protocols: Vec<String>,
     /// Every `x-intent-*` header, lowercase name and value.
     intent_headers: Vec<(String, String)>,
@@ -178,6 +179,7 @@ impl Holder {
                         let value = value.trim().to_owned();
                         match name.as_str() {
                             "authorization" => hop.authorization = Some(value),
+                            "cookie" => hop.cookie = Some(value),
                             "sec-websocket-protocol" => hop.protocols.push(value),
                             "sec-websocket-key" => key = Some(value),
                             n if n.starts_with("x-intent-") => {
@@ -336,6 +338,12 @@ async fn rig(select: Option<&'static str>, keys_down: Arc<AtomicBool>) -> Option
     let mut stores = Vec::new();
     for tenant in ["tc1", "tc2", "alpha"] {
         stores.push(claim_tenant(&db.pool, tenant, "srv").await);
+    }
+    // As the account API's provisioner places them.
+    for tenant in ["tc1", "tc2"] {
+        add_tenant_placement(&db.pool, &TenantId::new(tenant).unwrap(), PlacementKind::Cloud)
+            .await
+            .unwrap();
     }
     register_server_process(
         &db.pool,
@@ -547,6 +555,22 @@ async fn upstream_gets_only_the_bearer_and_no_client_intent_headers() {
     let host = format!("tc1.{CLOUD}");
     let token = rig.cloud.signer.sign(&claims("tc1", "u1", "s1")).unwrap();
     let auth = format!("Bearer {token}");
+    let (resp, _) = raw(
+        rig.router.port(),
+        &host,
+        &upgrade_head(
+            &host,
+            "/ws",
+            &format!("Authorization: {auth}\r\nSec-WebSocket-Protocol: intent.v1, Intent.Bearer.second-token\r\n"),
+        ),
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 400"),
+        "a header bearer plus a bearer subprotocol, in any case, is refused: {resp}"
+    );
+    assert!(rig.holder.hops().is_empty());
+
     let (mut ws, _) = open(
         rig.router.port(),
         &host,
@@ -555,6 +579,7 @@ async fn upstream_gets_only_the_bearer_and_no_client_intent_headers() {
             ("X-Intent-Tenant", "tc2"),
             ("X-Intent-Peer-Instance", "srv-forged"),
             ("X-Intent-User", "admin"),
+            ("Cookie", "session=legacy"),
         ],
     )
     .await;
@@ -562,6 +587,7 @@ async fn upstream_gets_only_the_bearer_and_no_client_intent_headers() {
     let hops = rig.holder.hops();
     assert_eq!(hops.len(), 1);
     assert_eq!(hops[0].authorization.as_deref(), Some(auth.as_str()));
+    assert_eq!(hops[0].cookie, None, "no second credential beside the bearer");
     let names: Vec<&str> = hops[0]
         .intent_headers
         .iter()
@@ -579,13 +605,21 @@ async fn upstream_gets_only_the_bearer_and_no_client_intent_headers() {
 
 #[tokio::test]
 async fn the_bearer_subprotocol_goes_upstream_as_authorization_and_is_never_echoed() {
-    for upstream_selects in [None, Some("intent.v1")] {
+    // (holder picks, client offers besides the bearer, client gets, holder sees)
+    let cases: [(Option<&'static str>, &str, &str, &[&str]); 2] = [
+        // The usual browser fallback: the router answers intent.v1 itself
+        // and the server, which picks no subprotocol, is not asked to.
+        (None, "intent.v1", "intent.v1", &[]),
+        // Other offered subprotocols still go upstream and its pick wins.
+        (Some("chat"), "intent.v1, chat", "chat", &["chat"]),
+    ];
+    for (upstream_selects, besides, want_client, want_upstream) in cases {
         let Some(rig) = rig(upstream_selects, keys_up()).await else {
             return;
         };
         let host = format!("tc1.{CLOUD}");
         let token = rig.cloud.signer.sign(&claims("tc1", "u1", "s1")).unwrap();
-        let offered = format!("intent.v1, intent.bearer.{token}");
+        let offered = format!("{besides}, intent.bearer.{token}");
         let (mut ws, resp) = open(
             rig.router.port(),
             &host,
@@ -600,7 +634,7 @@ async fn the_bearer_subprotocol_goes_upstream_as_authorization_and_is_never_echo
             .collect();
         assert_eq!(
             selected,
-            ["intent.v1"],
+            [want_client],
             "upstream selected {upstream_selects:?}"
         );
         echo(&mut ws).await;
@@ -610,8 +644,7 @@ async fn the_bearer_subprotocol_goes_upstream_as_authorization_and_is_never_echo
             Some(format!("Bearer {token}").as_str())
         );
         assert_eq!(
-            hops[0].protocols,
-            ["intent.v1"],
+            hops[0].protocols, want_upstream,
             "the bearer is not a subprotocol upstream"
         );
 
@@ -702,7 +735,8 @@ async fn a_revocation_closes_covered_sockets_with_1008() {
 
 #[tokio::test]
 async fn cloud_hosts_get_the_wildcard_cert_and_self_hosted_hosts_are_unchanged() {
-    let Some(rig) = rig(None, keys_up()).await else {
+    // A self-hosted server picks one of the offered subprotocols.
+    let Some(rig) = rig(Some("intent.v1"), keys_up()).await else {
         return;
     };
     let port = rig.router.port();
@@ -805,10 +839,66 @@ async fn until_keys_and_revocations_load_cloud_upgrades_wait_and_ready_is_503() 
         resp.starts_with("HTTP/1.1 503") && resp.contains("\"cloud\":\"revocations\""),
         "not ready before the first revocation read: {resp}"
     );
+    let (resp, _) = raw(port, &host, &upgrade_head(&host, "/ws", &bearer)).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 503") && resp.contains("Retry-After: 5\r\n"),
+        "a possibly revoked token waits for the first revocation read: {resp}"
+    );
     rig.cloud.auth.revocations().mark_caught_up();
     let resp = ready(port).await;
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     let (resp, _) = raw(port, &host, &upgrade_head(&host, "/ws", &bearer)).await;
     assert!(resp.starts_with("HTTP/1.1 101"), "{resp}");
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_cloud_tenant_is_never_reached_through_another_host() {
+    let Some(rig) = rig(None, keys_up()).await else {
+        return;
+    };
+    let token = rig.cloud.signer.sign(&claims("tc1", "u1", "s1")).unwrap();
+    let bearer = format!("Authorization: Bearer {token}\r\n");
+    // The self-hosted domain names the same tenant table.
+    let host = format!("tc1.{SELF_HOSTED}");
+    for extra in ["", bearer.as_str()] {
+        let (resp, _) = raw(rig.router.port(), &host, &upgrade_head(&host, "/ws", extra)).await;
+        assert!(resp.starts_with("HTTP/1.1 404"), "{host}: {resp}");
+    }
+    // A router with no public domain takes the leftmost label of any name.
+    let bundle = generate_mtls_bundle();
+    let mut bare = config(&bundle);
+    bare.public_domain = None;
+    let second = Router::start_with_cloud(
+        rig.db.pool.clone(),
+        Arc::new(SecretKeyring::new("k1", &[7; 32]).unwrap()),
+        bare,
+        Some(Arc::clone(&rig.cloud.auth)),
+    )
+    .await
+    .unwrap();
+    let other = "tc1.other.test";
+    let (resp, _) = raw(second.port(), other, &upgrade_head(other, "/ws", "")).await;
+    assert!(resp.starts_with("HTTP/1.1 404"), "{other}: {resp}");
+    second.stop().await;
+
+    assert!(rig.holder.hops().is_empty(), "nothing reached the holder");
+    assert!(
+        get_tenant_tls_cert_fingerprint(&rig.db.pool, &TenantId::new("tc1").unwrap())
+            .await
+            .unwrap()
+            .is_none(),
+        "no per-tenant certificate was minted for the cloud tenant"
+    );
+    // A self-hosted tenant is not served on the cloud domain either.
+    let alpha = format!("alpha.{CLOUD}");
+    let alpha_token = rig.cloud.signer.sign(&claims("alpha", "u1", "s1")).unwrap();
+    let (resp, _) = raw(
+        rig.router.port(),
+        &alpha,
+        &upgrade_head(&alpha, "/ws", &format!("Authorization: Bearer {alpha_token}\r\n")),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
     rig.finish().await;
 }

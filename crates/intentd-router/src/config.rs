@@ -448,6 +448,11 @@ impl RouterConfig {
             None => None,
             Some(raw) => {
                 let domain = raw.trim_matches('.').to_ascii_lowercase();
+                if insecure_public {
+                    return Err(format!(
+                        "{CLOUD_DOMAIN_ENV} needs TLS: unset {INSECURE_ENV} (cloud bearers never cross plain WS)"
+                    ));
+                }
                 if domain.is_empty() || !domain.contains('.') {
                     return Err(format!(
                         "{CLOUD_DOMAIN_ENV}={raw:?}: expected a domain such as cloud.intentapp.dev"
@@ -762,6 +767,17 @@ mod tests {
         ];
         assert!(RouterConfig::from_env(env(plain_nats), true).is_err());
         assert!(RouterConfig::from_env(env(&[(NATS_URL_ENV, "tls://n:4222")]), true).is_err());
+
+        // Cloud hosts are TLS only: their bearer must never cross plain WS.
+        let plain_ws: &'static [(&'static str, &'static str)] = &[
+            (CLOUD_DOMAIN_ENV, "cloud.intentapp.dev"),
+            (CLOUD_CERT_ENV, "/c"),
+            (CLOUD_KEY_ENV, "/k"),
+            (ACCOUNTS_INTERNAL_URL_ENV, "https://a"),
+            (INSECURE_ENV, "1"),
+        ];
+        let err = RouterConfig::from_env(env(plain_ws), true).unwrap_err();
+        assert!(err.contains(INSECURE_ENV), "{err}");
     }
 
     #[test]

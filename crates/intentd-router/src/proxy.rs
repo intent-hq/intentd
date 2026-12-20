@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use intent_core::{Error, Result};
-use intent_store::postgres::{ping_pool, tenant_exists, PgPool, SecretKeyring, TenantId};
+use intent_store::postgres::{ping_pool, PgPool, SecretKeyring, TenantId};
 use intent_transport::accept_backoff::{sleep_unless_shutdown, AcceptBackoff, AcceptFailure};
 use intent_transport::http_head::{
     parse_upgrade_head, read_request_head, reject, reject_retry_after, reject_with_headers,
@@ -35,7 +35,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::certs::{parse_server_name, TenantCertManager};
+use crate::certs::{parse_server_name, tenant_class, TenantCertManager, TenantClass};
 use crate::cloud::{
     client_protocol, extract_cloud_credential, CloudAuth, CloudCredential, CloudHost,
     CloudIdentity, CredentialRefusal, TokenRefusal, CERT_RELOAD_INTERVAL,
@@ -363,7 +363,8 @@ struct RouterState {
     conn_tasks: Arc<Mutex<HashMap<u64, JoinHandle<()>>>>,
     next_conn_task_id: AtomicU64,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
-    known_tenants: RwLock<HashSet<String>>,
+    /// Existing tenants and their class (a class never changes).
+    known_tenants: RwLock<HashMap<String, TenantClass>>,
     draining: AtomicBool,
     nats_health: AtomicU8,
     /// Spread mode only (`None` in holder-sticky mode, which never reads
@@ -376,26 +377,28 @@ struct RouterState {
 }
 
 impl RouterState {
-    async fn is_known_tenant(&self, tenant: &str) -> Result<bool> {
-        if self
+    /// `tenant`'s class, or `None` when it does not exist.
+    async fn tenant_class(&self, tenant: &str) -> Result<Option<TenantClass>> {
+        let cached = self
             .known_tenants
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(tenant)
-        {
-            return Ok(true);
+            .get(tenant)
+            .copied();
+        if cached.is_some() {
+            return Ok(cached);
         }
         let Ok(tid) = TenantId::new(tenant) else {
-            return Ok(false);
+            return Ok(None);
         };
-        let exists = tenant_exists(&self.pool, &tid).await?;
-        if exists {
+        let class = tenant_class(&self.pool, &tid).await?;
+        if let Some(class) = class {
             self.known_tenants
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(tenant.to_owned());
+                .insert(tenant.to_owned(), class);
         }
-        Ok(exists)
+        Ok(class)
     }
 
     fn nats_health(&self) -> NatsHealth {
@@ -583,7 +586,7 @@ impl Router {
             conn_tasks: Arc::new(Mutex::new(HashMap::new())),
             next_conn_task_id: AtomicU64::new(1),
             shutdown_tx,
-            known_tenants: RwLock::new(HashSet::new()),
+            known_tenants: RwLock::new(HashMap::new()),
             draining: AtomicBool::new(false),
             nats_health: AtomicU8::new(NatsHealth::NotUsed as u8),
             directory,
@@ -1079,9 +1082,16 @@ where
     };
     let upstream_auth = cloud_upgrade.as_ref().map(|u| &u.credential);
 
-    match state.is_known_tenant(&tenant).await {
-        Ok(true) => {}
-        Ok(false) => {
+    // A cloud tenant is reached only through its cloud name (with a
+    // bearer), and a self-hosted one never through the cloud domain.
+    let want = if cloud_upgrade.is_some() {
+        TenantClass::Cloud
+    } else {
+        TenantClass::SelfHosted
+    };
+    match state.tenant_class(&tenant).await {
+        Ok(Some(class)) if class == want => {}
+        Ok(_) => {
             return reject(&mut stream, 404, "Not Found").await;
         }
         Err(err) => {
@@ -1227,7 +1237,8 @@ struct CloudUpgrade {
 enum CloudRefusal {
     BadRequest,
     Unauthorized,
-    NoKeys,
+    /// No keys or no revocation read yet: try again shortly.
+    NotReady,
 }
 
 impl CloudRefusal {
@@ -1238,7 +1249,7 @@ impl CloudRefusal {
                 reject_with_headers(stream, 401, "Unauthorized", "WWW-Authenticate: Bearer\r\n")
                     .await
             }
-            Self::NoKeys => reject_retry_after(stream, 503, "Service Unavailable", 5).await,
+            Self::NotReady => reject_retry_after(stream, 503, "Service Unavailable", 5).await,
         }
     }
 }
@@ -1273,7 +1284,11 @@ async fn check_cloud_upgrade(
         }),
         Err(TokenRefusal::NoKeys) => {
             tracing::warn!(tenant, "cloud upgrade refused: no signing keys loaded yet");
-            Err(CloudRefusal::NoKeys)
+            Err(CloudRefusal::NotReady)
+        }
+        Err(TokenRefusal::NotCaughtUp) => {
+            tracing::warn!(tenant, "cloud upgrade refused: revocations not read yet");
+            Err(CloudRefusal::NotReady)
         }
         Err(refusal) => {
             tracing::debug!(tenant, ?refusal, "cloud upgrade refused");
@@ -1689,8 +1704,12 @@ fn build_upstream_request(
             builder = builder.header(http::header::SEC_WEBSOCKET_PROTOCOL, proto);
         }
     }
-    if let Some(cookie) = extract_raw_headers_joined(raw_head, "cookie", "; ") {
-        builder = builder.header(http::header::COOKIE, cookie);
+    // A cloud server authenticates by the bearer alone; client cookies
+    // for the shared cloud domain are no business of the tenant server.
+    if cloud.is_none() {
+        if let Some(cookie) = extract_raw_headers_joined(raw_head, "cookie", "; ") {
+            builder = builder.header(http::header::COOKIE, cookie);
+        }
     }
 
     // Authoritative router headers (never taken from client input).

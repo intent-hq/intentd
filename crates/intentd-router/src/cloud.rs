@@ -157,7 +157,7 @@ pub fn extract_cloud_credential(
         .map(str::trim)
         .filter(|e| !e.is_empty())
     {
-        if let Some(token) = entry.strip_prefix(BEARER_SUBPROTOCOL_PREFIX) {
+        if let Some(token) = strip_bearer_prefix(entry) {
             if bearer_protocol.replace(token).is_some() {
                 return Err(CredentialRefusal::BadRequest);
             }
@@ -195,8 +195,31 @@ pub fn extract_cloud_credential(
     Ok(CloudCredential {
         token: token.to_owned(),
         via_subprotocol,
-        upstream_protocols: (!rest.is_empty()).then(|| rest.join(", ")),
+        upstream_protocols: upstream_protocols(&rest, via_subprotocol),
     })
+}
+
+/// The bearer in a `intent.bearer.<jwt>` entry; the prefix matches in any
+/// case so no spelling of it slips through as an ordinary subprotocol.
+fn strip_bearer_prefix(entry: &str) -> Option<&str> {
+    let n = BEARER_SUBPROTOCOL_PREFIX.len();
+    entry
+        .get(..n)
+        .filter(|p| p.eq_ignore_ascii_case(BEARER_SUBPROTOCOL_PREFIX))
+        .and_then(|_| entry.get(n..))
+}
+
+/// What goes upstream in `Sec-WebSocket-Protocol`. A client that sent its
+/// bearer as a subprotocol had to offer `intent.v1` beside it; the router
+/// answers that itself, so the server is not asked to pick it (a server
+/// that picks nothing would fail the upstream handshake).
+fn upstream_protocols(rest: &[&str], via_subprotocol: bool) -> Option<String> {
+    let kept: Vec<&str> = rest
+        .iter()
+        .copied()
+        .filter(|p| !(via_subprotocol && *p == CLOUD_SUBPROTOCOL))
+        .collect();
+    (!kept.is_empty()).then(|| kept.join(", "))
 }
 
 /// Whether the query has a `token` parameter (any value, any escaping of
@@ -242,7 +265,7 @@ fn decode_key(key: &str) -> String {
 pub fn client_protocol(upstream_selected: Option<&str>, via_subprotocol: bool) -> Option<String> {
     let selected = upstream_selected
         .map(str::trim)
-        .filter(|p| !p.is_empty() && !p.starts_with(BEARER_SUBPROTOCOL_PREFIX));
+        .filter(|p| !p.is_empty() && strip_bearer_prefix(p).is_none());
     match selected {
         Some(p) => Some(p.to_owned()),
         None if via_subprotocol => Some(CLOUD_SUBPROTOCOL.to_owned()),
@@ -251,7 +274,8 @@ pub fn client_protocol(upstream_selected: Option<&str>, via_subprotocol: bool) -
 }
 
 /// Why a cloud token was refused. Every variant answers a bare `401`
-/// except [`TokenRefusal::NoKeys`] (`503`, the router has no key set yet).
+/// except [`TokenRefusal::NoKeys`] and [`TokenRefusal::NotCaughtUp`]
+/// (`503`: the router cannot judge the token yet).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenRefusal {
     /// The token failed verification.
@@ -260,6 +284,9 @@ pub enum TokenRefusal {
     Revoked,
     /// The router has not loaded the account API's keys yet.
     NoKeys,
+    /// The router has not read the revocation list yet, so a revoked
+    /// token would look valid.
+    NotCaughtUp,
 }
 
 /// The wildcard certificate for the cloud domain, read from PEM files
@@ -545,6 +572,9 @@ impl CloudAuth {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .ok_or(TokenRefusal::NoKeys)?;
+        if !self.revocations.is_caught_up() {
+            return Err(TokenRefusal::NotCaughtUp);
+        }
         let source = Arc::clone(&self.key_source);
         let claims = cache
             .verify(token, &audience_for(tenant), unix_now(), move || source())
@@ -595,10 +625,17 @@ mod tests {
         assert_eq!(got.token, "abc.def.ghi");
         assert!(got.via_subprotocol);
         assert_eq!(
-            got.upstream_protocols.as_deref(),
-            Some("intent.v1"),
-            "the bearer never goes upstream as a subprotocol"
+            got.upstream_protocols, None,
+            "neither the bearer nor the intent.v1 the router answers goes upstream"
         );
+        let got = extract_cloud_credential(
+            "/ws",
+            None,
+            Some("intent.v1, chat, INTENT.BEARER.abc.def.ghi"),
+        )
+        .unwrap();
+        assert_eq!(got.token, "abc.def.ghi");
+        assert_eq!(got.upstream_protocols.as_deref(), Some("chat"));
         let got = extract_cloud_credential("/ws", Some("bearer  x"), None).unwrap();
         assert_eq!(got.token, "x");
     }
@@ -606,7 +643,7 @@ mod tests {
     #[test]
     fn refusals() {
         use CredentialRefusal::{BadRequest, Unauthorized};
-        let cases: [(&str, Option<&str>, Option<&str>, CredentialRefusal); 10] = [
+        let cases: [(&str, Option<&str>, Option<&str>, CredentialRefusal); 12] = [
             ("/ws", None, None, Unauthorized),
             ("/ws", None, Some("intent.v1"), Unauthorized),
             ("/ws", Some("Basic dXNlcg=="), None, Unauthorized),
@@ -622,6 +659,13 @@ mod tests {
                 BadRequest,
             ),
             ("/ws", None, Some("intent.bearer.y"), BadRequest),
+            (
+                "/ws",
+                Some("Bearer x"),
+                Some("intent.v1, Intent.Bearer.y"),
+                BadRequest,
+            ),
+            ("/ws", None, Some("intent.v1, iNtEnT.bEaReR."), Unauthorized),
         ];
         for (target, auth, protocols, want) in cases {
             assert_eq!(
@@ -654,6 +698,7 @@ mod tests {
             Some("intent.v1")
         );
         assert_eq!(client_protocol(Some("intent.bearer.abc"), false), None);
+        assert_eq!(client_protocol(Some("Intent.Bearer.abc"), false), None);
     }
 
     fn auth() -> CloudAuth {
