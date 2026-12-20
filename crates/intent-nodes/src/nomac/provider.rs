@@ -47,6 +47,20 @@ cp "$src/intentd" "$src/libexec/tailcat" "$bin/"
 [ "$("$bin/intentd" --version)" = "$want" ]
 "#;
 
+/// A Mac that ended or vanished while the drive still exists: retryable,
+/// never [`CloudErrorKind::NotFound`], which would make the backend drop
+/// the machine and the reaper delete its drive.
+fn not_lost(error: CloudError) -> CloudError {
+    if !error.is_not_found() {
+        return error;
+    }
+    CloudError::new(
+        CloudErrorKind::Other,
+        format!("the NoMac Mac stopped while it started: {error}"),
+    )
+    .retryable(true)
+}
+
 fn invalid(message: impl Into<String>) -> CloudError {
     CloudError::new(CloudErrorKind::InvalidArgument, message)
 }
@@ -111,7 +125,9 @@ impl NomacClient {
             .as_ref()
             .map_or(name, |drive| drive.name.clone());
         let ready = async {
-            self.wait_ready(&started.session.id).await?;
+            self.wait_ready(&started.session.id)
+                .await
+                .map_err(not_lost)?;
             self.install(&started.session.id, &request.image).await
         };
         if let Err(error) = ready.await {
@@ -138,19 +154,28 @@ impl NomacClient {
             ),
         ]);
         spec.timeout = Some(std::time::Duration::from_secs(300));
-        let out = self.job(session, &spec).await?;
+        let out = self.job(session, &spec).await.map_err(not_lost)?;
         if out.success() {
             return Ok(());
         }
+        // Only a missing release is the template's fault; a download or
+        // disk failure may pass on a retry.
+        let missing = !self.image_ready_now(version).await.unwrap_or(true);
+        let kind = if missing {
+            CloudErrorKind::NotFound
+        } else {
+            CloudErrorKind::Other
+        };
         let stderr = String::from_utf8_lossy(&out.stderr);
         Err(CloudError::new(
-            CloudErrorKind::NotFound,
+            kind,
             format!(
                 "intentd {version} could not be installed on the NoMac Mac ({}): {}",
                 out.exit.status,
                 self.scrub(stderr.trim())
             ),
-        ))
+        )
+        .retryable(!missing))
     }
 
     async fn connect_machine(
@@ -162,8 +187,27 @@ impl NomacClient {
         // empty one: the machine is gone instead.
         let drive = self.drive(name).await?.ok_or_else(|| gone(name, "gone"))?;
         let running = drive.in_use.as_ref().is_some_and(|on| !ended(&on.state));
+        self.resume_on(
+            name,
+            drive.in_use.map(|on| on.session_id),
+            running,
+            timeout_secs,
+        )
+        .await
+        .map_err(not_lost)
+    }
+
+    /// The rest of a connect, once drive `name` is known to exist: a Mac
+    /// that ends or vanishes meanwhile is no lost drive.
+    async fn resume_on(
+        &self,
+        name: &str,
+        on: Option<String>,
+        running: bool,
+        timeout_secs: u32,
+    ) -> Result<Connected, CloudError> {
         let session = if running {
-            drive.in_use.map(|on| on.session_id).unwrap_or_default()
+            on.unwrap_or_default()
         } else {
             let body = self.start_body(name, timeout_secs, true);
             let key = uuid::Uuid::new_v4().to_string();
@@ -316,8 +360,14 @@ impl NomacClient {
                 (BACKEND_ID_TAG.to_owned(), backend),
                 (ENTRY_ID_TAG.to_owned(), entry),
             ]);
-            // Only the tags a drive name holds can match.
-            if !filter.tags.iter().all(|(k, v)| tags.get(k) == Some(v)) {
+            // A drive name holds only these two tags: a filter tag it
+            // cannot hold (`agentId`) does not exclude it, and the caller
+            // picks its drive by id.
+            let mismatch = filter
+                .tags
+                .iter()
+                .any(|(k, v)| tags.get(k).is_some_and(|have| have != v));
+            if mismatch {
                 continue;
             }
             let state = match &drive.in_use {

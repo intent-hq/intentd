@@ -1282,7 +1282,7 @@ fn nomac_error(error: &CloudError, phase: Phase) -> Error {
             "template-missing",
             false,
             error.status(),
-            format!("The Mac could not install intentd for this backend's version; no drive was left behind: {error}"),
+            format!("intentd for this backend's version has no macOS release to install: {error}"),
         ),
         _ => cloud_machine_unavailable(
             "api-error",

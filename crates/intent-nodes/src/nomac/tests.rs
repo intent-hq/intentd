@@ -144,13 +144,42 @@ async fn create_starts_a_mac_on_a_new_drive_and_installs_intentd_there() {
 }
 
 #[tokio::test]
-async fn a_failed_install_leaves_no_drive() {
+async fn a_failed_install_leaves_no_drive_and_may_be_retried() {
     let (server, host, client) = fake().await;
     *host.install_exit.lock().unwrap() = 22;
     let error = client.create(&request("start-1")).await.unwrap_err();
-    assert_eq!(error.kind(), CloudErrorKind::NotFound, "{error}");
+    assert_eq!(error.kind(), CloudErrorKind::Other, "{error}");
+    assert!(error.is_retryable(), "a download failure may pass: {error}");
     assert!(error.to_string().contains("no curl"), "{error}");
     assert!(server.state().drives.is_empty());
+}
+
+#[tokio::test]
+async fn an_install_without_a_release_is_a_missing_template() {
+    let (server, host, client) = fake().await;
+    server.state().releases.clear();
+    *host.install_exit.lock().unwrap() = 22;
+    let error = client.create(&request("start-1")).await.unwrap_err();
+    assert_eq!(error.kind(), CloudErrorKind::NotFound, "{error}");
+    assert!(!error.is_retryable(), "{error}");
+    assert!(server.state().drives.is_empty());
+}
+
+#[tokio::test]
+async fn a_mac_that_stops_during_a_resume_keeps_its_drive() {
+    let (server, _host, client) = fake().await;
+    let made = client.create(&request("start-1")).await.unwrap();
+    client.pause(&made.id).await.unwrap();
+    // NoMac stops the new Mac (spend cap, its own failure) before the
+    // first command: the drive is still there, so this is no lost machine.
+    server.push_override(
+        "POST /api/v1/mac/sessions/*/jobs",
+        super::fake_api::Reply::error(404, "session_not_found", "Session not found"),
+    );
+    let error = client.connect(&made.id, 1800).await.unwrap_err();
+    assert_ne!(error.kind(), CloudErrorKind::NotFound, "{error}");
+    assert!(error.is_retryable(), "{error}");
+    assert!(server.state().drive(&made.id).is_some());
 }
 
 #[tokio::test]
@@ -313,6 +342,18 @@ async fn list_reads_the_ids_from_drive_names_and_skips_other_drives() {
         ..mine
     };
     assert!(client.list(&paused_only).await.unwrap().is_empty());
+    // The backend's state lookup also names the agent, which a drive name
+    // cannot hold: the drive still matches, or a live machine reads as lost.
+    let lookup = ListInstances {
+        tags: BTreeMap::from([
+            (BACKEND_ID_TAG.into(), BACKEND.into()),
+            ("agentId".into(), "agent-1".into()),
+        ]),
+        states: vec![InstanceState::Running, InstanceState::Paused],
+    };
+    let found = client.list(&lookup).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, made.id);
 }
 
 #[tokio::test]
