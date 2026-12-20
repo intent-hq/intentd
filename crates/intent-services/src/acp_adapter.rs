@@ -2429,13 +2429,14 @@ exit 0
     /// and whose leader reports SIGTERM by touching
     /// `$INTENTD_FAKE_NPX_TERMINATED` before exiting — the marker lets a test
     /// act at a known point inside the reap (after the snapshot and the
-    /// group signal, before the sweep).
+    /// group signal, before the sweep). The trap goes in before the pidfile
+    /// write: the test may start the reap as soon as the pidfile exists.
     const ESCAPING_FAKE_NPX_SCRIPT: &str = r#"#!/bin/bash
 printf '%s\n' "$PWD" > "$INTENTD_FAKE_NPX_REPORT.tmp" && mv "$INTENTD_FAKE_NPX_REPORT.tmp" "$INTENTD_FAKE_NPX_REPORT"
 set -m
+trap ': > "$INTENTD_FAKE_NPX_TERMINATED"; exit 0' TERM
 sleep 300 &
 echo $! > "$INTENTD_FAKE_NPX_PIDFILE"
-trap ': > "$INTENTD_FAKE_NPX_TERMINATED"; exit 0' TERM
 wait
 "#;
 
@@ -2600,8 +2601,26 @@ wait
     /// has reparented to init), so cancellation must not discard it: the
     /// escaped grandchild must still die, and only then the launch dir go
     /// and the slot return.
+    ///
+    /// A stalled runner can keep the leader's TERM trap from running within
+    /// `TERM_GRACE`, so the SIGKILL wins and the reap finishes with no
+    /// marker. Such an attempt never reached the cancellation point: its
+    /// cleanup is still checked, and a fresh attempt is made.
     #[tokio::test]
     async fn cancelling_a_reap_midway_still_sweeps_the_escaped_descendant() {
+        const ATTEMPTS: usize = 5;
+        for attempt in 1..=ATTEMPTS {
+            if cancel_reap_midway_attempt(attempt).await {
+                return;
+            }
+        }
+        panic!("leader never reported SIGTERM before the reap's SIGKILL in {ATTEMPTS} attempts");
+    }
+
+    /// One attempt of the mid-reap cancellation regression. Returns `false`
+    /// when the reap finished before the leader reported SIGTERM (no
+    /// cancellation point reached; the cleanup is still asserted).
+    async fn cancel_reap_midway_attempt(attempt: usize) -> bool {
         let tmp = test_tempdir("intent-adapter-npx-cancel-reap-");
         let slots = Arc::new(AdapterSlots::new(1));
         let (adapter, npx_cwd, grandchild) =
@@ -2620,10 +2639,23 @@ wait
         let deadline = tokio::time::Instant::now()
             + intentd_test_support::test_timeout(Duration::from_secs(5));
         while !terminated.exists() {
+            if reaping.is_finished() && !terminated.exists() {
+                reaping.await.expect("reap task");
+                let deadline = tokio::time::Instant::now()
+                    + intentd_test_support::test_timeout(Duration::from_secs(10));
+                assert_tree_then_dir_and_slot_released(
+                    grandchild,
+                    &npx_cwd,
+                    &slots,
+                    deadline,
+                    &format!("attempt {attempt}: reap finished before the leader's TERM trap ran"),
+                )
+                .await;
+                return false;
+            }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "leader never reported SIGTERM (reap finished = {})",
-                reaping.is_finished()
+                "attempt {attempt}: leader never reported SIGTERM and the reap is still running"
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -2646,6 +2678,7 @@ wait
             &format!("reap cancelled mid-way (cancelled = {})", outcome.is_err()),
         )
         .await;
+        true
     }
 
     /// Cancellation regression (intent-hq/intent#5738 follow-up): before the
