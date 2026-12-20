@@ -196,6 +196,7 @@ async fn add(pool: &PgPool, tenants: &[String]) {
     }
 }
 
+#[track_caller]
 fn sigterm(server: &Server) {
     let status = Command::new("kill")
         .args(["-TERM", &server.child.id().to_string()])
@@ -277,6 +278,7 @@ fn intervals(instance: &str, log: &str) -> BTreeMap<String, Vec<Interval>> {
 /// The lease audit: across every server, no two serving intervals of one
 /// tenant overlap, and each later interval serves a newer lease epoch.
 /// The intervals it saw.
+#[track_caller]
 fn audit(servers: &[&Server]) -> BTreeMap<String, Vec<Interval>> {
     let mut all: BTreeMap<String, Vec<Interval>> = BTreeMap::new();
     for server in servers {
