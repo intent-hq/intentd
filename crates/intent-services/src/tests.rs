@@ -38,6 +38,7 @@ mod workspace_create_future_size;
 mod workspace_create_stack;
 pub(crate) mod workspace_delete;
 mod workspace_label;
+mod workspace_list_load;
 mod workspace_list_latency;
 mod workspace_plain_folder;
 mod workspace_plain_folder_events;
