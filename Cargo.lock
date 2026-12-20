@@ -2183,10 +2183,13 @@ dependencies = [
  "reqwest 0.12.28",
  "ring",
  "serde",
+ "serde_json",
  "sha2 0.11.0",
+ "sqlx",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "url",
  "uuid",
 ]

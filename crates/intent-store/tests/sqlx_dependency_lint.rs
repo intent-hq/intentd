@@ -6,7 +6,11 @@
 
 use intentd_test_support::source_lint::workspace_root;
 
-const ALLOWED: &[&str] = &["intent-store"];
+/// `intent-accounts` owns the cloud account database (`intent_accounts`), a
+/// separate Postgres-only database that is not a tenant store: it has no
+/// `SQLite` backend to keep swappable, and the desktop never links the crate
+/// (its `desktop_isolation` test guards that).
+const ALLOWED: &[&str] = &["intent-store", "intent-accounts"];
 
 fn normal_dependency_tables(manifest: &toml::Table) -> Vec<(&str, &toml::Table)> {
     let mut tables = Vec::new();

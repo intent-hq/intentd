@@ -13,9 +13,27 @@
 //! - [`ids`]: ULIDs, random secrets and their SHA-256 hashes (codes and
 //!   refresh tokens are only ever stored hashed).
 //!
-//! Identities are keyed by (provider, subject), never by email: a provider
-//! profile's [`ProviderProfile::subject`] is the provider's stable account
-//! id.
+//! With the `postgres` feature, [`AccountService`] runs the sign-in itself:
+//! the desktop opens the system browser at [`AccountService::start_sign_in`]'s
+//! provider redirect with a PKCE challenge and a loopback `redirect_uri`,
+//! the provider returns to [`AccountService::callback`], which redirects to
+//! the loopback with a one-time code, and the desktop trades that code and
+//! its PKCE verifier for a refresh token ([`AccountService::exchange_code`]).
+//!
+//! - **Identities** are keyed by (provider, subject), never by email. A new
+//!   identity whose verified email matches an existing user is refused with
+//!   [`AccountError::LinkRequired`]: the user signs in with the existing
+//!   provider and links the new one explicitly
+//!   ([`AccountService::start_link`]).
+//! - **Sessions**: a refresh token is 32 random bytes, stored only as its
+//!   SHA-256. Each refresh rotates it; presenting a rotated token again is
+//!   reuse and revokes the whole session ([`AccountError::RefreshReused`]).
+//!   30 days idle, 180 days absolute.
+//! - **Disabled users** cannot sign in, refresh, or use a session; disabling
+//!   revokes every session ([`AccountService::disable_user`]).
+//!
+//! Account calls other than the token endpoints authenticate with the
+//! session's current refresh token as a bearer, without rotating it.
 //!
 //! Server-only: the desktop `intentd` never links this crate (the
 //! `desktop_isolation` test guards that).
@@ -26,9 +44,34 @@ pub mod ids;
 pub mod pkce;
 pub mod provider;
 
+#[cfg(feature = "postgres")]
+pub mod service;
+#[cfg(feature = "postgres")]
+mod store;
+
 pub use config::{AccountsConfig, Clock, ManualClock, SystemClock};
 pub use error::{AccountError, Result};
 pub use provider::{
     AuthorizeRequest, BoxFuture, GithubClient, GithubEndpoints, GoogleClient, GoogleEndpoints,
     OAuthApp, Provider, ProviderClient, ProviderProfile,
 };
+#[cfg(feature = "postgres")]
+pub use service::{
+    AccountService, CallbackParams, Exchange, IdentityView, StartRequest, TokenGrant, UserProfile,
+};
+
+/// The account database migrations.
+#[cfg(feature = "postgres")]
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+/// Runs the account database migrations.
+///
+/// # Errors
+/// When a migration fails.
+#[cfg(feature = "postgres")]
+pub async fn migrate(pool: &sqlx::PgPool) -> Result<()> {
+    MIGRATOR
+        .run(pool)
+        .await
+        .map_err(|e| AccountError::Internal(format!("migrate: {e}")))
+}

@@ -12,15 +12,24 @@ publish = false
 [package.metadata.dist]
 dist = false
 
+# The account store and service need `--features postgres`. Off by default,
+# so workspace builds (`make check`, `make test`) never unify sqlx's Postgres
+# driver into the other crates or desktop `intentd`.
+[features]
+postgres = ["sqlx/postgres"]
+
 [dependencies]
 base64 = { workspace = true }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde"] }
 reqwest = { workspace = true }
 ring = "0.17"
 serde = { workspace = true }
+serde_json = { workspace = true }
 sha2 = "0.11"
+sqlx = { workspace = true }
 subtle = "2"
 thiserror = { workspace = true }
+tracing = { workspace = true }
 url = "2.5"
 uuid = { workspace = true }
 

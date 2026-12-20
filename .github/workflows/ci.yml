@@ -3393,6 +3393,10 @@ jobs:
       # spawns it alongside two `intentd-server` binaries.
       - name: Router tests
         run: cargo nextest run -p intentd-router --features postgres
+      # The cloud account API (crates/intent-accounts, never shipped): sign-in
+      # and sessions against a throwaway account database each.
+      - name: Account API tests
+        run: cargo nextest run -p intent-accounts --features postgres
       # The orchestrator binary (crates/intentd-server, never shipped)
       # builds only with its `postgres` feature: tests, two real tenants in
       # one process among them.
@@ -3477,6 +3481,8 @@ jobs:
         run: ./scripts/ci-lld-retry.sh cargo clippy -p intentd-server --features postgres --all-targets --no-deps -- -D warnings
       - name: Clippy (router, postgres feature)
         run: ./scripts/ci-lld-retry.sh cargo clippy -p intentd-router --features postgres --all-targets --no-deps -- -D warnings
+      - name: Clippy (account API, postgres feature)
+        run: ./scripts/ci-lld-retry.sh cargo clippy -p intent-accounts --features postgres --all-targets --no-deps -- -D warnings
       - name: Save prebuilt Cargo dependencies
         shell: bash
         env:
