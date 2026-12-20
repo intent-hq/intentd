@@ -130,6 +130,14 @@ async fn the_documented_grants_are_enough_to_provision() {
         "UPDATE tenant_placement SET status = 'active'",
         "DELETE FROM tenant_writer",
         "SELECT id FROM principal",
+        // It sets only the keys (and the kind) on a new row: no preset
+        // state, sequence, status or holder hint that a later provision
+        // would keep.
+        "INSERT INTO tenant_writer (tenant_id, state) VALUES ('tplanted00001', 'closed')",
+        "INSERT INTO tenant_placement (tenant, kind, holder_hint) \
+         VALUES ('tplanted00002', 'cloud', 'srv-x')",
+        "INSERT INTO tenant_placement (tenant, kind, status) \
+         VALUES ('tplanted00003', 'cloud', 'suspended')",
     ] {
         let answer = sqlx::raw_sql(refused).execute(&narrow).await;
         assert!(answer.is_err(), "the provisioner role ran {refused}");

@@ -242,9 +242,9 @@ const UNLOCKED_TABLE_WRITES: &[(&str, &str, &str, &str)] = &[
         "provision.rs",
         "provision_tenant",
         "tenant_writer",
-        "the account API seeds a new tenant's lock row before any process holds the tenant: \
-         INSERT ... ON CONFLICT (tenant_id) DO NOTHING, the same statement lock_tenant_writer \
-         runs, so it never changes a row that exists",
+        "the account API seeds a new tenant's lock row, possibly after a dynamic server already \
+         claimed the tenant and seeded it: INSERT ... ON CONFLICT (tenant_id) DO NOTHING, the \
+         same statement lock_tenant_writer runs, so it never changes a row that exists",
     ),
     (
         "tenant_tls_cert.rs",
