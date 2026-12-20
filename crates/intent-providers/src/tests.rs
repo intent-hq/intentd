@@ -15,7 +15,6 @@ fn registry_first_provider_and_lookups() {
             "auggie",
             "claude-code",
             "codex",
-            "cortex",
             "opencode",
             "unsloth",
             "pi",
@@ -205,9 +204,7 @@ fn registry_field_parity() {
     // (defensive), and antigravity (`agy <= 1.5.25` evicts oversized eager
     // MCP tools exceeding its customization token budget, dropping the
     // ~104 KB pre-3.10 `workspace_api` schema; `agy 1.5.26+` defaults client
-    // MCP servers to lazy loading). Cortex also defers ALL MCP tools to a
-    // names-only reminder, but it has no MCP delivery channel yet, so
-    // flagging it is deferred to intent-hq/monorepo#3303. Evidence per entry
+    // MCP servers to lazy loading). Evidence per entry
     // lives in config.rs. Every other provider keeps the full tool
     // description byte-identical to before.
     let flagged = ["claude-code", "droid", "grok", "antigravity"];
@@ -233,13 +230,6 @@ fn registry_field_parity() {
 
     let codex = find_provider("codex").unwrap();
     assert_eq!(codex.auth_check_args, Some(&["login", "status"][..]));
-
-    let cortex = find_provider("cortex").unwrap();
-    assert_eq!(cortex.command, "cortex-acp");
-    // Hidden by default: cortex gates on INTENTD_ENABLE_CORTEX (env-var
-    // escape hatch — a feature code would be unconditionally gated).
-    assert_eq!(cortex.requires_env_var, Some("INTENTD_ENABLE_CORTEX"));
-    assert_eq!(cortex.requires_feature_code, None);
 
     let oc = find_provider("opencode").unwrap();
     assert_eq!(oc.base_args, &["acp"]);
@@ -315,27 +305,30 @@ fn registry_field_parity() {
     assert_eq!(unsloth.auth_check_args, None);
 }
 
-/// cortex and droid are hidden by default: gated off when their enable env
-/// vars are absent, un-gated when set. Both sides exercised via the
-/// injectable env probe — never by mutating the process environment.
+/// droid is hidden by default: gated off when its enable env var is absent,
+/// un-gated when set. Both sides exercised via the injectable env probe —
+/// never by mutating the process environment.
 #[test]
-fn cortex_and_droid_gate_on_enable_env_vars() {
-    for (id, var) in [
-        ("cortex", "INTENTD_ENABLE_CORTEX"),
-        ("droid", "INTENTD_ENABLE_DROID"),
-    ] {
-        let cfg = find_provider(id).unwrap();
-        let reason = gated_reason_with_env(cfg, &|_| false).expect("gated when env var unset");
-        assert!(
-            reason.contains(var),
-            "{id} gate names its env var: {reason}"
-        );
-        assert_eq!(
-            gated_reason_with_env(cfg, &|v| v == var),
-            None,
-            "{id} is un-gated when {var} is set"
-        );
-    }
+fn droid_gates_on_enable_env_var() {
+    let var = "INTENTD_ENABLE_DROID";
+    let cfg = find_provider("droid").unwrap();
+    let reason = gated_reason_with_env(cfg, &|_| false).expect("gated when env var unset");
+    assert!(
+        reason.contains(var),
+        "droid gate names its env var: {reason}"
+    );
+    assert_eq!(
+        gated_reason_with_env(cfg, &|v| v == var),
+        None,
+        "droid is un-gated when {var} is set"
+    );
+}
+
+/// intent#3303: the removed `cortex` provider is no longer registered.
+#[test]
+fn cortex_is_not_registered() {
+    assert!(find_provider("cortex").is_none());
+    assert!(find_provider_or_legacy_alias("cortex").is_none());
 }
 
 /// Exactly claude-code, codex, droid, and grok consume MCP servers from the
@@ -612,19 +605,11 @@ fn arg_assembly_comma_joined_dedupes_and_skips_empty() {
 #[test]
 fn arg_assembly_skips_remove_tool_for_providers_without_support() {
     // Providers with `remove_tool_flag = None` silently drop the input — we
-    // never pass an unknown flag to claude/codex/cortex/grok/opencode/pi/mock.
+    // never pass an unknown flag to claude/codex/grok/opencode/pi/mock.
     // grok is deliberately unset: its `--disallowed-tools` flag is
     // headless-mode only and clap-rejected on `agent stdio` (see the grok
     // registry entry).
-    for id in [
-        "claude-code",
-        "codex",
-        "cortex",
-        "grok",
-        "opencode",
-        "pi",
-        "mock",
-    ] {
+    for id in ["claude-code", "codex", "grok", "opencode", "pi", "mock"] {
         let provider = find_provider(id).unwrap();
         assert!(
             provider.remove_tool_flag.is_none(),
@@ -686,7 +671,6 @@ fn provider_runtimes() {
     assert_eq!(runtime("opencode"), ProviderRuntime::Node);
     assert_eq!(runtime("unsloth"), ProviderRuntime::Node);
     assert_eq!(runtime("mock"), ProviderRuntime::Node);
-    assert_eq!(runtime("cortex"), ProviderRuntime::Electron);
     assert_eq!(runtime("codex"), ProviderRuntime::Node);
     assert_eq!(runtime("droid"), ProviderRuntime::Native);
     assert_eq!(runtime("grok"), ProviderRuntime::Native);
@@ -694,12 +678,6 @@ fn provider_runtimes() {
 
 #[test]
 fn env_assembly_quirks() {
-    let cortex = build_provider_env(find_provider("cortex").unwrap(), None, None, None);
-    assert_eq!(
-        cortex.get("ELECTRON_RUN_AS_NODE").map(String::as_str),
-        Some("1")
-    );
-
     let opencode = find_provider("opencode").unwrap();
     // With model: permission.task=deny is merged with the model key.
     let oc_with_model = build_provider_env(opencode, Some("claude-sonnet-4"), None, None);
@@ -873,7 +851,7 @@ fn codex_initial_mode_defaults_to_full_access_without_replacing_explicit_values(
     }
 }
 
-/// STAB-50: `NODE_OPTIONS` heap-cap injection for V8-runtime (Node/Electron)
+/// STAB-50: `NODE_OPTIONS` heap-cap injection for V8-runtime (Node)
 /// providers. All scenarios run inside one test fn because they mutate
 /// process-global env vars — parallel test threads must not race on
 /// `NODE_OPTIONS` / the override seam.
@@ -916,7 +894,7 @@ fn v8_runtime_node_options_heap_cap() {
     std::env::remove_var("NODE_OPTIONS");
     std::env::remove_var("INTENTD_ACP_NODE_MAX_OLD_SPACE_MB");
 
-    // Default cap is 8192 for every Node/Electron provider.
+    // Default cap is 8192 for every Node provider.
     assert_eq!(args::max_old_space_mb(None), 8192);
     for id in [
         "auggie",
@@ -924,7 +902,6 @@ fn v8_runtime_node_options_heap_cap() {
         "codex",
         "opencode",
         "unsloth",
-        "cortex",
         "mock",
     ] {
         assert_eq!(
@@ -981,7 +958,6 @@ fn v8_runtime_node_options_heap_cap() {
         "codex",
         "opencode",
         "unsloth",
-        "cortex",
         "mock",
     ] {
         assert_eq!(
@@ -1024,7 +1000,6 @@ fn v8_runtime_node_options_heap_cap() {
         "codex",
         "opencode",
         "unsloth",
-        "cortex",
         "mock",
     ] {
         assert_eq!(
@@ -1049,7 +1024,6 @@ fn v8_runtime_node_options_heap_cap() {
         "codex",
         "opencode",
         "unsloth",
-        "cortex",
         "mock",
     ] {
         assert_eq!(
@@ -1067,7 +1041,6 @@ fn v8_runtime_node_options_heap_cap() {
         "codex",
         "opencode",
         "unsloth",
-        "cortex",
         "mock",
     ] {
         assert!(
@@ -1177,7 +1150,6 @@ fn disableable_and_always_enabled_partition_registry() {
             "auggie",
             "claude-code",
             "codex",
-            "cortex",
             "opencode",
             "unsloth",
             "pi",
@@ -1227,7 +1199,7 @@ fn auth_error_pattern_matching_is_case_insensitive_across_patterns() {
         "Authentication required"
     ));
     // Providers without patterns never match, regardless of message content.
-    assert!(!is_provider_authentication_error("cortex", "auggie login"));
+    assert!(!is_provider_authentication_error("mock", "auggie login"));
 }
 
 #[test]
@@ -1298,10 +1270,6 @@ fn injection_mechanism_registry() {
     assert_eq!(
         find_provider("opencode").unwrap().injection_mechanism,
         EnvConfig
-    );
-    assert_eq!(
-        find_provider("cortex").unwrap().injection_mechanism,
-        FirstTurnPrepend
     );
     assert_eq!(
         find_provider("grok").unwrap().injection_mechanism,

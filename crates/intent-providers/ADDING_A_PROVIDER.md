@@ -37,8 +37,7 @@ needs. Fields that matter most:
   (`providers.paths`), session `provider` fields, per-provider match arms.
 - **`command` / `base_args`** — the CLI and its ACP-mode args (e.g. opencode: `["acp"]`,
   droid: `["exec", "--output-format", "acp"]`, grok: `["agent", "stdio"]`).
-- **`runtime`** (`ProviderRuntime`) — `Node`, `Electron`, or `Native`. Anything V8-backed
-  (`Node`/`Electron`) gets `NODE_OPTIONS=--max-old-space-size=<MB>` injected by
+- **`runtime`** (`ProviderRuntime`) — `Node` or `Native`. A V8-backed `Node` provider gets `NODE_OPTIONS=--max-old-space-size=<MB>` injected by
   `build_provider_env` (`crates/intent-providers/src/args.rs`) to raise the ~1.7 GB V8
   default old-space cap that OOM-killed long coordinator sessions (STAB-50). The cap
   resolves as an inherited `NODE_OPTIONS` that already contains `--max-old-space-size`
@@ -150,7 +149,7 @@ intentd assembles one effective system prompt per agent (`assemble_system_prompt
 | `RulesFileFlag` | auggie (`--rules`), droid (`--append-system-prompt-file`) | `create_agent` writes a temp rules file; `build_provider_args` (`crates/intent-providers/src/args.rs`) appends `rules_flag` + path, gated on `supports_rules_file`. |
 | `SessionMeta` | claude-code (system prompt), antigravity (system prompt + eager MCP servers), codex (session title only) | `build_session_meta` (`crates/intent-services/src/agent_session.rs`) builds a provider-shaped `_meta`: claude-code `{ "claudeCode": { "options": { "disallowedTools": ["Task"] } }, "systemPrompt": "<prompt>" }` (a string `systemPrompt` fully replaces the claude_code preset prompt — at adapter 0.66.0 the string is passed to the SDK as-is and treated as a custom prompt, so the model sees only our assembled instructions), sent on `session/new` **and** `session/load` (and the recreate path); antigravity `{ "antigravity": { "eagerMcpServers": ["workspace-mcp"], "systemPrompt"?: { "append": "<prompt>" } } }` (`eagerMcpServers` on `session/new` and `session/load`, `systemPrompt.append` on `session/new` only); codex `{ "sessionTitle": "<agent name>" }`, sent on `session/new` only (create + recreate; never on `session/load` — monorepo#3151), while its system prompt still travels via `FirstTurnPrepend` below. Carried by `session::new_session` / `load_session` (`crates/intent-acp/src/session.rs`). |
 | `EnvConfig` | opencode | `build_provider_env` (`crates/intent-providers/src/args.rs`) emits `OPENCODE_CONFIG_CONTENT` with an `instructions: [<rules file path>]` key (plus `model`, `permission`, `mcp` — see §3b and §6). |
-| `FirstTurnPrepend` | codex (the pinned codex-acp adapter ignores `_meta.developerInstructions`, #479), cortex, pi, grok (fallback), cursor, plus the e2e-only `mock` provider | `arm_first_turn_prepend` / `build_first_turn_prepend` (`crates/intent-services/src/agent_manager.rs`): the persisted prompt is prepended as a `<system>` block on the first turn of a *fresh* session only (never on a `session/load` resume, which retained context). |
+| `FirstTurnPrepend` | codex (the pinned codex-acp adapter ignores `_meta.developerInstructions`, #479), pi, grok (fallback), cursor, plus the e2e-only `mock` provider | `arm_first_turn_prepend` / `build_first_turn_prepend` (`crates/intent-services/src/agent_manager.rs`): the persisted prompt is prepended as a `<system>` block on the first turn of a *fresh* session only (never on a `session/load` resume, which retained context). |
 | `None` | — | Provider gets no system prompt. Avoid if at all possible. |
 
 Add a new mechanism only if the provider genuinely supports none of these; prefer reusing
@@ -406,7 +405,7 @@ Then, in a fresh workspace, spawn an agent on the new provider and verify:
   conventions (e.g. opencode's prefixed `workspace-mcp_workspace_api`) are not listed;
   extend it when tightening restrictions for prefix-style providers.
 - **No workspace-MCP delivery = no workspace tools** — a provider with none of the three
-  §3 paths (today: cortex) spawns fine but gets no workspace tools, which also
+  §3 paths spawns fine but gets no workspace tools, which also
   means no naming nudge can succeed. Prefer wiring §3c if the provider accepts
   `session/new` `mcpServers`.
 

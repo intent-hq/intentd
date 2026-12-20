@@ -346,9 +346,7 @@ async fn host_detection_services_over_wss() {
     // host.toolAvailability (default set) ⇒ { tools: { <name>: { available } } }.
     let tools = wss_rpc(&mut ws, 5, "host.toolAvailability", json!({})).await;
     let map = tools["tools"].as_object().expect("tools object");
-    for name in [
-        "claude", "codex", "cortex", "opencode", "grok", "git", "code",
-    ] {
+    for name in ["claude", "codex", "opencode", "grok", "git", "code"] {
         assert!(
             map.contains_key(name),
             "default set includes {name}: {tools}"
@@ -477,11 +475,10 @@ async fn host_app_detection_services_over_wss() {
     }
 }
 
-/// Registered providers `host.providerAuthStatus` does not report: cortex
-/// (no auth probe is implemented for its adapter), unsloth (rides opencode's
+/// Registered providers `host.providerAuthStatus` does not report: unsloth (rides opencode's
 /// binary and sign-in, `primary_binary_provider_id`) and mock (the scripted
 /// test agent, nothing to sign in to).
-const NOT_AUTH_PROBED: &[&str] = &["cortex", "unsloth", "mock"];
+const NOT_AUTH_PROBED: &[&str] = &["unsloth", "mock"];
 
 /// host.providerAuthStatus over the real WSS wire: full sweep, scoped call,
 /// and the unknown-provider invalid-params error (PROTOCOL §9).
@@ -1862,10 +1859,10 @@ async fn host_provider_discovery_over_wss() {
         );
     }
     // Env-var gated rows (the daemon env above sets none of the enable
-    // vars): mock (MOCK_AGENT_SCRIPT_PATH), cortex (INTENTD_ENABLE_CORTEX),
-    // and droid (INTENTD_ENABLE_DROID) report gatedOff and skip binary
+    // vars): mock (MOCK_AGENT_SCRIPT_PATH) and droid (INTENTD_ENABLE_DROID)
+    // report gatedOff and skip binary
     // probing entirely (installed: false, no resolvedPath).
-    for id in ["mock", "cortex", "droid"] {
+    for id in ["mock", "droid"] {
         let row = providers
             .iter()
             .find(|p| p["id"] == id)

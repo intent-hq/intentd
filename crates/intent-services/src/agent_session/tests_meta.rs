@@ -241,15 +241,6 @@ fn opencode_gets_no_meta() {
 }
 
 #[test]
-fn cortex_gets_no_meta() {
-    let meta = build_session_meta("cortex", Some("Test prompt"), Some("Builder"), false);
-    assert!(
-        meta.is_none(),
-        "cortex uses first-turn prepend fallback, not _meta"
-    );
-}
-
-#[test]
 fn antigravity_sets_eager_mcp_servers_and_appends_prompt_on_session_new_only() {
     let meta = build_session_meta(
         "antigravity",

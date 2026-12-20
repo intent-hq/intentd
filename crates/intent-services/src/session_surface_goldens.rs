@@ -52,13 +52,6 @@ const FROZEN_SURFACES: &[(&str, usize, &str, usize, &str)] = &[
         "3be56f884e8dc53da498b2102df92fee20ff338d483dc0aa58775d975abe7260",
     ),
     (
-        "cortex",
-        496_956,
-        "7da013fbe2bb3a681ab3dbdad798851c1d54563d24fdfbe2ada8fd0ea2fbc30c",
-        128_974,
-        "3be56f884e8dc53da498b2102df92fee20ff338d483dc0aa58775d975abe7260",
-    ),
-    (
         "opencode",
         496_956,
         "7da013fbe2bb3a681ab3dbdad798851c1d54563d24fdfbe2ada8fd0ea2fbc30c",
@@ -305,13 +298,6 @@ const V3_10_WORKSPACE_API: &[(&str, usize, &str, usize, &str)] = &[
     ),
     (
         "codex",
-        56_040,
-        "8eac2a8c6c092b508329d7da377ebd9b291211e43da38f825b026a97c4af72a9",
-        12,
-        "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
-    ),
-    (
-        "cortex",
         56_040,
         "8eac2a8c6c092b508329d7da377ebd9b291211e43da38f825b026a97c4af72a9",
         12,

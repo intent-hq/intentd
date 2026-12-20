@@ -33,7 +33,7 @@ fn build_providers_catalog_with_env(env_has: &dyn Fn(&str) -> bool) -> Value {
 /// Whether a provider passes the daemon-side visibility gate. Derived from
 /// [`intent_providers::gated_reason_with_env`] — the single env-var/
 /// feature-code gate shared with discovery's `gatedOff` and the
-/// `models.list` cortex/droid sources — so the surfaces can never drift.
+/// `models.list` droid source — so the surfaces can never drift.
 fn provider_visible(p: &intent_providers::ProviderConfig, env_has: &dyn Fn(&str) -> bool) -> bool {
     intent_providers::gated_reason_with_env(p, env_has).is_none()
 }
@@ -225,7 +225,6 @@ mod tests {
         assert_eq!(by_id("auggie"), "Auggie");
         assert_eq!(by_id("claude-code"), "Claude Code");
         assert_eq!(by_id("codex"), "Codex");
-        assert_eq!(by_id("cortex"), "Cortex");
         assert_eq!(by_id("opencode"), "OpenCode");
         assert_eq!(by_id("unsloth"), "Unsloth");
         assert_eq!(by_id("pi"), "Pi");
@@ -348,8 +347,7 @@ mod tests {
     fn feature_code_gate_always_hides_and_passes_raw_field_through() {
         // The daemon stores no feature-code enablement, so a configured code
         // always gates (default-deny). No registry provider carries a feature
-        // code today (cortex was un-gated, monorepo#1902), so the mechanism
-        // is covered with a synthetic config.
+        // code today, so the mechanism is covered with a synthetic config.
         let synthetic = intent_providers::ProviderConfig {
             requires_feature_code: Some("test-code"),
             ..*intent_providers::find_provider("auggie").unwrap()
@@ -359,26 +357,22 @@ mod tests {
         assert_eq!(r["requiresFeatureCode"], "test-code");
     }
 
-    /// cortex and droid are hidden by default: `visible: false` with the
-    /// raw `requiresEnvVar` passed through when the enable vars are unset,
-    /// and visible again when each var is present.
+    /// droid is hidden by default: `visible: false` with the raw
+    /// `requiresEnvVar` passed through when the enable var is unset, and
+    /// visible again when it is present.
     #[test]
-    fn cortex_and_droid_are_gated_by_default_and_visible_when_enabled() {
+    fn droid_is_gated_by_default_and_visible_when_enabled() {
+        let var = "INTENTD_ENABLE_DROID";
         let v = catalog(&|_| false);
-        for (id, var) in [
-            ("cortex", "INTENTD_ENABLE_CORTEX"),
-            ("droid", "INTENTD_ENABLE_DROID"),
-        ] {
-            let p = row(&v, id);
-            assert_eq!(p["visible"], false, "{id} hidden by default");
-            assert_eq!(p["requiresEnvVar"], var);
-            assert!(p.get("requiresFeatureCode").is_none());
+        let p = row(&v, "droid");
+        assert_eq!(p["visible"], false, "droid hidden by default");
+        assert_eq!(p["requiresEnvVar"], var);
+        assert!(p.get("requiresFeatureCode").is_none());
 
-            let enabled = catalog(&|v| v == var);
-            let p = row(&enabled, id);
-            assert_eq!(p["visible"], true, "{id} visible when {var} is set");
-            assert_eq!(p["requiresEnvVar"], var, "raw field still passed through");
-        }
+        let enabled = catalog(&|v| v == var);
+        let p = row(&enabled, "droid");
+        assert_eq!(p["visible"], true, "droid visible when {var} is set");
+        assert_eq!(p["requiresEnvVar"], var, "raw field still passed through");
     }
 
     #[test]

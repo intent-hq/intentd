@@ -144,15 +144,13 @@ pub const AUGGIE_CLI_MIN_VERSION: &str = "0.7.0";
 pub const AUGGIE_CLI_REQUIREMENT: &str = "auggie 0.7.0+";
 
 /// The runtime a provider's subprocess executes on. Drives runtime-specific
-/// env assembly — V8-backed runtimes (`Node`, `Electron`) get a
+/// env assembly — the V8-backed `Node` runtime gets a
 /// `--max-old-space-size` heap cap injected via `NODE_OPTIONS` (STAB-50);
 /// `Native` binaries are left untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderRuntime {
     /// Plain Node.js subprocess (V8).
     Node,
-    /// Electron binary run with `ELECTRON_RUN_AS_NODE=1` (still V8).
-    Electron,
     /// Natively-compiled binary — not V8, no `NODE_OPTIONS` handling.
     Native,
 }
@@ -167,7 +165,7 @@ pub enum InjectionMechanism {
     SessionMeta,
     /// Environment variable config (opencode: `OPENCODE_CONFIG_CONTENT` with `instructions`).
     EnvConfig,
-    /// First-turn prepend in a `<system>` block (codex, cortex, pi, grok, mock — fallback).
+    /// First-turn prepend in a `<system>` block (codex, pi, grok, mock — fallback).
     FirstTurnPrepend,
     /// No injection mechanism (provider doesn't support system prompts).
     None,
@@ -769,30 +767,6 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         }),
         home_dirs: &[".codex"],
         ..ProviderConfig::empty("codex", "OpenAI Codex", "codex-acp")
-    },
-    ProviderConfig {
-        // Electron binary run with `ELECTRON_RUN_AS_NODE=1` — still V8, so it
-        // gets the NODE_OPTIONS heap cap like plain Node providers (STAB-50).
-        runtime: ProviderRuntime::Electron,
-        can_be_disabled: true,
-        injection_mechanism: InjectionMechanism::FirstTurnPrepend,
-        // Hidden by default (not yet well-tested); set INTENTD_ENABLE_CORTEX
-        // in the daemon environment to re-enable (same mechanism as mock's
-        // MOCK_AGENT_SCRIPT_PATH gate).
-        requires_env_var: Some("INTENTD_ENABLE_CORTEX"),
-        short_name: "Cortex",
-        // Cortex defers ALL MCP tools by default (`settings.toolSearch !==
-        // false` — default ON): a names-only reminder ("Schemas are NOT
-        // loaded in your context") replaces description text unless the
-        // model calls `tool_search`. However, this entry has NO MCP delivery
-        // channel yet (no `supports_mcp_config` / `supports_session_mcp_servers`
-        // / env config / pi extension), so the workspace bridge never reaches
-        // cortex sessions — flipping `truncates_tool_descriptions` here would
-        // inject the full ws.* reference for tools cortex cannot call. Flip it
-        // together with bridge delivery: intent-hq/monorepo#3303.
-        // Snowflake connections (credentials) and Cortex settings.
-        home_dirs: &[".snowflake"],
-        ..ProviderConfig::empty("cortex", "Snowflake Cortex", "cortex-acp")
     },
     ProviderConfig {
         runtime: ProviderRuntime::Node,

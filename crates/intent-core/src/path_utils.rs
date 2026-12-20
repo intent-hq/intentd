@@ -89,15 +89,8 @@ const CREDENTIAL_ENV_EXACT: &[&str] = &[
 /// Credential env vars captured by name prefix. See the inclusion criterion
 /// on [`CREDENTIAL_ENV_EXACT`].
 #[cfg(unix)]
-const CREDENTIAL_ENV_PREFIXES: &[&str] = &[
-    "AUGGIE_",
-    "OPENCODE_",
-    "DROID_",
-    "CORTEX_",
-    "GROK_",
-    "PI_",
-    "DSH_",
-];
+const CREDENTIAL_ENV_PREFIXES: &[&str] =
+    &["AUGGIE_", "OPENCODE_", "DROID_", "GROK_", "PI_", "DSH_"];
 
 /// Whether an env var name is on the credential allow-list.
 #[cfg(unix)]
@@ -1380,7 +1373,7 @@ mod tests {
         assert!(is_credential_env_allow_listed("XAI_API_KEY"));
         assert!(is_credential_env_allow_listed("AUGGIE_API_TOKEN"));
         assert!(is_credential_env_allow_listed("CLAUDE_CODE_OAUTH_TOKEN"));
-        assert!(is_credential_env_allow_listed("CORTEX_ANY_SUFFIX"));
+        assert!(!is_credential_env_allow_listed("CORTEX_ANY_SUFFIX"));
         assert!(is_credential_env_allow_listed("GROK_API_KEY"));
         assert!(is_credential_env_allow_listed("PI_API_KEY"));
         // Prefix requires the trailing underscore

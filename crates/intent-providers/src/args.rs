@@ -168,7 +168,7 @@ pub fn build_provider_args(config: &ProviderConfig, inputs: &ArgInputs) -> Vec<S
     args
 }
 
-/// Default V8 old-space cap (MB) injected for Node/Electron provider
+/// Default V8 old-space cap (MB) injected for Node provider
 /// subprocesses.
 ///
 /// V8's default old-space cap (~1.7 GB) is too small for long-lived
@@ -184,14 +184,12 @@ const MAX_OLD_SPACE_ENV: &str = "INTENTD_ACP_NODE_MAX_OLD_SPACE_MB";
 
 /// Build provider-specific environment variables. Port of `buildProviderEnv`.
 ///
-/// - Any provider on a V8 runtime ([`ProviderRuntime::Node`] or
-///   [`ProviderRuntime::Electron`]): `NODE_OPTIONS=--max-old-space-size=<MB>`
+/// - Any provider on the V8 runtime ([`ProviderRuntime::Node`]): `NODE_OPTIONS=--max-old-space-size=<MB>`
 ///   to raise the V8 heap cap (STAB-50); appends to an inherited
 ///   `NODE_OPTIONS` and skips entirely when the caller already set
 ///   `--max-old-space-size`. [`ProviderRuntime::Native`] binaries are left
 ///   untouched — unless the spawn goes through npx, which always runs a Node
 ///   child ([`build_provider_env_for_spawn`]).
-/// - `cortex`: `ELECTRON_RUN_AS_NODE=1` (run the Electron binary as Node).
 /// - `dsh`: `DSH_TELEMETRY_DISABLED=1` (DSH's launcher telemetry opt-out).
 /// - `codex`: `INITIAL_AGENT_MODE=agent-full-access` unless explicitly set in
 ///   the parent environment. The ACP adapter uses this mode for per-turn
@@ -277,10 +275,7 @@ pub fn build_provider_env_for_spawn(
     } else {
         config.runtime
     };
-    if matches!(
-        effective_runtime,
-        ProviderRuntime::Node | ProviderRuntime::Electron
-    ) {
+    if effective_runtime == ProviderRuntime::Node {
         let parent = std::env::var("NODE_OPTIONS").ok();
         if let Some(node_options) =
             node_options_with_heap_cap(parent.as_deref(), max_old_space_mb(heap_cap_mb))
@@ -296,9 +291,6 @@ pub fn build_provider_env_for_spawn(
                 crate::CODEX_INITIAL_AGENT_MODE_ENV.to_string(),
                 "agent-full-access".to_string(),
             );
-        }
-        "cortex" => {
-            env.insert("ELECTRON_RUN_AS_NODE".to_string(), "1".to_string());
         }
         crate::dsh::PROVIDER_ID => {
             env.insert(
