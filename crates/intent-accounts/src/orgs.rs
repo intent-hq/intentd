@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Row as _};
 
 use crate::error::{AccountError, Result};
+use crate::revocations::{self, Scope};
 use crate::service::{AccountService, Session};
 use crate::{ids, store};
 
@@ -458,7 +459,10 @@ impl AccountService {
             .execute(&mut *tx)
             .await?;
         bump_org_tenants(&mut tx, org_id).await?;
+        revocations::record_org_tenants(&mut tx, self.clock(), org_id, user_id, "org-role-changed")
+            .await?;
         tx.commit().await?;
+        self.outbox_written_now();
         Ok(())
     }
 
@@ -505,7 +509,16 @@ impl AccountService {
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
+        revocations::record_org_tenants(
+            &mut tx,
+            self.clock(),
+            org_id,
+            user_id,
+            "org-member-removed",
+        )
+        .await?;
         tx.commit().await?;
+        self.outbox_written_now();
         Ok(())
     }
 
@@ -654,7 +667,13 @@ impl AccountService {
         .bind(tenant_id)
         .execute(&mut *tx)
         .await?;
+        let scope = Scope {
+            tenant: Some(tenant_id),
+            ..Scope::default()
+        };
+        revocations::record(&mut tx, self.clock(), scope, "tenant-suspended").await?;
         tx.commit().await?;
+        self.outbox_written_now();
         Ok(())
     }
 
@@ -702,28 +721,41 @@ impl AccountService {
             .await?
             .ok_or(AccountError::NotFound)?;
         let generation = access.generation + 1;
-        let changed = sqlx::query(
+        // `inserted` is false for a role change of an existing member
+        // (`xmax` is set on an updated row); no row comes back when the role
+        // was already this one.
+        let written: Option<bool> = sqlx::query_scalar(
             "INSERT INTO tenant_member (tenant_id, user_id, role, generation, added_at) \
              VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant_id, user_id) DO UPDATE \
              SET role = EXCLUDED.role, generation = EXCLUDED.generation \
-             WHERE tenant_member.role <> EXCLUDED.role",
+             WHERE tenant_member.role <> EXCLUDED.role \
+             RETURNING (xmax = 0) AS inserted",
         )
         .bind(tenant_id)
         .bind(user_id)
         .bind(tenant_role_str(role))
         .bind(generation)
         .bind(now)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if changed == 1 {
-            sqlx::query("UPDATE tenant SET member_generation = $2 WHERE id = $1")
-                .bind(tenant_id)
-                .bind(generation)
-                .execute(&mut *tx)
-                .await?;
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(inserted) = written else {
+            return Ok(());
+        };
+        sqlx::query("UPDATE tenant SET member_generation = $2 WHERE id = $1")
+            .bind(tenant_id)
+            .bind(generation)
+            .execute(&mut *tx)
+            .await?;
+        if !inserted {
+            let scope = Scope {
+                user: Some(user_id),
+                tenant: Some(tenant_id),
+                sid: None,
+            };
+            revocations::record(&mut tx, self.clock(), scope, "tenant-role-changed").await?;
         }
         tx.commit().await?;
+        self.outbox_written_now();
         Ok(())
     }
 
@@ -762,7 +794,14 @@ impl AccountService {
             .bind(tenant_id)
             .execute(&mut *tx)
             .await?;
+        let scope = Scope {
+            user: Some(user_id),
+            tenant: Some(tenant_id),
+            sid: None,
+        };
+        revocations::record(&mut tx, self.clock(), scope, "tenant-member-removed").await?;
         tx.commit().await?;
+        self.outbox_written_now();
         Ok(())
     }
 

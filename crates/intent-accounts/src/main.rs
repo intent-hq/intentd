@@ -9,13 +9,16 @@
 //!
 //! Settings come from the environment; see `intent_accounts::env`. `serve`
 //! creates the first signing key if there is none, then runs a key
-//! rotation step every five minutes.
+//! rotation step every five minutes. With `INTENTD_ACCOUNTS_NATS_URL` set it
+//! also publishes revocations from the outbox (`intent_accounts::revocations`).
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use intent_accounts::env::{secret_vars, ServeSettings, DATABASE_URL_ENV};
+use intent_accounts::env::{
+    secret_vars, NatsSettings, ServeSettings, DATABASE_URL_ENV, NATS_CREDS_ENV, NATS_URL_ENV,
+};
 use intent_accounts::keys::Keyring;
 use intent_accounts::{
     AccountService, AccountsConfig, GithubClient, GithubEndpoints, GoogleClient, GoogleEndpoints,
@@ -208,14 +211,47 @@ async fn serve(pool: sqlx::PgPool, settings: ServeSettings) -> Result<(), String
             }
         })
     };
+    let publisher = if let Some(nats) = &settings.nats {
+        let client = connect_nats(nats).await?;
+        Some(tokio::spawn(
+            intent_accounts::revocations::run_outbox_publisher(Arc::clone(&service), client),
+        ))
+    } else {
+        tracing::warn!(
+            "{NATS_URL_ENV} is unset: revocations are recorded for catch-up but not \
+             published, so open tenant connections do not close at once"
+        );
+        None
+    };
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await
         .map_err(|e| format!("listen on {}: {e}", settings.listen))?;
     tracing::info!(addr = %settings.listen, "intentd-accounts listening");
     intent_accounts::http::serve(listener, service, shutdown_signal()).await;
     rotation.abort();
+    if let Some(publisher) = publisher {
+        publisher.abort();
+    }
     tracing::info!("intentd-accounts stopped");
     Ok(())
+}
+
+/// A NATS client that keeps reconnecting, including on its first connect,
+/// so a NATS outage at start delays revocations instead of stopping serve.
+async fn connect_nats(nats: &NatsSettings) -> Result<async_nats::Client, String> {
+    let options = match &nats.creds {
+        Some(path) => async_nats::ConnectOptions::with_credentials_file(path)
+            .await
+            .map_err(|e| format!("{NATS_CREDS_ENV} {}: {e}", path.display()))?,
+        None => async_nats::ConnectOptions::new(),
+    };
+    options
+        .name("intentd-accounts")
+        .retry_on_initial_connect()
+        .require_tls(nats.require_tls)
+        .connect(nats.servers.as_slice())
+        .await
+        .map_err(|e| format!("{NATS_URL_ENV}: {e}"))
 }
 
 async fn shutdown_signal() {

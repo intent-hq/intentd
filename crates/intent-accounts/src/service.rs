@@ -13,6 +13,7 @@ use intent_cloud_auth::{AccountClaims, Jwks, ACCOUNTS_AUDIENCE, ISSUER};
 
 use crate::error::{AccountError, Result};
 use crate::keys::{self, Keyring, Rotation, SigningKeys};
+use crate::revocations;
 use crate::store::UserLock;
 use crate::{
     ids, pkce, store, AccountsConfig, AuthorizeRequest, Clock, Provider, ProviderClient,
@@ -113,6 +114,8 @@ pub struct AccountService {
     providers: BTreeMap<Provider, Arc<dyn ProviderClient>>,
     clock: Arc<dyn Clock>,
     keys: SigningKeys,
+    /// Woken after a transaction writes to the outbox.
+    outbox: Arc<tokio::sync::Notify>,
 }
 
 /// The session an account access token names.
@@ -172,7 +175,19 @@ impl AccountService {
             providers,
             clock,
             keys: SigningKeys::new(keyring),
+            outbox: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Wakes the outbox publisher; call after committing a revocation.
+    pub(crate) fn outbox_written_now(&self) {
+        self.outbox.notify_one();
+    }
+
+    /// Resolves at the next [`Self::outbox_written_now`] (or at once when
+    /// one came since the last wait).
+    pub(crate) async fn outbox_written(&self) {
+        self.outbox.notified().await;
     }
 
     /// Runs one signing-key rotation step (see [`keys`]); the binary calls
@@ -213,6 +228,12 @@ impl AccountService {
 
     pub(crate) fn now(&self) -> DateTime<Utc> {
         self.clock.now()
+    }
+
+    /// The service clock, for code that must read the time itself (after
+    /// taking its locks).
+    pub(crate) fn clock(&self) -> &dyn Clock {
+        self.clock.as_ref()
     }
 
     pub(crate) fn pool(&self) -> &PgPool {
@@ -557,6 +578,7 @@ impl AccountService {
             Ok(session) => session,
             Err(SessionProblem::Reused) => {
                 tx.commit().await?;
+                self.outbox_written_now();
                 return Err(AccountError::RefreshReused);
             }
             Err(SessionProblem::Disabled) => return Err(AccountError::AccountDisabled),
@@ -605,6 +627,11 @@ impl AccountService {
         if row.rotated {
             tracing::warn!(session = %row.family_id, "refresh token reused; revoking the session");
             store::revoke_family(conn, &row.family_id, "refresh-reused", now).await?;
+            let scope = revocations::Scope {
+                sid: Some(&row.family_id),
+                ..revocations::Scope::default()
+            };
+            revocations::record(conn, self.clock(), scope, "refresh-reused").await?;
             return Err(SessionProblem::Reused);
         }
         if now >= row.expires_at || now >= row.idle_expires_at {
@@ -647,8 +674,15 @@ impl AccountService {
         let mut tx = self.pool.begin().await?;
         // Waits out a refresh in flight, then revokes its new token too.
         store::lock_family(&mut tx, &session.family_id).await?;
-        store::revoke_family(&mut tx, &session.family_id, "logout", self.now()).await?;
+        let now = self.now();
+        store::revoke_family(&mut tx, &session.family_id, "logout", now).await?;
+        let scope = revocations::Scope {
+            sid: Some(&session.family_id),
+            ..revocations::Scope::default()
+        };
+        revocations::record(&mut tx, self.clock(), scope, "logout").await?;
         tx.commit().await?;
+        self.outbox_written_now();
         Ok(())
     }
 
@@ -714,7 +748,13 @@ impl AccountService {
             return Err(AccountError::InvalidRequest(format!("no user {user_id}")));
         }
         store::revoke_user_sessions(&mut tx, user_id, "account-disabled", now).await?;
+        let scope = revocations::Scope {
+            user: Some(user_id),
+            ..revocations::Scope::default()
+        };
+        revocations::record(&mut tx, self.clock(), scope, "account-disabled").await?;
         tx.commit().await?;
+        self.outbox_written_now();
         tracing::info!(user = user_id, "account disabled");
         Ok(())
     }
