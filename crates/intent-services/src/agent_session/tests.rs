@@ -5246,9 +5246,16 @@ async fn streaming_benign_cancel_does_not_persist_error() {
 
 /// Explicit cancellation wins over incidental network details, even after
 /// partial output or a host suspend: never retry or enroll cancelled work.
+///
+/// The 20 cases share one store, each with its own agent session. Opening a
+/// store runs every migration (3-7 s on a loaded host, against ~50 ms for the
+/// turn itself), so a fresh store per case pushed the test past nextest's
+/// 180 s kill under load (merge-queue run 50601101974).
 #[tokio::test]
 async fn explicit_cancellation_with_transient_details_never_retries_or_suspends() {
     let _env = EnvGuard::set_all(&[("INTENTD_TRANSIENT_PROMPT_RETRY_BASE_MS", "1")]);
+    let (_tmp, services, bus, _agent_id, workspace_id) = setup().await;
+    let mut case = 0;
     for error in [
         json!({ "code": -32800, "message": "request cancelled",
             "data": { "details": "terminated" } }),
@@ -5261,20 +5268,39 @@ async fn explicit_cancellation_with_transient_details_never_retries_or_suspends(
     ] {
         for overlap in [None, Some(Duration::from_secs(120))] {
             for partial in [false, true] {
-                assert_explicit_cancellation_is_not_recovered(error.clone(), overlap, partial)
-                    .await;
+                case += 1;
+                let agent_id = AgentId::from(format!("agent-cancel-{case}"));
+                bus.store()
+                    .insert_agent_session(&new_session(&agent_id, &workspace_id))
+                    .await
+                    .expect("insert agent session");
+                let services = services
+                    .clone()
+                    .with_suspend_tracker(Arc::new(FakeSuspend(overlap)));
+                assert_explicit_cancellation_is_not_recovered(
+                    &services,
+                    &bus,
+                    &agent_id,
+                    &workspace_id,
+                    error.clone(),
+                    overlap,
+                    partial,
+                )
+                .await;
             }
         }
     }
 }
 
 async fn assert_explicit_cancellation_is_not_recovered(
+    services: &Services,
+    bus: &EventBus,
+    agent_id: &AgentId,
+    workspace_id: &WorkspaceId,
     error: Value,
     overlap: Option<Duration>,
     partial: bool,
 ) {
-    let (_tmp, services, bus, agent_id, workspace_id) = setup().await;
-    let services = services.with_suspend_tracker(Arc::new(FakeSuspend(overlap)));
     let updates = if partial {
         vec![suspend_chunk("partial ")]
     } else {
@@ -5288,8 +5314,8 @@ async fn assert_explicit_cancellation_is_not_recovered(
         services.run_connection_prompt_turn(
             &conn,
             &mut note_rx,
-            &agent_id,
-            &workspace_id,
+            agent_id,
+            workspace_id,
             ACP_SID,
             vec![text_block("hi")],
             None,
@@ -5317,7 +5343,7 @@ async fn assert_explicit_cancellation_is_not_recovered(
     );
     let stored = bus
         .store()
-        .get_agent_session_with_transcript(&agent_id)
+        .get_agent_session_with_transcript(agent_id)
         .await
         .unwrap();
     assert_ne!(stored.status, AgentStatus::Error);
@@ -5326,10 +5352,10 @@ async fn assert_explicit_cancellation_is_not_recovered(
         stored.attention_request_kind.is_none(),
         "no recovery blocker for cancellation"
     );
-    assert!(services.take_pending_terminal_error(&agent_id).is_none());
+    assert!(services.take_pending_terminal_error(agent_id).is_none());
     let messages = bus
         .store()
-        .get_agent_messages(&agent_id, None)
+        .get_agent_messages(agent_id, None)
         .await
         .unwrap();
     assert_eq!(
@@ -5345,6 +5371,7 @@ async fn assert_explicit_cancellation_is_not_recovered(
             .and_then(|m| m.get("interruptReason"))
             .is_none());
     }
+    // The store and bus are shared across cases: keep only this agent's events.
     let mut events = Vec::new();
     while !events
         .iter()
@@ -5357,7 +5384,9 @@ async fn assert_explicit_cancellation_is_not_recovered(
             )
             .await
             .expect("terminal stream event arrives")
-            .expect("subscription open"),
+            .expect("subscription open")
+            .into_iter()
+            .filter(|e| e.data["agentId"] == json!(agent_id.0)),
         );
     }
     assert!(!events
