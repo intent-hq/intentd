@@ -10,7 +10,7 @@ use intent_core::machines::{
 };
 use intent_core::machines::{
     CloudMachineSize, ExposedMachine, CLOUD_PROVIDER_AGENT37, CLOUD_PROVIDER_E2B,
-    CLOUD_PROVIDER_KINDS, CLOUD_PROVIDER_NORTHFLANK, CLOUD_PROVIDER_VERCEL,
+    CLOUD_PROVIDER_KINDS, CLOUD_PROVIDER_NOMAC, CLOUD_PROVIDER_NORTHFLANK, CLOUD_PROVIDER_VERCEL,
 };
 use intent_core::{now_iso, Error, Result, WorkspaceId};
 use intent_nodes::cloud::SecretString;
@@ -52,7 +52,7 @@ fn provider_param(params: &Value) -> Result<Option<String>> {
             Ok(Some(provider.clone()))
         }
         Some(_) => Err(Error::InvalidParams(
-            "provider must be \"e2b\", \"northflank\", \"agent37\" or \"vercel\"".into(),
+            "provider must be \"e2b\", \"northflank\", \"agent37\", \"vercel\" or \"nomac\"".into(),
         )),
     }
 }
@@ -529,6 +529,7 @@ async fn configure(feature: &RemoteFeature, svc: &Services, params: &Value) -> R
     let northflank = kind == CLOUD_PROVIDER_NORTHFLANK;
     let agent37 = kind == CLOUD_PROVIDER_AGENT37;
     let vercel = kind == CLOUD_PROVIDER_VERCEL;
+    let nomac = kind == CLOUD_PROVIDER_NOMAC;
     let given = |name: &str| params.raw.get(name).is_some_and(|v| !v.is_null());
     let nf = if northflank {
         northflank_params(&params.raw)?
@@ -577,6 +578,7 @@ async fn configure(feature: &RemoteFeature, svc: &Services, params: &Value) -> R
         CLOUD_PROVIDER_NORTHFLANK => &CloudMachineSize::NORTHFLANK,
         CLOUD_PROVIDER_AGENT37 => &CloudMachineSize::AGENT37,
         CLOUD_PROVIDER_VERCEL => &CloudMachineSize::VERCEL,
+        CLOUD_PROVIDER_NOMAC => &CloudMachineSize::NOMAC,
         _ => &CloudMachineSize::E2B,
     };
     if let Some(size) = params.size.filter(|size| !offered.contains(size)) {
@@ -656,6 +658,8 @@ async fn configure(feature: &RemoteFeature, svc: &Services, params: &Value) -> R
             )
         } else if agent37 {
             ProviderConfig::new_agent37(&name)
+        } else if nomac {
+            ProviderConfig::new_nomac(&name)
         } else {
             ProviderConfig::new(&name)
         }
@@ -773,6 +777,11 @@ async fn configure(feature: &RemoteFeature, svc: &Services, params: &Value) -> R
             || vc.image.is_some()
         {
             check_vercel(&next, key.clone()).await.map_err(tag)?;
+            config::note_outcome(&mut next, None);
+        }
+    } else if nomac {
+        if creating || params.validate_only || given.is_some() {
+            check_nomac(key.clone()).await.map_err(tag)?;
             config::note_outcome(&mut next, None);
         }
     } else if given.is_some() || params.validate_only {
@@ -900,6 +909,24 @@ async fn check_vercel(next: &ProviderConfig, key: SecretString) -> Result<()> {
     let image = intent_nodes::vercel::image_ref(&settings.image, config::intentd_version());
     if !client.image_ready(&image).await.map_err(to_error)? {
         return Err(config::vercel_image_missing(&image));
+    }
+    Ok(())
+}
+
+/// The tests a NoMac entry passes before it is saved, in order: the key,
+/// then the drive list the reaper needs, then the macOS intentd release
+/// for this backend's version, which every new Mac installs.
+async fn check_nomac(key: SecretString) -> Result<()> {
+    use intent_nodes::cloud::CloudProvider as _;
+    let kind = CLOUD_PROVIDER_NOMAC;
+    let client = config::nomac_client(key)?;
+    let to_error = |error: intent_nodes::cloud::CloudError| {
+        config::to_error(&error, config::Phase::Other, kind)
+    };
+    client.check_key().await.map_err(to_error)?;
+    let version = config::intentd_version();
+    if !client.image_ready(version).await.map_err(to_error)? {
+        return Err(config::nomac_release_missing(version));
     }
     Ok(())
 }

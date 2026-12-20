@@ -6,6 +6,7 @@ pub mod agent37;
 pub mod cloud;
 pub mod e2b;
 pub mod journal;
+pub mod nomac;
 pub mod northflank;
 pub mod vercel;
 use std::{future::Future, pin::Pin};

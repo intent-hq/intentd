@@ -11,7 +11,7 @@ use intent_core::machine_load::MachineStrategy;
 use intent_core::machine_order::{MachineOrderKey, MachineRoleEntry};
 use intent_core::machines::{
     CloudMachineSize, RemoteMachineState, CLOUD_PROVIDER_AGENT37, CLOUD_PROVIDER_E2B,
-    CLOUD_PROVIDER_KINDS, CLOUD_PROVIDER_NORTHFLANK, CLOUD_PROVIDER_VERCEL,
+    CLOUD_PROVIDER_KINDS, CLOUD_PROVIDER_NOMAC, CLOUD_PROVIDER_NORTHFLANK, CLOUD_PROVIDER_VERCEL,
     MAX_CLOUD_MACHINE_ENTRIES, MAX_CLOUD_MACHINE_ID_BYTES,
 };
 use intent_core::node_link::{NodeInviteOutcome, NODE_INVITE_PROTOCOL};
@@ -414,6 +414,7 @@ pub(crate) async fn import(
                     CLOUD_PROVIDER_NORTHFLANK | CLOUD_PROVIDER_AGENT37 | CLOUD_PROVIDER_VERCEL => {
                         CloudMachineSize::S2x4
                     }
+                    CLOUD_PROVIDER_NOMAC => CloudMachineSize::S6x10,
                     _ => CloudMachineSize::S4x8,
                 });
             let idle_pause_minutes = raw

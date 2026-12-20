@@ -1,7 +1,8 @@
 //! The provider boundary for cloud machines: the calls a backend makes to
 //! create, run, pause, resume and delete one machine per agent, whatever
 //! service hosts it: [`crate::e2b::E2bClient`],
-//! [`crate::northflank::NorthflankClient`] and [`crate::agent37::Agent37Client`].
+//! [`crate::northflank::NorthflankClient`], [`crate::agent37::Agent37Client`],
+//! [`crate::vercel::VercelClient`] and [`crate::nomac::NomacClient`].
 //!
 //! GUARDRAIL: provider keys and per-machine access tokens are
 //! [`SecretString`]s, and [`CloudError`] messages are already scrubbed of

@@ -1517,12 +1517,16 @@ async fn reap(
     let starting = feature.cloud.starting_agents();
     let ids = listed.iter().map(|sandbox| sandbox.id.clone()).collect();
     for sandbox in listed {
-        if known.contains(sandbox.id.as_str())
-            || sandbox
+        // A provider that keeps no agent tag (NoMac) names only the entry:
+        // any start in flight with that entry may own the sandbox.
+        let owned_by_start = match sandbox.tags.get("agentId") {
+            Some(agent) => starting.contains(agent),
+            None => sandbox
                 .tags
-                .get("agentId")
-                .is_some_and(|agent| starting.contains(agent))
-        {
+                .get("intentEntryId")
+                .is_some_and(|entry| !feature.cloud.starts_in_flight(entry).is_empty()),
+        };
+        if known.contains(sandbox.id.as_str()) || owned_by_start {
             continue;
         }
         // An unreadable start time counts from when the reaper first saw

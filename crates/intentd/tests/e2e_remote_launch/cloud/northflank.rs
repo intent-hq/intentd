@@ -723,7 +723,7 @@ async fn an_agent_runs_on_a_northflank_machine_that_resumes_from_its_disk() {
     );
     assert_eq!(
         listed["providerKinds"],
-        json!(["e2b", "northflank", "agent37", "vercel"])
+        json!(["e2b", "northflank", "agent37", "vercel", "nomac"])
     );
     assert_eq!(listed["diskSettings"], disk_settings(), "{listed}");
 

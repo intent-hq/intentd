@@ -1,5 +1,5 @@
 //! The saved settings of each named cloud machine entry (E2B, Northflank,
-//! Agent37 or Vercel), its provider client and the mapping of provider failures
+//! Agent37, Vercel or NoMac), its provider client and the mapping of provider failures
 //! onto the documented `cloud-*` errors.
 //!
 //! Every entry is one `cloud_machine_provider` row (its id is the entry id)
@@ -16,12 +16,14 @@ use std::collections::BTreeMap;
 use intent_core::machines::{
     cloud_machine_unavailable, cloud_provider_name, cloud_quota, with_cloud_machine_id,
     with_cloud_provider, CloudMachineSize, CLOUD_E2B_LEGACY_ENTRY, CLOUD_PROVIDER_AGENT37,
-    CLOUD_PROVIDER_E2B, CLOUD_PROVIDER_E2B_NAME, CLOUD_PROVIDER_NORTHFLANK, CLOUD_PROVIDER_VERCEL,
+    CLOUD_PROVIDER_E2B, CLOUD_PROVIDER_E2B_NAME, CLOUD_PROVIDER_NOMAC, CLOUD_PROVIDER_NORTHFLANK,
+    CLOUD_PROVIDER_VERCEL,
 };
 use intent_core::{now_iso, Error, Result};
 use intent_nodes::agent37::{Agent37Client, Agent37Config};
 use intent_nodes::cloud::{CloudError, CloudErrorKind, CloudProvider, QuotaLimit, SecretString};
 use intent_nodes::e2b::{E2bClient, E2bConfig};
+use intent_nodes::nomac::{NomacClient, NomacConfig};
 use intent_nodes::northflank::{NorthflankClient, NorthflankConfig, MIN_DISK_GIB};
 use intent_nodes::vercel::{VercelClient, VercelConfig};
 use intent_services::feature_api::Services;
@@ -55,6 +57,10 @@ const AGENT37_EXEC_URL_ENV: &str = "INTENTD_AGENT37_EXEC_URL";
 /// The Vercel REST and container registry base URLs (test seams).
 const VERCEL_API_URL_ENV: &str = "INTENTD_VERCEL_API_URL";
 const VERCEL_REGISTRY_URL_ENV: &str = "INTENTD_VERCEL_REGISTRY_URL";
+/// The NoMac REST base URL and the base of intentd's release downloads
+/// (test seams).
+const NOMAC_API_URL_ENV: &str = "INTENTD_NOMAC_API_URL";
+const NOMAC_RELEASE_URL_ENV: &str = "INTENTD_NOMAC_RELEASE_URL";
 
 /// The image Northflank entries start unless the owner sets another.
 pub(crate) const DEFAULT_NORTHFLANK_IMAGE: &str = "ghcr.io/intent-hq/intent-node";
@@ -306,6 +312,22 @@ impl ProviderConfig {
         config
     }
 
+    /// A new NoMac entry: its one size, a cloud Mac.
+    pub(crate) fn new_nomac(name: &str) -> Self {
+        let mut config = Self::new(name);
+        CLOUD_PROVIDER_NOMAC.clone_into(&mut config.provider);
+        config.template_project = String::new();
+        config.size = CloudMachineSize::S6x10;
+        config.sizes = CloudMachineSize::NOMAC.to_vec();
+        config.sizes_verified = true;
+        config.sizes_version = Some(intentd_version().to_owned());
+        config
+    }
+
+    pub(crate) fn is_nomac(&self) -> bool {
+        self.provider == CLOUD_PROVIDER_NOMAC
+    }
+
     pub(crate) fn is_vercel(&self) -> bool {
         self.provider == CLOUD_PROVIDER_VERCEL
     }
@@ -330,6 +352,8 @@ impl ProviderConfig {
             &CloudMachineSize::AGENT37
         } else if self.is_vercel() {
             &CloudMachineSize::VERCEL
+        } else if self.is_nomac() {
+            &CloudMachineSize::NOMAC
         } else {
             &CloudMachineSize::E2B
         }
@@ -378,13 +402,18 @@ impl ProviderConfig {
         self.is_northflank()
             || self.is_agent37()
             || self.is_vercel()
+            || self.is_nomac()
             || !self.sizes_verified
             || self.sizes.contains(&size)
     }
 
-    /// The template (E2B, Agent37) or image (Northflank, Vercel) a new
-    /// sandbox of `size` starts from, as the entry reports it.
+    /// The template (E2B, Agent37), image (Northflank, Vercel) or intentd
+    /// release (NoMac) a new sandbox of `size` starts from, as the entry
+    /// reports it.
     pub(crate) fn template(&self, size: CloudMachineSize) -> String {
+        if self.is_nomac() {
+            return intentd_version().to_owned();
+        }
         if let Some(nf) = &self.northflank {
             return format!("{}:{}", nf.image, intentd_version());
         }
@@ -433,7 +462,7 @@ impl ProviderConfig {
                 .into_iter()
                 .filter_map(|size| Some(size.deployment_info_json(&nf.plan(size)?)))
                 .collect()
-        } else if self.agent37.is_some() || self.vercel.is_some() {
+        } else if self.agent37.is_some() || self.vercel.is_some() || self.is_nomac() {
             self.offered_sizes()
                 .iter()
                 .map(|size| size.bare_info_json())
@@ -478,6 +507,7 @@ impl ProviderConfig {
                     "image": vercel.image,
                 });
             }
+            (None, None, None) if self.is_nomac() => {}
             (None, None, None) => provider["templateProject"] = json!(self.template_project),
         }
         if let Some(checked) = &self.checked_at {
@@ -834,8 +864,24 @@ pub(crate) fn vercel_client(vercel: &VercelSettings, key: SecretString) -> Resul
         .map_err(|error| to_error(&error, Phase::Other, CLOUD_PROVIDER_VERCEL))
 }
 
+/// A NoMac client with `key`.
+pub(crate) fn nomac_client(key: SecretString) -> Result<NomacClient> {
+    let env = |name: &str| std::env::var(name).ok().filter(|url| !url.is_empty());
+    let defaults = NomacConfig::default();
+    let config = NomacConfig {
+        api_url: env(NOMAC_API_URL_ENV).unwrap_or_else(|| defaults.api_url.clone()),
+        release_url: env(NOMAC_RELEASE_URL_ENV).unwrap_or_else(|| defaults.release_url.clone()),
+        ..defaults
+    };
+    NomacClient::new(key, config)
+        .map_err(|error| to_error(&error, Phase::Other, CLOUD_PROVIDER_NOMAC))
+}
+
 /// A provider client for entry `saved` with `key`.
 pub(crate) fn client(saved: &ProviderConfig, key: SecretString) -> Result<Provider> {
+    if saved.is_nomac() {
+        return Ok(std::sync::Arc::new(nomac_client(key)?));
+    }
     if let Some(nf) = &saved.northflank {
         return Ok(std::sync::Arc::new(northflank_client(nf, key)?));
     }
@@ -894,6 +940,8 @@ pub(crate) fn key_rejected_by(kind: &str, status: Option<u16>) -> Error {
         "Agent37 rejected the saved API key: save a working key for this Agent37 entry in Settings → Nodes."
     } else if kind == CLOUD_PROVIDER_VERCEL {
         "Vercel rejected the saved access token: save a working token for this Vercel entry in Settings → Nodes."
+    } else if kind == CLOUD_PROVIDER_NOMAC {
+        "NoMac rejected the saved API key: save a working key for this NoMac entry in Settings → Nodes."
     } else {
         "E2B rejected the saved API key: save a working key for this E2B entry in Settings → Nodes."
     };
@@ -924,6 +972,10 @@ pub(crate) fn permission_denied(kind: &str, action: &str, status: Option<u16>) -
     let message = if kind == CLOUD_PROVIDER_AGENT37 {
         format!(
             "Agent37 refused {action} for the saved key: its IP allowlist does not include this backend's address. Allow it at Agent37, or save another key in Settings → Nodes."
+        )
+    } else if kind == CLOUD_PROVIDER_NOMAC {
+        format!(
+            "NoMac refused {action} for the saved key: give the key access to Macs and drives, then save it in Settings → Nodes."
         )
     } else if kind == CLOUD_PROVIDER_VERCEL {
         format!(
@@ -1001,6 +1053,21 @@ pub(crate) fn vercel_image_missing(image: &str) -> Error {
     )
 }
 
+/// `template-missing` for an intentd version with no macOS release.
+pub(crate) fn nomac_release_missing(version: &str) -> Error {
+    with_cloud_provider(
+        cloud_machine_unavailable(
+            "template-missing",
+            false,
+            None,
+            format!(
+                "intentd {version} has no macOS release for a NoMac Mac to install; no Mac was started. Update Intent."
+            ),
+        ),
+        CLOUD_PROVIDER_NOMAC,
+    )
+}
+
 /// `no-capacity`: Agent37 has no room for the entry's instance where it
 /// asked; it never places it elsewhere.
 pub(crate) fn no_capacity(detail: &str, status: Option<u16>) -> Error {
@@ -1037,6 +1104,9 @@ fn provider_error(error: &CloudError, phase: Phase, kind: &str) -> Error {
     }
     if kind == CLOUD_PROVIDER_VERCEL {
         return vercel_error(error, phase);
+    }
+    if kind == CLOUD_PROVIDER_NOMAC {
+        return nomac_error(error, phase);
     }
     let northflank = kind == CLOUD_PROVIDER_NORTHFLANK;
     if let Some(limit) = error.quota_limit() {
@@ -1178,6 +1248,47 @@ fn vercel_error(error: &CloudError, phase: Phase) -> Error {
             error.is_retryable(),
             error.status(),
             format!("Vercel failed: {error}"),
+        ),
+    }
+}
+
+fn nomac_error(error: &CloudError, phase: Phase) -> Error {
+    let kind = CLOUD_PROVIDER_NOMAC;
+    if let Some(limit) = error.quota_limit() {
+        let retry_after = error.retry_after().map(|d| d.as_secs());
+        let message = match limit {
+            QuotaLimit::Plan => "The NoMac account has no credit for this Mac: add credit at NoMac, then try again.",
+            QuotaLimit::Concurrency => "NoMac's limit on running Macs for this account is reached: pause another NoMac machine, or raise the limit at NoMac.",
+            QuotaLimit::Rate => "NoMac's request rate limit is reached: try again shortly.",
+        };
+        return cloud_quota(limit.as_str(), retry_after, message);
+    }
+    match error.kind() {
+        CloudErrorKind::NotConfigured => not_configured(),
+        CloudErrorKind::Unauthorized => key_rejected_by(kind, error.status()),
+        CloudErrorKind::PermissionDenied => {
+            permission_denied(kind, error.action().unwrap_or("this call"), error.status())
+        }
+        CloudErrorKind::NoCapacity => with_cloud_provider(
+            cloud_machine_unavailable(
+                "no-capacity",
+                true,
+                error.status(),
+                "NoMac has no free Mac right now; nothing was started. Try again later.",
+            ),
+            kind,
+        ),
+        CloudErrorKind::NotFound if phase == Phase::Create => cloud_machine_unavailable(
+            "template-missing",
+            false,
+            error.status(),
+            format!("intentd for this backend's version has no macOS release to install: {error}"),
+        ),
+        _ => cloud_machine_unavailable(
+            "api-error",
+            error.is_retryable(),
+            error.status(),
+            format!("NoMac failed: {error}"),
         ),
     }
 }
