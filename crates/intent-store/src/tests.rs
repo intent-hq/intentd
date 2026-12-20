@@ -9592,6 +9592,9 @@ async fn rewind_repository_authority(store: &Store) {
         }
     }
     for sql in [
+        // 0227's role trigger writes the revision table too (its migration
+        // stays applied: the column it added is kept).
+        "DROP TRIGGER IF EXISTS repository_authority_host_member_role_au",
         "DROP TRIGGER repository_authority_revision_no_delete",
         "DROP TRIGGER repository_authority_revision_no_reset",
         "DROP TRIGGER repository_authority_revision_monotonic",
