@@ -1665,6 +1665,8 @@ enum Mark {
         turn_id: String,
         stop_reason: String,
         error: Option<String>,
+        usage: Option<Value>,
+        meta: Option<Value>,
     },
     /// A `session/load` begins: drop the history it replays from now on.
     /// Acknowledged before the load is sent.
@@ -2982,10 +2984,20 @@ impl Runner {
                         turn_id,
                         stop_reason,
                         error,
+                        usage,
+                        meta,
                     } => {
                         turn = None;
                         let error = error.map(|error| redactor.text(error));
-                        (Some(turn_id), JournalBody::TurnEnded { stop_reason, error })
+                        (
+                            Some(turn_id),
+                            JournalBody::TurnEnded {
+                                stop_reason,
+                                error,
+                                usage,
+                                meta,
+                            },
+                        )
                     }
                     Mark::WorkerSession {
                         connection_generation,
@@ -4749,6 +4761,8 @@ impl Runner {
             body: JournalBody::TurnEnded {
                 stop_reason: "refusal".into(),
                 error: Some(format!("{code}: {detail}")),
+                usage: None,
+                meta: None,
             },
         };
         let cancelled_entry = |workspace_id: WorkspaceId| JournalEntry {
@@ -4759,6 +4773,8 @@ impl Runner {
             body: JournalBody::TurnEnded {
                 stop_reason: "cancelled".into(),
                 error: None,
+                usage: None,
+                meta: None,
             },
         };
         let Some(agent) = agent.filter(|current| {
@@ -4851,7 +4867,12 @@ impl Runner {
         let runner = self.clone();
         // caller-binding: allow — node-local ACP turn; the node has no service layer
         tokio::spawn(async move {
-            let (stop_reason, error) = run_turn(&agent, &turn_id, prompt, accepted).await;
+            let TurnFinish {
+                stop_reason,
+                error,
+                usage,
+                meta,
+            } = run_turn(&agent, &turn_id, prompt, accepted).await;
             let _guard = TurnPushGuard::enter(&agent, turn_seq);
             // When node daemon shutdown interrupted this turn, suppress the
             // error TurnEnded so run_agent's final WIP push and Exited
@@ -4865,6 +4886,8 @@ impl Runner {
                     turn_id,
                     stop_reason,
                     error,
+                    usage,
+                    meta,
                 });
             }
             agent.turn.send_modify(|state| {
@@ -6232,13 +6255,28 @@ async fn settle_replay(notes: &mut mpsc::UnboundedReceiver<IncomingNotification>
 /// and any error.
 /// `accepted`: [`TurnState::cancels`] when the turn was accepted; a cancel
 /// since then ends it immediately before the provider sees it.
-async fn run_turn(
-    agent: &Agent,
-    turn_id: &str,
-    prompt: Vec<Value>,
-    accepted: u64,
-) -> (String, Option<String>) {
-    let failed = |detail: String| ("refusal".to_owned(), Some(detail));
+/// How a node turn ended, as its `TurnEnded` record reports it.
+struct TurnFinish {
+    stop_reason: String,
+    error: Option<String>,
+    /// The provider's end-of-turn `usage` and `_meta`, verbatim.
+    usage: Option<Value>,
+    meta: Option<Value>,
+}
+
+impl TurnFinish {
+    fn new(stop_reason: &str, error: Option<String>) -> Self {
+        Self {
+            stop_reason: stop_reason.to_owned(),
+            error,
+            usage: None,
+            meta: None,
+        }
+    }
+}
+
+async fn run_turn(agent: &Agent, turn_id: &str, prompt: Vec<Value>, accepted: u64) -> TurnFinish {
+    let failed = |detail: String| TurnFinish::new("refusal", Some(detail));
     let Ok(mut blocks) = prompt
         .into_iter()
         .map(serde_json::from_value)
@@ -6258,7 +6296,7 @@ async fn run_turn(
         biased;
         res = turn.wait_for(|state| state.cancels != accepted) => {
             return if res.is_ok() {
-                ("cancelled".to_owned(), None)
+                TurnFinish::new("cancelled", None)
             } else {
                 not_running()
             };
@@ -6285,7 +6323,7 @@ async fn run_turn(
         biased;
         res = turn.wait_for(|state| state.cancels != accepted) => {
             return if res.is_ok() {
-                ("cancelled".to_owned(), None)
+                TurnFinish::new("cancelled", None)
             } else {
                 not_running()
             };
@@ -6299,7 +6337,7 @@ async fn run_turn(
     // A cancel since the turn was accepted (while it waited for the
     // provider or for the pump) ends it before the provider sees it.
     if agent.turn.borrow().cancels != accepted {
-        return ("cancelled".to_owned(), None);
+        return TurnFinish::new("cancelled", None);
     }
     // Set before the agent is ready, so the first turn takes it.
     let catalog = lock(&agent.skills_catalog).take();
@@ -6346,7 +6384,7 @@ async fn run_turn(
                 *slot = Some(ack);
             }
         }
-        return ("cancelled".to_owned(), None);
+        return TurnFinish::new("cancelled", None);
     };
     let first = intent_acp::session::prompt(
         &session.connection,
@@ -6375,13 +6413,19 @@ async fn run_turn(
     }
     drop(steer_guard);
     match result {
-        Ok(outcome) => (
-            serde_json::to_value(outcome.stop_reason)
+        Ok(outcome) => TurnFinish {
+            stop_reason: serde_json::to_value(outcome.stop_reason)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .unwrap_or_else(|| "end_turn".to_owned()),
-            None,
-        ),
+            error: None,
+            usage: outcome
+                .usage
+                .and_then(|usage| serde_json::to_value(usage).ok()),
+            meta: outcome
+                .meta
+                .and_then(|meta| serde_json::to_value(meta).ok()),
+        },
         Err(error) => {
             if let Some(notice_text) = notice {
                 let mut slot = lock(&agent.notice);

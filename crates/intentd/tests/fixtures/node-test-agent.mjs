@@ -46,6 +46,8 @@
 // prompt block) "@<name> [label]", never words inside a prompt (a stopped
 // "@block" redelivered with the next message is two lines and runs as an
 // ordinary turn):
+// "@usage" ends the turn with an end-of-turn `usage` report and a `_meta`
+// (inputTokens 100, outputTokens 20, cachedReadTokens 5, thoughtTokens 3).
 // "@block" parks until session/cancel, "@block-slow-cancel" likewise but
 // answers the cancel 1.5 s later, "@slow" waits 300 ms, "@many" streams 200
 // extra chunks, and "@spawn-exit" starts another `sleep` in its own process
@@ -611,7 +613,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       const message = promptText({ prompt: (msg.params?.prompt ?? []).slice(-1) })
         .replace(/^\[Role Reminder: [\s\S]*?\]\n\n/, '');
       const directive = message.match(/^@([a-z-]+)(?: [^\n]*)?$/)?.[1];
-      if (directive && !['block', 'block-slow-cancel', 'slow', 'many', 'spawn-exit'].includes(directive)) {
+      if (directive && !['block', 'block-slow-cancel', 'slow', 'many', 'spawn-exit', 'usage'].includes(directive)) {
         return send({ id: msg.id, error: { code: -32602, message: `unknown directive @${directive}` } });
       }
       if (directive === 'many') {
@@ -655,6 +657,16 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
           },
         });
         return send({ id: msg.id, result: { stopReason: 'end_turn' } });
+      }
+      if (directive === 'usage') {
+        return send({
+          id: msg.id,
+          result: {
+            stopReason: 'end_turn',
+            usage: { totalTokens: 128, inputTokens: 100, outputTokens: 20, cachedReadTokens: 5, thoughtTokens: 3 },
+            _meta: { probe: 'usage-meta' },
+          },
+        });
       }
       if (directive === 'slow') await new Promise((resolve) => setTimeout(resolve, 300));
       return send({ id: msg.id, result: { stopReason: 'end_turn' } });

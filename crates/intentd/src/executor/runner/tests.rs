@@ -305,7 +305,9 @@ fn exit_error(record: &JournalRecord) -> Option<&str> {
 
 fn turn_end(record: &JournalRecord) -> (&str, Option<&str>) {
     match &record.body {
-        JournalBody::TurnEnded { stop_reason, error } => (stop_reason, error.as_deref()),
+        JournalBody::TurnEnded {
+            stop_reason, error, ..
+        } => (stop_reason, error.as_deref()),
         other => panic!("not a turn end: {other:?}"),
     }
 }
@@ -7126,6 +7128,8 @@ async fn node_runner_waiter_retry_after_new_cancel_does_not_steal_busy() {
         JournalBody::TurnEnded {
             stop_reason: "cancelled".into(),
             error: None,
+            usage: None,
+            meta: None,
         }
     );
     assert!(
@@ -7515,4 +7519,50 @@ async fn node_runner_cancel_fallback_is_scoped_to_active_turn() {
     *lock(&agent.cancel_ready_override) = None;
     drop(agent);
     h.runner.shutdown().await;
+}
+
+/// Orchestrator usage stats: the provider's end-of-turn `usage` and `_meta`
+/// ride the turn end to head, which records the turn's tokens from them.
+/// A turn without a report carries neither.
+#[tokio::test]
+async fn turn_end_carries_the_provider_usage_report() {
+    let Some(h) = harness(1, &[]) else { return };
+    h.runner.launch(launch("a1")).await;
+    h.runner
+        .prompt(&AgentId::from("a1"), "t1".into(), text("@usage"))
+        .await;
+    let all = wait_for(&h.runner, "usage turn", turn_ended("a1", "t1")).await;
+    match &find(&all, turn_ended("a1", "t1")).body {
+        JournalBody::TurnEnded {
+            stop_reason,
+            error,
+            usage,
+            meta,
+        } => {
+            assert_eq!((stop_reason.as_str(), error.as_deref()), ("end_turn", None));
+            let usage = usage.as_ref().expect("usage carried");
+            assert_eq!(usage["inputTokens"], 100);
+            assert_eq!(usage["outputTokens"], 20);
+            assert_eq!(usage["cachedReadTokens"], 5);
+            assert_eq!(usage["thoughtTokens"], 3);
+            assert_eq!(meta.as_ref().expect("meta carried")["probe"], "usage-meta");
+        }
+        other => panic!("not a turn end: {other:?}"),
+    }
+
+    h.runner
+        .prompt(&AgentId::from("a1"), "t2".into(), text("plain"))
+        .await;
+    let all = wait_for(&h.runner, "plain turn", turn_ended("a1", "t2")).await;
+    assert!(
+        matches!(
+            &find(&all, turn_ended("a1", "t2")).body,
+            JournalBody::TurnEnded {
+                usage: None,
+                meta: None,
+                ..
+            }
+        ),
+        "a turn without a report carries no usage"
+    );
 }

@@ -21,6 +21,9 @@ pub type Notifications = Arc<TokioMutex<mpsc::UnboundedReceiver<IncomingNotifica
 pub struct TurnEnd {
     pub stop_reason: String,
     pub error: Option<String>,
+    /// The provider's end-of-turn `usage` and `_meta`, as the node sent them.
+    pub usage: Option<serde_json::Value>,
+    pub meta: Option<serde_json::Value>,
 }
 
 /// How the agent's provider exited on the node.
@@ -189,13 +192,23 @@ impl AgentSink {
                     params: notification,
                 });
             }
-            JournalBody::TurnEnded { stop_reason, error } => {
+            JournalBody::TurnEnded {
+                stop_reason,
+                error,
+                usage,
+                meta,
+            } => {
                 let waiter = record
                     .turn_id
                     .as_deref()
                     .and_then(|turn| lock(&self.state).turns.remove(turn));
                 if let Some(waiter) = waiter {
-                    let _ = waiter.send(TurnEnd { stop_reason, error });
+                    let _ = waiter.send(TurnEnd {
+                        stop_reason,
+                        error,
+                        usage,
+                        meta,
+                    });
                 }
                 self.responses.send_modify(|count| *count += 1);
                 self.turns_changed.notify_waiters();

@@ -324,10 +324,13 @@ fn outcome(end: TurnEnd) -> Result<PromptOutcome, AcpError> {
     let stop_reason =
         serde_json::from_value::<StopReason>(serde_json::Value::String(end.stop_reason))
             .unwrap_or(StopReason::EndTurn);
+    // Best-effort like a local adapter's report: a malformed one is dropped.
     Ok(PromptOutcome {
         stop_reason,
-        usage: None,
-        meta: None,
+        usage: end
+            .usage
+            .and_then(|usage| serde_json::from_value(usage).ok()),
+        meta: end.meta.and_then(|meta| serde_json::from_value(meta).ok()),
     })
 }
 
@@ -438,5 +441,47 @@ impl AgentRuntime for RemoteAgentRuntime {
 impl Drop for RemoteAgentRuntime {
     fn drop(&mut self) {
         self.begin_stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn end(usage: Option<serde_json::Value>, meta: Option<serde_json::Value>) -> TurnEnd {
+        TurnEnd {
+            stop_reason: "end_turn".into(),
+            error: None,
+            usage,
+            meta,
+        }
+    }
+
+    /// The node's end-of-turn report reaches the turn's outcome, so head
+    /// records the turn's tokens in usage stats as for a local agent.
+    #[test]
+    fn a_turn_end_hands_its_usage_and_meta_to_the_outcome() {
+        let got = outcome(end(
+            Some(json!({ "totalTokens": 128, "inputTokens": 100, "outputTokens": 20, "cachedReadTokens": 5 })),
+            Some(json!({ "usage": { "inputTokens": 1 } })),
+        ))
+        .unwrap();
+        let usage = got.usage.expect("usage");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (100, 20));
+        assert_eq!(usage.cached_read_tokens, Some(5));
+        assert!(got.meta.expect("meta").contains_key("usage"));
+    }
+
+    /// A malformed report is dropped, as a local adapter's is; the turn
+    /// still ends normally.
+    #[test]
+    fn a_malformed_report_is_dropped() {
+        let got = outcome(end(Some(json!("nope")), Some(json!(3)))).unwrap();
+        assert!(got.usage.is_none() && got.meta.is_none());
+        assert!(matches!(got.stop_reason, StopReason::EndTurn));
+        let got = outcome(end(None, None)).unwrap();
+        assert!(got.usage.is_none() && got.meta.is_none());
     }
 }
