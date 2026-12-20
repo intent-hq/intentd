@@ -24,6 +24,8 @@ pub const EXTRA_REDIRECTS_ENV: &str = "INTENTD_ACCOUNTS_EXTRA_REDIRECT_URIS";
 /// Seconds an idle keep-alive connection stays open; default 75. Keep it
 /// above the load balancer's idle timeout (60 s on the AWS ALB).
 pub const KEEP_ALIVE_IDLE_ENV: &str = "INTENTD_ACCOUNTS_KEEP_ALIVE_IDLE_SECS";
+/// The largest [`KEEP_ALIVE_IDLE_ENV`] accepted: a day.
+pub const MAX_KEEP_ALIVE_IDLE_SECS: u64 = 24 * 3600;
 
 /// The key file sealing the signing keys: `key_id=<base64 of 32 bytes>`
 /// lines, the server's key-file format; mode 600.
@@ -257,10 +259,13 @@ impl ServeSettings {
                 .trim()
                 .parse::<u64>()
                 .ok()
-                .filter(|s| *s > 0)
+                .filter(|s| (1..=MAX_KEEP_ALIVE_IDLE_SECS).contains(s))
                 .map(Duration::from_secs)
                 .ok_or_else(|| {
-                    format!("{KEEP_ALIVE_IDLE_ENV}: {secs:?} is not a positive number of seconds")
+                    format!(
+                        "{KEEP_ALIVE_IDLE_ENV}: {secs:?} is not a number of seconds \
+                         from 1 to {MAX_KEEP_ALIVE_IDLE_SECS}"
+                    )
                 })?;
         }
         let mut providers = Vec::new();
@@ -430,7 +435,7 @@ mod tests {
             read(&keep_alive).unwrap().limits.keep_alive_idle,
             Duration::from_secs(90)
         );
-        for bad in ["0", "-1", "1m"] {
+        for bad in ["0", "-1", "1m", "18446744073709551615", "86401"] {
             let mut keep_alive = both.to_vec();
             keep_alive.push((KEEP_ALIVE_IDLE_ENV, bad));
             assert!(read(&keep_alive).is_err(), "{bad}");

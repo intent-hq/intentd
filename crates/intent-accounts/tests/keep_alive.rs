@@ -52,6 +52,11 @@ async fn server_with(
 /// Sends one request and reads its whole response (`Content-Length`).
 async fn round_trip(conn: &mut TcpStream) -> String {
     conn.write_all(HEALTHZ).await.unwrap();
+    read_response(conn).await
+}
+
+/// Reads one whole response (`Content-Length`).
+async fn read_response(conn: &mut TcpStream) -> String {
     let mut response = Vec::new();
     let mut buf = [0u8; 1024];
     loop {
@@ -150,4 +155,39 @@ async fn a_new_connection_that_sends_nothing_closes_after_the_keep_alive_timeout
     let before = tokio::time::Instant::now();
     assert!(closed(&mut conn).await);
     assert_eq!(before.elapsed(), ConnLimits::default().keep_alive_idle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pipelined_partial_head_is_cut_off_like_any_slow_head() {
+    let (addr, _stop) = server().await;
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    // One write: a whole request, then half of the next head. The server
+    // reads both at once, so no later read marks the second head's start.
+    let mut bytes = HEALTHZ.to_vec();
+    bytes.extend_from_slice(b"GET /healthz HTTP/1.1\r\nHost: acc");
+    conn.write_all(&bytes).await.unwrap();
+    assert!(read_response(&mut conn).await.starts_with("HTTP/1.1 200"));
+    let before = tokio::time::Instant::now();
+    assert!(closed(&mut conn).await);
+    let waited = before.elapsed();
+    // elapsed-assert: allow — paused clock: `waited` is the server's deadline
+    assert!(waited <= Duration::from_secs(10), "head allowed {waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_body_is_not_taken_for_the_next_head() {
+    let (addr, _stop) = server().await;
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    conn.write_all(
+        b"POST /nowhere HTTP/1.1\r\nHost: accounts\r\nContent-Length: 11\r\n\r\n{\"a\": true}",
+    )
+    .await
+    .unwrap();
+    assert!(read_response(&mut conn).await.starts_with("HTTP/1.1 404"));
+    // timing-guard: paused clock; models the load balancer's idle wait.
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    assert!(
+        round_trip(&mut conn).await.starts_with("HTTP/1.1 200"),
+        "the body was taken for a slow head and the idle connection closed"
+    );
 }
