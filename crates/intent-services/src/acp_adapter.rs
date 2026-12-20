@@ -2429,13 +2429,14 @@ exit 0
     /// and whose leader reports SIGTERM by touching
     /// `$INTENTD_FAKE_NPX_TERMINATED` before exiting — the marker lets a test
     /// act at a known point inside the reap (after the snapshot and the
-    /// group signal, before the sweep).
+    /// group signal, before the sweep). The trap goes in before the pidfile
+    /// write: the test may start the reap as soon as the pidfile exists.
     const ESCAPING_FAKE_NPX_SCRIPT: &str = r#"#!/bin/bash
 printf '%s\n' "$PWD" > "$INTENTD_FAKE_NPX_REPORT.tmp" && mv "$INTENTD_FAKE_NPX_REPORT.tmp" "$INTENTD_FAKE_NPX_REPORT"
 set -m
+trap ': > "$INTENTD_FAKE_NPX_TERMINATED"; exit 0' TERM
 sleep 300 &
 echo $! > "$INTENTD_FAKE_NPX_PIDFILE"
-trap ': > "$INTENTD_FAKE_NPX_TERMINATED"; exit 0' TERM
 wait
 "#;
 
