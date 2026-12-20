@@ -2049,6 +2049,23 @@ parity_test!(mirrored_cloud_members_and_roles, |store, tenant| {
         store.mirror_host_member(&primary, Admin).await,
         Err(Error::InvalidInput(_))
     ));
+    // A cloud user whose identity is already the primary's is refused on
+    // every attempt, so a retrying sign-in cannot get a different answer.
+    store.upsert_principal(&primary).await.unwrap();
+    let impostor = person("cm-impostor", cloud("u-primary"), tenant, T1);
+    for _ in 0..2 {
+        assert!(matches!(
+            store.mirror_host_member(&impostor, Member).await,
+            Err(Error::InvalidInput(_))
+        ));
+    }
+    assert!(store.get_principal(&pid("cm-impostor")).await.is_err());
+    let owner = store.get_primary_principal().await.unwrap();
+    assert_eq!(owner.identity, Some(cloud("u-primary")));
+    assert_eq!(
+        store.get_host_role(&owner.id).await.unwrap(),
+        HostRole::Owner
+    );
     let mut nobody = person("cm-nobody", cloud("u-nobody"), tenant, T1);
     nobody.identity = None;
     nobody.github_user_id = None;
