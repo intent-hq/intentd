@@ -44,6 +44,11 @@
 //!   published 24 h before it signs; `GET /.well-known/jwks.json` serves
 //!   them.
 //!
+//! - **Orgs and tenants** ([`orgs`]): org owners and admins administer
+//!   every tenant of their org; other org members open only the tenants
+//!   they are members of. `POST /v1/tenants/{id}/token` mints a 24-hour
+//!   tenant access token carrying the caller's current role.
+//!
 //! [`http`] serves the service as the account API, and the
 //! `intentd-accounts` binary runs it ([`env`] reads its settings).
 //!
@@ -62,12 +67,18 @@ pub mod http;
 #[cfg(feature = "postgres")]
 pub mod keys;
 #[cfg(feature = "postgres")]
+pub mod orgs;
+#[cfg(feature = "postgres")]
 pub mod service;
 #[cfg(feature = "postgres")]
 mod store;
 
 pub use config::{AccountsConfig, Clock, KeyPolicy, ManualClock, SystemClock};
 pub use error::{AccountError, Result};
+#[cfg(feature = "postgres")]
+pub use orgs::{
+    OrgMemberView, OrgRole, OrgView, TenantMemberView, TenantStatus, TenantToken, TenantView,
+};
 pub use provider::{
     AuthorizeRequest, BoxFuture, GithubClient, GithubEndpoints, GoogleClient, GoogleEndpoints,
     OAuthApp, Provider, ProviderClient, ProviderProfile,

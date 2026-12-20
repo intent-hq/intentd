@@ -48,6 +48,33 @@ pub fn new_refresh_token() -> String {
     format!("{REFRESH_TOKEN_PREFIX}{}", random_token(32))
 }
 
+/// Lowercase RFC 4648 base32, a DNS-label alphabet.
+const BASE32_LOWER: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+/// A new tenant id: `t` and 12 lowercase base32 characters (60 random
+/// bits). It is the tenant's DNS label, never derived from a name, and
+/// cannot collide with a reserved label (`api`, `www`, `accounts`).
+///
+/// # Panics
+/// When the system random source fails.
+#[must_use]
+pub fn new_tenant_id() -> String {
+    let mut bytes = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .expect("system random source");
+    let value = u64::from_be_bytes(bytes);
+    let mut id = String::with_capacity(13);
+    id.push('t');
+    for i in 0..12 {
+        let bits = (value >> (5 * i)) & 0x1f;
+        id.push(char::from(
+            BASE32_LOWER[usize::try_from(bits).expect("5 bits")],
+        ));
+    }
+    id
+}
+
 /// SHA-256 of `secret`; the only form a code or token is stored in.
 #[must_use]
 pub fn hash_secret(secret: &str) -> Vec<u8> {
@@ -68,6 +95,15 @@ mod tests {
         // 128 bits in 26 characters: the first is at most '7'.
         assert!(a.as_bytes()[0] <= b'7');
         assert!(a < b);
+    }
+
+    #[test]
+    fn tenant_ids_are_dns_labels() {
+        let a = new_tenant_id();
+        assert_ne!(a, new_tenant_id());
+        assert_eq!(a.len(), 13);
+        assert!(a.starts_with('t'));
+        assert!(a[1..].bytes().all(|c| BASE32_LOWER.contains(&c)));
     }
 
     #[test]
