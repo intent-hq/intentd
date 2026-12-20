@@ -322,13 +322,13 @@ async fn a_tenant_added_at_runtime_is_claimed_within_three_seconds() {
 
     let tenant = format!("t-{}", run_id());
     add(&pool, std::slice::from_ref(&tenant)).await;
-    let added = tokio::time::Instant::now();
+    // A0: claimed within 3 s of the row (one 2 s tick plus the claim),
+    // stretched like every test budget on a slow runner.
     let within = Duration::from_secs(3).mul_f64(intentd_test_support::test_timeout_multiplier());
     until("the new tenant is claimed", &[&a], within, || async {
         holders(&pool).await.get(&tenant) == Some(&a.instance)
     })
     .await;
-    assert!(added.elapsed() <= within);
     until("a mounts it", &[&a], wait(), || async {
         log_of(&a).contains("placement: serving tenant")
     })
