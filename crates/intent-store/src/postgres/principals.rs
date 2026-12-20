@@ -12,10 +12,10 @@
 use std::collections::HashMap;
 
 use intent_core::{
-    now_iso, Error, EventDeliveryAccess, HostInvite, HostMember, HostMembershipState, HostRole,
-    Principal, PrincipalCredential, PrincipalId, PrincipalIdentity, Result, WorkspaceId,
-    WorkspaceInvite, WorkspaceMember, WorkspaceMembership, WorkspaceRole, WorkspaceStatus,
-    CHIEF_WORKSPACE_ID,
+    now_iso, Error, EventDeliveryAccess, HostInvite, HostMember, HostMemberRole,
+    HostMembershipState, HostRole, Principal, PrincipalCredential, PrincipalId, PrincipalIdentity,
+    Result, WorkspaceId, WorkspaceInvite, WorkspaceMember, WorkspaceMembership, WorkspaceRole,
+    WorkspaceStatus, CHIEF_WORKSPACE_ID,
 };
 use sqlx::postgres::{PgConnection, PgRow, Postgres};
 use sqlx::{Row, Transaction};
@@ -174,14 +174,11 @@ fn host_invite(row: &PgRow) -> Result<HostInvite> {
     })
 }
 
-fn host_role(is_primary: bool, is_member: bool) -> HostRole {
-    if is_primary {
-        HostRole::Owner
-    } else if is_member {
-        HostRole::Member
-    } else {
-        HostRole::Guest
-    }
+/// The host role from `principal.is_primary` and the `host_member.role`
+/// column (`NULL` when the principal is not a host member).
+fn host_role(is_primary: bool, member_role: Option<&str>) -> Result<HostRole> {
+    let member = member_role.map(HostMemberRole::from_db).transpose()?;
+    Ok(HostMemberRole::host_role(is_primary, member))
 }
 
 fn to_i64(n: u64) -> i64 {
@@ -548,8 +545,8 @@ impl PgStore {
         }
         let ids: Vec<&str> = ids.iter().map(|p| p.0.as_str()).collect();
         let mut sql = format!(
-            "SELECT {P_COLUMNS}, EXISTS(SELECT 1 FROM host_member h WHERE h.tenant_id = $1 \
-                 AND h.principal_id = p.id) AS is_member \
+            "SELECT {P_COLUMNS}, (SELECT h.role FROM host_member h WHERE h.tenant_id = $1 \
+                 AND h.principal_id = p.id) AS member_role \
              FROM principal p WHERE p.tenant_id = $1 AND p.id = ANY($2)"
         );
         if viewer.is_some() {
@@ -571,7 +568,10 @@ impl PgStore {
         rows.iter()
             .map(|row| {
                 let person = principal(row)?;
-                let role = host_role(person.is_primary, col(row, "is_member")?);
+                let role = host_role(
+                    person.is_primary,
+                    col::<Option<String>>(row, "member_role")?.as_deref(),
+                )?;
                 Ok((person, role))
             })
             .collect()
@@ -626,7 +626,7 @@ impl PgStore {
 
     pub async fn list_sharing_principals(&self) -> Result<Vec<(Principal, HostRole)>> {
         let sql = format!(
-            "SELECT {P_COLUMNS}, h.principal_id IS NOT NULL AS is_host_member \
+            "SELECT {P_COLUMNS}, h.role AS member_role \
              FROM principal p LEFT JOIN host_member h ON h.tenant_id = $1 AND h.principal_id = p.id \
              WHERE p.tenant_id = $1 AND p.is_primary = 0 AND EXISTS (SELECT 1 \
                  FROM principal_credential c WHERE c.tenant_id = $1 \
@@ -641,7 +641,10 @@ impl PgStore {
             .map_err(db)?;
         tx.commit().await.map_err(db)?;
         rows.iter()
-            .map(|r| Ok((principal(r)?, host_role(false, col(r, "is_host_member")?))))
+            .map(|r| {
+                let role = host_role(false, col::<Option<String>>(r, "member_role")?.as_deref())?;
+                Ok((principal(r)?, role))
+            })
             .collect()
     }
 
@@ -825,7 +828,8 @@ impl PgStore {
                      ELSE m.added_at END";
         let sql = format!(
             "SELECT {P_COLUMNS}, m.role AS direct_role, \
-                 h.principal_id IS NOT NULL AS is_host_member, {added} AS member_added_at \
+                 h.principal_id IS NOT NULL AS is_host_member, h.role AS member_role, \
+                 {added} AS member_added_at \
              FROM principal p JOIN workspace w ON w.tenant_id = $1 AND w.id = $2 \
              LEFT JOIN workspace_member m \
                  ON m.tenant_id = $1 AND m.workspace_id = w.id AND m.principal_id = p.id \
@@ -855,7 +859,10 @@ impl PgStore {
                     } else {
                         enum_from_db(&col::<String>(r, "direct_role")?)?
                     },
-                    host_role: host_role(principal.is_primary, host_member),
+                    host_role: host_role(
+                        principal.is_primary,
+                        col::<Option<String>>(r, "member_role")?.as_deref(),
+                    )?,
                     principal,
                     added_at: col(r, "member_added_at")?,
                 })
@@ -1895,7 +1902,7 @@ impl PgStore {
     pub async fn get_host_role(&self, principal_id: &PrincipalId) -> Result<HostRole> {
         let mut tx = self.begin().await?;
         let row = sqlx::query(
-            "SELECT p.is_primary, h.principal_id IS NOT NULL AS is_member \
+            "SELECT p.is_primary, h.role AS member_role \
              FROM principal p LEFT JOIN host_member h ON h.tenant_id = $1 AND h.principal_id = p.id \
              WHERE p.tenant_id = $1 AND p.id = $2",
         )
@@ -1906,10 +1913,10 @@ impl PgStore {
         .map_err(db)?
         .ok_or_else(|| Error::NotFound(format!("principal {principal_id}")))?;
         tx.commit().await.map_err(db)?;
-        Ok(host_role(
+        host_role(
             col::<i64>(&row, "is_primary")? != 0,
-            col(&row, "is_member")?,
-        ))
+            col::<Option<String>>(&row, "member_role")?.as_deref(),
+        )
     }
 
     pub async fn event_delivery_access(
@@ -1921,7 +1928,7 @@ impl PgStore {
         let mut tx = self.begin().await?;
         let row = sqlx::query(
             "SELECT p.is_primary, \
-                    h.principal_id IS NOT NULL AS is_host_member, \
+                    h.role AS member_role, \
                     w.id IS NOT NULL AS workspace_exists, \
                     m.role AS direct_role, \
                     s.id IS NOT NULL AS script_is_active_saved \
@@ -1951,8 +1958,8 @@ impl PgStore {
             .transpose()?;
         let role = host_role(
             col::<i64>(&row, "is_primary")? != 0,
-            col(&row, "is_host_member")?,
-        );
+            col::<Option<String>>(&row, "member_role")?.as_deref(),
+        )?;
         Ok(build_event_delivery_access(
             role,
             col(&row, "workspace_exists")?,
@@ -1967,7 +1974,7 @@ impl PgStore {
         let sql = format!(
             "SELECT p.id, p.is_primary, p.login, p.display_name, p.avatar_url, \
                     p.identity_provider, p.instance_host, p.external_user_id, \
-                    {added} AS added_at, s.revision \
+                    h.role AS member_role, {added} AS added_at, s.revision \
              FROM principal p LEFT JOIN host_member h ON h.tenant_id = $1 AND h.principal_id = p.id \
              CROSS JOIN host_membership_state s \
              WHERE p.tenant_id = $1 AND s.tenant_id = $1 AND s.id = 1 \
@@ -1991,11 +1998,14 @@ impl PgStore {
             .map(|row| {
                 Ok(HostMember {
                     principal_id: PrincipalId(col(row, "id")?),
-                    host_role: if col::<i64>(row, "is_primary")? != 0 {
-                        HostRole::Owner
-                    } else {
-                        HostRole::Member
-                    },
+                    host_role: host_role(
+                        col::<i64>(row, "is_primary")? != 0,
+                        Some(
+                            col::<Option<String>>(row, "member_role")?
+                                .as_deref()
+                                .unwrap_or("member"),
+                        ),
+                    )?,
                     login: col(row, "login")?,
                     display_name: col(row, "display_name")?,
                     avatar_url: col(row, "avatar_url")?,
@@ -2243,6 +2253,138 @@ impl PgStore {
             membership_added,
             revision,
         })
+    }
+
+    pub async fn mirror_host_member(
+        &self,
+        identity: &Principal,
+        role: HostMemberRole,
+    ) -> Result<crate::MirroredHostMember> {
+        let key = identity.identity_key().ok_or_else(|| {
+            Error::InvalidInput("a mirrored host member needs an identity".into())
+        })?;
+        if identity.is_primary {
+            return Err(Error::InvalidInput(
+                "the primary principal is already the host owner".into(),
+            ));
+        }
+        let tenant = self.tenant();
+        let mut tx = self.begin_write().await?;
+        let existing = principal_by_identity(&mut tx, tenant, &key).await?;
+        if existing.as_ref().is_some_and(|p| p.is_primary) {
+            return Err(Error::InvalidInput(
+                "the primary principal is already the host owner".into(),
+            ));
+        }
+        let now = now_iso();
+        let was_existing = existing.is_some();
+        let mut principal = existing.clone().unwrap_or_else(|| identity.clone());
+        principal.set_identity(key);
+        principal.login.clone_from(&identity.login);
+        principal.display_name.clone_from(&identity.display_name);
+        principal.avatar_url.clone_from(&identity.avatar_url);
+        let profile_changed = existing.as_ref().is_none_or(|e| {
+            e.login != principal.login
+                || e.display_name != principal.display_name
+                || e.avatar_url != principal.avatar_url
+        });
+        if profile_changed && was_existing {
+            principal.updated_at.clone_from(&now);
+        }
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT role FROM host_member WHERE tenant_id = $1 AND principal_id = $2",
+        )
+        .bind(tenant)
+        .bind(&principal.id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        let current = current
+            .as_deref()
+            .map(HostMemberRole::from_db)
+            .transpose()?;
+        let membership_added = current.is_none();
+        let role_changed = current.is_some_and(|c| c != role);
+        if profile_changed {
+            write_principal(&mut tx, tenant, &principal, was_existing).await?;
+        }
+        if membership_added {
+            sqlx::query(
+                "INSERT INTO host_member (tenant_id, principal_id, added_at, role) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(tenant)
+            .bind(&principal.id.0)
+            .bind(&now)
+            .bind(role.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+            sqlx::query(
+                "DELETE FROM principal_revocation WHERE tenant_id = $1 AND principal_id = $2",
+            )
+            .bind(tenant)
+            .bind(&principal.id.0)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        } else if role_changed {
+            sqlx::query(
+                "UPDATE host_member SET role = $3 WHERE tenant_id = $1 AND principal_id = $2",
+            )
+            .bind(tenant)
+            .bind(&principal.id.0)
+            .bind(role.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+            sqlx::query(
+                "UPDATE host_membership_state SET revision = revision + 1, \
+                 authorization_generation = authorization_generation + 1 \
+                 WHERE tenant_id = $1 AND id = 1",
+            )
+            .bind(tenant)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(crate::MirroredHostMember {
+            principal,
+            role,
+            membership_added,
+            role_changed,
+        })
+    }
+
+    pub async fn list_mirrored_host_members(
+        &self,
+        provider: &str,
+        host: &str,
+    ) -> Result<Vec<crate::MirroredMemberRow>> {
+        let mut tx = self.begin().await?;
+        let rows = sqlx::query(
+            "SELECT p.id, p.external_user_id, h.role FROM host_member h \
+             JOIN principal p ON p.tenant_id = $1 AND p.id = h.principal_id \
+             WHERE h.tenant_id = $1 AND p.identity_provider = $2 AND p.instance_host = $3 \
+             ORDER BY p.id COLLATE \"C\"",
+        )
+        .bind(self.tenant())
+        .bind(provider)
+        .bind(host)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        rows.iter()
+            .map(|row| {
+                Ok(crate::MirroredMemberRow {
+                    principal_id: PrincipalId(col(row, "id")?),
+                    external_user_id: col(row, "external_user_id")?,
+                    role: HostMemberRole::from_db(&col::<String>(row, "role")?)?,
+                })
+            })
+            .collect()
     }
 
     pub async fn remove_host_member(

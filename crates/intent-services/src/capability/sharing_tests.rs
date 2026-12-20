@@ -497,7 +497,7 @@ async fn sharing_cached_presence_role_read_cannot_undo_a_committed_upgrade() {
         .unwrap()
     });
     pause.wait_reached().await;
-    sqlx::query("INSERT INTO host_member VALUES (?,?)")
+    sqlx::query("INSERT INTO host_member (principal_id, added_at) VALUES (?,?)")
         .bind(f.guest.id.as_str())
         .bind(now_iso())
         .execute(f.svc.store.write_pool())
@@ -525,7 +525,7 @@ async fn sharing_member_preamble_is_truthful_qualified_and_uses_durable_role() {
     .unwrap()
     .unwrap();
     assert_eq!(guest,"Message from @same-handle (Same display), a collaborator (guest) of this workspace — not the workspace owner.");
-    sqlx::query("INSERT INTO host_member VALUES (?,?)")
+    sqlx::query("INSERT INTO host_member (principal_id, added_at) VALUES (?,?)")
         .bind(f.guest.id.as_str())
         .bind(now_iso())
         .execute(f.svc.store.write_pool())

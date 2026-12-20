@@ -803,7 +803,7 @@ async fn migration_seeds_existing_rows_without_rewriting_authority_and_restart_k
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO host_member VALUES('person','same-time')")
+    sqlx::query("INSERT INTO host_member (principal_id, added_at) VALUES('person','same-time')")
         .execute(&pool)
         .await
         .unwrap();
@@ -910,7 +910,7 @@ async fn credential_rebinding_and_principal_cascades_retire_all_affected_evidenc
         .insert_principal_credential(&f.person, "original-hash")
         .await
         .unwrap();
-    sqlx::query("INSERT INTO host_member VALUES(?,'same-time')")
+    sqlx::query("INSERT INTO host_member (principal_id, added_at) VALUES(?,'same-time')")
         .bind(f.person.as_str())
         .execute(f.store.write_pool())
         .await

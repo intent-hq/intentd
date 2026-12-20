@@ -16,7 +16,7 @@ async fn sharing_archive_preserves_retained_member_rows_and_effective_counts() {
     for (index, person) in people.iter().enumerate() {
         store.upsert_principal(person).await.unwrap();
         if index < 2 {
-            sqlx::query("INSERT INTO host_member VALUES (?,?)")
+            sqlx::query("INSERT INTO host_member (principal_id, added_at) VALUES (?,?)")
                 .bind(person.id.as_str())
                 .bind(now_iso())
                 .execute(store.write_pool())
@@ -352,7 +352,7 @@ async fn sharing_legacy_backfill_preserves_members_and_closed_invites() {
             sqlx::query("INSERT INTO workspace_member VALUES ('legacy',?,'collaborator','2026-01-01T00:00:00Z')").bind(id).execute(&pool).await.unwrap();
         }
         if is_member {
-            sqlx::query("INSERT INTO host_member VALUES (?,'2026-02-01T00:00:00Z')")
+            sqlx::query("INSERT INTO host_member (principal_id, added_at) VALUES (?,'2026-02-01T00:00:00Z')")
                 .bind(id)
                 .execute(&pool)
                 .await
@@ -412,7 +412,7 @@ async fn sharing_target_upgrade_fences_remove_before_deleting_retained_grant() {
         .begin_with("BEGIN IMMEDIATE")
         .await
         .unwrap();
-    sqlx::query("INSERT INTO host_member VALUES (?,?)")
+    sqlx::query("INSERT INTO host_member (principal_id, added_at) VALUES (?,?)")
         .bind(p.id.as_str())
         .bind(now_iso())
         .execute(&mut *tx)
@@ -554,7 +554,7 @@ async fn sharing_import_and_principal_cascades_rebuild_only_local_counts() {
         .add_workspace_member(&original, &p.id, WorkspaceRole::Collaborator)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO host_member VALUES (?,?)")
+    sqlx::query("INSERT INTO host_member (principal_id, added_at) VALUES (?,?)")
         .bind(p.id.as_str())
         .bind(now_iso())
         .execute(store.write_pool())
@@ -647,7 +647,7 @@ async fn sharing_capped_invite_observes_serialized_direct_add_and_expiry() {
         .is_none());
     // Upgrading the retained guest frees its seat. An expired reservation
     // must also be reconciled inside mint's admission transaction.
-    sqlx::query("INSERT INTO host_member VALUES (?,?)")
+    sqlx::query("INSERT INTO host_member (principal_id, added_at) VALUES (?,?)")
         .bind(guest.id.as_str())
         .bind(now_iso())
         .execute(store.write_pool())

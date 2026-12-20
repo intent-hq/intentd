@@ -14,6 +14,54 @@ pub enum HostRole {
     Guest,
 }
 
+/// A host member's role, as an external directory (the Intent cloud account
+/// API) sets it. `Admin` resolves to [`HostRole::Owner`]: an administrator of
+/// the host beside the primary principal. Members added by an invite are
+/// always `Member`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostMemberRole {
+    #[default]
+    Member,
+    Admin,
+}
+
+impl HostMemberRole {
+    /// The stored `host_member.role` value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Admin => "admin",
+        }
+    }
+
+    /// Parse a stored `host_member.role` value.
+    ///
+    /// # Errors
+    /// Returns `Internal` for any other value.
+    pub fn from_db(value: &str) -> Result<Self> {
+        match value {
+            "member" => Ok(Self::Member),
+            "admin" => Ok(Self::Admin),
+            other => Err(Error::Internal(format!(
+                "unknown host member role {other:?}"
+            ))),
+        }
+    }
+
+    /// The host role a principal holds: the primary is always the owner, and
+    /// an `Admin` member is too.
+    #[must_use]
+    pub const fn host_role(is_primary: bool, member: Option<Self>) -> HostRole {
+        match (is_primary, member) {
+            (true, _) | (false, Some(Self::Admin)) => HostRole::Owner,
+            (false, Some(Self::Member)) => HostRole::Member,
+            (false, None) => HostRole::Guest,
+        }
+    }
+}
+
 /// Narrow delivery-time authorization snapshot for `MembershipGate::allows`,
 /// resolved in a single store query without workspace enrichment, sharing
 /// snapshots, or script runtime locks.
