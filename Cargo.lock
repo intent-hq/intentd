@@ -2867,6 +2867,7 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "intent-app",
+ "intent-cloud-auth",
  "intent-core",
  "intent-git",
  "intent-node-connections",

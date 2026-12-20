@@ -216,7 +216,7 @@ impl Services {
             .await;
     }
 
-    async fn host_membership_event(
+    pub(crate) async fn host_membership_event(
         &self,
         event_type: &str,
         data: Value,

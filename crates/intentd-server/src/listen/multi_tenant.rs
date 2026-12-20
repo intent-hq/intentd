@@ -1334,7 +1334,12 @@ where
         "dispatching tenant upgrade"
     );
 
-    ws.handle_accepted_stream(stream, head, client_ip).await
+    let hop = intent_transport::AcceptedHop {
+        tenant,
+        router_mtls: hop == HopKind::RouterMtls,
+    };
+    ws.handle_accepted_stream_via(stream, head, client_ip, hop)
+        .await
 }
 
 fn resolve_tenant_and_client_ip(

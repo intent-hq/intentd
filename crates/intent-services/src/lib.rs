@@ -70,6 +70,7 @@ mod agent_locks;
 mod agent_rpc;
 mod agent_rpc_backends;
 pub(crate) mod app_ops;
+mod cloud_admission;
 mod remote_artifacts;
 #[cfg(windows)]
 mod win_thread;
@@ -1704,6 +1705,10 @@ pub struct Services {
     /// on the server host. Fixed by [`Services::with_tenant_kind`] when the
     /// tenant opens, before any of its work starts.
     tenant_kind: intent_core::TenantKind,
+    /// Verifies Intent cloud sign-ins and answers revocation checks for a
+    /// cloud tenant ([`Services::with_cloud_authority`]); `None` elsewhere,
+    /// so no cloud sign-in is admitted.
+    cloud_authority: Option<Arc<dyn intent_core::cloud_session::CloudAuthority>>,
     /// Set when this tenant is served as a replica (stage D): another
     /// instance holds the tenant lease. Set once by
     /// [`Services::with_replica`] before any listener serves.
@@ -2609,6 +2614,7 @@ impl Services {
             node_mode: false,
             run_mode: intent_core::settings_file::DaemonMode::Regular,
             tenant_kind: intent_core::TenantKind::SelfHosted,
+            cloud_authority: None,
             replica: None,
             runtime_host: jobs::JobPlacement::RuntimeHost,
             hook_eval_timeout: runtime_config::HOOK_EVAL_TIMEOUT,
@@ -2925,6 +2931,17 @@ impl Services {
     #[must_use]
     pub fn tenant_kind(&self) -> intent_core::TenantKind {
         self.tenant_kind
+    }
+
+    /// Admit Intent cloud sign-ins with `authority` (a cloud tenant only;
+    /// `intentd-server` sets it with the tenant kind).
+    #[must_use]
+    pub fn with_cloud_authority(
+        mut self,
+        authority: Arc<dyn intent_core::cloud_session::CloudAuthority>,
+    ) -> Self {
+        self.cloud_authority = Some(authority);
+        self
     }
 
     /// Refuse work that would run a process or read host paths on this
@@ -21187,6 +21204,29 @@ impl WorkspaceApi for Services {
         self.replica.as_ref().map(|replica| {
             intent_core::request_scope::ScopeLog::for_replica(replica.scope_totals().clone())
         })
+    }
+
+    fn cloud_admit(
+        &self,
+        token: String,
+        tenant: String,
+    ) -> BoxFuture<
+        '_,
+        std::result::Result<
+            intent_core::cloud_session::CloudAdmission,
+            intent_core::cloud_session::CloudRefusal,
+        >,
+    > {
+        Box::pin(self.cloud_admit_op(token, tenant))
+    }
+
+    fn cloud_credential_current(
+        &self,
+        principal_id: intent_core::PrincipalId,
+        session: intent_core::cloud_session::CloudSession,
+        admitted_role: intent_core::HostRole,
+    ) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(self.cloud_credential_current_op(principal_id, session, admitted_role))
     }
 
     fn replica_credential_current(

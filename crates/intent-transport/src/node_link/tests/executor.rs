@@ -824,11 +824,12 @@ async fn a_self_hosted_tenant_keeps_every_credential_path() {
     assert_eq!(status, 101, "the preview tunnel");
 }
 
-/// A cloud tenant (monorepo cloud accounts design §6.8) refuses the legacy
-/// owner token, per-principal bearer credentials and `?token=` with `401`,
-/// answers `/invite` with `404` (invites live in the account API) and
-/// refuses `/tunnel` with `403` (it reaches the shared server's loopback),
-/// whatever credential is offered.
+/// A cloud tenant (monorepo cloud accounts design §6.8) refuses every `/ws`
+/// upgrade that did not come over the router hop with `403`, whatever it
+/// offers (the legacy owner token, a per-principal credential, `?token=` or
+/// nothing); only the router forwards cloud sign-ins. It answers `/invite`
+/// with `404` (invites live in the account API) and refuses `/tunnel` with
+/// `403` (it reaches the shared server's loopback), whatever is offered.
 #[tokio::test]
 async fn a_cloud_tenant_refuses_every_credential_path_invite_and_tunnel() {
     let machine = Machine::start(Mode::Secure { ws_enabled: true }).await;
@@ -838,21 +839,21 @@ async fn a_cloud_tenant_refuses_every_credential_path_invite_and_tunnel() {
     let (status, _) = machine
         .upgrade("/ws", &[("authorization", owner.as_str())])
         .await;
-    assert_eq!(status, 401, "the legacy owner token by header");
+    assert_eq!(status, 403, "the legacy owner token by header");
     let (status, _) = machine
         .upgrade(&format!("/ws?token={}", owner_token()), &[])
         .await;
-    assert_eq!(status, 401, "the legacy owner token by query");
+    assert_eq!(status, 403, "the legacy owner token by query");
     let (status, _) = machine
         .upgrade(&format!("/ws?token={}", member_token()), &[])
         .await;
-    assert_eq!(status, 401, "a per-principal credential by query");
+    assert_eq!(status, 403, "a per-principal credential by query");
     let (status, _) = machine
         .upgrade("/ws", &[("authorization", member.as_str())])
         .await;
-    assert_eq!(status, 401, "a per-principal credential by header");
+    assert_eq!(status, 403, "a per-principal credential by header");
     let (status, _) = machine.upgrade("/ws", &[]).await;
-    assert_eq!(status, 401, "no credential");
+    assert_eq!(status, 403, "no credential");
     for headers in [vec![], vec![("authorization", owner.as_str())]] {
         let (status, _) = machine.upgrade("/invite", &headers).await;
         assert_eq!(status, 404, "/invite is not served for a cloud tenant");
@@ -871,7 +872,8 @@ async fn a_cloud_tenant_refuses_every_credential_path_invite_and_tunnel() {
 }
 
 /// Before dispatch is ready a cloud tenant's bootstrap seat admits nothing
-/// either: the owner token is refused, by header and by query.
+/// either: the owner token is refused off the router hop, by header and by
+/// query.
 #[tokio::test]
 async fn a_cloud_tenant_bootstrap_seat_refuses_the_owner_token() {
     let dir = tempfile::tempdir().unwrap();
@@ -905,10 +907,10 @@ async fn a_cloud_tenant_bootstrap_seat_refuses_the_owner_token() {
         &[("authorization", owner.as_str())],
     )
     .await;
-    assert_eq!(status, 401, "the bootstrap seat by header");
+    assert_eq!(status, 403, "the bootstrap seat by header");
     let query = format!("/ws?token={}", owner_token());
     let (status, _) = upgrade_tls(port, &certificate, &query, &[]).await;
-    assert_eq!(status, 401, "the bootstrap seat by query");
+    assert_eq!(status, 403, "the bootstrap seat by query");
     for (path, want) in [("/invite", 404), ("/tunnel", 403)] {
         let (status, _) = upgrade_tls(
             port,
@@ -934,7 +936,7 @@ async fn a_cloud_tenant_bootstrap_seat_refuses_the_owner_token() {
         &[("authorization", owner.as_str())],
     )
     .await;
-    assert_eq!(status, 401, "once ready");
+    assert_eq!(status, 403, "once ready, still off the router hop");
     server.stop().await;
 }
 

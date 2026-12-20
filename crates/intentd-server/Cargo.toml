@@ -29,6 +29,7 @@ postgres = ["intent-store/postgres", "intent-services/nats"]
 base64 = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 intent-app = { workspace = true }
+intent-cloud-auth = { path = "../intent-cloud-auth", version = "0.0.0" }
 intent-core = { workspace = true }
 intent-git = { workspace = true }
 intent-services = { workspace = true }

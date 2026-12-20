@@ -256,6 +256,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("node_mode", Handle),
     ("run_mode", Handle),
     ("tenant_kind", Handle),
+    ("cloud_authority", Wired("the server's cloud token verifier and revocation set, shared by its tenants")),
     ("replica", PerProcess("this process's view of its replica role: the lease holder its own watcher read and its own counters; it orders no write")),
     ("runtime_host", Handle),
     ("hook_eval_timeout", Handle),

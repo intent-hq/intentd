@@ -262,6 +262,16 @@ fn same_credential(a: Option<&WireCredential>, b: Option<&WireCredential>) -> bo
                 authority: ba,
             }),
         ) => a == b && Arc::ptr_eq(aa, ba),
+        (
+            Some(WireCredential::Cloud {
+                principal_id: a,
+                session: sa,
+            }),
+            Some(WireCredential::Cloud {
+                principal_id: b,
+                session: sb,
+            }),
+        ) => a == b && sa == sb,
         _ => false,
     }
 }

@@ -29,6 +29,7 @@ pub mod caller;
 pub mod chief_cwd;
 pub mod cli_env;
 pub mod clock;
+pub mod cloud_session;
 pub mod condensed_timeline;
 pub mod config;
 pub mod conversation_goal;

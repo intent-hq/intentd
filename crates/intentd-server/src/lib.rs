@@ -40,6 +40,7 @@ use std::time::Duration;
 use intent_core::tenant_fence::SelfFenceReport;
 
 mod agent_counts;
+pub mod cloud_auth;
 pub mod forward;
 #[cfg(unix)]
 pub mod listen;

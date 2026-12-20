@@ -782,6 +782,22 @@ impl OpenedForwardedAppSession {
 
 /// The HTTPS+WSS listener. Cheap to clone (`Arc` inside); `start()`/`stop()` are
 /// single-flight and idempotent.
+/// How a multi-tenant listener reached a tenant
+/// ([`WsApiServer::handle_accepted_stream_via`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedHop {
+    /// The tenant the listener selected.
+    pub tenant: String,
+    /// The upgrade came over the internal router mTLS hop, from a peer
+    /// presenting a router certificate.
+    pub router_mtls: bool,
+}
+
+/// The `Sec-WebSocket-Protocol` entry prefix that carries a bearer token
+/// (`intent.bearer.<jwt>`). The router moves it into `Authorization`; one
+/// that still reaches the server is refused.
+pub const BEARER_SUBPROTOCOL_PREFIX: &str = "intent.bearer.";
+
 #[derive(Clone)]
 pub struct WsApiServer {
     inner: Arc<WsInner>,
@@ -1610,7 +1626,32 @@ impl WsApiServer {
         let epoch = self.inner.executor_links.as_ref().map_or(0, |l| l.epoch());
         self.inner
             .clone()
-            .handle_parsed_head(stream, head, epoch, Some(client_ip))
+            .handle_parsed_head(stream, head, epoch, Some(client_ip), None)
+            .await
+    }
+
+    /// [`Self::handle_accepted_stream`] for a multi-tenant listener that
+    /// says which tenant it selected and over which hop. A cloud tenant
+    /// admits Intent cloud sign-ins only with a [`AcceptedHop`] naming the
+    /// router mTLS hop.
+    ///
+    /// # Errors
+    ///
+    /// Propagates underlying I/O errors during the HTTP/WebSocket handshake.
+    pub async fn handle_accepted_stream_via<S>(
+        &self,
+        stream: S,
+        head: ParsedUpgradeHead,
+        client_ip: IpAddr,
+        hop: AcceptedHop,
+    ) -> std::io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let epoch = self.inner.executor_links.as_ref().map_or(0, |l| l.epoch());
+        self.inner
+            .clone()
+            .handle_parsed_head(stream, head, epoch, Some(client_ip), Some(hop))
             .await
     }
 
@@ -1699,6 +1740,40 @@ impl std::ops::Deref for WsInner {
 }
 
 impl WsInner {
+    /// Admit an Intent cloud sign-in on a cloud tenant, or say how to
+    /// refuse it: only over the router mTLS hop (`403` otherwise), only
+    /// once the tenant is ready (`503`), only with `Authorization: Bearer`
+    /// (a `?token=` query or a bearer subprotocol is `401`), then
+    /// [`WorkspaceApi::cloud_admit`].
+    async fn admit_cloud(
+        &self,
+        hop: Option<&AcceptedHop>,
+        ready: bool,
+        authorization: Option<&str>,
+        target: &str,
+        ws_protocols: &[String],
+    ) -> std::result::Result<intent_core::cloud_session::CloudAdmission, (u16, &'static str)> {
+        let Some(hop) = hop.filter(|hop| hop.router_mtls) else {
+            return Err((403, "Forbidden"));
+        };
+        if !ready {
+            return Err((503, "Service Unavailable"));
+        }
+        let smuggled = crate::auth::query_param(target, "token").is_some()
+            || ws_protocols.iter().any(|p| {
+                p.get(..BEARER_SUBPROTOCOL_PREFIX.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(BEARER_SUBPROTOCOL_PREFIX))
+            });
+        let token = crate::auth::extract_bearer_token(authorization);
+        let (Some(token), false) = (token, smuggled) else {
+            return Err((401, "Unauthorized"));
+        };
+        self.api
+            .cloud_admit(token, hop.tenant.clone())
+            .await
+            .map_err(intent_core::cloud_session::CloudRefusal::http_status)
+    }
+
     /// Accept TCP connections until `shutdown` fires. When a TLS acceptor is
     /// configured the raw TCP stream is first wrapped in TLS (production posture,
     /// `wss://`); in insecure dev mode the plain TCP stream drives the HTTP
@@ -1817,7 +1892,7 @@ impl WsInner {
         let Some(head) = parse_upgrade_head(&raw) else {
             return reject(&mut stream, 400, "Bad Request").await;
         };
-        self.handle_parsed_head(stream, head, epoch, client_ip)
+        self.handle_parsed_head(stream, head, epoch, client_ip, None)
             .await
     }
 
@@ -1827,6 +1902,7 @@ impl WsInner {
         head: ParsedUpgradeHead,
         epoch: u64,
         client_ip: Option<IpAddr>,
+        hop: Option<AcceptedHop>,
     ) -> std::io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1912,14 +1988,31 @@ impl WsInner {
             );
             return reject(&mut stream, 403, "Forbidden").await;
         }
-        // A cloud tenant admits only Intent cloud sign-ins: the legacy owner
-        // token, per-principal bearer credentials, `?token=` and the
-        // credential-less dev seat never admit a client, before startup
-        // finishes or after.
-        if cloud {
-            tracing::debug!(client_ip = ?client_ip, path, "ws upgrade refused: cloud tenant");
-            return reject(&mut stream, 401, "Unauthorized").await;
-        }
+        // A cloud tenant admits only Intent cloud sign-ins (monorepo cloud
+        // accounts design §6.2, §6.8), and only over the router mTLS hop:
+        // the legacy owner token, per-principal bearer credentials,
+        // `?token=`, a bearer subprotocol and the credential-less dev seat
+        // never admit a client, before startup finishes or after.
+        let cloud_admission = if cloud {
+            match self
+                .admit_cloud(
+                    hop.as_ref(),
+                    ready,
+                    authorization.as_deref(),
+                    target,
+                    &head.ws_protocols,
+                )
+                .await
+            {
+                Ok(admission) => Some(admission),
+                Err((status, reason)) => {
+                    tracing::debug!(client_ip = ?client_ip, path, status, "ws upgrade refused: cloud tenant");
+                    return reject(&mut stream, status, reason).await;
+                }
+            }
+        } else {
+            None
+        };
         if !ready {
             return self
                 .bootstrap_upgrade(stream, path, target, authorization.as_deref(), ws_key)
@@ -1971,7 +2064,9 @@ impl WsInner {
         // (auth off) is the local user, exactly like UDS.
         // Subscribe before admission so an upgrade racing revocation cannot miss it.
         let revocations = self.api.subscribe_principal_revocations();
-        let admitted = if self.auth_enabled {
+        let admitted = if let Some(admission) = cloud_admission {
+            Some(crate::auth::AdmittedCredential::cloud(admission))
+        } else if self.auth_enabled {
             // Keychain-backed token reads can stall on a locked/prompting OS
             // keychain; [`AsyncTokenStore`] offloads to the blocking pool with
             // a bounded per-call timeout + single-flight cache so a hung
@@ -1998,7 +2093,11 @@ impl WsInner {
         let credential = admitted
             .as_ref()
             .map_or(ResolvedCredential::Legacy, |c| c.resolved.clone());
-        let principal_credential = matches!(credential, ResolvedCredential::Principal(_));
+        let principal_credential = matches!(
+            credential,
+            ResolvedCredential::Principal(_) | ResolvedCredential::Cloud(_)
+        );
+        let cloud_credential = matches!(credential, ResolvedCredential::Cloud(_));
         let caller = credential.into_caller(self.api.as_ref()).await;
         if principal_credential && caller.is_none() {
             return reject(&mut stream, 401, "Unauthorized").await;
@@ -2047,11 +2146,13 @@ impl WsInner {
         // both are refused with 503. The seats ride with the connection task
         // so an aborted (heartbeat-reaped) task returns them like a clean
         // exit does. The legacy token — the primary — is never counted.
+        // A cloud tenant's members are the org's people, not guests: the
+        // guest caps do not count them.
         let guest = match &caller {
             Some(Caller::Wire {
                 principal_id,
                 host_role: intent_core::HostRole::Member | intent_core::HostRole::Guest,
-            }) => {
+            }) if !cloud_credential => {
                 let Some(admission) = self.guests.admit_connection(principal_id).await else {
                     return reject_guest_cap_spent(&mut stream).await;
                 };
@@ -2071,7 +2172,7 @@ impl WsInner {
             };
             let credential_binding = admitted
                 .as_ref()
-                .and_then(|a| a.binding(self.token_store.as_ref()?, caller.as_ref()?));
+                .and_then(|a| a.binding(self.token_store.as_ref(), caller.as_ref()?));
             let req = crate::forward::ForwardTunnelRequest {
                 caller: caller.clone(),
                 credential: credential_binding,
@@ -2787,7 +2888,7 @@ impl WsInner {
         }
         let credential_binding = admitted
             .as_ref()
-            .and_then(|admitted| admitted.binding(self.token_store.as_ref()?, caller.as_ref()?));
+            .and_then(|admitted| admitted.binding(self.token_store.as_ref(), caller.as_ref()?));
         let read_connection = crate::context::with_credential_context(
             true,
             caller.clone(),
@@ -2854,8 +2955,15 @@ impl WsInner {
         // (`replica_gate::credential_valid`). The check runs in its own task,
         // so this loop's traffic never cancels it half-way; dropping the
         // guard ends it with the connection.
+        // A cloud sign-in is re-checked the same way on every process (the
+        // holder too): revocations arrive per process from the account API,
+        // and a sign-out ends only its own session's connections.
+        let cloud_session = matches!(
+            credential_binding,
+            Some(intent_core::caller::WireCredential::Cloud { .. })
+        );
         let (mut replica_lost, _replica_watch) =
-            if self.api.is_replica() && credential_binding.is_some() {
+            if (self.api.is_replica() || cloud_session) && credential_binding.is_some() {
                 let (lost, guard) = crate::replica_gate::watch_credential(
                     self.api.clone(),
                     credential_binding.clone(),

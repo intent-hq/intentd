@@ -45,7 +45,7 @@ async fn original_binding_lease_fences_rotation_then_rejects_the_original_secret
         .await
         .unwrap();
     let binding = admitted(&store, "original-disposable-token")
-        .binding(&store, &owner())
+        .binding(Some(&store), &owner())
         .unwrap();
     let WireCredential::Legacy {
         principal_id,
@@ -62,7 +62,7 @@ async fn original_binding_lease_fences_rotation_then_rejects_the_original_secret
     replace.await.unwrap();
     assert!(authority.authorize().await.is_err());
     let fresh = admitted(&store, "replacement-disposable-token")
-        .binding(&store, &owner())
+        .binding(Some(&store), &owner())
         .unwrap();
     let WireCredential::Legacy {
         authority: replacement,
@@ -79,7 +79,8 @@ async fn original_binding_lease_fences_rotation_then_rejects_the_original_secret
 async fn absent_cleared_or_foreign_bearer_never_uses_the_current_token() {
     let (_dir, store) = store();
     let original = admitted(&store, "original-disposable-token");
-    let WireCredential::Legacy { authority, .. } = original.binding(&store, &owner()).unwrap()
+    let WireCredential::Legacy { authority, .. } =
+        original.binding(Some(&store), &owner()).unwrap()
     else {
         panic!("expected binding");
     };
@@ -96,7 +97,7 @@ async fn absent_cleared_or_foreign_bearer_never_uses_the_current_token() {
     drop(authority.authorize().await.unwrap());
     store.store_token("").await.unwrap();
     assert!(authority.authorize().await.is_err());
-    assert!(original.binding(&store, &Caller::Daemon).is_none());
+    assert!(original.binding(Some(&store), &Caller::Daemon).is_none());
 }
 
 #[tokio::test]
@@ -111,7 +112,7 @@ async fn personal_binding_preserves_its_admitted_principal_and_original_hash() {
     );
     let binding = original
         .binding(
-            &store,
+            Some(&store),
             &Caller::Wire {
                 principal_id: principal.clone(),
                 host_role: HostRole::Member,

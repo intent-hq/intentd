@@ -1739,8 +1739,9 @@ async fn plant_cloud_credentials(services: &Services) -> (String, String) {
 
 /// A3b (monorepo cloud accounts design §6.8 and §12): a cloud tenant
 /// refuses the legacy owner token, a member's per-principal bearer
-/// credential and `?token=` (`401`), answers `/invite` with `404` and refuses
-/// `/tunnel` (`403`), on the public hop and on the router mTLS hop. Its
+/// credential and `?token=` (`401` on the router mTLS hop, `403` on the
+/// public hop, which admits no sign-in at all), answers `/invite` with `404`
+/// and refuses `/tunnel` (`403`), on both hops. Its
 /// mount creates no owner token. A self-hosted tenant mounted beside it on
 /// the same listener keeps every path (the control).
 #[tokio::test]
@@ -1792,7 +1793,9 @@ async fn a_cloud_tenant_refuses_every_credential_path_beside_a_self_hosted_one()
     let port = listener.ws_port();
     let host = "cloud.intent.example";
 
-    // Public hop: every credential path is refused.
+    // Public hop: every credential path is refused, before any credential
+    // is read (`403`: a cloud tenant admits sign-ins over the router hop
+    // only).
     for (case, token) in [
         (
             "the legacy owner token by query",
@@ -1804,7 +1807,7 @@ async fn a_cloud_tenant_refuses_every_credential_path_beside_a_self_hosted_one()
         let err = wss_public(port, host, host, "/ws", token, &[])
             .await
             .expect_err(case);
-        assert_eq!(refused_status(&err), Some(401), "{case}");
+        assert_eq!(refused_status(&err), Some(403), "{case}");
     }
     for (case, token) in [
         ("the legacy owner token by header", &owner_planted),
@@ -1814,7 +1817,7 @@ async fn a_cloud_tenant_refuses_every_credential_path_beside_a_self_hosted_one()
         let err = wss_public(port, host, host, "/ws", None, &[("Authorization", &bearer)])
             .await
             .expect_err(case);
-        assert_eq!(refused_status(&err), Some(401), "{case}");
+        assert_eq!(refused_status(&err), Some(403), "{case}");
     }
     let err = wss_public(port, host, host, "/invite", None, &[])
         .await
@@ -1891,5 +1894,231 @@ async fn a_cloud_tenant_cannot_be_the_default_tenant() {
         !dir.path().join("server.sock").exists(),
         "no local socket is bound for it"
     );
+    listener.stop().await;
+}
+
+/// Test signer and authority for Intent cloud sign-ins on a cloud tenant
+/// (A3a, monorepo cloud accounts design §6.2): tokens verify against the
+/// signer's key, and a session is revoked while its `sid` is listed.
+struct CloudFixture {
+    signer: intent_cloud_auth::Es256Signer,
+    revoked_sids: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl CloudFixture {
+    fn new() -> Self {
+        Self {
+            signer: intent_cloud_auth::Es256Signer::generate("k1").unwrap(),
+            revoked_sids: Arc::default(),
+        }
+    }
+
+    fn authority(&self) -> Arc<dyn intent_core::cloud_session::CloudAuthority> {
+        use intentd_server::cloud_auth::{JwksFetch, RevocationCheck, ServerCloudAuthority};
+        let jwks = intent_cloud_auth::Jwks {
+            keys: vec![self.signer.public_jwk()],
+        };
+        let cache = Arc::new(intent_cloud_auth::JwksCache::new(
+            intent_cloud_auth::KeySet::from_jwks(&jwks).unwrap(),
+            std::time::Duration::from_secs(30),
+        ));
+        let fetch: JwksFetch = Arc::new(|| Box::pin(async { Err("offline".to_owned()) }));
+        let sids = Arc::clone(&self.revoked_sids);
+        let revoked: RevocationCheck =
+            Arc::new(move |session| sids.lock().unwrap().contains(&session.sid));
+        Arc::new(ServerCloudAuthority::new(cache, fetch, revoked))
+    }
+
+    fn token(&self, tenant: &str, user: &str, sid: &str, admin: bool) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .cast_signed();
+        self.signer
+            .sign(&intent_cloud_auth::AccessClaims {
+                iss: intent_cloud_auth::ISSUER.into(),
+                aud: intent_cloud_auth::audience_for(tenant),
+                sub: user.into(),
+                tid: tenant.into(),
+                role: if admin {
+                    intent_cloud_auth::TenantRole::Admin
+                } else {
+                    intent_cloud_auth::TenantRole::Member
+                },
+                sid: sid.into(),
+                generation: 1,
+                iat: now - 5,
+                nbf: now - 5,
+                exp: now + 3600,
+                jti: format!("j-{sid}"),
+                name: Some(format!("{user} name")),
+                avatar: None,
+            })
+            .unwrap()
+    }
+
+    fn revoke(&self, sid: &str) {
+        self.revoked_sids.lock().unwrap().push(sid.to_owned());
+    }
+}
+
+/// A3a red-first (A0 §12): a cloud sign-in is admitted only over the router
+/// mTLS hop (the public hop is `403`), with the token's tenant (another
+/// tenant's token is `403`) and only from `Authorization` (`?token=` or a
+/// bearer subprotocol is `401`). The user is mirrored as a host member: an
+/// admin is a host administrator and a member is not. A revoked session's
+/// open connection closes, and its token no longer upgrades.
+#[tokio::test]
+async fn cloud_sign_ins_bind_mirrored_members_over_the_router_hop_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = MtlsFixture::generate();
+    let fixture = CloudFixture::new();
+    let listener = MultiTenantListener::start(multi_config(
+        dir.path(),
+        Some("intent.example"),
+        None,
+        None,
+        Some(mtls.internal_config()),
+    ))
+    .await
+    .unwrap();
+    let (cloud, cloud_bus, cloud_rev) = sqlite_tenant(dir.path(), "cloud").await;
+    let cloud = cloud
+        .with_tenant_kind(intent_core::TenantKind::Cloud)
+        .with_cloud_authority(fixture.authority());
+    let connections = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "cloud",
+            services: &cloud,
+            bus: &cloud_bus,
+            reverse: cloud_rev,
+            connections: &connections,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+    let internal = listener.internal_port().expect("internal mTLS bound");
+    let proto = ROUTER_PROTOCOL_VERSION.to_string();
+    let routed = |bearer: &str| {
+        vec![
+            ("X-Intent-Router-Protocol".to_owned(), proto.clone()),
+            ("X-Intent-Tenant".to_owned(), "cloud".to_owned()),
+            ("Authorization".to_owned(), format!("Bearer {bearer}")),
+        ]
+    };
+    let dial = |headers: Vec<(String, String)>, token_query: Option<String>| {
+        let config = mtls.router_client_config();
+        async move {
+            let pairs: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            wss_internal(internal, config, "/ws", token_query.as_deref(), &pairs).await
+        }
+    };
+
+    let admin = fixture.token("cloud", "u-admin", "s-admin", true);
+    let member = fixture.token("cloud", "u-member", "s-member", false);
+
+    // The public hop never admits a cloud sign-in.
+    let host = "cloud.intent.example";
+    let bearer = format!("Bearer {admin}");
+    let err = wss_public(
+        listener.ws_port(),
+        host,
+        host,
+        "/ws",
+        None,
+        &[("Authorization", &bearer)],
+    )
+    .await
+    .expect_err("public hop");
+    assert_eq!(refused_status(&err), Some(403), "public hop");
+
+    // Another tenant's token, a query token and a bearer subprotocol.
+    let other = fixture.token("other", "u-admin", "s-admin", true);
+    let err = dial(routed(&other), None).await.expect_err("other tenant");
+    assert_eq!(refused_status(&err), Some(403), "another tenant's token");
+    let err = dial(routed(&admin)[..2].to_vec(), Some(admin.clone()))
+        .await
+        .expect_err("query token");
+    assert_eq!(refused_status(&err), Some(401), "?token=");
+    let mut smuggled = routed(&admin);
+    smuggled.push((
+        "Sec-WebSocket-Protocol".to_owned(),
+        format!("intent.v1, intent.bearer.{admin}"),
+    ));
+    let err = dial(smuggled, None).await.expect_err("bearer subprotocol");
+    assert_eq!(refused_status(&err), Some(401), "bearer subprotocol");
+    let mut shouted = routed(&admin);
+    shouted.push((
+        "Sec-WebSocket-Protocol".to_owned(),
+        format!("Intent.Bearer.{admin}"),
+    ));
+    let err = dial(shouted, None).await.expect_err("bearer subprotocol");
+    assert_eq!(
+        refused_status(&err),
+        Some(401),
+        "bearer subprotocol, any case"
+    );
+    let err = dial(routed("not-a-jwt"), None).await.expect_err("garbage");
+    assert_eq!(refused_status(&err), Some(401), "a malformed token");
+
+    // The admin is a host administrator; the member is not.
+    let mut admin_ws = dial(routed(&admin), None).await.expect("admin admitted");
+    let listed = ws_rpc(&mut admin_ws, 1, "host.members.list", json!({})).await;
+    let members = result(&listed)["members"].as_array().cloned().unwrap();
+    let roles: Vec<(&str, &str)> = members
+        .iter()
+        .map(|m| {
+            (
+                m["displayName"].as_str().unwrap_or_default(),
+                m["hostRole"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert!(
+        roles.contains(&("u-admin name", "owner")),
+        "the admin is mirrored as an administrator: {listed}"
+    );
+    let mut member_ws = dial(routed(&member), None).await.expect("member admitted");
+    let refused = ws_rpc(&mut member_ws, 2, "host.members.list", json!({})).await;
+    assert!(
+        refused.get("error").is_some(),
+        "a member is not an administrator: {refused}"
+    );
+    let store = cloud.store();
+    let mirrored = store
+        .list_mirrored_host_members("intent", "cloud.intentapp.dev")
+        .await
+        .unwrap();
+    let mut mirrored: Vec<_> = mirrored
+        .iter()
+        .map(|m| (m.external_user_id.clone(), m.role))
+        .collect();
+    mirrored.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        mirrored,
+        vec![
+            ("u-admin".to_owned(), intent_core::HostMemberRole::Admin),
+            ("u-member".to_owned(), intent_core::HostMemberRole::Member),
+        ]
+    );
+
+    // Revoking the member's session closes its open connection, and the
+    // token no longer upgrades; the admin's session is untouched.
+    fixture.revoke("s-member");
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+        common::ws_ends(&mut member_ws),
+    )
+    .await
+    .expect("the revoked session's connection closes");
+    let err = dial(routed(&member), None).await.expect_err("revoked");
+    assert_eq!(refused_status(&err), Some(401), "a revoked session");
+    result(&ws_rpc(&mut admin_ws, 3, "host.members.list", json!({})).await);
+
     listener.stop().await;
 }

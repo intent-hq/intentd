@@ -739,12 +739,18 @@ pub(crate) async fn verify_forwarded_caller(
     if target.holder_stopping() {
         return Err(ForwardReply::NotHolder);
     }
-    // A cloud tenant admits neither the legacy owner token nor per-principal
-    // bearer credentials (monorepo cloud accounts design §6.8), so no
-    // forwarded call may carry one, whatever the holder's store still holds.
-    if api.tenant_kind().is_cloud() {
+    // A cloud tenant admits only Intent cloud sign-ins (monorepo cloud
+    // accounts design §6.8): no forwarded call may carry the legacy owner
+    // token or a per-principal credential, whatever the holder's store still
+    // holds, and no other tenant admits a cloud sign-in.
+    let cloud_caller = matches!(envelope.caller, ForwardedCaller::Cloud { .. });
+    if api.tenant_kind().is_cloud() != cloud_caller {
         return Err(ForwardReply::AuthRevoked {
-            reason: "a cloud tenant admits no legacy or per-principal credential".to_owned(),
+            reason: if cloud_caller {
+                "only a cloud tenant admits a cloud sign-in".to_owned()
+            } else {
+                "a cloud tenant admits no legacy or per-principal credential".to_owned()
+            },
         });
     }
 
@@ -822,6 +828,35 @@ pub(crate) async fn verify_forwarded_caller(
             let cred = WireCredential::Legacy {
                 principal_id: principal_id.clone(),
                 authority: token_store.legacy_authority(stored),
+            };
+            (caller, cred, principal_id.clone())
+        }
+        ForwardedCaller::Cloud {
+            principal_id,
+            host_role,
+            session,
+        } => {
+            let current = api
+                .cloud_credential_current(principal_id.clone(), session.clone(), *host_role)
+                .await;
+            match current {
+                Ok(true) => {}
+                Err(_) if target.holder_stopping() => {
+                    return Err(ForwardReply::NotHolder);
+                }
+                Ok(false) | Err(_) => {
+                    return Err(ForwardReply::AuthRevoked {
+                        reason: "cloud session revoked or host role changed".to_owned(),
+                    });
+                }
+            }
+            let caller = Caller::Wire {
+                principal_id: principal_id.clone(),
+                host_role: *host_role,
+            };
+            let cred = WireCredential::Cloud {
+                principal_id: principal_id.clone(),
+                session: session.clone(),
             };
             (caller, cred, principal_id.clone())
         }

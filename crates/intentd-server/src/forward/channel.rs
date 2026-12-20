@@ -1170,6 +1170,10 @@ pub(crate) struct AccessWatch {
     revocations: Option<broadcast::Receiver<intent_core::PrincipalRevocation>>,
     role_changes: Option<intent_services::Subscription>,
     token_changes: Option<watch::Receiver<Option<String>>>,
+    /// A cloud sign-in's session: re-checked on a timer, since a revocation
+    /// (a sign-out, say) may end it without a principal revocation or a
+    /// roster change.
+    cloud_session: Option<intent_core::cloud_session::CloudSession>,
 }
 
 impl AccessWatch {
@@ -1179,12 +1183,17 @@ impl AccessWatch {
         token_store: Option<&AsyncTokenStore>,
         bus: Option<&intent_services::EventBus>,
     ) -> Self {
+        let cloud_session = match raw_caller {
+            ForwardedCaller::Cloud { session, .. } => Some(session.clone()),
+            _ => None,
+        };
         let (host_role, token_hash, is_legacy) = match raw_caller {
             ForwardedCaller::Principal {
                 host_role,
                 token_hash,
                 ..
             } => (*host_role, token_hash.clone(), false),
+            ForwardedCaller::Cloud { host_role, .. } => (*host_role, String::new(), false),
             ForwardedCaller::LegacyOwner { token_hash, .. } => {
                 (HostRole::Owner, token_hash.clone(), true)
             }
@@ -1216,6 +1225,7 @@ impl AccessWatch {
             revocations,
             role_changes,
             token_changes,
+            cloud_session,
         }
     }
 
@@ -1246,6 +1256,11 @@ impl AccessWatch {
                 () = wait_token_change(&mut self.token_changes, &self.token_hash) => {
                     return;
                 }
+                () = cloud_recheck_tick(self.cloud_session.is_some()) => {
+                    if !self.recheck_current(fence).await {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -1257,6 +1272,18 @@ impl AccessWatch {
         if self.is_legacy {
             return true;
         }
+        if let Some(session) = &self.cloud_session {
+            return matches!(
+                self.api
+                    .cloud_credential_current(
+                        self.principal_id.clone(),
+                        session.clone(),
+                        self.host_role,
+                    )
+                    .await,
+                Ok(true)
+            );
+        }
         matches!(
             self.api
                 .replica_credential_current(
@@ -1267,6 +1294,18 @@ impl AccessWatch {
                 .await,
             Ok(true)
         )
+    }
+}
+
+/// How often a forwarded cloud channel re-checks its session, as a
+/// connection does ([`intent_transport`]'s credential recheck).
+const CLOUD_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn cloud_recheck_tick(cloud: bool) {
+    if cloud {
+        tokio::time::sleep(CLOUD_RECHECK).await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 

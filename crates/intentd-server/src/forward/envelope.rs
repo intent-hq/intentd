@@ -143,6 +143,14 @@ pub enum ForwardedCaller {
         host_role: HostRole,
         token_hash: String,
     },
+    /// An Intent cloud sign-in on a cloud tenant (monorepo cloud accounts
+    /// design §6.7): the holder re-checks the session against its
+    /// revocation set and the mirrored host role before every call.
+    Cloud {
+        principal_id: PrincipalId,
+        host_role: HostRole,
+        session: intent_core::cloud_session::CloudSession,
+    },
     App {
         app_id: String,
         session_id: String,
@@ -156,9 +164,9 @@ impl ForwardedCaller {
     #[must_use]
     pub fn principal_id(&self) -> Option<&PrincipalId> {
         match self {
-            Self::LegacyOwner { principal_id, .. } | Self::Principal { principal_id, .. } => {
-                Some(principal_id)
-            }
+            Self::LegacyOwner { principal_id, .. }
+            | Self::Principal { principal_id, .. }
+            | Self::Cloud { principal_id, .. } => Some(principal_id),
             Self::App { .. } | Self::UnauthenticatedInvite => None,
         }
     }
