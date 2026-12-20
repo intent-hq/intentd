@@ -5,8 +5,7 @@
 
 use intent_core::{
     now_iso, EventDeliveryAccess, HostInvite, HostMember, HostMemberRole, HostMembershipState,
-    HostRole, Principal,
-    PrincipalId, PrincipalIdentity, WorkspaceId, WorkspaceRole,
+    HostRole, Principal, PrincipalId, PrincipalIdentity, WorkspaceId, WorkspaceRole,
 };
 use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
 
@@ -424,19 +423,19 @@ impl crate::SqliteStore {
             .iter()
             .map(|row| {
                 Ok(HostMember {
-                principal_id: PrincipalId(row.get("id")),
-                host_role: host_role_of(row, row.get::<bool, _>("is_primary"), "member_role")?,
-                login: row.get("login"),
-                display_name: row.get("display_name"),
-                avatar_url: row.get("avatar_url"),
-                identity: row
-                    .get::<Option<String>, _>("identity_provider")
-                    .map(|provider| PrincipalIdentity {
-                        provider,
-                        host: row.get("instance_host"),
-                        external_user_id: row.get("external_user_id"),
-                    }),
-                added_at: row.get("added_at"),
+                    principal_id: PrincipalId(row.get("id")),
+                    host_role: host_role_of(row, row.get::<bool, _>("is_primary"), "member_role")?,
+                    login: row.get("login"),
+                    display_name: row.get("display_name"),
+                    avatar_url: row.get("avatar_url"),
+                    identity: row
+                        .get::<Option<String>, _>("identity_provider")
+                        .map(|provider| PrincipalIdentity {
+                            provider,
+                            host: row.get("instance_host"),
+                            external_user_id: row.get("external_user_id"),
+                        }),
+                    added_at: row.get("added_at"),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -735,7 +734,10 @@ impl crate::SqliteStore {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(db_error)?;
-        let current = current.as_deref().map(HostMemberRole::from_db).transpose()?;
+        let current = current
+            .as_deref()
+            .map(HostMemberRole::from_db)
+            .transpose()?;
         let membership_added = current.is_none();
         let role_changed = current.is_some_and(|c| c != role);
         if principal_authority_changes(&mut tx, &principal).await?

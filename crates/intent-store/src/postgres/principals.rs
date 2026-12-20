@@ -12,10 +12,10 @@
 use std::collections::HashMap;
 
 use intent_core::{
-    now_iso, Error, EventDeliveryAccess, HostInvite, HostMember, HostMemberRole, HostMembershipState, HostRole,
-    Principal, PrincipalCredential, PrincipalId, PrincipalIdentity, Result, WorkspaceId,
-    WorkspaceInvite, WorkspaceMember, WorkspaceMembership, WorkspaceRole, WorkspaceStatus,
-    CHIEF_WORKSPACE_ID,
+    now_iso, Error, EventDeliveryAccess, HostInvite, HostMember, HostMemberRole,
+    HostMembershipState, HostRole, Principal, PrincipalCredential, PrincipalId, PrincipalIdentity,
+    Result, WorkspaceId, WorkspaceInvite, WorkspaceMember, WorkspaceMembership, WorkspaceRole,
+    WorkspaceStatus, CHIEF_WORKSPACE_ID,
 };
 use sqlx::postgres::{PgConnection, PgRow, Postgres};
 use sqlx::{Row, Transaction};
@@ -2299,7 +2299,10 @@ impl PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(db)?;
-        let current = current.as_deref().map(HostMemberRole::from_db).transpose()?;
+        let current = current
+            .as_deref()
+            .map(HostMemberRole::from_db)
+            .transpose()?;
         let membership_added = current.is_none();
         let role_changed = current.is_some_and(|c| c != role);
         if profile_changed {

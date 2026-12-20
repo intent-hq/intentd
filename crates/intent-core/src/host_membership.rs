@@ -44,7 +44,9 @@ impl HostMemberRole {
         match value {
             "member" => Ok(Self::Member),
             "admin" => Ok(Self::Admin),
-            other => Err(Error::Internal(format!("unknown host member role {other:?}"))),
+            other => Err(Error::Internal(format!(
+                "unknown host member role {other:?}"
+            ))),
         }
     }
 

@@ -1989,7 +1989,13 @@ parity_test!(mirrored_cloud_members_and_roles, |store, tenant| {
         .is_empty());
 
     // Removal revokes; the account API adding the user back restores them.
-    assert!(store.remove_host_member(&pid("cm-bob")).await.unwrap().removed);
+    assert!(
+        store
+            .remove_host_member(&pid("cm-bob"))
+            .await
+            .unwrap()
+            .removed
+    );
     assert!(store
         .principal_instructions_revoked(&pid("cm-bob"))
         .await
@@ -2007,7 +2013,13 @@ parity_test!(mirrored_cloud_members_and_roles, |store, tenant| {
 
     // An admin can be removed like any member.
     store.mirror_host_member(&ann, Admin).await.unwrap();
-    assert!(store.remove_host_member(&pid("cm-ann")).await.unwrap().removed);
+    assert!(
+        store
+            .remove_host_member(&pid("cm-ann"))
+            .await
+            .unwrap()
+            .removed
+    );
     assert_eq!(
         store.get_host_role(&pid("cm-ann")).await.unwrap(),
         HostRole::Guest
