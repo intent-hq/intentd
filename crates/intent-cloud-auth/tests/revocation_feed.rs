@@ -1,8 +1,8 @@
 //! The revocation feed against a real `nats-server` and a fake catch-up
 //! source (feature `client`). Skips when no `nats-server` is installed,
-//! unless `INTENTD_REQUIRE_NATS=1`.
+//! unless `INTENTD_REQUIRE_NATS=1`. Unix only, like the `nats-server` fixture.
 
-#![cfg(feature = "client")]
+#![cfg(all(feature = "client", unix))]
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
