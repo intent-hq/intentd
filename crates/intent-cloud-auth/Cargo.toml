@@ -1,0 +1,25 @@
+[package]
+name = "intent-cloud-auth"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Cloud access tokens: claims, JWKS, ES256 sign and verify; shared by the account API, router and server; never linked by the desktop intentd"
+# Not released or packaged: no release-plz entry, no cargo-dist artifact.
+publish = false
+
+[package.metadata.dist]
+dist = false
+
+# Kept small on purpose: the router and the server both link this crate.
+# Every dependency here is already in the lockfile through other crates.
+[dependencies]
+base64 = { workspace = true }
+ring = "0.17"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

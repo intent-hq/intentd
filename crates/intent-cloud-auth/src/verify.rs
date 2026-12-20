@@ -1,0 +1,248 @@
+//! Access-token verification.
+
+use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
+use serde::Deserialize;
+
+use crate::{b64, tenant_from_audience, AccessClaims, KeySet, ALG, ISSUER};
+
+/// Allowed clock difference, in seconds, for `exp` and `nbf`.
+pub const CLOCK_SKEW_SECS: i64 = 60;
+
+/// Longest token accepted, so a huge header cannot cost a big decode.
+const MAX_TOKEN_LEN: usize = 8 * 1024;
+
+/// Why a token was refused. Callers answer every variant with the same
+/// bare `401` / `403`; the variant is for logs and tests.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum VerifyError {
+    /// Not a well-formed compact JWS with JSON header and claims.
+    #[error("malformed token")]
+    Malformed,
+    /// The header `alg` is not ES256.
+    #[error("unsupported alg")]
+    UnsupportedAlg,
+    /// The key set has no key for the header `kid`.
+    #[error("unknown kid {0:?}")]
+    UnknownKid(String),
+    /// The signature does not verify.
+    #[error("bad signature")]
+    BadSignature,
+    /// `iss` is not [`ISSUER`].
+    #[error("wrong issuer")]
+    WrongIssuer,
+    /// `aud` is not the expected audience, or `tid` disagrees with it.
+    #[error("wrong audience")]
+    WrongAudience,
+    /// `exp` has passed (beyond the skew).
+    #[error("expired")]
+    Expired,
+    /// `nbf` is in the future (beyond the skew).
+    #[error("not yet valid")]
+    NotYetValid,
+}
+
+#[derive(Deserialize)]
+struct Header {
+    alg: String,
+    #[serde(default)]
+    kid: Option<String>,
+}
+
+/// The `kid` of `token`'s header, without verifying anything.
+///
+/// # Errors
+/// [`VerifyError::Malformed`] or [`VerifyError::UnsupportedAlg`].
+pub(crate) fn header_kid(token: &str) -> Result<String, VerifyError> {
+    let header = token.split('.').next().ok_or(VerifyError::Malformed)?;
+    let header: Header = b64::decode(header)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or(VerifyError::Malformed)?;
+    if header.alg != ALG {
+        return Err(VerifyError::UnsupportedAlg);
+    }
+    header
+        .kid
+        .filter(|kid| !kid.is_empty())
+        .ok_or(VerifyError::Malformed)
+}
+
+/// Verifies `token` against `keys` for `expected_aud` (see
+/// [`crate::audience_for`]) at `now` (seconds since the Unix epoch).
+///
+/// # Errors
+/// A [`VerifyError`] naming the first check that failed.
+pub fn verify(
+    token: &str,
+    keys: &KeySet,
+    expected_aud: &str,
+    now: i64,
+) -> Result<AccessClaims, VerifyError> {
+    if token.len() > MAX_TOKEN_LEN {
+        return Err(VerifyError::Malformed);
+    }
+    let mut parts = token.split('.');
+    let (Some(header), Some(payload), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(VerifyError::Malformed);
+    };
+    let kid = header_kid(token)?;
+    let point = keys.get(&kid).ok_or(VerifyError::UnknownKid(kid))?;
+    let signature = b64::decode(signature).ok_or(VerifyError::Malformed)?;
+    let signing_input_len = header.len() + 1 + payload.len();
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
+        .verify(&token.as_bytes()[..signing_input_len], &signature)
+        .map_err(|_| VerifyError::BadSignature)?;
+    let claims: AccessClaims = b64::decode(payload)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or(VerifyError::Malformed)?;
+    if claims.iss != ISSUER {
+        return Err(VerifyError::WrongIssuer);
+    }
+    if claims.aud != expected_aud || tenant_from_audience(&claims.aud) != Some(claims.tid.as_str())
+    {
+        return Err(VerifyError::WrongAudience);
+    }
+    if claims.exp.saturating_add(CLOCK_SKEW_SECS) <= now {
+        return Err(VerifyError::Expired);
+    }
+    if claims.nbf.saturating_sub(CLOCK_SKEW_SECS) > now {
+        return Err(VerifyError::NotYetValid);
+    }
+    Ok(claims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{audience_for, Es256Signer, Jwks, TenantRole};
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn claims(tenant: &str) -> AccessClaims {
+        AccessClaims {
+            iss: ISSUER.into(),
+            aud: audience_for(tenant),
+            sub: "01JUSER".into(),
+            tid: tenant.into(),
+            role: TenantRole::Member,
+            sid: "sess".into(),
+            generation: 1,
+            iat: NOW,
+            nbf: NOW,
+            exp: NOW + 24 * 3600,
+            jti: "jti".into(),
+            name: Some("Ada".into()),
+            avatar: None,
+        }
+    }
+
+    fn keys(signer: &Es256Signer) -> KeySet {
+        KeySet::from_jwks(&Jwks {
+            keys: vec![signer.public_jwk()],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn accepts_a_good_token() {
+        let signer = Es256Signer::generate("k1").unwrap();
+        let token = signer.sign(&claims("t1")).unwrap();
+        let got = verify(&token, &keys(&signer), "tenant:t1", NOW + 10).unwrap();
+        assert_eq!(got, claims("t1"));
+    }
+
+    #[test]
+    fn refuses_another_tenant() {
+        let signer = Es256Signer::generate("k1").unwrap();
+        let token = signer.sign(&claims("t1")).unwrap();
+        assert_eq!(
+            verify(&token, &keys(&signer), "tenant:t2", NOW),
+            Err(VerifyError::WrongAudience)
+        );
+        let mut mismatched = claims("t1");
+        mismatched.tid = "t2".into();
+        let token = signer.sign(&mismatched).unwrap();
+        assert_eq!(
+            verify(&token, &keys(&signer), "tenant:t1", NOW),
+            Err(VerifyError::WrongAudience)
+        );
+    }
+
+    #[test]
+    fn checks_time_with_skew() {
+        let signer = Es256Signer::generate("k1").unwrap();
+        let keys = keys(&signer);
+        let token = signer.sign(&claims("t1")).unwrap();
+        let exp = NOW + 24 * 3600;
+        assert!(verify(&token, &keys, "tenant:t1", exp + CLOCK_SKEW_SECS - 1).is_ok());
+        assert_eq!(
+            verify(&token, &keys, "tenant:t1", exp + CLOCK_SKEW_SECS),
+            Err(VerifyError::Expired)
+        );
+        assert!(verify(&token, &keys, "tenant:t1", NOW - CLOCK_SKEW_SECS).is_ok());
+        assert_eq!(
+            verify(&token, &keys, "tenant:t1", NOW - CLOCK_SKEW_SECS - 1),
+            Err(VerifyError::NotYetValid)
+        );
+    }
+
+    #[test]
+    fn refuses_unknown_kid_other_key_and_tampering() {
+        let signer = Es256Signer::generate("k1").unwrap();
+        let other = Es256Signer::generate("k2").unwrap();
+        let token = signer.sign(&claims("t1")).unwrap();
+        assert_eq!(
+            verify(&token, &keys(&other), "tenant:t1", NOW),
+            Err(VerifyError::UnknownKid("k1".into()))
+        );
+        // Same kid, different key: the signature fails.
+        let impostor = Es256Signer::generate("k1").unwrap();
+        assert_eq!(
+            verify(&token, &keys(&impostor), "tenant:t1", NOW),
+            Err(VerifyError::BadSignature)
+        );
+        // Swap in another payload under the original signature.
+        let mut admin = claims("t1");
+        admin.role = TenantRole::Admin;
+        let forged_payload = signer.sign(&admin).unwrap();
+        let parts: Vec<&str> = token.split('.').collect();
+        let forged: Vec<&str> = forged_payload.split('.').collect();
+        let tampered = format!("{}.{}.{}", parts[0], forged[1], parts[2]);
+        assert_eq!(
+            verify(&tampered, &keys(&signer), "tenant:t1", NOW),
+            Err(VerifyError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn refuses_alg_none_wrong_issuer_and_garbage() {
+        let signer = Es256Signer::generate("k1").unwrap();
+        let keys = keys(&signer);
+        let none_header = b64::encode(br#"{"alg":"none","kid":"k1"}"#);
+        let payload = b64::encode(serde_json::to_vec(&claims("t1")).unwrap());
+        assert_eq!(
+            verify(
+                &format!("{none_header}.{payload}."),
+                &keys,
+                "tenant:t1",
+                NOW
+            ),
+            Err(VerifyError::UnsupportedAlg)
+        );
+        let mut wrong_iss = claims("t1");
+        wrong_iss.iss = "https://evil.example".into();
+        let token = signer.sign(&wrong_iss).unwrap();
+        assert_eq!(
+            verify(&token, &keys, "tenant:t1", NOW),
+            Err(VerifyError::WrongIssuer)
+        );
+        for garbage in ["", "a", "a.b", "a.b.c.d", &"x".repeat(MAX_TOKEN_LEN + 1)] {
+            assert_eq!(
+                verify(garbage, &keys, "tenant:t1", NOW),
+                Err(VerifyError::Malformed),
+                "{garbage:.20}"
+            );
+        }
+    }
+}
