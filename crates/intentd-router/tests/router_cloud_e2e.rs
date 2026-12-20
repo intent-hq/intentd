@@ -588,18 +588,21 @@ async fn upstream_gets_only_the_bearer_and_no_client_intent_headers() {
     assert_eq!(hops.len(), 1);
     assert_eq!(hops[0].authorization.as_deref(), Some(auth.as_str()));
     assert_eq!(hops[0].cookie, None, "no second credential beside the bearer");
-    let names: Vec<&str> = hops[0]
+    let mut names: Vec<&str> = hops[0]
         .intent_headers
         .iter()
         .map(|(n, _)| n.as_str())
         .collect();
+    names.sort_unstable();
     assert_eq!(
         names,
-        ["x-intent-tenant", "x-intent-router-protocol"],
+        ["x-intent-router-protocol", "x-intent-tenant"],
         "only the router's own x-intent-* headers: {:?}",
         hops[0].intent_headers
     );
-    assert_eq!(hops[0].intent_headers[0].1, "tc1");
+    assert!(hops[0]
+        .intent_headers
+        .contains(&("x-intent-tenant".into(), "tc1".into())));
     rig.finish().await;
 }
 
@@ -780,7 +783,16 @@ async fn cloud_hosts_get_the_wildcard_cert_and_self_hosted_hosts_are_unchanged()
     assert!(hop
         .intent_headers
         .contains(&("x-intent-custom".into(), "kept".into())));
-    let (resp, _) = raw(port, &alpha, &upgrade_head(&alpha, "/ws?token=abc", "")).await;
+    let (resp, _) = raw(
+        port,
+        &alpha,
+        &upgrade_head(
+            &alpha,
+            "/ws?token=abc",
+            "Sec-WebSocket-Protocol: intent.v1\r\n",
+        ),
+    )
+    .await;
     assert!(
         resp.starts_with("HTTP/1.1 101"),
         "query tokens still pass on self-hosted: {resp}"
