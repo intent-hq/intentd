@@ -32,6 +32,8 @@ use std::sync::OnceLock;
 
 use serde::Serialize;
 
+use crate::io_priority::AgentIoPriority;
+
 #[cfg(target_os = "linux")]
 mod cgroup;
 #[cfg(target_os = "linux")]
@@ -85,8 +87,10 @@ pub enum WorkloadKind {
     ModelServer,
     /// A `ws.script` run.
     Script,
-    /// An interactive terminal.
+    /// An interactive terminal a person types into.
     Terminal,
+    /// A terminal an agent opened over ACP (`terminal/create`).
+    AgentTerminal,
     /// A `host.exec` call.
     HostExec,
     /// A repository's own archive script.
@@ -112,6 +116,7 @@ impl WorkloadKind {
             Self::ModelServer => "model",
             Self::Script => "script",
             Self::Terminal => "term",
+            Self::AgentTerminal => "agent-term",
             Self::HostExec => "exec",
             Self::Archive => "archive",
             Self::CacheWarm => "cache-warm",
@@ -123,10 +128,62 @@ impl WorkloadKind {
     pub fn oom_score_adj(self) -> i32 {
         match self {
             Self::Agent | Self::Adapter | Self::Mcp | Self::ModelServer => AGENT_OOM_SCORE_ADJ,
-            Self::Script | Self::Terminal | Self::HostExec | Self::Archive | Self::CacheWarm => {
-                TASK_OOM_SCORE_ADJ
-            }
+            Self::Script
+            | Self::Terminal
+            | Self::AgentTerminal
+            | Self::HostExec
+            | Self::Archive
+            | Self::CacheWarm => TASK_OOM_SCORE_ADJ,
         }
+    }
+
+    /// Whether the workload starts at the agents' CPU and IO priority (daemon
+    /// nice plus [`crate::priority::agent_nice`], IO per
+    /// [`crate::io_priority::agent_io_priority`]) rather than the daemon's.
+    /// Background work an agent or the daemon starts (scripts, `host.exec`
+    /// and the hooks that call it, agent terminals) must never outrank the
+    /// agent CLIs, or a busy host stops serving the agents. A terminal a
+    /// person types into keeps the daemon's priority so it stays responsive.
+    /// Agent CLIs and adapters are demoted at their own spawn sites
+    /// (`intent_acp::AgentPriority`); MCP and model servers are left as they
+    /// were.
+    #[must_use]
+    pub fn runs_at_agent_priority(self) -> bool {
+        match self {
+            Self::Script
+            | Self::AgentTerminal
+            | Self::HostExec
+            | Self::Archive
+            | Self::CacheWarm => true,
+            Self::Agent | Self::Adapter | Self::Mcp | Self::ModelServer | Self::Terminal => false,
+        }
+    }
+
+    /// The nice increment over the daemon this workload starts with (`0` =
+    /// the daemon's priority); see [`Self::runs_at_agent_priority`].
+    #[must_use]
+    pub fn nice_increment(self) -> i32 {
+        if self.runs_at_agent_priority() {
+            crate::priority::configured_agent_nice()
+        } else {
+            0
+        }
+    }
+
+    /// The IO priority this workload starts at ([`AgentIoPriority::Off`] =
+    /// the daemon's); see [`Self::runs_at_agent_priority`].
+    #[must_use]
+    pub fn io_priority(self) -> AgentIoPriority {
+        if self.runs_at_agent_priority() {
+            crate::io_priority::agent_io_priority()
+        } else {
+            AgentIoPriority::Off
+        }
+    }
+
+    /// Whether the workload starts below the daemon's CPU or IO priority.
+    fn is_demoted(self) -> bool {
+        self.nice_increment() > 0 || self.io_priority() != AgentIoPriority::Off
     }
 
     /// Whether an OOM kill in this workload is reported by a daemon log line
@@ -334,6 +391,32 @@ pub struct PtyLaunch {
     pub args: Vec<String>,
     /// The workload's leaf in cgroup mode.
     pub leaf: Option<Leaf>,
+    /// The workload kind whose CPU and IO priority the spawner must still
+    /// apply right after spawning (see [`Self::finish_spawn`]); `None` when
+    /// the shim applies it or none is due.
+    pub after_spawn: Option<WorkloadKind>,
+}
+
+impl PtyLaunch {
+    /// Apply what the launch could not set before `exec`: lower the freshly
+    /// spawned child `pid` to the [`Self::after_spawn`] kind's priority.
+    /// Without the shim there is no hook before the program runs, so this is
+    /// best effort: a process the child forks before this call keeps the
+    /// daemon's priority. The IO side is Linux-only (macOS sets only its own
+    /// IO policy), and Windows PTY children keep the daemon's priority class.
+    pub fn finish_spawn(&self, pid: Option<u32>) {
+        let (Some(kind), Some(pid)) = (self.after_spawn, pid) else {
+            return;
+        };
+        #[cfg(unix)]
+        crate::priority::raise_nice(libc::id_t::from(pid), kind.nice_increment());
+        #[cfg(target_os = "linux")]
+        if let Ok(pid) = i32::try_from(pid) {
+            crate::io_priority::lower_io_priority(pid, kind.io_priority());
+        }
+        #[cfg(not(unix))]
+        let _ = (kind, pid);
+    }
 }
 
 impl Workload {
@@ -352,11 +435,18 @@ impl Workload {
         self.kind
     }
 
-    /// Configure `cmd` so its child joins this workload's leaf and takes its
-    /// `oom_score_adj` before it runs any code. Keep the returned leaf for as
-    /// long as the workload's result matters (memory-limit reporting, stop);
-    /// dropping it early is harmless. Never makes the spawn fail.
+    /// Configure `cmd` so its child joins this workload's leaf, takes its
+    /// `oom_score_adj` and starts at its CPU and IO priority
+    /// ([`WorkloadKind::nice_increment`], [`WorkloadKind::io_priority`])
+    /// before it runs any code. Keep the
+    /// returned leaf for as long as the workload's result matters
+    /// (memory-limit reporting, stop); dropping it early is harmless. Never
+    /// makes the spawn fail. On Windows the priority is a creation flag that
+    /// replaces earlier ones: set any of your own afterwards, OR-ing in
+    /// [`Self::priority_class_flags`].
     pub fn apply(&self, cmd: &mut std::process::Command) -> Option<Leaf> {
+        crate::priority::apply_reduced_priority(cmd, self.kind.nice_increment());
+        crate::io_priority::apply_reduced_io_priority(cmd, self.kind.io_priority());
         #[cfg(target_os = "linux")]
         {
             if mode() == ContainmentMode::None {
@@ -371,6 +461,14 @@ impl Workload {
             let _ = cmd;
             None
         }
+    }
+
+    /// The priority-class creation flag [`Self::apply`] sets on Windows (`0`
+    /// when the workload keeps the daemon's class).
+    #[cfg(windows)]
+    #[must_use]
+    pub fn priority_class_flags(&self) -> u32 {
+        crate::priority::reduced_priority_class(self.kind.nice_increment())
     }
 
     /// [`Self::apply`] for a `tokio` command.
@@ -388,13 +486,15 @@ impl Workload {
     }
 
     /// The program and argv for a PTY spawn of `program args…`: the
-    /// `cgroup-exec` shim around it on Linux, unchanged elsewhere.
+    /// `cgroup-exec` shim around it on Linux once [`init`] ran, unchanged
+    /// elsewhere. Pass the spawned child to [`PtyLaunch::finish_spawn`].
     #[must_use]
     pub fn pty_launch(&self, program: &str, args: &[String]) -> PtyLaunch {
         let passthrough = || PtyLaunch {
             program: program.to_owned(),
             args: args.to_vec(),
             leaf: None,
+            after_spawn: self.kind.is_demoted().then_some(self.kind),
         };
         #[cfg(target_os = "linux")]
         {
@@ -409,6 +509,16 @@ impl Workload {
             }
             shim.push("--oom-score-adj".into());
             shim.push(self.kind.oom_score_adj().to_string());
+            let nice_increment = self.kind.nice_increment();
+            if nice_increment > 0 {
+                shim.push("--nice-increment".into());
+                shim.push(nice_increment.to_string());
+            }
+            let io = self.kind.io_priority();
+            if io != AgentIoPriority::Off {
+                shim.push("--io-priority".into());
+                shim.push(io.as_str().into());
+            }
             shim.push("--".into());
             shim.push(program.to_owned());
             shim.extend(args.iter().cloned());
@@ -416,6 +526,7 @@ impl Workload {
                 program: "/proc/self/exe".into(),
                 args: shim,
                 leaf,
+                after_spawn: None,
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -457,7 +568,8 @@ pub fn poll_oom_kills() -> Vec<OomKillReport> {
 }
 
 /// Run the `cgroup-exec` shim when this process was started as one
-/// (`<exe> cgroup-exec [--leaf DIR] [--oom-score-adj N] -- program args…`).
+/// (`<exe> cgroup-exec [--leaf DIR] [--oom-score-adj N] [--nice-increment N]
+/// [--io-priority low|idle] -- program args…`).
 /// Returns `None` for any other invocation; otherwise it only returns when
 /// the `exec` failed.
 #[must_use]

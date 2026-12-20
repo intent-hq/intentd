@@ -14,6 +14,12 @@
 //!   a sitter-style respawn re-adopts the hierarchy and sweeps empty leaves.
 //!   Needs passwordless `sudo` and `systemd-run`; skips with the reason
 //!   otherwise.
+//! - Priority: script (PTY, through the `cgroup-exec` shim) and `host.exec`
+//!   children start at the agents' CPU and IO priority (daemon nice +
+//!   `INTENTD_AGENT_NICE`, default 5; IO per `INTENTD_AGENT_IO_PRIORITY`,
+//!   default idle), so background work never outranks the agent CLIs;
+//!   `INTENTD_AGENT_NICE=0` and `INTENTD_AGENT_IO_PRIORITY=off` leave them at
+//!   the daemon's.
 //!
 //! Artifact: the containment test writes `containment-report.json` (status
 //! readings, leaf paths, the killed run's `lastRun`) next to the daemon log in
@@ -194,7 +200,9 @@ fn seed(data_dir: &Path, agents: &str) {
 
 fn serve(data_dir: &Path) -> Command {
     let mut cmd = common::hermetic_serve_command(data_dir);
-    cmd.env("INTENTD_WORKSPACES_DIR", data_dir.join("workspaces"))
+    cmd.env_remove("INTENTD_AGENT_NICE")
+        .env_remove("INTENTD_AGENT_IO_PRIORITY")
+        .env("INTENTD_WORKSPACES_DIR", data_dir.join("workspaces"))
         .env("INTENTD_ASSERT_HERMETIC_ROOT", "1")
         .env("INTENTD_AUTH_TOKEN", TOKEN);
     cmd
@@ -614,4 +622,124 @@ async fn cgroup_box_kills_a_runaway_script_and_the_daemon_survives() {
     )
     .expect("write report");
     drop(daemon);
+}
+
+/// The nice value in a `/proc/<pid>/stat` line (field 19), read past the
+/// parenthesised command name, which may hold spaces.
+fn stat_nice(stat: &str) -> i32 {
+    let (_, rest) = stat.rsplit_once(')').expect("stat line has a command name");
+    rest.split_whitespace()
+        .nth(16)
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no nice field in {stat:?}"))
+}
+
+/// Prints the shell's own `/proc/self/stat` line, then its IO class as
+/// `ionice` (util-linux) reports it.
+const PRIORITY_PROBE: &str = "cat /proc/self/stat; ionice";
+
+/// A process's CPU nice and `ionice` IO class line.
+#[derive(Debug, PartialEq, Eq)]
+struct Priority {
+    nice: i32,
+    io: String,
+}
+
+fn parse_probe(out: &str) -> Priority {
+    let mut lines = out.lines();
+    let nice = stat_nice(lines.next().expect("stat line"));
+    let io = lines.next().expect("ionice line").trim().to_owned();
+    Priority { nice, io }
+}
+
+/// This test process's `ionice` line: what a child keeps without demotion.
+#[track_caller]
+fn own_io_class() -> String {
+    let out = Command::new("ionice").output().expect("run ionice");
+    assert!(out.status.success(), "ionice failed: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Boot a daemon (with `INTENTD_AGENT_NICE=0` and
+/// `INTENTD_AGENT_IO_PRIORITY=off` when `demotion_off`) and return the
+/// priority a `ws.script` command and a `host.exec` child run at.
+async fn background_priorities(demotion_off: bool) -> (Priority, Priority) {
+    let data_guard = common::test_tempdir_in("/tmp", "itd-wlc-nice-");
+    let data_dir = data_guard.path().to_path_buf();
+    let repo = create_repo();
+    seed(&data_dir, "workloadMemoryMaxMb = 0");
+    let mut cmd = serve(&data_dir);
+    if demotion_off {
+        cmd.env("INTENTD_AGENT_NICE", "0")
+            .env("INTENTD_AGENT_IO_PRIORITY", "off");
+    }
+    let (daemon, cfg, port) = boot(&data_dir, cmd, None).await;
+    let mut ws = connect(port, cfg).await;
+    let ws_id = workspace(&mut ws, repo.path()).await;
+
+    let out = data_dir.join("probe.txt");
+    let id = script(
+        &mut ws,
+        2,
+        &ws_id,
+        "probe",
+        &format!(
+            "{{ {PRIORITY_PROBE}; }} > {out}.tmp && mv {out}.tmp {out}",
+            out = out.display()
+        ),
+        "command",
+    )
+    .await;
+    let run = wss_rpc(
+        &mut ws,
+        3,
+        "script.run",
+        json!({ "workspaceId": ws_id, "scriptId": id }),
+    )
+    .await;
+    assert_eq!(run["exitCode"], 0, "{run}");
+    let script = parse_probe(&std::fs::read_to_string(&out).expect("probe output"));
+
+    let exec = wss_rpc(
+        &mut ws,
+        4,
+        "host.exec",
+        json!({ "command": "sh", "args": ["-c", PRIORITY_PROBE], "workspaceId": ws_id }),
+    )
+    .await;
+    assert_eq!(exec["exitCode"], 0, "{exec}");
+    let exec = parse_probe(exec["stdout"].as_str().expect("host.exec stdout"));
+    drop(daemon);
+    (script, exec)
+}
+
+#[tokio::test]
+async fn background_work_starts_at_agent_priority() {
+    use intent_core::priority::{nice_of, target_nice, DEFAULT_AGENT_NICE};
+    // The daemon inherits this test's priority, which a runner may already
+    // lower; the Linux default IO demotion is the idle class.
+    let daemon = nice_of(0).expect("own nice");
+    let agent = || Priority {
+        nice: target_nice(daemon, DEFAULT_AGENT_NICE),
+        io: "idle".into(),
+    };
+    let (script, exec) = background_priorities(false).await;
+    assert_eq!(script, agent(), "script runs at the agents' priority");
+    assert_eq!(exec, agent(), "host.exec runs at the agents' priority");
+
+    let unchanged = || Priority {
+        nice: daemon,
+        io: own_io_class(),
+    };
+    let (script, exec) = background_priorities(true).await;
+    assert_eq!(
+        script,
+        unchanged(),
+        "demotion off: script keeps the daemon's"
+    );
+    assert_eq!(
+        exec,
+        unchanged(),
+        "demotion off: host.exec keeps the daemon's"
+    );
 }

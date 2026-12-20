@@ -23,6 +23,9 @@ libc = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
 zeroize = "1.9"
 
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -37,7 +40,7 @@ windows-sys = { version = "0.61", features = [
 ctor = "1.0.10"
 intentd-test-support = { path = "../intentd-test-support" }
 tempfile = "3"
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "process", "io-util", "time"] }
 
 [lints]
 workspace = true

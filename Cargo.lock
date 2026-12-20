@@ -2225,7 +2225,6 @@ dependencies = [
  "toon-format",
  "tracing",
  "uuid",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2288,6 +2287,7 @@ dependencies = [
  "dunce",
  "intentd-test-support",
  "libc",
+ "nix 0.32.0",
  "serde",
  "serde_json",
  "serde_path_to_error",

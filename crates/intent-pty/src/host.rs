@@ -246,8 +246,8 @@ pub struct SpawnSpec {
     /// every chunk, in order, before it reaches scrollback or subscribers.
     pub output_sink: Option<OutputSink>,
     /// The workload this PTY runs (intent-hq/intent#9809): the child joins its
-    /// memory-limited leaf cgroup through the `cgroup-exec` shim. `None`
-    /// spawns the command directly.
+    /// memory-limited leaf cgroup through the `cgroup-exec` shim and starts at
+    /// the workload's CPU priority. `None` spawns the command directly.
     pub workload: Option<intent_core::workload::Workload>,
 }
 
@@ -576,17 +576,21 @@ impl PtyHost {
     pub fn spawn(&self, spec: SpawnSpec) -> Result<PtyId> {
         let pair = openpty_with_retry(spec.size.to_portable())?;
 
-        let (program, args, leaf) = match &spec.workload {
+        let launch = match &spec.workload {
             // A program that cannot be found spawns directly, so the spawn
             // fails with the same error as before the shim (#9809).
             Some(workload) if program_resolves(&spec) => {
-                let launch = workload.pty_launch(&spec.command, &spec.args);
-                (launch.program, launch.args, launch.leaf)
+                workload.pty_launch(&spec.command, &spec.args)
             }
-            _ => (spec.command.clone(), spec.args.clone(), None),
+            _ => intent_core::workload::PtyLaunch {
+                program: spec.command.clone(),
+                args: spec.args.clone(),
+                leaf: None,
+                after_spawn: None,
+            },
         };
-        let mut cmd = CommandBuilder::new(&program);
-        cmd.args(&args);
+        let mut cmd = CommandBuilder::new(&launch.program);
+        cmd.args(&launch.args);
         if let Some(cwd) = &spec.cwd {
             cmd.cwd(cwd);
         }
@@ -653,6 +657,8 @@ impl PtyHost {
         // and its thread exits (no fd or thread leak).
 
         let pid = child.process_id();
+        launch.finish_spawn(pid);
+        let leaf = launch.leaf;
         let killer = child.clone_killer();
         #[cfg(not(windows))]
         let handle = {
@@ -1883,6 +1889,43 @@ mod tests {
     /// Spec for `cat`, which echoes its stdin back through the PTY.
     fn cat_spec(scope: &str) -> SpawnSpec {
         SpawnSpec::new(scope, "cat")
+    }
+
+    /// Without the `cgroup-exec` shim (no containment set up, as in unit
+    /// tests and on macOS) a script PTY is lowered to the agents' CPU (and,
+    /// on Linux, IO) priority right after spawn; a person's terminal keeps
+    /// this process's priority.
+    #[tokio::test]
+    async fn script_pty_starts_at_agent_priority_and_terminal_does_not() {
+        use intent_core::priority::{configured_agent_nice, nice_of, target_nice};
+        use intent_core::workload::{Workload, WorkloadKind};
+        let own = nice_of(0).expect("own nice");
+        let host = PtyHost::new();
+        let nice_for = |kind| {
+            let mut spec = cat_spec("s");
+            spec.workload = Some(Workload::new(kind, "nice test"));
+            let id = host.spawn(spec).unwrap();
+            let pid = host.pid(id).expect("child pid");
+            (id, nice_of(pid).expect("child nice"))
+        };
+        let (script, script_nice) = nice_for(WorkloadKind::Script);
+        let (terminal, terminal_nice) = nice_for(WorkloadKind::Terminal);
+        assert_eq!(script_nice, target_nice(own, configured_agent_nice()));
+        assert_eq!(terminal_nice, own);
+        #[cfg(target_os = "linux")]
+        {
+            use intent_core::io_priority::{agent_io_priority, linux};
+            let io_of = |id| {
+                let pid = i32::try_from(host.pid(id).expect("child pid")).unwrap();
+                linux::get_effective(pid).expect("child ioprio")
+            };
+            let own_io = linux::get_effective(0).expect("own ioprio");
+            let want = linux::target(own_io, agent_io_priority()).unwrap_or(own_io);
+            assert_eq!(linux::rank(io_of(script)), linux::rank(want));
+            assert_eq!(linux::rank(io_of(terminal)), linux::rank(own_io));
+        }
+        host.kill(script).await;
+        host.kill(terminal).await;
     }
 
     /// Transient failures inside the attempt budget are retried to success and

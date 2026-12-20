@@ -581,21 +581,22 @@ pub(crate) async fn run(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    // App commands run user code: a workload, contained like `host.exec`
+    // (intent-hq/intent#9809). The label carries no argv (it may hold
+    // secrets).
+    let workload = intent_core::workload::Workload::new(
+        intent_core::workload::WorkloadKind::HostExec,
+        "app.exec.run",
+    );
+    workload.apply_pinned(&mut cmd);
     #[cfg(windows)]
     {
         if let Some(raw) = &prepared.raw_arg {
             cmd.raw_arg(raw);
         }
-        cmd.creation_flags(job::CREATION_FLAGS);
+        // After `apply_pinned`: its priority class flag would replace these.
+        cmd.creation_flags(job::CREATION_FLAGS | workload.priority_class_flags());
     }
-    // App commands run user code: a workload, contained like `host.exec`
-    // (intent-hq/intent#9809). The label carries no argv (it may hold
-    // secrets).
-    intent_core::workload::Workload::new(
-        intent_core::workload::WorkloadKind::HostExec,
-        "app.exec.run",
-    )
-    .apply_pinned(&mut cmd);
     #[cfg(windows)]
     let job = job::Job::new()
         .map_err(|e| Error::Internal(format!("app.exec.run job object failed: {e}")))?;

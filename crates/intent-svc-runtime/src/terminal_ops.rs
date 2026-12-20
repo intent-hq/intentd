@@ -854,7 +854,7 @@ impl TerminalHost for PtyTerminalHost {
             let scope = fixed_scope.unwrap_or(params.session_id);
             let mut spec = SpawnSpec::new(scope, command);
             spec.workload = Some(intent_core::workload::Workload::new(
-                intent_core::workload::WorkloadKind::Terminal,
+                intent_core::workload::WorkloadKind::AgentTerminal,
                 format!("agent terminal in session {}", spec.scope),
             ));
             spec.args = args;
