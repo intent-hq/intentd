@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.513] - 2026-12-20
+
+### 🚀 Features
+
+- *(acp)* Carry the adapter's MCP server and tool on tool calls ([#4589](https://github.com/intent-hq/intentd/pull/4589))
+
+
 ## [0.11.512] - 2026-12-20
 
 ### 🚀 Features
