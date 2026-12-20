@@ -6,6 +6,8 @@
 
 #![cfg(unix)]
 
+mod cloud_fixture;
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
@@ -1856,5 +1858,83 @@ async fn a_cloud_holder_refuses_forwarded_legacy_and_principal_callers() {
             reply.outcome
         );
     }
+    listener.stop().await;
+}
+
+/// A3a red-first (A0 §12): the holder re-checks a forwarded cloud caller on
+/// every call. It runs while the session is live, and is refused
+/// (`AuthRevoked`) once the account API removed the member, and on a
+/// tenant that is not a cloud tenant.
+#[tokio::test]
+async fn holder_refuses_a_forwarded_cloud_caller_after_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let listener = MultiTenantListener::start(listen_config(dir.path(), &mtls, None, true))
+        .await
+        .unwrap();
+    let int_port = listener.internal_port().unwrap();
+    let fixture = cloud_fixture::CloudFixture::new();
+    let (cloud, cloud_bus, cloud_rev) = sqlite_tenant(dir.path(), "cloud").await;
+    let cloud = cloud
+        .with_tenant_kind(intent_core::TenantKind::Cloud)
+        .with_cloud_authority(fixture.authority(), "cloud");
+    let (plain, plain_bus, plain_rev) = sqlite_tenant(dir.path(), "plain").await;
+    let conn = ClientConnections::default();
+    for (tenant, services, bus, reverse) in [
+        ("cloud", &cloud, &cloud_bus, cloud_rev),
+        ("plain", &plain, &plain_bus, plain_rev),
+    ] {
+        listener
+            .mount_tenant(TenantMount {
+                tenant,
+                services,
+                bus,
+                reverse,
+                connections: &conn,
+                router_fingerprint: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Admitted on a replica, as its upgrade does.
+    let admission = cloud
+        .cloud_admit(
+            fixture.token("cloud", "u-member", "s-member", false),
+            "cloud".to_owned(),
+        )
+        .await
+        .expect("admitted");
+    let caller = || ForwardedCaller::Cloud {
+        principal_id: admission.principal_id.clone(),
+        host_role: admission.host_role,
+        session: admission.session.clone(),
+    };
+    let mut ws = connect_forward_ws(int_port, &mtls, "peer-a").await;
+
+    let call = |tenant: &str, stream: u64| {
+        unary_envelope(tenant, stream, 10, caller(), "workspace.list", json!({}))
+    };
+    let reply = send_envelope(&mut ws, &call("cloud", 1)).await;
+    assert!(
+        matches!(reply.outcome, ForwardReply::RpcResponse(Some(_))),
+        "a live cloud session runs: {:?}",
+        reply.outcome
+    );
+    let reply = send_envelope(&mut ws, &call("plain", 2)).await;
+    assert!(
+        matches!(reply.outcome, ForwardReply::AuthRevoked { .. }),
+        "a cloud caller on a tenant that is not a cloud tenant: {:?}",
+        reply.outcome
+    );
+
+    fixture.remove_member("cloud", "u-member");
+    let reply = send_envelope(&mut ws, &call("cloud", 3)).await;
+    assert!(
+        matches!(reply.outcome, ForwardReply::AuthRevoked { .. }),
+        "a removed member's forwarded call: {:?}",
+        reply.outcome
+    );
+
     listener.stop().await;
 }

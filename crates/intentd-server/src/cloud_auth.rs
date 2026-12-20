@@ -1,15 +1,19 @@
 //! Intent cloud sign-ins on this server (monorepo cloud accounts design
 //! §6.2): [`ServerCloudAuthority`] verifies the account API's access tokens
-//! with the shared JWKS cache, and answers revocation checks from the
-//! process's revocation set. One authority serves every cloud tenant the
-//! process mounts ([`install_cloud_authority`]).
+//! with the shared JWKS cache, answers revocation checks from the process's
+//! revocation set, and lists a tenant's members for the membership
+//! reconcile. One authority serves every cloud tenant the process mounts
+//! ([`install_cloud_authority`]); [`start_from_env`] builds it from the
+//! account API's internal listener and keeps its revocation set current.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
 use intent_cloud_auth::{audience_for, AccessClaims, Jwks, JwksCache, TenantRole, VerifyError};
-use intent_core::cloud_session::{CloudAuthority, CloudIdentity, CloudRefusal, CloudSession};
+use intent_core::cloud_session::{
+    CloudAuthority, CloudIdentity, CloudMember, CloudRefusal, CloudSession,
+};
 use intent_core::{BoxFuture, HostMemberRole};
 
 /// Fetches the account API's current key set (bounded by its own timeout).
@@ -19,23 +23,46 @@ pub type JwksFetch =
 /// Whether a revocation the process has seen ends a session.
 pub type RevocationCheck = Arc<dyn Fn(&CloudSession) -> bool + Send + Sync>;
 
+/// Reads a tenant's members from the account API: `Ok(None)` for a tenant
+/// it does not know.
+pub type MembersFetch = Arc<
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Option<Vec<CloudMember>>, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Whether the authority may admit sign-ins yet (its revocation set has
+/// caught up with the account API).
+pub type ReadyCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// How many membership changes a slow tenant may fall behind before it
+/// reconciles everything at once.
+const MEMBERSHIP_CHANGES_BUFFER: usize = 256;
+
 /// [`CloudAuthority`] for `intentd-server`.
 pub struct ServerCloudAuthority {
     jwks: Arc<JwksCache>,
     fetch: JwksFetch,
     revoked: RevocationCheck,
+    members: Option<MembersFetch>,
+    ready: ReadyCheck,
+    changes: tokio::sync::broadcast::Sender<String>,
     now: fn() -> i64,
 }
 
 impl ServerCloudAuthority {
     /// An authority verifying with `jwks` (refetched through `fetch` on an
-    /// unknown `kid`) and refusing sessions `revoked` names.
+    /// unknown `kid`) and refusing sessions `revoked` names. It is ready at
+    /// once and lists no members until told otherwise.
     #[must_use]
     pub fn new(jwks: Arc<JwksCache>, fetch: JwksFetch, revoked: RevocationCheck) -> Self {
         Self {
             jwks,
             fetch,
             revoked,
+            members: None,
+            ready: Arc::new(|| true),
+            changes: tokio::sync::broadcast::channel(MEMBERSHIP_CHANGES_BUFFER).0,
             now: unix_now,
         }
     }
@@ -45,6 +72,27 @@ impl ServerCloudAuthority {
     pub fn with_clock(mut self, now: fn() -> i64) -> Self {
         self.now = now;
         self
+    }
+
+    /// The same authority listing tenant members through `members`.
+    #[must_use]
+    pub fn with_members(mut self, members: MembersFetch) -> Self {
+        self.members = Some(members);
+        self
+    }
+
+    /// The same authority refusing sign-ins (`503`) while `ready` is false.
+    #[must_use]
+    pub fn with_ready(mut self, ready: ReadyCheck) -> Self {
+        self.ready = ready;
+        self
+    }
+
+    /// Tell the tenants that a revocation may have changed `tenant`'s
+    /// membership (`None`: every tenant's, as for a disabled account), so
+    /// its owner reconciles at once.
+    pub fn membership_changed(&self, tenant: Option<&str>) {
+        let _ = self.changes.send(tenant.unwrap_or_default().to_owned());
     }
 }
 
@@ -87,6 +135,11 @@ impl CloudAuthority for ServerCloudAuthority {
         let token = token.to_owned();
         let audience = audience_for(tenant);
         Box::pin(async move {
+            // Until the set has caught up it may lack a revocation from
+            // before this process started: admit nothing yet.
+            if !(self.ready)() {
+                return Err(CloudRefusal::Unavailable);
+            }
             let fetch = Arc::clone(&self.fetch);
             let claims = self
                 .jwks
@@ -107,6 +160,26 @@ impl CloudAuthority for ServerCloudAuthority {
 
     fn is_revoked(&self, session: &CloudSession) -> bool {
         (self.revoked)(session)
+    }
+
+    fn tenant_members(
+        &self,
+        tenant: &str,
+    ) -> BoxFuture<'_, Result<Option<Vec<CloudMember>>, CloudRefusal>> {
+        let tenant = tenant.to_owned();
+        Box::pin(async move {
+            let Some(members) = self.members.as_ref() else {
+                return Err(CloudRefusal::Unavailable);
+            };
+            members(tenant).await.map_err(|error| {
+                tracing::warn!(%error, "the account API's member list could not be read");
+                CloudRefusal::Unavailable
+            })
+        })
+    }
+
+    fn membership_changes(&self) -> Option<tokio::sync::broadcast::Receiver<String>> {
+        Some(self.changes.subscribe())
     }
 }
 
@@ -130,6 +203,155 @@ pub fn install_cloud_authority(authority: Arc<dyn CloudAuthority>) -> Result<(),
 #[cfg(feature = "postgres")]
 pub(crate) fn cloud_authority() -> Option<Arc<dyn CloudAuthority>> {
     CLOUD_AUTHORITY.get().cloned()
+}
+
+/// The account API's internal listener (`https://…`), for keys,
+/// revocations and tenant members. Unset: this server admits no cloud
+/// sign-in (its cloud tenants answer `503`).
+pub const ACCOUNTS_INTERNAL_URL_ENV: &str = "INTENTD_ACCOUNTS_INTERNAL_URL";
+
+/// The account API's member list (`GET /internal/v1/tenants/{id}/members`).
+#[cfg(feature = "postgres")]
+#[derive(serde::Deserialize)]
+struct MembersReply {
+    members: Vec<CloudMember>,
+}
+
+/// Whether `tenant` can go into a URL path as is.
+#[cfg(feature = "postgres")]
+fn path_safe(tenant: &str) -> bool {
+    !tenant.is_empty()
+        && tenant
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && tenant != "."
+        && tenant != ".."
+}
+
+/// Builds the cloud authority from [`ACCOUNTS_INTERNAL_URL_ENV`] and the
+/// server's internal mTLS certificate (`INTENTD_SERVER_INTERNAL_CERT`,
+/// `_KEY`, `_CA`: the account API admits the server role), installs it, and
+/// keeps its revocation set current from `nats` (the process's connection;
+/// without one, from timed catch-up reads alone) until the returned sender
+/// fires or drops. `Ok(None)` when the URL is unset.
+///
+/// Sign-ins answer `503` until the first catch-up read succeeds. Each new
+/// revocation that names a tenant member wakes that tenant's membership
+/// reconcile.
+///
+/// # Errors
+/// A bad URL, a missing or unreadable certificate, or an authority already
+/// installed.
+#[cfg(feature = "postgres")]
+pub async fn start_from_env(
+    var: impl Fn(&str) -> Option<String>,
+    nats: Option<intent_services::events::NatsLink>,
+) -> Result<Option<tokio::sync::oneshot::Sender<()>>, String> {
+    use crate::listen::{INTERNAL_CA_ENV, INTERNAL_CERT_ENV, INTERNAL_KEY_ENV};
+    use intent_cloud_auth::{
+        run_revocation_feed, ClientError, FeedConfig, InternalAccountsClient, KeySet,
+        SharedRevocations,
+    };
+
+    let Some(url) = var(ACCOUNTS_INTERNAL_URL_ENV).filter(|v| !v.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let read = |name: &str| -> Result<String, String> {
+        let path = var(name)
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| format!("{name} is required with {ACCOUNTS_INTERNAL_URL_ENV}"))?;
+        std::fs::read_to_string(path.trim()).map_err(|e| format!("{name} ({path}): {e}"))
+    };
+    let tls = intent_transport::build_internal_client_tls_config(
+        &read(INTERNAL_CERT_ENV)?,
+        &read(INTERNAL_KEY_ENV)?,
+        &read(INTERNAL_CA_ENV)?,
+    )
+    .map_err(|e| format!("account API client certificate: {e}"))?;
+    let accounts = Arc::new(
+        InternalAccountsClient::new(&url, (*tls).clone())
+            .map_err(|e| format!("{ACCOUNTS_INTERNAL_URL_ENV}: {e}"))?,
+    );
+
+    let keys = Arc::clone(&accounts);
+    let fetch: JwksFetch = Arc::new(move || {
+        let keys = Arc::clone(&keys);
+        Box::pin(async move { keys.jwks().await.map_err(|e| e.to_string()) })
+    });
+    let jwks = Arc::new(JwksCache::new(
+        KeySet::default(),
+        intent_cloud_auth::DEFAULT_REFETCH_INTERVAL,
+    ));
+    match fetch().await {
+        Ok(set) => {
+            if let Err(error) = jwks.replace(&set) {
+                tracing::warn!(%error, "cloud JWKS unusable; the first sign-in fetches it again");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "cloud JWKS fetch failed; the first sign-in fetches it again");
+        }
+    }
+    let revocations = SharedRevocations::new();
+    let check = revocations.clone();
+    let caught_up = revocations.clone();
+    let lister = Arc::clone(&accounts);
+    let members: MembersFetch = Arc::new(move |tenant: String| {
+        let lister = Arc::clone(&lister);
+        Box::pin(async move {
+            if !path_safe(&tenant) {
+                return Err(format!("tenant id {tenant:?} is not path-safe"));
+            }
+            match lister
+                .get_json::<MembersReply>(&format!("/internal/v1/tenants/{tenant}/members"))
+                .await
+            {
+                Ok(reply) => Ok(Some(reply.members)),
+                Err(ClientError::Status { status: 404, .. }) => Ok(None),
+                Err(error) => Err(error.to_string()),
+            }
+        })
+    });
+    let authority = Arc::new(
+        ServerCloudAuthority::new(
+            jwks,
+            fetch,
+            Arc::new(move |s: &CloudSession| check.is_revoked(&s.user, &s.tenant, &s.sid, s.iat)),
+        )
+        .with_members(members)
+        .with_ready(Arc::new(move || caught_up.is_caught_up())),
+    );
+    install_cloud_authority(Arc::clone(&authority) as Arc<dyn CloudAuthority>)?;
+
+    let nats = nats.map(|link| link.client());
+    if nats.is_none() {
+        tracing::warn!(
+            "no NATS for cloud revocations: revoked sessions close within the catch-up interval"
+        );
+    }
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let notify = Arc::clone(&authority);
+    // The feed only reads the account API and fills the set: it reaches no
+    // capability gate and writes no store.
+    tokio::spawn(run_revocation_feed(
+        nats,
+        accounts,
+        revocations,
+        FeedConfig::default(),
+        move |event| {
+            // A member removed, a role changed or an account disabled
+            // changes who may open a tenant; a single session's sign-out
+            // does not.
+            if event.user.is_some() && event.sid.is_none() {
+                notify.membership_changed(event.tenant.as_deref());
+            }
+        },
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    tracing::info!("cloud sign-ins enabled: tokens verify against the account API");
+    Ok(Some(stop))
 }
 
 #[cfg(test)]

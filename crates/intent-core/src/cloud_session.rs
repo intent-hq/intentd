@@ -102,6 +102,34 @@ pub trait CloudAuthority: Send + Sync {
 
     /// Whether a revocation the process has seen ends `session`.
     fn is_revoked(&self, session: &CloudSession) -> bool;
+
+    /// Who may open `tenant` now, by the account API, ordered by user;
+    /// `Ok(None)` for a tenant it does not know.
+    ///
+    /// # Errors
+    /// [`CloudRefusal::Unavailable`] when the account API cannot answer.
+    fn tenant_members(
+        &self,
+        tenant: &str,
+    ) -> crate::BoxFuture<'_, Result<Option<Vec<CloudMember>>, CloudRefusal>>;
+
+    /// The tenants whose membership a newly seen revocation may have
+    /// changed (a member removed, a role changed), as they arrive; an empty
+    /// name stands for every tenant (a disabled account). `None` when this
+    /// authority sees no revocations. A lagged receiver should treat every
+    /// tenant as changed.
+    fn membership_changes(&self) -> Option<tokio::sync::broadcast::Receiver<String>> {
+        None
+    }
+}
+
+/// One member of a cloud tenant, as the account API lists it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CloudMember {
+    /// The account API's user id (the token's `sub`).
+    pub user: String,
+    /// The member's effective tenant role.
+    pub role: HostMemberRole,
 }
 
 /// A cloud connection admitted by `WorkspaceApi::cloud_admit`.

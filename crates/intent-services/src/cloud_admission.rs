@@ -3,8 +3,11 @@
 //! with the token's role, and later checks re-read that mirror and the
 //! revocation set.
 
+use std::sync::Arc;
+
 use intent_core::cloud_session::{
-    CloudAdmission, CloudRefusal, CloudSession, CLOUD_IDENTITY_HOST, CLOUD_IDENTITY_PROVIDER,
+    CloudAdmission, CloudAuthority, CloudRefusal, CloudSession, CLOUD_IDENTITY_HOST,
+    CLOUD_IDENTITY_PROVIDER,
 };
 use intent_core::{now_iso, HostMemberRole, HostRole, Principal, PrincipalId, PrincipalIdentity};
 use serde_json::json;
@@ -20,6 +23,14 @@ pub(crate) fn cloud_identity(user: &str) -> PrincipalIdentity {
     }
 }
 
+/// The process's cloud authority, bound to the tenant these services
+/// serve.
+#[derive(Clone)]
+pub(crate) struct CloudTenant {
+    pub(crate) authority: Arc<dyn CloudAuthority>,
+    pub(crate) tenant: String,
+}
+
 impl Services {
     pub(crate) async fn cloud_admit_op(
         &self,
@@ -29,10 +40,15 @@ impl Services {
         if !self.tenant_kind.is_cloud() {
             return Err(CloudRefusal::Unauthorized);
         }
-        let Some(authority) = self.cloud_authority.clone() else {
+        let Some(cloud) = self.cloud_authority.clone() else {
             return Err(CloudRefusal::Unavailable);
         };
-        let identity = authority.verify(&token, &tenant).await?;
+        // The routed tenant is these services' tenant: a listener that
+        // mounted them under another name must not widen the audience.
+        if cloud.tenant != tenant {
+            return Err(CloudRefusal::WrongTenant);
+        }
+        let identity = cloud.authority.verify(&token, &tenant).await?;
         if identity.tenant != tenant {
             return Err(CloudRefusal::WrongTenant);
         }
@@ -72,7 +88,12 @@ impl Services {
 
     /// Publish a mirrored member's arrival or role change, as an invite
     /// join does.
-    async fn cloud_member_changed(&self, principal: &Principal, role: HostMemberRole, added: bool) {
+    pub(crate) async fn cloud_member_changed(
+        &self,
+        principal: &Principal,
+        role: HostMemberRole,
+        added: bool,
+    ) {
         self.presence_profile_changed(principal).await;
         let revision = self
             .store
@@ -103,10 +124,13 @@ impl Services {
         session: CloudSession,
         admitted_role: HostRole,
     ) -> intent_core::Result<bool> {
-        let Some(authority) = self.cloud_authority.as_ref() else {
+        let Some(cloud) = self.cloud_authority.as_ref() else {
             return Ok(false);
         };
-        if !self.tenant_kind.is_cloud() || authority.is_revoked(&session) {
+        if !self.tenant_kind.is_cloud()
+            || session.tenant != cloud.tenant
+            || cloud.authority.is_revoked(&session)
+        {
             return Ok(false);
         }
         // The principal is the one mirrored for the session's user.

@@ -17,6 +17,7 @@
 //!    certificate fingerprint.
 #![cfg(unix)]
 
+mod cloud_fixture;
 mod common;
 #[cfg(feature = "postgres")]
 mod lease_timing;
@@ -1897,72 +1898,6 @@ async fn a_cloud_tenant_cannot_be_the_default_tenant() {
     listener.stop().await;
 }
 
-/// Test signer and authority for Intent cloud sign-ins on a cloud tenant
-/// (A3a, monorepo cloud accounts design §6.2): tokens verify against the
-/// signer's key, and a session is revoked while its `sid` is listed.
-struct CloudFixture {
-    signer: intent_cloud_auth::Es256Signer,
-    revoked_sids: Arc<std::sync::Mutex<Vec<String>>>,
-}
-
-impl CloudFixture {
-    fn new() -> Self {
-        Self {
-            signer: intent_cloud_auth::Es256Signer::generate("k1").unwrap(),
-            revoked_sids: Arc::default(),
-        }
-    }
-
-    fn authority(&self) -> Arc<dyn intent_core::cloud_session::CloudAuthority> {
-        use intentd_server::cloud_auth::{JwksFetch, RevocationCheck, ServerCloudAuthority};
-        let jwks = intent_cloud_auth::Jwks {
-            keys: vec![self.signer.public_jwk()],
-        };
-        let cache = Arc::new(intent_cloud_auth::JwksCache::new(
-            intent_cloud_auth::KeySet::from_jwks(&jwks).unwrap(),
-            std::time::Duration::from_secs(30),
-        ));
-        let fetch: JwksFetch = Arc::new(|| Box::pin(async { Err("offline".to_owned()) }));
-        let sids = Arc::clone(&self.revoked_sids);
-        let revoked: RevocationCheck =
-            Arc::new(move |session| sids.lock().unwrap().contains(&session.sid));
-        Arc::new(ServerCloudAuthority::new(cache, fetch, revoked))
-    }
-
-    fn token(&self, tenant: &str, user: &str, sid: &str, admin: bool) -> String {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .cast_signed();
-        self.signer
-            .sign(&intent_cloud_auth::AccessClaims {
-                iss: intent_cloud_auth::ISSUER.into(),
-                aud: intent_cloud_auth::audience_for(tenant),
-                sub: user.into(),
-                tid: tenant.into(),
-                role: if admin {
-                    intent_cloud_auth::TenantRole::Admin
-                } else {
-                    intent_cloud_auth::TenantRole::Member
-                },
-                sid: sid.into(),
-                generation: 1,
-                iat: now - 5,
-                nbf: now - 5,
-                exp: now + 3600,
-                jti: format!("j-{sid}"),
-                name: Some(format!("{user} name")),
-                avatar: None,
-            })
-            .unwrap()
-    }
-
-    fn revoke(&self, sid: &str) {
-        self.revoked_sids.lock().unwrap().push(sid.to_owned());
-    }
-}
-
 /// A3a red-first (A0 §12): a cloud sign-in is admitted only over the router
 /// mTLS hop (the public hop is `403`), with the token's tenant (another
 /// tenant's token is `403`) and only from `Authorization` (`?token=` or a
@@ -1973,7 +1908,7 @@ impl CloudFixture {
 async fn cloud_sign_ins_bind_mirrored_members_over_the_router_hop_only() {
     let dir = tempfile::tempdir().unwrap();
     let mtls = MtlsFixture::generate();
-    let fixture = CloudFixture::new();
+    let fixture = cloud_fixture::CloudFixture::new();
     let listener = MultiTenantListener::start(multi_config(
         dir.path(),
         Some("intent.example"),
@@ -1986,7 +1921,7 @@ async fn cloud_sign_ins_bind_mirrored_members_over_the_router_hop_only() {
     let (cloud, cloud_bus, cloud_rev) = sqlite_tenant(dir.path(), "cloud").await;
     let cloud = cloud
         .with_tenant_kind(intent_core::TenantKind::Cloud)
-        .with_cloud_authority(fixture.authority());
+        .with_cloud_authority(fixture.authority(), "cloud");
     let connections = ClientConnections::default();
     listener
         .mount_tenant(TenantMount {
@@ -2140,4 +2075,292 @@ async fn cloud_sign_ins_bind_mirrored_members_over_the_router_hop_only() {
     );
 
     listener.stop().await;
+}
+
+/// A3a red-first (A0 §12): the membership reconcile removes a member the
+/// account API no longer lists even when no revocation arrived (NATS
+/// missed it): the member's open connection closes and the admin stays. A
+/// role the account API changed moves the mirror too, and the connection
+/// admitted under the old role closes.
+#[tokio::test]
+async fn the_membership_reconcile_removes_a_member_nats_missed() {
+    use intent_core::HostMemberRole::{Admin, Member};
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = MtlsFixture::generate();
+    let fixture = cloud_fixture::CloudFixture::new();
+    let listener = MultiTenantListener::start(multi_config(
+        dir.path(),
+        Some("intent.example"),
+        None,
+        None,
+        Some(mtls.internal_config()),
+    ))
+    .await
+    .unwrap();
+    let (cloud, cloud_bus, cloud_rev) = sqlite_tenant(dir.path(), "cloud").await;
+    let cloud = cloud
+        .with_tenant_kind(intent_core::TenantKind::Cloud)
+        .with_cloud_authority(fixture.authority(), "cloud");
+    let connections = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "cloud",
+            services: &cloud,
+            bus: &cloud_bus,
+            reverse: cloud_rev,
+            connections: &connections,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+    let internal = listener.internal_port().expect("internal mTLS bound");
+    let proto = ROUTER_PROTOCOL_VERSION.to_string();
+    let dial = |token: String| {
+        let config = mtls.router_client_config();
+        let headers = [
+            ("X-Intent-Router-Protocol".to_owned(), proto.clone()),
+            ("X-Intent-Tenant".to_owned(), "cloud".to_owned()),
+            ("Authorization".to_owned(), format!("Bearer {token}")),
+        ];
+        async move {
+            let pairs: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            wss_internal(internal, config, "/ws", None, &pairs).await
+        }
+    };
+    let mirrored = || async {
+        let mut rows: Vec<_> = cloud
+            .store()
+            .list_mirrored_host_members("intent", "cloud.intentapp.dev")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.external_user_id, m.role))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    };
+
+    fixture.list_member("u-admin", Admin);
+    fixture.list_member("u-member", Member);
+    let mut admin_ws = dial(fixture.token("cloud", "u-admin", "s-admin", true))
+        .await
+        .expect("admin admitted");
+    let mut member_ws = dial(fixture.token("cloud", "u-member", "s-member", false))
+        .await
+        .expect("member admitted");
+    let unchanged = cloud.reconcile_cloud_members().await.unwrap();
+    assert!(
+        unchanged.removed.is_empty() && unchanged.role_changed.is_empty(),
+        "{unchanged:?}"
+    );
+
+    // The account API drops the member and NATS never says so.
+    fixture.unlist_member("u-member");
+    let changed = cloud.reconcile_cloud_members().await.unwrap();
+    assert_eq!(changed.removed, vec!["u-member".to_owned()]);
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+        common::ws_ends(&mut member_ws),
+    )
+    .await
+    .expect("the removed member's connection closes");
+    assert_eq!(mirrored().await, vec![("u-admin".to_owned(), Admin)]);
+    result(&ws_rpc(&mut admin_ws, 1, "host.members.list", json!({})).await);
+
+    // The account API demotes the admin: the mirror follows, and the
+    // connection admitted as an administrator closes.
+    fixture.list_member("u-admin", Member);
+    let changed = cloud.reconcile_cloud_members().await.unwrap();
+    assert_eq!(changed.role_changed, vec!["u-admin".to_owned()]);
+    assert_eq!(mirrored().await, vec![("u-admin".to_owned(), Member)]);
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+        common::ws_ends(&mut admin_ws),
+    )
+    .await
+    .expect("the demoted admin's connection closes");
+
+    listener.stop().await;
+}
+
+/// A3a red-first (A0 §12): a cloud tenant served by a holder and a replica
+/// (Postgres). When the account API removes a member, the revocation the
+/// feed delivers closes the member's connections on both processes, its
+/// token no longer upgrades, and the holder's membership reconcile, woken
+/// by the revocation, removes the member's mirror. The admin stays.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_a_removed_cloud_member_closes_on_the_holder_and_a_replica() {
+    use intent_core::HostMemberRole::{Admin, Member};
+    let Some(url) = std::env::var("INTENT_STORE_TEST_PG_URL").ok() else {
+        assert!(
+            std::env::var("INTENT_STORE_REQUIRE_PG").is_err(),
+            "INTENT_STORE_REQUIRE_PG is set without INTENT_STORE_TEST_PG_URL"
+        );
+        return;
+    };
+    let pool = intent_store::postgres::connect(&url, 8).await.unwrap();
+    intent_store::postgres::migrate(&pool).await.unwrap();
+    let keyring = Arc::new(intent_store::postgres::SecretKeyring::new("k1", &[7u8; 32]).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let tenant = format!("cloud-{suffix}");
+    let fixture = cloud_fixture::CloudFixture::new();
+    // Every cloud tenant this process opens from now on takes it.
+    intentd_server::cloud_auth::install_cloud_authority(fixture.authority()).unwrap();
+    fixture.list_member("u-admin", Admin);
+    fixture.list_member("u-member", Member);
+
+    let holder_dir = dir.path().join("holder");
+    let replica_dir = dir.path().join("replica");
+    let mut served = intentd_server::serve::serve_tenant_with_kind(
+        pool.clone(),
+        &tenant,
+        &holder_dir,
+        &format!("holder-{suffix}"),
+        lease_timing::lease_timing(),
+        intent_services::retention::TenantSweepTiming::default(),
+        keyring.clone(),
+        intent_store::OrchestratorOnly::for_tests(),
+        intent_core::TenantKind::Cloud,
+    )
+    .await
+    .unwrap();
+    let replica = intentd_server::serve::serve_replica_with_kind(
+        pool.clone(),
+        &tenant,
+        &replica_dir,
+        &format!("replica-{suffix}"),
+        keyring,
+        intent_store::OrchestratorOnly::for_tests(),
+        intentd_server::serve::ReplicaTiming::default(),
+        intent_core::TenantKind::Cloud,
+    )
+    .await
+    .unwrap();
+    let mtls = MtlsFixture::generate();
+    let mut listeners = Vec::new();
+    for (name, services, bus, reverse, connections) in [
+        (
+            "holder-listener",
+            served.services(),
+            served.bus(),
+            served.reverse().clone(),
+            served.connections(),
+        ),
+        (
+            "replica-listener",
+            replica.services(),
+            replica.bus(),
+            replica.reverse().clone(),
+            replica.connections(),
+        ),
+    ] {
+        let listener = MultiTenantListener::start(multi_config(
+            &dir.path().join(name),
+            Some("intent.example"),
+            None,
+            None,
+            Some(mtls.internal_config()),
+        ))
+        .await
+        .unwrap();
+        listener
+            .mount_tenant(TenantMount {
+                tenant: &tenant,
+                services,
+                bus,
+                reverse,
+                connections,
+                router_fingerprint: None,
+            })
+            .await
+            .unwrap();
+        listeners.push(listener);
+    }
+    let proto = ROUTER_PROTOCOL_VERSION.to_string();
+    let dial = |port: u16, token: String| {
+        let config = mtls.router_client_config();
+        let headers = [
+            ("X-Intent-Router-Protocol".to_owned(), proto.clone()),
+            ("X-Intent-Tenant".to_owned(), tenant.clone()),
+            ("Authorization".to_owned(), format!("Bearer {token}")),
+        ];
+        async move {
+            let pairs: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            wss_internal(port, config, "/ws", None, &pairs).await
+        }
+    };
+    let holder_port = listeners[0].internal_port().unwrap();
+    let replica_port = listeners[1].internal_port().unwrap();
+    let admin = fixture.token(&tenant, "u-admin", "s-admin", true);
+    let member = fixture.token(&tenant, "u-member", "s-member", false);
+
+    let mut admin_ws = dial(holder_port, admin.clone())
+        .await
+        .expect("admin on the holder");
+    let mut on_holder = dial(holder_port, member.clone())
+        .await
+        .expect("member on the holder");
+    let mut on_replica = dial(replica_port, member.clone())
+        .await
+        .expect("member on the replica");
+    // A round trip on each proves the connection is live. This replica has
+    // no forwarding, so it answers that only the lease holder runs the call.
+    let on_replica_reply = ws_rpc(&mut on_replica, 1, "workspace.list", json!({})).await;
+    assert_eq!(
+        on_replica_reply["error"]["data"]["code"], "owner-required",
+        "{on_replica_reply}"
+    );
+    result(&ws_rpc(&mut on_holder, 1, "workspace.list", json!({})).await);
+
+    fixture.remove_member(&tenant, "u-member");
+    for (ws, side) in [(&mut on_holder, "holder"), (&mut on_replica, "replica")] {
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+            common::ws_ends(ws),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the removed member's connection closes on the {side}"));
+    }
+    for port in [holder_port, replica_port] {
+        let err = dial(port, member.clone()).await.expect_err("removed");
+        assert_eq!(refused_status(&err), Some(401), "a removed member's token");
+    }
+
+    // The holder's reconcile, woken by the revocation, drops the mirror.
+    let store = served.services().store().clone();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(20)),
+        async {
+            loop {
+                let mirrored = store
+                    .list_mirrored_host_members("intent", "cloud.intentapp.dev")
+                    .await
+                    .unwrap();
+                if mirrored.iter().all(|m| m.external_user_id != "u-member") {
+                    return mirrored;
+                }
+                // timing-guard: polls a store row another task writes; the timeout bounds it
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        },
+    )
+    .await
+    .expect("the reconcile removes the member's mirror");
+    result(&ws_rpc(&mut admin_ws, 2, "host.members.list", json!({})).await);
+
+    drop(admin_ws);
+    for listener in listeners {
+        listener.stop().await;
+    }
+    replica.shutdown().await;
+    served.fence().fire("test done");
+    let _ = served.stopped().await;
 }

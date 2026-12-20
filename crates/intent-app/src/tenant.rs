@@ -401,6 +401,10 @@ pub fn start_background(
 /// - The attachment idempotency sweep ([`AttachmentIdempotencySweepJob`],
 ///   daily by default): backend upkeep, as the boot sweep it replaces was,
 ///   so node mode runs it too.
+/// - The cloud membership reconcile
+///   ([`CloudMembershipReconcileJob`](intent_services::cloud_membership_job::CloudMembershipReconcileJob),
+///   every ten minutes, first at once): a cloud tenant's host members
+///   follow the account API; wanted on a cloud tenant only.
 /// - The primary identity refresh ([`PrimaryIdentityRefreshJob`], one-shot,
 ///   seeded at each start when a forge credential (GitHub, or GitLab for the bound instance) resolves, revived when
 ///   dead): backend upkeep, as the startup call it replaces was, so node
@@ -440,6 +444,12 @@ pub fn shared_jobs(
             timing.attachment_sweep_start_delay,
         )),
         Arc::new(PrimaryIdentityRefreshJob),
+        // Wanted on a cloud tenant only (its handler says so).
+        Arc::new(
+            intent_services::cloud_membership_job::CloudMembershipReconcileJob::new(
+                intent_services::cloud_membership_job::CLOUD_MEMBERSHIP_RECONCILE_PERIOD,
+            ),
+        ),
     ];
     if orchestration.allowed() {
         jobs.push(Arc::new(TokenUsageScanJob::new(

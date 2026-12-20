@@ -444,8 +444,12 @@ async fn try_serve_tenant_with(
         settings,
         None,
         kind,
+        tenant,
     );
     let settings_follower = follow_settings(&services, &fence);
+    // A cloud tenant's owner reconciles its members when a revocation
+    // names one of them.
+    services.follow_cloud_membership_changes();
     let mut runner = or_give_back!(intent_services::self_fence::tenant_self_fence(
         services.clone()
     )
@@ -744,6 +748,7 @@ fn tenant_services(
     settings: Arc<SettingsRegistry>,
     replica: Option<ReplicaState>,
     kind: TenantKind,
+    tenant: &str,
 ) -> Services {
     // Multi-tenant hosts never run in-process Whisper inference or share a
     // Whisper model directory across tenants.
@@ -769,7 +774,7 @@ fn tenant_services(
     // A cloud tenant admits Intent cloud sign-ins through the process's
     // authority; without one it refuses every upgrade.
     if let Some(authority) = crate::cloud_auth::cloud_authority().filter(|_| kind.is_cloud()) {
-        services = services.with_cloud_authority(authority);
+        services = services.with_cloud_authority(authority, tenant);
     }
     let services = intent_app::compose(
         services
@@ -954,6 +959,7 @@ pub async fn serve_replica_with_kind(
         settings,
         Some(replica.clone()),
         kind,
+        tenant,
     );
     let settings_follower = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
         StoreSettingsFollower::start(services.clone(), settings_poll_interval()),
@@ -1786,6 +1792,7 @@ mod tests {
                 settings,
                 None,
                 TenantKind::SelfHosted,
+                "tenant",
             ),
             dir,
         )
@@ -1819,6 +1826,7 @@ mod tests {
             settings,
             None,
             TenantKind::SelfHosted,
+            "tenant",
         );
         let earlier = services.clone();
         let dispatch = earlier
@@ -1995,6 +2003,7 @@ mod tests {
             settings,
             None,
             TenantKind::SelfHosted,
+            "tenant",
         );
         let connections = intent_app::tenant::ClientConnections::default();
         let config = crate::listen::ListenConfig {
@@ -2102,6 +2111,7 @@ mod tests {
             settings,
             Some(ReplicaState::new(watching)),
             TenantKind::SelfHosted,
+            "tenant",
         );
         let state = services.replica().expect("a replica").clone();
         let fence = TenantFence::new();

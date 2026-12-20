@@ -71,6 +71,7 @@ mod agent_rpc;
 mod agent_rpc_backends;
 pub(crate) mod app_ops;
 mod cloud_admission;
+pub mod cloud_membership_job;
 mod remote_artifacts;
 #[cfg(windows)]
 mod win_thread;
@@ -1705,10 +1706,11 @@ pub struct Services {
     /// on the server host. Fixed by [`Services::with_tenant_kind`] when the
     /// tenant opens, before any of its work starts.
     tenant_kind: intent_core::TenantKind,
-    /// Verifies Intent cloud sign-ins and answers revocation checks for a
-    /// cloud tenant ([`Services::with_cloud_authority`]); `None` elsewhere,
-    /// so no cloud sign-in is admitted.
-    cloud_authority: Option<Arc<dyn intent_core::cloud_session::CloudAuthority>>,
+    /// Verifies Intent cloud sign-ins, answers revocation checks and lists
+    /// the account API's members for a cloud tenant, with the tenant's id
+    /// ([`Services::with_cloud_authority`]); `None` elsewhere, so no cloud
+    /// sign-in is admitted.
+    cloud_authority: Option<cloud_admission::CloudTenant>,
     /// Set when this tenant is served as a replica (stage D): another
     /// instance holds the tenant lease. Set once by
     /// [`Services::with_replica`] before any listener serves.
@@ -2933,14 +2935,18 @@ impl Services {
         self.tenant_kind
     }
 
-    /// Admit Intent cloud sign-ins with `authority` (a cloud tenant only;
-    /// `intentd-server` sets it with the tenant kind).
+    /// Admit Intent cloud sign-ins for tenant `tenant` with `authority` (a
+    /// cloud tenant only; `intentd-server` sets it with the tenant kind).
     #[must_use]
     pub fn with_cloud_authority(
         mut self,
         authority: Arc<dyn intent_core::cloud_session::CloudAuthority>,
+        tenant: impl Into<String>,
     ) -> Self {
-        self.cloud_authority = Some(authority);
+        self.cloud_authority = Some(cloud_admission::CloudTenant {
+            authority,
+            tenant: tenant.into(),
+        });
         self
     }
 

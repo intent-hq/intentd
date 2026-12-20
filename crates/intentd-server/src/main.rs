@@ -426,6 +426,8 @@ async fn serve(
     let mut nats_state: Option<tokio::sync::watch::Receiver<bool>> = None;
     // A dynamic server's placement loop wakes on each provisioned tenant.
     let mut nudges: Option<tokio::sync::mpsc::Receiver<()>> = None;
+    // The same connection carries the cloud revocation feed.
+    let mut revocation_link: Option<intent_services::events::NatsLink> = None;
     if let Some(nats) = nats {
         let link = tokio::select! {
             link = NatsLink::connect(&nats, &instance) => {
@@ -450,8 +452,17 @@ async fn serve(
                 ),
             }
         }
+        revocation_link = Some(link.clone());
         install_nats(link)?;
     }
+    // Cloud sign-ins, before any tenant opens: a cloud tenant takes the
+    // authority when it opens. Kept until this function returns; dropping
+    // it stops the revocation feed.
+    let _cloud_feed = intentd_server::cloud_auth::start_from_env(
+        |name| std::env::var(name).ok(),
+        revocation_link,
+    )
+    .await?;
 
     if dynamic {
         #[cfg(unix)]

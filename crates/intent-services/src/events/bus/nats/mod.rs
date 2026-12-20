@@ -295,6 +295,13 @@ impl NatsLink {
         })
     }
 
+    /// The underlying client, for another subscriber on the same
+    /// connection (the server's cloud revocation feed).
+    #[must_use]
+    pub fn client(&self) -> async_nats::Client {
+        self.client.clone()
+    }
+
     /// This process's origin id.
     #[must_use]
     pub fn origin(&self) -> &str {
