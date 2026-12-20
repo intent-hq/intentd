@@ -14,6 +14,11 @@
 //! default relay. The supervisor restarts the child with capped exponential
 //! backoff when it exits unexpectedly, and kills it on stop (settings toggle
 //! or daemon shutdown; `kill_on_drop` covers abort paths).
+//!
+//! A daemon that dies without stopping the child (SIGKILL, a crash) must not
+//! leave it running with the same key (intent-hq/intent#11804): on Linux the
+//! child gets a parent-death signal, and every start first stops any
+//! `tailcat serve` still holding the key, which also covers macOS.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -156,6 +161,8 @@ impl TunnelSupervisor {
         }
         let key_path = self.key_path(derp_url.as_deref());
         self.ensure_key(&key_path, derp_url.as_deref()).await?;
+        #[cfg(unix)]
+        leftover::stop(&self.state_dir).await;
         let (child, address) = spawn_and_read_address(
             &self.bin,
             &key_path,
@@ -202,6 +209,18 @@ impl TunnelSupervisor {
             {
                 running.task.abort();
             }
+        }
+    }
+
+    /// Stop tailcat processes an earlier daemon left running with a key in
+    /// this daemon's tunnel folder (intent-hq/intent#11804). Run once at
+    /// daemon startup, so a leftover is stopped even when the tunnel stays
+    /// off. No-op once the tunnel runs: its start already swept.
+    pub async fn stop_leftovers(&self) {
+        let state = self.state.lock().await;
+        if state.is_none() {
+            #[cfg(unix)]
+            leftover::stop(&self.state_dir).await;
         }
     }
 
@@ -444,8 +463,8 @@ async fn spawn_and_read_address(
     derp_url: Option<&str>,
     timeout: Duration,
 ) -> Result<(Child, String)> {
-    let mut child = serve_command(bin, key_path, ws_port, derp_url)
-        .spawn()
+    let mut child = spawn_tied_to_daemon(serve_command(bin, key_path, ws_port, derp_url))
+        .await
         .map_err(|e| tailcat_spawn_error("serve", bin, &e))?;
     // Drain stderr into the daemon log so crash-loop causes (bad DERP map,
     // key parse failure, network errors) are diagnosable, and the child never
@@ -497,6 +516,193 @@ async fn spawn_and_read_address(
                 timeout.as_secs()
             )))
         }
+    }
+}
+
+/// Spawn `cmd` so that the child gets SIGTERM when the daemon dies.
+///
+/// Linux sends `PR_SET_PDEATHSIG` when the *thread* that forked the child
+/// exits, not the process, and tokio retires idle threads (a worker that ran
+/// `block_in_place` becomes one). So every child forks from one thread that
+/// lives as long as the daemon. Elsewhere this is a plain spawn; the start
+/// sweep in [`leftover`] stops what a dead daemon left behind.
+#[cfg(target_os = "linux")]
+async fn spawn_tied_to_daemon(mut cmd: Command) -> std::io::Result<Child> {
+    use std::sync::{mpsc, OnceLock};
+    type Job = (
+        Command,
+        tokio::runtime::Handle,
+        tokio::sync::oneshot::Sender<std::io::Result<Child>>,
+    );
+    static SPAWNER: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+
+    let parent = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+    // SAFETY: `prctl` and `getppid` are async-signal-safe; the hook
+    // allocates nothing.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The daemon died before the signal was armed.
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+    let spawner = SPAWNER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("tailcat-spawner".into())
+            .spawn(move || {
+                for (mut cmd, runtime, reply) in rx {
+                    let _entered = runtime.enter();
+                    let _ = reply.send(cmd.spawn());
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    let Some(spawner) = spawner else {
+        return Err(std::io::Error::other(
+            "cannot start the tailcat spawner thread",
+        ));
+    };
+    let (reply, child_rx) = tokio::sync::oneshot::channel();
+    spawner
+        .send((cmd, tokio::runtime::Handle::current(), reply))
+        .map_err(|_| std::io::Error::other("the tailcat spawner thread stopped"))?;
+    child_rx
+        .await
+        .map_err(|_| std::io::Error::other("the tailcat spawner thread stopped"))?
+}
+
+#[cfg(not(target_os = "linux"))]
+#[expect(
+    clippy::unused_async,
+    reason = "the Linux version awaits its spawner thread"
+)]
+async fn spawn_tied_to_daemon(mut cmd: Command) -> std::io::Result<Child> {
+    cmd.spawn()
+}
+
+/// Stop `tailcat serve` processes that an earlier daemon left holding a key.
+#[cfg(unix)]
+mod leftover {
+    use std::ffi::OsStr;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use nix::sys::signal::{kill, Signal};
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
+
+    /// How long leftovers get to exit on SIGTERM before SIGKILL.
+    const GRACE: Duration = Duration::from_secs(3);
+
+    /// A matched process: its pid and start time, so a pid reused while
+    /// waiting is never signalled.
+    type Found = (Pid, u64);
+
+    /// SIGTERM every live `tailcat serve` whose `--key=` names a file in
+    /// `state_dir`, then SIGKILL any still running after [`GRACE`]. The keys
+    /// live in this daemon's data dir, which only one daemon holds at a time,
+    /// so a match is always a leftover. Matching any key in the folder also
+    /// stops one serving a relay this daemon no longer uses.
+    pub(super) async fn stop(state_dir: &Path) {
+        if !state_dir.is_dir() {
+            return;
+        }
+        let dir = state_dir.to_path_buf();
+        let found = tokio::task::spawn_blocking(move || matching(&dir))
+            .await
+            .unwrap_or_default();
+        if found.is_empty() {
+            return;
+        }
+        tracing::warn!(
+            pids = ?found.iter().map(|(pid, _)| *pid).collect::<Vec<_>>(),
+            dir = %state_dir.display(),
+            "stopping tailcat tunnel sidecars an earlier daemon left running"
+        );
+        signal_all(&found, Signal::SIGTERM);
+        let deadline = tokio::time::Instant::now() + GRACE;
+        let mut running = found;
+        while !running.is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let check = running.clone();
+            running = tokio::task::spawn_blocking(move || still_running(&check))
+                .await
+                .unwrap_or_default();
+        }
+        signal_all(&running, Signal::SIGKILL);
+    }
+
+    fn signal_all(found: &[Found], signal: Signal) {
+        for (pid, _) in found {
+            if let Ok(raw) = i32::try_from(pid.as_u32()) {
+                let _ = kill(nix::unistd::Pid::from_raw(raw), signal);
+            }
+        }
+    }
+
+    fn live(process: &sysinfo::Process) -> bool {
+        !matches!(
+            process.status(),
+            ProcessStatus::Zombie | ProcessStatus::Dead
+        )
+    }
+
+    /// Whether `arg` is `--key=<a file directly in state_dir>`.
+    fn names_key_in(arg: &OsStr, state_dir: &Path) -> bool {
+        arg.to_str()
+            .and_then(|arg| arg.strip_prefix("--key="))
+            .and_then(|key| Path::new(key).parent())
+            .is_some_and(|parent| parent == state_dir)
+    }
+
+    fn matching(state_dir: &Path) -> Vec<Found> {
+        let Ok(mut system) = System::new() else {
+            return Vec::new();
+        };
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        );
+        let own = Pid::from_u32(std::process::id());
+        system
+            .processes()
+            .iter()
+            .filter(|(pid, process)| {
+                **pid != own
+                    && live(process)
+                    && process.cmd().iter().any(|arg| arg == "serve")
+                    && process.cmd().iter().any(|arg| names_key_in(arg, state_dir))
+            })
+            .map(|(pid, process)| (*pid, process.start_time()))
+            .collect()
+    }
+
+    fn still_running(found: &[Found]) -> Vec<Found> {
+        let Ok(mut system) = System::new() else {
+            return Vec::new();
+        };
+        let pids: Vec<Pid> = found.iter().map(|(pid, _)| *pid).collect();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&pids),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        found
+            .iter()
+            .copied()
+            .filter(|(pid, started)| {
+                system
+                    .process(*pid)
+                    .is_some_and(|p| live(p) && p.start_time() == *started)
+            })
+            .collect()
     }
 }
 
@@ -640,6 +846,7 @@ pub fn recycle_on_resume(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use intentd_test_support::GuardedChild;
     use std::os::unix::fs::PermissionsExt;
 
     /// Write an executable fake-tailcat shell script into `dir`. The script
@@ -818,6 +1025,103 @@ esac
 
         recycler.abort();
         sup.stop().await;
+    }
+
+    /// A `serve` that stays a shell, so its command line keeps `--key=...`
+    /// the way the real tailcat binary's does.
+    fn write_lingering_fake_tailcat(dir: &Path) -> PathBuf {
+        let path = dir.join("fake-tailcat.sh");
+        let script = r#"#!/bin/sh
+key=""
+for arg in "$@"; do
+  case "$arg" in
+    --key=*) key="${arg#--key=}" ;;
+  esac
+done
+case "$1" in
+  genkey)
+    printf 'k' > "$key"
+    ;;
+  serve)
+    printf '{"listenAddr":"tcTest"}\n'
+    while :; do sleep 0.1 </dev/null >/dev/null 2>&1; done
+    ;;
+esac
+"#;
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Wait (bounded) for a child of this test to exit; `false` if it is
+    /// still running at the deadline.
+    async fn exits_within(child: &mut GuardedChild, budget: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + intentd_test_support::test_timeout(budget);
+        while tokio::time::Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    /// Run the fake `tailcat serve` with `--key=<key>`, as a leftover would.
+    fn spawn_serve(bin: &Path, key: &Path) -> GuardedChild {
+        GuardedChild::spawn(
+            std::process::Command::new(bin)
+                .arg("serve")
+                .arg("--json")
+                .arg(format!("--key={}", key.display()))
+                .arg("5181")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null()),
+        )
+        .unwrap()
+    }
+
+    /// intent-hq/intent#11804: a daemon killed without a chance to stop its
+    /// sidecar (SIGKILL; no parent-death signal on macOS) leaves a `tailcat
+    /// serve` holding the same key. The next start stops it, and leaves a
+    /// tailcat with a key outside this daemon's tunnel folder alone.
+    #[tokio::test]
+    async fn start_stops_a_leftover_tailcat_with_the_same_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let bin = write_lingering_fake_tailcat(dir.path());
+        let sup = TunnelSupervisor::new(bin.clone(), dir.path());
+        let key = sup.key_path(None);
+        std::fs::write(&key, "k").unwrap();
+        let mut leftover = spawn_serve(&bin, &key);
+        let mut unrelated = spawn_serve(&bin, &other_dir.path().join("tailcat.private.json"));
+
+        assert_eq!(sup.start(5181, None).await.unwrap(), "tcTest");
+        let stopped = exits_within(&mut leftover, Duration::from_secs(10)).await;
+        let unrelated_alive = unrelated.try_wait().unwrap().is_none();
+        sup.stop().await;
+        assert!(stopped, "the leftover tailcat with the same key still runs");
+        assert!(
+            unrelated_alive,
+            "a tailcat with another daemon's key was stopped"
+        );
+    }
+
+    /// The startup sweep stops a leftover even while the tunnel stays off,
+    /// including one serving a relay key the daemon no longer uses.
+    #[tokio::test]
+    async fn stop_leftovers_stops_any_key_in_the_tunnel_folder_while_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = write_lingering_fake_tailcat(dir.path());
+        let sup = TunnelSupervisor::new(bin.clone(), dir.path());
+        let relay_key = sup.key_path(Some("https://relay.example/derpmap.json"));
+        let mut leftover = spawn_serve(&bin, &relay_key);
+
+        sup.stop_leftovers().await;
+        assert!(
+            exits_within(&mut leftover, Duration::from_secs(10)).await,
+            "the leftover tailcat with an old relay key still runs"
+        );
+        assert_eq!(sup.address().await, None);
     }
 
     /// Serializes tests that touch the process-global `INTENTD_TAILCAT_BIN`

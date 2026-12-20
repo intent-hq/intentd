@@ -3125,6 +3125,12 @@ async fn cmd_serve_owned(
     };
 
     let tunnel_supervisor = bootstrap.tunnel.clone();
+    // A daemon killed before it stopped its tailcat (intent-hq/intent#11804)
+    // leaves it holding the tunnel key; stop it even if the tunnel stays off.
+    drop(intent_core::spawn_daemon({
+        let tunnel = tunnel_supervisor.clone();
+        async move { tunnel.stop_leftovers().await }
+    }));
     // A resumed VM (paused E2B sandbox) or woken host keeps a tailcat that
     // no dial reaches; restart it on each resume. Needs the clock-skew
     // detector, so `wakeResume.enabled = false` turns this off too.
