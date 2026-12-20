@@ -71,6 +71,7 @@ mod setup_retry;
 mod steer;
 mod sub_agents;
 mod transfer_import;
+mod update_required;
 mod warm_checkout;
 
 const TOKEN: &str = "abababababababababababababababababababababababababababababababab";

@@ -1528,7 +1528,11 @@ async fn machine_until(
 }
 
 /// The next `agent:failed` event of `agent_id` whose error holds `needle`.
-async fn failure_containing(events: &mut common::TlsWs, agent_id: &str, needle: &str) -> String {
+pub(super) async fn failure_containing(
+    events: &mut common::TlsWs,
+    agent_id: &str,
+    needle: &str,
+) -> String {
     timeout(wait(), async {
         loop {
             let failed = event(events, "agent:failed").await;
