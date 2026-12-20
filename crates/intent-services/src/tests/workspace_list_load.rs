@@ -20,6 +20,7 @@ use crate::Services;
 
 struct Seeded {
     _tmp: TempDb,
+    _root: tempfile::TempDir,
     svc: Services,
     store: Store,
     probe: WorkspaceId,
@@ -66,9 +67,10 @@ async fn seed(workspaces: usize, sessions_per_ws: usize) -> Seeded {
         .await
         .expect("pad metadata");
     let root = tempfile::tempdir().expect("workspaces root");
-    let svc = Services::new_isolated(store.clone()).with_workspaces_root(root.keep());
+    let svc = Services::new_isolated(store.clone()).with_workspaces_root(root.path().to_path_buf());
     Seeded {
         _tmp: tmp,
+        _root: root,
         svc,
         store,
         probe: probe.expect("probe workspace"),
@@ -264,9 +266,10 @@ async fn workspace_list_load_report() {
     }
 }
 
-/// A list read stuck past the deadline fails with `StoreBusy` and frees its
-/// slot; callers queued behind a full gate fail the same way instead of
-/// waiting without end.
+/// With the gate full, a `workspace.list` caller fails with `StoreBusy` at
+/// the deadline instead of waiting without end, while a subscribe snapshot
+/// read keeps waiting and succeeds once a slot frees. A `workspace.list` read
+/// stuck past the deadline fails busy and frees its slot.
 #[tokio::test]
 async fn gated_workspace_list_fails_busy_and_frees_slots_past_deadline() {
     let tmp = TempDb::new();
@@ -275,28 +278,92 @@ async fn gated_workspace_list_fails_busy_and_frees_slots_past_deadline() {
     // Paused after the store opens, so pool setup never sees virtual time.
     tokio::time::pause();
 
-    let stuck: Vec<_> = (0..crate::WORKSPACE_LIST_CONCURRENCY)
+    let holders: Vec<_> = (0..crate::WORKSPACE_LIST_CONCURRENCY)
         .map(|_| {
             let svc = svc.clone();
             tokio::spawn(async move {
-                svc.gated_workspace_list(std::future::pending::<intent_core::Result<()>>())
+                svc.gated_workspace_list(false, std::future::pending::<intent_core::Result<()>>())
                     .await
             })
         })
         .collect();
     tokio::task::yield_now().await;
+    let snapshot = {
+        let svc = svc.clone();
+        tokio::spawn(async move {
+            svc.gated_workspace_list(false, async { Ok::<_, intent_core::Error>(()) })
+                .await
+        })
+    };
     let queued = svc
-        .gated_workspace_list(async { Ok::<_, intent_core::Error>(()) })
+        .gated_workspace_list(true, async { Ok::<_, intent_core::Error>(()) })
         .await;
     assert!(
         matches!(queued, Err(intent_core::Error::StoreBusy(_))),
         "a caller behind a full gate must fail busy: {queued:?}"
     );
-    for handle in stuck {
-        let result = handle.await.expect("stuck read");
-        assert!(matches!(result, Err(intent_core::Error::StoreBusy(_))));
+    assert!(!snapshot.is_finished(), "a snapshot read must keep waiting");
+
+    for holder in holders {
+        holder.abort();
     }
-    svc.gated_workspace_list(async { Ok::<_, intent_core::Error>(()) })
+    snapshot
         .await
-        .expect("slots are free again after the deadline");
+        .expect("snapshot read")
+        .expect("a snapshot read waits for a slot instead of failing busy");
+
+    let stuck = svc
+        .gated_workspace_list(true, std::future::pending::<intent_core::Result<()>>())
+        .await;
+    assert!(matches!(stuck, Err(intent_core::Error::StoreBusy(_))));
+    svc.gated_workspace_list(true, async { Ok::<_, intent_core::Error>(()) })
+        .await
+        .expect("the stuck read's slot is free again after the deadline");
+}
+
+/// The `workspace.subscribe` seq-0 read (`list_workspaces_page` with
+/// `lite`, as `paged_collection_snapshot` calls it) never fails busy behind a
+/// full gate: the transport maps any error to an authoritative empty
+/// snapshot, so it waits past the deadline and then serves the real rows.
+#[tokio::test]
+async fn subscribe_snapshot_page_waits_behind_a_full_gate_instead_of_failing() {
+    let seeded = seed(3, 1).await;
+    let svc = seeded.svc.clone();
+    tokio::time::pause();
+
+    let holders: Vec<_> = (0..crate::WORKSPACE_LIST_CONCURRENCY)
+        .map(|_| {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                svc.gated_workspace_list(false, std::future::pending::<intent_core::Result<()>>())
+                    .await
+            })
+        })
+        .collect();
+    tokio::task::yield_now().await;
+    let snapshot = {
+        let svc = svc.clone();
+        tokio::spawn(intent_core::with_caller(
+            intent_core::Caller::Daemon,
+            async move {
+                svc.list_workspaces_page(WorkspaceListFilter::WITH_ARCHIVED, true, None, None)
+                    .await
+            },
+        ))
+    };
+    tokio::time::advance(crate::WORKSPACE_LIST_DEADLINE * 2).await;
+    assert!(
+        !snapshot.is_finished(),
+        "the snapshot read must still be waiting"
+    );
+
+    for holder in holders {
+        holder.abort();
+    }
+    tokio::time::resume();
+    let page = snapshot
+        .await
+        .expect("snapshot task")
+        .expect("the snapshot read succeeds once a slot frees");
+    assert_eq!(page.workspaces.len(), 3);
 }

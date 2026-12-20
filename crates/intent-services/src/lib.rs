@@ -669,14 +669,14 @@ pub(crate) struct DeferredAttention {
 }
 
 /// Concurrent list-shaped workspace reads ([`Services::gated_workspace_list`]).
-/// Each holds at most four read connections at once, so the reads use at most
-/// 12 of the 32 read-pool connections.
+/// Each holds at most four read connections at once, so list reads normally
+/// use at most 12 of the 32 read-pool connections.
 pub(crate) const WORKSPACE_LIST_CONCURRENCY: usize = 3;
 
 /// Budget for one gated list read, wait included. It is under the 30 s
 /// default client request timeout, so the daemon drops a read before the
 /// client gives up on it and retries.
-const WORKSPACE_LIST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(25);
+pub(crate) const WORKSPACE_LIST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// Store-backed aggregates for one complete list-shaped workspace snapshot.
 /// Each component is loaded with one bulk statement and joined to workspace
@@ -5045,6 +5045,7 @@ impl Services {
         &self,
         workspace_ids: &[WorkspaceId],
         pr_monitor_workspace_ids: &[WorkspaceId],
+        fail_fast_on_saturation: bool,
     ) -> Result<WorkspaceAggregateSnapshot> {
         let (max_note_updated_at, task_stats, sessions, unread) = tokio::join!(
             self.store.max_note_updated_at_by_workspace(workspace_ids),
@@ -5067,9 +5068,9 @@ impl Services {
         let task_stats = match task_stats {
             Ok(stats) => Some(stats),
             Err(error) => {
-                // Saturation: per-row reads would only queue more waits on the
-                // same pool (intent1, 2026-12-20).
-                if intent_store::is_store_saturation(&error) {
+                // On saturation `workspace.list` fails fast: per-row reads would
+                // only queue more waits on the same pool (intent1, 2026-12-20).
+                if fail_fast_on_saturation && intent_store::is_store_saturation(&error) {
                     return Err(error);
                 }
                 tracing::debug!(
@@ -5100,9 +5101,9 @@ impl Services {
                 Some(sessions)
             }
             Err(error) => {
-                // Saturation: per-row reads would only queue more waits on the
-                // same pool (intent1, 2026-12-20).
-                if intent_store::is_store_saturation(&error) {
+                // On saturation `workspace.list` fails fast: per-row reads would
+                // only queue more waits on the same pool (intent1, 2026-12-20).
+                if fail_fast_on_saturation && intent_store::is_store_saturation(&error) {
                     return Err(error);
                 }
                 tracing::debug!(
@@ -5186,9 +5187,9 @@ impl Services {
                 })
                 .collect(),
             Err(error) => {
-                // Saturation: per-row reads would only queue more waits on the
-                // same pool (intent1, 2026-12-20).
-                if intent_store::is_store_saturation(&error) {
+                // On saturation `workspace.list` fails fast: per-row reads would
+                // only queue more waits on the same pool (intent1, 2026-12-20).
+                if fail_fast_on_saturation && intent_store::is_store_saturation(&error) {
                     return Err(error);
                 }
                 tracing::debug!(
@@ -9049,22 +9050,34 @@ impl Services {
     /// `agent.wakeOrCreate` spawns a fresh agent instead of waking it.
     /// `agent.retry` remains the escape hatch (it clears the Error status,
     /// the `stop_reason`, and the streak before redriving).
-    /// Every `workspace.list` / lite snapshot step after the store read:
-    /// membership narrowing, the batched card aggregates (`full` selects the
-    /// enriched `workspace.list` rows, otherwise the lite snapshot rows), the
-    /// emit-path PR merge, list-row slimming and the membership summary.
     /// Run one list-shaped workspace read inside the list bulkhead
     /// (intent1, 2026-12-20). Each read holds up to four read-pool
     /// connections at once, and a client retry storm once filled the whole
     /// pool, so runner agent starts and job reads waited for minutes. At most
     /// [`WORKSPACE_LIST_CONCURRENCY`] reads run at once; the rest wait here,
-    /// not in the pool. A read that cannot finish within
-    /// [`WORKSPACE_LIST_DEADLINE`] (wait included) is dropped, which frees its
-    /// connections, and fails with `StoreBusy` so the client retries later.
+    /// not in the pool.
+    ///
+    /// With `deadline` (`workspace.list`), a read that cannot finish within
+    /// [`WORKSPACE_LIST_DEADLINE`] (wait included) is dropped and fails with
+    /// `StoreBusy`, so the client retries later instead of piling on. Dropping
+    /// it releases the slot at once; a statement already running in its
+    /// `SQLite` worker still finishes before its connection returns, so the
+    /// connection cap is soft for that moment. Subscribe snapshots pass
+    /// `false`: they only wait, because a failed snapshot would reach clients
+    /// as an empty list.
     pub(crate) async fn gated_workspace_list<T>(
         &self,
+        deadline: bool,
         read: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
+        if !deadline {
+            let _permit = self
+                .workspace_list_gate
+                .acquire()
+                .await
+                .map_err(|_| Error::ShuttingDown)?;
+            return read.await;
+        }
         let deadline = tokio::time::Instant::now() + WORKSPACE_LIST_DEADLINE;
         let busy = || {
             Error::StoreBusy(format!(
@@ -9083,6 +9096,10 @@ impl Services {
             .unwrap_or_else(|_| Err(busy()))
     }
 
+    /// Every `workspace.list` / lite snapshot step after the store read:
+    /// membership narrowing, the batched card aggregates (`full` selects the
+    /// enriched `workspace.list` rows, otherwise the lite snapshot rows), the
+    /// emit-path PR merge, list-row slimming and the membership summary.
     pub(crate) async fn finish_workspace_list(
         &self,
         list: &mut Vec<Workspace>,
@@ -9104,7 +9121,7 @@ impl Services {
             .map(|ws| ws.id.clone())
             .collect();
         let mut snapshot = self
-            .workspace_aggregate_snapshot(&workspace_ids, &pr_monitor_workspace_ids)
+            .workspace_aggregate_snapshot(&workspace_ids, &pr_monitor_workspace_ids, full)
             .await?;
         for ws in list.iter_mut() {
             self.enrich_workspace_from_snapshot(ws, &snapshot, full)
@@ -24248,7 +24265,7 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         let this = self.clone();
         Box::pin(async move {
-            this.gated_workspace_list(async {
+            this.gated_workspace_list(true, async {
                 let mut list = store.list_workspaces(filter).await?;
                 this.finish_workspace_list(&mut list, true).await?;
                 Ok(list)
@@ -24272,7 +24289,7 @@ impl WorkspaceApi for Services {
             // self-sufficient for client status rendering, so each row carries
             // `taskStats` (counting query, no note-body hydration),
             // and `displayStatus` (same derivation as the enriched path).
-            this.gated_workspace_list(async {
+            this.gated_workspace_list(false, async {
                 let mut list = store.list_workspaces(filter).await?;
                 this.finish_workspace_list(&mut list, false).await?;
                 Ok(list)
@@ -24307,7 +24324,7 @@ impl WorkspaceApi for Services {
                 .map(|token| crate::pagination::decode_keyset_token(token, &scope))
                 .transpose()?;
             let (mut list, has_more, last_scanned) = this
-                .gated_workspace_list(async {
+                .gated_workspace_list(!lite, async {
                     // One row past the page tells whether more rows follow.
                     let mut list = this
                         .store
