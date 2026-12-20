@@ -545,3 +545,93 @@ async fn jwks_endpoint_publishes_the_signing_key() {
         .unwrap();
     assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
+
+#[tokio::test]
+async fn org_and_tenant_lists_are_wrapped_and_the_mint_matches_the_contract() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let api = api(&h).await;
+    let grant = sign_in(&api, "github", "gh-ada").await;
+    let token = grant["access_token"].as_str().unwrap().to_owned();
+    let call = |method, path: String, body| authed(&api, &token, method, path, body);
+    let org = call(
+        reqwest::Method::POST,
+        "v1/orgs".into(),
+        Some(json!({ "name": "Acme" })),
+    )
+    .await;
+    let org_id = org["id"].as_str().unwrap().to_owned();
+    let tenant = call(
+        reqwest::Method::POST,
+        "v1/tenants".into(),
+        Some(json!({ "org_id": org_id, "name": "Main" })),
+    )
+    .await;
+    let tenant_id = tenant["id"].as_str().unwrap().to_owned();
+    sqlx::query("UPDATE tenant SET status = 'active' WHERE id = $1")
+        .bind(&tenant_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    // Lists come wrapped in an object (docs/protocol/cloud-accounts.md).
+    let orgs = call(reqwest::Method::GET, "v1/orgs".into(), None).await;
+    assert_eq!(orgs["orgs"][0]["id"], org_id.as_str());
+    assert_eq!(orgs["orgs"][0]["role"], "owner");
+    let members = call(
+        reqwest::Method::GET,
+        format!("v1/orgs/{org_id}/members"),
+        None,
+    )
+    .await;
+    assert_eq!(members["members"][0]["role"], "owner");
+    let tenants = call(reqwest::Method::GET, "v1/tenants".into(), None).await;
+    assert_eq!(tenants["tenants"][0]["id"], tenant_id.as_str());
+    assert_eq!(tenants["tenants"][0]["role"], "admin");
+    let tenant_members = call(
+        reqwest::Method::GET,
+        format!("v1/tenants/{tenant_id}/members"),
+        None,
+    )
+    .await;
+    assert!(tenant_members["members"].is_array(), "{tenant_members}");
+
+    let minted = call(
+        reqwest::Method::POST,
+        format!("v1/tenants/{tenant_id}/token"),
+        None,
+    )
+    .await;
+    assert!(minted["access_token"].is_string(), "{minted}");
+    assert!(minted["expires_at"].is_string(), "{minted}");
+    let mut fields: Vec<&str> = minted["tenant"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["host", "id", "name", "org_id", "role", "status"]);
+}
+
+/// One bearer call that must answer `200`, as JSON.
+async fn authed(
+    api: &Api,
+    token: &str,
+    method: reqwest::Method,
+    path: String,
+    body: Option<Value>,
+) -> Value {
+    let mut request = api
+        .http
+        .request(method, api.base.join(&path).unwrap())
+        .bearer_auth(token);
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    response.json().await.unwrap()
+}

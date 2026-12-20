@@ -91,6 +91,12 @@ pub struct AccountsConfig {
     /// Lifetime of an account access token, the bearer of the account
     /// API's own endpoints (15 min).
     pub account_token_ttl: TimeDelta,
+    /// Lifetime of a tenant access token (24 h; checked only when a
+    /// connection opens).
+    pub access_token_ttl: TimeDelta,
+    /// The domain tenants are served under: a tenant's host is
+    /// `<tenant id>.<cloud_domain>`.
+    pub cloud_domain: String,
     /// Signing-key rotation.
     pub key_policy: KeyPolicy,
 }
@@ -107,6 +113,8 @@ impl AccountsConfig {
             refresh_idle_ttl: TimeDelta::days(30),
             session_ttl: TimeDelta::days(180),
             account_token_ttl: TimeDelta::minutes(15),
+            access_token_ttl: TimeDelta::hours(24),
+            cloud_domain: "cloud.intentapp.dev".into(),
             key_policy: KeyPolicy::default(),
         }
     }
