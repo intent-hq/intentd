@@ -24,13 +24,16 @@ pub fn challenge(verifier: &str) -> String {
 /// compared in constant time.
 #[must_use]
 pub fn verify(verifier: &str, challenge: &str) -> bool {
-    let computed = self::challenge(verifier);
-    is_valid(verifier) && constant_time_eq(computed.as_bytes(), challenge.as_bytes())
+    is_valid(verifier)
+        && constant_time_eq(self::challenge(verifier).as_bytes(), challenge.as_bytes())
 }
 
 /// Byte equality whose time depends only on the lengths.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    // `black_box` keeps the optimiser from turning the fold into an early
+    // exit.
+    a.len() == b.len()
+        && std::hint::black_box(a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
 }
 
 #[cfg(test)]

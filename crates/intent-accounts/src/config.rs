@@ -95,7 +95,9 @@ impl AccountsConfig {
 
     /// Checks a client `redirect_uri`: a loopback
     /// `http://127.0.0.1:<port>/callback` (or `[::1]`) per RFC 8252 §7.3, or
-    /// one of [`Self::extra_redirect_uris`].
+    /// one of [`Self::extra_redirect_uris`]. The URI must already be in its
+    /// canonical form, and needs an explicit port (`:80` is the scheme
+    /// default, so it is refused).
     ///
     /// # Errors
     /// [`AccountError::InvalidRequest`] otherwise.
@@ -113,6 +115,12 @@ impl AccountsConfig {
             )
         };
         let url = Url::parse(uri).map_err(|_| bad())?;
+        // Only the canonical form: the parser drops tabs and newlines, reads
+        // `\\` as `/`, resolves dot segments and numeric hosts, so a raw
+        // string that differs from its parse is refused rather than stored.
+        if url.as_str() != uri {
+            return Err(bad());
+        }
         let loopback = match url.host() {
             Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
             Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
@@ -175,6 +183,15 @@ mod tests {
             "http://10.0.0.1:53682/callback",
             "intent://callback",
             "not a url",
+            "http://127.0.0.1:5/call\nback",
+            "http://127.0.0.1:5/call\tback",
+            "http:\\\\127.0.0.1:5\\callback",
+            "http://2130706433:5/callback",
+            "http://0x7f.1:5/callback",
+            "http://127.0.0.1:5/x/../callback",
+            "http://127.0.0.1:5/./callback",
+            "HTTP://127.0.0.1:5/callback",
+            "http://127.0.0.1:80/callback",
         ] {
             assert!(config.validate_redirect_uri(bad).is_err(), "{bad}");
         }

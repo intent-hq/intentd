@@ -87,7 +87,8 @@ pub struct ProviderProfile {
 /// The parameters of the provider authorize redirect.
 #[derive(Debug, Clone, Copy)]
 pub struct AuthorizeRequest<'a> {
-    /// The account API's own `state` (the pending sign-in id).
+    /// The account API's own `state`: 32 random bytes (never a ULID or
+    /// other time-ordered id), which also names the pending sign-in.
     pub state: &'a str,
     /// The account API's callback URL for this provider.
     pub redirect_uri: &'a str,

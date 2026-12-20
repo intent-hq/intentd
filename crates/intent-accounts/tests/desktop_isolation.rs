@@ -52,6 +52,6 @@ fn desktop_intentd_graph_has_no_cloud_server_crates() {
         .collect();
     assert!(
         found.is_empty(),
-        "desktop intentd links {found:?}; keep server-only crates behind their `postgres` feature"
+        "desktop intentd links {found:?}; keep server-only crates out of its dependency graph (cargo tree -e normal,build -i <crate> finds the edge)"
     );
 }
