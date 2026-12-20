@@ -2059,6 +2059,7 @@ fn rebuild_block_from_event(data: &Value) -> Value {
         data["toolCallId"].as_str().expect("toolCallId"),
         data["toolKind"].as_str().expect("toolKind"),
         data["status"].as_str().expect("status"),
+        data.get("mcp"),
     )
 }
 
@@ -2127,6 +2128,130 @@ async fn status_only_update_keeps_title_name_and_input_on_event() {
     let persisted = &messages[0].content[1];
     assert_eq!(persisted["type"], json!("tool_use"));
     assert_eq!(&rebuild_block_from_event(update), persisted);
+}
+
+fn identity_frame(update: &Value) -> String {
+    json!({ "jsonrpc": "2.0", "method": "session/update",
+        "params": { "sessionId": ACP_SID, "update": update } })
+    .to_string()
+}
+
+/// Run one turn over `updates` and return every `agent:tool:call` payload
+/// plus the persisted `tool_use` block.
+async fn run_identity_turn(updates: Vec<Value>) -> (Vec<Value>, Value) {
+    let (_tmp, services, bus, agent_id, workspace_id) = setup().await;
+    let expected = updates.len();
+    let (conn, mut note_rx, _agent) = connect_with(updates.iter().map(identity_frame).collect());
+    let mut sub = bus.subscribe(SubscriptionFilter::default());
+    services
+        .run_connection_prompt_turn(
+            &conn,
+            &mut note_rx,
+            &agent_id,
+            &workspace_id,
+            ACP_SID,
+            vec![text_block("go")],
+            None,
+        )
+        .await
+        .expect("turn completes");
+    let mut tool_events = Vec::new();
+    while tool_events.len() < expected {
+        let batch = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(2)),
+            sub.recv(),
+        )
+        .await
+        .expect("recv timed out")
+        .expect("subscription open");
+        tool_events.extend(
+            batch
+                .into_iter()
+                .filter(|e| e.event_type == "agent:tool:call")
+                .map(|e| e.data.clone()),
+        );
+    }
+    let messages = bus
+        .store()
+        .get_agent_messages(&agent_id, None)
+        .await
+        .expect("read messages");
+    let persisted = messages[0]
+        .content
+        .as_array()
+        .expect("content array")
+        .iter()
+        .find(|b| b["type"] == json!("tool_use"))
+        .expect("tool_use block")
+        .clone();
+    (tool_events, persisted)
+}
+
+fn claude_github_call() -> Value {
+    json!({ "sessionUpdate": "tool_call", "toolCallId": "toolu_1",
+        "title": "github: list_issues", "kind": "other", "status": "pending",
+        "rawInput": { "repo": "intent-hq/intent" },
+        "_meta": { "claudeCode": { "toolName": "mcp__github__list_issues" } } })
+}
+
+#[track_caller]
+fn assert_github_identity(events: &[Value], persisted: &Value) {
+    let mcp = json!({ "server": "github", "tool": "list_issues" });
+    let last = events.last().expect("tool events");
+    assert_eq!(last["mcp"], mcp);
+    assert_eq!(last["toolName"], json!("github_list_issues"));
+    assert_eq!(persisted["metadata"]["mcp"], mcp);
+    assert_eq!(persisted["name"], json!("github_list_issues"));
+    assert_eq!(&rebuild_block_from_event(last), persisted);
+}
+
+/// Claude Code (claude-agent-acp 0.118.1) names the real tool in
+/// `_meta.claudeCode.toolName`. The event and the persisted block carry it as
+/// `mcp` (§7.1), whatever the title says, and a later status-only update keeps
+/// it.
+#[tokio::test]
+async fn claude_code_mcp_identity_reaches_event_and_block() {
+    let (events, persisted) = run_identity_turn(vec![
+        claude_github_call(),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "toolu_1",
+            "status": "completed", "rawOutput": "[]" }),
+    ])
+    .await;
+    for data in &events {
+        assert_eq!(data["toolName"], json!("github_list_issues"));
+    }
+    assert_github_identity(&events, &persisted);
+}
+
+/// A later update with the display title but no metadata must not rename the
+/// call from its retained identity back to the title's `<name>:` prefix.
+#[tokio::test]
+async fn titled_update_without_metadata_keeps_the_identity_name() {
+    let (events, persisted) = run_identity_turn(vec![
+        claude_github_call(),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "toolu_1",
+            "title": "github: list_issues", "status": "completed", "rawOutput": "[]" }),
+    ])
+    .await;
+    assert_github_identity(&events, &persisted);
+}
+
+/// An update that brings the identity without a title renames a call first
+/// seen without metadata.
+#[tokio::test]
+async fn identity_arriving_without_a_title_renames_the_call() {
+    let mut first = claude_github_call();
+    first.as_object_mut().expect("frame").remove("_meta");
+    let (events, persisted) = run_identity_turn(vec![
+        first,
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "toolu_1",
+            "status": "completed", "rawOutput": "[]",
+            "_meta": { "claudeCode": { "toolName": "mcp__github__list_issues" } } }),
+    ])
+    .await;
+    assert_eq!(events[0]["toolName"], json!("github"));
+    assert!(events[0].get("mcp").is_none());
+    assert_github_identity(&events, &persisted);
 }
 
 /// A richer title/input arriving on a later `tool_call_update` must be

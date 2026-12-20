@@ -17400,6 +17400,7 @@ mod cursor_tool_mapping {
             tool_call_id: "t".into(),
             tool_name: "workspace_api".into(),
             name_authoritative: true,
+            mcp: None,
             title: "srv: workspace_api".into(),
             tool_kind: "other",
             input: json!({"code":"1","summary":"s"}),

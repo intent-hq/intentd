@@ -102,6 +102,9 @@ mod tests;
 #[cfg(test)]
 mod tests_wsapi5;
 
+#[cfg(test)]
+mod tests_mcp_identity;
+
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod egress_registry;
 

@@ -673,6 +673,58 @@ pub struct MappedUsageCost {
     pub currency: String,
 }
 
+/// The MCP server and tool a tool call invoked, as the adapter reports them
+/// (§7.1 `mcp`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct McpIdentity {
+    pub server: String,
+    pub tool: String,
+}
+
+impl McpIdentity {
+    fn new(server: &str, tool: &str) -> Option<Self> {
+        (!server.is_empty() && !tool.is_empty()).then(|| Self {
+            server: server.to_string(),
+            tool: tool.to_string(),
+        })
+    }
+
+    /// Claude Code's SDK tool name `mcp__<server>__<tool>`, split the way
+    /// claude-agent-acp's `mcpToolName` splits it (server runs to the first `__`).
+    fn from_claude_tool_name(name: &str) -> Option<Self> {
+        let (server, tool) = name.strip_prefix("mcp__")?.split_once("__")?;
+        Self::new(server, tool)
+    }
+
+    /// The identity carried in adapter metadata: Claude Code's
+    /// `_meta.claudeCode.toolName` or Antigravity's `_meta.mcp`.
+    fn from_meta(meta: Option<&serde_json::Map<String, Value>>) -> Option<Self> {
+        let meta = meta?;
+        if let Some(name) = meta
+            .get("claudeCode")
+            .and_then(|c| c.get("toolName"))
+            .and_then(Value::as_str)
+        {
+            return Self::from_claude_tool_name(name);
+        }
+        if meta.get("is_mcp_tool_call") != Some(&Value::Bool(true)) {
+            return None;
+        }
+        let mcp = meta.get("mcp")?;
+        Self::new(
+            mcp.get("server").and_then(Value::as_str)?,
+            mcp.get("tool").and_then(Value::as_str)?,
+        )
+    }
+
+    /// The `{server}_{tool}` tool name, with the `workspace-mcp` affix
+    /// stripped (`workspace_api`, `github_list_issues`).
+    #[must_use]
+    pub fn tool_name(&self) -> String {
+        strip_workspace_mcp_affix(&format!("{}_{}", self.server, self.tool))
+    }
+}
+
 /// A tool call mapped to the `agent:tool:call` event payload taxonomy (§6.6).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MappedToolCall {
@@ -691,6 +743,10 @@ pub struct MappedToolCall {
     /// identifier, and a foreign tool's `{ code, summary }` arguments must
     /// keep its own name (intent-hq/intent#4491).
     pub name_authoritative: bool,
+    /// The MCP server and tool the call invoked (`data.mcp`, §7.1), taken
+    /// only from adapter metadata, never from the display title. `None` for
+    /// a built-in tool or when the adapter sends no such metadata.
+    pub mcp: Option<McpIdentity>,
     /// The raw human-readable ACP title (`data.title`), verbatim.
     pub title: String,
     /// `data.toolKind`: one of file|terminal|search|note|git|other.
@@ -875,7 +931,9 @@ fn map_content(block: &ContentBlock) -> (Value, Option<String>) {
 /// `workspace-mcp_read_note`). A non-null `_acpTitle` on the outer object is
 /// preserved onto the unwrapped input, as in the reference. Returns `None`
 /// for any other shape (input passes through verbatim).
-fn unwrap_codex_mcp_input(raw_input: Option<&Value>) -> Option<(Value, String)> {
+fn unwrap_codex_mcp_input(
+    raw_input: Option<&Value>,
+) -> Option<(Value, String, Option<McpIdentity>)> {
     let obj = raw_input?.as_object()?;
     let args = obj.get("arguments")?.as_object()?;
     let tool = obj.get("tool")?.as_str()?;
@@ -886,7 +944,11 @@ fn unwrap_codex_mcp_input(raw_input: Option<&Value>) -> Option<(Value, String)> 
             unwrapped.insert("_acpTitle".to_string(), title.clone());
         }
     }
-    Some((Value::Object(unwrapped), format!("{server}_{tool}")))
+    Some((
+        Value::Object(unwrapped),
+        format!("{server}_{tool}"),
+        McpIdentity::new(server, tool),
+    ))
 }
 
 /// Cursor delivers MCP tool calls as
@@ -895,7 +957,9 @@ fn unwrap_codex_mcp_input(raw_input: Option<&Value>) -> Option<(Value, String)> 
 /// `"<server>: <tool>"`, which the `<name>: …` split would mis-read as the
 /// server name). Hoist `args` and name the call `{server}_{tool}`, like
 /// [`unwrap_codex_mcp_input`]. Requires exactly these keys (`args` optional).
-fn unwrap_cursor_mcp_input(raw_input: Option<&Value>) -> Option<(Value, String)> {
+fn unwrap_cursor_mcp_input(
+    raw_input: Option<&Value>,
+) -> Option<(Value, String, Option<McpIdentity>)> {
     let obj = raw_input?.as_object()?;
     if obj
         .keys()
@@ -913,7 +977,11 @@ fn unwrap_cursor_mcp_input(raw_input: Option<&Value>) -> Option<(Value, String)>
         Some(Value::Object(args)) => Value::Object(args.clone()),
         Some(_) => return None,
     };
-    Some((args, format!("{server}_{tool}")))
+    Some((
+        args,
+        format!("{server}_{tool}"),
+        McpIdentity::new(server, tool),
+    ))
 }
 
 /// Cursor's native tool shapes (cursor-agent 2026.11.05-86047df,
@@ -998,9 +1066,10 @@ pub fn apply_cursor_tool_names(call: &mut MappedToolCall) {
     if call.tool_name == "workspace_api" && call.name_authoritative {
         return;
     }
-    if let Some((input, rewritten)) = unwrap_cursor_mcp_input(Some(&call.input)) {
+    if let Some((input, rewritten, mcp)) = unwrap_cursor_mcp_input(Some(&call.input)) {
         let (name, _) = derive_tool_name_inner(&rewritten, Some(&input), false);
         call.input = input;
+        call.mcp = mcp;
         call.tool_kind = refine_tool_kind(call.tool_kind, &name);
         call.tool_name = name;
         call.name_authoritative = true;
@@ -1037,73 +1106,58 @@ fn resolve_input_and_name(
     title: &str,
     raw_input: Option<&Value>,
     meta: Option<&serde_json::Map<String, Value>>,
-) -> (Value, String, bool) {
-    // Antigravity wraps MCP arguments (older versions) or passes flat arguments
-    // with `Run mcp_<server>_<tool>` titles (agy 1.5.25+). Require captured
-    // markers and a matching title so an unrelated provider's `arguments`
-    // parameter is never unwrapped.
-    if let Some(meta) = meta.filter(|meta| meta.get("is_mcp_tool_call") == Some(&Value::Bool(true)))
-    {
-        if let (Some(server), Some(tool)) = (
-            meta.get("mcp")
-                .and_then(|m| m.get("server"))
-                .and_then(Value::as_str),
-            meta.get("mcp")
-                .and_then(|m| m.get("tool"))
-                .and_then(Value::as_str),
-        ) {
-            let rewritten = format!("{server}_{tool}");
-            let is_legacy_title = title == rewritten;
-            let is_flat_mcp_title = strip_run_mcp_title_wrapper(title)
-                .strip_prefix("mcp_")
-                .is_some_and(|rest| rest == rewritten);
-            if is_legacy_title {
-                if let Some(obj) = raw_input.and_then(Value::as_object) {
-                    if let Some(arguments) = obj.get("arguments").and_then(Value::as_object) {
-                        if obj
-                            .keys()
-                            .all(|k| matches!(k.as_str(), "arguments" | "_acpTitle"))
-                        {
-                            let mut input = arguments.clone();
-                            if let Some(acp_title) = obj.get("_acpTitle") {
-                                input.insert("_acpTitle".into(), acp_title.clone());
-                            }
-                            return (
-                                Value::Object(input),
-                                strip_workspace_mcp_affix(&rewritten),
-                                true,
-                            );
+) -> (Value, String, bool, Option<McpIdentity>) {
+    // Adapter metadata names the server and tool (Claude Code
+    // `_meta.claudeCode.toolName`, Antigravity `_meta.mcp`): it wins over any
+    // title, so a title format change cannot rename the call.
+    if let Some(mcp) = McpIdentity::from_meta(meta) {
+        let name = mcp.tool_name();
+        let is_antigravity = meta.is_some_and(|m| m.contains_key("is_mcp_tool_call"));
+        // Older Antigravity versions wrap the arguments under `arguments`
+        // and title the call `{server}_{tool}`. Unwrap only that captured
+        // shape, so a flat input with an `arguments` parameter stays whole.
+        if is_antigravity && title == format!("{}_{}", mcp.server, mcp.tool) {
+            if let Some(obj) = raw_input.and_then(Value::as_object) {
+                if let Some(arguments) = obj.get("arguments").and_then(Value::as_object) {
+                    if obj
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "arguments" | "_acpTitle"))
+                    {
+                        let mut input = arguments.clone();
+                        if let Some(acp_title) = obj.get("_acpTitle") {
+                            input.insert("_acpTitle".into(), acp_title.clone());
                         }
+                        return (Value::Object(input), name, true, Some(mcp));
                     }
                 }
             }
-            if is_legacy_title || is_flat_mcp_title {
-                return (
-                    raw_input.cloned().unwrap_or(Value::Null),
-                    strip_workspace_mcp_affix(&rewritten),
-                    true,
-                );
-            }
         }
+        return (
+            raw_input.cloned().unwrap_or(Value::Null),
+            name,
+            true,
+            Some(mcp),
+        );
     }
-    if let Some((input, rewritten)) = unwrap_codex_mcp_input(raw_input) {
+    if let Some((input, rewritten, mcp)) = unwrap_codex_mcp_input(raw_input) {
         // `server`/`tool` are authoritative: a foreign tool whose arguments
         // happen to be `{ code, summary }` must keep its own name.
         let (name, _) = derive_tool_name_inner(&rewritten, Some(&input), false);
-        return (input, name, true);
+        return (input, name, true, mcp);
     }
     let (name, authoritative) = derive_tool_name_inner(title, raw_input, true);
     (
         raw_input.cloned().unwrap_or(Value::Null),
         name,
         authoritative,
+        None,
     )
 }
 
 /// Map a fresh `tool_call` (status defaults to "started").
 fn map_tool_call(tool_call: &ToolCall) -> MappedToolCall {
     let title = tool_call.title.clone();
-    let (input, tool_name, name_authoritative) = resolve_input_and_name(
+    let (input, tool_name, name_authoritative, mcp) = resolve_input_and_name(
         &title,
         tool_call.raw_input.as_ref(),
         tool_call.meta.as_ref(),
@@ -1118,6 +1172,7 @@ fn map_tool_call(tool_call: &ToolCall) -> MappedToolCall {
         edit_lines: (!tool_call.content.is_empty()).then(|| edit_lines(&tool_call.content)),
         tool_name,
         name_authoritative,
+        mcp,
         title,
     }
 }
@@ -1126,7 +1181,7 @@ fn map_tool_call(tool_call: &ToolCall) -> MappedToolCall {
 fn map_tool_call_update(update: &ToolCallUpdate) -> MappedToolCall {
     let fields = &update.fields;
     let title = fields.title.clone().unwrap_or_default();
-    let (input, tool_name, name_authoritative) =
+    let (input, tool_name, name_authoritative, mcp) =
         resolve_input_and_name(&title, fields.raw_input.as_ref(), update.meta.as_ref());
     MappedToolCall {
         tool_kind: tool_kind_word(fields.kind.unwrap_or_default(), &tool_name),
@@ -1143,6 +1198,7 @@ fn map_tool_call_update(update: &ToolCallUpdate) -> MappedToolCall {
         edit_lines: fields.content.as_deref().map(edit_lines),
         tool_name,
         name_authoritative,
+        mcp,
         title,
     }
 }
