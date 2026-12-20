@@ -1,0 +1,36 @@
+[package]
+name = "intent-accounts"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "The cloud account API (users, sign-in, sessions); server-only, never linked by the desktop intentd"
+# Not released or packaged: no release-plz entry, no cargo-dist artifact.
+publish = false
+
+[package.metadata.dist]
+dist = false
+
+[dependencies]
+base64 = { workspace = true }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde"] }
+reqwest = { workspace = true }
+ring = "0.17"
+serde = { workspace = true }
+sha2 = "0.11"
+subtle = "2"
+thiserror = { workspace = true }
+url = "2.5"
+uuid = { workspace = true }
+
+[dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+# The desktop-isolation test finds the workspace root with it.
+intentd-test-support = { path = "../intentd-test-support" }
+tokio = { workspace = true }
+
+[lints]
+workspace = true
