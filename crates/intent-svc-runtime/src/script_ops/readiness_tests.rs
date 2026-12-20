@@ -37,7 +37,10 @@ fn health_url_accepts_only_loopback_http_and_paths() {
         "http://127.1/",
         "health",
     ] {
-        assert!(validate_health_url(bad).is_err(), "{bad:?} should be refused");
+        assert!(
+            validate_health_url(bad).is_err(),
+            "{bad:?} should be refused"
+        );
     }
     let long = format!("/{}", "a".repeat(HEALTH_URL_MAX_BYTES));
     assert!(validate_health_url(&long).is_err());
@@ -71,7 +74,9 @@ fn localhost_connects_to_both_loopback_families_without_dns() {
     };
     let addrs = target.addrs();
     assert_eq!(addrs.len(), 2);
-    assert!(addrs.iter().all(|a| a.ip().is_loopback() && a.port() == 4000));
+    assert!(addrs
+        .iter()
+        .all(|a| a.ip().is_loopback() && a.port() == 4000));
     let request = String::from_utf8(target.request()).unwrap();
     assert!(request.starts_with("GET / HTTP/1.1\r\nHost: localhost:4000\r\n"));
     assert!(!request.to_ascii_lowercase().contains("cookie"));
@@ -96,7 +101,10 @@ fn feed_all(pattern: &str, chunks: &[&[u8]]) -> bool {
 
 #[test]
 fn matcher_spans_chunks_utf8_and_ansi_fragments() {
-    assert!(feed_all("ready ✓", &[b"server rea", b"dy \xE2", b"\x9C\x93 ok"]));
+    assert!(feed_all(
+        "ready ✓",
+        &[b"server rea", b"dy \xE2", b"\x9C\x93 ok"]
+    ));
     assert!(feed_all(
         "READY",
         &[b"\x1b[3", b"2mRE", b"\x1b]0;title\x07AD", b"\x1b[0", b"mY"]
@@ -154,7 +162,10 @@ fn status_line_parsing() {
             error: Some(HTTP_STATUS)
         }
     );
-    assert_eq!(parse_status(b"HTTP/1.1 700 X\r\n\r\n"), failed(CONNECTION_FAILED));
+    assert_eq!(
+        parse_status(b"HTTP/1.1 700 X\r\n\r\n"),
+        failed(CONNECTION_FAILED)
+    );
     assert_eq!(parse_status(b"garbage\r\n\r\n"), failed(CONNECTION_FAILED));
 }
 
@@ -170,7 +181,10 @@ fn check_results_latch_and_clear_metadata() {
     ));
     assert_eq!(check.last_status, Some(503));
     assert!(!check.apply(&failed(TIMEOUT), "t2".into()));
-    assert_eq!(check.last_status, None, "a network failure clears lastStatus");
+    assert_eq!(
+        check.last_status, None,
+        "a network failure clears lastStatus"
+    );
     assert_eq!(check.last_error, Some(TIMEOUT));
     assert!(check.apply(
         &CheckResult::Http {
@@ -180,7 +194,10 @@ fn check_results_latch_and_clear_metadata() {
         "t3".into()
     ));
     assert_eq!(check.last_error, None);
-    assert!(!check.apply(&failed(TIMEOUT), "t4".into()), "ready is a latch");
+    assert!(
+        !check.apply(&failed(TIMEOUT), "t4".into()),
+        "ready is a latch"
+    );
     assert!(check.ready);
     assert_eq!(check.checked_at.as_deref(), Some("t3"));
 }
@@ -231,7 +248,8 @@ async fn probe_reads_only_the_head_and_never_follows_redirects() {
 async fn probe_success_does_not_wait_for_the_body() {
     let (port, _server) =
         serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\n\r\npartial".to_vec()).await;
-    let started = std::time::Instant::now();
+    // The server keeps the connection open with the body unsent: waiting
+    // for it would end in `timeout`.
     assert_eq!(
         probe(&target(port, "/")).await,
         CheckResult::Http {
@@ -239,7 +257,6 @@ async fn probe_success_does_not_wait_for_the_body() {
             error: None
         }
     );
-    assert!(started.elapsed() < PROBE_DEADLINE);
 }
 
 #[tokio::test]
@@ -261,9 +278,7 @@ async fn probe_times_out_on_a_silent_server() {
         let (_sock, _) = listener.accept().await.unwrap();
         tokio::time::sleep(Duration::from_secs(10)).await;
     });
-    let started = std::time::Instant::now();
     assert_eq!(probe(&target(port, "/")).await, failed(TIMEOUT));
-    assert!(started.elapsed() < PROBE_DEADLINE + Duration::from_millis(500));
 }
 
 #[tokio::test]

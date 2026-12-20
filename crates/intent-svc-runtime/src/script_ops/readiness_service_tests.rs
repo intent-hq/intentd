@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use intent_core::{ScriptCreateParams, ScriptMode, ScriptReadinessInput, WorkspaceApi, WorkspaceId};
+use intent_core::{
+    ScriptCreateParams, ScriptMode, ScriptReadinessInput, WorkspaceApi, WorkspaceId,
+};
 use intent_services::feature_api::events::{EventBus, Subscription, SubscriptionFilter};
 use intent_services::feature_api::test_support::fixtures::{workspace, TempDb};
 use intent_services::feature_api::Services;
@@ -14,7 +16,10 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-const LIVENESS: Duration = Duration::from_secs(300);
+/// Liveness bound for event waits; scaled for slow runners.
+fn liveness() -> Duration {
+    intentd_test_support::test_timeout(Duration::from_secs(60))
+}
 
 struct Harness {
     _tmp: TempDb,
@@ -73,7 +78,7 @@ async fn create(
 
 /// Collect `script:state` events until one satisfies `pred`.
 async fn until_state(sub: &mut Subscription, seen: &mut Vec<Value>, pred: impl Fn(&Value) -> bool) {
-    let deadline = tokio::time::Instant::now() + LIVENESS;
+    let deadline = tokio::time::Instant::now() + liveness();
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let batch = tokio::time::timeout(remaining, sub.recv())
@@ -98,7 +103,7 @@ async fn status(h: &Harness, id: &str) -> Value {
         .expect("status")
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[intent_test_macros::daemon_test(flavor = "multi_thread", worker_threads = 4)]
 async fn ready_pattern_latches_per_attempt_and_resets_on_restart_and_stop() {
     let h = harness().await;
     let mut sub = subscribe(&h);
@@ -160,7 +165,10 @@ async fn ready_pattern_latches_per_attempt_and_resets_on_restart_and_stop() {
         .position(|d| d["ready"] == false)
         .expect("a reset snapshot");
     let ready_at = seen.iter().position(|d| d["ready"] == true).unwrap();
-    assert!(first_reset < ready_at, "reset precedes the new ready: {seen:#?}");
+    assert!(
+        first_reset < ready_at,
+        "reset precedes the new ready: {seen:#?}"
+    );
     assert!(seen[..ready_at]
         .iter()
         .any(|d| d["status"] == "running" && d["readiness"]["state"] == "pending"));
@@ -174,7 +182,7 @@ async fn ready_pattern_latches_per_attempt_and_resets_on_restart_and_stop() {
     assert_eq!(stopped["readiness"], serde_json::json!({ "state": "idle" }));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[intent_test_macros::daemon_test(flavor = "multi_thread", worker_threads = 4)]
 async fn previous_attempt_scrollback_never_satisfies_the_next_attempt() {
     let h = harness().await;
     let mut sub = subscribe(&h);
@@ -182,9 +190,8 @@ async fn previous_attempt_scrollback_never_satisfies_the_next_attempt() {
     let marker = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     let marker = marker.to_str().unwrap().to_owned();
     std::fs::remove_file(&marker).ok();
-    let command = format!(
-        "if [ ! -e '{marker}' ]; then touch '{marker}'; printf 'READY\\n'; fi; sleep 3600"
-    );
+    let command =
+        format!("if [ ! -e '{marker}' ]; then touch '{marker}'; printf 'READY\\n'; fi; sleep 3600");
     let id = create(
         &h,
         &command,
@@ -251,7 +258,7 @@ async fn flaky_server(failures: usize) -> (u16, Arc<std::sync::Mutex<Vec<String>
     (port, seen)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[intent_test_macros::daemon_test(flavor = "multi_thread", worker_threads = 4)]
 async fn relative_health_url_waits_for_url_then_for_2xx() {
     let h = harness().await;
     let mut sub = subscribe(&h);
@@ -278,16 +285,22 @@ async fn relative_health_url_waits_for_url_then_for_2xx() {
     until_state(&mut sub, &mut seen, |d| d["status"] == "running").await;
     let early = status(&h, &id).await;
     assert_eq!(early["ready"], false);
-    assert_eq!(early["readiness"], serde_json::json!({ "state": "pending" }));
+    assert_eq!(
+        early["readiness"],
+        serde_json::json!({ "state": "pending" })
+    );
 
     let mut saw_503 = false;
-    let deadline = tokio::time::Instant::now() + LIVENESS;
+    let deadline = tokio::time::Instant::now() + liveness();
     loop {
         let st = status(&h, &id).await;
         if st["readiness"]["lastStatus"] == 503 {
             assert_eq!(st["readiness"]["lastError"], "http-status");
             assert_eq!(st["ready"], false);
-            assert!(st["detectedUrl"].is_string(), "a request implies a detected URL");
+            assert!(
+                st["detectedUrl"].is_string(),
+                "a request implies a detected URL"
+            );
             assert!(!st.to_string().contains("secret"), "body leaked: {st}");
             saw_503 = true;
         }
@@ -303,13 +316,15 @@ async fn relative_health_url_waits_for_url_then_for_2xx() {
     assert!(saw_503, "the 503 attempts were observable before success");
     let lines = requests.lock().unwrap().clone();
     assert_eq!(lines.len(), 3, "checks stop at success: {lines:?}");
-    assert!(lines
-        .iter()
-        .all(|l| l == "GET /healthz?probe=1 HTTP/1.1"));
+    assert!(lines.iter().all(|l| l == "GET /healthz?probe=1 HTTP/1.1"));
     // Success was published as an event and status agrees.
     until_state(&mut sub, &mut seen, |d| d["ready"] == true).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(requests.lock().unwrap().len(), 3, "no polling after the latch");
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        3,
+        "no polling after the latch"
+    );
 
     h.services
         .script_stop(h.ws.clone(), id.clone())
@@ -318,7 +333,7 @@ async fn relative_health_url_waits_for_url_then_for_2xx() {
     assert_eq!(status(&h, &id).await["readiness"]["state"], "idle");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[intent_test_macros::daemon_test(flavor = "multi_thread", worker_threads = 4)]
 async fn scripts_without_a_contract_keep_the_old_shape() {
     let h = harness().await;
     let created = create(&h, "sleep 3600", ScriptMode::Service, None, None)
@@ -333,12 +348,11 @@ async fn scripts_without_a_contract_keep_the_old_shape() {
         .await
         .expect("start");
     let st = status(&h, &id).await;
-    assert!(st.get("ready").is_none() && st.get("readiness").is_none(), "{st}");
-    let list = h
-        .services
-        .script_list(h.ws.clone())
-        .await
-        .expect("list");
+    assert!(
+        st.get("ready").is_none() && st.get("readiness").is_none(),
+        "{st}"
+    );
+    let list = h.services.script_list(h.ws.clone()).await.expect("list");
     let row = list["scripts"]
         .as_array()
         .unwrap()
@@ -353,48 +367,56 @@ async fn scripts_without_a_contract_keep_the_old_shape() {
         .expect("stop");
 }
 
-#[tokio::test]
+#[intent_test_macros::daemon_test]
 async fn readiness_options_are_validated_before_anything_changes() {
     let h = harness().await;
     let pattern = || Some(ScriptReadinessInput::ReadyPattern("up".into()));
-    let err = |r: intent_core::Result<Value>| {
-        matches!(r, Err(intent_core::Error::InvalidParams(_)))
-    };
-    assert!(err(create(&h, "make", ScriptMode::Command, pattern(), None).await));
-    assert!(err(
-        create(
-            &h,
-            "x",
-            ScriptMode::Service,
-            Some(ScriptReadinessInput::HealthUrl("http://192.168.1.2/".into())),
-            None
-        )
-        .await
-    ));
-    assert!(err(
-        create(
-            &h,
-            "x",
-            ScriptMode::Service,
-            Some(ScriptReadinessInput::ReadyPattern("a\nb".into())),
-            None
-        )
-        .await
-    ));
-    assert!(err(
-        create(
-            &h,
-            "x",
-            ScriptMode::Service,
-            Some(ScriptReadinessInput::Clear),
-            Some("missing".into())
-        )
-        .await
-    ));
+    let err =
+        |r: intent_core::Result<Value>| matches!(r, Err(intent_core::Error::InvalidParams(_)));
+    assert!(err(create(
+        &h,
+        "make",
+        ScriptMode::Command,
+        pattern(),
+        None
+    )
+    .await));
+    assert!(err(create(
+        &h,
+        "x",
+        ScriptMode::Service,
+        Some(ScriptReadinessInput::HealthUrl(
+            "http://192.168.1.2/".into()
+        )),
+        None
+    )
+    .await));
+    assert!(err(create(
+        &h,
+        "x",
+        ScriptMode::Service,
+        Some(ScriptReadinessInput::ReadyPattern("a\nb".into())),
+        None
+    )
+    .await));
+    assert!(err(create(
+        &h,
+        "x",
+        ScriptMode::Service,
+        Some(ScriptReadinessInput::Clear),
+        Some("missing".into())
+    )
+    .await));
 
-    let id = create(&h, "x", ScriptMode::Service, pattern(), Some("svc-1".into()))
-        .await
-        .expect("create")["id"]
+    let id = create(
+        &h,
+        "x",
+        ScriptMode::Service,
+        pattern(),
+        Some("svc-1".into()),
+    )
+    .await
+    .expect("create")["id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -404,7 +426,14 @@ async fn readiness_options_are_validated_before_anything_changes() {
         .expect("upsert");
     assert_eq!(kept["readyPattern"], "up");
     // Switching to command mode needs an explicit clear; nothing is written.
-    assert!(err(create(&h, "y", ScriptMode::Command, None, Some(id.clone())).await));
+    assert!(err(create(
+        &h,
+        "y",
+        ScriptMode::Command,
+        None,
+        Some(id.clone())
+    )
+    .await));
     let stored = h
         .store
         .get_script_in_workspace(&h.ws, &id)

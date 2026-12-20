@@ -42,9 +42,9 @@ mod home_runs;
 /// manager view.
 pub(crate) type HomePtys = Arc<std::sync::Mutex<HashSet<PtyId>>>;
 mod lifecycle;
-pub(crate) mod readiness;
 pub(crate) mod machine_runs;
 mod monitors;
+pub(crate) mod readiness;
 mod retirement;
 use lifecycle::RunLease;
 
@@ -175,6 +175,11 @@ impl ManagedScript {
         readiness::project(&self.def, self.pty_id, &self.check, &mut state);
         state
     }
+}
+
+/// A still-current process attempt, as seen by its health check.
+struct LiveAttempt {
+    detected_url: Option<String>,
 }
 
 /// Aborts a per-attempt task when the attempt's supervisor frame ends.
@@ -1022,7 +1027,13 @@ impl ScriptManager {
             .lock()
             .unwrap()
             .get(&(workspace_id.clone(), id.clone()))
-            .map(|old| (old.def.purpose, old.def.health_url.clone(), old.def.ready_pattern.clone()));
+            .map(|old| {
+                (
+                    old.def.purpose,
+                    old.def.health_url.clone(),
+                    old.def.ready_pattern.clone(),
+                )
+            });
         let previous = match registered {
             Some(previous) => Some(previous),
             None => self
@@ -1034,7 +1045,9 @@ impl ScriptManager {
         let previous_purpose = previous.as_ref().map(|(purpose, _, _)| *purpose);
         let (health_url, ready_pattern) = resolve_readiness_contract(
             params.readiness.as_ref(),
-            previous.as_ref().map(|(_, url, pattern)| (url.clone(), pattern.clone())),
+            previous
+                .as_ref()
+                .map(|(_, url, pattern)| (url.clone(), pattern.clone())),
             params.mode,
         )?;
         let purpose = params
@@ -1579,7 +1592,7 @@ impl ScriptManager {
                         ws.clone(),
                         row["id"].as_str().unwrap_or_default().to_owned(),
                     ))
-                    .map(|m| m.runtime())
+                    .map(ManagedScript::runtime)
                     .unwrap_or_default();
                 row["runtime"] =
                     serde_json::to_value(state).map_err(|e| Error::Internal(e.to_string()))?;
@@ -1672,7 +1685,7 @@ impl ScriptManager {
             .lock()
             .unwrap()
             .get(&(ws.clone(), id.to_owned()))
-            .map(|m| m.runtime())
+            .map(ManagedScript::runtime)
             .unwrap_or_default();
         Ok(self.row(&def, &state))
     }
@@ -2764,8 +2777,7 @@ impl ScriptManager {
                             dismissed = true;
                         }
                         (
-                            (dismissed || previous_status != m.state.status)
-                                .then(|| m.runtime()),
+                            (dismissed || previous_status != m.state.status).then(|| m.runtime()),
                             dismissed,
                         )
                     }
@@ -3449,8 +3461,15 @@ impl ScriptManager {
             self.observe_monitor_chunk(ws, script_id, pty_id, &attachment.backlog)
                 .await;
             self.emit_output_for(ws, script_id, generation, pty_id, &attachment.backlog);
-            self.match_ready(ws, script_id, generation, pty_id, &mut matcher, &attachment.backlog)
-                .await;
+            self.match_ready(
+                ws,
+                script_id,
+                generation,
+                pty_id,
+                &mut matcher,
+                &attachment.backlog,
+            )
+            .await;
             if !url_done {
                 url_done = self
                     .try_detect_url(ws, script_id, generation, &attachment.backlog)
@@ -3552,7 +3571,9 @@ impl ScriptManager {
         };
         (
             def.health_url.clone(),
-            def.ready_pattern.as_deref().map(readiness::ReadyMatcher::new),
+            def.ready_pattern
+                .as_deref()
+                .map(readiness::ReadyMatcher::new),
         )
     }
 
@@ -3588,7 +3609,7 @@ impl ScriptManager {
         script_id: &str,
         generation: u64,
         pty_id: PtyId,
-    ) -> Option<Option<String>> {
+    ) -> Option<LiveAttempt> {
         self.scripts
             .lock()
             .unwrap()
@@ -3599,7 +3620,9 @@ impl ScriptManager {
                     && m.state.status == ScriptStatus::Running
                     && !m.stopped_by_user
             })
-            .map(|m| m.state.detected_url.clone())
+            .map(|m| LiveAttempt {
+                detected_url: m.state.detected_url.clone(),
+            })
     }
 
     /// Record a check result for attempt `pty_id` and publish `script:state`
@@ -3657,10 +3680,10 @@ impl ScriptManager {
         health_url: String,
     ) {
         loop {
-            let Some(detected) = self.live_attempt_url(&ws, &script_id, generation, pty_id) else {
+            let Some(live) = self.live_attempt_url(&ws, &script_id, generation, pty_id) else {
                 return;
             };
-            let target = match readiness::resolve(&health_url, detected.as_deref()) {
+            let target = match readiness::resolve(&health_url, live.detected_url.as_deref()) {
                 readiness::Resolved::Wait => {
                     tokio::time::sleep(readiness::URL_WAIT_POLL).await;
                     continue;
@@ -4203,7 +4226,7 @@ impl ScriptManager {
             .unwrap()
             .get(&(ws.clone(), id.to_owned()))
             .filter(|m| m.generation == generation)
-            .map(|m| m.runtime());
+            .map(ManagedScript::runtime);
         if let Some(state) = state {
             self.emit_state_locked(ws, id, &state).await;
         }

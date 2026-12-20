@@ -8104,11 +8104,7 @@ fn parse_script_readiness(
     let clear = match params.get("clearReadiness") {
         None => false,
         Some(Value::Bool(true)) => true,
-        Some(_) => {
-            return Err(invalid_params(
-                "clearReadiness must be true when present",
-            ))
-        }
+        Some(_) => return Err(invalid_params("clearReadiness must be true when present")),
     };
     match (health_url, ready_pattern, clear) {
         (Some(_), Some(_), _) => Err(invalid_params(
