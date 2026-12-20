@@ -1,0 +1,191 @@
+//! `intentd-accounts` binary entry point (Postgres feature only).
+//!
+//! ```text
+//! intentd-accounts serve               # the account API (default)
+//! intentd-accounts migrate             # run the account database migrations
+//! intentd-accounts disable-user <id>   # disable a user, revoking every session
+//! ```
+//!
+//! Settings come from the environment; see `intent_accounts::env`.
+
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use intent_accounts::env::{secret_vars, ServeSettings, DATABASE_URL_ENV};
+use intent_accounts::{
+    AccountService, AccountsConfig, GithubClient, GithubEndpoints, GoogleClient, GoogleEndpoints,
+    Provider, ProviderClient, SystemClock,
+};
+
+const POOL_CONNECTIONS: u32 = 16;
+
+enum Command {
+    Serve,
+    Migrate,
+    DisableUser(String),
+}
+
+fn parse_args() -> Result<Command, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] | ["serve"] => Ok(Command::Serve),
+        ["migrate"] => Ok(Command::Migrate),
+        ["disable-user", id] => Ok(Command::DisableUser((*id).to_owned())),
+        _ => Err("usage: intentd-accounts [serve | migrate | disable-user <user id>]".into()),
+    }
+}
+
+fn harden_process() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        nix::sys::prctl::set_dumpable(false)
+            .map_err(|e| format!("prctl(PR_SET_DUMPABLE, 0): {e}"))?;
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    if let Err(error) = harden_process() {
+        eprintln!("intentd-accounts: {error}");
+        return ExitCode::FAILURE;
+    }
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    let command = match parse_args() {
+        Ok(command) => command,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return ExitCode::from(2);
+        }
+    };
+
+    // Read every secret while single-threaded, then remove it from the
+    // environment, so child processes and later env reads never see it. The
+    // kernel's copy (/proc/<pid>/environ) keeps the original values;
+    // PR_SET_DUMPABLE=0 above keeps same-uid processes out of it (root and
+    // CAP_SYS_PTRACE can still read it).
+    let get = |name: &str| std::env::var(name).ok();
+    let url = get(DATABASE_URL_ENV);
+    let settings = matches!(command, Command::Serve).then(|| ServeSettings::from_env(get));
+    for var in secret_vars() {
+        std::env::remove_var(var);
+    }
+    let Some(url) = url else {
+        tracing::error!("{DATABASE_URL_ENV} is unset");
+        return ExitCode::FAILURE;
+    };
+    let settings = match settings.transpose() {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::error!(%error, "account API settings");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            tracing::error!(%error, "could not start the async runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(command, &url, settings)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(%error, "intentd-accounts failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(command: Command, url: &str, settings: Option<ServeSettings>) -> Result<(), String> {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(POOL_CONNECTIONS)
+        .acquire_timeout(std::time::Duration::from_secs(10))
+        .connect(url)
+        .await
+        .map_err(|e| format!("connect to the account database: {e}"))?;
+    match command {
+        Command::Migrate => intent_accounts::migrate(&pool)
+            .await
+            .map_err(|e| e.to_string()),
+        Command::DisableUser(id) => {
+            let service = AccountService::new(
+                pool,
+                AccountsConfig::new(
+                    url::Url::parse(intent_accounts::env::DEFAULT_PUBLIC_URL).expect("url"),
+                ),
+                BTreeMap::new(),
+                Arc::new(SystemClock),
+            );
+            service.disable_user(&id).await.map_err(|e| e.to_string())
+        }
+        Command::Serve => serve(pool, settings.expect("serve has settings")).await,
+    }
+}
+
+async fn serve(pool: sqlx::PgPool, settings: ServeSettings) -> Result<(), String> {
+    intent_accounts::check_migrated(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    if settings.config.public_url.scheme() != "https" {
+        tracing::warn!(
+            public_url = %settings.config.public_url,
+            "the public URL is plain http on loopback: a development setting, not for production"
+        );
+    }
+    let mut providers: BTreeMap<Provider, Arc<dyn ProviderClient>> = BTreeMap::new();
+    for (provider, app) in settings.providers {
+        let client: Arc<dyn ProviderClient> = match provider {
+            Provider::Github => Arc::new(
+                GithubClient::new(app, GithubEndpoints::default()).map_err(|e| e.to_string())?,
+            ),
+            Provider::Google => Arc::new(
+                GoogleClient::new(app, GoogleEndpoints::default()).map_err(|e| e.to_string())?,
+            ),
+        };
+        providers.insert(provider, client);
+    }
+    let service = Arc::new(AccountService::new(
+        pool,
+        settings.config,
+        providers,
+        Arc::new(SystemClock),
+    ));
+    let listener = tokio::net::TcpListener::bind(settings.listen)
+        .await
+        .map_err(|e| format!("listen on {}: {e}", settings.listen))?;
+    tracing::info!(addr = %settings.listen, "intentd-accounts listening");
+    intent_accounts::http::serve(listener, service, shutdown_signal()).await;
+    tracing::info!("intentd-accounts stopped");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

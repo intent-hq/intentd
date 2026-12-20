@@ -1,0 +1,451 @@
+//! The account API over HTTP: routing, status codes, headers. Needs
+//! `--features postgres` and Postgres (see common).
+
+#![cfg(feature = "postgres")]
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{new_verifier, profile, Harness, CLIENT_REDIRECT, CLIENT_STATE};
+use intent_accounts::{pkce, Provider};
+use intentd_test_support::{test_timeout, PausePoint};
+use reqwest::{redirect::Policy, StatusCode};
+use serde_json::{json, Value};
+use url::Url;
+
+struct Api {
+    base: Url,
+    http: reqwest::Client,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+async fn api(h: &Harness) -> Api {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let service = Arc::clone(&h.service);
+    let server = tokio::spawn(intent_accounts::http::serve(listener, service, async {
+        let _ = stopped.await;
+    }));
+    Api {
+        base,
+        http: reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()
+            .unwrap(),
+        stop: Some(stop),
+        server,
+    }
+}
+
+#[track_caller]
+fn location(response: &reqwest::Response) -> Url {
+    assert_eq!(response.status(), StatusCode::FOUND);
+    Url::parse(response.headers()["location"].to_str().unwrap()).unwrap()
+}
+
+fn param(url: &Url, name: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+}
+
+/// Browser leg plus token exchange over HTTP; returns the token answer.
+async fn sign_in(api: &Api, provider: &str, provider_code: &str) -> Value {
+    let verifier = new_verifier();
+    let mut start = api.base.join(&format!("v1/auth/{provider}/start")).unwrap();
+    start
+        .query_pairs_mut()
+        .append_pair("code_challenge", &pkce::challenge(&verifier))
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", CLIENT_STATE)
+        .append_pair("redirect_uri", CLIENT_REDIRECT);
+    let to_provider = location(&api.http.get(start).send().await.unwrap());
+    let mut callback = api
+        .base
+        .join(&format!("v1/auth/{provider}/callback"))
+        .unwrap();
+    callback
+        .query_pairs_mut()
+        .append_pair("state", &param(&to_provider, "state").unwrap())
+        .append_pair("code", provider_code);
+    let to_client = location(&api.http.get(callback).send().await.unwrap());
+    assert!(to_client.as_str().starts_with(CLIENT_REDIRECT));
+    assert_eq!(param(&to_client, "state").as_deref(), Some(CLIENT_STATE));
+    let response = api
+        .http
+        .post(api.base.join("v1/auth/token").unwrap())
+        .json(&json!({ "code": param(&to_client, "code").unwrap(), "code_verifier": verifier }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn sign_in_refresh_me_and_logout_over_http() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let api = api(&h).await;
+    let grant = sign_in(&api, "github", "gh-ada").await;
+    let token = grant["refresh_token"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("irt_"));
+    assert_eq!(grant["user"]["identities"][0]["provider"], "github");
+
+    let me = api
+        .http
+        .get(api.base.join("v1/me").unwrap())
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), StatusCode::OK);
+    let me: Value = me.json().await.unwrap();
+    assert_eq!(me["id"], grant["user"]["id"]);
+
+    let anonymous = api
+        .http
+        .get(api.base.join("v1/me").unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous.headers()["www-authenticate"], "Bearer");
+    let body: Value = anonymous.json().await.unwrap();
+    assert_eq!(body["error"], "invalid_token");
+
+    let refreshed = api
+        .http
+        .post(api.base.join("v1/session/refresh").unwrap())
+        .json(&json!({ "refresh_token": token }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refreshed.status(), StatusCode::OK);
+    let refreshed: Value = refreshed.json().await.unwrap();
+    assert_eq!(refreshed["session_id"], grant["session_id"]);
+    let reused = api
+        .http
+        .post(api.base.join("v1/session/refresh").unwrap())
+        .json(&json!({ "refresh_token": token }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reused.status(), StatusCode::BAD_REQUEST);
+    let reused: Value = reused.json().await.unwrap();
+    assert_eq!(reused["error"], "refresh_reused");
+
+    let again = sign_in(&api, "github", "gh-ada").await;
+    let token = again["refresh_token"].as_str().unwrap();
+    let logout = api
+        .http
+        .post(api.base.join("v1/session/logout").unwrap())
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    let me = api
+        .http
+        .get(api.base.join("v1/me").unwrap())
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn link_endpoint_and_error_routes() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let api = api(&h).await;
+    let grant = sign_in(&api, "github", "gh-ada").await;
+    let token = grant["refresh_token"].as_str().unwrap();
+
+    let verifier = new_verifier();
+    let link = api
+        .http
+        .post(api.base.join("v1/me/identities/google/link").unwrap())
+        .bearer_auth(token)
+        .json(&json!({
+            "code_challenge": pkce::challenge(&verifier),
+            "state": "s",
+            "redirect_uri": CLIENT_REDIRECT,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(link.status(), StatusCode::OK);
+    let link: Value = link.json().await.unwrap();
+    assert!(link["authorize_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://provider.invalid/authorize"));
+
+    let unlink_last = api
+        .http
+        .delete(api.base.join("v1/me/identities/github").unwrap())
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlink_last.status(), StatusCode::BAD_REQUEST);
+
+    // A callback for no live sign-in: a page, not a redirect.
+    let stale = api
+        .http
+        .get(
+            api.base
+                .join("v1/auth/github/callback?state=nope&code=x")
+                .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
+    assert!(stale
+        .text()
+        .await
+        .unwrap()
+        .contains("Start signing in again"));
+
+    let bad_provider = api
+        .http
+        .get(api.base.join("v1/auth/gitlab/start").unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_provider.status(), StatusCode::BAD_REQUEST);
+    let missing = api
+        .http
+        .get(api.base.join("v1/nothing").unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let bad_json = api
+        .http
+        .post(api.base.join("v1/auth/token").unwrap())
+        .body("{")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+    let health = api
+        .http
+        .get(api.base.join("healthz").unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    let _ = Provider::ALL;
+}
+
+#[tokio::test]
+async fn methods_paths_headers_and_body_limits() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let api = api(&h).await;
+    let url = |path: &str| api.base.join(path).unwrap();
+
+    // A known path with the wrong method: 405 naming the allowed ones.
+    let wrong = api
+        .http
+        .get(url("v1/session/refresh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(wrong.headers()["allow"], "POST");
+    assert_eq!(wrong.headers()["cache-control"], "no-store");
+    // Health probes: HEAD works; readiness pings the database.
+    let head = api.http.head(url("healthz")).send().await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    let ready = api.http.get(url("readyz")).send().await.unwrap();
+    assert_eq!(ready.status(), StatusCode::OK);
+    // Paths match strictly.
+    let doubled = api
+        .http
+        .get(format!("{}/v1/me", api.base.as_str().trim_end_matches('/')).replace("/v1", "//v1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(doubled.status(), StatusCode::NOT_FOUND);
+    // The unknown-provider message does not echo the request.
+    let unknown = api
+        .http
+        .get(url("v1/auth/<script>evil/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+    let body: Value = unknown.json().await.unwrap();
+    assert_eq!(body["error_description"], "unknown provider");
+
+    // JSON endpoints want JSON.
+    let form = api
+        .http
+        .post(url("v1/session/refresh"))
+        .body(r#"{"refresh_token":"irt_x"}"#)
+        .header("content-type", "text/plain")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(form.status(), StatusCode::BAD_REQUEST);
+    // A body over 64 KiB is refused before it reaches the service.
+    let huge = format!(r#"{{"refresh_token":"{}"}}"#, "x".repeat(64 * 1024));
+    let too_big = api
+        .http
+        .post(url("v1/session/refresh"))
+        .header("content-type", "application/json")
+        .body(huge)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), StatusCode::BAD_REQUEST);
+    let body: Value = too_big.json().await.unwrap();
+    assert_eq!(body["error"], "invalid_request");
+
+    // 401: a rejected token is named in the challenge; a missing one is not.
+    let rejected = api
+        .http
+        .get(url("v1/me"))
+        .bearer_auth("irt_nope")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        rejected.headers()["www-authenticate"],
+        r#"Bearer error="invalid_token""#
+    );
+}
+
+#[tokio::test]
+async fn callback_without_a_sign_in_is_400_and_a_database_outage_is_500() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let api = api(&h).await;
+    let callback = api
+        .base
+        .join("v1/auth/github/callback?state=nope&code=c")
+        .unwrap();
+    let stale = api.http.get(callback.clone()).send().await.unwrap();
+    assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
+    assert!(stale.text().await.unwrap().contains("expired"));
+
+    h.pool.close().await;
+    let down = api.http.get(callback).send().await.unwrap();
+    assert_eq!(down.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!down.text().await.unwrap().contains("expired"));
+    let ready = api
+        .http
+        .get(api.base.join("readyz").unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn shutdown_lets_a_request_in_flight_finish() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    let pause = PausePoint::new("provider code exchange");
+    h.github.pause_exchanges(Arc::clone(&pause));
+    let mut api = api(&h).await;
+
+    let verifier = new_verifier();
+    let mut start = api.base.join("v1/auth/github/start").unwrap();
+    start
+        .query_pairs_mut()
+        .append_pair("code_challenge", &pkce::challenge(&verifier))
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", CLIENT_STATE)
+        .append_pair("redirect_uri", CLIENT_REDIRECT);
+    let to_provider = location(&api.http.get(start).send().await.unwrap());
+    let mut callback = api.base.join("v1/auth/github/callback").unwrap();
+    callback
+        .query_pairs_mut()
+        .append_pair("state", &param(&to_provider, "state").unwrap())
+        .append_pair("code", "gh-ada");
+    let http = api.http.clone();
+    let mut in_flight = tokio::spawn(async move { http.get(callback).send().await });
+    pause.reached(&mut in_flight).await;
+
+    // Shut down while the callback is inside the provider exchange: the
+    // listener closes, but serve must not return (and let main exit) while
+    // the request is still in flight.
+    let _ = api.stop.take().unwrap().send(());
+    let addr = api.base.socket_addrs(|| None).unwrap()[0];
+    tokio::time::timeout(test_timeout(std::time::Duration::from_secs(10)), async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut api.server => panic!("serve returned with a request in flight"),
+                connected = tokio::net::TcpStream::connect(addr) => {
+                    if connected.is_err() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the listener closes on shutdown");
+    assert!(
+        !api.server.is_finished(),
+        "serve returned with a request in flight"
+    );
+    pause.release();
+    let response =
+        tokio::time::timeout(test_timeout(std::time::Duration::from_secs(10)), in_flight)
+            .await
+            .expect("the request in flight finishes")
+            .unwrap()
+            .expect("it gets an answer, not a dropped connection");
+    let to_client = location(&response);
+    assert!(param(&to_client, "code").is_some(), "{to_client}");
+    tokio::time::timeout(
+        test_timeout(std::time::Duration::from_secs(10)),
+        &mut api.server,
+    )
+    .await
+    .expect("serve returns once the connection is done")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn serving_requires_a_migrated_database() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    intent_accounts::check_migrated(&h.pool)
+        .await
+        .expect("the harness database is migrated");
+    sqlx::query("DELETE FROM _sqlx_migrations")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let error = intent_accounts::check_migrated(&h.pool)
+        .await
+        .expect_err("an unmigrated database is refused");
+    assert!(
+        error.to_string().contains("intentd-accounts migrate"),
+        "{error}"
+    );
+}

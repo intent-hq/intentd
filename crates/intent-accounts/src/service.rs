@@ -598,6 +598,26 @@ impl AccountService {
         Ok(user)
     }
 
+    /// Whether the account database answers within two seconds, for a
+    /// readiness probe.
+    ///
+    /// # Errors
+    /// [`AccountError::Internal`] otherwise.
+    pub async fn ready(&self) -> Result<()> {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            sqlx::query("SELECT 1").execute(&self.pool),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => Err(AccountError::Internal(
+                "the account database did not answer in time".into(),
+            )),
+        }
+    }
+
     /// Disables a user and revokes every session.
     ///
     /// # Errors

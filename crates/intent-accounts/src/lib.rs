@@ -35,15 +35,21 @@
 //! Account calls other than the token endpoints authenticate with the
 //! session's current refresh token as a bearer, without rotating it.
 //!
+//! [`http`] serves the service as the account API, and the
+//! `intentd-accounts` binary runs it ([`env`] reads its settings).
+//!
 //! Server-only: the desktop `intentd` never links this crate (the
 //! `desktop_isolation` test guards that).
 
 pub mod config;
+pub mod env;
 pub mod error;
 pub mod ids;
 pub mod pkce;
 pub mod provider;
 
+#[cfg(feature = "postgres")]
+pub mod http;
 #[cfg(feature = "postgres")]
 pub mod service;
 #[cfg(feature = "postgres")]
@@ -63,6 +69,34 @@ pub use service::{
 /// The account database migrations.
 #[cfg(feature = "postgres")]
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+/// Checks that the account database has every migration this build
+/// carries, so `serve` refuses a stale schema at startup instead of failing
+/// each request.
+///
+/// # Errors
+/// [`AccountError::Internal`] naming what to run.
+#[cfg(feature = "postgres")]
+pub async fn check_migrated(pool: &sqlx::PgPool) -> Result<()> {
+    let needed = MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0);
+    let applied: Option<i64> =
+        sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success")
+            .fetch_one(pool)
+            .await
+            .map_err(|e| {
+                AccountError::Internal(format!(
+                    "read the migration table ({e}); run `intentd-accounts migrate` first"
+                ))
+            })?;
+    if applied.unwrap_or(0) < needed {
+        return Err(AccountError::Internal(format!(
+            "the account database is at migration {}, this build needs {needed}; \
+             run `intentd-accounts migrate` first",
+            applied.unwrap_or(0)
+        )));
+    }
+    Ok(())
+}
 
 /// Runs the account database migrations.
 ///

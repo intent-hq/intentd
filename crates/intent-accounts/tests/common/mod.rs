@@ -14,6 +14,7 @@ use intent_accounts::{
     pkce, AccountService, AccountsConfig, AuthorizeRequest, BoxFuture, CallbackParams, Exchange,
     ManualClock, Provider, ProviderClient, ProviderProfile, Result, StartRequest,
 };
+use intentd_test_support::PausePoint;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use url::Url;
@@ -86,9 +87,16 @@ async fn drop_stale(server: &PgPool, now: u64) {
 #[derive(Default)]
 pub struct FakeProvider {
     profiles: Mutex<HashMap<String, ProviderProfile>>,
+    /// When set, every code exchange waits here first.
+    exchange_pause: Mutex<Option<Arc<PausePoint>>>,
 }
 
 impl FakeProvider {
+    /// Holds every later code exchange at `pause` until it is released.
+    pub fn pause_exchanges(&self, pause: Arc<PausePoint>) {
+        *self.exchange_pause.lock().unwrap() = Some(pause);
+    }
+
     /// Makes `code` return `profile`.
     pub fn add(&self, code: &str, profile: ProviderProfile) {
         self.profiles
@@ -115,7 +123,11 @@ impl ProviderClient for FakeProvider {
         _code_verifier: &'a str,
     ) -> BoxFuture<'a, Result<ProviderProfile>> {
         let profile = self.profiles.lock().unwrap().get(code).cloned();
+        let pause = self.exchange_pause.lock().unwrap().clone();
         Box::pin(async move {
+            if let Some(pause) = pause {
+                pause.pause().await;
+            }
             profile.ok_or_else(|| intent_accounts::AccountError::Provider("bad code".into()))
         })
     }
