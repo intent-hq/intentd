@@ -45,6 +45,10 @@ const STOP_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a home stop waits for the home's terminals to end.
 const STOP_TERMINALS_WAIT: Duration = Duration::from_secs(10);
 
+/// How long a home stop waits for the agents sharing the home to stop; it
+/// then gives no ack, and the backend resends it.
+pub(super) const STOP_SHARERS_WAIT: Duration = Duration::from_secs(3 * 60);
+
 /// How long after the last writing home call `home/wip` is pushed.
 pub(super) const WIP_DEBOUNCE: Duration = Duration::from_secs(2);
 
@@ -514,10 +518,16 @@ impl Runner {
             tracing::warn!(home = %home.home_id, "node: a moved home's stop names no valid orphanedAt");
             return Some(ack(HomeStopOutcome::Failed, None));
         }
-        // One home stop at a time (a resend joins the queue and then finds
-        // the checkout gone); opens of other homes are not held up.
+        // One stop of this home at a time (a resend joins the queue and then
+        // finds the checkout gone); stops of other homes are not held up.
         let _in_flight = InFlightGuard::enter(&self.inner.home_ops_in_flight);
-        let _stopping = self.inner.home_stops.lock().await;
+        let stopping = self.inner.home_stops.of(&home.home_id);
+        let _stopping = if let Ok(guard) = stopping.clone().try_lock_owned() {
+            guard
+        } else {
+            tracing::info!(home = %home.home_id, stop = %frame.stop_id, "node: home stop waits for another stop of the home");
+            stopping.lock_owned().await
+        };
         let recorded = self
             .inner
             .checkouts
@@ -534,9 +544,13 @@ impl Runner {
         }
         // Closed first, under the open lock so no open or reopen of it
         // races: its watcher ends, no home frame reaches it, and it never
-        // pushes `home/head` or `home/wip` on its own again.
+        // pushes `home/head` or `home/wip` on its own again. An open that
+        // holds the home past the home wait gets no ack: the backend resends.
         let opened = {
-            let _opening = self.inner.home_opens.of(&home.home_id).lock_owned().await;
+            let Some(_opening) = self.lock_home(&home.home_id).await else {
+                tracing::warn!(home = %home.home_id, stop = %frame.stop_id, "node: home stop not acknowledged: another operation on the home did not end");
+                return None;
+            };
             let mut homes = lock(&self.inner.homes);
             homes.lease.remove(&home.home_id);
             homes.open.remove(&home.home_id)
@@ -637,8 +651,8 @@ impl Runner {
     }
 
     /// Stop every agent working in `home`'s checkout, their script runs first
-    /// (a plain-stopped sharer's too), and wait until each live one exits.
-    /// Whether all of them stopped.
+    /// (a plain-stopped sharer's too), and wait until each live one exits,
+    /// at most the sharers' stop wait in all. Whether all of them stopped.
     async fn stop_home_sharers(&self, home: &HomeRef) -> bool {
         let (sharers, live) = {
             let state = lock(&self.inner.state);
@@ -653,8 +667,15 @@ impl Runner {
                 stopped = false;
             }
         }
+        let bound = lock(&self.inner.stop_bounds).home_sharers;
+        let deadline = tokio::time::Instant::now() + bound;
         for sharer in live {
-            stopped &= self.stop(&sharer).wait().await.is_some();
+            let Ok(outcome) = tokio::time::timeout_at(deadline, self.stop(&sharer).wait()).await
+            else {
+                tracing::warn!(home = %home.home_id, agent = %sharer, waited_s = bound.as_secs(), "node: an agent sharing a stopped home did not stop in time");
+                return false;
+            };
+            stopped &= outcome.is_some();
         }
         stopped
     }
@@ -799,9 +820,17 @@ impl Runner {
             {
                 continue;
             }
-            let _stopping = self.inner.home_stops.lock().await;
+            // A purge is never urgent: a home with a stop, open, push or
+            // purge under way is skipped, so a stalled one holds up nothing.
+            let Ok(_stopping) = self.inner.home_stops.of(&home_id).try_lock_owned() else {
+                tracing::info!(home = %home_id, "node: idle purge skips a home with a stop under way");
+                continue;
+            };
             let (opened, worktree, home_ref) = {
-                let _opening = self.inner.home_opens.of(&home_id).lock_owned().await;
+                let Ok(_opening) = self.inner.home_opens.of(&home_id).try_lock_owned() else {
+                    tracing::info!(home = %home_id, "node: idle purge skips a home with an operation under way");
+                    continue;
+                };
                 if self
                     .inner
                     .checkouts
@@ -861,7 +890,10 @@ impl Runner {
             // forgetting hidden records, and deleting the checkout on disk so
             // no concurrent `home_open` or `resume_leased_homes` can reopen
             // the home before its worktree is purged.
-            let _opening = self.inner.home_opens.of(&home_id).lock_owned().await;
+            let Ok(_opening) = self.inner.home_opens.of(&home_id).try_lock_owned() else {
+                tracing::info!(home = %home_id, "node: idle purge skips a home with an operation under way");
+                continue;
+            };
             if self
                 .inner
                 .checkouts

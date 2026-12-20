@@ -104,6 +104,12 @@ const SETUP_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_JOURNAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Threshold above which a plain stop emits structured per-phase timing logs.
 const SLOW_STOP_WARN_THRESHOLD: Duration = Duration::from_secs(5);
+/// The longest a launch waits for a removal of its agent's checkout (by the
+/// bind sweep or a final stop) before it exits with a checkout failure.
+const CHECKOUT_REMOVAL_WAIT: Duration = Duration::from_secs(5 * 60);
+/// The longest a launch over the shared limits waits for idle local agents
+/// to be taken back before it is refused for capacity.
+const RECLAIM_WAIT: Duration = Duration::from_secs(30);
 /// How often a running provider's descendants are snapshotted, so helpers
 /// that left its process group can still be found after it exits (its
 /// children are reparented the moment it exits).
@@ -614,14 +620,18 @@ struct Inner {
     home_opens: homes::HomeLocks,
     /// The longest an agent start waits on its home (overridable in tests).
     home_wait: Mutex<Duration>,
+    /// The longest a launch waits for its checkout's removal (overridable in
+    /// tests).
+    checkout_removal_wait: Mutex<Duration>,
     /// In-flight home lifecycle operations (`home_open` including partial
     /// cleanup, `home_push`, `home_stop`).
     home_ops_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// Set once the relay of the homes' file and git events runs.
     home_relay: std::sync::atomic::AtomicBool,
-    /// Held for the whole of a home stop (node-link.md "Home final stop"):
-    /// one at a time.
-    home_stops: tokio::sync::Mutex<()>,
+    /// One lock per home, held for the whole of its stop (node-link.md
+    /// "Home final stop"): a resend waits for the stop under way, and a stop
+    /// of one home never waits on another's.
+    home_stops: homes::HomeLocks,
     /// Terminals on the bound backend's homes (nodeProtocol 19).
     terminals: crate::executor::terminals::HomeTerminals,
     /// The repositories whose warm template is being built: one build per
@@ -672,6 +682,8 @@ struct StopBounds {
     plain_exit_push: Duration,
     exit_journal_drain: Duration,
     slow_stop_warn: Duration,
+    /// How long a home stop waits for the agents sharing the home to stop.
+    home_sharers: Duration,
 }
 
 impl Default for StopBounds {
@@ -684,6 +696,7 @@ impl Default for StopBounds {
             plain_exit_push: PLAIN_EXIT_PUSH_TIMEOUT,
             exit_journal_drain: EXIT_JOURNAL_DRAIN_TIMEOUT,
             slow_stop_warn: SLOW_STOP_WARN_THRESHOLD,
+            home_sharers: homes::STOP_SHARERS_WAIT,
         }
     }
 }
@@ -847,6 +860,36 @@ pub(super) enum ExitRecord {
     Journaled,
     /// The append failed, or the pump ended without one: it never will be.
     Lost,
+}
+
+/// Where a launch is after [`Runner::launch_step`] or
+/// [`Runner::launch_resume`].
+pub(super) enum LaunchStep {
+    /// Started, or its refusal journaled.
+    Done,
+    /// It must first wait; see [`Runner::launch_wait`].
+    Wait(Box<PendingLaunch>),
+}
+
+/// A launch waiting, off the link's gate, before it can start.
+pub(super) struct PendingLaunch {
+    command: LaunchCommand,
+    wait: LaunchWait,
+    /// The exit to journal instead of starting: the wait gave up.
+    failed: Option<JournalEntry>,
+}
+
+impl PendingLaunch {
+    pub(super) fn agent_id(&self) -> &AgentId {
+        &self.command.agent_id
+    }
+}
+
+enum LaunchWait {
+    /// A removal of the agent's checkout (the bind sweep, a final stop).
+    CheckoutRemoval,
+    /// Idle local agents being taken back for the shared limits.
+    Reclaim(Box<Result<ProviderLaunch, String>>),
 }
 
 /// What [`Runner::stop`] leaves to wait for before the stop may be
@@ -1766,9 +1809,10 @@ impl Runner {
                 homes: Mutex::new(homes::Homes::default()),
                 home_opens: homes::HomeLocks::default(),
                 home_wait: Mutex::new(homes::HOME_WAIT),
+                checkout_removal_wait: Mutex::new(CHECKOUT_REMOVAL_WAIT),
                 home_ops_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 home_relay: std::sync::atomic::AtomicBool::new(false),
-                home_stops: tokio::sync::Mutex::new(()),
+                home_stops: homes::HomeLocks::default(),
                 warm_builds: Mutex::new(std::collections::HashSet::new()),
                 acked: watch::channel(NodeCounter(0)).0,
                 last_touched: Mutex::new(HashMap::new()),
@@ -2552,30 +2596,150 @@ impl Runner {
     /// Start `command`'s agent. A refusal (capacity, unknown provider) is
     /// journaled before this returns, so refusals keep the order of the
     /// frames that caused them; a failed start is journaled as the agent's
-    /// exit with an error code.
+    /// exit with an error code. The link runs the same steps, but waits
+    /// off the link (see [`Self::launch_step`]).
+    #[cfg(test)]
     pub(super) async fn launch(&self, command: LaunchCommand) {
+        let mut step = self.launch_step(command).await;
+        while let LaunchStep::Wait(mut pending) = step {
+            self.launch_wait(&mut pending).await;
+            step = self.launch_resume(pending).await;
+        }
+    }
+
+    /// The first step of a launch, under the link's gate: start the agent
+    /// (or journal its refusal) now, or hand back what it must first wait
+    /// for. The wait ([`Self::launch_wait`]) runs off the gate, so it holds
+    /// up no frame for another agent; [`Self::launch_resume`] then finishes
+    /// the launch, under the gate again.
+    pub(super) async fn launch_step(&self, command: LaunchCommand) -> LaunchStep {
         // A launch brings an ended agent back (a restored agent keeps its
         // id): it may hold secrets again.
         lock(&self.inner.head_session)
             .ended
             .remove(&command.agent_id);
-        self.claim_checkout(&command.agent_id).await;
+        if !self.try_claim_checkout(&command.agent_id) {
+            tracing::info!(agent = %command.agent_id, "node: launch waits for the removal of its agent's checkout");
+            return LaunchStep::Wait(Box::new(PendingLaunch {
+                command,
+                wait: LaunchWait::CheckoutRemoval,
+                failed: None,
+            }));
+        }
+        self.launch_claimed(command).await
+    }
+
+    /// A launch whose checkout is claimed: start it, unless its one
+    /// remaining obstacle is the shared limits, which idle local agents may
+    /// free (then wait for that first).
+    async fn launch_claimed(&self, command: LaunchCommand) -> LaunchStep {
         // Provider discovery reads the filesystem; keep it off the runtime.
         let launch = self.inner.launch.clone();
         let provider = command.provider.clone();
         let resolved = tokio::task::spawn_blocking(move || launch.resolve(&provider))
             .await
             .unwrap_or_else(|_| Err("provider resolution failed".to_owned()));
-        // Every other check runs first: idle local agents are taken back only
-        // for a launch whose one remaining obstacle is the shared limits.
-        let mut refusal = self.begin_launch(command.clone(), resolved.clone());
+        let refusal = self.begin_launch(command.clone(), resolved.clone());
         if refusal.as_ref().is_some_and(is_capacity_refusal) {
-            self.inner.admission.reclaim_idle().await;
-            refusal = self.begin_launch(command, resolved);
+            return LaunchStep::Wait(Box::new(PendingLaunch {
+                command,
+                wait: LaunchWait::Reclaim(Box::new(resolved)),
+                failed: None,
+            }));
         }
         if let Some(refusal) = refusal {
             self.append(refusal).await;
         }
+        LaunchStep::Done
+    }
+
+    /// Wait, bounded, for what `pending` waits for. Holds no lock of the
+    /// link: a launch that gives up records its refusal in `pending`, for
+    /// [`Self::launch_resume`] to journal under the gate.
+    pub(super) async fn launch_wait(&self, pending: &mut PendingLaunch) {
+        let agent_id = pending.command.agent_id.clone();
+        match &pending.wait {
+            LaunchWait::CheckoutRemoval => {
+                let bound = *lock(&self.inner.checkout_removal_wait);
+                let started = tokio::time::Instant::now();
+                if tokio::time::timeout(bound, self.claim_checkout(&agent_id))
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(agent = %agent_id, waited_s = bound.as_secs(), "node: launch gave up waiting for the removal of its agent's checkout");
+                    pending.failed = Some(Self::launch_exit(
+                        &pending.command,
+                        format!(
+                            "{}: the checkout of agent {agent_id} was still being removed after {} s",
+                            codes::CHECKOUT,
+                            bound.as_secs()
+                        ),
+                    ));
+                } else {
+                    tracing::info!(agent = %agent_id, waited_ms = started.elapsed().as_millis(), "node: launch's checkout removal ended");
+                }
+            }
+            LaunchWait::Reclaim(_) => {
+                if tokio::time::timeout(RECLAIM_WAIT, self.inner.admission.reclaim_idle())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(agent = %agent_id, waited_s = RECLAIM_WAIT.as_secs(), "node: taking back idle local agents for a launch did not end in time");
+                }
+            }
+        }
+    }
+
+    /// Finish a launch after [`Self::launch_wait`], under the gate.
+    pub(super) async fn launch_resume(&self, pending: Box<PendingLaunch>) -> LaunchStep {
+        let PendingLaunch {
+            command,
+            wait,
+            failed,
+        } = *pending;
+        if let Some(failed) = failed {
+            self.append(failed).await;
+            return LaunchStep::Done;
+        }
+        match wait {
+            LaunchWait::CheckoutRemoval => {
+                if !self.try_claim_checkout(&command.agent_id) {
+                    // Another removal began meanwhile: wait for that too.
+                    return LaunchStep::Wait(Box::new(PendingLaunch {
+                        command,
+                        wait: LaunchWait::CheckoutRemoval,
+                        failed: None,
+                    }));
+                }
+                self.launch_claimed(command).await
+            }
+            LaunchWait::Reclaim(resolved) => {
+                if let Some(refusal) = self.begin_launch(command, *resolved) {
+                    self.append(refusal).await;
+                }
+                LaunchStep::Done
+            }
+        }
+    }
+
+    /// The journaled exit of a launch that did not start.
+    fn launch_exit(command: &LaunchCommand, error: String) -> JournalEntry {
+        JournalEntry {
+            owner: command.agent_id.clone().into(),
+            workspace_id: command.workspace_id.clone(),
+            turn_id: None,
+            recorded_at: intent_core::now_iso(),
+            body: JournalBody::Exited {
+                exit_code: None,
+                error: Some(error),
+                failure: None,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_checkout_removal_wait(&self, wait: Duration) {
+        *lock(&self.inner.checkout_removal_wait) = wait;
     }
 
     /// Admit and start a launch, or return the refusal to journal.
@@ -5457,9 +5621,16 @@ impl Runner {
         }
     }
 
-    /// Mark `agent_id` launched, so the bind sweep leaves its checkout, and
-    /// wait out a removal of that checkout already under way (by the sweep
-    /// or a final stop).
+    /// Mark `agent_id` launched, so the bind sweep leaves its checkout;
+    /// whether no removal of that checkout is under way (by the sweep or a
+    /// final stop).
+    fn try_claim_checkout(&self, agent_id: &AgentId) -> bool {
+        let mut state = lock(&self.inner.state);
+        state.launched.insert(agent_id.clone());
+        !state.sweeping.contains(agent_id) && !state.finalizing.contains_key(agent_id)
+    }
+
+    /// [`Self::try_claim_checkout`], waiting out a removal under way.
     async fn claim_checkout(&self, agent_id: &AgentId) {
         loop {
             let swept = self.inner.swept.notified();

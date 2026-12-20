@@ -29,11 +29,14 @@ use intent_core::AgentId;
 use intent_core::BoxFuture;
 use intent_transport::node_link::{LinkEvent, LinkEvents, NodeLink};
 
-use super::runner::{Runner, StopWait};
+use super::runner::{LaunchStep, PendingLaunch, Runner, StopWait};
 use super::skills;
 
 /// JSON-RPC "method not found": the node serves no head-to-node requests yet.
 const METHOD_NOT_FOUND: i32 = -32601;
+
+/// A fenced frame that holds the link this long is logged.
+const SLOW_FRAME: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What a session may still do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +199,47 @@ impl FencedFrame {
             Self::PtyResize(_) => "ptyResize",
             Self::PtyKill(_) => "ptyKill",
             Self::PtyAck(_) => "ptyAck",
+        }
+    }
+
+    /// The agent the frame acts for, whose frames must keep their order.
+    fn agent(&self) -> Option<&AgentId> {
+        use intent_core::node_link::CheckoutOwner;
+        match self {
+            Self::Launch(command) => Some(&command.agent_id),
+            Self::Prompt { agent_id, .. }
+            | Self::Cancel { agent_id }
+            | Self::Stop { agent_id, .. } => Some(agent_id),
+            Self::ScriptStart(command) => match &command.owner {
+                CheckoutOwner::Agent(agent_id) => Some(agent_id),
+                CheckoutOwner::Home(_) => None,
+            },
+            Self::ScriptStop(process) => match &process.owner {
+                CheckoutOwner::Agent(agent_id) => Some(agent_id),
+                CheckoutOwner::Home(_) => None,
+            },
+            Self::SecretPut(put) => Some(&put.agent_id),
+            Self::SecretForget(forget) => Some(&forget.agent_id),
+            Self::SecretList(list) => Some(&list.agent_id),
+            Self::PushWip(request) => Some(&request.agent_id),
+            Self::SetupRetry(retry) => Some(&retry.agent_id),
+            Self::WorkerStop(stop) => Some(&stop.agent_id),
+            Self::Steer(steer) => Some(&steer.agent_id),
+            Self::Ack { .. }
+            | Self::ForgeToken(_)
+            | Self::NodeInvite(_)
+            | Self::OneShot(_)
+            | Self::OneShotCancel(_)
+            | Self::HomeCall(_)
+            | Self::HomeCallCancel(_)
+            | Self::HomeOpen(_)
+            | Self::HomePush(_)
+            | Self::HomeStop(_)
+            | Self::PtyOpen(_)
+            | Self::PtyInput(_)
+            | Self::PtyResize(_)
+            | Self::PtyKill(_)
+            | Self::PtyAck(_) => None,
         }
     }
 }
@@ -492,6 +536,9 @@ enum FencedOutcome {
     /// A detached task running outside `link_gate` that yields an optional
     /// reply to send on the link.
     AsyncReply(BoxFuture<'static, Option<LinkFrame>>),
+    /// A launch that must wait before it starts: it waits on its agent's
+    /// lane, off the link, and that agent's later frames wait behind it.
+    Deferred(Box<PendingLaunch>),
 }
 
 #[cfg(test)]
@@ -503,6 +550,7 @@ impl std::fmt::Debug for FencedOutcome {
             Self::Close => f.write_str("Close"),
             Self::Reply(frame) => f.debug_tuple("Reply").field(frame).finish(),
             Self::AsyncReply(_) => f.write_str("AsyncReply(..)"),
+            Self::Deferred(pending) => write!(f, "Deferred({})", pending.agent_id()),
         }
     }
 }
@@ -584,10 +632,10 @@ async fn apply_admitted(
     frame: FencedFrame,
 ) -> FencedOutcome {
     match frame {
-        FencedFrame::Launch(command) => {
-            admitted.runner().launch(*command).await;
-            FencedOutcome::Done
-        }
+        FencedFrame::Launch(command) => match admitted.runner().launch_step(*command).await {
+            LaunchStep::Done => FencedOutcome::Done,
+            LaunchStep::Wait(pending) => FencedOutcome::Deferred(pending),
+        },
         FencedFrame::Prompt {
             agent_id,
             turn_id,
@@ -780,6 +828,206 @@ async fn apply_admitted(
     }
 }
 
+/// The link as a lane task holds it: a live [`NodeLink`], or in unit tests
+/// a channel that collects the replies.
+#[derive(Clone)]
+enum LaneLink {
+    Live(NodeLink),
+    #[cfg(test)]
+    Test(tokio::sync::mpsc::UnboundedSender<LinkFrame>),
+}
+
+impl LaneLink {
+    fn session(&self) -> SessionLink<'_> {
+        match self {
+            Self::Live(link) => SessionLink::Live(link),
+            #[cfg(test)]
+            Self::Test(_) => SessionLink::Test { closed: false },
+        }
+    }
+
+    async fn send(&self, frame: &LinkFrame) {
+        match self {
+            Self::Live(link) => {
+                let _ = link.send(frame).await;
+            }
+            #[cfg(test)]
+            Self::Test(replies) => {
+                let _ = replies.send(frame.clone());
+            }
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Self::Live(link) => link.close(),
+            #[cfg(test)]
+            Self::Test(_) => {}
+        }
+    }
+}
+
+/// The agents whose launch waits off the link, each with the frames for it
+/// that arrived since, in order. A frame for any other agent (or for none)
+/// is applied at once, so one launch's wait holds up only its own agent.
+#[derive(Clone, Default)]
+struct AgentLanes(
+    std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<AgentId, std::collections::VecDeque<FencedFrame>>,
+        >,
+    >,
+);
+
+impl AgentLanes {
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<AgentId, std::collections::VecDeque<FencedFrame>>,
+    > {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Queue `frame` behind its agent's waiting launch, or hand it back
+    /// when that agent has none.
+    fn queue(&self, frame: FencedFrame) -> Option<FencedFrame> {
+        let Some(agent_id) = frame.agent() else {
+            return Some(frame);
+        };
+        let mut lanes = self.lock();
+        match lanes.get_mut(agent_id) {
+            Some(queued) => {
+                tracing::info!(agent = %agent_id, frame = frame.label(), "node: frame waits for its agent's launch");
+                queued.push_back(frame);
+                None
+            }
+            None => Some(frame),
+        }
+    }
+
+    /// The next frame queued for `agent_id`; `None` closes its lane.
+    fn next(&self, agent_id: &AgentId) -> Option<FencedFrame> {
+        let mut lanes = self.lock();
+        let frame = lanes
+            .get_mut(agent_id)
+            .and_then(std::collections::VecDeque::pop_front);
+        if frame.is_none() {
+            lanes.remove(agent_id);
+        }
+        frame
+    }
+}
+
+/// Apply one fenced frame in link order: at once, or behind its agent's
+/// waiting launch. Nothing here waits for a launch's checkout or for idle
+/// agents to be taken back.
+async fn dispatch_fenced(
+    lanes: &AgentLanes,
+    runner: &Runner,
+    binding: &LeaseBinding,
+    link: &LaneLink,
+    frame: FencedFrame,
+) {
+    let Some(frame) = lanes.queue(frame) else {
+        return;
+    };
+    let label = frame.label();
+    let started = tokio::time::Instant::now();
+    let outcome = apply_fenced(runner, binding, link.session(), frame).await;
+    let held = started.elapsed();
+    if held >= SLOW_FRAME {
+        tracing::warn!(
+            frame = label,
+            held_ms = held.as_millis(),
+            "node: a link frame held the link"
+        );
+    }
+    if let FencedOutcome::Deferred(pending) = outcome {
+        let agent_id = pending.agent_id().clone();
+        lanes
+            .lock()
+            .insert(agent_id.clone(), std::collections::VecDeque::new());
+        let (lanes, runner, binding, link) =
+            (lanes.clone(), runner.clone(), binding.clone(), link.clone());
+        // caller-binding: allow — node-local lane of one agent's frames behind its waiting launch
+        tokio::spawn(async move {
+            run_lane(&lanes, &runner, &binding, &link, &agent_id, pending).await;
+        });
+        return;
+    }
+    deliver(link, outcome).await;
+}
+
+/// Finish `pending`, then apply the frames queued for its agent in order,
+/// until none is left.
+async fn run_lane(
+    lanes: &AgentLanes,
+    runner: &Runner,
+    binding: &LeaseBinding,
+    link: &LaneLink,
+    agent_id: &AgentId,
+    pending: Box<PendingLaunch>,
+) {
+    let mut waiting = Some(pending);
+    loop {
+        if let Some(pending) = waiting.take() {
+            finish_launch(runner, binding, link, pending).await;
+        }
+        let Some(frame) = lanes.next(agent_id) else {
+            return;
+        };
+        match apply_fenced(runner, binding, link.session(), frame).await {
+            FencedOutcome::Deferred(pending) => waiting = Some(pending),
+            outcome => deliver(link, outcome).await,
+        }
+    }
+}
+
+/// Wait for what a deferred launch waits for, then finish it under the
+/// gate, unless the link was replaced meanwhile.
+async fn finish_launch(
+    runner: &Runner,
+    binding: &LeaseBinding,
+    link: &LaneLink,
+    mut pending: Box<PendingLaunch>,
+) {
+    loop {
+        runner.launch_wait(&mut pending).await;
+        let Some(admitted) = admit_session(runner, binding, &link.session()).await else {
+            tracing::debug!(agent = %pending.agent_id(), "node: dropping a waiting launch of a replaced link");
+            return;
+        };
+        match admitted.runner().launch_resume(pending).await {
+            LaunchStep::Done => return,
+            LaunchStep::Wait(next) => pending = next,
+        }
+    }
+}
+
+/// Send what applying a frame asks of the link.
+async fn deliver(link: &LaneLink, outcome: FencedOutcome) {
+    match outcome {
+        FencedOutcome::Done | FencedOutcome::Stale => {}
+        FencedOutcome::Close => link.close(),
+        FencedOutcome::Reply(reply) => link.send(&reply).await,
+        FencedOutcome::AsyncReply(work) => {
+            let link = link.clone();
+            // caller-binding: allow — sends one admitted frame's reply on its link
+            tokio::spawn(async move {
+                if let Some(reply) = work.await {
+                    link.send(&reply).await;
+                }
+            });
+        }
+        FencedOutcome::Deferred(pending) => {
+            tracing::error!(agent = %pending.agent_id(), "node: a deferred launch reached no lane");
+        }
+    }
+}
+
 /// Dispatch a read-only frame without acquiring `link_gate`.
 ///
 /// Only pure read-only queries belong here; any mutating or session-scoped
@@ -932,6 +1180,8 @@ pub(super) async fn serve_link(
         // caller-binding: allow — node-local journal streaming; the node has no service layer
         tokio::spawn(async move { stream_journal(runner, link, acked).await })
     };
+    let lanes = AgentLanes::default();
+    let lane_link = LaneLink::Live(link.clone());
     while let Some(event) = events.recv().await {
         match event {
             LinkEvent::Frame(frame) => match classify_frame(frame, protocol) {
@@ -939,22 +1189,7 @@ pub(super) async fn serve_link(
                     dispatch_read_only(&runner, &link, &report, frame);
                 }
                 IncomingFrame::Fenced(frame) => {
-                    match apply_fenced(&runner, &binding, SessionLink::Live(&link), frame).await {
-                        FencedOutcome::Done | FencedOutcome::Stale => {}
-                        FencedOutcome::Close => link.close(),
-                        FencedOutcome::Reply(reply) => {
-                            let _ = link.send(&reply).await;
-                        }
-                        FencedOutcome::AsyncReply(work) => {
-                            let link = link.clone();
-                            // caller-binding: allow — sends one admitted frame's reply on its link
-                            tokio::spawn(async move {
-                                if let Some(reply) = work.await {
-                                    let _ = link.send(&reply).await;
-                                }
-                            });
-                        }
-                    }
+                    dispatch_fenced(&lanes, &runner, &binding, &lane_link, frame).await;
                 }
                 IncomingFrame::Ignored(channel) => {
                     tracing::debug!(frame = ?channel, "node: ignoring unexpected frame");
