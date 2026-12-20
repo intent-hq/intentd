@@ -351,7 +351,7 @@ mod tests {
         let set = SharedRevocations::new();
         set.with(|s| s.record_caught_up(5));
         let read = tokio::time::timeout(
-            Duration::from_secs(5), // fixed-deadline: allow — a hang guard on an in-memory loop
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
             catch_up(&Stuck, &set, 1, &|_: &RevocationEvent| {}),
         )
         .await
